@@ -92,6 +92,7 @@ struct MineView: View {
                 .ignoresSafeArea()
             )
             .navigationTitle("我的")
+            .navigationBarTitleDisplayMode(.inline)
         }
     }
 

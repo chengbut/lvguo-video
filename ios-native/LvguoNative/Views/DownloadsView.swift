@@ -56,9 +56,13 @@ struct DownloadsView: View {
                         }
                     }
                     .listStyle(.plain)
+                    // 任务增删补过渡动画（修复轮 15，F3）：
+                    // 只以成员 id 为动画值，进度刷新不触发
+                    .animation(.easeInOut(duration: 0.2), value: visible.map(\.id))
                 }
             }
             .navigationTitle("下载")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if activeJobs.contains(where: { $0.state == "queued" || $0.state == "downloading" }) {
                     Button("全部暂停") { downloads.pauseAll() }

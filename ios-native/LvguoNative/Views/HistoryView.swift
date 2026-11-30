@@ -42,6 +42,7 @@ struct HistoryView: View {
                 }
             }
             .navigationTitle("历史")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
@@ -114,6 +115,16 @@ struct HistoryView: View {
                 sourceChips
             }
             stationGrid
+        }
+        // 筛选切换补过渡动画（修复轮 15，F3）
+        .animation(.easeInOut(duration: 0.2), value: sourceFilter)
+        .onAppear {
+            // 历史封面预取（修复轮 15，F4）
+            CoverImageCache.prefetch(
+                urls: historyStore.entries.compactMap {
+                    URL(string: $0.coverURL)
+                }
+            )
         }
     }
 
@@ -415,18 +426,12 @@ private struct HistoryPosterCell: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10)
                         .fill(.quaternary)
-                    if !entry.coverURL.isEmpty, let url = URL(string: entry.coverURL) {
-                        AsyncImage(url: url) { phase in
-                            if case .success(let image) = phase {
-                                image.resizable().scaledToFill()
-                            } else {
-                                Image(systemName: "photo")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    } else {
+                    if entry.coverURL.isEmpty {
                         Image(systemName: "play.rectangle.on.rectangle")
                             .foregroundStyle(.secondary)
+                    } else {
+                        // 自建封面加载器（修复轮 15，F1）
+                        CoverImageView(url: URL(string: entry.coverURL))
                     }
                 }
                 .coverBlur(source: entry.source, explore: false)
@@ -457,7 +462,9 @@ private struct HistoryPosterCell: View {
                 .font(.caption2.weight(.medium))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(Color.green.opacity(0.12), in: Capsule())
+                // 来源标签改原生玻璃（修复轮 15，G3）：与
+                // 首页分类 chip 同口径，不再纯色填充模拟
+                .glassEffect(.regular.tint(.green.opacity(0.35)), in: Capsule())
                 .foregroundStyle(.green)
                 .lineLimit(1)
         }

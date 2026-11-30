@@ -518,9 +518,11 @@ enum StorageService {
         return usage
     }
 
-    /// 清理缓存：URLCache（封面/目录/榜单的网络缓存）整清
+    /// 清理缓存：URLCache（封面/目录/榜单的网络缓存）整清，
+    /// 自建封面加载器的内存缓存一并清（修复轮 15，F1 口径对齐）
     static func clearCache() {
         URLCache.shared.removeAllCachedResponses()
+        CoverImageCache.clear()
         let fileManager = FileManager.default
         for name in (try? fileManager.contentsOfDirectory(
             atPath: cachesDirectory.path
@@ -1024,7 +1026,9 @@ private struct ProxyAddressEditor: View {
             }
             .onAppear { address = target.initial }
         }
-        .presentationBackground(.ultraThinMaterial)
+        // 旧 Material 背景已撤（修复轮 15，G1）：iOS 26 的
+        // sheet 自带原生玻璃呈现，盖一层 .ultraThinMaterial
+        // 反而把质感压回旧系统
     }
 }
 

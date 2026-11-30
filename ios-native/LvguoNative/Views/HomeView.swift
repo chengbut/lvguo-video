@@ -23,6 +23,7 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    headerRow
                     GlassSegmentedControl(selection: $sourceKind)
                     if sourceKind == .station {
                         stationContent
@@ -31,33 +32,49 @@ struct HomeView: View {
                     }
                 }
                 .padding()
+                .animation(.easeInOut(duration: 0.2), value: sourceKind)
             }
-            .navigationTitle("首页")
-            .toolbar {
-                if sourceKind == .station {
-                    // 封面模糊眼睛按钮（外观设置开启「封面模糊
-                    // 按钮」才出现）：切换会话模糊模式 全部 ↔ 关闭
-                    if appearance.blurCoversButton {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button {
-                                blurState.toggle()
-                            } label: {
-                                Image(systemName: blurState.mode == "off"
-                                    ? "eye.slash" : "eye")
-                            }
-                        }
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        NavigationLink {
-                            SearchView()
-                        } label: {
-                            Image(systemName: "magnifyingglass")
-                        }
-                    }
-                }
-            }
+            // 紧凑自定义头（修复轮 15，UI-1）：系统大标题栏
+            // 约 120pt、内容自屏幕约 21% 处才开始；隐藏
+            // 系统标题栏、自绘一行「标题 + 搜索」与分段
+            // 控件同屏，内容起点上移到安全区下沿。其余
+            // 四个 Tab 根页改 .inline 小标题统一口径
+            .toolbar(.hidden, for: .navigationBar)
             .task(id: store.currentSourceId) {
                 await reloadFromModule()
+            }
+        }
+    }
+
+    /// 自定义页头：标题与站源侧按钮（封面模糊眼睛、
+    /// 搜索）一行放完，按钮走原生玻璃圆形底
+    private var headerRow: some View {
+        HStack(spacing: 8) {
+            Text("首页")
+                .font(.title2.weight(.bold))
+            Spacer()
+            if sourceKind == .station {
+                // 封面模糊眼睛按钮（外观设置开启「封面模糊
+                // 按钮」才出现）：切换会话模糊模式 全部 ↔ 关闭
+                if appearance.blurCoversButton {
+                    Button {
+                        blurState.toggle()
+                    } label: {
+                        Image(systemName: blurState.mode == "off"
+                            ? "eye.slash" : "eye")
+                            .frame(width: 38, height: 38)
+                            .glassEffect(.regular.interactive(), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                NavigationLink {
+                    SearchView()
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .frame(width: 38, height: 38)
+                        .glassEffect(.regular.interactive(), in: Circle())
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -67,16 +84,14 @@ struct HomeView: View {
     @ViewBuilder
     private var stationContent: some View {
         if store.currentModule == nil {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("还没有可用的站源模块")
-                    .font(.headline)
-                Text(store.providerError() ?? "去「资源」页从 URL 安装一个模块，或先装内置示例模块验证链路。")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
-            .glassEffect(.regular.tint(.green.opacity(0.10)), in: RoundedRectangle(cornerRadius: 20))
+            // 空状态统一到 ContentUnavailableView（修复轮 15，UI-2）
+            ContentUnavailableView(
+                "还没有可用的站源模块",
+                systemImage: "puzzlepiece.extension",
+                description: Text(store.providerError() ?? "去「资源」页从 URL 安装一个模块，或先装内置示例模块验证链路。")
+            )
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
         } else {
             if !categories.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -125,11 +140,13 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 40)
             } else if items.isEmpty && errorText == nil && !loading {
-                Text("这个分类暂时没有内容")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 32)
+                ContentUnavailableView(
+                    "这个分类暂时没有内容",
+                    systemImage: "film.stack",
+                    description: Text("换个分类看看。")
+                )
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
             } else if let provider = store.currentProvider() {
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
@@ -144,8 +161,19 @@ struct HomeView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        // 分页提前量（修复轮 15，F4）：滚到
+                        // 距尾部约两行时就预拉下一页，不等
+                        // 滚到底再点「加载更多」
+                        .onAppear {
+                            if hasMore, !loadingMore,
+                               let index = items.firstIndex(where: { $0.id == item.id }),
+                               index >= items.count - 6 {
+                                Task { await loadNextPage() }
+                            }
+                        }
                     }
                 }
+                .animation(.easeInOut(duration: 0.2), value: items.map(\.id))
                 if hasMore {
                     Button {
                         Task { await loadNextPage() }
@@ -168,16 +196,13 @@ struct HomeView: View {
     @ViewBuilder
     private var fileContent: some View {
         if fileStore.sources.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("还没有文件源")
-                    .font(.headline)
-                Text("去「资源」页添加 WebDAV / FTP / HTTP 直链，或天翼 / 移动云盘。")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(16)
-            .glassEffect(.regular.tint(.green.opacity(0.10)), in: RoundedRectangle(cornerRadius: 20))
+            ContentUnavailableView(
+                "还没有文件源",
+                systemImage: "folder.badge.plus",
+                description: Text("去「资源」页添加 WebDAV / FTP / HTTP 直链，或天翼 / 移动云盘。")
+            )
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
         } else {
             VStack(spacing: 10) {
                 ForEach(fileStore.sources) { source in
@@ -234,6 +259,7 @@ struct HomeView: View {
             items = result.items
             page = 1
             hasMore = result.hasMore
+            prefetchCovers()
             if !result.warning.isEmpty {
                 errorText = result.warning
             }
@@ -255,9 +281,18 @@ struct HomeView: View {
             items.append(contentsOf: result.items)
             page = next
             hasMore = result.hasMore
+            prefetchCovers()
         } catch {
             errorText = error.localizedDescription
         }
+    }
+
+    /// 封面预取（修复轮 15，F4）：已加载条目的封面先入
+    /// 内存缓存，快滑到时直接命中、不再白格等网络
+    private func prefetchCovers() {
+        CoverImageCache.prefetch(
+            urls: items.compactMap { URL(string: $0.coverURL) }
+        )
     }
 }
 
@@ -271,22 +306,14 @@ private struct DramaCell: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 14)
                     .fill(.quaternary)
-                if !item.coverURL.isEmpty, let cover = URL(string: item.coverURL) {
-                    AsyncImage(url: cover) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image
-                                .resizable()
-                                .scaledToFill()
-                        default:
-                            Image(systemName: "photo")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } else {
+                if item.coverURL.isEmpty {
                     Image(systemName: "play.rectangle.on.rectangle")
                         .font(.title3)
                         .foregroundStyle(.secondary)
+                } else {
+                    // 自建封面加载器（修复轮 15，F1）：
+                    // 内存缓存 + 降采样 + 淡入
+                    CoverImageView(url: URL(string: item.coverURL))
                 }
             }
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
@@ -296,7 +323,9 @@ private struct DramaCell: View {
             Text(item.title)
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(.primary)
-                .lineLimit(2)
+                // 预留两行高度（修复轮 15，UI-3）：一行
+                // 标题与两行标题的格子等高，网格行对齐
+                .lineLimit(2, reservesSpace: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if item.totalEpisodes > 0 {
                 Text("共 \(item.totalEpisodes) 集")

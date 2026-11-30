@@ -155,17 +155,12 @@ struct DramaDetailView: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 14)
                     .fill(.quaternary)
-                if !displayDrama.coverURL.isEmpty, let cover = URL(string: displayDrama.coverURL) {
-                    AsyncImage(url: cover) { phase in
-                        if case .success(let image) = phase {
-                            image.resizable().scaledToFill()
-                        } else {
-                            Image(systemName: "photo").foregroundStyle(.secondary)
-                        }
-                    }
-                } else {
+                if displayDrama.coverURL.isEmpty {
                     Image(systemName: "play.rectangle.on.rectangle")
                         .foregroundStyle(.secondary)
+                } else {
+                    // 自建封面加载器（修复轮 15，F1）
+                    CoverImageView(url: URL(string: displayDrama.coverURL))
                 }
             }
             .frame(width: 100, height: 150)
@@ -207,7 +202,16 @@ struct DramaDetailView: View {
 
     /// 底部悬浮胶囊，照搬 Flutter 详情页：左「下载选集」开关，
     /// 右主按钮（继续播放 / 重播 / 播放 · 第 N 集）。
+    /// 双胶囊外包 GlassEffectContainer 成组（修复轮 15，
+    /// G2）：相邻玻璃统一采样、边缘融合，不再各自为政；
+    /// 容器内不再嵌套玻璃，胶囊保留各自 glassEffect
     private var bottomCapsule: some View {
+        GlassEffectContainer(spacing: 8) {
+            bottomCapsuleContent
+        }
+    }
+
+    private var bottomCapsuleContent: some View {
         HStack(spacing: 10) {
             Button {
                 downloadMode.toggle()

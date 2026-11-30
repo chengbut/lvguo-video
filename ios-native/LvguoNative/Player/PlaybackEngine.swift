@@ -114,6 +114,10 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
     private var entries: [String: Entry] = [:]
     private var pending: [Int: StreamingState] = [:]
     private var wholeLoads: [Int: WholeLoad] = [:]
+    /// 已关停（修复轮 15，返回闪退候选 4）：关停后拒绝
+    /// 新的加载请求，迟到的会话回调按「状态已清」自然
+    /// 落空，不再向已销毁页面对应的资源请求回填
+    private var isShutdown = false
     /// 改写时记录的子资源角色（key → 改写后地址 → 角色），
     /// 供子请求诊断日志标注密钥/初始化段/媒体组等路径类型
     private var roles: [String: [String: String]] = [:]
@@ -207,6 +211,46 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         lock.unlock()
     }
 
+    /// 关停（修复轮 15，返回闪退候选 4）：URLSession 以
+    /// 本对象为 delegate 会被会话强持有，旧版从不失效
+    /// 会话——每次进播放页至少漏一对 loader + session，
+    /// 且退出后在途回调继续向已失效的资源请求回填。
+    /// 现关停时：失效并取消会话、把未完成的资源请求
+    /// 逐个以错误 finish（让 AVFoundation 干净收尾）、
+    /// 清空全部登记表；迟到的会话回调查不到状态会
+    /// 按既有守卫自行取消。幂等，可重复调用
+    func shutdown() {
+        lock.lock()
+        guard !isShutdown else {
+            lock.unlock()
+            return
+        }
+        isShutdown = true
+        let outstanding = pending.values.map(\.request)
+            + wholeLoads.values.map(\.request)
+        pending.removeAll()
+        wholeLoads.removeAll()
+        entries.removeAll()
+        roles.removeAll()
+        let session = sessionStorage
+        sessionStorage = nil
+        lock.unlock()
+        session?.invalidateAndCancel()
+        let error = NSError(
+            domain: "LvguoPlayback", code: -3,
+            userInfo: [NSLocalizedDescriptionKey: "播放已结束"]
+        )
+        for request in outstanding {
+            request.finishLoading(with: error)
+        }
+    }
+
+    deinit {
+        // 会话强持有 delegate：不在 deinit 里失效会话，
+        // 本对象就永远到不了 deinit（自引用泄漏环）
+        sessionStorage?.invalidateAndCancel()
+    }
+
     /// 子请求诊断描述：真实地址的类型/主机 + 改写时记录的角色
     private func requestDescription(key: String, wrapped: URL?, real: URL?) -> String {
         var text = Self.classify(real)
@@ -259,7 +303,7 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
             return false
         }
         lock.lock()
-        let entry = entries[key]
+        let entry = isShutdown ? nil : entries[key]
         lock.unlock()
         guard let entry else {
             loadingRequest.finishLoading(with: NSError(
@@ -301,7 +345,9 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         }
         lock.unlock()
         if let taskId {
-            session.getAllTasks { tasks in
+            // 用现存会话查任务：关停后不要为了取消一个
+            // 任务再新建一只会话（session 是懒创建属性）
+            sessionStorage?.getAllTasks { tasks in
                 tasks.first { $0.taskIdentifier == taskId }?.cancel()
             }
         }
@@ -2013,6 +2059,45 @@ final class PlaybackEngine: ObservableObject {
         if let timeObserver {
             player.removeTimeObserver(timeObserver)
         }
+        // 观察者显式失效 + 资源代理关停（与 shutdown()
+        // 同口径；小窗托管路径下页面先退出、引擎在托管
+        // 释放时才走到这里，关停幂等不重复执行）
+        itemStatusObservation?.invalidate()
+        presentationObservation?.invalidate()
+        timeControlObservation?.invalidate()
+        resourceLoader.shutdown()
+    }
+
+    /// 播放页退出时的显式关停（修复轮 15，返回闪退
+    /// 候选 3）：非小窗路径由 PlayerPage.onDisappear
+    /// 调用——停播、卸下当前条目、失效全部 KVO、
+    /// 关停资源代理，不再靠 @StateObject 的销毁顺序
+    /// 兜底（三者同批销毁的窗口期正是 AVKit 脆弱组合）。
+    /// 小窗进行中不调用（引擎由 PlaybackKeepAlive 托管）
+    private var didShutdown = false
+
+    func shutdown() {
+        guard !didShutdown else { return }
+        didShutdown = true
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        retryTask?.cancel()
+        retryTask = nil
+        intentToPlay = false
+        player.pause()
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        presentationObservation?.invalidate()
+        presentationObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
+        player.replaceCurrentItem(with: nil)
+        if let loaderKey {
+            resourceLoader.unregister(loaderKey)
+            self.loaderKey = nil
+        }
+        resourceLoader.shutdown()
+        DiaryStore.shared.add("播放引擎已关停（退出播放页）")
     }
 
     static func configureAudioSession() {

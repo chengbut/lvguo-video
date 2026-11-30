@@ -37,11 +37,14 @@ struct SearchView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else if items.isEmpty {
-                    Text("没有找到相关内容")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 32)
+                    // 空状态统一（修复轮 15，UI-2）
+                    ContentUnavailableView(
+                        "没有找到相关内容",
+                        systemImage: "magnifyingglass",
+                        description: Text("换个关键词试试。")
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
                 } else if let provider = store.currentProvider() {
                     LazyVGrid(
                         columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
@@ -147,6 +150,10 @@ struct SearchView: View {
             items = result.items
             page = 1
             hasMore = result.hasMore
+            // 封面预取（修复轮 15，F4）
+            CoverImageCache.prefetch(
+                urls: items.compactMap { URL(string: $0.coverURL) }
+            )
             if !result.warning.isEmpty {
                 errorText = result.warning
             }
@@ -168,6 +175,9 @@ struct SearchView: View {
             items.append(contentsOf: result.items)
             page = next
             hasMore = result.hasMore
+            CoverImageCache.prefetch(
+                urls: items.compactMap { URL(string: $0.coverURL) }
+            )
         } catch {
             errorText = error.localizedDescription
         }
@@ -207,17 +217,12 @@ private struct SearchDramaCell: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 14)
                     .fill(.quaternary)
-                if !item.coverURL.isEmpty, let cover = URL(string: item.coverURL) {
-                    AsyncImage(url: cover) { phase in
-                        if case .success(let image) = phase {
-                            image.resizable().scaledToFill()
-                        } else {
-                            Image(systemName: "photo").foregroundStyle(.secondary)
-                        }
-                    }
-                } else {
+                if item.coverURL.isEmpty {
                     Image(systemName: "play.rectangle.on.rectangle")
                         .foregroundStyle(.secondary)
+                } else {
+                    // 自建封面加载器（修复轮 15，F1）
+                    CoverImageView(url: URL(string: item.coverURL))
                 }
             }
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
@@ -226,7 +231,7 @@ private struct SearchDramaCell: View {
             Text(item.title)
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(.primary)
-                .lineLimit(2)
+                .lineLimit(2, reservesSpace: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if item.totalEpisodes > 0 {
                 Text("共 \(item.totalEpisodes) 集")

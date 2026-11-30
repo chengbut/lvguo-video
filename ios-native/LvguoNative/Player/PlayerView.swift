@@ -97,6 +97,21 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         controller?.stopPictureInPicture()
     }
 
+    /// 拆除编排（修复轮 15，返回闪退候选 3）：播放页
+    /// 退出时先于引擎/图层销毁执行——清 delegate、
+    /// 放控制器、失效 KVO，避免控制器在其图层已脱窗、
+    /// 播放器正在释放的窗口期被系统回调。小窗进行中
+    /// 不拆（引擎与桥由 PlaybackKeepAlive 托管续命）
+    func teardown() {
+        guard !isActive else { return }
+        startWatchdog?.cancel()
+        startWatchdog = nil
+        possibleObservation = nil
+        controller?.delegate = nil
+        controller = nil
+        isPossible = false
+    }
+
     func pictureInPictureControllerWillStartPictureInPicture(
         _ controller: AVPictureInPictureController
     ) {
@@ -177,6 +192,9 @@ final class PlaybackKeepAlive {
 /// 换目标比例再 fit），gravity 恒为 resize（帧已是目标比例）。
 final class PlayerContainerView: UIView {
     let playerLayer = AVPlayerLayer()
+    /// 小窗桥引用（makeUIView 时注入）：供 dismantleUIView
+    /// 在视图拆除时编排桥的销毁顺序（修复轮 15）
+    weak var pipBridge: PiPBridge?
     var fit: VideoFitMode = .auto {
         didSet { setNeedsLayout() }
     }
@@ -252,6 +270,7 @@ struct PlayerLayerView: UIViewRepresentable {
         view.playerLayer.player = player
         view.fit = fit
         view.videoSize = videoSize
+        view.pipBridge = pipBridge
         pipBridge.attach(to: view.playerLayer)
         return view
     }
@@ -261,8 +280,25 @@ struct PlayerLayerView: UIViewRepresentable {
             view.playerLayer.player = player
             pipBridge.attach(to: view.playerLayer)
         }
+        view.pipBridge = pipBridge
         view.fit = fit
         view.videoSize = videoSize
+    }
+
+    /// 拆除编排（修复轮 15，返回闪退候选 3）：旧版没有
+    /// dismantleUIView，退出时不摘 player、不停用小窗
+    /// 控制器，引擎/桥/图层三者同批销毁无任何顺序。
+    /// 现先拆桥（小窗进行中由桥内部守门跳过、走托管
+    /// 路径），再摘图层上的 player
+    static func dismantleUIView(
+        _ view: PlayerContainerView, coordinator: ()
+    ) {
+        let pipActive = view.pipBridge?.isActive == true
+        view.pipBridge?.teardown()
+        if !pipActive {
+            view.playerLayer.player = nil
+        }
+        view.pipBridge = nil
     }
 }
 
@@ -633,6 +669,12 @@ struct PlayerPage: View {
                     engine, bridge: softwarePipBridge
                 )
             }
+            // 非小窗路径显式关停引擎（修复轮 15，返回
+            // 闪退候选 3）：停播、卸条目、失效观察者、
+            // 关停资源代理，不再靠销毁顺序兜底
+            if !pipBridge.isActive, !softwarePipBridge.isActive {
+                engine.shutdown()
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             // 切后台自动小窗（修复轮 12）：主链路是两个
@@ -670,7 +712,11 @@ struct PlayerPage: View {
         .onChange(of: showEpisodes) { _, presented in
             if !presented { showControls() }
         }
-        .onChange(of: engine.isPlaying) { _, _ in scheduleControlsHide() }
+        // 播放/暂停翻转只记交互时刻、不整表重排计时
+        // （修复轮 15）：旧版每次翻转都 cancel + 新建
+        // 5 秒计时，卡顿恢复等引擎侧翻转会把隐藏时点
+        // 反复推后或提前；现隐藏时点只由统一判据决定
+        .onChange(of: engine.isPlaying) { _, _ in noteControlsInteraction() }
         .onChange(of: danmakuPreferences.words) { _, _ in
             danmakuController.reprocess(preferences: danmakuPreferences)
         }
@@ -842,32 +888,59 @@ struct PlayerPage: View {
     @State private var hintWork: DispatchWorkItem?
     @State private var toastWork: DispatchWorkItem?
     @State private var tapWork: DispatchWorkItem?
+    /// 最后一次控件层交互时刻（修复轮 15）：隐藏的统一
+    /// 判据是「距此刻 ≥ 5 秒」，不再靠各路回调重排计时
+    @State private var lastControlsInteraction = Date()
+    /// 隐藏计时代次：每次重排 +1，迟到的旧计时凭代次
+    /// 作废，根除 cancel 漏网的孤儿计时提前隐藏
+    @State private var hideGeneration = 0
+    /// 有 Menu 展开中（修复轮 15）：旧守门不看 Menu，
+    /// 菜单展开超过 5 秒照样整层拆除、菜单随宿主消失
+    /// （真机「控件一闪而过、菜单点不到」的主因）
+    @State private var controlsMenuOpen = false
+    @State private var menuFlagWork: DispatchWorkItem?
+    /// 单击 toggle 代次：双击到达时 +1 让已排的单击
+    /// 动作在执行前凭代次作废
+    @State private var tapGeneration = 0
+
+    private func noteControlsInteraction() {
+        lastControlsInteraction = Date()
+    }
 
     private func showControls() {
         controlsVisible = true
+        controlsMenuOpen = false
+        noteControlsInteraction()
         scheduleControlsHide()
     }
 
-    /// 控件自动隐藏（修复轮 11 第 3 项）：时长原对齐
-    /// Flutter 横屏页 _scheduleHide 的 3 秒，修复轮 12
-    /// 用户拍板延长为 5 秒；到点时的
-    /// 守门对齐 Flutter player_surface——暂停、缓冲中、
-    /// 未就绪都不隐藏，面板（设置/选集）开着也不隐藏
-    /// （旧版不看面板：菜单里选完一项控件立刻消失，
-    /// 正是真机反馈的「隐藏太快」）。守门不过时顺延
-    /// 一个周期重试，而不是直接放弃计时
-    /// 修复轮 12 补两条老版有、原生漏掉的守门（真机
-    /// 再报「消失得太快」的剩余来源；时长数值本轮按
-    /// 用户拍板由 3 秒改 5 秒）：① Flutter 的 _pinned
-    /// 含 _dragging——拖进度条/手势拖动中不隐藏，原生
-    /// 旧版无此守门，慢拖滑杆超过隐藏时长控件会在手下
-    /// 消失，现补 scrubValue 与 dragKind 两项；② 见
-    /// chrome 上的点按重置
+    /// 控件自动隐藏（修复轮 11 第 3 项立 3 秒、修复轮 12
+    /// 用户拍板延长为 5 秒并补 scrub/拖动守门与面板守门；
+    /// 修复轮 15 改统一口径）：隐藏判据 = 距最后一次
+    /// 控件层交互 ≥ 5 秒 + 到点守门（暂停、缓冲中、
+    /// 未就绪、设置/选集面板开着、Menu 展开中、拖进度、
+    /// 手势拖动中都不隐藏）。守门不过时顺延一个周期
+    /// 重试，而不是直接放弃计时；交互不足 5 秒时按
+    /// 剩余时间顺延，不整表重排
     private func scheduleControlsHide() {
+        scheduleControlsHide(after: 5)
+    }
+
+    private func scheduleControlsHide(after delay: TimeInterval) {
+        hideGeneration += 1
+        let generation = hideGeneration
         hideWork?.cancel()
         let work = DispatchWorkItem { [self] in
+            // 代次校验：已被新一轮计时取代的孤儿计时作废
+            guard generation == hideGeneration else { return }
+            let elapsed = Date().timeIntervalSince(lastControlsInteraction)
+            if elapsed < 5 {
+                scheduleControlsHide(after: 5 - elapsed)
+                return
+            }
             if !engine.isPaused, engine.phase == .ready,
                !engine.isStalled, !showSettings, !showEpisodes,
+               !controlsMenuOpen,
                scrubValue == nil, dragKind == .none {
                 controlsVisible = false
             } else if controlsVisible {
@@ -875,7 +948,28 @@ struct PlayerPage: View {
             }
         }
         hideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Menu 展开（各 Menu 的 label 点按经 simultaneousGesture
+    /// 报到这里）：置守门标志，展开期间不隐藏；选项的
+    /// action 都走 showControls 清标志。兜底：菜单被点
+    /// 外部关闭且没走任何 action 时，30 秒后清标志、
+    /// 恢复自动隐藏
+    private func controlsMenuOpened() {
+        controlsMenuOpen = true
+        noteControlsInteraction()
+        scheduleControlsHide()
+        menuFlagWork?.cancel()
+        let work = DispatchWorkItem { [self] in
+            if controlsMenuOpen {
+                controlsMenuOpen = false
+                noteControlsInteraction()
+                scheduleControlsHide()
+            }
+        }
+        menuFlagWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: work)
     }
 
     private func showHint(_ text: String) {
@@ -942,7 +1036,14 @@ struct PlayerPage: View {
 
     private func handleSingleTap() {
         tapWork?.cancel()
+        tapGeneration += 1
+        let generation = tapGeneration
         let work = DispatchWorkItem {
+            // 执行前校验代次（修复轮 15）：双击已到达时
+            // 代次被推高，本次单击 toggle 作废，不再靠
+            // cancel 的时序兜底
+            guard generation == tapGeneration else { return }
+            controlsMenuOpen = false
             if locked {
                 lockPeek.toggle()
                 if lockPeek { showHint("已锁定，点击锁图标解锁") }
@@ -950,6 +1051,7 @@ struct PlayerPage: View {
             }
             if controlsVisible {
                 controlsVisible = false
+                noteControlsInteraction()
             } else {
                 showControls()
             }
@@ -960,6 +1062,7 @@ struct PlayerPage: View {
 
     private func handleDoubleTap(at location: CGPoint) {
         tapWork?.cancel()
+        tapGeneration += 1
         guard !locked else { return }
         let width = UIScreen.main.bounds.width
         if settings.doubleTapSeek, location.x < width / 4 || location.x > width * 3 / 4 {
@@ -1493,6 +1596,9 @@ struct PlayerPage: View {
                     .frame(height: 44)
                     .padding(.horizontal, 6)
             }
+            .simultaneousGesture(
+                TapGesture().onEnded { controlsMenuOpened() }
+            )
             if session?.onSelectEpisode != nil {
                 Button {
                     showEpisodes = true
@@ -1562,6 +1668,9 @@ struct PlayerPage: View {
             Image(systemName: sleepOption == .off ? "moon" : "moon.zzz.fill")
                 .frame(width: 40, height: 48)
         }
+        .simultaneousGesture(
+            TapGesture().onEnded { controlsMenuOpened() }
+        )
     }
 
     private var sliderRow: some View {
@@ -1659,6 +1768,9 @@ struct PlayerPage: View {
                         .frame(height: 48)
                         .padding(.horizontal, 6)
                 }
+                .simultaneousGesture(
+                    TapGesture().onEnded { controlsMenuOpened() }
+                )
             }
             Menu {
                 ForEach(Self.speedOptions, id: \.self) { speed in
@@ -1681,6 +1793,9 @@ struct PlayerPage: View {
                     .frame(height: 48)
                     .padding(.horizontal, 6)
             }
+            .simultaneousGesture(
+                TapGesture().onEnded { controlsMenuOpened() }
+            )
             Menu {
                 ForEach(VideoFitMode.allCases, id: \.self) { mode in
                     Button {
@@ -1698,6 +1813,9 @@ struct PlayerPage: View {
                 Image(systemName: "aspectratio")
                     .frame(width: 40, height: 48)
             }
+            .simultaneousGesture(
+                TapGesture().onEnded { controlsMenuOpened() }
+            )
             if session?.onSelectEpisode != nil {
                 Button {
                     showEpisodes = true
@@ -1989,6 +2107,9 @@ struct PlaybackSettingsSheet: View {
         // 设置 sheet 背景用原生液态玻璃材质（用户 2026-11-27
         // 定：能用原生液态玻璃的地方要用），List 自带底色已
         // 在上方 scrollContentBackground(.hidden) 让出
+        // 修复轮 15（G1 例外）：本 sheet 覆在视频画面上，
+        // 旧材质可能承担文字可读性，本轮保留不动，
+        // 待真机对比可读性后再定去留（见 README 轮 15）
         .presentationBackground(.ultraThinMaterial)
         .sheet(isPresented: $showDanmakuSettings) {
             NavigationStack { DanmakuSettingsView() }
@@ -2088,6 +2209,8 @@ struct EpisodeGridSheet: View {
                 }
             }
         }
+        // 修复轮 15（G1 例外）：同播放设置面板，覆在视频
+        // 上承担可读性，本轮保留旧材质待真机对比
         .presentationBackground(.ultraThinMaterial)
     }
 }

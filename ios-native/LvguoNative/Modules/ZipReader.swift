@@ -23,6 +23,11 @@ struct ZipArchive {
         var errorDescription: String? { description }
     }
 
+    /// 中央目录条目数硬上限（修复轮 15，H5）：模块包实际
+    /// 只需要 manifest.json + main.js，条目数不受限时
+    /// 8MB 包体可塞约 19 万条空条目放大解析成本
+    static let maxEntries = 1024
+
     private let bytes: [UInt8]
     let entries: [Entry]
 
@@ -58,6 +63,9 @@ struct ZipArchive {
             throw ZipError.message("安装包不是有效的 zip 文件")
         }
         let total = u16(bytes, eocd + 10)
+        guard total <= maxEntries else {
+            throw ZipError.message("安装包文件条目过多")
+        }
         var cursor = u32(bytes, eocd + 16)
         var entries: [Entry] = []
         for _ in 0..<total {
@@ -126,18 +134,35 @@ struct ZipArchive {
     }
 
     func extract(_ entry: Entry) throws -> Data {
+        try extract(entry, limit: Int.max)
+    }
+
+    /// 带硬上限的解压（修复轮 15，H3）：声明的解压后大小
+    /// 本身超过上限时直接拒绝、不启动解压；解压过程中
+    /// 输出一旦越限立即中止——旧版唯一的上限取自包头
+    /// 里作者可控的声明值，且大小校验在整段解压完成后
+    /// 才比对，deflate 炸弹能在校验前先撑爆内存
+    func extract(_ entry: Entry, limit: Int) throws -> Data {
         guard !entry.encrypted else {
             throw ZipError.message("安装包里的文件经过加密，无法读取")
         }
         guard entry.dataOffset + entry.compressedSize <= bytes.count else {
             throw ZipError.message("安装包不是有效的 zip 文件")
         }
+        guard entry.uncompressedSize <= limit else {
+            throw ZipError.message("安装包里的文件超过大小上限")
+        }
         let packed = Array(bytes[entry.dataOffset..<entry.dataOffset + entry.compressedSize])
         switch entry.method {
         case 0:
+            guard packed.count <= limit else {
+                throw ZipError.message("安装包里的文件超过大小上限")
+            }
             return Data(packed)
         case 8:
-            guard let plain = Inflate.decompress(packed, expectedSize: entry.uncompressedSize),
+            guard let plain = Inflate.decompress(
+                      packed, expectedSize: entry.uncompressedSize, maxOutput: limit
+                  ),
                   plain.count == entry.uncompressedSize else {
                 throw ZipError.message("无法解压安装包里的文件")
             }
@@ -261,11 +286,16 @@ enum Inflate {
         16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
     ]
 
-    static func decompress(_ input: [UInt8], expectedSize: Int) -> [UInt8]? {
+    /// maxOutput 是调用方的硬上限（修复轮 15，H3）：
+    /// 输出越限在块内即中止，不等整段解完。expectedSize
+    /// 仍来自包头声明、只作预留容量与事后比对，不作限额
+    static func decompress(
+        _ input: [UInt8], expectedSize: Int, maxOutput: Int = Int.max
+    ) -> [UInt8]? {
         let reader = BitReader(input)
         var output: [UInt8] = []
         if expectedSize > 0 {
-            output.reserveCapacity(expectedSize)
+            output.reserveCapacity(min(expectedSize, maxOutput))
         }
         while true {
             let isFinal = reader.bits(1)
@@ -280,6 +310,7 @@ enum Inflate {
                 for _ in 0..<length {
                     output.append(UInt8(reader.byte()))
                     if reader.exhausted { return nil }
+                    if output.count > maxOutput { return nil }
                 }
             case 1:
                 var literalLengths = [Int](repeating: 0, count: 288)
@@ -289,12 +320,12 @@ enum Inflate {
                 for i in 280..<288 { literalLengths[i] = 8 }
                 guard let literals = Huffman(lengths: literalLengths),
                       let distances = Huffman(lengths: [Int](repeating: 5, count: 30)),
-                      inflateBlock(reader, literals, distances, &output) else {
+                      inflateBlock(reader, literals, distances, &output, maxOutput: maxOutput) else {
                     return nil
                 }
             case 2:
                 guard let tables = dynamicTables(reader),
-                      inflateBlock(reader, tables.literals, tables.distances, &output) else {
+                      inflateBlock(reader, tables.literals, tables.distances, &output, maxOutput: maxOutput) else {
                     return nil
                 }
             default:
@@ -354,7 +385,8 @@ enum Inflate {
         _ reader: BitReader,
         _ literals: Huffman,
         _ distances: Huffman,
-        _ output: inout [UInt8]
+        _ output: inout [UInt8],
+        maxOutput: Int
     ) -> Bool {
         while true {
             let symbol = literals.decode(reader)
@@ -380,6 +412,7 @@ enum Inflate {
                     from += 1
                 }
             }
+            if output.count > maxOutput { return false }
             if reader.exhausted { return false }
         }
     }

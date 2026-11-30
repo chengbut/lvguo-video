@@ -133,6 +133,14 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// coordinator 注册的延迟拆除（小窗中退出页面时
     /// teardown 先挂起，小窗关闭后由托管方调用）
     var deferredTeardownHandler: (() -> Void)?
+    /// 延迟拆除期间对 coordinator 的强持有（修复轮 15，
+    /// 返回闪退候选 1）：旧版 handler 弱捕获 coordinator，
+    /// 而它没有任何强持有者——SwiftUI 在 dismantle 后
+    /// 即释放它，handler 里的 self 已 nil，teardownNow
+    /// 永远落空、KSPlayerLayer 走 deinit 裸释放 FFmpeg。
+    /// 现由桥（被 PlaybackKeepAlive 强持有）续命到
+    /// runDeferredTeardown 执行完再放开
+    var deferredTeardownOwner: AnyObject?
     /// 小窗源的现取现用来源（coordinator 注入）：返回
     /// 当前软件内核的 displayLayer 与内核本体；渲染
     /// 视图未上屏（不在 window 内 / frame 为零）时
@@ -264,8 +272,12 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     }
 
     func runDeferredTeardown() {
-        deferredTeardownHandler?()
+        let handler = deferredTeardownHandler
         deferredTeardownHandler = nil
+        handler?()
+        // 拆除真正执行完才放开强持有：执行中 coordinator
+        // 靠 deferredTeardownOwner 续命，不会中途被释放
+        deferredTeardownOwner = nil
     }
 
     func pictureInPictureControllerWillStartPictureInPicture(
@@ -566,6 +578,12 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         private weak var engine: PlaybackEngine?
         private var currentURL: URL?
         private var finished = false
+        /// 拆除已执行（修复轮 15，候选 2）：拆除单次化
+        /// 守门，且 delegate 回调凭它断开回写通道
+        private var tornDown = false
+        /// 拆除已延迟到小窗关闭（修复轮 15，候选 1）：
+        /// 延迟期间 delegate 回调同样断开回写通道
+        private var deferredTeardown = false
         /// 首帧证据已报（每段内容一次，换址重置）
         private var firstFrameReported = false
         /// 流信息已报（修复轮 8，每段内容一次，换址重置）
@@ -596,6 +614,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             pipBridge.deferredTeardownHandler = { [weak self] in
                 self?.teardownNow()
             }
+            // 延迟拆除期间的强持有（修复轮 15，候选 1）：
+            // 桥被 PlaybackKeepAlive 托管续命时，coordinator
+            // 随桥活到 teardownNow 执行完
+            pipBridge.deferredTeardownOwner = self
             container.onWindowAttached = { [weak self] in
                 guard let self else { return }
                 // 入窗复核：渲染视图必须在容器里且被约束
@@ -686,14 +708,33 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 DiaryStore.shared.add(
                     "软件内核小窗进行中退出播放页，内核拆除延迟到小窗关闭"
                 )
+                // 延迟期间先摘小窗源、断 delegate 回写
+                // 通道（修复轮 15，候选 1）：桥不再按新
+                // 图层重建控制器，内核回调不再写引擎；
+                // coordinator 本体由桥的
+                // deferredTeardownOwner 强持有到拆除执行
+                pipBridge?.sourceProvider = nil
+                deferredTeardown = true
                 return
             }
             teardownNow()
         }
 
+        /// 拆除（修复轮 15，候选 2 重排为单次化两拍）：
+        /// 旧版在 dismantle 的同一调用栈里同步 stop()
+        /// 后立即置 nil，同一份 FFmpeg 资源面临「显式
+        /// stop + KSPlayerLayer deinit 再释放」的双重
+        /// 拆除竞争。现：① 先置 tornDown/finished 断开
+        /// delegate 回写、摘小窗源与引擎控制权、渲染
+        /// 视图脱挂；② 下一 runloop 才 stop()；③ 再
+        /// 下一拍才把 layer 置 nil。全程凭 tornDown
+        /// 只执行一次
         func teardownNow() {
+            guard !tornDown else { return }
+            tornDown = true
             FFmpegDiaryLogHandler.shared.endSession()
             pendingErrorWork?.cancel()
+            finished = true
             // 小窗桥的小窗源随会话结束摘除（修复轮 12
             // 设立、轮 13 沿用）：桥可能被 PlaybackKeepAlive
             // 继续持有到小窗关闭，摘除后它的 start/stop
@@ -702,14 +743,24 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             if let engine, engine.softwareControl === self {
                 engine.softwareControl = nil
             }
-            layer?.stop()
-            layer = nil
+            guard let layerToStop = layer else { return }
+            layerToStop.player.view.removeFromSuperview()
+            container?.host(nil)
+            DispatchQueue.main.async { [weak self] in
+                layerToStop.stop()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.layer === layerToStop else { return }
+                    self.layer = nil
+                }
+            }
         }
 
         // MARK: KSPlayerLayerDelegate
 
         @MainActor
         func player(layer: KSPlayerLayer, state: KSPlayerState) {
+            // 拆除/延迟拆除后断开回写通道（修复轮 15）
+            guard !tornDown, !deferredTeardown else { return }
             container?.host(layer.player.view)
             // 小窗源核对（修复轮 12 设立、轮 13 改自建）：
             // 内核换 displayLayer 时桥按新图层重建自家
@@ -750,6 +801,7 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         func player(
             layer: KSPlayerLayer, currentTime: TimeInterval, totalTime: TimeInterval
         ) {
+            guard !tornDown, !deferredTeardown else { return }
             // 进度回调约 10 次/秒：顺带核对小窗源
             // （修复轮 12 设立、轮 13 改自建）——格式
             // 描述变化引起的图层更换发生在两帧之间，
@@ -771,6 +823,7 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
 
         @MainActor
         func player(layer: KSPlayerLayer, finish error: Error?) {
+            guard !tornDown, !deferredTeardown else { return }
             if let error {
                 pendingErrorWork?.cancel()
                 reportFailure(

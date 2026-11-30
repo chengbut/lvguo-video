@@ -131,6 +131,9 @@ final class ModuleStore: ObservableObject {
     // MARK: - 安装
 
     /// 从 URL 下载模块包（zip）并安装，返回装好的清单。
+    /// 下载走流式累计（修复轮 15，H4）：旧版一次性把
+    /// 整包读进内存、8MB 校验在下载完成后，超大响应
+    /// 先占满内存；现累计字节一超上限立即取消并报错。
     func installFromURL(_ urlString: String) async throws -> ModuleManifest {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
@@ -140,10 +143,9 @@ final class ModuleStore: ObservableObject {
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 60
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw ModuleValidationError(message: "模块包下载失败（HTTP \(http.statusCode)）")
-        }
+        let data = try await PackageDownloader.download(
+            request: request, limit: Self.packageLimit
+        )
         return try installPackage(data: data)
     }
 
@@ -173,7 +175,9 @@ final class ModuleStore: ObservableObject {
             guard let entry = archive.entries.first(where: { $0.name == prefix + name }) else {
                 throw ModuleValidationError(message: "安装包里缺少 \(name)")
             }
-            let data = try archive.extract(entry)
+            // 上限透传进解压（修复轮 15，H3）：超限在
+            // 解压过程中即中止，不等解完再比对
+            let data = try archive.extract(entry, limit: limit)
             guard data.count <= limit else {
                 throw ModuleValidationError(message: "\(name) 超过 \(limit >> 10) KB")
             }
@@ -256,6 +260,109 @@ final class ModuleStore: ObservableObject {
         ]
         if let data = try? JSONSerialization.data(withJSONObject: dict) {
             try? data.write(to: libraryFile)
+        }
+    }
+}
+
+/// 流式下载小工具（修复轮 15，H4）：响应体逐块累计，
+/// 累计字节一超上限立即取消并报错，不整包读完再校验。
+/// 回调在专用串行队列上，状态由 NSLock 保护，
+/// continuation 只 resume 一次。
+private final class PackageDownloader: NSObject, URLSessionDataDelegate {
+    private var continuation: CheckedContinuation<Data, Error>?
+    private var buffer = Data()
+    private var limit = 0
+    private var finished = false
+    private var session: URLSession?
+    private let stateLock = NSLock()
+
+    static func download(
+        request: URLRequest, limit: Int
+    ) async throws -> Data {
+        let downloader = PackageDownloader()
+        return try await withCheckedThrowingContinuation { continuation in
+            downloader.start(
+                request: request, limit: limit, continuation: continuation
+            )
+        }
+    }
+
+    private func start(
+        request: URLRequest, limit: Int,
+        continuation: CheckedContinuation<Data, Error>
+    ) {
+        self.limit = limit
+        self.continuation = continuation
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let session = URLSession(
+            configuration: .default, delegate: self, delegateQueue: queue
+        )
+        self.session = session
+        session.dataTask(with: request).resume()
+    }
+
+    private func finish(with result: Result<Data, Error>) {
+        stateLock.lock()
+        guard !finished, let continuation else {
+            stateLock.unlock()
+            return
+        }
+        finished = true
+        self.continuation = nil
+        let session = self.session
+        self.session = nil
+        stateLock.unlock()
+        session?.invalidateAndCancel()
+        switch result {
+        case .success(let data):
+            continuation.resume(returning: data)
+        case .failure(let error):
+            continuation.resume(throwing: error)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if let http = response as? HTTPURLResponse,
+           !(200...299).contains(http.statusCode) {
+            completionHandler(.cancel)
+            finish(with: .failure(ModuleValidationError(
+                message: "模块包下载失败（HTTP \(http.statusCode)）"
+            )))
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data
+    ) {
+        stateLock.lock()
+        buffer.append(data)
+        let over = buffer.count > limit
+        stateLock.unlock()
+        if over {
+            finish(with: .failure(ModuleValidationError(
+                message: "安装包超过 8 MB"
+            )))
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        if let error {
+            finish(with: .failure(error))
+        } else {
+            stateLock.lock()
+            let data = buffer
+            stateLock.unlock()
+            finish(with: .success(data))
         }
     }
 }

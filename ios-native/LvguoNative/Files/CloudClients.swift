@@ -521,13 +521,21 @@ struct QuarkSourceClient: FileSourceClient {
         ]
     }
 
-    func apiURL(_ path: String, extra: [URLQueryItem] = []) -> URL {
-        var components = URLComponents(string: Self.apiBase + path)!
+    /// 接口地址拼装（修复轮 15，N2）：旧版两处强解包，
+    /// 路径含异常字符导致组装失败时直接崩；改 guard
+    /// 抛明确错误，由调用方的 throws 链透出
+    func apiURL(_ path: String, extra: [URLQueryItem] = []) throws -> URL {
+        guard var components = URLComponents(string: Self.apiBase + path) else {
+            throw FileSourceFailure("网盘接口地址无效")
+        }
         components.queryItems = [
             URLQueryItem(name: "pr", value: "ucpro"),
             URLQueryItem(name: "fr", value: "pc"),
         ] + extra
-        return components.url!
+        guard let url = components.url else {
+            throw FileSourceFailure("网盘接口地址无效")
+        }
+        return url
     }
 
     /// 响应信封校验（同驱动 Resp：status >= 400 或

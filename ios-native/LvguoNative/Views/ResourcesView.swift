@@ -74,6 +74,7 @@ struct ResourcesView: View {
                 }
             }
             .navigationTitle("资源")
+            .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $showAddFileSource) {
                 FileSourceTypePickerView()
             }
@@ -243,7 +244,8 @@ struct ResourcesView: View {
                 }
             }
         }
-        .presentationBackground(.ultraThinMaterial)
+        // 旧 Material 背景已撤（修复轮 15，G1）：让 iOS 26
+        // 系统玻璃接管 sheet 呈现
     }
 
     private func handleModuleFilePick(_ result: Result<[URL], Error>) {

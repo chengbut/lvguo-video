@@ -631,7 +631,7 @@ dismiss()
 }
 .onAppear { draft = preferences.words}
 }
-.presentationBackground(.ultraThinMaterial)
+// 旧 Material 背景已撤（修复轮 15，G1）：让 iOS 26 系统玻璃接管 sheet 呈现
 }
 
 private func add() {

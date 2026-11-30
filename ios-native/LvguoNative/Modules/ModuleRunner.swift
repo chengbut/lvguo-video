@@ -2077,19 +2077,38 @@ final class ModuleRuntime {
 /// 同时各占一个实例跑，不再互相排队。provider 级状态
 /// （缓存/票据/日志/exclusive 锁）由 ModuleSharedState 一份
 /// 共享，与 Go 的结构一致。
-/// 与 Go 的剩余差异：Go 的单次调用有 60 秒超时并可中断
-/// goja 虚拟机（moduleCallTimeout + Interrupt）；JSContext
-/// 没有公开的脚本中断 API，原生侧无法等价实现，见 README。
+/// 超时兜底（修复轮 15，H2 + N1）：Go 的单次调用有 60 秒
+/// 超时并可中断 goja 虚拟机（moduleCallTimeout + Interrupt）；
+/// JSContext 没有公开的脚本中断 API，挂死的脚本线程无法
+/// 强行回收——原生侧的兜底是调用层 60 秒竞速：超时（或
+/// 调用方 Task 被取消）即把该实例报废（不再回池、腾出
+/// 名额让等待者新建实例顶上）并向 UI 抛「模块响应超时」，
+/// 保证界面与池里其余实例恢复可用，报废留痕进日记便于
+/// 定位坏模块。等待者同样有 60 秒上限且响应 Task 取消，
+/// 取消即从等待队列摘除，不再占名额。
 final class ModuleRuntimePool {
     let manifest: ModuleManifest
     private let code: String
     private let stateDirectory: URL
     private let shared = ModuleSharedState()
     private let limit = 4
+    /// 单次调用与排队等待的超时（与 Go moduleCallTimeout 同为 60 秒）
+    private static let callTimeout: TimeInterval = 60
     private var idle: [ModuleRuntime] = []
     private var created = 0
-    private var waiters: [CheckedContinuation<ModuleRuntime, Error>] = []
+    private var waiters: [Waiter] = []
     private let lock = NSLock()
+
+    /// 排队等待者：continuation 只经 claim 认领一次
+    /// （唤醒 / 超时 / 取消三路竞争，先到者赢）；
+    /// 取消可能早于 continuation 注册到达，先记
+    /// pendingError，注册时立即兑现
+    private final class Waiter {
+        let id = UUID()
+        var continuation: CheckedContinuation<Void, Error>?
+        var claimed = false
+        var pendingError: Error?
+    }
 
     init(manifest: ModuleManifest, code: String, stateDirectory: URL) {
         self.manifest = manifest
@@ -2099,8 +2118,27 @@ final class ModuleRuntimePool {
 
     func call(_ function: String, arguments: [Any]) async throws -> Any? {
         let runtime = try await acquire()
-        defer { release(runtime) }
-        return try await runtime.call(function, arguments: arguments)
+        do {
+            let result = try await raceCallTimeout {
+                try await runtime.call(function, arguments: arguments)
+            }
+            release(runtime)
+            return result
+        } catch let error as ModuleCallRaceError {
+            // 超时或调用方取消：实例可能还卡在 JS 里，
+            // 报废不回池，腾出名额让新建实例顶上
+            retire(runtime)
+            if error == .cancelled {
+                throw CancellationError()
+            }
+            DiaryStore.shared.add(
+                "模块「\(manifest.id)」调用 \(function) 超过 60 秒无响应，实例已报废（疑似模块卡死）"
+            )
+            throw ModuleError.bridge("模块响应超时，请重试")
+        } catch {
+            release(runtime)
+            throw error
+        }
     }
 
     func recentLogs() -> [String] {
@@ -2109,51 +2147,207 @@ final class ModuleRuntimePool {
         return shared.logs
     }
 
-    private func acquire() async throws -> ModuleRuntime {
-        lock.lock()
-        if let runtime = idle.popLast() {
-            lock.unlock()
-            return runtime
+    /// 调用竞速门：真实调用、60 秒超时、Task 取消三路
+    /// 竞争，先到者经 claim 赢下 continuation，晚到的
+    /// 结果直接丢弃（报废实例的迟到结果无人再用）
+    private enum ModuleCallRaceError: Error, Equatable {
+        case timeout
+        case cancelled
+    }
+
+    private final class RaceGate {
+        private let gateLock = NSLock()
+        private var continuation: CheckedContinuation<Any?, Error>?
+        private var claimed = false
+        /// win 早于 install 到达时（如 Task 已取消）先存
+        /// 结果，install 后立即兑现，避免无人 resume
+        private var pendingResult: Result<Any?, Error>?
+
+        func install(_ continuation: CheckedContinuation<Any?, Error>) {
+            gateLock.lock()
+            if let pendingResult {
+                self.pendingResult = nil
+                gateLock.unlock()
+                deliver(pendingResult, to: continuation)
+                return
+            }
+            self.continuation = continuation
+            gateLock.unlock()
         }
-        if created < limit {
-            created += 1
-            lock.unlock()
-            do {
-                return try ModuleRuntime(
-                    manifest: manifest, code: code,
-                    stateDirectory: stateDirectory, shared: shared
-                )
-            } catch {
-                lock.lock()
-                created -= 1
-                let waiter = waiters.isEmpty ? nil : waiters.removeFirst()
-                lock.unlock()
-                waiter?.resume(throwing: error)
-                throw error
+
+        func win(_ result: Result<Any?, Error>) {
+            gateLock.lock()
+            guard !claimed else {
+                gateLock.unlock()
+                return
+            }
+            claimed = true
+            guard let continuation else {
+                pendingResult = result
+                gateLock.unlock()
+                return
+            }
+            self.continuation = nil
+            gateLock.unlock()
+            deliver(result, to: continuation)
+        }
+
+        private func deliver(
+            _ result: Result<Any?, Error>,
+            to continuation: CheckedContinuation<Any?, Error>
+        ) {
+            switch result {
+            case .success(let value):
+                continuation.resume(returning: value)
+            case .failure(let error):
+                continuation.resume(throwing: error)
             }
         }
-        lock.unlock()
-        return try await withCheckedThrowingContinuation { continuation in
+    }
+
+    private func raceCallTimeout(
+        _ operation: @escaping () async throws -> Any?
+    ) async throws -> Any? {
+        let gate = RaceGate()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                gate.install(continuation)
+                Task.detached {
+                    do {
+                        gate.win(.success(try await operation()))
+                    } catch {
+                        gate.win(.failure(error))
+                    }
+                }
+                Task.detached {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(Self.callTimeout * 1_000_000_000)
+                    )
+                    gate.win(.failure(ModuleCallRaceError.timeout))
+                }
+            }
+        } onCancel: {
+            gate.win(.failure(ModuleCallRaceError.cancelled))
+        }
+    }
+
+    private func acquire() async throws -> ModuleRuntime {
+        while true {
             lock.lock()
             if let runtime = idle.popLast() {
                 lock.unlock()
-                continuation.resume(returning: runtime)
-                return
+                return runtime
             }
-            waiters.append(continuation)
+            if created < limit {
+                created += 1
+                lock.unlock()
+                do {
+                    return try ModuleRuntime(
+                        manifest: manifest, code: code,
+                        stateDirectory: stateDirectory, shared: shared
+                    )
+                } catch {
+                    lock.lock()
+                    created -= 1
+                    lock.unlock()
+                    signalWaiter()
+                    throw error
+                }
+            }
             lock.unlock()
+            try await waitForSlot()
         }
+    }
+
+    /// 等一个「名额有变」的信号：被 release/retire 唤醒
+    /// 后回 acquire 循环重判；60 秒无人释放则超时抛错；
+    /// Task 取消即从等待队列摘除（修复轮 15，N1）
+    private func waitForSlot() async throws {
+        let waiter = Waiter()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                waiter.continuation = continuation
+                lock.lock()
+                if let pending = waiter.pendingError {
+                    // 取消早于注册到达：直接兑现
+                    waiter.claimed = true
+                    waiter.continuation = nil
+                    lock.unlock()
+                    continuation.resume(throwing: pending)
+                    return
+                }
+                // 注册前先重判一次：信号可能在注册间隙已到
+                if !idle.isEmpty || created < limit {
+                    waiter.claimed = true
+                    waiter.continuation = nil
+                    lock.unlock()
+                    continuation.resume()
+                    return
+                }
+                waiters.append(waiter)
+                lock.unlock()
+                DispatchQueue.global().asyncAfter(
+                    deadline: .now() + Self.callTimeout
+                ) { [weak self, weak waiter] in
+                    guard let self, let waiter else { return }
+                    self.failWaiter(
+                        waiter,
+                        error: ModuleError.bridge("模块响应超时，请重试")
+                    )
+                }
+            }
+        } onCancel: {
+            failWaiter(waiter, error: CancellationError())
+        }
+    }
+
+    private func failWaiter(_ waiter: Waiter, error: Error) {
+        lock.lock()
+        guard !waiter.claimed else {
+            lock.unlock()
+            return
+        }
+        guard let continuation = waiter.continuation else {
+            // continuation 尚未注册：记下待兑现的错误，
+            // 注册时立即抛出（见 waitForSlot）
+            waiter.pendingError = error
+            lock.unlock()
+            return
+        }
+        waiter.claimed = true
+        waiter.continuation = nil
+        waiters.removeAll { $0 === waiter }
+        lock.unlock()
+        continuation.resume(throwing: error)
+    }
+
+    private func signalWaiter() {
+        lock.lock()
+        guard let waiter = waiters.first(where: { !$0.claimed }),
+              let continuation = waiter.continuation else {
+            lock.unlock()
+            return
+        }
+        waiter.claimed = true
+        waiter.continuation = nil
+        waiters.removeAll { $0 === waiter }
+        lock.unlock()
+        continuation.resume()
     }
 
     private func release(_ runtime: ModuleRuntime) {
         lock.lock()
-        if !waiters.isEmpty {
-            let waiter = waiters.removeFirst()
-            lock.unlock()
-            waiter.resume(returning: runtime)
-            return
-        }
         idle.append(runtime)
         lock.unlock()
+        signalWaiter()
+    }
+
+    /// 报废一个实例：不回空闲池、腾出创建名额，
+    /// 唤醒一个等待者去新建实例顶上
+    private func retire(_ runtime: ModuleRuntime) {
+        lock.lock()
+        created -= 1
+        lock.unlock()
+        signalWaiter()
     }
 }
