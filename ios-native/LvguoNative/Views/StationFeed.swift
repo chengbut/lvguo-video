@@ -193,23 +193,32 @@ enum StationPlaybackFactory {
         session.displayTitle = drama.title
         session.episodeLabels = chapters.map(\.episodeLabel)
         session.onProgress = { session, position, duration in
-            guard settings.recordHistory else { return }
-            var entry = StationHistoryEntry()
-            entry.dramaId = drama.id
-            entry.source = drama.source.isEmpty
-                ? provider.manifest.id : drama.source
-            entry.sourceId = drama.sourceId
-            entry.title = drama.title
-            entry.coverURL = drama.coverURL
-            entry.totalEpisodes = drama.totalEpisodes
-            entry.episodeIndex = session.index
-            entry.episodeLabel = chapters.indices.contains(session.index)
-                ? chapters[session.index].episodeLabel
-                : "\(session.index + 1)"
-            entry.position = position
-            entry.duration = duration
-            entry.updatedAt = Date()
-            historyStore.record(entry)
+            // 工厂在非隔离上下文组装会话：条目是纯值类型，
+            // 可当场拼装；写历史须回主线程执行（设置与
+            // 历史存储都是主线程隔离的，详情页同代码因
+            // 身处 View 上下文才可直写）
+            let entry: StationHistoryEntry = {
+                var entry = StationHistoryEntry()
+                entry.dramaId = drama.id
+                entry.source = drama.source.isEmpty
+                    ? provider.manifest.id : drama.source
+                entry.sourceId = drama.sourceId
+                entry.title = drama.title
+                entry.coverURL = drama.coverURL
+                entry.totalEpisodes = drama.totalEpisodes
+                entry.episodeIndex = session.index
+                entry.episodeLabel = chapters.indices.contains(session.index)
+                    ? chapters[session.index].episodeLabel
+                    : "\(session.index + 1)"
+                entry.position = position
+                entry.duration = duration
+                entry.updatedAt = Date()
+                return entry
+            }()
+            Task { @MainActor in
+                guard settings.recordHistory else { return }
+                historyStore.record(entry)
+            }
         }
         session.onNext = { session in
             let next = session.index + 1
