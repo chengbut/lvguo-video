@@ -563,6 +563,30 @@ struct PlayerPage: View {
         )
     }
 
+    /// 弹幕盒子的最终矩形（CI 补丁 2 从 body 的
+    /// GeometryReader 闭包抽出）：先按 videoRect 取
+    /// 画面矩形，再做横屏控件避让（修复轮 20，条目
+    /// 6）——横屏且控件显示时弹幕盒子下移避开顶栏
+    /// 胶囊（安全区顶 + 胶囊 44 + 间距 12），不再与
+    /// 顶栏叠压；控件隐藏后弹幕回到完整画面矩形。
+    /// 中间量全部带显式类型分步算，判断与旧闭包内
+    /// 写法逐项等价（避让判据里的高度取下移前的
+    /// 原始矩形高，与旧代码同序）
+    private func danmakuFrameRect(in baseSize: CGSize) -> CGRect {
+        var rect: CGRect = videoRect(in: baseSize)
+        let isLandscapeSize: Bool =
+            baseSize.width > baseSize.height
+        let tallEnough: Bool = rect.height > 160
+        let shouldAvoidTopBar: Bool = isLandscapeSize
+            && controlsVisible && !locked && tallEnough
+        if shouldAvoidTopBar {
+            let avoid: CGFloat = windowSafeInsets.top + 56
+            rect.origin.y += avoid
+            rect.height -= avoid
+        }
+        return rect
+    }
+
     // MARK: 小窗（双内核分发，修复轮 11）
 
     /// 小窗入口是否可用：按当前活动内核看各自的桥
@@ -631,6 +655,22 @@ struct PlayerPage: View {
         keyWindow?.bounds.size ?? .zero
     }
 
+    /// 播放表面钉死尺寸的宽/高分量（CI 补丁 2）：
+    /// 窗口对应维度有效（> 0）时用它钉死表面（修复
+    /// 轮 20 条目 5），无效回落 nil 沿用旧协商行为；
+    /// 两维各自独立判断，与 body 里原 .frame 三目逐
+    /// 项等价——从 body 抽出单独算，避免同形大表达
+    /// 式再压垮类型检查（735 行三目已超时一次）
+    private var surfacePinnedWidth: CGFloat? {
+        if windowSize.width > 0 { return windowSize.width }
+        return nil
+    }
+
+    private var surfacePinnedHeight: CGFloat? {
+        if windowSize.height > 0 { return windowSize.height }
+        return nil
+    }
+
     /// 横屏视频的模糊背景封面（修复轮 18）：会话带了
     /// 剧目封面才有；竖屏下播横屏视频时视频上下的空
     /// 白区透出它（强模糊 + 压暗），竖屏视频铺满全屏
@@ -695,8 +735,8 @@ struct PlayerPage: View {
                 // 在屏内完整呈现整幅画面，上下透出模糊
                 // 背景。轮 19 的控件层钉死保留不动（双保险）
                 .frame(
-                    width: windowSize.width > 0 ? windowSize.width : nil,
-                    height: windowSize.height > 0 ? windowSize.height : nil
+                    width: surfacePinnedWidth,
+                    height: surfacePinnedHeight
                 )
                 .ignoresSafeArea()
             } else {
@@ -711,8 +751,8 @@ struct PlayerPage: View {
                 // 窗口尺寸，PlayerContainerView 在真实屏宽
                 // 内做等比 fit，不再被协商尺寸撑大裁切
                 .frame(
-                    width: windowSize.width > 0 ? windowSize.width : nil,
-                    height: windowSize.height > 0 ? windowSize.height : nil
+                    width: surfacePinnedWidth,
+                    height: surfacePinnedHeight
                 )
                 .ignoresSafeArea()
             }
@@ -732,26 +772,19 @@ struct PlayerPage: View {
                 // 画面矩形按窗口尺寸算（修复轮 20）：proxy
                 // 是协商尺寸、会被播放表面撑大，弹幕盒子跟
                 // 着出界（2.0.3 图 2 弹幕左右被切同源）
-                let baseSize = windowSize.width > 0
-                    ? windowSize : proxy.size
-                var danmakuRect = videoRect(in: baseSize)
-                // 横屏控件避让（修复轮 20，条目 6）：控件
-                // 显示时弹幕盒子下移避开顶栏胶囊（安全区
-                // 顶 + 胶囊 44 + 间距 12），不再与顶栏叠
-                // 压；控件隐藏后弹幕回到完整画面矩形
-                // 复合条件拆开算（CI 补丁 1：整段写在
-                // if 里编译器类型检查超时；分量先算好
-                // 再组合，判断语义一字不变）
-                let isLandscapeSize =
-                    baseSize.width > baseSize.height
-                let shouldAvoidTopBar = isLandscapeSize
-                    && controlsVisible && !locked
-                    && danmakuRect.height > 160
-                if shouldAvoidTopBar {
-                    let avoid = windowSafeInsets.top + 56
-                    danmakuRect.origin.y += avoid
-                    danmakuRect.height -= avoid
+                // 基准尺寸分步取（CI 补丁 2：原三目式
+                // 在 735 行再次触发类型检查超时，改
+                // if 赋值，取值规则一字不变——窗口宽
+                // 有效用窗口尺寸，否则用 proxy 实测）
+                var baseSize: CGSize = proxy.size
+                if windowSize.width > 0 {
+                    baseSize = windowSize
                 }
+                // 画面矩形 + 横屏控件避让整段计算已抽
+                // 到 danmakuFrameRect（显式返回类型），
+                // 闭包内只留取值与渲染
+                let danmakuRect: CGRect =
+                    danmakuFrameRect(in: baseSize)
                 DanmakuOverlay(
                     engine: engine, controller: danmakuController
                 )

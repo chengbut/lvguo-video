@@ -248,8 +248,11 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// formatDescription 成员，格式改从正在喂给该层
     /// 的帧取——桥在既有核对路径上读 MetalPlayView
     /// 当前帧的 CVPixelBuffer 宽高，即入层帧的格式
-    /// 尺寸；尚无帧时回落内核 naturalSize。两者皆无
-    /// = 格式未知，与旧版 description==nil 同分支）
+    /// 尺寸。CI 补丁 2：尚无帧时直接返回 nil，不再
+    /// 回落内核 naturalSize——它是 MainActor 隔离
+    /// 属性、桥的 nonisolated 上下文读不了；且无帧
+    /// 即无格式、与旧版 description==nil 完全同
+    /// 分支，正是控制器延后自建想要的门槛）
     private static func formatToken(
         of source: (layer: AVSampleBufferDisplayLayer,
                     player: KSMEPlayer)
@@ -263,10 +266,6 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             if width > 0, height > 0 {
                 return "\(width)x\(height)"
             }
-        }
-        let size = source.player.naturalSize
-        if size.width > 0, size.height > 0 {
-            return "\(Int(size.width))x\(Int(size.height))"
         }
         return nil
     }
