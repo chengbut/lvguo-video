@@ -208,7 +208,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         sourceMissingLogged = false
         playbackProxy.player = source.player
         noteLayerHealth(source: source)
-        let formatToken = Self.formatToken(of: source.layer)
+        let formatToken = Self.formatToken(of: source)
         if let controller,
            controller.contentSource?.sampleBufferDisplayLayer
                === source.layer {
@@ -243,16 +243,32 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         buildController(source: source)
     }
 
-    /// 层当前格式描述的尺寸标记：无格式描述为 nil
+    /// 当前格式的尺寸标记：格式未知为 nil（CI 补丁 1：
+    /// 本 SDK 的 AVSampleBufferDisplayLayer 没有
+    /// formatDescription 成员，格式改从正在喂给该层
+    /// 的帧取——桥在既有核对路径上读 MetalPlayView
+    /// 当前帧的 CVPixelBuffer 宽高，即入层帧的格式
+    /// 尺寸；尚无帧时回落内核 naturalSize。两者皆无
+    /// = 格式未知，与旧版 description==nil 同分支）
     private static func formatToken(
-        of layer: AVSampleBufferDisplayLayer
+        of source: (layer: AVSampleBufferDisplayLayer,
+                    player: KSMEPlayer)
     ) -> String? {
-        guard let description = layer.formatDescription else {
-            return nil
+        let metalView = source.player.videoOutput
+            as? MetalPlayView
+        if let cvBuffer = metalView?.pixelBuffer?
+            .cvPixelBuffer {
+            let width = CVPixelBufferGetWidth(cvBuffer)
+            let height = CVPixelBufferGetHeight(cvBuffer)
+            if width > 0, height > 0 {
+                return "\(width)x\(height)"
+            }
         }
-        let dimensions =
-            CMVideoFormatDescriptionGetDimensions(description)
-        return "\(dimensions.width)x\(dimensions.height)"
+        let size = source.player.naturalSize
+        if size.width > 0, size.height > 0 {
+            return "\(Int(size.width))x\(Int(size.height))"
+        }
+        return nil
     }
 
     /// 采样层健康埋点 + failed 自愈（修复轮 18）：每次
@@ -306,7 +322,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         }
         let line = "层 \(layerID) · 状态 \(source.layer.status.rawValue)"
             + " · readyForDisplay \(source.layer.isReadyForDisplay)"
-            + " · 格式 \(Self.formatToken(of: source.layer) ?? "无")"
+            + " · 格式 \(Self.formatToken(of: source) ?? "无")"
             + " · possible \(isPossible) · \(frameState)"
             + " · \(boundText)"
         guard line != lastHealthLine else { return }
@@ -318,7 +334,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         source: (layer: AVSampleBufferDisplayLayer, player: KSMEPlayer)
     ) {
         teardownController()
-        builtFormatToken = Self.formatToken(of: source.layer)
+        builtFormatToken = Self.formatToken(of: source)
         formatWaitLogged = false
         playbackProxy.player = source.player
         let contentSource = AVPictureInPictureController.ContentSource(

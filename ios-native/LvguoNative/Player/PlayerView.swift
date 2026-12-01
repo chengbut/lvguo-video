@@ -739,9 +739,15 @@ struct PlayerPage: View {
                 // 显示时弹幕盒子下移避开顶栏胶囊（安全区
                 // 顶 + 胶囊 44 + 间距 12），不再与顶栏叠
                 // 压；控件隐藏后弹幕回到完整画面矩形
-                if baseSize.width > baseSize.height,
-                   controlsVisible, !locked,
-                   danmakuRect.height > 160 {
+                // 复合条件拆开算（CI 补丁 1：整段写在
+                // if 里编译器类型检查超时；分量先算好
+                // 再组合，判断语义一字不变）
+                let isLandscapeSize =
+                    baseSize.width > baseSize.height
+                let shouldAvoidTopBar = isLandscapeSize
+                    && controlsVisible && !locked
+                    && danmakuRect.height > 160
+                if shouldAvoidTopBar {
                     let avoid = windowSafeInsets.top + 56
                     danmakuRect.origin.y += avoid
                     danmakuRect.height -= avoid
