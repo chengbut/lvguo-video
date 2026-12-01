@@ -78,6 +78,11 @@ struct MineView: View {
                         }
                     }
                     migrationCard
+                    Text(AppVersion.display)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 4)
                 }
                 .padding(16)
             }
