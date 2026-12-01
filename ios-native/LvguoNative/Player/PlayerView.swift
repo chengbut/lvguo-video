@@ -1167,7 +1167,8 @@ struct PlayerPage: View {
         // 双击的第二拍先到（双击回调还没来）：撤销
         // 第一拍的 toggle，恢复序列开始前的显隐，并
         // 记下序列已消费，等双击回调做它自己的动作
-        if let lastTapAt, now.timeIntervalSince(lastTapAt) < 0.4 {
+        if let previousTapAt = lastTapAt,
+           now.timeIntervalSince(previousTapAt) < 0.4 {
             lastTapAt = nil
             lastDoubleTapAt = now
             restoreControlsVisibilityAfterDoubleTap()
