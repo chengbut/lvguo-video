@@ -279,7 +279,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
                 self.isPossible = value
                 DiaryStore.shared.add(
                     "软件内核小窗 possible 变为 \(value)"
-                        + "（层 \(layer.map { ObjectIdentifier($0) }?.description ?? "无")"
+                        + "（层 \(layer.map { "\(ObjectIdentifier($0))" } ?? "无")"
                         + " 图层状态 \(layer?.status.rawValue ?? -1)）"
                 )
                 // 控制器重建后登记的待启动（修复轮 17）：
