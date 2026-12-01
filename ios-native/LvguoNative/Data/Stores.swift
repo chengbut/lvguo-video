@@ -121,6 +121,10 @@ final class SettingsStore: ObservableObject {
     @Published var showNetworkSpeed: Bool { didSet { save() } }
     @Published var autoPictureInPicture: Bool { didSet { save() } }
     @Published var boostSpeed: Double { didSet { save() } }
+    /// 长按倍速开关（修复轮 20）：默认开；关掉后播放页
+    /// 长按不再触发临时倍速（手势层以此开关守门，
+    /// 其他手势不受影响）
+    @Published var longPressBoostEnabled: Bool { didSet { save() } }
     @Published var videoFit: String { didSet { save() } }
     /// 播放内核偏好（修复轮 18）：auto / system /
     /// software，默认 auto。didSet 除落盘外同步引擎侧
@@ -174,6 +178,8 @@ final class SettingsStore: ObservableObject {
         }
         let storedBoost = (dict["boostSpeed"] as? NSNumber)?.doubleValue ?? 2.0
         boostSpeed = storedBoost > 0 ? storedBoost : 2.0
+        longPressBoostEnabled = dict["longPressBoostEnabled"] == nil
+            ? true : JSON.dictBool(dict["longPressBoostEnabled"])
         let storedFit = JSON.dictString(dict["videoFit"])
         videoFit = VideoFitMode(rawValue: storedFit) != nil ? storedFit : VideoFitMode.auto.rawValue
         let storedKernel = JSON.dictString(dict["kernelPreference"])
@@ -209,6 +215,7 @@ final class SettingsStore: ObservableObject {
             "autoPictureInPicture": autoPictureInPicture,
             "autoPipDefaultV2Applied": autoPipDefaultV2Applied,
             "boostSpeed": boostSpeed,
+            "longPressBoostEnabled": longPressBoostEnabled,
             "videoFit": videoFit,
             "kernelPreference": kernelPreference,
         ], to: file)

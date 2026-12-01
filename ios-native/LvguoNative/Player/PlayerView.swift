@@ -686,6 +686,18 @@ struct PlayerPage: View {
                     muted: engine.player.isMuted,
                     pipBridge: softwarePipBridge
                 )
+                // 表面尺寸钉死窗口（修复轮 20，条目 5 源头
+                // 治理）：UIViewRepresentable 的 fitting 尺寸
+                // 随视频维度走（1080 宽 → ≈540），不钉死时
+                // 容器被撑得比屏宽、居中后画面左右各裁
+                // ≈69pt（2.0.3 图 2 横版视频竖屏播左右缺
+                // 失）；钉死后容器 = 窗口，.auto 的等比 fit
+                // 在屏内完整呈现整幅画面，上下透出模糊
+                // 背景。轮 19 的控件层钉死保留不动（双保险）
+                .frame(
+                    width: windowSize.width > 0 ? windowSize.width : nil,
+                    height: windowSize.height > 0 ? windowSize.height : nil
+                )
                 .ignoresSafeArea()
             } else {
                 PlayerLayerView(
@@ -694,6 +706,13 @@ struct PlayerPage: View {
                     videoSize: engine.presentationSize,
                     pipBridge: pipBridge,
                     backdropTransparent: backdropCoverURL != nil
+                )
+                // 同上（修复轮 20）：系统内核表面同样钉死
+                // 窗口尺寸，PlayerContainerView 在真实屏宽
+                // 内做等比 fit，不再被协商尺寸撑大裁切
+                .frame(
+                    width: windowSize.width > 0 ? windowSize.width : nil,
+                    height: windowSize.height > 0 ? windowSize.height : nil
                 )
                 .ignoresSafeArea()
             }
@@ -710,12 +729,33 @@ struct PlayerPage: View {
             // Fill 等比、scaleToFill 全屏）。尺寸未知时
             // 回退全屏（与旧行为一致，不丢弹幕）
             GeometryReader { proxy in
-                let rect = videoRect(in: proxy.size)
+                // 画面矩形按窗口尺寸算（修复轮 20）：proxy
+                // 是协商尺寸、会被播放表面撑大，弹幕盒子跟
+                // 着出界（2.0.3 图 2 弹幕左右被切同源）
+                let baseSize = windowSize.width > 0
+                    ? windowSize : proxy.size
+                var danmakuRect = videoRect(in: baseSize)
+                // 横屏控件避让（修复轮 20，条目 6）：控件
+                // 显示时弹幕盒子下移避开顶栏胶囊（安全区
+                // 顶 + 胶囊 44 + 间距 12），不再与顶栏叠
+                // 压；控件隐藏后弹幕回到完整画面矩形
+                if baseSize.width > baseSize.height,
+                   controlsVisible, !locked,
+                   danmakuRect.height > 160 {
+                    let avoid = windowSafeInsets.top + 56
+                    danmakuRect.origin.y += avoid
+                    danmakuRect.height -= avoid
+                }
                 DanmakuOverlay(
                     engine: engine, controller: danmakuController
                 )
-                .frame(width: rect.width, height: rect.height)
-                .position(x: rect.midX, y: rect.midY)
+                .frame(
+                    width: danmakuRect.width,
+                    height: danmakuRect.height
+                )
+                .position(
+                    x: danmakuRect.midX, y: danmakuRect.midY
+                )
             }
             .ignoresSafeArea()
 
@@ -1226,7 +1266,11 @@ struct PlayerPage: View {
             .onLongPressGesture(
                 minimumDuration: 0.3, maximumDistance: 12,
                 pressing: { pressing in
-                    if !locked, engine.phase == .ready, !engine.isPaused {
+                    // 长按倍速开关守门（修复轮 20）：关掉后
+                    // 长按不触发临时倍速；仅此一处条件，
+                    // 单击 / 双击 / 滑动手势不受影响
+                    if settings.longPressBoostEnabled, !locked,
+                       engine.phase == .ready, !engine.isPaused {
                         boostActive = pressing
                         engine.applyTransientRate(pressing
                             ? Float(settings.boostSpeed)
@@ -1719,6 +1763,15 @@ struct PlayerPage: View {
                     .foregroundStyle(.white)
                     .lineLimit(1)
                     .shadow(color: .black.opacity(0.6), radius: 4)
+                    // 横屏标题限宽（修复轮 20，条目 6）：长
+                    // 剧名不得把右胶囊挤出屏，横屏时标题
+                    // 最宽 200、超出截断；竖屏不限制（与
+                    // 2.0.3 已验好的形态一致）
+                    .frame(
+                        maxWidth: windowSize.width > windowSize.height
+                            ? 200 : nil,
+                        alignment: .leading
+                    )
             }
             .padding(.leading, 2)
             .padding(.trailing, 12)
@@ -1797,6 +1850,10 @@ struct PlayerPage: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
+        // 胶囊宽度钉满栏体内容宽（修复轮 20，条目 6）：
+        // 不再由内容（工具栏实际排布）决定宽窄，横屏下
+        // 明确贴底安全区、左右与顶栏对齐，不悬空不缩水
+        .frame(maxWidth: .infinity)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24))
         .padding(.horizontal, 12)
     }
@@ -2023,6 +2080,13 @@ struct PlayerPage: View {
                 .foregroundStyle(.white.opacity(0.86))
                 .padding(.leading, 8)
             Spacer()
+            // 主控制 / 功能分组分隔（修复轮 20，条目 6）：
+            // 左 = 上下集 / 播放 / 时间，右 = 清晰度 / 倍速 /
+            // 比例 / 选集 / 定时 / 小窗，竖线一眼分开
+            Rectangle()
+                .fill(.white.opacity(0.25))
+                .frame(width: 1, height: 24)
+                .padding(.horizontal, 4)
             if activeRequest.variants.count > 1 {
                 Menu {
                     ForEach(activeRequest.variants.sorted(by: { $0.quality > $1.quality }), id: \.quality) { variant in

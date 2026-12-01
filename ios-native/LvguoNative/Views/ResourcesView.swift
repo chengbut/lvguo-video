@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
 
 /// 资源页：站源组 = 模块管理（安装 / 启用停用 / 设为当前 / 卸载），
 /// 文件源组 = 文件源管理（添加 / 打开 / 删除，与首页文件模式
@@ -16,6 +17,10 @@ struct ResourcesView: View {
     @State private var pendingDeleteFileSource: FileSource?
     @State private var showAddModule = false
     @State private var showModuleFilePicker = false
+    /// 正在唤起登录的模块 id（修复轮 20 条目 8）
+    @State private var invokingLoginId: String?
+    /// 模块自有登录页的呈现目标（修复轮 20 条目 8）
+    @State private var loginWebTarget: ModuleLoginWebTarget?
 
     var body: some View {
         NavigationStack {
@@ -80,6 +85,22 @@ struct ResourcesView: View {
             }
             .sheet(isPresented: $showAddModule) {
                 addModuleSheet
+            }
+            // 模块自有登录页（修复轮 20 条目 8）：页面归
+            // 模块，宿主只呈现——不读 Cookie、不注入脚本、
+            // 不留存页面里的任何输入
+            .sheet(item: $loginWebTarget) { target in
+                NavigationStack {
+                    ModuleLoginWebView(url: target.url)
+                        .ignoresSafeArea(edges: .bottom)
+                        .navigationTitle("模块登录")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") { loginWebTarget = nil }
+                            }
+                        }
+                }
             }
             .fileImporter(
                 isPresented: $showModuleFilePicker,
@@ -179,6 +200,29 @@ struct ResourcesView: View {
                     .controlSize(.small)
                     .disabled(!module.isUsable)
                 }
+                // 模块登录入口（修复轮 20 条目 8）：仅当
+                // 模块在清单里声明了 loginEntry 才出现；
+                // 点按只是把命令交给模块自己的登录流程，
+                // 宿主不提供凭据输入、不收集任何账号信息
+                if module.manifest?.hasLoginEntry == true {
+                    Button {
+                        Task { await invokeModuleLogin(module) }
+                    } label: {
+                        if invokingLoginId == module.id {
+                            Label {
+                                Text("打开中…")
+                            } icon: {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                        } else {
+                            Label("模块登录", systemImage: "person.circle")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(!module.enabled || invokingLoginId != nil)
+                }
                 Button(role: .destructive) {
                     pendingDelete = module
                 } label: {
@@ -189,6 +233,55 @@ struct ResourcesView: View {
                 Spacer()
             }
         }
+    }
+
+    // MARK: - 模块登录（修复轮 20 条目 8）
+
+    /// 唤起模块自己的登录流程：经既有 account 通道把清
+    /// 单声明的命令交给模块，宿主不参与登录本身。日记
+    /// 只记模块 id 与命令名（模块声明的公开约定），不记
+    /// 返回内容
+    private func invokeModuleLogin(_ module: InstalledModule) async {
+        guard let provider = store.provider(for: module.id) else {
+            message = "模块「\(module.name)」当前不可用，无法打开登录。"
+            return
+        }
+        invokingLoginId = module.id
+        defer { invokingLoginId = nil }
+        DiaryStore.shared.add(
+            "模块登录入口：唤起模块 \(module.id) 的登录流程（命令 \(provider.manifest.loginEntry)）"
+        )
+        do {
+            let result = try await provider.login()
+            handleLoginResult(result, module: module)
+        } catch {
+            message = "模块「\(module.name)」登录唤起失败：\(error)"
+        }
+    }
+
+    /// 登录命令返回值的通用解读：字典带 url（http/https）
+    /// → 打开模块自有登录页；带 message 或字符串 → 展示
+    /// 文案；其余 → 视为流程已由模块接管
+    private func handleLoginResult(_ result: Any?, module: InstalledModule) {
+        if let dict = result as? [String: Any] {
+            let urlText = JSON.nativeText(dict["url"])
+            if let url = URL(string: urlText),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "https" || scheme == "http" {
+                loginWebTarget = ModuleLoginWebTarget(url: url)
+                return
+            }
+            let text = JSON.dictString(dict["message"])
+            if !text.isEmpty {
+                message = text
+                return
+            }
+        }
+        if let text = result as? String, !text.isEmpty {
+            message = text
+            return
+        }
+        message = "已唤起模块「\(module.name)」的登录流程，后续步骤由模块完成。"
     }
 
     // MARK: - 安装
@@ -280,4 +373,28 @@ struct ResourcesView: View {
             message = "\(error)"
         }
     }
+}
+
+/// 模块登录页的呈现目标（修复轮 20 条目 8）
+private struct ModuleLoginWebTarget: Identifiable {
+    let url: URL
+    var id: String { url.absoluteString }
+}
+
+/// 纯呈现的模块登录页（修复轮 20 条目 8）：默认配置的
+/// WKWebView 只负责把模块自有页面打开，不读 Cookie、
+/// 不注入脚本、不挂消息通道，宿主接触不到页面里的
+/// 任何输入与凭据
+private struct ModuleLoginWebView: UIViewRepresentable {
+    let url: URL
+
+    func makeUIView(context: Context) -> WKWebView {
+        let webView = WKWebView(
+            frame: .zero, configuration: WKWebViewConfiguration()
+        )
+        webView.load(URLRequest(url: url))
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
 }

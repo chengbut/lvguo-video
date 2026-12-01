@@ -259,11 +259,15 @@ struct PlaybackSettingsView: View {
                 Toggle("显示时钟", isOn: $settings.showClock)
                 Toggle("显示网速", isOn: $settings.showNetworkSpeed)
                 Toggle("自动画中画", isOn: $settings.autoPictureInPicture)
-                Picker("长按倍速", selection: $settings.boostSpeed) {
+                // 长按倍速开关（修复轮 20）：默认开；关掉后
+                // 播放页长按不再触发临时倍速，倍率选择随之禁用
+                Toggle("长按倍速", isOn: $settings.longPressBoostEnabled)
+                Picker("长按倍速倍率", selection: $settings.boostSpeed) {
                     ForEach([1.5, 2.0, 2.5, 3.0, 4.0], id: \.self) { speed in
                         Text(speedLabel(speed)).tag(speed)
                     }
                 }
+                .disabled(!settings.longPressBoostEnabled)
                 Picker("默认画面比例", selection: $settings.videoFit) {
                     ForEach(VideoFitMode.allCases, id: \.self) { mode in
                         Text(mode.label).tag(mode.rawValue)

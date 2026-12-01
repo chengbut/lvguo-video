@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import CoreMedia
 import KSPlayer
 import SwiftUI
 import UIKit
@@ -158,6 +159,13 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     private var lastHealthLine = ""
     private var sourceMissingLogged = false
     private var failedFlushLayerID: ObjectIdentifier?
+    /// 控制器建成时绑定层的格式描述标记（修复轮 20）：
+    /// 控制器若赶在层拿到格式描述之前建成，系统对它的
+    /// possible 评估可能终生不翻真（2.0.2 日记定性：
+    /// 层 rendering、帧带 CVPixelBuffer、possible 恒
+    /// 假）——refresh 时对照此标记决定是否按现层重建
+    private var builtFormatToken: String?
+    private var formatWaitLogged = false
     /// 切后台自动进小窗（修复轮 12）：由播放页按
     /// 「自动画中画」设置同步到桥自建的控制器；按新
     /// 图层重建控制器时在 buildController 里补上，
@@ -200,13 +208,51 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         sourceMissingLogged = false
         playbackProxy.player = source.player
         noteLayerHealth(source: source)
+        let formatToken = Self.formatToken(of: source.layer)
         if let controller,
            controller.contentSource?.sampleBufferDisplayLayer
                === source.layer {
+            // 同层不等于不用重建（修复轮 20）：控制器建成
+            // 时层还没有格式描述的话，possible 可能永不
+            // 翻真——格式描述后来出现、或尺寸变了（中途
+            // 换分辨率），都要按现有层重建一只新控制器
+            if builtFormatToken != formatToken, !isActive {
+                DiaryStore.shared.add(
+                    "软件内核小窗：绑定层格式描述变化"
+                        + "（建时 \(builtFormatToken ?? "无")"
+                        + " → 现 \(formatToken ?? "无")），重建控制器"
+                )
+                buildController(source: source)
+            }
             return
         }
         guard !isActive else { return }
+        // 控制器只在层拿到格式描述之后才自建（修复轮 20）：
+        // 抢先在无格式的层上建控制器，是 possible 恒假
+        // 的头号嫌疑——入窗瞬间层往往还没吃到第一帧
+        guard formatToken != nil else {
+            if !formatWaitLogged {
+                formatWaitLogged = true
+                DiaryStore.shared.add(
+                    "软件内核小窗：采样层尚无格式描述，控制器"
+                        + "延后自建（层 \(ObjectIdentifier(source.layer))）"
+                )
+            }
+            return
+        }
         buildController(source: source)
+    }
+
+    /// 层当前格式描述的尺寸标记：无格式描述为 nil
+    private static func formatToken(
+        of layer: AVSampleBufferDisplayLayer
+    ) -> String? {
+        guard let description = layer.formatDescription else {
+            return nil
+        }
+        let dimensions =
+            CMVideoFormatDescriptionGetDimensions(description)
+        return "\(dimensions.width)x\(dimensions.height)"
     }
 
     /// 采样层健康埋点 + failed 自愈（修复轮 18）：每次
@@ -246,8 +292,23 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         } else {
             frameState = "尚无解码帧"
         }
+        // 控制器绑层与本行层同行对照（修复轮 20）：下个
+        // 回合一眼看出控制器绑的是不是正在出画面的层
+        let boundLayer = controller?.contentSource?
+            .sampleBufferDisplayLayer
+        let boundText: String
+        if let boundLayer {
+            boundText = boundLayer === source.layer
+                ? "控制器绑层 同层"
+                : "控制器绑层 \(ObjectIdentifier(boundLayer))（与本行层不同）"
+        } else {
+            boundText = "控制器 未建"
+        }
         let line = "层 \(layerID) · 状态 \(source.layer.status.rawValue)"
+            + " · readyForDisplay \(source.layer.isReadyForDisplay)"
+            + " · 格式 \(Self.formatToken(of: source.layer) ?? "无")"
             + " · possible \(isPossible) · \(frameState)"
+            + " · \(boundText)"
         guard line != lastHealthLine else { return }
         lastHealthLine = line
         DiaryStore.shared.add("软件内核小窗采样层：\(line)")
@@ -257,6 +318,8 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         source: (layer: AVSampleBufferDisplayLayer, player: KSMEPlayer)
     ) {
         teardownController()
+        builtFormatToken = Self.formatToken(of: source.layer)
+        formatWaitLogged = false
         playbackProxy.player = source.player
         let contentSource = AVPictureInPictureController.ContentSource(
             sampleBufferDisplayLayer: source.layer,
@@ -294,8 +357,18 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
                 + " possible=\(isPossible)"
                 + " 绑定层 \(ObjectIdentifier(source.layer))"
                 + " 图层状态 \(source.layer.status.rawValue)"
+                + " 格式 \(builtFormatToken ?? "无")"
                 + " 时长 \(Int(source.player.duration)) 秒）"
         )
+        // 待启动补启兜底（修复轮 20）：新控制器开局
+        // possible 即为真时，KVO 的「变化」回调不会再
+        // 触发（值与桥内 isPossible 相同被去重），待启动
+        // 登记会卡到 6 秒看门狗——这里主动汇一次消费
+        if isPossible {
+            DispatchQueue.main.async { [weak self] in
+                self?.startPendingIfNeeded()
+            }
+        }
     }
 
     private func teardownController() {
@@ -304,6 +377,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         possibleObservation = nil
         controller?.delegate = nil
         controller = nil
+        builtFormatToken = nil
     }
 
     /// 把自动启动标志以本 App 设置为准刷到当前控制器

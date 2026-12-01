@@ -95,9 +95,18 @@ struct HistoryView: View {
         return .earlier
     }
 
+    /// 筛选来源只列当前实际存在的来源（修复轮 20，
+    /// 条目 1）：旧版按历史记录里出现过的源生成 chip，
+    /// 模块已卸载的源也照样挂在行里（用户 21:17 定
+    /// 「全部来源里面，源不存在了就不显示」）。现按
+    /// 已装模块过滤；选中的筛选源消失时回落「全部
+    /// 来源」（见 stationContent 的 onChange）
     private var sourceOptions: [String] {
+        let installed = Set(moduleStore.modules.map(\.id))
         var seen: [String] = []
-        for entry in historyStore.entries where !seen.contains(entry.source) {
+        for entry in historyStore.entries
+        where !seen.contains(entry.source)
+            && installed.contains(entry.source) {
             seen.append(entry.source)
         }
         return seen
@@ -128,6 +137,14 @@ struct HistoryView: View {
         }
         // 筛选切换补过渡动画（修复轮 15，F3）
         .animation(.easeInOut(duration: 0.2), value: sourceFilter)
+        // 选中源消失回落（修复轮 20，条目 1）：当前筛选
+        // 源被卸载后 sourceOptions 不再包含它，自动回
+        // 「全部来源」，不留一个筛不出任何东西的死筛选
+        .onChange(of: sourceOptions) { _, options in
+            if !sourceFilter.isEmpty, !options.contains(sourceFilter) {
+                sourceFilter = ""
+            }
+        }
         .onAppear {
             // 历史封面预取（修复轮 15，F4）
             CoverImageCache.prefetch(
@@ -161,15 +178,32 @@ struct HistoryView: View {
         .padding(.horizontal)
     }
 
+    /// 首 chip 的锚定 id（修复轮 20，条目 2）
+    private static let allSourcesChipID = "history-all-sources"
+
     private var sourceChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                sourceChip(title: "全部来源", value: "")
-                ForEach(sourceOptions, id: \.self) { sourceId in
-                    sourceChip(title: sourceName(sourceId), value: sourceId)
+        // 左缘裁切修复（修复轮 20，条目 2）：真机图量得
+        // chip 行整体左移 ≈43pt——首 chip「全部来源」被
+        // 切掉「全」字（恰为首 chip 宽之半），而同页搜
+        // 索框、网格左缘都在 16pt 正常，偏移只发生在
+        // 横向 ScrollView 内部（内容初始偏移）。修法：
+        // 横向边距改走 contentMargins（滚动内容口径），
+        // 并用 ScrollViewReader 在出现时把首 chip 锚定
+        // 左缘，初始偏移确定性归零
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    sourceChip(title: "全部来源", value: "")
+                        .id(Self.allSourcesChipID)
+                    ForEach(sourceOptions, id: \.self) { sourceId in
+                        sourceChip(title: sourceName(sourceId), value: sourceId)
+                    }
                 }
             }
-            .padding(.horizontal)
+            .contentMargins(.horizontal, 16, for: .scrollContent)
+            .onAppear {
+                proxy.scrollTo(Self.allSourcesChipID, anchor: .leading)
+            }
         }
     }
 

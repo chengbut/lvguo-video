@@ -20,6 +20,17 @@ struct ModuleManifest: Equatable {
     var entryName: String = ""
     var baseUrl: String = ""
     var mediaAuthPaths: [String] = []
+    /// 登录入口命令（修复轮 20 条目 8，可选，缺失/空串即无
+    /// 入口）：非空表示模块在资源页声明了一个登录入口，
+    /// 值是点按时经既有 account(command, payload) 通道交
+    /// 给模块的命令名。登录页与登录流程归模块自身，宿主
+    /// 只预留入口——不提供第三方账号凭据输入框、不收集
+    /// 不存储任何第三方账号密码或令牌
+    var loginEntry: String = ""
+
+    /// 是否声明了登录入口（资源页模块卡片据此决定是否
+    /// 显示「模块登录」按钮）
+    var hasLoginEntry: Bool { !loginEntry.isEmpty }
 
     static let apiVersion = 1
     static let knownCapabilities: Set<String> = [
@@ -64,6 +75,7 @@ struct ModuleManifest: Equatable {
         manifest.entryName = JSON.dictString(dict["entryName"])
         manifest.baseUrl = JSON.dictString(dict["baseUrl"])
         manifest.mediaAuthPaths = JSON.dictStringArray(dict["mediaAuthPaths"])
+        manifest.loginEntry = JSON.dictString(dict["loginEntry"])
         try manifest.validate()
         return manifest
     }

@@ -153,7 +153,14 @@ struct HomeView: View {
     /// 顶到右侧单独一行），在全屏画面上散落三个高度、
     /// 压住人物额头（2.0.2 真机图 B），本轮合并
     private var floatingHeader: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        // 改小改透（修复轮 20，条目 4）：2.0.3 真机图 1
+        // 里容器整块盖住人物脸——行间距 8→6、纵向内边距
+        // 10→6、悬浮按钮 36→32（见 stationHeaderActions），
+        // 容器玻璃由 .regular 换 .clear（专为压媒体设计
+        // 的高透变体），内部分段/切换钮保留各自玻璃保
+        // 证可读。单行放不下（分段 + 切换 + 搜索实测超
+        // 屏宽），两行保留但总高压缩约 14pt
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text("首页")
                     .font(.headline.weight(.bold))
@@ -169,8 +176,8 @@ struct HomeView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24))
+        .padding(.vertical, 6)
+        .glassEffect(.clear, in: RoundedRectangle(cornerRadius: 24))
         .padding(.horizontal, 16)
         .padding(.top, 4)
     }
@@ -190,7 +197,7 @@ struct HomeView: View {
                     if floating {
                         Image(systemName: blurState.mode == "off"
                             ? "eye.slash" : "eye")
-                            .frame(width: 36, height: 36)
+                            .frame(width: 32, height: 32)
                             .contentShape(Rectangle())
                     } else {
                         Image(systemName: blurState.mode == "off"
@@ -206,7 +213,7 @@ struct HomeView: View {
             } label: {
                 if floating {
                     Image(systemName: "magnifyingglass")
-                        .frame(width: 36, height: 36)
+                        .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 } else {
                     Image(systemName: "magnifyingglass")

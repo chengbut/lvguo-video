@@ -164,6 +164,16 @@ struct ModuleProvider {
         try await pool.call("account", arguments: [command, payload ?? NSNull()])
     }
 
+    /// 模块登录入口（修复轮 20 条目 8）：把清单 loginEntry
+    /// 声明的命令经既有 account 通道交给模块自己的登录
+    /// 流程，宿主只唤起、不参与。返回值由调用方按通用
+    /// 约定解读：字典带 url → 模块自有登录页；带 message
+    /// → 展示文案；其余 → 视为流程已唤起。宿主不提供凭
+    /// 据输入、不收集不存储任何账号信息
+    func login() async throws -> Any? {
+        try await account(command: manifest.loginEntry, payload: nil)
+    }
+
     /// 模块是否声明弹幕能力（manifest capabilities 含 danmaku，
     /// 与 Go module_capabilities 的 DanmakuProvider 判定一致）
     var supportsDanmaku: Bool {

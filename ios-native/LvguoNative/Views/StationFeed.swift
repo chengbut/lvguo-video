@@ -398,7 +398,8 @@ struct StationFeedView: View {
                             provider: provider,
                             isActive: item.id == activeId,
                             detailCache: detailCache,
-                            gate: gate
+                            gate: gate,
+                            cellSize: proxy.size
                         )
                         .frame(
                             width: proxy.size.width,
@@ -491,6 +492,13 @@ private struct FeedCellView: View {
     let isActive: Bool
     let detailCache: FeedDetailCache
     @ObservedObject var gate: FeedPlaybackGate
+    /// 条目实测尺寸（修复轮 20）：由外层 GeometryReader
+    /// 传入，条目内封面 / 双内核表面 / 信息层一律按它
+    /// 钉死——旧版各层吃 ZStack 协商尺寸，播放表面的
+    /// fitting 尺寸（视频 1080 宽 → ≈540）把整个条目
+    /// 撑宽，信息层按撑大后的宽度排版、居中后剧名与
+    /// 简介左右出界（2.0.3 图 1，与播放页轮 19 同源）
+    let cellSize: CGSize
 
     @EnvironmentObject private var historyStore: HistoryStore
     @EnvironmentObject private var settings: SettingsStore
@@ -520,13 +528,14 @@ private struct FeedCellView: View {
     init(
         item: DramaItem, provider: ModuleProvider,
         isActive: Bool, detailCache: FeedDetailCache,
-        gate: FeedPlaybackGate
+        gate: FeedPlaybackGate, cellSize: CGSize
     ) {
         self.item = item
         self.provider = provider
         self.isActive = isActive
         self.detailCache = detailCache
         _gate = ObservedObject(wrappedValue: gate)
+        self.cellSize = cellSize
         _drama = State(initialValue: item)
     }
 
@@ -567,7 +576,9 @@ private struct FeedCellView: View {
                 CoverImageView(
                     url: URL(string: item.coverURL), maxPixelSize: 720
                 )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // 封面按条目尺寸钉死（修复轮 20）：不再用
+                // maxWidth/.infinity 吃协商尺寸
+                .frame(width: cellSize.width, height: cellSize.height)
                 .clipped()
                 .coverBlur(source: provider.manifest.id, explore: true)
             }
@@ -584,6 +595,10 @@ private struct FeedCellView: View {
                         muted: engine.player.isMuted,
                         pipBridge: softwarePipBridge
                     )
+                    // 表面按条目尺寸钉死（修复轮 20）：这是
+                    // 条目协商宽膨胀的源头——不钉死时条目被
+                    // 撑到 ≈540 宽，信息层跟着出界
+                    .frame(width: cellSize.width, height: cellSize.height)
                 } else {
                     PlayerLayerView(
                         player: engine.player,
@@ -591,6 +606,7 @@ private struct FeedCellView: View {
                         videoSize: engine.presentationSize,
                         pipBridge: pipBridge
                     )
+                    .frame(width: cellSize.width, height: cellSize.height)
                 }
             }
             // 底部信息层（不吃手势，点按整条进全屏）；
@@ -660,8 +676,14 @@ private struct FeedCellView: View {
                 .foregroundStyle(.white.opacity(0.6))
                 .padding(.top, 2)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            // 宽度钉死条目宽、横向内边距收进宽度内（修复
+            // 轮 20）：旧版 frame(maxWidth:.infinity) 吃了
+            // 被表面撑大的协商宽、padding 还加在 frame
+            // 外侧，文字按 ≈540 宽排版后居中裁切——剧名
+            // 只剩末字、简介两行左右出界（2.0.3 图 1 量
+            // 图：简介每行实排 42 字以上，屏内应为 30 字）
             .padding(.horizontal, 16)
+            .frame(width: cellSize.width, alignment: .leading)
             .padding(.bottom, feedBottomInset)
             .allowsHitTesting(false)
             if openingFull {
