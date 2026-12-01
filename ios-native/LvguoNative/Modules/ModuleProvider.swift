@@ -9,8 +9,14 @@ struct ModuleProvider {
     var manifest: ModuleManifest { pool.manifest }
 
     /// categories(force) → 分类数组或 {items, incomplete}（Go parseModuleCategories）
-    func categories(force: Bool = false) async throws -> [CatalogCategory] {
-        let result = try await pool.call("categories", arguments: [force])
+    /// timeout（修复轮 17）：首页冷启动路径传短超时，
+    /// 其余调用方不传、走池的全局 60 秒守门
+    func categories(
+        force: Bool = false, timeout: TimeInterval? = nil
+    ) async throws -> [CatalogCategory] {
+        let result = try await pool.call(
+            "categories", arguments: [force], timeout: timeout
+        )
         return CatalogCategory.parseList(result)
             .filter { !$0.id.isEmpty }
             .map { category in
@@ -22,9 +28,12 @@ struct ModuleProvider {
     }
 
     /// catalogPage(page, category) → {items, hasMore, warning}（Go moduleCatalogPage）
-    func catalogPage(page: Int, category: String) async throws -> DramaPage {
+    /// timeout（修复轮 17）：同 categories，首页路径专用
+    func catalogPage(
+        page: Int, category: String, timeout: TimeInterval? = nil
+    ) async throws -> DramaPage {
         let result = try await pool.call(
-            "catalogPage", arguments: [page, category]
+            "catalogPage", arguments: [page, category], timeout: timeout
         )
         return DramaPage.parse(result, fallbackSource: manifest.id)
     }

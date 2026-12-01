@@ -115,8 +115,14 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
 
     /// 手动启动但当前不可用（修复轮 16）：资源代理的
     /// 自定义 scheme 条目小窗恒不可用，先让引擎换直连
-    /// 条目，possible 翻真后自动补启动；3 秒仍不可用
-    /// 则按手动失败给页面 toast，绝不静默无反应
+    /// 条目，possible 翻真后自动补启动；仍不可用则按
+    /// 手动失败给页面 toast，绝不静默无反应。等待看门
+    /// 狗 3 秒 → 6 秒（修复轮 17）：慢 CDN 上直连条目
+    /// 3 秒内没就绪/possible 没翻真时，旧版会把
+    /// pendingStart 清掉，之后条目就绪也不再补启、用户
+    /// 必须再点一次（诊断报告 §1.3 次级缺陷）；条目
+    /// 就绪回调（pipDirectAssetReady）与 possible 的
+    /// KVO 两路都会汇到 startPendingIfNeeded 补启
     func startWithAssetPreparation() {
         if isPossible {
             start(manual: true)
@@ -135,12 +141,12 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
             guard let self, self.pendingStart, !self.isActive
             else { return }
             self.pendingStart = false
-            DiaryStore.shared.add("系统内核小窗：换直连后 3 秒仍不可用")
+            DiaryStore.shared.add("系统内核小窗：换直连后 6 秒仍不可用")
             self.onFailed?("小窗暂不可用")
         }
         pendingWatchdog = watchdog
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + 3, execute: watchdog)
+            deadline: .now() + 6, execute: watchdog)
     }
 
     /// 引擎侧直连条目已就绪（修复轮 16）：possible
@@ -987,20 +993,24 @@ struct PlayerPage: View {
     /// （真机「控件一闪而过、菜单点不到」的主因）
     @State private var controlsMenuOpen = false
     @State private var menuFlagWork: DispatchWorkItem?
-    /// 点按序列记账（修复轮 16）：单击改即时 toggle
-    /// （去掉 0.3 秒延迟——延迟让第一下点按毫无反馈、
-    /// 用户连点第二下，第二下的排队 toggle 在控件出现
-    /// 后随即把它关掉，真机「点出来就没、返回点不到」
-    /// 的时序根因）；双击的第二拍靠时间窗识别：与上
-    /// 一拍间隔 < 0.4 秒视为同一序列，第二拍不 toggle、
-    /// 只把显隐恢复到序列开始前，双击动作本身照常执行
-    @State private var lastTapAt: Date?
+    /// 点按序列记账（修复轮 16 立、修复轮 17 改）：单击
+    /// 即时 toggle；双击的显隐恢复改由识别器确认后在
+    /// handleDoubleTap 开头执行。轮 16 曾在单击回调里
+    /// 凭 0.4 秒时间窗猜「双击第二拍」并恢复序列开始
+    /// 前的快照——唤出控件后 0.4 秒内的跟随点按（去点
+    /// 返回/小窗、没精确落在按钮上）被误判成第二拍，
+    /// 控件瞬间被恢复成隐藏、且这条路径绕过全部隐藏
+    /// 守门（2.0.0 真机「一闪而过」定案，见
+    /// pip-controls-diagnosis-2.0.0.md §3.2），轮 17
+    /// 删除该机制：单击不再做任何序列猜测
     /// 最近一次双击处理时刻：双击先行处理时，其第二拍
     /// 的单击回调（与双击同为 simultaneous，顺序不定）
     /// 凭它跳过 toggle
     @State private var lastDoubleTapAt: Date?
-    /// 本轮点按序列开始前的控件显隐（双击后恢复用）
-    @State private var controlsVisibleBeforeTapSequence = true
+    /// 双击第一拍的单击 toggle 前的控件显隐：识别器
+    /// 确认双击后，handleDoubleTap 开头凭它撤销第一拍
+    /// 的 toggle（修复轮 17）
+    @State private var controlsVisibleBeforeDoubleTap = true
 
     private func noteControlsInteraction() {
         lastControlsInteraction = Date()
@@ -1013,6 +1023,22 @@ struct PlayerPage: View {
         controlsMenuOpen = false
         noteControlsInteraction()
         scheduleControlsHide()
+    }
+
+    /// 隐藏控件的统一出口（修复轮 17）：最小驻留守门
+    /// ——距最近一次 showControls 不足 1 秒的隐藏一律
+    /// 忽略（只记交互时刻），兜住未来任何新路径的同类
+    /// 误杀（诊断报告 §3.2 修法 3）。自动隐藏计时走
+    /// scheduleControlsHide 自己的 5 秒复查、不经这里；
+    /// 锁定走 setLocked 的直接置位、也不经这里
+    private func hideControls() {
+        guard Date().timeIntervalSince(controlsShownAt) >= 1 else {
+            noteControlsInteraction()
+            return
+        }
+        controlsVisible = false
+        hideWork?.cancel()
+        noteControlsInteraction()
     }
 
     /// 控件自动隐藏（修复轮 11 第 3 项立 3 秒、修复轮 12
@@ -1147,35 +1173,24 @@ struct PlayerPage: View {
             )
     }
 
-    /// 单击 toggle（修复轮 16 改即时）：旧版延迟 0.3 秒
-    /// 等双击判定——第一下点按毫无反馈，用户连点第二
-    /// 下时，第一下的 toggle 刚把控件点出来，第二下的
-    /// 排队 toggle 随即又把它关掉（真机「点出来就没」）；
-    /// 瞄准返回的那一下也常落在控件还没进视图树的窗口
-    /// 里、被手势层当成又一次 toggle 吃掉（「返回点
-    /// 不到」）。现单击立即 toggle；双击的第二拍靠与
-    /// 上一拍的时间窗识别（< 0.4 秒）：不 toggle，只把
-    /// 显隐恢复到本轮序列开始前——无论单击与双击回调
-    /// 谁先到，结果都收敛到「双击不改变显隐」
+    /// 单击 toggle（修复轮 16 改即时、修复轮 17 去序列
+    /// 猜测）：单击立即 toggle，不再凭时间窗猜「这是不
+    /// 是双击的第二拍」——轮 16 的猜测路径会把唤出控件
+    /// 后 0.4 秒内的跟随点按误判成双击第二拍、瞬间把
+    /// 控件恢复成隐藏（诊断报告 §3.2 定案）。双击是否
+    /// 成立只认识别器：确认后由 handleDoubleTap 开头
+    /// 撤销第一拍的 toggle。toggle 前先记下当前显隐，
+    /// 供那次撤销使用；隐藏走 hideControls 的 1 秒
+    /// 最小驻留守门
     private func handleSingleTap() {
         let now = Date()
         // 双击已先行处理：本拍是它的第二拍，跳过
+        // （修复轮 17：跳过窗口由 0.4 秒收紧到 0.25 秒）
         if let lastDoubleTapAt,
-           now.timeIntervalSince(lastDoubleTapAt) < 0.4 {
+           now.timeIntervalSince(lastDoubleTapAt) < 0.25 {
             return
         }
-        // 双击的第二拍先到（双击回调还没来）：撤销
-        // 第一拍的 toggle，恢复序列开始前的显隐，并
-        // 记下序列已消费，等双击回调做它自己的动作
-        if let previousTapAt = lastTapAt,
-           now.timeIntervalSince(previousTapAt) < 0.4 {
-            lastTapAt = nil
-            lastDoubleTapAt = now
-            restoreControlsVisibilityAfterDoubleTap()
-            return
-        }
-        lastTapAt = now
-        controlsVisibleBeforeTapSequence = controlsVisible
+        controlsVisibleBeforeDoubleTap = controlsVisible
         if locked {
             lockPeek.toggle()
             if lockPeek { showHint("已锁定，点击锁图标解锁") }
@@ -1183,36 +1198,28 @@ struct PlayerPage: View {
         }
         controlsMenuOpen = false
         if controlsVisible {
-            controlsVisible = false
-            hideWork?.cancel()
-            noteControlsInteraction()
+            hideControls()
         } else {
             showControls()
         }
     }
 
-    /// 双击后把控件显隐恢复到本轮点按序列开始前
-    /// （修复轮 16）：双击（快进/快退/播停）不改变
-    /// 显隐——第一拍单击已经 toggle 过一次，这里拨
-    /// 回去；恢复为显形时走 showControls 重新计时
-    private func restoreControlsVisibilityAfterDoubleTap() {
-        if controlsVisibleBeforeTapSequence {
+    private func handleDoubleTap(at location: CGPoint) {
+        // 显隐恢复（修复轮 17）：双击已被识别器确认，
+        // 第一拍单击的 toggle 在这里撤销——恢复到双击
+        // 前的显隐。恢复为显形走 showControls 重新计时；
+        // 恢复为隐藏直接置位（这是用户明确完成的双击
+        // 动作，不受 hideControls 的 1 秒驻留守门拦截，
+        // 守门只防误判路径）。中央双击的播/停分支末尾
+        // 仍会 showControls，与旧行为一致
+        lastDoubleTapAt = Date()
+        if controlsVisibleBeforeDoubleTap {
             if !controlsVisible { showControls() }
         } else if controlsVisible {
             controlsVisible = false
             hideWork?.cancel()
             noteControlsInteraction()
         }
-    }
-
-    private func handleDoubleTap(at location: CGPoint) {
-        // 序列消费记账（修复轮 16）：标记双击已处理，
-        // 并把显隐恢复到序列开始前（与单击第二拍那条
-        // 路径幂等，两边谁先到都收敛）；中央双击的
-        // 播/停分支末尾仍会 showControls，与旧行为一致
-        lastDoubleTapAt = Date()
-        lastTapAt = nil
-        restoreControlsVisibilityAfterDoubleTap()
         guard !locked else { return }
         let width = UIScreen.main.bounds.width
         if settings.doubleTapSeek, location.x < width / 4 || location.x > width * 3 / 4 {
@@ -1609,9 +1616,14 @@ struct PlayerPage: View {
                 engine.pause()
                 dismiss()
             } label: {
+                // 命中域 44×44（修复轮 17）：旧版只有
+                // 图标 + 10pt 内边距，瞄按钮差几像素就
+                // 落进手势层被当作点按显隐（诊断报告
+                // §3.1(d) 的放大器）
                 Image(systemName: "chevron.left")
                     .font(.headline)
-                    .padding(10)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.glass)
             Text(displayTitle)
@@ -1639,9 +1651,11 @@ struct PlayerPage: View {
             Button {
                 startPiP()
             } label: {
+                // 命中域 44×44（修复轮 17，同返回钮）
                 Image(systemName: "pip.enter")
                     .font(.headline)
-                    .padding(10)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.glass)
             .opacity(pipPossibleNow ? 1 : 0.45)
@@ -1649,9 +1663,11 @@ struct PlayerPage: View {
                 showSettings = true
                 showControls()
             } label: {
+                // 命中域 44×44（修复轮 17，同返回钮）
                 Image(systemName: "gearshape")
                     .font(.headline)
-                    .padding(10)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.glass)
         }
@@ -1782,12 +1798,14 @@ struct PlayerPage: View {
             }
             Spacer()
             sleepMenu
-            // 小窗按钮常显（修复轮 13，同顶栏）
+            // 小窗按钮常显（修复轮 13，同顶栏）；
+            // 命中域放大到 44×44（修复轮 17）
             Button {
                 startPiP()
             } label: {
                 Image(systemName: "pip.enter")
-                    .frame(width: 40, height: 44)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .opacity(pipPossibleNow ? 1 : 0.45)
         }
@@ -1975,12 +1993,14 @@ struct PlayerPage: View {
                 }
             }
             sleepMenu
-            // 小窗按钮常显（修复轮 13，同顶栏）
+            // 小窗按钮常显（修复轮 13，同顶栏）；
+            // 命中域宽度放大到 44（修复轮 17）
             Button {
                 startPiP()
             } label: {
                 Image(systemName: "pip.enter")
-                    .frame(width: 40, height: 48)
+                    .frame(width: 44, height: 48)
+                    .contentShape(Rectangle())
             }
             .opacity(pipPossibleNow ? 1 : 0.45)
         }

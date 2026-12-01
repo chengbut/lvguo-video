@@ -1977,7 +1977,12 @@ final class PlaybackEngine: ObservableObject {
     /// 后小窗才成为可能：自动画中画开启时在首个条目就绪
     /// 后静默切换一次；手动点小窗时按需切换、就绪后由
     /// 播放页接着启动。切换失败（直连打不开）回代理条目
-    /// 继续播，小窗让位给播放（pipSwapFellBack 后不再重试）
+    /// 继续播，小窗让位给播放。修复轮 17：回退后自动
+    /// 不再重试（防起播后反复换条目），但下一次用户
+    /// 手动点小窗时清掉回退标记、允许再试一次——签名
+    /// 地址逐集掷骰子，上次打不开不代表这次打不开，
+    /// 旧版「一次失败本链永久放弃」正是按钮永久发暗
+    /// 的成因（诊断报告 §1.3）
     var pipAutoEnabled = false
     private var pipDirectSwapDone = false
     private(set) var pipSwapFellBack = false
@@ -2748,8 +2753,9 @@ final class PlaybackEngine: ObservableObject {
                     )
                     // 小窗直连条目打开失败（修复轮 16）：
                     // 回资源代理条目继续播，小窗让位给
-                    // 播放；本链不再重试切换（手动点小窗
-                    // 时桥走看门狗给「暂不可用」提示）
+                    // 播放；自动不再重试切换，下一次手动
+                    // 点小窗时清标记再试一次（修复轮 17，
+                    // 见 switchToDirectAssetForPiP）
                     if self.pipDirectSwapDone, !self.pipSwapFellBack,
                        let request = self.currentRequest,
                        request.url != nil, request.playlistText == nil {
@@ -2889,8 +2895,21 @@ final class PlaybackEngine: ObservableObject {
     }
 
     /// 手动点小窗时按需切换：直连条目就绪后经 completion
-    /// 通知播放页接着启动小窗；不需要切换时立即回调
+    /// 通知播放页接着启动小窗；不需要切换时立即回调。
+    /// 修复轮 17：此前切换失败回退过（pipSwapFellBack）
+    /// 时，本次手动请求先清回退与已切换标记，重新走
+    /// 一次切换——回退时已重装代理条目（currentLoadUsed
+    /// Proxy 已恢复为真），pipNeedsDirectAsset 随之重新
+    /// 成立；再失败仍会走 installItem 的回退分支重新
+    /// 置位，不会失控
     func switchToDirectAssetForPiP(completion: @escaping () -> Void) {
+        if pipSwapFellBack {
+            pipSwapFellBack = false
+            pipDirectSwapDone = false
+            DiaryStore.shared.add(
+                "路由：手动小窗重试，清直连切换回退标记后再试一次"
+            )
+        }
         // 切换已在进行中（多为自动画中画的静默切换）：
         // 直连条目还没就绪就把回调挂上，已就绪则直接回调
         if pipDirectSwapDone, !pipSwapFellBack,

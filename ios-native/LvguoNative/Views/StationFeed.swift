@@ -1,0 +1,767 @@
+import SwiftUI
+
+/// 站源页视图模式（修复轮 17）：推荐流（默认）/ 网格
+/// （原有实现）。切换状态不持久化，每次冷启动回推荐流
+enum StationViewMode {
+    case feed
+    case grid
+}
+
+// MARK: - 首页目录缓存（修复轮 17）
+
+/// 首页冷启动缓存：上次成功的首页载荷（分类 + 选中
+/// 分类 + 第一页条目）按模块 id 落盘。冷启动先渲染
+/// 缓存、后台刷新替换，模块慢/断网时首页不再整屏
+/// 转圈；无缓存时才走加载态。只存第一页——分页结果
+/// 不进缓存（冷启动看到的是最新第一页即可，后续页
+/// 由刷新与滚动重新拉取）
+enum HomeCatalogCache {
+    struct Payload {
+        var categories: [CatalogCategory]
+        var selectedCategory: String
+        var items: [DramaItem]
+        var hasMore: Bool
+    }
+
+    private static func fileURL(moduleId: String) -> URL {
+        let safe = moduleId.map { character -> Character in
+            character.isLetter || character.isNumber || character == "-"
+                ? character : "_"
+        }
+        return AppData.directory.appendingPathComponent(
+            "home-cache-\(String(safe)).json"
+        )
+    }
+
+    static func load(moduleId: String) -> Payload? {
+        guard let dict = AppData.readJSONDictionary(fileURL(moduleId: moduleId)),
+              let rawItems = dict["items"] as? [Any] else {
+            return nil
+        }
+        let items = rawItems.compactMap { entry -> DramaItem? in
+            guard let item = entry as? [String: Any] else { return nil }
+            return DramaItem(
+                id: JSON.dictString(item["id"]),
+                source: JSON.dictString(item["source"]),
+                sourceId: JSON.dictString(item["sourceId"]),
+                title: JSON.dictString(item["title"]),
+                desc: JSON.dictString(item["desc"]),
+                coverURL: JSON.dictString(item["coverURL"]),
+                totalEpisodes: JSON.dictInt(item["totalEpisodes"])
+            )
+        }
+        guard !items.isEmpty else { return nil }
+        let categories = (dict["categories"] as? [Any] ?? []).compactMap {
+            entry -> CatalogCategory? in
+            guard let category = entry as? [String: Any] else { return nil }
+            let id = JSON.dictString(category["id"])
+            guard !id.isEmpty else { return nil }
+            return CatalogCategory(
+                id: id, name: JSON.dictString(category["name"])
+            )
+        }
+        return Payload(
+            categories: categories,
+            selectedCategory: JSON.dictString(dict["selectedCategory"]),
+            items: items,
+            hasMore: JSON.dictBool(dict["hasMore"])
+        )
+    }
+
+    static func save(moduleId: String, payload: Payload) {
+        let dict: [String: Any] = [
+            "categories": payload.categories.map {
+                ["id": $0.id, "name": $0.name]
+            },
+            "selectedCategory": payload.selectedCategory,
+            "items": payload.items.map { item in
+                [
+                    "id": item.id,
+                    "source": item.source,
+                    "sourceId": item.sourceId,
+                    "title": item.title,
+                    "desc": item.desc,
+                    "coverURL": item.coverURL,
+                    "totalEpisodes": item.totalEpisodes,
+                ] as [String: Any]
+            },
+            "hasMore": payload.hasMore,
+            "savedAt": AppData.isoString(Date()),
+        ]
+        AppData.writeJSON(dict, to: fileURL(moduleId: moduleId))
+    }
+}
+
+// MARK: - 站源播放组装（推荐流与详情页同一套语义）
+
+/// 站源播放组装工厂（修复轮 17）：把详情页的会话组装
+/// （进度写历史、上下集/选集重新取址、取址失败原文透
+/// 出、弹幕任务注入、续播集/续播点计算、计划→请求）
+/// 抽成静态函数供推荐流复用，语义与 DramaDetailView
+/// 逐项一致；详情页自身的实现不动。播放链只经
+/// PlaybackEngine 与 ModuleProvider.resolveMedia，
+/// 没有第二套取流逻辑
+enum StationPlaybackFactory {
+    /// 详情结果与列表条目合并（detail 字段为空时回落
+    /// 列表值，与详情页 displayDrama 同规则）
+    static func mergedDrama(
+        detail: DramaItem, fallback: DramaItem
+    ) -> DramaItem {
+        var merged = detail
+        if merged.coverURL.isEmpty { merged.coverURL = fallback.coverURL }
+        if merged.title.isEmpty { merged.title = fallback.title }
+        if merged.totalEpisodes <= 0 {
+            merged.totalEpisodes = fallback.totalEpisodes
+        }
+        if merged.desc.isEmpty { merged.desc = fallback.desc }
+        if merged.sourceId.isEmpty { merged.sourceId = fallback.sourceId }
+        return merged
+    }
+
+    /// 续播目标集下标：按历史集号在最新选集里匹配；
+    /// 没有历史时从第一集开始（与详情页 resumeIndex 一致）
+    static func resumeIndex(
+        chapters: [ChapterItem], entry: StationHistoryEntry?
+    ) -> Int {
+        guard !chapters.isEmpty else { return 0 }
+        guard let entry else { return 0 }
+        let episodeNumber = Int(entry.episodeLabel) ?? entry.episodeIndex + 1
+        return HistoryResume.chapterIndex(
+            chapters: chapters, episodeNumber: episodeNumber,
+            finished: entry.finished
+        ) ?? 0
+    }
+
+    /// 续播起始秒数：只有「正是历史里那一集（按集号
+    /// 比对）且没看完」才带进度，其余从头（与详情页
+    /// play 的 _startAt 规则一致）
+    static func resumeStart(
+        chapters: [ChapterItem], index: Int,
+        entry: StationHistoryEntry?
+    ) -> Double {
+        guard chapters.indices.contains(index),
+              let entry, !entry.finished,
+              Int(chapters[index].episodeLabel) != nil,
+              Int(chapters[index].episodeLabel) == Int(entry.episodeLabel)
+        else { return 0 }
+        return entry.position
+    }
+
+    /// 播放计划 → 播放请求（与详情页 requestFromPlan 一致）
+    static func requestFromPlan(
+        _ plan: MediaPlan, provider: ModuleProvider,
+        title: String, start: Double
+    ) -> PlaybackRequest? {
+        guard plan.isPlayable else { return nil }
+        let variants = plan.variants.filter(\.isPlayable).map { variant in
+            PlaybackVariant(
+                quality: variant.quality,
+                url: URL(string: variant.url),
+                playlistText: variant.playlistText.isEmpty
+                    ? nil : variant.playlistText,
+                headers: variant.headers,
+                decryptionKeyHex: variant.decryptionKeyHex
+            )
+        }
+        return PlaybackRequest(
+            url: URL(string: plan.url),
+            playlistText: plan.playlistText.isEmpty ? nil : plan.playlistText,
+            headers: plan.headers,
+            title: title,
+            startPosition: start,
+            variants: variants,
+            quality: plan.quality,
+            sourceId: provider.manifest.id,
+            expectedDuration: Double(plan.durationMs) / 1000,
+            decryptionKeyHex: plan.decryptionKeyHex
+        )
+    }
+
+    /// 组装一次播放会话（与详情页 makeSession 一致）：
+    /// 进度回调写历史，上下集/选集 handler 自行推进
+    /// session.index 并重新取址，失败原文写进
+    /// session.lastError 供播放页透出
+    static func makeSession(
+        provider: ModuleProvider, drama: DramaItem,
+        chapters: [ChapterItem], startIndex: Int,
+        historyStore: HistoryStore, settings: SettingsStore
+    ) -> PlaybackSession {
+        let session = PlaybackSession()
+        session.index = startIndex
+        session.canPrevious = startIndex > 0
+        session.canNext = startIndex < chapters.count - 1
+        session.displayTitle = drama.title
+        session.episodeLabels = chapters.map(\.episodeLabel)
+        session.onProgress = { session, position, duration in
+            guard settings.recordHistory else { return }
+            var entry = StationHistoryEntry()
+            entry.dramaId = drama.id
+            entry.source = drama.source.isEmpty
+                ? provider.manifest.id : drama.source
+            entry.sourceId = drama.sourceId
+            entry.title = drama.title
+            entry.coverURL = drama.coverURL
+            entry.totalEpisodes = drama.totalEpisodes
+            entry.episodeIndex = session.index
+            entry.episodeLabel = chapters.indices.contains(session.index)
+                ? chapters[session.index].episodeLabel
+                : "\(session.index + 1)"
+            entry.position = position
+            entry.duration = duration
+            entry.updatedAt = Date()
+            historyStore.record(entry)
+        }
+        session.onNext = { session in
+            let next = session.index + 1
+            guard chapters.indices.contains(next) else { return nil }
+            session.index = next
+            session.canPrevious = true
+            session.canNext = next < chapters.count - 1
+            return await resolveRequest(
+                provider: provider, drama: drama, chapters: chapters,
+                index: next, startPosition: 0, session: session
+            )
+        }
+        session.onPrevious = { session in
+            let previous = session.index - 1
+            guard chapters.indices.contains(previous) else { return nil }
+            session.index = previous
+            session.canPrevious = previous > 0
+            session.canNext = true
+            return await resolveRequest(
+                provider: provider, drama: drama, chapters: chapters,
+                index: previous, startPosition: 0, session: session
+            )
+        }
+        session.onSelectEpisode = { session, index in
+            guard chapters.indices.contains(index) else { return nil }
+            session.index = index
+            session.canPrevious = index > 0
+            session.canNext = index < chapters.count - 1
+            return await resolveRequest(
+                provider: provider, drama: drama, chapters: chapters,
+                index: index, startPosition: 0, session: session
+            )
+        }
+        session.onRefresh = { session in
+            await resolveRequest(
+                provider: provider, drama: drama, chapters: chapters,
+                index: session.index, startPosition: 0, session: session
+            )
+        }
+        // 弹幕数据源：模块声明弹幕能力才注入（流内不
+        // 渲染弹幕，注入是给点开后的全屏页用的，与
+        // 详情页口径一致）
+        if provider.supportsDanmaku {
+            session.danmakuProvider = provider
+            session.danmakuTaskForEpisode = { index in
+                guard chapters.indices.contains(index) else { return nil }
+                return ModuleProvider.mediaTask(
+                    drama: drama, chapter: chapters[index],
+                    index: index, total: chapters.count
+                )
+            }
+        }
+        return session
+    }
+
+    /// 取址（与详情页 resolveRequest 一致）：失败把
+    /// 原始错误写进 session.lastError 并返回 nil
+    static func resolveRequest(
+        provider: ModuleProvider, drama: DramaItem,
+        chapters: [ChapterItem], index: Int,
+        startPosition: Double, session: PlaybackSession
+    ) async -> PlaybackRequest? {
+        guard chapters.indices.contains(index) else { return nil }
+        do {
+            let plan = try await provider.resolveMedia(
+                drama: drama,
+                chapter: chapters[index],
+                index: index,
+                total: chapters.count
+            )
+            guard let request = requestFromPlan(
+                plan,
+                provider: provider,
+                title: "\(drama.title) · \(chapters[index].episodeLabel)",
+                start: startPosition
+            ) else {
+                session.lastError = "模块没有返回可播放地址"
+                return nil
+            }
+            return request
+        } catch {
+            session.lastError = error.localizedDescription
+            return nil
+        }
+    }
+}
+
+/// 推荐流的详情缓存：按剧 id 缓存 detail 结果（合并
+/// 后的剧目 + 集数列表）。当前条激活时取详情定续播
+/// 集，下一条只预取详情进这里、不解析媒体（修复轮
+/// 17 规格）；失败不缓存，下次再试
+final class FeedDetailCache {
+    private var storage: [String: (drama: DramaItem, chapters: [ChapterItem])] = [:]
+
+    func detail(
+        for item: DramaItem, provider: ModuleProvider
+    ) async -> (drama: DramaItem, chapters: [ChapterItem])? {
+        if let cached = storage[item.id] { return cached }
+        do {
+            let result = try await provider.detail(sourceId: item.sourceId)
+            let value = (
+                drama: StationPlaybackFactory.mergedDrama(
+                    detail: result.drama, fallback: item
+                ),
+                chapters: result.chapters
+            )
+            storage[item.id] = value
+            return value
+        } catch {
+            return nil
+        }
+    }
+
+    /// 预取下一条详情（不解析媒体）
+    func prefetch(_ item: DramaItem, provider: ModuleProvider) {
+        guard storage[item.id] == nil else { return }
+        Task { _ = await detail(for: item, provider: provider) }
+    }
+}
+
+// MARK: - 红果式竖滑推荐流（修复轮 17）
+
+/// 站源推荐流：全屏条目上下滑动切换（分页吸附），
+/// 每条是一部剧，滑到即自动播放（有历史播历史集数/
+/// 进度，没有播第 1 集，有声播放），滑走暂停；点条目
+/// 进现有全屏 PlayerPage 并接续同一集/进度。数据 =
+/// 站源首页主推荐列表（网格同源同序、按 id 去重），
+/// 滚近尾部时按页续拉。播放面与全屏页同一套表面
+/// 视图（PlayerLayerView / SoftwarePlayerSurface）+
+/// 同一个 PlaybackEngine 类，内核路由/CENC/带头处理
+/// 全走现成逻辑；只解析当前条，下一条只预取详情
+struct StationFeedView: View {
+    let provider: ModuleProvider
+    let categoryId: String
+    let initialItems: [DramaItem]
+    let initialPage: Int
+    let initialHasMore: Bool
+
+    @State private var items: [DramaItem] = []
+    @State private var page = 1
+    @State private var hasMore = false
+    @State private var loadingMore = false
+    @State private var activeId: String?
+    @State private var detailCache = FeedDetailCache()
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            LazyVStack(spacing: 0) {
+                ForEach(items) { item in
+                    FeedCellView(
+                        item: item,
+                        provider: provider,
+                        isActive: item.id == activeId,
+                        detailCache: detailCache
+                    )
+                    .containerRelativeFrame([.horizontal, .vertical])
+                    .id(item.id)
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollTargetBehavior(.paging)
+        .scrollPosition(id: $activeId)
+        .background(Color.black)
+        .ignoresSafeArea(edges: [.horizontal])
+        .onAppear {
+            if items.isEmpty {
+                var seen = Set<String>()
+                items = initialItems.filter { seen.insert($0.id).inserted }
+                page = initialPage
+                hasMore = initialHasMore
+                activeId = items.first?.id
+                prefetchNextAndMaybeLoadMore()
+            }
+        }
+        .onChange(of: activeId) { _, _ in
+            prefetchNextAndMaybeLoadMore()
+        }
+    }
+
+    private var activeIndex: Int? {
+        guard let activeId else { return nil }
+        return items.firstIndex { $0.id == activeId }
+    }
+
+    /// 滑到新条目时：预取下一条详情（不解析媒体）；
+    /// 接近尾部（距尾 3 条）时续拉下一页并去重追加
+    private func prefetchNextAndMaybeLoadMore() {
+        guard let index = activeIndex else { return }
+        if items.indices.contains(index + 1) {
+            detailCache.prefetch(items[index + 1], provider: provider)
+        }
+        if hasMore, !loadingMore, index >= items.count - 3 {
+            loadingMore = true
+            Task {
+                defer { loadingMore = false }
+                do {
+                    let next = page + 1
+                    let result = try await provider.catalogPage(
+                        page: next, category: categoryId
+                    )
+                    var seen = Set(items.map(\.id))
+                    items.append(contentsOf: result.items.filter {
+                        seen.insert($0.id).inserted
+                    })
+                    page = next
+                    hasMore = result.hasMore
+                } catch {
+                    // 续拉失败保持现状，下次滑动再试
+                }
+            }
+        }
+    }
+}
+
+/// 推荐流的一条：封面打底（加载/失败/解析中占位），
+/// 激活时组装会话并经 PlaybackEngine 自动播放；底部
+/// 叠加剧名/集数标签/简介一行与全屏入口提示。流内
+/// 不显示弹幕、不显示控件层——点按整条进全屏页
+private struct FeedCellView: View {
+    let item: DramaItem
+    let provider: ModuleProvider
+    let isActive: Bool
+    let detailCache: FeedDetailCache
+
+    @EnvironmentObject private var historyStore: HistoryStore
+    @EnvironmentObject private var settings: SettingsStore
+
+    @StateObject private var engine = PlaybackEngine()
+    @StateObject private var pipBridge = PiPBridge()
+    @StateObject private var softwarePipBridge = SoftwarePiPBridge()
+
+    @State private var drama: DramaItem
+    @State private var chapters: [ChapterItem] = []
+    @State private var session: PlaybackSession?
+    @State private var started = false
+    @State private var resolving = false
+    @State private var failed = false
+    @State private var openingFull = false
+    @State private var showPlayer = false
+    @State private var fullRequest: PlaybackRequest?
+
+    init(
+        item: DramaItem, provider: ModuleProvider,
+        isActive: Bool, detailCache: FeedDetailCache
+    ) {
+        self.item = item
+        self.provider = provider
+        self.isActive = isActive
+        self.detailCache = detailCache
+        _drama = State(initialValue: item)
+    }
+
+    /// 画面填充：竖屏内容裁切铺满（红果式全屏观感），
+    /// 横屏内容等比适配不裁切；尺寸未知前按竖屏处理
+    private var feedFit: VideoFitMode {
+        let size = engine.activeKernel == .software
+            ? engine.softwarePresentationSize
+            : engine.presentationSize
+        guard size.width > 0, size.height > 0 else { return .crop }
+        return size.height >= size.width ? .crop : .auto
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black
+            // 封面打底：解析中/失败时就是占位画面
+            if !item.coverURL.isEmpty {
+                CoverImageView(
+                    url: URL(string: item.coverURL), maxPixelSize: 720
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                .coverBlur(source: provider.manifest.id, explore: true)
+            }
+            // 播放面：与全屏页同一套表面视图（系统内核
+            // PlayerLayerView / 软件内核 SoftwarePlayer
+            // Surface），按引擎活动内核切换
+            if started {
+                if engine.activeKernel == .software,
+                   let softwareRequest = engine.softwareRequest {
+                    SoftwarePlayerSurface(
+                        request: softwareRequest,
+                        engine: engine,
+                        fit: feedFit,
+                        muted: engine.player.isMuted,
+                        pipBridge: softwarePipBridge
+                    )
+                } else {
+                    PlayerLayerView(
+                        player: engine.player,
+                        fit: feedFit,
+                        videoSize: engine.presentationSize,
+                        pipBridge: pipBridge
+                    )
+                }
+            }
+            // 底部信息层（不吃手势，点按整条进全屏）
+            VStack {
+                Spacer()
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.65)],
+                    startPoint: .top, endPoint: .bottom
+                )
+                .frame(height: 190)
+            }
+            .allowsHitTesting(false)
+            VStack(alignment: .leading, spacing: 6) {
+                Spacer()
+                Text(drama.title)
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                HStack(spacing: 8) {
+                    if let label = currentEpisodeLabel {
+                        Text("第 \(label) 集")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.white.opacity(0.22), in: Capsule())
+                    } else if drama.totalEpisodes > 0 {
+                        Text("共 \(drama.totalEpisodes) 集")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.white.opacity(0.22), in: Capsule())
+                    }
+                    if resolving {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                            Text("正在打开…")
+                                .font(.caption)
+                        }
+                        .foregroundStyle(.white.opacity(0.85))
+                    } else if failed {
+                        Text("打开失败，点按重试")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                if !drama.desc.isEmpty {
+                    Text(drama.desc)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption2)
+                    Text("点击全屏观看")
+                        .font(.caption2)
+                }
+                .foregroundStyle(.white.opacity(0.6))
+                .padding(.top, 2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 18)
+            .allowsHitTesting(false)
+            if openingFull {
+                ProgressView()
+                    .tint(.white)
+                    .padding(14)
+                    .background(.black.opacity(0.45), in: Circle())
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { handleTap() }
+        .onAppear {
+            if isActive { Task { await activateIfNeeded() } }
+        }
+        .onChange(of: isActive) { _, active in
+            if active {
+                Task { await activateIfNeeded() }
+            } else {
+                // 滑走暂停（规格）：引擎与条目保留，滑回
+                // 来直接续放，不重新解析
+                engine.pause()
+            }
+        }
+        .onDisappear {
+            // 条目被 LazyVStack 回收：与全屏页退出同口径
+            // 显式关停引擎（小窗在流内未启用，桥不活跃）。
+            // 全屏盖打开期间不关停——盖关回来还要续放
+            if !showPlayer {
+                engine.shutdown()
+            }
+        }
+        .fullScreenCover(isPresented: $showPlayer) {
+            if let fullRequest, let session {
+                PlayerPage(request: fullRequest, session: session)
+            }
+        }
+        .onChange(of: showPlayer) { _, shown in
+            // 从全屏返回：按历史对齐集数/进度后续放
+            if !shown, isActive {
+                Task { await activateIfNeeded() }
+            }
+        }
+    }
+
+    private var currentEpisodeLabel: String? {
+        guard let session,
+              chapters.indices.contains(session.index) else { return nil }
+        return chapters[session.index].episodeLabel
+    }
+
+    private func handleTap() {
+        if failed {
+            started = false
+            Task { await activateIfNeeded() }
+            return
+        }
+        guard started, session != nil, !openingFull else { return }
+        openFullScreen()
+    }
+
+    /// 激活：首次组装会话并解析当前集（只解析当前条）；
+    /// 再次激活（滑回/全屏返回）不重新解析，按历史
+    /// 对齐集数与进度后续放
+    private func activateIfNeeded() async {
+        if started {
+            syncFromHistory()
+            if engine.phase != .failed { engine.play() }
+            return
+        }
+        started = true
+        failed = false
+        resolving = true
+        defer { resolving = false }
+        PlaybackEngine.configureAudioSession()
+        guard let detail = await detailCache.detail(
+            for: item, provider: provider
+        ), !detail.chapters.isEmpty else {
+            failed = true
+            started = false
+            return
+        }
+        drama = detail.drama
+        chapters = detail.chapters
+        let entry = historyStore.entry(forDramaId: drama.id)
+        let index = StationPlaybackFactory.resumeIndex(
+            chapters: chapters, entry: entry
+        )
+        let start = StationPlaybackFactory.resumeStart(
+            chapters: chapters, index: index, entry: entry
+        )
+        let newSession = StationPlaybackFactory.makeSession(
+            provider: provider, drama: drama, chapters: chapters,
+            startIndex: index, historyStore: historyStore,
+            settings: settings
+        )
+        session = newSession
+        wireEngine(session: newSession)
+        guard let request = await StationPlaybackFactory.resolveRequest(
+            provider: provider, drama: drama, chapters: chapters,
+            index: index, startPosition: start, session: newSession
+        ) else {
+            failed = true
+            started = false
+            return
+        }
+        engine.load(effectiveRequest(request), autoplay: true)
+    }
+
+    /// 引擎接线（与全屏页同语义的最小集）：进度写历史
+    /// （经会话）、播完/片尾自动连播下一集、失败恢复
+    /// 先重新取址。流内有声播放：不套全屏页的「默认
+    /// 静音」设置（推荐流规格为有声）
+    private func wireEngine(session: PlaybackSession) {
+        engine.playbackRate = Float(settings.speed)
+        engine.outroThreshold = settings.autoAdvance
+            ? Double(settings.skipOutroSeconds) : 0
+        engine.onProgress = { position, duration in
+            session.onProgress?(session, position, duration)
+        }
+        engine.onEnded = {
+            guard settings.autoAdvance else { return }
+            Task { await advanceEpisode(session: session) }
+        }
+        engine.onOutroReached = {
+            guard settings.autoAdvance else { return }
+            Task { await advanceEpisode(session: session) }
+        }
+        engine.onRecover = { _, _ in
+            await session.onRefresh?(session)
+        }
+    }
+
+    private func advanceEpisode(session: PlaybackSession) async {
+        guard let request = await session.onNext?(session) else { return }
+        engine.load(request, autoplay: true, isSwitch: true)
+    }
+
+    /// 跳过片头（与全屏页 effectiveRequest 一致）
+    private func effectiveRequest(_ base: PlaybackRequest) -> PlaybackRequest {
+        var result = base
+        let intro = Double(settings.skipIntroSeconds)
+        if intro > 0, result.startPosition < intro {
+            result.startPosition = intro
+        }
+        return result
+    }
+
+    /// 与历史对齐（全屏页播过之后）：集数变了走会话
+    /// 选集重开，集数没变只 seek 到历史进度
+    private func syncFromHistory() {
+        guard let session,
+              let entry = historyStore.entry(forDramaId: drama.id)
+        else { return }
+        let historyIndex = StationPlaybackFactory.resumeIndex(
+            chapters: chapters, entry: entry
+        )
+        if historyIndex != session.index {
+            Task {
+                if let request = await session.onSelectEpisode?(
+                    session, historyIndex
+                ) {
+                    engine.load(
+                        effectiveRequest(request),
+                        autoplay: true, isSwitch: true
+                    )
+                }
+            }
+        } else if !entry.finished,
+                  abs(entry.position - engine.currentTime) > 3 {
+            engine.seek(to: entry.position)
+        }
+    }
+
+    /// 点条目进全屏：以流内当前集/当前进度重新取址组
+    /// 装请求（签名地址新鲜度与详情页点播同口径），会
+    /// 话共用同一个，进度与选集状态无缝接续
+    private func openFullScreen() {
+        guard let session else { return }
+        openingFull = true
+        engine.pause()
+        Task {
+            defer { openingFull = false }
+            let position = engine.currentTime
+            guard let request = await StationPlaybackFactory.resolveRequest(
+                provider: provider, drama: drama, chapters: chapters,
+                index: session.index, startPosition: position,
+                session: session
+            ) else {
+                failed = true
+                return
+            }
+            fullRequest = request
+            showPlayer = true
+        }
+    }
+}

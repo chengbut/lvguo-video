@@ -18,22 +18,54 @@ struct HomeView: View {
     @State private var loading = false
     @State private var loadingMore = false
     @State private var errorText: String?
+    /// 站源视图模式（修复轮 17）：默认推荐流，网格为
+    /// 原有实现；切换状态不持久化
+    @State private var stationMode: StationViewMode = .feed
+
+    /// 首页冷启动路径的模块调用超时（修复轮 17）：20 秒。
+    /// 全局 60 秒守门（ModuleRuntimePool）不动，只缩
+    /// 首页的 categories + 第一页 catalogPage 两路——
+    /// 冷启动慢模块不再让首页长时间转圈
+    private static let homeCallTimeout: TimeInterval = 20
 
     var body: some View {
         NavigationStack {
-            ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 16) {
                     headerRow
                     GlassSegmentedControl(selection: $sourceKind)
                     if sourceKind == .station {
-                        stationContent
-                    } else {
-                        fileContent
+                        stationModeToggle
                     }
                 }
                 .padding()
-                .animation(.easeInOut(duration: 0.2), value: sourceKind)
+                // 推荐流（修复轮 17）：全屏竖滑流需要
+                // 脱离外层 ScrollView 独占内容区（嵌套
+                // 同向滚动会互相抢手势）；其余模式仍走
+                // 原 ScrollView + 网格/文件列表
+                if showsFeed, let provider = store.currentProvider() {
+                    StationFeedView(
+                        provider: provider,
+                        categoryId: selectedCategory,
+                        initialItems: items,
+                        initialPage: page,
+                        initialHasMore: hasMore
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            if sourceKind == .station {
+                                stationContent
+                            } else {
+                                fileContent
+                            }
+                        }
+                        .padding()
+                    }
+                }
             }
+            .animation(.easeInOut(duration: 0.2), value: sourceKind)
             // 紧凑自定义头（修复轮 15，UI-1）：系统大标题栏
             // 约 120pt、内容自屏幕约 21% 处才开始；隐藏
             // 系统标题栏、自绘一行「标题 + 搜索」与分段
@@ -44,6 +76,55 @@ struct HomeView: View {
                 await reloadFromModule()
             }
         }
+    }
+
+    /// 推荐流可展示条件：站源模式 + 流模式 + 有模块
+    /// 且已有条目（缓存秒显或刷新到货）；否则回落到
+    /// ScrollView 分支展示加载/空/错误态与网格
+    private var showsFeed: Bool {
+        sourceKind == .station && stationMode == .feed
+            && store.currentModule != nil && !items.isEmpty
+    }
+
+    /// 流/网格切换（修复轮 17）：小号玻璃胶囊，选中
+    /// 态与分类 chip 同口径（绿 tint）
+    private var stationModeToggle: some View {
+        HStack {
+            Spacer()
+            HStack(spacing: 6) {
+                stationModeButton(
+                    .feed, title: "推荐流", icon: "play.rectangle.on.rectangle"
+                )
+                stationModeButton(
+                    .grid, title: "网格", icon: "square.grid.2x2"
+                )
+            }
+        }
+    }
+
+    private func stationModeButton(
+        _ mode: StationViewMode, title: String, icon: String
+    ) -> some View {
+        Button {
+            stationMode = mode
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                Text(title)
+            }
+            .font(.caption.weight(
+                stationMode == mode ? .semibold : .regular
+            ))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(
+            stationMode == mode
+                ? .regular.tint(.green.opacity(0.35))
+                : .regular,
+            in: Capsule()
+        )
     }
 
     /// 自定义页头：标题与站源侧按钮（封面模糊眼睛、
@@ -136,9 +217,9 @@ struct HomeView: View {
             }
 
             if loading && items.isEmpty {
-                ProgressView("正在加载…")
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 40)
+                // 骨架占位（修复轮 17）：无缓存冷启动时
+                // 显示格子骨架，不再整屏只有一个转圈
+                HomeSkeletonGrid()
             } else if items.isEmpty && errorText == nil && !loading {
                 ContentUnavailableView(
                     "这个分类暂时没有内容",
@@ -221,52 +302,104 @@ struct HomeView: View {
 
     // MARK: - 数据加载
 
+    /// 首页数据加载（修复轮 17 冷启动加速）：先读落盘
+    /// 缓存秒显（分类 + 第一页条目），再后台刷新替换；
+    /// 无缓存才走骨架加载态。刷新失败且已有缓存时
+    /// 静默保留缓存内容（只记日记），不拿错误打扰用户
     @MainActor
     private func reloadFromModule() async {
-        categories = []
-        items = []
-        selectedCategory = ""
         errorText = nil
         guard let provider = store.currentProvider() else {
+            categories = []
+            items = []
+            selectedCategory = ""
             if let message = store.providerError() {
                 errorText = message
             }
             return
         }
-        loading = true
+        var restoredFromCache = false
+        if let cached = HomeCatalogCache.load(
+            moduleId: provider.manifest.id
+        ) {
+            categories = cached.categories
+            selectedCategory = cached.selectedCategory
+            items = cached.items
+            page = 1
+            hasMore = cached.hasMore
+            restoredFromCache = true
+            prefetchCovers()
+        } else {
+            categories = []
+            items = []
+            selectedCategory = ""
+            page = 1
+            hasMore = false
+        }
+        loading = !restoredFromCache
         defer { loading = false }
         do {
-            categories = try await provider.categories()
+            categories = try await provider.categories(
+                timeout: Self.homeCallTimeout
+            )
             selectedCategory = categories.first?.id ?? ""
             if !selectedCategory.isEmpty {
                 // loadFirstPage 自己管理 loading，这里先放下外层标记避免叠加
                 loading = false
-                await loadFirstPage()
+                await loadFirstPage(
+                    keepItemsOnFailure: restoredFromCache
+                )
             }
         } catch {
-            errorText = error.localizedDescription
+            if !restoredFromCache {
+                errorText = error.localizedDescription
+            } else {
+                DiaryStore.shared.add(
+                    "首页后台刷新失败，保留缓存内容：\(error.localizedDescription)"
+                )
+            }
         }
     }
 
     @MainActor
-    private func loadFirstPage() async {
+    private func loadFirstPage(keepItemsOnFailure: Bool = false) async {
         guard let provider = store.currentProvider(), !selectedCategory.isEmpty else { return }
         loading = true
         errorText = nil
         defer { loading = false }
         do {
-            let result = try await provider.catalogPage(page: 1, category: selectedCategory)
+            let result = try await provider.catalogPage(
+                page: 1, category: selectedCategory,
+                timeout: Self.homeCallTimeout
+            )
             items = result.items
             page = 1
             hasMore = result.hasMore
             prefetchCovers()
+            // 首页载荷落盘（修复轮 17）：下次冷启动秒显
+            HomeCatalogCache.save(
+                moduleId: provider.manifest.id,
+                payload: HomeCatalogCache.Payload(
+                    categories: categories,
+                    selectedCategory: selectedCategory,
+                    items: result.items,
+                    hasMore: result.hasMore
+                )
+            )
             if !result.warning.isEmpty {
                 errorText = result.warning
             }
         } catch {
-            errorText = error.localizedDescription
-            items = []
-            hasMore = false
+            if keepItemsOnFailure, !items.isEmpty {
+                // 后台刷新失败：保留已显示的缓存内容
+                DiaryStore.shared.add(
+                    "首页第一页刷新失败，保留缓存内容：\(error.localizedDescription)"
+                )
+            } else {
+                errorText = error.localizedDescription
+                items = []
+                hasMore = false
+            }
         }
     }
 
@@ -333,5 +466,40 @@ private struct DramaCell: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+/// 首页加载骨架（修复轮 17）：与真实网格同列宽的占位
+/// 格子（封面块 + 标题条），轻微呼吸透明度；只在无
+/// 缓存冷启动的加载期出现，有缓存时直接秒显内容
+private struct HomeSkeletonGrid: View {
+    @State private var pulsing = false
+
+    var body: some View {
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
+            spacing: 14
+        ) {
+            ForEach(0..<9, id: \.self) { _ in
+                VStack(alignment: .leading, spacing: 6) {
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill(.quaternary)
+                        .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(.quaternary)
+                        .frame(height: 10)
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(.quaternary)
+                        .frame(width: 56, height: 10)
+                }
+            }
+        }
+        .opacity(pulsing ? 0.55 : 1)
+        .animation(
+            .easeInOut(duration: 0.9)
+                .repeatForever(autoreverses: true),
+            value: pulsing
+        )
+        .onAppear { pulsing = true }
     }
 }

@@ -160,6 +160,13 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     private var possibleObservation: NSKeyValueObservation?
     private var startWatchdog: DispatchWorkItem?
     private var lastStartManual = false
+    /// 待启动登记（修复轮 17）：start 时控制器刚被重建
+    /// （图层已换），新控制器 possible 尚未评估——先
+    /// 登记，等 possible 翻真后经 KVO 回调补启，不再
+    /// 对刚建的新控制器立即 start 注定落空
+    private var pendingStart = false
+    private var pendingStartManual = false
+    private var pendingWatchdog: DispatchWorkItem?
 
     /// 核对小窗源（coordinator 在入窗、内核状态/进度
     /// 回调里高频调用）：源未就绪（未上屏）直接返回；
@@ -207,6 +214,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
                     "软件内核小窗 possible 变为 \(value)"
                         + "（图层状态 \(layer?.status.rawValue ?? -1)）"
                 )
+                // 控制器重建后登记的待启动（修复轮 17）：
+                // possible 翻真即补启，只消费一次
+                if value { self.startPendingIfNeeded() }
             }
         }
         isPossible = created.isPictureInPicturePossible
@@ -235,12 +245,15 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
 
     func start() { start(manual: true) }
 
-    /// 启动小窗：possible 为 false 也照样调系统启动
-    /// （KVO 值可能滞后于系统内部状态）——成败由
-    /// delegate 回调与 2.5 秒看门狗兜底：手动启动
-    /// 失败/无响应才经 onFailed 给页面 toast，后台
-    /// 自动兜底的失败只记日记、不打扰用户
+    /// 启动小窗：先核对小窗源；图层没变（控制器还是
+    /// 原来那只）走 startNow 立即启动；图层刚被换掉、
+    /// 控制器在本调用里被重建时，新控制器 possible
+    /// 必然尚未翻真，立即 start 注定落空（诊断报告
+    /// §1.5 嫌疑 2）——改登记待启动，等 possible 的
+    /// KVO 翻真后补启（复用系统桥的 pending 模式），
+    /// 6 秒仍未翻真按手动失败给 toast、不静默
     func start(manual: Bool) {
+        let controllerBefore = controller
         refreshController()
         guard let controller else {
             DiaryStore.shared.add(
@@ -248,6 +261,50 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             if manual { onFailed?("小窗暂不可用") }
             return
         }
+        if controller !== controllerBefore {
+            pendingStart = true
+            pendingStartManual = manual
+            DiaryStore.shared.add(
+                "软件内核小窗：控制器刚重建，登记待启动等 possible 翻真"
+            )
+            pendingWatchdog?.cancel()
+            let watchdog = DispatchWorkItem { [weak self] in
+                guard let self, self.pendingStart, !self.isActive
+                else { return }
+                self.pendingStart = false
+                DiaryStore.shared.add(
+                    "软件内核小窗：重建后 6 秒 possible 仍未翻真"
+                )
+                if self.pendingStartManual {
+                    self.onFailed?("小窗暂不可用")
+                }
+            }
+            pendingWatchdog = watchdog
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 6, execute: watchdog)
+            return
+        }
+        startNow(manual: manual)
+    }
+
+    /// 待启动补启（修复轮 17）：possible 翻真时由 KVO
+    /// 回调汇到这里，只消费一次
+    private func startPendingIfNeeded() {
+        guard pendingStart, isPossible, !isActive,
+              controller != nil else { return }
+        pendingStart = false
+        pendingWatchdog?.cancel()
+        pendingWatchdog = nil
+        startNow(manual: pendingStartManual)
+    }
+
+    /// 启动小窗本体：possible 为 false 也照样调系统
+    /// 启动（KVO 值可能滞后于系统内部状态）——成败由
+    /// delegate 回调与 2.5 秒看门狗兜底：手动启动
+    /// 失败/无响应才经 onFailed 给页面 toast，后台
+    /// 自动兜底的失败只记日记、不打扰用户
+    private func startNow(manual: Bool) {
+        guard let controller else { return }
         lastStartManual = manual
         DiaryStore.shared.add(
             "软件内核小窗启动请求（manual=\(manual) possible=\(isPossible)）")
@@ -294,6 +351,10 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         _ controller: AVPictureInPictureController
     ) {
         startWatchdog?.cancel()
+        // 待启动已达成，清掉登记与看门狗（修复轮 17）
+        pendingWatchdog?.cancel()
+        pendingWatchdog = nil
+        pendingStart = false
         isActive = true
         DiaryStore.shared.add("软件内核小窗已开始")
     }
@@ -556,6 +617,18 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
 
     private static func makeOptions(for request: PlaybackRequest) -> KSOptions {
         let options = KSOptions()
+        // 帧供给通路显式钉死（修复轮 17）：软件小窗的
+        // 采样缓冲层靠内核逐帧把解码帧 enqueue 进
+        // displayLayer，这只在 KSOptions.isUseDisplayLayer()
+        // 为真时发生（MetalPlayView.draw 的分发条件）。
+        // KSPlayer 2.3.4 源码核实：isUseDisplayLayer 不是
+        // 可写属性、是 open 方法，定义即 `display == .plane`
+        // （KSOptions.swift:256-258），display 默认 .plane
+        // （同文件 :77）。轮 16 README 的「默认成立」结论
+        // 虽与源码一致，但本 App 从未显式设置过 display，
+        // 全局默认一旦被改动这条通路会静默关闭；这里在
+        // 每请求的选项上显式置 .plane 钉死
+        options.display = .plane
         // 凭据头（Referer/User-Agent/Cookie 等）整体透传
         options.appendHeader(request.headers)
         // 计划自带 CENC 密钥（修复轮 10）：经 KSPlayer

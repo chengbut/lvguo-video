@@ -2116,10 +2116,20 @@ final class ModuleRuntimePool {
         self.stateDirectory = stateDirectory
     }
 
-    func call(_ function: String, arguments: [Any]) async throws -> Any? {
+    /// timeout（修复轮 17）：单次调用的竞速时限覆盖，
+    /// 只供首页冷启动路径缩短用（首页传 20 秒）；nil
+    /// 走全局 60 秒守门（与 Go moduleCallTimeout 一致，
+    /// 其余调用方口径不变）。注意排队等待的 60 秒上限
+    /// 不随此参数变——池有 4 个实例，首页等待一般不是
+    /// 瓶颈，瓶颈是单个慢调用本身
+    func call(
+        _ function: String, arguments: [Any],
+        timeout: TimeInterval? = nil
+    ) async throws -> Any? {
+        let effectiveTimeout = timeout ?? Self.callTimeout
         let runtime = try await acquire()
         do {
-            let result = try await raceCallTimeout {
+            let result = try await raceCallTimeout(seconds: effectiveTimeout) {
                 try await runtime.call(function, arguments: arguments)
             }
             release(runtime)
@@ -2132,7 +2142,7 @@ final class ModuleRuntimePool {
                 throw CancellationError()
             }
             DiaryStore.shared.add(
-                "模块「\(manifest.id)」调用 \(function) 超过 60 秒无响应，实例已报废（疑似模块卡死）"
+                "模块「\(manifest.id)」调用 \(function) 超过 \(Int(effectiveTimeout)) 秒无响应，实例已报废（疑似模块卡死）"
             )
             throw ModuleError.bridge("模块响应超时，请重试")
         } catch {
@@ -2206,6 +2216,7 @@ final class ModuleRuntimePool {
     }
 
     private func raceCallTimeout(
+        seconds: TimeInterval,
         _ operation: @escaping () async throws -> Any?
     ) async throws -> Any? {
         let gate = RaceGate()
@@ -2221,7 +2232,7 @@ final class ModuleRuntimePool {
                 }
                 Task.detached {
                     try? await Task.sleep(
-                        nanoseconds: UInt64(Self.callTimeout * 1_000_000_000)
+                        nanoseconds: UInt64(seconds * 1_000_000_000)
                     )
                     gate.win(.failure(ModuleCallRaceError.timeout))
                 }
