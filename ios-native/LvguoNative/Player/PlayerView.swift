@@ -16,6 +16,14 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     /// 手动启动失败/无响应时回调页面 toast（修复轮 13，
     /// 与软件内核桥对齐）；后台自动兜底的失败不回调
     var onFailed: ((String) -> Void)?
+    /// 手动启动时控制器还不可用、且引擎能换直连条目时
+    /// 的准备钩子（修复轮 16）：由播放页接引擎的
+    /// switchToDirectAssetForPiP；换完经 pipDirectAssetReady
+    /// 或 possible 的 KVO 翻真回到补启动
+    var onNeedsDirectAsset: (() -> Void)?
+    /// 已请求准备、等 possible 翻真后补启动（修复轮 16）
+    private var pendingStart = false
+    private var pendingWatchdog: DispatchWorkItem?
     private var possibleObservation: NSKeyValueObservation?
     private var startWatchdog: DispatchWorkItem?
     private var lastStartManual = false
@@ -52,6 +60,8 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
                 guard value != self.isPossible else { return }
                 self.isPossible = value
                 DiaryStore.shared.add("系统内核小窗 possible 变为 \(value)")
+                // 换直连后等启动的一次性补启动（修复轮 16）
+                if value { self.startPendingIfNeeded() }
             }
         }
         isPossible = created.isPictureInPicturePossible
@@ -66,7 +76,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
 
     /// 启动小窗（修复轮 13，与软件内核桥同一口径）：
     /// possible 为 false 也照样调系统启动，成败由
-    /// delegate 回调与 1.2 秒看门狗兜底；手动启动
+    /// delegate 回调与 2.5 秒看门狗兜底；手动启动
     /// 失败/无响应才经 onFailed 给页面 toast
     func start(manual: Bool) {
         guard let controller else {
@@ -82,14 +92,61 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         let watchdog = DispatchWorkItem { [weak self] in
             guard let self, !self.isActive else { return }
             DiaryStore.shared.add(
-                "系统内核小窗启动 1.2 秒无响应（possible=\(self.isPossible)）")
+                "系统内核小窗启动 2.5 秒无响应（possible=\(self.isPossible)）")
             if self.lastStartManual {
                 self.onFailed?("小窗暂不可用")
             }
         }
         startWatchdog = watchdog
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + 1.2, execute: watchdog)
+            deadline: .now() + 2.5, execute: watchdog)
+    }
+
+    /// 等 possible 翻真后补启动（修复轮 16）：直连条目
+    /// 就绪回调与 possible 的 KVO 两条路都汇到这里，
+    /// 只消费一次
+    private func startPendingIfNeeded() {
+        guard pendingStart, isPossible, !isActive else { return }
+        pendingStart = false
+        pendingWatchdog?.cancel()
+        pendingWatchdog = nil
+        start(manual: true)
+    }
+
+    /// 手动启动但当前不可用（修复轮 16）：资源代理的
+    /// 自定义 scheme 条目小窗恒不可用，先让引擎换直连
+    /// 条目，possible 翻真后自动补启动；3 秒仍不可用
+    /// 则按手动失败给页面 toast，绝不静默无反应
+    func startWithAssetPreparation() {
+        if isPossible {
+            start(manual: true)
+            return
+        }
+        guard let onNeedsDirectAsset else {
+            start(manual: true)
+            return
+        }
+        lastStartManual = true
+        pendingStart = true
+        DiaryStore.shared.add("系统内核小窗：先换直连条目再启动")
+        onNeedsDirectAsset()
+        pendingWatchdog?.cancel()
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingStart, !self.isActive
+            else { return }
+            self.pendingStart = false
+            DiaryStore.shared.add("系统内核小窗：换直连后 3 秒仍不可用")
+            self.onFailed?("小窗暂不可用")
+        }
+        pendingWatchdog = watchdog
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 3, execute: watchdog)
+    }
+
+    /// 引擎侧直连条目已就绪（修复轮 16）：possible
+    /// 已翻真就立即补启动，否则等 KVO 那条路
+    func pipDirectAssetReady() {
+        startPendingIfNeeded()
     }
 
     func stop() {
@@ -106,6 +163,10 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         guard !isActive else { return }
         startWatchdog?.cancel()
         startWatchdog = nil
+        // 待补启动一并作废（修复轮 16）
+        pendingWatchdog?.cancel()
+        pendingWatchdog = nil
+        pendingStart = false
         possibleObservation = nil
         controller?.delegate = nil
         controller = nil
@@ -122,6 +183,10 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         _ controller: AVPictureInPictureController
     ) {
         startWatchdog?.cancel()
+        // 待补启动已达成，清掉其看门狗（修复轮 16）
+        pendingWatchdog?.cancel()
+        pendingWatchdog = nil
+        pendingStart = false
         isActive = true
         DiaryStore.shared.add("系统内核小窗已开始")
     }
@@ -494,6 +559,13 @@ struct PlayerPage: View {
     private func startPiP() {
         if engine.activeKernel == .software {
             softwarePipBridge.start()
+        } else if pipBridge.isPossible {
+            pipBridge.start()
+        } else if engine.pipPreparationWorthwhile {
+            // 代理条目小窗恒不可用（修复轮 16）：先换
+            // 直连条目，桥在 possible 翻真后补启动，
+            // 超时由桥给 toast，不再点了没反应
+            pipBridge.startWithAssetPreparation()
         } else {
             pipBridge.start()
         }
@@ -704,6 +776,8 @@ struct PlayerPage: View {
         .onChange(of: settings.autoPictureInPicture) { _, enabled in
             pipBridge.autoStartEnabled = enabled
             softwarePipBridge.autoStartEnabled = enabled
+            // 引擎侧静默换直连的开关同步（修复轮 16）
+            engine.pipAutoEnabled = enabled
         }
         .onChange(of: showSettings) { _, presented in
             // 面板关掉后重新计控件隐藏（修复轮 11 第 3 项）
@@ -740,6 +814,15 @@ struct PlayerPage: View {
         pipBridge.onFailed = { message in
             showToast(message)
         }
+        // 小窗换直连准备钩子（修复轮 16）：桥在手动启动
+        // 不可用时请引擎把代理条目换成直连条目，就绪后
+        // 回桥补启动（弱捕获防桥↔闭包成环）
+        pipBridge.onNeedsDirectAsset = { [weak engine, weak pipBridge] in
+            engine?.switchToDirectAssetForPiP {
+                pipBridge?.pipDirectAssetReady()
+            }
+        }
+        engine.pipAutoEnabled = settings.autoPictureInPicture
         engine.playbackRate = Float(settings.speed)
         engine.outroThreshold = settings.autoAdvance
             ? Double(settings.skipOutroSeconds) : 0
@@ -887,10 +970,15 @@ struct PlayerPage: View {
     @State private var hideWork: DispatchWorkItem?
     @State private var hintWork: DispatchWorkItem?
     @State private var toastWork: DispatchWorkItem?
-    @State private var tapWork: DispatchWorkItem?
     /// 最后一次控件层交互时刻（修复轮 15）：隐藏的统一
     /// 判据是「距此刻 ≥ 5 秒」，不再靠各路回调重排计时
     @State private var lastControlsInteraction = Date()
+    /// 控件最近一次被唤出的时刻（修复轮 16）：隐藏计时
+    /// 的唯一可信起点——hideWork 到点时先查它，距唤出
+    /// 不足 5 秒绝不隐藏，与 lastControlsInteraction
+    /// （会被引擎 isPlaying 翻转等非用户路径改写）分开，
+    /// 保证「点出来至少停满 5 秒」
+    @State private var controlsShownAt = Date.distantPast
     /// 隐藏计时代次：每次重排 +1，迟到的旧计时凭代次
     /// 作废，根除 cancel 漏网的孤儿计时提前隐藏
     @State private var hideGeneration = 0
@@ -899,9 +987,20 @@ struct PlayerPage: View {
     /// （真机「控件一闪而过、菜单点不到」的主因）
     @State private var controlsMenuOpen = false
     @State private var menuFlagWork: DispatchWorkItem?
-    /// 单击 toggle 代次：双击到达时 +1 让已排的单击
-    /// 动作在执行前凭代次作废
-    @State private var tapGeneration = 0
+    /// 点按序列记账（修复轮 16）：单击改即时 toggle
+    /// （去掉 0.3 秒延迟——延迟让第一下点按毫无反馈、
+    /// 用户连点第二下，第二下的排队 toggle 在控件出现
+    /// 后随即把它关掉，真机「点出来就没、返回点不到」
+    /// 的时序根因）；双击的第二拍靠时间窗识别：与上
+    /// 一拍间隔 < 0.4 秒视为同一序列，第二拍不 toggle、
+    /// 只把显隐恢复到序列开始前，双击动作本身照常执行
+    @State private var lastTapAt: Date?
+    /// 最近一次双击处理时刻：双击先行处理时，其第二拍
+    /// 的单击回调（与双击同为 simultaneous，顺序不定）
+    /// 凭它跳过 toggle
+    @State private var lastDoubleTapAt: Date?
+    /// 本轮点按序列开始前的控件显隐（双击后恢复用）
+    @State private var controlsVisibleBeforeTapSequence = true
 
     private func noteControlsInteraction() {
         lastControlsInteraction = Date()
@@ -909,6 +1008,8 @@ struct PlayerPage: View {
 
     private func showControls() {
         controlsVisible = true
+        // 唤出时刻是隐藏计时的可信起点（修复轮 16）
+        controlsShownAt = Date()
         controlsMenuOpen = false
         noteControlsInteraction()
         scheduleControlsHide()
@@ -921,7 +1022,9 @@ struct PlayerPage: View {
     /// 未就绪、设置/选集面板开着、Menu 展开中、拖进度、
     /// 手势拖动中都不隐藏）。守门不过时顺延一个周期
     /// 重试，而不是直接放弃计时；交互不足 5 秒时按
-    /// 剩余时间顺延，不整表重排
+    /// 剩余时间顺延，不整表重排。修复轮 16 再加两条
+    /// 到点复查：控件已隐藏直接退出；距本次唤出
+    /// （controlsShownAt）不足 5 秒绝不隐藏
     private func scheduleControlsHide() {
         scheduleControlsHide(after: 5)
     }
@@ -933,6 +1036,16 @@ struct PlayerPage: View {
         let work = DispatchWorkItem { [self] in
             // 代次校验：已被新一轮计时取代的孤儿计时作废
             guard generation == hideGeneration else { return }
+            // 已隐藏还留着计时没有意义（修复轮 16）：
+            // 直接退出，不再顺延重排
+            guard controlsVisible else { return }
+            // 距唤出不足 5 秒绝不隐藏（修复轮 16）：唤出
+            // 时刻是唯一可信起点，按剩余时间顺延
+            let sinceShown = Date().timeIntervalSince(controlsShownAt)
+            if sinceShown < 5 {
+                scheduleControlsHide(after: 5 - sinceShown)
+                return
+            }
             let elapsed = Date().timeIntervalSince(lastControlsInteraction)
             if elapsed < 5 {
                 scheduleControlsHide(after: 5 - elapsed)
@@ -1034,35 +1147,71 @@ struct PlayerPage: View {
             )
     }
 
+    /// 单击 toggle（修复轮 16 改即时）：旧版延迟 0.3 秒
+    /// 等双击判定——第一下点按毫无反馈，用户连点第二
+    /// 下时，第一下的 toggle 刚把控件点出来，第二下的
+    /// 排队 toggle 随即又把它关掉（真机「点出来就没」）；
+    /// 瞄准返回的那一下也常落在控件还没进视图树的窗口
+    /// 里、被手势层当成又一次 toggle 吃掉（「返回点
+    /// 不到」）。现单击立即 toggle；双击的第二拍靠与
+    /// 上一拍的时间窗识别（< 0.4 秒）：不 toggle，只把
+    /// 显隐恢复到本轮序列开始前——无论单击与双击回调
+    /// 谁先到，结果都收敛到「双击不改变显隐」
     private func handleSingleTap() {
-        tapWork?.cancel()
-        tapGeneration += 1
-        let generation = tapGeneration
-        let work = DispatchWorkItem {
-            // 执行前校验代次（修复轮 15）：双击已到达时
-            // 代次被推高，本次单击 toggle 作废，不再靠
-            // cancel 的时序兜底
-            guard generation == tapGeneration else { return }
-            controlsMenuOpen = false
-            if locked {
-                lockPeek.toggle()
-                if lockPeek { showHint("已锁定，点击锁图标解锁") }
-                return
-            }
-            if controlsVisible {
-                controlsVisible = false
-                noteControlsInteraction()
-            } else {
-                showControls()
-            }
+        let now = Date()
+        // 双击已先行处理：本拍是它的第二拍，跳过
+        if let lastDoubleTapAt,
+           now.timeIntervalSince(lastDoubleTapAt) < 0.4 {
+            return
         }
-        tapWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+        // 双击的第二拍先到（双击回调还没来）：撤销
+        // 第一拍的 toggle，恢复序列开始前的显隐，并
+        // 记下序列已消费，等双击回调做它自己的动作
+        if let lastTapAt, now.timeIntervalSince(lastTapAt) < 0.4 {
+            lastTapAt = nil
+            lastDoubleTapAt = now
+            restoreControlsVisibilityAfterDoubleTap()
+            return
+        }
+        lastTapAt = now
+        controlsVisibleBeforeTapSequence = controlsVisible
+        if locked {
+            lockPeek.toggle()
+            if lockPeek { showHint("已锁定，点击锁图标解锁") }
+            return
+        }
+        controlsMenuOpen = false
+        if controlsVisible {
+            controlsVisible = false
+            hideWork?.cancel()
+            noteControlsInteraction()
+        } else {
+            showControls()
+        }
+    }
+
+    /// 双击后把控件显隐恢复到本轮点按序列开始前
+    /// （修复轮 16）：双击（快进/快退/播停）不改变
+    /// 显隐——第一拍单击已经 toggle 过一次，这里拨
+    /// 回去；恢复为显形时走 showControls 重新计时
+    private func restoreControlsVisibilityAfterDoubleTap() {
+        if controlsVisibleBeforeTapSequence {
+            if !controlsVisible { showControls() }
+        } else if controlsVisible {
+            controlsVisible = false
+            hideWork?.cancel()
+            noteControlsInteraction()
+        }
     }
 
     private func handleDoubleTap(at location: CGPoint) {
-        tapWork?.cancel()
-        tapGeneration += 1
+        // 序列消费记账（修复轮 16）：标记双击已处理，
+        // 并把显隐恢复到序列开始前（与单击第二拍那条
+        // 路径幂等，两边谁先到都收敛）；中央双击的
+        // 播/停分支末尾仍会 showControls，与旧行为一致
+        lastDoubleTapAt = Date()
+        lastTapAt = nil
+        restoreControlsVisibilityAfterDoubleTap()
         guard !locked else { return }
         let width = UIScreen.main.bounds.width
         if settings.doubleTapSeek, location.x < width / 4 || location.x > width * 3 / 4 {

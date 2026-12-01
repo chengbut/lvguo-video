@@ -1968,6 +1968,43 @@ final class PlaybackEngine: ObservableObject {
     private var currentLoadUsedProxy = false
     private var triedDirectFallback = false
     private var proxyFailureRaw = ""
+    /// 小窗直连条目切换（修复轮 16）：资源代理用自定义
+    /// scheme（lvguo-media）打开的条目，系统小窗恒不可用
+    /// （isPictureInPicturePossible 永不为真，手动 start
+    /// 静默落空、自动小窗永不触发——真机「点小窗没反应、
+    /// 不自动进小窗」的系统内核侧根因）。带头直链文件计划
+    /// 改走带头直连条目（AVURLAssetHTTPHeaderFieldsKey）
+    /// 后小窗才成为可能：自动画中画开启时在首个条目就绪
+    /// 后静默切换一次；手动点小窗时按需切换、就绪后由
+    /// 播放页接着启动。切换失败（直连打不开）回代理条目
+    /// 继续播，小窗让位给播放（pipSwapFellBack 后不再重试）
+    var pipAutoEnabled = false
+    private var pipDirectSwapDone = false
+    private(set) var pipSwapFellBack = false
+    /// 手动小窗切直连的一次性就绪回调：直连条目
+    /// readyToPlay 时消费一次
+    private var pipDirectReadyHandler: (() -> Void)?
+
+    /// 当前条目是否需要为小窗切直连：系统内核 + 本次经
+    /// 资源代理打开 + 非播放列表文本计划 + 有直链地址 +
+    /// 本链还没因切换失败回退过
+    var pipNeedsDirectAsset: Bool {
+        activeKernel == .avplayer && currentLoadUsedProxy
+            && !pipSwapFellBack
+            && currentRequest?.playlistText == nil
+            && currentRequest?.url != nil
+    }
+
+    /// 手动小窗是否值得走「先准备再启动」（播放页分发
+    /// 用）：需要切直连，或切换已在进行中（直连条目还
+    /// 没就绪，等它就绪后补启动）
+    var pipPreparationWorthwhile: Bool {
+        pipNeedsDirectAsset
+            || (pipDirectSwapDone && !pipSwapFellBack
+                && activeKernel == .avplayer
+                && currentRequest?.playlistText == nil
+                && currentRequest?.url != nil)
+    }
     /// 格式探针（直链计划）：结果供失败分类与失败页文案
     private var probeVerdict: MediaFormatProbe.Verdict?
     private var activeProbe: MediaFormatProbe?
@@ -2156,6 +2193,10 @@ final class PlaybackEngine: ObservableObject {
             triedSoftwareThisChain = false
             triedAVPlayerThisChain = false
             chainSuccessRecorded = false
+            // 小窗切直连记账随新播放重置（修复轮 16）
+            pipDirectSwapDone = false
+            pipSwapFellBack = false
+            pipDirectReadyHandler = nil
         }
         inRecoveryChain = false
         if !recovering {
@@ -2675,6 +2716,18 @@ final class PlaybackEngine: ObservableObject {
                     // 预算改到 recordChainSuccessIfNeeded
                     // 里、位置真推进后才清
                     self.refreshTracks(item)
+                    // 小窗切直连的就绪回调（修复轮 16）：
+                    // 手动点小窗触发的切换以本条目就绪为
+                    // 完成信号，消费一次后由播放页接着启动
+                    if let handler = self.pipDirectReadyHandler {
+                        self.pipDirectReadyHandler = nil
+                        handler()
+                    }
+                    // 自动画中画的静默切换（修复轮 16）：
+                    // 代理条目就绪后换直连条目，小窗才
+                    // 成为可能；已是直连条目时内部守门跳过
+                    self.maybeSwapToDirectAssetForPiP(
+                        generation: generation)
                     if self.pendingStartPosition > 1 {
                         let target = self.pendingStartPosition
                         self.pendingStartPosition = 0
@@ -2693,6 +2746,22 @@ final class PlaybackEngine: ObservableObject {
                     self.logItemDiagnostics(
                         item, stage: self.triedDirectFallback ? "直连" : "代理"
                     )
+                    // 小窗直连条目打开失败（修复轮 16）：
+                    // 回资源代理条目继续播，小窗让位给
+                    // 播放；本链不再重试切换（手动点小窗
+                    // 时桥走看门狗给「暂不可用」提示）
+                    if self.pipDirectSwapDone, !self.pipSwapFellBack,
+                       let request = self.currentRequest,
+                       request.url != nil, request.playlistText == nil {
+                        self.pipSwapFellBack = true
+                        self.pipDirectReadyHandler = nil
+                        DiaryStore.shared.add(
+                            "路由：小窗直连条目打开失败，回资源代理条目继续播放：\(raw)"
+                        )
+                        self.installAVPlayer(
+                            request, generation: generation)
+                        return
+                    }
                     let formatFatal = Self.isFormatFatalError(
                         item.error.map { $0 as NSError }
                     ) || self.failureIsFormatFatal
@@ -2798,6 +2867,78 @@ final class PlaybackEngine: ObservableObject {
         if !request.headers.isEmpty {
             // 键名即 AVURLAssetHTTPHeaderFieldsKey：该常量在本
             // SDK 的 Swift 导入里不可见（一期已踩过），用字面量
+            options["AVURLAssetHTTPHeaderFieldsKey"] = request.headers
+        }
+        let asset = AVURLAsset(url: url, options: options)
+        phase = .loading
+        installItem(asset: asset, generation: generation)
+    }
+
+    // MARK: 小窗直连条目切换（修复轮 16）
+
+    /// 自动画中画开启时，代理条目就绪后静默换直连条目：
+    /// 一链只换一次，换后小窗（手动与自动）才成为可能
+    private func maybeSwapToDirectAssetForPiP(generation: Int) {
+        guard pipAutoEnabled, pipNeedsDirectAsset,
+              !pipDirectSwapDone else { return }
+        pipDirectSwapDone = true
+        DiaryStore.shared.add(
+            "路由：自动画中画已开，带头直链计划换直连条目以启用小窗"
+        )
+        installDirectAssetPreservingPosition(generation: generation)
+    }
+
+    /// 手动点小窗时按需切换：直连条目就绪后经 completion
+    /// 通知播放页接着启动小窗；不需要切换时立即回调
+    func switchToDirectAssetForPiP(completion: @escaping () -> Void) {
+        // 切换已在进行中（多为自动画中画的静默切换）：
+        // 直连条目还没就绪就把回调挂上，已就绪则直接回调
+        if pipDirectSwapDone, !pipSwapFellBack,
+           activeKernel == .avplayer,
+           currentRequest?.playlistText == nil,
+           currentRequest?.url != nil {
+            if phase == .ready {
+                completion()
+            } else {
+                pipDirectReadyHandler = completion
+            }
+            return
+        }
+        guard pipNeedsDirectAsset, !pipDirectSwapDone else {
+            completion()
+            return
+        }
+        pipDirectSwapDone = true
+        pipDirectReadyHandler = completion
+        DiaryStore.shared.add(
+            "路由：手动小窗请求，带头直链计划换直连条目"
+        )
+        installDirectAssetPreservingPosition(generation: loadGeneration)
+    }
+
+    /// 换带头直连条目并保留播放位置：注销本次资源代理
+    /// 注册（防泄漏口径同 load 开头），位置经
+    /// pendingStartPosition 由就绪分支的既有逻辑接续，
+    /// 播放意图（intentToPlay）原样保留
+    private func installDirectAssetPreservingPosition(generation: Int) {
+        guard let request = currentRequest, let url = request.url
+        else { return }
+        if let loaderKey {
+            resourceLoader.unregister(loaderKey)
+            self.loaderKey = nil
+        }
+        currentLoadUsedProxy = false
+        // 直连兜底名额一并用掉：本条目失败走小窗回退
+        // 分支（回代理条目），不再重复走直连兜底
+        triedDirectFallback = true
+        // 位置取「待接续位置」与「当前进度」的较大者：
+        // 首个条目就绪即切换（自动画中画）时当前进度
+        // 还是 0，不能把续播位置覆盖掉
+        pendingStartPosition = max(pendingStartPosition, currentTime)
+        var options: [String: Any] = [:]
+        if !request.headers.isEmpty {
+            // 键名即 AVURLAssetHTTPHeaderFieldsKey（同
+            // installDirectFallback 的字面量口径）
             options["AVURLAssetHTTPHeaderFieldsKey"] = request.headers
         }
         let asset = AVURLAsset(url: url, options: options)

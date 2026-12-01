@@ -63,6 +63,16 @@ struct HistoryView: View {
             .fullScreenCover(isPresented: $showPlayer) {
                 if let playRequest {
                     PlayerPage(request: playRequest, session: playSession)
+                } else {
+                    // 兜底（修复轮 16，同云盘播放链）：
+                    // 地址没准备好时不留空白盖
+                    ContentUnavailableView {
+                        Label("没能打开播放", systemImage: "play.slash")
+                    } description: {
+                        Text("播放地址没有准备好，请关闭后重试。")
+                    } actions: {
+                        Button("关闭") { showPlayer = false }
+                    }
                 }
             }
         }

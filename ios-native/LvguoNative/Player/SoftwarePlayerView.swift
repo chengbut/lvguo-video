@@ -237,7 +237,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
 
     /// 启动小窗：possible 为 false 也照样调系统启动
     /// （KVO 值可能滞后于系统内部状态）——成败由
-    /// delegate 回调与 1.2 秒看门狗兜底：手动启动
+    /// delegate 回调与 2.5 秒看门狗兜底：手动启动
     /// 失败/无响应才经 onFailed 给页面 toast，后台
     /// 自动兜底的失败只记日记、不打扰用户
     func start(manual: Bool) {
@@ -253,17 +253,21 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             "软件内核小窗启动请求（manual=\(manual) possible=\(isPossible)）")
         controller.startPictureInPicture()
         startWatchdog?.cancel()
+        // 看门狗 2.5 秒（修复轮 16，与系统内核桥对齐）：
+        // 采样缓冲小窗的系统评估（回放委托查询往返）
+        // 可能超过旧版 1.2 秒，旧值会在小窗其实正在
+        // 启动时抢先弹「暂不可用」，让用户以为点了没反应
         let watchdog = DispatchWorkItem { [weak self] in
             guard let self, !self.isActive else { return }
             DiaryStore.shared.add(
-                "软件内核小窗启动 1.2 秒无响应（possible=\(self.isPossible)）")
+                "软件内核小窗启动 2.5 秒无响应（possible=\(self.isPossible)）")
             if self.lastStartManual {
                 self.onFailed?("小窗暂不可用")
             }
         }
         startWatchdog = watchdog
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + 1.2, execute: watchdog)
+            deadline: .now() + 2.5, execute: watchdog)
     }
 
     func stop() {

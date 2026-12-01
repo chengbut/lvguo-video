@@ -19,6 +19,9 @@ struct FileBrowserView: View {
     @State private var playRequest: PlaybackRequest?
     @State private var playSession: PlaybackSession?
     @State private var showPlayer = false
+    /// 点播取链进行中（修复轮 16）：防重复点按并发取链，
+    /// 并给等待期一个明确的界面反馈（见 play）
+    @State private var opening = false
 
     private var client: FileSourceClient { createFileSourceClient(source) }
 
@@ -31,8 +34,17 @@ struct FileBrowserView: View {
     var body: some View {
         Group {
             if loading {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // 加载态带文案（修复轮 16）：旧版只有一只
+                // 转圈浮在默认浅色背景上、无任何说明，真机
+                // 观感就是「白屏」；加载本身另有 30 秒总
+                // 超时守门（见 load），不会无限停在这里
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在打开「\(source.name)」")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let errorText {
                 ContentUnavailableView {
                     Label("无法打开这个文件源", systemImage: "cloud.slash")
@@ -60,6 +72,18 @@ struct FileBrowserView: View {
                 }
                 .listStyle(.plain)
                 .refreshable { await load() }
+            } else {
+                // 兜底分支（修复轮 16）：entries 与
+                // errorText 都为空又不在加载中时，旧版
+                // Group 渲染为空——整页空白无任何出口。
+                // 明确落到可重试的错误态，绝不留空白页
+                ContentUnavailableView {
+                    Label("没能打开这个文件夹", systemImage: "folder.badge.questionmark")
+                } description: {
+                    Text("列表没有加载出来，可能是网络或登录状态问题。")
+                } actions: {
+                    Button("重试") { Task { await load() } }
+                }
             }
         }
         .navigationTitle(source.name)
@@ -76,6 +100,16 @@ struct FileBrowserView: View {
         .fullScreenCover(isPresented: $showPlayer) {
             if let playRequest {
                 PlayerPage(request: playRequest, session: playSession)
+            } else {
+                // 兜底（修复轮 16）：地址没准备好却打开了
+                // 播放盖时给明确错误与关闭出口，不留空白盖
+                ContentUnavailableView {
+                    Label("没能打开播放", systemImage: "play.slash")
+                } description: {
+                    Text("播放地址没有准备好，请关闭后在列表里重试。")
+                } actions: {
+                    Button("关闭") { showPlayer = false }
+                }
             }
         }
     }
@@ -161,8 +195,21 @@ struct FileBrowserView: View {
         loading = true
         errorText = nil
         defer { loading = false }
+        // 30 秒总超时（修复轮 16）：单请求虽有 25 秒级
+        // 超时，但移动云盘列目录是「路由查询 + 分页多
+        // 请求」串行，整体没有上限——慢响应时页面无限
+        // 停在加载态（真机观感白屏）。到点取消列表任务，
+        // 落到带原因的错误态（可重试），不再无限等
+        let listTask = Task { try await client.list(path) }
+        let timeoutTask = Task {
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            listTask.cancel()
+        }
+        defer { timeoutTask.cancel() }
         do {
-            entries = try await client.list(path)
+            entries = try await listTask.value
+        } catch is CancellationError {
+            errorText = "加载超时：30 秒没拿到文件列表，请检查网络，或重新登录这个文件源后再试"
         } catch {
             errorText = error.localizedDescription
         }
@@ -247,12 +294,27 @@ struct FileBrowserView: View {
     }
 
     private func play(_ entry: FileEntry) async {
+        // 取链等待期反馈（修复轮 16）：移动云盘点播是
+        // 「路由查询 + 现取下载地址」两次串行请求，旧版
+        // 等待期界面毫无变化、失败只在列表顶留一行小字，
+        // 用户连点数下也无从知道发生了什么。现点按即在
+        // 列表顶给出「正在打开」行，取链中禁重复点按；
+        // 失败文案与日记都带上具体原因
+        guard !opening else { return }
+        opening = true
+        notice = "正在打开《\(entry.name)》，现取播放地址…"
+        defer { opening = false }
         let videos = (entries ?? []).filter { $0.isVideo }
         let index = videos.firstIndex(of: entry) ?? 0
         do {
             let target = try await client.target(entry)
             guard let url = URL(string: target.url) else {
-                notice = "播放地址无效"
+                // 地址原文是带签名的下载链，不把整条
+                // 地址摆到界面上；成因记日记供下轮定位
+                DiaryStore.shared.add(
+                    "云盘点播取到的地址不是合法 URL（\(source.type.label)，长度 \(target.url.count)）"
+                )
+                notice = "播放地址无效，请重试或重新登录这个文件源"
                 return
             }
             var start: Double = 0
@@ -265,9 +327,13 @@ struct FileBrowserView: View {
                 url: url, headers: target.headers,
                 title: entry.name, startPosition: start
             )
+            notice = nil
             showPlayer = true
         } catch {
-            notice = error.localizedDescription
+            DiaryStore.shared.add(
+                "云盘点播取链失败（\(source.type.label)）：\(error.localizedDescription)"
+            )
+            notice = "打开失败：\(error.localizedDescription)"
         }
     }
 
@@ -337,6 +403,15 @@ struct FileSourceOpenView: View {
             .fullScreenCover(isPresented: $showPlayer) {
                 if let playRequest {
                     PlayerPage(request: playRequest, session: playSession)
+                } else {
+                    // 兜底（修复轮 16，同浏览页）：不留空白盖
+                    ContentUnavailableView {
+                        Label("没能打开播放", systemImage: "play.slash")
+                    } description: {
+                        Text("播放地址没有准备好，请关闭后重试。")
+                    } actions: {
+                        Button("关闭") { showPlayer = false }
+                    }
                 }
             }
         } else {

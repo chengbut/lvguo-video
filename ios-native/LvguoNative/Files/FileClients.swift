@@ -62,6 +62,15 @@ enum FileNetwork {
             return (data, http)
         } catch let error as FileSourceFailure {
             throw error
+        } catch is CancellationError {
+            // 任务取消原样透出（修复轮 16）：浏览页的加载
+            // 超时守门靠取消实现，翻成「连不上服务器」会
+            // 把超时误报成网络故障
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            // URLSession 在任务取消时报的是 URLError
+            // .cancelled，同样归一成 CancellationError 透出
+            throw CancellationError()
         } catch let error as URLError where error.code == .timedOut {
             throw FileSourceFailure("连接超时，请检查网络")
         } catch {
