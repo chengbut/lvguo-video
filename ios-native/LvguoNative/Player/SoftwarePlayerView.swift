@@ -744,7 +744,7 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 engine.softwareControl = nil
             }
             guard let layerToStop = layer else { return }
-            layerToStop.player.view.removeFromSuperview()
+            layerToStop.player.view?.removeFromSuperview()
             container?.host(nil)
             DispatchQueue.main.async { [weak self] in
                 layerToStop.stop()
