@@ -581,8 +581,18 @@ struct PlayerPage: View {
             && controlsVisible && !locked && tallEnough
         if shouldAvoidTopBar {
             let avoid: CGFloat = windowSafeInsets.top + 56
-            rect.origin.y += avoid
-            rect.height -= avoid
+            // 整值赋回（CI 补丁 3）：CGRect.height 是
+            // get-only 计算属性，rect.height -= 在
+            // run #56 报「left side of mutating
+            // operator isn't mutable」；origin.y 的链式
+            // 复合赋值同理一并改掉——先用本地量算出
+            // 新的 y 与 height，再整值赋回
+            let shiftedY: CGFloat = rect.origin.y + avoid
+            let reducedHeight: CGFloat = rect.height - avoid
+            rect = CGRect(
+                x: rect.origin.x, y: shiftedY,
+                width: rect.width, height: reducedHeight
+            )
         }
         return rect
     }
@@ -697,6 +707,131 @@ struct PlayerPage: View {
         }
     }
 
+    /// 播放表面层（CI 补丁 3 从 body 抽出）：body 的
+    /// ZStack 表达式过大，类型检查超时在其中游走
+    /// （run #54 的 742、#55 的 735、#56 的 780 都在
+    /// body 区域）——表面 / 弹幕 / 锁钮三块各自抽成
+    /// 独立计算属性单独类型检查，body 只留引用。
+    /// 内容与原 body 内写法逐项一致、零行为变化
+    @ViewBuilder
+    private var surfaceLayer: some View {
+        if engine.activeKernel == .software,
+           let softwareRequest = engine.softwareRequest {
+            // 软件内核表面：只出画面，控件仍走本页
+            // 原有的一套（引擎转发到内核）
+            SoftwarePlayerSurface(
+                request: softwareRequest,
+                engine: engine,
+                fit: fit,
+                muted: engine.player.isMuted,
+                pipBridge: softwarePipBridge
+            )
+            // 表面尺寸钉死窗口（修复轮 20，条目 5 源头
+            // 治理）：UIViewRepresentable 的 fitting 尺寸
+            // 随视频维度走（1080 宽 → ≈540），不钉死时
+            // 容器被撑得比屏宽、居中后画面左右各裁
+            // ≈69pt（2.0.3 图 2 横版视频竖屏播左右缺
+            // 失）；钉死后容器 = 窗口，.auto 的等比 fit
+            // 在屏内完整呈现整幅画面，上下透出模糊
+            // 背景。轮 19 的控件层钉死保留不动（双保险）
+            .frame(
+                width: surfacePinnedWidth,
+                height: surfacePinnedHeight
+            )
+            .ignoresSafeArea()
+        } else {
+            PlayerLayerView(
+                player: engine.player,
+                fit: fit,
+                videoSize: engine.presentationSize,
+                pipBridge: pipBridge,
+                backdropTransparent: backdropCoverURL != nil
+            )
+            // 同上（修复轮 20）：系统内核表面同样钉死
+            // 窗口尺寸，PlayerContainerView 在真实屏宽
+            // 内做等比 fit，不再被协商尺寸撑大裁切
+            .frame(
+                width: surfacePinnedWidth,
+                height: surfacePinnedHeight
+            )
+            .ignoresSafeArea()
+        }
+    }
+
+    /// 弹幕层（CI 补丁 3 从 body 抽出）：原闭包内的
+    /// 基准尺寸 if 赋值处在 run #56 报 780 行类型
+    /// 检查超时；抽出单独成属性后，闭包内中间量
+    /// 全部显式类型先行——宽 / 高 / 中心先落本地量，
+    /// 视图链只引用本地量，不再在修饰符实参里现算
+    /// CGRect 成员
+    private var danmakuLayer: some View {
+        GeometryReader { proxy in
+            // 画面矩形按窗口尺寸算（修复轮 20）：proxy
+            // 是协商尺寸、会被播放表面撑大，弹幕盒子跟
+            // 着出界（2.0.3 图 2 弹幕左右被切同源）
+            // 基准尺寸分步取（CI 补丁 2：原三目式
+            // 在 735 行再次触发类型检查超时，改
+            // if 赋值，取值规则一字不变——窗口宽
+            // 有效用窗口尺寸，否则用 proxy 实测）
+            var baseSize: CGSize = proxy.size
+            if windowSize.width > 0 {
+                baseSize = windowSize
+            }
+            // 画面矩形 + 横屏控件避让整段计算已抽
+            // 到 danmakuFrameRect（显式返回类型），
+            // 闭包内只留取值与渲染
+            let danmakuRect: CGRect =
+                danmakuFrameRect(in: baseSize)
+            let overlayWidth: CGFloat = danmakuRect.width
+            let overlayHeight: CGFloat = danmakuRect.height
+            let overlayMidX: CGFloat = danmakuRect.midX
+            let overlayMidY: CGFloat = danmakuRect.midY
+            DanmakuOverlay(
+                engine: engine, controller: danmakuController
+            )
+            .frame(width: overlayWidth, height: overlayHeight)
+            .position(x: overlayMidX, y: overlayMidY)
+        }
+        .ignoresSafeArea()
+    }
+
+    /// 锁定态锁钮层（CI 补丁 3 从 body 抽出）：原
+    /// 闭包内三处 padding 是「三目 + 算术」嵌在修饰
+    /// 符实参里，同属超时风险形状，一并抽出并先把
+    /// 三个边距落成显式类型本地量（取值与原三目
+    /// 逐项等价）
+    @ViewBuilder
+    private var lockPeekLayer: some View {
+        if locked, lockPeek {
+            // 锁定态锁钮位置对齐 Flutter：竖屏页在右上角
+            // （安全区顶 + 6、右 12），横屏页在左侧居中；
+            // 旧版无定位直接落在屏幕正中，已改
+            GeometryReader { proxy in
+                let portrait: Bool =
+                    proxy.size.height > proxy.size.width
+                var topPadding: CGFloat = 0
+                var trailingPadding: CGFloat = 0
+                var leadingPadding: CGFloat = 0
+                if portrait {
+                    topPadding = windowSafeInsets.top + 6
+                    trailingPadding = 12
+                } else {
+                    leadingPadding =
+                        windowSafeInsets.leading + 10
+                }
+                lockButton(peekOnly: true)
+                    .frame(
+                        maxWidth: .infinity, maxHeight: .infinity,
+                        alignment: portrait ? .topTrailing : .leading
+                    )
+                    .padding(.top, topPadding)
+                    .padding(.trailing, trailingPadding)
+                    .padding(.leading, leadingPadding)
+            }
+            .ignoresSafeArea()
+        }
+    }
+
     var body: some View {
         ZStack {
             backdropLayer
@@ -715,47 +850,7 @@ struct PlayerPage: View {
             }
             .ignoresSafeArea()
             .allowsHitTesting(false)
-            if engine.activeKernel == .software,
-               let softwareRequest = engine.softwareRequest {
-                // 软件内核表面：只出画面，控件仍走本页
-                // 原有的一套（引擎转发到内核）
-                SoftwarePlayerSurface(
-                    request: softwareRequest,
-                    engine: engine,
-                    fit: fit,
-                    muted: engine.player.isMuted,
-                    pipBridge: softwarePipBridge
-                )
-                // 表面尺寸钉死窗口（修复轮 20，条目 5 源头
-                // 治理）：UIViewRepresentable 的 fitting 尺寸
-                // 随视频维度走（1080 宽 → ≈540），不钉死时
-                // 容器被撑得比屏宽、居中后画面左右各裁
-                // ≈69pt（2.0.3 图 2 横版视频竖屏播左右缺
-                // 失）；钉死后容器 = 窗口，.auto 的等比 fit
-                // 在屏内完整呈现整幅画面，上下透出模糊
-                // 背景。轮 19 的控件层钉死保留不动（双保险）
-                .frame(
-                    width: surfacePinnedWidth,
-                    height: surfacePinnedHeight
-                )
-                .ignoresSafeArea()
-            } else {
-                PlayerLayerView(
-                    player: engine.player,
-                    fit: fit,
-                    videoSize: engine.presentationSize,
-                    pipBridge: pipBridge,
-                    backdropTransparent: backdropCoverURL != nil
-                )
-                // 同上（修复轮 20）：系统内核表面同样钉死
-                // 窗口尺寸，PlayerContainerView 在真实屏宽
-                // 内做等比 fit，不再被协商尺寸撑大裁切
-                .frame(
-                    width: surfacePinnedWidth,
-                    height: surfacePinnedHeight
-                )
-                .ignoresSafeArea()
-            }
+            surfaceLayer
 
             // 弹幕层在画面之上、手势层之下（弹幕不吃手势）；
             // 无弹幕数据源或开关关闭时自身不渲染。
@@ -768,35 +863,7 @@ struct PlayerPage: View {
             // contentMode + naturalSize 算（scaleAspectFit/
             // Fill 等比、scaleToFill 全屏）。尺寸未知时
             // 回退全屏（与旧行为一致，不丢弹幕）
-            GeometryReader { proxy in
-                // 画面矩形按窗口尺寸算（修复轮 20）：proxy
-                // 是协商尺寸、会被播放表面撑大，弹幕盒子跟
-                // 着出界（2.0.3 图 2 弹幕左右被切同源）
-                // 基准尺寸分步取（CI 补丁 2：原三目式
-                // 在 735 行再次触发类型检查超时，改
-                // if 赋值，取值规则一字不变——窗口宽
-                // 有效用窗口尺寸，否则用 proxy 实测）
-                var baseSize: CGSize = proxy.size
-                if windowSize.width > 0 {
-                    baseSize = windowSize
-                }
-                // 画面矩形 + 横屏控件避让整段计算已抽
-                // 到 danmakuFrameRect（显式返回类型），
-                // 闭包内只留取值与渲染
-                let danmakuRect: CGRect =
-                    danmakuFrameRect(in: baseSize)
-                DanmakuOverlay(
-                    engine: engine, controller: danmakuController
-                )
-                .frame(
-                    width: danmakuRect.width,
-                    height: danmakuRect.height
-                )
-                .position(
-                    x: danmakuRect.midX, y: danmakuRect.midY
-                )
-            }
-            .ignoresSafeArea()
+            danmakuLayer
 
             gestureSurface
 
@@ -805,23 +872,7 @@ struct PlayerPage: View {
             if controlsVisible, !locked, engine.phase != .failed {
                 chrome
             }
-            if locked, lockPeek {
-                // 锁定态锁钮位置对齐 Flutter：竖屏页在右上角
-                // （安全区顶 + 6、右 12），横屏页在左侧居中；
-                // 旧版无定位直接落在屏幕正中，已改
-                GeometryReader { proxy in
-                    let portrait = proxy.size.height > proxy.size.width
-                    lockButton(peekOnly: true)
-                        .frame(
-                            maxWidth: .infinity, maxHeight: .infinity,
-                            alignment: portrait ? .topTrailing : .leading
-                        )
-                        .padding(.top, portrait ? windowSafeInsets.top + 6 : 0)
-                        .padding(.trailing, portrait ? 12 : 0)
-                        .padding(.leading, portrait ? 0 : windowSafeInsets.leading + 10)
-                }
-                .ignoresSafeArea()
-            }
+            lockPeekLayer
             if engine.isPaused, engine.phase == .ready, !locked {
                 pausedMark
             }
@@ -1632,8 +1683,12 @@ struct PlayerPage: View {
             // 顶部徽章位置对齐 Flutter：倍速徽章 top = 安全区
             // 顶 + 76（旧版写死 64，与顶栏间距随设备漂移）；
             // toast 悬在底部控件块上方（竖屏 = 安全区底 + 132）
-            let topPad = portrait ? insets.top + 76 : 64.0
-            let toastPad = portrait ? insets.bottom + 132 : 120.0
+            var topPad: CGFloat = 64
+            var toastPad: CGFloat = 120
+            if portrait {
+                topPad = insets.top + 76
+                toastPad = insets.bottom + 132
+            }
             VStack {
                 if boostActive {
                     badgeCapsule("倍速播放中")
@@ -1712,8 +1767,22 @@ struct PlayerPage: View {
             // ≈540pt（屏宽 402），控件按它布局后居中
             // 裁切、顶/底栏两侧溢出。窗口尺寸取不到时
             // 才回落 proxy 实测值
-            let layoutSize = windowSize.width > 0 ? windowSize : proxy.size
-            let portrait = layoutSize.height > layoutSize.width
+            var layoutSize: CGSize = proxy.size
+            if windowSize.width > 0 {
+                layoutSize = windowSize
+            }
+            let portrait: Bool =
+                layoutSize.height > layoutSize.width
+            // 渐变罩高度先落本地量（CI 补丁 3）：原为
+            // .frame(height:) 实参里的三目，与 735 行
+            // 超时同形状，一并拆开（取值不变：竖屏
+            // 130/220、横屏 110/150）
+            var topGradientHeight: CGFloat = 110
+            var bottomGradientHeight: CGFloat = 150
+            if portrait {
+                topGradientHeight = 130
+                bottomGradientHeight = 220
+            }
             // 默认居中对齐：栏体钉死窗口尺寸后靠它在
             // 协商层内双向居中、与窗口中心重合（修复轮 19）
             ZStack {
@@ -1722,13 +1791,13 @@ struct PlayerPage: View {
                         colors: [Color.black.opacity(0.45), .clear],
                         startPoint: .top, endPoint: .bottom
                     )
-                    .frame(height: portrait ? 130 : 110)
+                    .frame(height: topGradientHeight)
                     Spacer()
                     LinearGradient(
                         colors: [.clear, Color.black.opacity(0.78)],
                         startPoint: .top, endPoint: .bottom
                     )
-                    .frame(height: portrait ? 220 : 150)
+                    .frame(height: bottomGradientHeight)
                 }
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
@@ -1784,6 +1853,17 @@ struct PlayerPage: View {
     /// 是顶栏拥挤溢出的放大器；现按钮改 plain、视觉
     /// 尺寸由胶囊统一管（胶囊高 44，图标命中框 38×44，
     /// 44 是命中高不是视觉直径，字形 16pt）
+    /// 横屏标题限宽（CI 补丁 3 从 topBar 的 .frame
+    /// 实参里抽出）：原为「比较 + 三目」嵌在修饰符
+    /// 实参中，与历次类型检查超时同形状；取值
+    /// 不变——横屏 200、竖屏 nil（不限制）
+    private var titleMaxWidth: CGFloat? {
+        if windowSize.width > windowSize.height {
+            return 200
+        }
+        return nil
+    }
+
     private var topBar: some View {
         HStack(spacing: 8) {
             HStack(spacing: 2) {
@@ -1807,8 +1887,7 @@ struct PlayerPage: View {
                     // 最宽 200、超出截断；竖屏不限制（与
                     // 2.0.3 已验好的形态一致）
                     .frame(
-                        maxWidth: windowSize.width > windowSize.height
-                            ? 200 : nil,
+                        maxWidth: titleMaxWidth,
                         alignment: .leading
                     )
             }
@@ -2047,6 +2126,12 @@ struct PlayerPage: View {
     private var sliderRow: some View {
         ZStack(alignment: .leading) {
             GeometryReader { geometry in
+                // 缓冲宽度先落本地量（CI 补丁 3）：原为
+                // 同一复合表达式在 .frame 与 .position
+                // 实参里各算一遍，拆开只算一次（仅在
+                // duration > 0 的分支里使用，取值不变）
+                let bufferedWidth: CGFloat = geometry.size.width
+                    * min(1, engine.bufferedPosition / engine.duration)
                 Capsule()
                     .fill(.white.opacity(0.22))
                     .frame(height: 4)
@@ -2054,16 +2139,8 @@ struct PlayerPage: View {
                 if engine.duration > 0 {
                     Capsule()
                         .fill(.white.opacity(0.45))
-                        .frame(
-                            width: geometry.size.width
-                                * min(1, engine.bufferedPosition / engine.duration),
-                            height: 4
-                        )
-                        .position(
-                            x: geometry.size.width
-                                * min(1, engine.bufferedPosition / engine.duration) / 2,
-                            y: 14
-                        )
+                        .frame(width: bufferedWidth, height: 4)
+                        .position(x: bufferedWidth / 2, y: 14)
                 }
             }
             .frame(height: 28)
