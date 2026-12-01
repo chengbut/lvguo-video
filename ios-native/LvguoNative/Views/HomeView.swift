@@ -55,7 +55,7 @@ struct HomeView: View {
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
                         VStack(alignment: .leading, spacing: 16) {
-                            headerRow(floating: false)
+                            headerRow
                             GlassSegmentedControl(selection: $sourceKind)
                             if sourceKind == .station {
                                 stationModeToggle
@@ -98,18 +98,23 @@ struct HomeView: View {
     }
 
     /// 流/网格切换（修复轮 17）：小号玻璃胶囊，选中
-    /// 态与分类 chip 同口径（绿 tint）
+    /// 态与分类 chip 同口径（绿 tint）。修复轮 19 起
+    /// 本体抽出供悬浮页头容器内联用（无前置 Spacer 版）
     private var stationModeToggle: some View {
         HStack {
             Spacer()
-            HStack(spacing: 6) {
-                stationModeButton(
-                    .feed, title: "推荐流", icon: "play.rectangle.on.rectangle"
-                )
-                stationModeButton(
-                    .grid, title: "网格", icon: "square.grid.2x2"
-                )
-            }
+            stationModeToggleInline
+        }
+    }
+
+    private var stationModeToggleInline: some View {
+        HStack(spacing: 6) {
+            stationModeButton(
+                .feed, title: "推荐流", icon: "play.rectangle.on.rectangle"
+            )
+            stationModeButton(
+                .grid, title: "网格", icon: "square.grid.2x2"
+            )
         }
     }
 
@@ -138,65 +143,97 @@ struct HomeView: View {
         )
     }
 
-    /// 悬浮页头（修复轮 18）：推荐流模式下叠在画面
-    /// 顶部的胶囊组——标题进玻璃胶囊（与播放页胶囊
-    /// 同口径），分段控件与模式切换本就是玻璃件，
-    /// 整组不占布局高度
+    /// 悬浮页头（修复轮 18 首版为散落的胶囊组；修复
+    /// 轮 19 收成一个容器）：推荐流模式下叠在画面顶
+    /// 部的一整块玻璃容器——第一行「首页」标题 + 眼睛
+    /// /搜索，第二行站源/文件源分段 + 推荐流/网格并
+    /// 排。全组统一贴顶部安全区下方、左右边距 16 与
+    /// 页面内容对齐，不占布局高度。旧版三件套各带各
+    /// 的玻璃、各占一行还左右不一（模式切换靠 Spacer
+    /// 顶到右侧单独一行），在全屏画面上散落三个高度、
+    /// 压住人物额头（2.0.2 真机图 B），本轮合并
     private var floatingHeader: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            headerRow(floating: true)
-            GlassSegmentedControl(selection: $sourceKind)
-            stationModeToggle
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("首页")
+                    .font(.headline.weight(.bold))
+                Spacer()
+                if sourceKind == .station {
+                    stationHeaderActions(floating: true)
+                }
+            }
+            HStack(spacing: 10) {
+                GlassSegmentedControl(selection: $sourceKind)
+                Spacer()
+                stationModeToggleInline
+            }
         }
-        .padding(.horizontal)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24))
+        .padding(.horizontal, 16)
         .padding(.top, 4)
     }
 
-    /// 自定义页头：标题与站源侧按钮（封面模糊眼睛、
-    /// 搜索）一行放完，按钮走原生玻璃圆形底。
-    /// floating = 悬浮在推荐流画面上：标题改小号并
-    /// 进玻璃胶囊，保证压在视频上也可读
-    private func headerRow(floating: Bool) -> some View {
+    /// 站源侧页头按钮（封面模糊眼睛 + 搜索）：悬浮
+    /// 容器与流内页头共用。floating 决定外观——悬浮
+    /// 时按钮不再各自带玻璃圆底（容器已是玻璃，图标
+    /// 直接落容器上，36×36 命中框）；流内保持原玻璃圆钮
+    private func stationHeaderActions(floating: Bool) -> some View {
         HStack(spacing: 8) {
-            if floating {
-                Text("首页")
-                    .font(.headline.weight(.bold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .glassEffect(.regular, in: Capsule())
-            } else {
-                Text("首页")
-                    .font(.title2.weight(.bold))
-            }
-            Spacer()
-            if sourceKind == .station {
-                // 封面模糊眼睛按钮（外观设置开启「封面模糊
-                // 按钮」才出现）：切换会话模糊模式 全部 ↔ 关闭
-                if appearance.blurCoversButton {
-                    Button {
-                        blurState.toggle()
-                    } label: {
+            // 封面模糊眼睛按钮（外观设置开启「封面模糊
+            // 按钮」才出现）：切换会话模糊模式 全部 ↔ 关闭
+            if appearance.blurCoversButton {
+                Button {
+                    blurState.toggle()
+                } label: {
+                    if floating {
+                        Image(systemName: blurState.mode == "off"
+                            ? "eye.slash" : "eye")
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    } else {
                         Image(systemName: blurState.mode == "off"
                             ? "eye.slash" : "eye")
                             .frame(width: 38, height: 38)
                             .glassEffect(.regular.interactive(), in: Circle())
                     }
-                    .buttonStyle(.plain)
                 }
-                NavigationLink {
-                    SearchView()
-                } label: {
+                .buttonStyle(.plain)
+            }
+            NavigationLink {
+                SearchView()
+            } label: {
+                if floating {
+                    Image(systemName: "magnifyingglass")
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                } else {
                     Image(systemName: "magnifyingglass")
                         .frame(width: 38, height: 38)
                         .glassEffect(.regular.interactive(), in: Circle())
                 }
-                .buttonStyle(.plain)
-                // 推入搜索页 = 离开推荐流（修复轮 18）：
-                // 点按同时置导航挂起，流暂停；返回时
-                // HomeView.onAppear 复位恢复
-                .simultaneousGesture(
-                    TapGesture().onEnded { navSuspended = true }
-                )
+            }
+            .buttonStyle(.plain)
+            // 推入搜索页 = 离开推荐流（修复轮 18）：
+            // 点按同时置导航挂起，流暂停；返回时
+            // HomeView.onAppear 复位恢复
+            .simultaneousGesture(
+                TapGesture().onEnded { navSuspended = true }
+            )
+        }
+    }
+
+    /// 自定义页头（流内版，网格/文件源模式）：标题与
+    /// 站源侧按钮一行放完。悬浮版已由 floatingHeader
+    /// 独立承载（修复轮 19），不再走这里
+    private var headerRow: some View {
+        HStack(spacing: 8) {
+            Text("首页")
+                .font(.title2.weight(.bold))
+            Spacer()
+            if sourceKind == .station {
+                stationHeaderActions(floating: false)
             }
         }
     }

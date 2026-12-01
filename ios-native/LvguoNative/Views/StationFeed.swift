@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 站源页视图模式（修复轮 17）：推荐流（默认）/ 网格
 /// （原有实现）。切换状态不持久化，每次冷启动回推荐流
@@ -529,6 +530,25 @@ private struct FeedCellView: View {
         _drama = State(initialValue: item)
     }
 
+    /// 底部信息区避让高度（修复轮 19）：条目整屏出血，
+    /// 系统悬浮标签栏压在画面底部（2.0.2 真机图 B 实测
+    /// 标签栏上沿距屏底 ≈84pt），旧版信息区底边距只
+    /// 18pt，简介整行钻到标签栏后面被压住、左右裁切。
+    /// 现底边距 = 窗口安全区底（真机 34）+ 标签栏区
+    /// 62 = 96：信息区底边落在距屏底 96pt 处，在标签
+    /// 栏上沿上方再留 ≈12pt 间隔。安全区读 UIKit key
+    /// window（与播放页 windowSafeInsets 同源：本视图
+    /// 链整体 ignoresSafeArea，SwiftUI 安全区恒为 0
+    /// 不可用）；取不到窗口回落 34
+    private var feedBottomInset: CGFloat {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first { $0.activationState == .foregroundActive }
+            ?? scenes.first
+        let bottom = scene?.keyWindow?.safeAreaInsets.bottom ?? 34
+        return bottom + 62
+    }
+
     /// 画面填充：竖屏内容裁切铺满（红果式全屏观感），
     /// 横屏内容等比适配不裁切；尺寸未知前按竖屏处理
     private var feedFit: VideoFitMode {
@@ -573,16 +593,23 @@ private struct FeedCellView: View {
                     )
                 }
             }
-            // 底部信息层（不吃手势，点按整条进全屏）
+            // 底部信息层（不吃手势，点按整条进全屏）；
+            // 渐变罩高度随信息区上移加高（修复轮 19），
+            // 保证抬高后的标题/简介仍压在渐变上可读
             VStack {
                 Spacer()
                 LinearGradient(
                     colors: [.clear, .black.opacity(0.65)],
                     startPoint: .top, endPoint: .bottom
                 )
-                .frame(height: 190)
+                .frame(height: 250)
             }
             .allowsHitTesting(false)
+            // 信息区顺序（修复轮 19，用户 21:13 定）：
+            // 剧名（主标题、整行）→ 集数/状态行 → 简介
+            // （最多两行）→ 全屏提示；整区上移避让悬浮
+            // 标签栏（见 feedBottomInset），不再钻到
+            // 标签栏后面被压住裁切（2.0.2 真机图 B）
             VStack(alignment: .leading, spacing: 6) {
                 Spacer()
                 Text(drama.title)
@@ -622,7 +649,7 @@ private struct FeedCellView: View {
                     Text(drama.desc)
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.75))
-                        .lineLimit(1)
+                        .lineLimit(2)
                 }
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -635,7 +662,7 @@ private struct FeedCellView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
-            .padding(.bottom, 18)
+            .padding(.bottom, feedBottomInset)
             .allowsHitTesting(false)
             if openingFull {
                 ProgressView()

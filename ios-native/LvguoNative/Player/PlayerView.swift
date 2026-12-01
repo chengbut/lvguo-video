@@ -602,16 +602,33 @@ struct PlayerPage: View {
     /// 定位一律改读 UIKit key window 的 safeAreaInsets
     /// （不经 SwiftUI 安全区传播，恒为设备真实值；
     /// 取不到窗口时回退为 0，与旧行为一致不崩）
-    private var windowSafeInsets: EdgeInsets {
+    private var keyWindow: UIWindow? {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
         let scene = scenes.first { $0.activationState == .foregroundActive }
             ?? scenes.first
-        let ui = scene?.keyWindow?.safeAreaInsets ?? .zero
+        return scene?.keyWindow
+    }
+
+    private var windowSafeInsets: EdgeInsets {
+        let ui = keyWindow?.safeAreaInsets ?? .zero
         return EdgeInsets(
             top: ui.top, leading: ui.left,
             bottom: ui.bottom, trailing: ui.right
         )
+    }
+
+    /// 窗口尺寸（修复轮 19）：与 windowSafeInsets 同源
+    /// （UIKit key window bounds）。控件层布局一律按它
+    /// 钉死，不再吃 body ZStack 的协商尺寸——2.0.2 真机
+    /// 截图逐元素反推：控件层实际按 ≈540pt 宽布局（视频
+    /// 1080 宽 ÷ 2，协商宽被同 ZStack 的播放表面 fitting
+    /// 尺寸撑大），402pt 屏上顶/底栏居中后两侧各裁
+    /// ≈69pt（标题起点 16pt vs 设计 64pt、集数条左字
+    /// 被切、齿轮按钮只剩残片）。取不到窗口时为 .zero，
+    /// 调用方回落 GeometryReader 实测值
+    private var windowSize: CGSize {
+        keyWindow?.bounds.size ?? .zero
     }
 
     /// 横屏视频的模糊背景封面（修复轮 18）：会话带了
@@ -1593,17 +1610,30 @@ struct PlayerPage: View {
     /// 横屏 110/150），但顶/底栏本体按真实安全区落位：
     /// 顶栏 top = 安全区顶（Flutter header 的 Positioned
     /// top = padding.top、高 48），底栏 bottom = 安全区底。
-    /// 竖屏底部照 Flutter 竖屏页：玻璃控制块（圆角 20，
-    /// 控制行 + 进度行）+ 下方独立集数条（高 44）；横屏保持
-    /// 修复轮 2 对齐横屏页的整行工具栏。
+    /// 修复轮 19：顶栏收成左右两个玻璃胶囊（左 = 返回 +
+    /// 剧名，右 = 网速/时钟/小窗/设置），竖屏底栏把控制
+    /// 块与集数条合并成一个玻璃胶囊（控制行 + 进度行 +
+    /// 「第 X 集」小字行），不再有第二条分离的宽条；
+    /// 横屏工具栏同样收进一个胶囊。栏体布局尺寸钉死
+    /// 窗口（见 windowSize），不吃协商尺寸。
     private var chrome: some View {
         GeometryReader { proxy in
             // 注意：本 GeometryReader 自带 ignoresSafeArea，
             // proxy.safeAreaInsets 恒为 0，定位只能用
             // windowSafeInsets（UIKit key window，修复轮 6）
             let insets = windowSafeInsets
-            let portrait = proxy.size.height > proxy.size.width
-            ZStack(alignment: .top) {
+            // 布局尺寸钉死窗口（修复轮 19）：proxy 是
+            // body ZStack 的协商尺寸，会被同 ZStack 的
+            // 播放表面（UIViewRepresentable，fitting
+            // 尺寸随视频维度走）撑大——2.0.2 真机实测
+            // ≈540pt（屏宽 402），控件按它布局后居中
+            // 裁切、顶/底栏两侧溢出。窗口尺寸取不到时
+            // 才回落 proxy 实测值
+            let layoutSize = windowSize.width > 0 ? windowSize : proxy.size
+            let portrait = layoutSize.height > layoutSize.width
+            // 默认居中对齐：栏体钉死窗口尺寸后靠它在
+            // 协商层内双向居中、与窗口中心重合（修复轮 19）
+            ZStack {
                 VStack(spacing: 0) {
                     LinearGradient(
                         colors: [Color.black.opacity(0.45), .clear],
@@ -1620,13 +1650,14 @@ struct PlayerPage: View {
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
 
+                // 顶/底栏本体钉死窗口尺寸并在 ZStack 内
+                // 居中：协商层比窗口宽时，居中点与窗口
+                // 中心重合，栏体正好落回屏内（修复轮 19）
                 VStack(spacing: 0) {
                     topBar
                     Spacer()
                     if portrait {
-                        portraitBottomBlock
-                        portraitEpisodeStrip
-                            .padding(.top, 8)
+                        portraitBottomCapsule
                     } else {
                         bottomControls
                     }
@@ -1635,10 +1666,14 @@ struct PlayerPage: View {
                 .padding(.bottom, insets.bottom + 2)
                 .padding(.leading, insets.leading)
                 .padding(.trailing, insets.trailing)
+                .frame(width: layoutSize.width, height: layoutSize.height)
 
-                lockButton(peekOnly: false)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .padding(.leading, insets.leading + 10)
+                HStack {
+                    lockButton(peekOnly: false)
+                    Spacer()
+                }
+                .padding(.leading, insets.leading + 10)
+                .frame(width: layoutSize.width, height: layoutSize.height)
             }
         }
         .ignoresSafeArea()
@@ -1657,69 +1692,91 @@ struct PlayerPage: View {
         )
     }
 
+    /// 顶栏（修复轮 19 胶囊合并）：只剩左右两个玻璃
+    /// 胶囊——左胶囊 = 返回 + 剧名（主标题，剧名全名
+    /// 只在这里出现，用户 21:13 定），右胶囊 = 网速 /
+    /// 时钟 / 小窗 / 设置。旧版每个按钮各自 .glass
+    /// 按钮样式：样式自带内边距把每个按钮的布局尺寸
+    /// 撑到 ≈67pt（真机量得相邻按钮中心距 75 = 67+8），
+    /// 是顶栏拥挤溢出的放大器；现按钮改 plain、视觉
+    /// 尺寸由胶囊统一管（胶囊高 44，图标命中框 38×44，
+    /// 44 是命中高不是视觉直径，字形 16pt）
     private var topBar: some View {
         HStack(spacing: 8) {
-            Button {
-                saveProgressNow()
-                engine.pause()
-                dismiss()
-            } label: {
-                // 命中域 44×44（修复轮 17）：旧版只有
-                // 图标 + 10pt 内边距，瞄按钮差几像素就
-                // 落进手势层被当作点按显隐（诊断报告
-                // §3.1(d) 的放大器）
-                Image(systemName: "chevron.left")
-                    .font(.headline)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+            HStack(spacing: 2) {
+                Button {
+                    saveProgressNow()
+                    engine.pause()
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 38, height: 44)
+                        .contentShape(Rectangle())
+                }
+                Text(displayTitle)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .shadow(color: .black.opacity(0.6), radius: 4)
             }
-            .buttonStyle(.glass)
-            Text(displayTitle)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-                .shadow(color: .black.opacity(0.6), radius: 4)
+            .padding(.leading, 2)
+            .padding(.trailing, 12)
+            .frame(height: 44)
+            .glassEffect(.regular, in: Capsule())
+
             Spacer()
-            if settings.showNetworkSpeed, !engine.networkSpeedText.isEmpty {
-                Text(engine.networkSpeedText)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.9))
-            }
-            if settings.showClock {
-                TimelineView(.periodic(from: Date(), by: 20)) { context in
-                    Text(Self.wallClock(context.date))
+
+            HStack(spacing: 2) {
+                if settings.showNetworkSpeed,
+                   !engine.networkSpeedText.isEmpty {
+                    Text(engine.networkSpeedText)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.9))
+                        .padding(.leading, 10)
+                }
+                if settings.showClock {
+                    TimelineView(.periodic(from: Date(), by: 20)) { context in
+                        Text(Self.wallClock(context.date))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
+                    .padding(
+                        .leading,
+                        settings.showNetworkSpeed
+                            && !engine.networkSpeedText.isEmpty ? 4 : 10
+                    )
+                }
+                // 小窗按钮常显（修复轮 13）：possible 在软件
+                // 内核链路上不可靠，作显隐条件会出现「控件
+                // 没有」且无任何反馈；常显 + 未就绪时半透明，
+                // 点击由桥给出成败反馈（见 SoftwarePiPBridge）
+                Button {
+                    startPiP()
+                } label: {
+                    Image(systemName: "pip.enter")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 38, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .opacity(pipPossibleNow ? 1 : 0.45)
+                Button {
+                    showSettings = true
+                    showControls()
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 38, height: 44)
+                        .contentShape(Rectangle())
                 }
             }
-            // 小窗按钮常显（修复轮 13）：possible 在软件
-            // 内核链路上不可靠，作显隐条件会出现「控件
-            // 没有」且无任何反馈；常显 + 未就绪时半透明，
-            // 点击由桥给出成败反馈（见 SoftwarePiPBridge）
-            Button {
-                startPiP()
-            } label: {
-                // 命中域 44×44（修复轮 17，同返回钮）
-                Image(systemName: "pip.enter")
-                    .font(.headline)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.glass)
-            .opacity(pipPossibleNow ? 1 : 0.45)
-            Button {
-                showSettings = true
-                showControls()
-            } label: {
-                // 命中域 44×44（修复轮 17，同返回钮）
-                Image(systemName: "gearshape")
-                    .font(.headline)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.glass)
+            .padding(.trailing, 2)
+            .frame(height: 44)
+            .glassEffect(.regular, in: Capsule())
         }
         .padding(.horizontal, 12)
+        .foregroundStyle(.white)
+        .buttonStyle(.plain)
     }
 
     private static func wallClock(_ date: Date) -> String {
@@ -1732,28 +1789,71 @@ struct PlayerPage: View {
     /// 渐变罩与安全区边距已上移到 chrome 统一处理，这里只剩
     /// 控件本体（旧版自带 200pt 渐变 + 底 10pt 是与 chrome
     /// 重复且压 Home 指示条的根源之一）。
+    /// 修复轮 19：整行收进一个玻璃胶囊，与竖屏同口径。
     private var bottomControls: some View {
         VStack(spacing: 2) {
             sliderRow
             toolbar
         }
         .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24))
+        .padding(.horizontal, 12)
     }
 
-    /// 竖屏底部玻璃控制块（对齐 Flutter 竖屏页 _controlBlock：
-    /// 圆角 20 玻璃、内边距 12/4、控制行 + 进度行）。控制行
-    /// 只放高频项（上下集/播放/时间/倍速/选集），清晰度与
-    /// 画面比例在设置面板、定时与小窗在下方集数条——不再像
-    /// 旧版把十个控件挤一行（用户反馈「布局不合理」的主因）。
-    private var portraitBottomBlock: some View {
-        VStack(spacing: 2) {
+    /// 竖屏底部合并胶囊（修复轮 19）：旧版是控制块
+    /// （圆角 20 玻璃）+ 下方独立集数条（胶囊玻璃）两条
+    /// 分离的宽条堆在底部，笨重且一起溢出。现合并成
+    /// 一个玻璃胶囊：控制行（上下集/播放/时间/倍速/
+    /// 选集）+ 进度行 + 集数小字行（只放「第 X 集」小字
+    /// 与定时入口；剧名全名归顶栏标题胶囊，不再进底
+    /// 部——用户 21:13 定）。小窗入口只保留顶栏右胶囊
+    /// 一处（旧集数条里的重复小窗钮删除，功能不变）
+    private var portraitBottomCapsule: some View {
+        VStack(spacing: 0) {
             portraitToolbar
             sliderRow
+            HStack(spacing: 8) {
+                if let caption = currentEpisodeCaption {
+                    if session?.onSelectEpisode != nil {
+                        Button {
+                            showEpisodes = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "list.number")
+                                    .font(.caption)
+                                Text(caption)
+                                    .font(.caption.weight(.medium))
+                            }
+                            .frame(height: 30)
+                            .contentShape(Rectangle())
+                        }
+                    } else {
+                        Text(caption)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                }
+                Spacer()
+                sleepMenuCompact
+            }
+            .padding(.top, 2)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20))
+        .padding(.vertical, 6)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24))
         .padding(.horizontal, 12)
+        .foregroundStyle(.white)
+        .buttonStyle(.plain)
+    }
+
+    /// 底部胶囊里的集数小字（修复轮 19）：只出「第 X 集」，
+    /// 不带剧名（剧名在顶栏标题胶囊）；无会话/无标签时不出
+    private var currentEpisodeCaption: String? {
+        guard let session,
+              session.episodeLabels.indices.contains(session.index)
+        else { return nil }
+        return "第 \(session.episodeLabels[session.index]) 集"
     }
 
     private var portraitToolbar: some View {
@@ -1826,54 +1926,13 @@ struct PlayerPage: View {
         .buttonStyle(.plain)
     }
 
-    /// 竖屏集数条（对齐 Flutter 竖屏页 _episodeStrip：独立于
-    /// 控制块、挂在安全区底上方）：左选集入口（带当前集），
-    /// 右定时停止与小窗（从旧整行工具栏挪来）。
-    private var portraitEpisodeStrip: some View {
-        HStack(spacing: 8) {
-            if let session, session.onSelectEpisode != nil {
-                Button {
-                    showEpisodes = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "list.number")
-                        Text(episodeStripTitle)
-                            .lineLimit(1)
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .frame(height: 44)
-                }
-            }
-            Spacer()
-            sleepMenu
-            // 小窗按钮常显（修复轮 13，同顶栏）；
-            // 命中域放大到 44×44（修复轮 17）
-            Button {
-                startPiP()
-            } label: {
-                Image(systemName: "pip.enter")
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .opacity(pipPossibleNow ? 1 : 0.45)
-        }
-        .foregroundStyle(.white)
-        .buttonStyle(.plain)
-        .padding(.horizontal, 16)
-        .glassEffect(.regular, in: Capsule())
-        .padding(.horizontal, 12)
-    }
+    /// 定时停止菜单（横屏工具栏与竖屏底部胶囊共用，
+    /// 标签高度按所在行传入：横屏行 48 / 竖屏小字行 30）
+    private var sleepMenu: some View { sleepMenuView(height: 48) }
 
-    private var episodeStripTitle: String {
-        guard let session,
-              session.episodeLabels.indices.contains(session.index) else {
-            return "选集"
-        }
-        return "选集 · 第 \(session.episodeLabels[session.index]) 集"
-    }
+    private var sleepMenuCompact: some View { sleepMenuView(height: 30) }
 
-    /// 定时停止菜单（横屏工具栏与竖屏集数条共用）
-    private var sleepMenu: some View {
+    private func sleepMenuView(height: CGFloat) -> some View {
         Menu {
             Button("关闭") { applySleep(.off) }
             Button("播完本集") { applySleep(.episodeEnd) }
@@ -1882,7 +1941,7 @@ struct PlayerPage: View {
             }
         } label: {
             Image(systemName: sleepOption == .off ? "moon" : "moon.zzz.fill")
-                .frame(width: 40, height: 48)
+                .frame(width: 40, height: height)
         }
         .simultaneousGesture(
             TapGesture().onEnded { controlsMenuOpened() }
