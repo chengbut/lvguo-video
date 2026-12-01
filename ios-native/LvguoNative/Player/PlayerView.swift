@@ -769,14 +769,18 @@ struct PlayerPage: View {
             // 画面矩形按窗口尺寸算（修复轮 20）：proxy
             // 是协商尺寸、会被播放表面撑大，弹幕盒子跟
             // 着出界（2.0.3 图 2 弹幕左右被切同源）
-            // 基准尺寸分步取（CI 补丁 2：原三目式
-            // 在 735 行再次触发类型检查超时，改
-            // if 赋值，取值规则一字不变——窗口宽
-            // 有效用窗口尺寸，否则用 proxy 实测）
-            var baseSize: CGSize = proxy.size
-            if windowSize.width > 0 {
-                baseSize = windowSize
-            }
+            // 基准尺寸分步取：窗口宽有效用窗口尺寸，
+            // 否则用 proxy 实测（取值规则自原三目起
+            // 一字未变）。形态用 let + 立即执行闭包
+            // （CI 补丁 4）：ViewBuilder 闭包内不许放
+            // 赋值语句，补丁 3 的 var + if 赋值在此
+            // 报 type '()' cannot conform to 'View'
+            let baseSize: CGSize = {
+                if windowSize.width > 0 {
+                    return windowSize
+                }
+                return proxy.size
+            }()
             // 画面矩形 + 横屏控件避让整段计算已抽
             // 到 danmakuFrameRect（显式返回类型），
             // 闭包内只留取值与渲染
@@ -809,16 +813,32 @@ struct PlayerPage: View {
             GeometryReader { proxy in
                 let portrait: Bool =
                     proxy.size.height > proxy.size.width
-                var topPadding: CGFloat = 0
-                var trailingPadding: CGFloat = 0
-                var leadingPadding: CGFloat = 0
-                if portrait {
-                    topPadding = windowSafeInsets.top + 6
-                    trailingPadding = 12
-                } else {
-                    leadingPadding =
-                        windowSafeInsets.leading + 10
-                }
+                // 三个边距用 let + 立即执行闭包（CI
+                // 补丁 4）：ViewBuilder 闭包内不许放
+                // 赋值语句，补丁 3 的 var + if 赋值
+                // 在此报 type '()' cannot conform
+                // to 'View'；取值与原三目逐项等价——
+                // 竖屏 top=安全区顶+6、trailing=12、
+                // leading=0；横屏 leading=安全区左
+                // +10、余 0
+                let topPadding: CGFloat = {
+                    if portrait {
+                        return windowSafeInsets.top + 6
+                    }
+                    return 0
+                }()
+                let trailingPadding: CGFloat = {
+                    if portrait {
+                        return 12
+                    }
+                    return 0
+                }()
+                let leadingPadding: CGFloat = {
+                    if portrait {
+                        return 0
+                    }
+                    return windowSafeInsets.leading + 10
+                }()
                 lockButton(peekOnly: true)
                     .frame(
                         maxWidth: .infinity, maxHeight: .infinity,
@@ -1683,12 +1703,24 @@ struct PlayerPage: View {
             // 顶部徽章位置对齐 Flutter：倍速徽章 top = 安全区
             // 顶 + 76（旧版写死 64，与顶栏间距随设备漂移）；
             // toast 悬在底部控件块上方（竖屏 = 安全区底 + 132）
-            var topPad: CGFloat = 64
-            var toastPad: CGFloat = 120
-            if portrait {
-                topPad = insets.top + 76
-                toastPad = insets.bottom + 132
-            }
+            // 两个边距用 let + 立即执行闭包（CI
+            // 补丁 4）：ViewBuilder 闭包内不许放赋
+            // 值语句，补丁 3 的 var + if 赋值在此
+            // 报 type '()' cannot conform to
+            // 'View'；取值不变——竖屏 安全区顶
+            // +76 / 安全区底+132，横屏 64/120
+            let topPad: CGFloat = {
+                if portrait {
+                    return insets.top + 76
+                }
+                return 64
+            }()
+            let toastPad: CGFloat = {
+                if portrait {
+                    return insets.bottom + 132
+                }
+                return 120
+            }()
             VStack {
                 if boostActive {
                     badgeCapsule("倍速播放中")
@@ -1767,22 +1799,38 @@ struct PlayerPage: View {
             // ≈540pt（屏宽 402），控件按它布局后居中
             // 裁切、顶/底栏两侧溢出。窗口尺寸取不到时
             // 才回落 proxy 实测值
-            var layoutSize: CGSize = proxy.size
-            if windowSize.width > 0 {
-                layoutSize = windowSize
-            }
+            // 形态用 let + 立即执行闭包（CI 补丁 4）：
+            // ViewBuilder 闭包内不许放赋值语句，补
+            // 丁 3 的 var + if 赋值在此报 type '()'
+            // cannot conform to 'View'；取值不变
+            let layoutSize: CGSize = {
+                if windowSize.width > 0 {
+                    return windowSize
+                }
+                return proxy.size
+            }()
             let portrait: Bool =
                 layoutSize.height > layoutSize.width
             // 渐变罩高度先落本地量（CI 补丁 3）：原为
             // .frame(height:) 实参里的三目，与 735 行
             // 超时同形状，一并拆开（取值不变：竖屏
             // 130/220、横屏 110/150）
-            var topGradientHeight: CGFloat = 110
-            var bottomGradientHeight: CGFloat = 150
-            if portrait {
-                topGradientHeight = 130
-                bottomGradientHeight = 220
-            }
+            // 形态用 let + 立即执行闭包（CI 补丁 4）：
+            // 与同闭包的 layoutSize 同理，ViewBuilder
+            // 内不许放赋值语句（CI 本轮未报到这两处，
+            // 同形隐患一并清）；取值不变
+            let topGradientHeight: CGFloat = {
+                if portrait {
+                    return 130
+                }
+                return 110
+            }()
+            let bottomGradientHeight: CGFloat = {
+                if portrait {
+                    return 220
+                }
+                return 150
+            }()
             // 默认居中对齐：栏体钉死窗口尺寸后靠它在
             // 协商层内双向居中、与窗口中心重合（修复轮 19）
             ZStack {
