@@ -1,30 +1,46 @@
 import SwiftUI
 import UIKit
 
+/// 标签选中态（修复轮 18）：TabView 的 selection 提
+/// 成共享对象注入环境——推荐流靠它感知「切到其他
+/// 标签页」来暂停（TabView 切标签不触发子页的
+/// onDisappear，这是唯一可靠信号）。只有推荐流读它
+final class TabSelectionStore: ObservableObject {
+    @Published var selected = 0
+    static let home = 0
+}
+
 /// 根视图：5 页 TabView。iOS 26 上 TabView 自带原生液态玻璃底栏，无需任何模拟。
 /// 外观设置在此全局生效：主题模式 → preferredColorScheme、
 /// 主题色板种子色 → 全局 tint、纯黑深色 → 窗口底色、
 /// 「在主页底栏显示历史」→ 历史页签的显隐。
 struct ContentView: View {
     @EnvironmentObject private var appearance: AppearanceStore
+    @StateObject private var tabSelection = TabSelectionStore()
 
     var body: some View {
-        TabView {
+        TabView(selection: $tabSelection.selected) {
             HomeView()
                 .tabItem { Label("首页", systemImage: "house.fill") }
+                .tag(0)
             if appearance.historyTab {
                 HistoryView()
                     .tabItem {
                         Label("历史", systemImage: "clock.arrow.circlepath")
                     }
+                    .tag(1)
             }
             ResourcesView()
                 .tabItem { Label("资源", systemImage: "square.stack.3d.up.fill") }
+                .tag(2)
             DownloadsView()
                 .tabItem { Label("下载", systemImage: "arrow.down.circle.fill") }
+                .tag(3)
             MineView()
                 .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
+                .tag(4)
         }
+        .environmentObject(tabSelection)
         .tint(
             appearance.themeColor == .white
                 ? Color.secondary : appearance.themeColor.seed

@@ -122,6 +122,18 @@ final class SettingsStore: ObservableObject {
     @Published var autoPictureInPicture: Bool { didSet { save() } }
     @Published var boostSpeed: Double { didSet { save() } }
     @Published var videoFit: String { didSet { save() } }
+    /// 播放内核偏好（修复轮 18）：auto / system /
+    /// software，默认 auto。didSet 除落盘外同步引擎侧
+    /// 镜像（KernelPreferenceStore），选核只经引擎读
+    /// 镜像一处判断
+    @Published var kernelPreference: String {
+        didSet {
+            save()
+            if let value = KernelPreference(rawValue: kernelPreference) {
+                KernelPreferenceStore.sync(value)
+            }
+        }
+    }
     /// 自动画中画默认开的一次性迁移标记（修复轮 13）：
     /// 随 save() 一起落盘；缺失时把 autoPictureInPicture
     /// 强制置 true 一次并写标记，之后以用户设置为准
@@ -164,6 +176,14 @@ final class SettingsStore: ObservableObject {
         boostSpeed = storedBoost > 0 ? storedBoost : 2.0
         let storedFit = JSON.dictString(dict["videoFit"])
         videoFit = VideoFitMode(rawValue: storedFit) != nil ? storedFit : VideoFitMode.auto.rawValue
+        let storedKernel = JSON.dictString(dict["kernelPreference"])
+        kernelPreference = KernelPreference(rawValue: storedKernel) != nil
+            ? storedKernel : KernelPreference.auto.rawValue
+        // 引擎侧镜像在 init 同步一次（didSet 在 init 里
+        // 不触发）：引擎读到的偏好与设置页始终一致
+        KernelPreferenceStore.sync(
+            KernelPreference(rawValue: kernelPreference) ?? .auto
+        )
         loading = false
         if !pipMigrationApplied {
             // 迁移结果（值 + 标记）立即落盘，保证「只强制一次」
@@ -190,6 +210,7 @@ final class SettingsStore: ObservableObject {
             "autoPipDefaultV2Applied": autoPipDefaultV2Applied,
             "boostSpeed": boostSpeed,
             "videoFit": videoFit,
+            "kernelPreference": kernelPreference,
         ], to: file)
     }
 }

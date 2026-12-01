@@ -15,6 +15,45 @@ enum PlaybackKernel: String {
     }
 }
 
+/// 播放内核偏好（修复轮 18，用户 2026-12-01 20:31
+/// 拍板）：自动 = 现状（来源记忆 + 失败自动换核）；
+/// 系统 / 软件 = 强制档，所有计划先走所选内核。
+/// 结构上播不了的组合（带 CENC 密钥选了系统、只有
+/// 播放列表文本选了软件）不静默换核：引擎明确提示
+/// 后才回退（见 PlaybackEngine.openWithRouting）。
+/// UI 侧的真源在 SettingsStore（settings.json 的
+/// kernelPreference 键）；引擎是普通类、拿不到设置
+/// 存储，这里用 UserDefaults 做引擎侧镜像，设置
+/// 初始化与每次变更时由 SettingsStore 同步过来，
+/// 选核判断全仓只经这一处读取
+enum KernelPreference: String, CaseIterable {
+    case auto
+    case system
+    case software
+
+    var label: String {
+        switch self {
+        case .auto: return "自动"
+        case .system: return "系统内核"
+        case .software: return "软件内核"
+        }
+    }
+}
+
+enum KernelPreferenceStore {
+    private static let key = "kernelPreference.v1"
+
+    static var current: KernelPreference {
+        KernelPreference(
+            rawValue: UserDefaults.standard.string(forKey: key) ?? ""
+        ) ?? .auto
+    }
+
+    static func sync(_ preference: KernelPreference) {
+        UserDefaults.standard.set(preference.rawValue, forKey: key)
+    }
+}
+
 /// 按来源记住「上次哪个内核播成功了」，落盘
 /// kernel-memory.json（与 settings.json 同目录）。
 /// 记忆键以来源（模块）id 为主，来源为空时用主机名。

@@ -21,6 +21,10 @@ struct HomeView: View {
     /// 站源视图模式（修复轮 17）：默认推荐流，网格为
     /// 原有实现；切换状态不持久化
     @State private var stationMode: StationViewMode = .feed
+    /// 导航挂起（修复轮 18）：从推荐流页头推入子页
+    /// （搜索）时置位、流暂停；回到首页（根视图重新
+    /// 出现）时复位恢复。只传给推荐流，网格不播不受影响
+    @State private var navSuspended = false
 
     /// 首页冷启动路径的模块调用超时（修复轮 17）：20 秒。
     /// 全局 60 秒守门（ModuleRuntimePool）不动，只缩
@@ -30,42 +34,49 @@ struct HomeView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 16) {
-                    headerRow
-                    GlassSegmentedControl(selection: $sourceKind)
-                    if sourceKind == .station {
-                        stationModeToggle
-                    }
-                }
-                .padding()
-                // 推荐流（修复轮 17）：全屏竖滑流需要
-                // 脱离外层 ScrollView 独占内容区（嵌套
-                // 同向滚动会互相抢手势）；其余模式仍走
-                // 原 ScrollView + 网格/文件列表
+            Group {
+                // 推荐流真全屏沉浸（修复轮 18）：流独占
+                // 整屏（含安全区），页头三件套改悬浮胶囊
+                // 组叠在画面顶部、不占布局高度；切回网格
+                // /文件源时恢复原来的页头在流内布局
                 if showsFeed, let provider = store.currentProvider() {
-                    StationFeedView(
-                        provider: provider,
-                        categoryId: selectedCategory,
-                        initialItems: items,
-                        initialPage: page,
-                        initialHasMore: hasMore
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ZStack(alignment: .top) {
+                        StationFeedView(
+                            provider: provider,
+                            categoryId: selectedCategory,
+                            initialItems: items,
+                            initialPage: page,
+                            initialHasMore: hasMore,
+                            navSuspended: navSuspended
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        floatingHeader
+                    }
                 } else {
-                    ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
                         VStack(alignment: .leading, spacing: 16) {
+                            headerRow(floating: false)
+                            GlassSegmentedControl(selection: $sourceKind)
                             if sourceKind == .station {
-                                stationContent
-                            } else {
-                                fileContent
+                                stationModeToggle
                             }
                         }
                         .padding()
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 16) {
+                                if sourceKind == .station {
+                                    stationContent
+                                } else {
+                                    fileContent
+                                }
+                            }
+                            .padding()
+                        }
                     }
                 }
             }
             .animation(.easeInOut(duration: 0.2), value: sourceKind)
+            .onAppear { navSuspended = false }
             // 紧凑自定义头（修复轮 15，UI-1）：系统大标题栏
             // 约 120pt、内容自屏幕约 21% 处才开始；隐藏
             // 系统标题栏、自绘一行「标题 + 搜索」与分段
@@ -127,12 +138,36 @@ struct HomeView: View {
         )
     }
 
+    /// 悬浮页头（修复轮 18）：推荐流模式下叠在画面
+    /// 顶部的胶囊组——标题进玻璃胶囊（与播放页胶囊
+    /// 同口径），分段控件与模式切换本就是玻璃件，
+    /// 整组不占布局高度
+    private var floatingHeader: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            headerRow(floating: true)
+            GlassSegmentedControl(selection: $sourceKind)
+            stationModeToggle
+        }
+        .padding(.horizontal)
+        .padding(.top, 4)
+    }
+
     /// 自定义页头：标题与站源侧按钮（封面模糊眼睛、
-    /// 搜索）一行放完，按钮走原生玻璃圆形底
-    private var headerRow: some View {
+    /// 搜索）一行放完，按钮走原生玻璃圆形底。
+    /// floating = 悬浮在推荐流画面上：标题改小号并
+    /// 进玻璃胶囊，保证压在视频上也可读
+    private func headerRow(floating: Bool) -> some View {
         HStack(spacing: 8) {
-            Text("首页")
-                .font(.title2.weight(.bold))
+            if floating {
+                Text("首页")
+                    .font(.headline.weight(.bold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .glassEffect(.regular, in: Capsule())
+            } else {
+                Text("首页")
+                    .font(.title2.weight(.bold))
+            }
             Spacer()
             if sourceKind == .station {
                 // 封面模糊眼睛按钮（外观设置开启「封面模糊
@@ -156,6 +191,12 @@ struct HomeView: View {
                         .glassEffect(.regular.interactive(), in: Circle())
                 }
                 .buttonStyle(.plain)
+                // 推入搜索页 = 离开推荐流（修复轮 18）：
+                // 点按同时置导航挂起，流暂停；返回时
+                // HomeView.onAppear 复位恢复
+                .simultaneousGesture(
+                    TapGesture().onEnded { navSuspended = true }
+                )
             }
         }
     }

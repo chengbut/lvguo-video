@@ -194,6 +194,20 @@ struct PlaybackSettingsView: View {
 
     var body: some View {
         List {
+            // 播放内核（修复轮 18）：自动 = 按来源记忆
+            // 与失败自动换核（原行为）；系统 / 软件 =
+            // 强制先走所选内核。所选内核结构上播不了
+            // 的内容（如加密流选了系统内核）会明确提示
+            // 后回退，不静默换核
+            Section {
+                Picker("播放内核", selection: $settings.kernelPreference) {
+                    ForEach(KernelPreference.allCases, id: \.self) { option in
+                        Text(option.label).tag(option.rawValue)
+                    }
+                }
+            } footer: {
+                Text("自动：按来源记忆选内核、播不了自动换。系统 / 软件：所有内容先走所选内核；加密流只能用软件内核、只有播放列表文本的内容只能用系统内核，遇到这类内容会提示后回退。")
+            }
             Picker("默认倍速", selection: $settings.speed) {
                 ForEach(Self.speeds, id: \.self) { speed in
                     Text(speedLabel(speed)).tag(speed)

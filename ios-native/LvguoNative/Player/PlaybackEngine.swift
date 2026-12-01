@@ -1897,6 +1897,10 @@ final class PlaybackEngine: ObservableObject {
     @Published private(set) var isStalled = false
     @Published private(set) var loadingMessage = "正在准备播放"
     @Published private(set) var failureText = ""
+    /// 一次性提示（修复轮 18）：强制内核档下结构回退
+    /// 时经此透出给播放页 toast（同时进日记），不静默
+    /// 换核。页面消费后可不清，靠值变化触发一次提示
+    @Published private(set) var noticeText = ""
     @Published private(set) var currentTime: Double = 0
     @Published private(set) var duration: Double = 0
     @Published private(set) var bufferedPosition: Double = 0
@@ -2278,6 +2282,7 @@ final class PlaybackEngine: ObservableObject {
                        self.activeKernel == .avplayer,
                        self.phase != .ready,
                        !self.triedSoftwareThisChain,
+                       KernelPreferenceStore.current == .auto,
                        KernelMemoryStore.shared.kernel(for: request) == nil,
                        let current = self.currentRequest,
                        current.url != nil {
@@ -2330,16 +2335,61 @@ final class PlaybackEngine: ObservableObject {
     /// 变体改选后以最终打开的请求记账（currentRequest
     /// 在此统一落定，内核记忆按它所属来源记，与改
     /// 选前同一口径）。
+    /// 选核合成（修复轮 18）：全仓唯一的选核判断点——
+    /// 用户偏好（设置「播放 → 播放内核」）先行，自动档
+    /// 才轮到密钥固定、来源记忆与默认系统内核。强制档
+    /// 下结构上播不了的组合（带密钥选了系统、只有播
+    /// 放列表文本选了软件）不静默换核：日记 + 页面
+    /// 提示（noticeText）双通道明示后才回退
+    private func notifyKernelFallback(_ message: String) {
+        DiaryStore.shared.add("路由：\(message)")
+        noticeText = message
+    }
+
     private func openWithRouting(_ request: PlaybackRequest, generation: Int) {
         currentRequest = request
+        let preference = KernelPreferenceStore.current
+        let hasKey = !request.decryptionKeyHex.isEmpty
+            && request.url != nil && !request.isLocal
+        let playlistOnly = request.url == nil
+            && !(request.playlistText ?? "").isEmpty
+        switch preference {
+        case .system where hasKey:
+            notifyKernelFallback(
+                "已选系统内核，但这条是加密流、系统内核没有解密口，已改用软件内核播放"
+            )
+            startSoftwareKernel(request, generation: generation)
+            return
+        case .software where playlistOnly:
+            notifyKernelFallback(
+                "已选软件内核，但这条只有播放列表文本、没有真实地址，软件内核打不开，已改用系统内核播放"
+            )
+            installAVPlayer(request, generation: generation)
+            return
+        case .system:
+            DiaryStore.shared.add("路由：用户强制系统内核")
+            installAVPlayer(request, generation: generation)
+            return
+        case .software:
+            if request.url != nil {
+                DiaryStore.shared.add("路由：用户强制软件内核")
+                startSoftwareKernel(request, generation: generation)
+                return
+            }
+            // 无地址也无播放列表文本：退回系统内核走
+            // 既有失败口径，不在此处假造错误
+            installAVPlayer(request, generation: generation)
+            return
+        case .auto:
+            break
+        }
         // 计划自带密钥（修复轮 10）：系统内核没有
         // CENC 解密口，带密钥的计划固定走软件内核
         // （密钥经 FFmpeg decryption_key 传入，见
         // SoftwarePlayerSurface.makeOptions）——优先
         // 级高于内核记忆，与老版「密钥随所选变体、
         // 播放器必带钥打开」同一条链路
-        if !request.decryptionKeyHex.isEmpty, request.url != nil,
-           !request.isLocal {
+        if hasKey {
             DiaryStore.shared.add(
                 "路由：计划自带密钥，加密流固定走软件内核（系统内核无 CENC 解密口）"
             )
@@ -2775,10 +2825,13 @@ final class PlaybackEngine: ObservableObject {
                         self.chainFormatFatal = true
                     }
                     if formatFatal, !self.triedSoftwareThisChain,
+                       KernelPreferenceStore.current == .auto,
                        let request = self.currentRequest, request.url != nil {
                         // 系统内核格式拒收且软件内核还没
                         // 试过：直连兜底对同一文件必然同
-                        // 错，跳过它，直接换软件内核
+                        // 错，跳过它，直接换软件内核。
+                        // 强制系统档不走此路（修复轮 18）：
+                        // 失败如实落失败页，不静默换核
                         DiaryStore.shared.add("路由：系统内核格式拒收，换软件内核")
                         var routed = request
                         if self.currentTime > 1 {
@@ -3198,7 +3251,10 @@ final class PlaybackEngine: ObservableObject {
                 reason: "open_exception", raw: fullText, formatFatal: false
             )
         case .format:
-            if !triedAVPlayerThisChain {
+            // 强制软件档不换核（修复轮 18）：如实走
+            // 失败口径，不静默回系统内核
+            if !triedAVPlayerThisChain,
+               KernelPreferenceStore.current == .auto {
                 swapToAVPlayerAfterSoftwareFailure()
             } else {
                 handleFailure(
@@ -3206,7 +3262,8 @@ final class PlaybackEngine: ObservableObject {
                 )
             }
         case .other:
-            if !triedAVPlayerThisChain {
+            if !triedAVPlayerThisChain,
+               KernelPreferenceStore.current == .auto {
                 swapToAVPlayerAfterSoftwareFailure()
             } else {
                 handleFailure(
@@ -3637,6 +3694,7 @@ final class PlaybackEngine: ObservableObject {
             // 落失败页，与软件内核侧的闭环口径一致。
             // 本地文件不走此路（失败与内核无关）
             if activeKernel == .avplayer, !triedSoftwareThisChain,
+               KernelPreferenceStore.current == .auto,
                let current = currentRequest, current.url != nil,
                !current.isLocal {
                 DiaryStore.shared.add("路由：系统内核多次打开失败，换软件内核再试")

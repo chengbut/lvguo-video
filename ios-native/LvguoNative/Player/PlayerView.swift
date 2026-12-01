@@ -335,12 +335,17 @@ struct PlayerLayerView: UIViewRepresentable {
     let fit: VideoFitMode
     let videoSize: CGSize
     let pipBridge: PiPBridge
+    /// 背景透出（修复轮 18）：播放页垫了封面模糊背景
+    /// 时容器底色改透明，让上下空白区透出模糊封面；
+    /// 默认 false = 原纯黑底
+    var backdropTransparent: Bool = false
 
     func makeUIView(context: Context) -> PlayerContainerView {
         let view = PlayerContainerView()
         view.playerLayer.player = player
         view.fit = fit
         view.videoSize = videoSize
+        view.backgroundColor = backdropTransparent ? .clear : .black
         view.pipBridge = pipBridge
         pipBridge.attach(to: view.playerLayer)
         return view
@@ -354,6 +359,7 @@ struct PlayerLayerView: UIViewRepresentable {
         view.pipBridge = pipBridge
         view.fit = fit
         view.videoSize = videoSize
+        view.backgroundColor = backdropTransparent ? .clear : .black
     }
 
     /// 拆除编排（修复轮 15，返回闪退候选 3）：旧版没有
@@ -412,6 +418,10 @@ final class PlaybackSession {
     var canPrevious: Bool = false
     /// 顶部栏标题（剧名/文件名，不带集号）
     var displayTitle: String = ""
+    /// 剧目封面（修复轮 18）：竖屏播横屏视频时上下
+    /// 空白区的模糊背景填充用；无封面的会话（文件/
+    /// 下载）为空，播放页回落纯黑底
+    var coverURL: String = ""
     /// 选集面板的条目标签（与 index 同序）
     var episodeLabels: [String] = []
     var onProgress: ((PlaybackSession, Double, Double) -> Void)?
@@ -563,6 +573,12 @@ struct PlayerPage: View {
     }
 
     private func startPiP() {
+        // 小窗全链埋点起点（修复轮 18）：点按钮时的
+        // 当前内核先落一行，后面接哪个桥的启动请求、
+        // possible 与代理回调，断在哪一环一眼可辨
+        DiaryStore.shared.add(
+            "小窗按钮点击（当前内核：\(engine.activeKernel.displayName)）"
+        )
         if engine.activeKernel == .software {
             softwarePipBridge.start()
         } else if pipBridge.isPossible {
@@ -598,9 +614,35 @@ struct PlayerPage: View {
         )
     }
 
+    /// 横屏视频的模糊背景封面（修复轮 18）：会话带了
+    /// 剧目封面才有；竖屏下播横屏视频时视频上下的空
+    /// 白区透出它（强模糊 + 压暗），竖屏视频铺满全屏
+    /// 时它被画面完全盖住、无副作用。无封面回落纯黑
+    private var backdropCoverURL: URL? {
+        guard let cover = session?.coverURL, !cover.isEmpty else {
+            return nil
+        }
+        return URL(string: cover)
+    }
+
+    @ViewBuilder
+    private var backdropLayer: some View {
+        if let backdropCoverURL {
+            CoverImageView(url: backdropCoverURL, maxPixelSize: 240)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                .scaleEffect(1.08)
+                .blur(radius: 36)
+                .overlay(Color.black.opacity(0.45))
+                .ignoresSafeArea()
+        } else {
+            Color.black.ignoresSafeArea()
+        }
+    }
+
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            backdropLayer
             // 尺寸变化（旋转）时重显控件（修复轮 12，
             // 缺陷「切换横屏后控件消失」）：旧版没有任何
             // 尺寸/方向处理——隐藏计时从最后一次点按起
@@ -633,7 +675,8 @@ struct PlayerPage: View {
                     player: engine.player,
                     fit: fit,
                     videoSize: engine.presentationSize,
-                    pipBridge: pipBridge
+                    pipBridge: pipBridge,
+                    backdropTransparent: backdropCoverURL != nil
                 )
                 .ignoresSafeArea()
             }
@@ -797,6 +840,11 @@ struct PlayerPage: View {
         // 5 秒计时，卡顿恢复等引擎侧翻转会把隐藏时点
         // 反复推后或提前；现隐藏时点只由统一判据决定
         .onChange(of: engine.isPlaying) { _, _ in noteControlsInteraction() }
+        // 引擎一次性提示（修复轮 18）：强制内核档的
+        // 结构回退明示——不静默换核，用户要能看到
+        .onChange(of: engine.noticeText) { _, notice in
+            if !notice.isEmpty { showToast(notice) }
+        }
         .onChange(of: danmakuPreferences.words) { _, _ in
             danmakuController.reprocess(preferences: danmakuPreferences)
         }

@@ -142,12 +142,22 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// runDeferredTeardown 执行完再放开
     var deferredTeardownOwner: AnyObject?
     /// 小窗源的现取现用来源（coordinator 注入）：返回
-    /// 当前软件内核的 displayLayer 与内核本体；渲染
-    /// 视图未上屏（不在 window 内 / frame 为零）时
-    /// 返回 nil——控制器只在图层入窗后才自建（修复
-    /// 轮 13，见类头注释）
+    /// 当前软件内核的 displayLayer 与内核本体；容器
+    /// 未入窗时返回 nil——控制器只在图层入窗后才自建
+    /// （修复轮 13，见类头注释）。修复轮 18：就绪判据
+    /// 从「内核渲染视图 kernelIsPresented」改为「本
+    /// App 容器入窗」——旧判据在真机健康播放时仍报
+    /// 未上屏（2.0.1 日记），拿它当门槛会让源在关键
+    /// 时刻取不到、桥守着旧图层控制器不重建
     var sourceProvider:
         (() -> (layer: AVSampleBufferDisplayLayer, player: KSMEPlayer)?)?
+    /// 采样层健康行去重（修复轮 18）：refreshController
+    /// 被进度回调以约 10 次/秒驱动，健康行只在内容
+    /// 变化时落一条；源缺失告警同样只在进入缺失态时
+    /// 落一条，避免刷爆日记环
+    private var lastHealthLine = ""
+    private var sourceMissingLogged = false
+    private var failedFlushLayerID: ObjectIdentifier?
     /// 切后台自动进小窗（修复轮 12）：由播放页按
     /// 「自动画中画」设置同步到桥自建的控制器；按新
     /// 图层重建控制器时在 buildController 里补上，
@@ -175,8 +185,21 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// 的是已不在画面里的旧图层，继续用必然落空。
     /// 小窗进行中不重建（不亲手拆正在播的小窗）
     func refreshController() {
-        guard let source = sourceProvider?() else { return }
+        guard let source = sourceProvider?() else {
+            // 源取不到但手里还有控制器（修复轮 18 埋点）：
+            // 它绑的图层可能已是旧图层——只在进入缺失
+            // 态时告警一条，恢复后复位，不逐次刷屏
+            if controller != nil, !sourceMissingLogged {
+                sourceMissingLogged = true
+                DiaryStore.shared.add(
+                    "软件内核小窗：小窗源暂不可用（容器未入窗或内核未就绪），现有控制器保留待源恢复"
+                )
+            }
+            return
+        }
+        sourceMissingLogged = false
         playbackProxy.player = source.player
+        noteLayerHealth(source: source)
         if let controller,
            controller.contentSource?.sampleBufferDisplayLayer
                === source.layer {
@@ -184,6 +207,50 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         }
         guard !isActive else { return }
         buildController(source: source)
+    }
+
+    /// 采样层健康埋点 + failed 自愈（修复轮 18）：每次
+    /// 核对时顺带看三件事——绑定层身份、层状态、当前
+    /// 解码帧有没有 CVPixelBuffer（没有 = 帧只走
+    /// Metal 直渲、采样层无帧可吃，小窗 possible 必然
+    /// 为假，KSPlayer 2.3.4 的 10 位平面格式帧走的
+    /// 正是这条路）。层进入 failed 时主动 flush 一次
+    /// （同一层只冲一次，恢复渲染后复位）——旧版全仓
+    /// 没有任何地方对失败层做恢复，possible 一旦因
+    /// 它变假就是终生假
+    private func noteLayerHealth(
+        source: (layer: AVSampleBufferDisplayLayer, player: KSMEPlayer)
+    ) {
+        let layerID = ObjectIdentifier(source.layer)
+        if source.layer.status == .failed {
+            if failedFlushLayerID != layerID {
+                failedFlushLayerID = layerID
+                source.layer.flush()
+                DiaryStore.shared.add(
+                    "软件内核小窗：采样层状态 failed，已 flush 尝试恢复（层 \(layerID)）"
+                )
+            }
+        } else if failedFlushLayerID == layerID,
+                  source.layer.status == .rendering {
+            failedFlushLayerID = nil
+            DiaryStore.shared.add(
+                "软件内核小窗：采样层已恢复渲染（层 \(layerID)）"
+            )
+        }
+        let metalView = source.player.videoOutput as? MetalPlayView
+        let frameState: String
+        if let pixelBuffer = metalView?.pixelBuffer {
+            frameState = pixelBuffer.cvPixelBuffer != nil
+                ? "帧带 CVPixelBuffer（采样层有帧可吃）"
+                : "帧无 CVPixelBuffer（帧只走 Metal 直渲，采样层无帧）"
+        } else {
+            frameState = "尚无解码帧"
+        }
+        let line = "层 \(layerID) · 状态 \(source.layer.status.rawValue)"
+            + " · possible \(isPossible) · \(frameState)"
+        guard line != lastHealthLine else { return }
+        lastHealthLine = line
+        DiaryStore.shared.add("软件内核小窗采样层：\(line)")
     }
 
     private func buildController(
@@ -212,7 +279,8 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
                 self.isPossible = value
                 DiaryStore.shared.add(
                     "软件内核小窗 possible 变为 \(value)"
-                        + "（图层状态 \(layer?.status.rawValue ?? -1)）"
+                        + "（层 \(layer.map { ObjectIdentifier($0) }?.description ?? "无")"
+                        + " 图层状态 \(layer?.status.rawValue ?? -1)）"
                 )
                 // 控制器重建后登记的待启动（修复轮 17）：
                 // possible 翻真即补启，只消费一次
@@ -224,6 +292,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             "软件内核小窗桥已自建控制器"
                 + "（supported=\(AVPictureInPictureController.isPictureInPictureSupported())"
                 + " possible=\(isPossible)"
+                + " 绑定层 \(ObjectIdentifier(source.layer))"
                 + " 图层状态 \(source.layer.status.rawValue)"
                 + " 时长 \(Int(source.player.duration)) 秒）"
         )
@@ -731,17 +800,32 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             trackInfoReported = false
             // 小窗桥的小窗源（修复轮 13）：桥自建控制器
             // 需要内核当前的 displayLayer 与内核本体；
-            // 渲染视图未上屏时返回 nil、桥不建控制器
-            // （桥弱持有 coordinator 的 layer，不成环）
+            // 容器未入窗时返回 nil、桥不建控制器
+            // （桥弱持有 coordinator 的 layer，不成环）。
+            // 修复轮 18：就绪判据改用本 App 容器的入窗
+            // 状态——旧判据 kernelIsPresented 查的是内核
+            // 渲染视图（MetalPlayView）的 window/frame，
+            // 2.0.1 真机健康播放时心跳仍报「未上屏」，
+            // 拿它当门槛会让桥在图层更换后取不到新源、
+            // 守着旧图层控制器不重建，possible 终生假。
+            // 容器是 SwiftUI 真正摆上屏的那只视图，它的
+            // 入窗状态才是可靠信号；图层本身是否在吃帧
+            // 由桥的采样层健康行单独取证（noteLayerHealth）
             pipBridge.sourceProvider = { [weak self] in
                 guard let self,
                       let mePlayer = self.layer?.player as? KSMEPlayer,
                       let displayLayer = mePlayer.videoOutput?.displayLayer,
-                      self.kernelIsPresented()
+                      self.container?.window != nil
                 else { return nil }
                 return (layer: displayLayer, player: mePlayer)
             }
             container.host(layer.player.view)
+            // 渲染视图底色透明（修复轮 18）：竖屏播横屏
+            // 视频时上下空白区要透出播放页垫的封面模糊
+            // 背景；采样层通路下空白区本就不画东西，底
+            // 色不透明只会把背景挡成黑。无模糊背景时
+            // 页面底仍是黑，观感不变
+            layer.player.view?.backgroundColor = .clear
             layer.player.contentMode = SoftwarePlayerSurface.contentMode(for: fit)
             layer.player.isMuted = muted
             layer.player.playbackRate = engine.playbackRate

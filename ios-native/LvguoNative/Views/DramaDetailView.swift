@@ -397,6 +397,7 @@ struct DramaDetailView: View {
         session.canPrevious = startIndex > 0
         session.canNext = startIndex < chapters.count - 1
         session.displayTitle = displayDrama.title
+        session.coverURL = displayDrama.coverURL
         session.episodeLabels = chapters.map(\.episodeLabel)
         session.onProgress = { [self] session, position, duration in
             guard settings.recordHistory else { return }

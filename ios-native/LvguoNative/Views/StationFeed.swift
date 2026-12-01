@@ -191,6 +191,7 @@ enum StationPlaybackFactory {
         session.canPrevious = startIndex > 0
         session.canNext = startIndex < chapters.count - 1
         session.displayTitle = drama.title
+        session.coverURL = drama.coverURL
         session.episodeLabels = chapters.map(\.episodeLabel)
         session.onProgress = { session, position, duration in
             // 工厂在非隔离上下文组装会话：条目是纯值类型，
@@ -341,6 +342,15 @@ final class FeedDetailCache {
 
 // MARK: - 红果式竖滑推荐流（修复轮 17）
 
+/// 推荐流播放挂起闸门（修复轮 18）：离开推荐流的
+/// 一切路径（切标签页、推入子页、App 进后台、流
+/// 视图被移除）都经它暂停当前条，回来再恢复——挂起
+/// 条件由 StationFeedView 汇总（标签选中态 + 场景
+/// 阶段 + 首页导航挂起），条目只观察这一个开关
+final class FeedPlaybackGate: ObservableObject {
+    @Published var suspended = false
+}
+
 /// 站源推荐流：全屏条目上下滑动切换（分页吸附），
 /// 每条是一部剧，滑到即自动播放（有历史播历史集数/
 /// 进度，没有播第 1 集，有声播放），滑走暂停；点条目
@@ -356,6 +366,12 @@ struct StationFeedView: View {
     let initialItems: [DramaItem]
     let initialPage: Int
     let initialHasMore: Bool
+    /// 首页导航挂起（修复轮 18）：页头点搜索等推入
+    /// 子页时由 HomeView 置位，流暂停；回到首页复位
+    var navSuspended: Bool = false
+
+    @EnvironmentObject private var tabSelection: TabSelectionStore
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var items: [DramaItem] = []
     @State private var page = 1
@@ -363,27 +379,40 @@ struct StationFeedView: View {
     @State private var loadingMore = false
     @State private var activeId: String?
     @State private var detailCache = FeedDetailCache()
+    @StateObject private var gate = FeedPlaybackGate()
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            LazyVStack(spacing: 0) {
-                ForEach(items) { item in
-                    FeedCellView(
-                        item: item,
-                        provider: provider,
-                        isActive: item.id == activeId,
-                        detailCache: detailCache
-                    )
-                    .containerRelativeFrame([.horizontal, .vertical])
-                    .id(item.id)
+        // 真全屏（修复轮 18）：流整体忽略安全区，条目
+        // 高度用 GeometryReader 实测的整屏高（含安全
+        // 区）逐条钉死——旧版靠 containerRelativeFrame
+        // 取高，真机上塌陷成封面比例（一屏挤多条、
+        // 分页与可见性判定全乱），是「不是全屏」与
+        // 「不播放」的共同土壤
+        GeometryReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(spacing: 0) {
+                    ForEach(items) { item in
+                        FeedCellView(
+                            item: item,
+                            provider: provider,
+                            isActive: item.id == activeId,
+                            detailCache: detailCache,
+                            gate: gate
+                        )
+                        .frame(
+                            width: proxy.size.width,
+                            height: proxy.size.height
+                        )
+                        .id(item.id)
+                    }
                 }
+                .scrollTargetLayout()
             }
-            .scrollTargetLayout()
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $activeId)
         }
-        .scrollTargetBehavior(.paging)
-        .scrollPosition(id: $activeId)
+        .ignoresSafeArea()
         .background(Color.black)
-        .ignoresSafeArea(edges: [.horizontal])
         .onAppear {
             if items.isEmpty {
                 var seen = Set<String>()
@@ -393,10 +422,27 @@ struct StationFeedView: View {
                 activeId = items.first?.id
                 prefetchNextAndMaybeLoadMore()
             }
+            updateGate()
+        }
+        .onDisappear {
+            gate.suspended = true
         }
         .onChange(of: activeId) { _, _ in
             prefetchNextAndMaybeLoadMore()
         }
+        .onChange(of: scenePhase) { _, _ in updateGate() }
+        .onChange(of: tabSelection.selected) { _, _ in updateGate() }
+        .onChange(of: navSuspended) { _, _ in updateGate() }
+    }
+
+    /// 挂起条件汇总（修复轮 18）：导航推入子页 /
+    /// App 不在前台 / 不在首页标签——任一成立即挂起；
+    /// 全不成立才允许播。onDisappear 单独置挂起
+    /// （流被切走时 scenePhase 与标签都未变）
+    private func updateGate() {
+        gate.suspended = navSuspended
+            || scenePhase != .active
+            || tabSelection.selected != TabSelectionStore.home
     }
 
     private var activeIndex: Int? {
@@ -443,6 +489,7 @@ private struct FeedCellView: View {
     let provider: ModuleProvider
     let isActive: Bool
     let detailCache: FeedDetailCache
+    @ObservedObject var gate: FeedPlaybackGate
 
     @EnvironmentObject private var historyStore: HistoryStore
     @EnvironmentObject private var settings: SettingsStore
@@ -455,20 +502,30 @@ private struct FeedCellView: View {
     @State private var chapters: [ChapterItem] = []
     @State private var session: PlaybackSession?
     @State private var started = false
+    @State private var activating = false
     @State private var resolving = false
     @State private var failed = false
     @State private var openingFull = false
     @State private var showPlayer = false
     @State private var fullRequest: PlaybackRequest?
+    /// 激活代次（修复轮 18）：每次新激活自增，滑走
+    /// 也自增；在途的旧激活在每个 await 后核对代次，
+    /// 过期就无声收手、不许碰新激活的状态
+    @State private var activationGeneration = 0
+    /// 延迟关停（修复轮 18）：条目消失先只暂停，关停
+    /// 排到 2 秒后且可被重新出现取消——见 onDisappear
+    @State private var pendingShutdown: Task<Void, Never>?
 
     init(
         item: DramaItem, provider: ModuleProvider,
-        isActive: Bool, detailCache: FeedDetailCache
+        isActive: Bool, detailCache: FeedDetailCache,
+        gate: FeedPlaybackGate
     ) {
         self.item = item
         self.provider = provider
         self.isActive = isActive
         self.detailCache = detailCache
+        _gate = ObservedObject(wrappedValue: gate)
         _drama = State(initialValue: item)
     }
 
@@ -590,22 +647,61 @@ private struct FeedCellView: View {
         .contentShape(Rectangle())
         .onTapGesture { handleTap() }
         .onAppear {
-            if isActive { Task { await activateIfNeeded() } }
+            // 重新出现先撤销待关停（修复轮 18）：布局
+            // 抖动造成的瞬时消失不许再把引擎关死
+            pendingShutdown?.cancel()
+            pendingShutdown = nil
+            if isActive, !gate.suspended {
+                Task { await activateIfNeeded() }
+            }
         }
         .onChange(of: isActive) { _, active in
             if active {
-                Task { await activateIfNeeded() }
+                if !gate.suspended {
+                    Task { await activateIfNeeded() }
+                }
             } else {
-                // 滑走暂停（规格）：引擎与条目保留，滑回
-                // 来直接续放，不重新解析
+                // 滑走：在途激活作废（代次自增，旧任务
+                // 在 await 后自会收手，其 defer 也随之
+                // 失效——激活/解析标记在这里一并复位）；
+                // 引擎暂停保留，滑回来直接续放、不重新解析
+                activationGeneration += 1
+                activating = false
+                resolving = false
                 engine.pause()
             }
         }
+        .onChange(of: gate.suspended) { _, suspended in
+            // 离开自动暂停（修复轮 18）：切标签页/推入
+            // 子页/App 进后台由闸门汇总，当前条一律
+            // 暂停；回来且仍是当前条时恢复播放
+            if suspended {
+                if isActive { engine.pause() }
+            } else if isActive {
+                Task { await activateIfNeeded() }
+            }
+        }
         .onDisappear {
-            // 条目被 LazyVStack 回收：与全屏页退出同口径
-            // 显式关停引擎（小窗在流内未启用，桥不活跃）。
-            // 全屏盖打开期间不关停——盖关回来还要续放
-            if !showPlayer {
+            // 修复轮 18（推荐流不播放的根因修复）：旧版
+            // 在这里无条件 engine.shutdown()——而它是一
+            // 次性关停（卸条目、失效全部观察、关停资源
+            // 代理）。首屏布局未稳时 LazyVStack 会回收/
+            // 重建条目视图，活动条目在详情+取址的数秒
+            // 等待里只要被回收一次，引擎就被永久关死；
+            // 条目以同一 identity 回来时 @State 保留
+            // （started/会话都在），重入分支只 play()
+            // 不 reload，最终稳定停在「有会话、不转圈、
+            // 不报错、只有封面」。现改：消失先只暂停，
+            // 关停排到 2 秒后、且重新出现/打开全屏盖
+            // 都能取消；真被回收的条目靠表面 dismantle
+            // 与引擎 deinit 收尾
+            engine.pause()
+            guard !showPlayer else { return }
+            pendingShutdown?.cancel()
+            let engine = engine
+            pendingShutdown = Task {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
                 engine.shutdown()
             }
         }
@@ -615,6 +711,11 @@ private struct FeedCellView: View {
             }
         }
         .onChange(of: showPlayer) { _, shown in
+            if shown {
+                // 全屏盖打开：待关停撤销（盖关回来还要续放）
+                pendingShutdown?.cancel()
+                pendingShutdown = nil
+            }
             // 从全屏返回：按历史对齐集数/进度后续放
             if !shown, isActive {
                 Task { await activateIfNeeded() }
@@ -640,25 +741,51 @@ private struct FeedCellView: View {
 
     /// 激活：首次组装会话并解析当前集（只解析当前条）；
     /// 再次激活（滑回/全屏返回）不重新解析，按历史
-    /// 对齐集数与进度后续放
+    /// 对齐集数与进度后续放。
+    /// 修复轮 18：① 重入先验活——引擎已 idle（被关停
+    /// 过/从未真正装载）时只 play() 是空转，整段重新
+    /// 激活；② 全程代次守门，滑走后在途的旧激活在
+    /// await 后无声收手，不碰新激活的状态；③ 每一环
+    /// 落日记（旧版激活链零日记，失败无从取证）
     private func activateIfNeeded() async {
         if started {
-            syncFromHistory()
-            if engine.phase != .failed { engine.play() }
-            return
+            // 已有激活在途：它会把流程走完，不叠第二份
+            if activating { return }
+            if engine.phase == .idle {
+                started = false
+            } else {
+                syncFromHistory()
+                if engine.phase != .failed { engine.play() }
+                return
+            }
         }
+        guard !activating else { return }
+        activating = true
+        activationGeneration += 1
+        let generation = activationGeneration
         started = true
         failed = false
         resolving = true
-        defer { resolving = false }
+        defer {
+            if generation == activationGeneration {
+                resolving = false
+                activating = false
+            }
+        }
+        DiaryStore.shared.add("推荐流激活开始：《\(item.title)》拉详情")
         PlaybackEngine.configureAudioSession()
         guard let detail = await detailCache.detail(
             for: item, provider: provider
         ), !detail.chapters.isEmpty else {
+            guard generation == activationGeneration else { return }
+            DiaryStore.shared.add(
+                "推荐流激活失败：《\(item.title)》详情为空或拉取失败"
+            )
             failed = true
             started = false
             return
         }
+        guard generation == activationGeneration else { return }
         drama = detail.drama
         chapters = detail.chapters
         let entry = historyStore.entry(forDramaId: drama.id)
@@ -675,14 +802,33 @@ private struct FeedCellView: View {
         )
         session = newSession
         wireEngine(session: newSession)
+        DiaryStore.shared.add(
+            "推荐流激活：《\(drama.title)》详情到手（共 \(chapters.count) 集，播第 \(index + 1) 集），开始取址"
+        )
         guard let request = await StationPlaybackFactory.resolveRequest(
             provider: provider, drama: drama, chapters: chapters,
             index: index, startPosition: start, session: newSession
         ) else {
+            guard generation == activationGeneration else { return }
+            DiaryStore.shared.add(
+                "推荐流激活失败：《\(drama.title)》取址失败：\(newSession.lastError ?? "未知")"
+            )
             failed = true
             started = false
             return
         }
+        guard generation == activationGeneration else { return }
+        // 取址期间被挂起（切标签/进后台）：不装载，
+        // 留 started + idle，闸门恢复时重入会整段重来
+        guard !gate.suspended else {
+            DiaryStore.shared.add(
+                "推荐流激活：《\(drama.title)》已取址但当前被挂起，暂不装载"
+            )
+            return
+        }
+        DiaryStore.shared.add(
+            "推荐流激活：《\(drama.title)》已取址，装载引擎开始播放"
+        )
         engine.load(effectiveRequest(request), autoplay: true)
     }
 
