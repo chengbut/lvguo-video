@@ -1,0 +1,35 @@
+# Codemagic 备用构建线：绿果视频原生 iOS 未签名包。
+# 与 GitHub Actions 的 build-ios.yml 等价（同一 ci-build.sh、
+# 同一打包方式），GitHub 队列堵塞时走这条线出包。
+workflows:
+  lvguo-ios-unsigned:
+    name: Lvguo iOS unsigned
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    scripts:
+      - name: Select newest Xcode
+        script: |
+          ls -d /Applications/Xcode*.app || true
+          XCODE_APP="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1)"
+          if [ -n "$XCODE_APP" ]; then
+            echo "Selecting $XCODE_APP"
+            sudo xcode-select -s "$XCODE_APP"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Build (unsigned)
+        script: |
+          cd ios-native
+          bash ci-build.sh
+      - name: Package unsigned IPA
+        script: |
+          cd ios-native
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/LvguoNative.app"
+          test -d "$APP_PATH"
+          rm -rf Payload lvguo-native-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          /usr/bin/zip -qry lvguo-native-unsigned.ipa Payload
+          ls -lh lvguo-native-unsigned.ipa
+    artifacts:
+      - ios-native/lvguo-native-unsigned.ipa
