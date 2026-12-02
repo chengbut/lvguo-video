@@ -1145,6 +1145,29 @@ struct DiagnosticsView: View {
                 .buttonStyle(.plain)
             }
             GlassSettingsCard {
+                NavigationLink {
+                    PiPControlExperimentView()
+                } label: {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("小窗对照实验")
+                                .foregroundStyle(.primary)
+                            Text("用合成画面喂同一套小窗层，对照定位小窗不可用的原因")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            GlassSettingsCard {
                 if let exportURL {
                     ShareLink(item: exportURL) {
                         HStack(spacing: 12) {

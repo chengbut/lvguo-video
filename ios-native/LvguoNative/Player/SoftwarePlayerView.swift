@@ -811,6 +811,10 @@ final class SoftwarePiPFrameTap {
     private var timelineBroken = true
     private var formatDescription: CMVideoFormatDescription?
     private var formatKey = ""
+    /// 当前帧像素格式的四字符码（修复轮 24 补记）：
+    /// 此前健康行只有宽高，帧格式是什么一直没在明
+    /// 面上——对照实验判读要拿它与实验的 BGRA 对照
+    private var pixelFormatCode = ""
     private var lastFramePointer: UnsafeMutableRawPointer?
     private var lastPTS: Double = -1
     private var lastDuration: Double = 1.0 / 30.0
@@ -886,9 +890,25 @@ final class SoftwarePiPFrameTap {
     var healthSummary: String {
         let ptsText = lastPTS >= 0
             ? String(format: "%.1f", lastPTS) : "无"
+        let formatText = pixelFormatCode.isEmpty
+            ? "无" : pixelFormatCode
         return "自有层入队 \(enqueuedCount) · 丢弃 \(droppedCount)"
             + " · 末 PTS \(ptsText) · 时间基 rate"
             + " \(String(format: "%.2f", timebaseRate))"
+            + " · 像素格式 \(formatText)"
+    }
+
+    /// OSType 四字符码原文（如 420v / BGRA）：像素
+    /// 格式的纯数值形不可读，日记与健康行用四字符
+    /// 形（修复轮 24）
+    static func fourCharCode(_ type: OSType) -> String {
+        let bytes: [UInt8] = [
+            UInt8((type >> 24) & 0xff),
+            UInt8((type >> 16) & 0xff),
+            UInt8((type >> 8) & 0xff),
+            UInt8(type & 0xff),
+        ]
+        return String(bytes: bytes, encoding: .ascii) ?? "\(type)"
     }
 
     /// 旁路节拍（CADisplayLink 经弱代理转发，主线
@@ -944,33 +964,55 @@ final class SoftwarePiPFrameTap {
         return false
     }
 
+    /// 候选速率与防抖起点（修复轮 24）：见
+    /// syncTimebaseRate 的防抖说明
+    private var pendingRate: Double?
+    private var pendingRateSince: TimeInterval = 0
+
     /// 时间基速率与播放状态同步：暂停归零、恢复/
     /// 变速按当前播放位置重锚（只挪锚不冲样本——
     /// 已入队样本的 PTS 是绝对流位置，换锚后经新
-    /// 时间基映射仍然自洽）
+    /// 时间基映射仍然自洽）。
+    /// 速率防抖（修复轮 24）：2.0.7 日记实证播放器
+    /// 在 seek 前后会瞬时乱报——0.1 秒内倍速跳
+    /// 2.0、isPlaying 落假、位置从 19 跳 34 连成一
+    /// 串，旧版每拍照单全收，时间基速率被打成 2.00
+    /// 又立刻打成 0.00。候选速率须连续稳定满 0.4
+    /// 秒才应用，瞬时乱报到不了时间基；真实暂停/
+    /// 变速只迟 0.4 秒生效。注：+2 秒快照里速率稳
+    /// 定 1.00 时 possible 照样为假，防抖是卫生修
+    /// 复、不冒充主因（round24 诊断定性）
     private func syncTimebaseRate(player: KSMEPlayer) {
         let desired = player.isPlaying
             ? Double(player.playbackRate) : 0
-        guard abs(desired - timebaseRate) > 0.001 else { return }
-        anchor(at: player.currentPlaybackTime, rate: desired)
-        if lastLoggedRate != desired {
-            lastLoggedRate = desired
-            // 速率变更带原因（修复轮 23）：2.0.6 日记
-            // 11:18:05.1 速率在退出播放页前 0.5 秒先
-            // 变 0.00——设定点就是本方法（旁路每拍按
-            // isPlaying 同步），本行把当拍的 isPlaying/
-            // 倍速/位置一并记下，下一份日记能分清是
-            // 谁让 isPlaying 先落的假
-            DiaryStore.shared.add(
-                "软件内核小窗自有层时间基速率"
-                    + " → \(String(format: "%.2f", desired))"
-                    + "（\(desired > 0 ? "播放" : "暂停")）"
-                    + " 触发：旁路节拍同步"
-                    + "（isPlaying=\(player.isPlaying)"
-                    + " playbackRate=\(player.playbackRate)"
-                    + " 位置 \(String(format: "%.1f", player.currentPlaybackTime))）"
-            )
+        if abs(desired - timebaseRate) <= 0.001 {
+            pendingRate = nil
+            return
         }
+        let now = CACurrentMediaTime()
+        if let pendingRate, abs(pendingRate - desired) <= 0.001 {
+            guard now - pendingRateSince >= 0.4 else { return }
+            self.pendingRate = nil
+            anchor(at: player.currentPlaybackTime, rate: desired)
+            if lastLoggedRate != desired {
+                lastLoggedRate = desired
+                // 速率变更带原因（修复轮 23）：本行把
+                // 当拍的 isPlaying/倍速/位置一并记下，
+                // 能分清是谁让播放状态先变的
+                DiaryStore.shared.add(
+                    "软件内核小窗自有层时间基速率"
+                        + " → \(String(format: "%.2f", desired))"
+                        + "（\(desired > 0 ? "播放" : "暂停")）"
+                        + " 触发：旁路节拍同步（防抖确认）"
+                        + "（isPlaying=\(player.isPlaying)"
+                        + " playbackRate=\(player.playbackRate)"
+                        + " 位置 \(String(format: "%.1f", player.currentPlaybackTime))）"
+                )
+            }
+            return
+        }
+        pendingRate = desired
+        pendingRateSince = now
     }
 
     /// 锚定时间基：锚点流位置 ↔ 此刻主机时钟，速
@@ -1019,11 +1061,13 @@ final class SoftwarePiPFrameTap {
             formatDescription = created
             formatKey = key
             formatToken = "\(width)x\(height)"
+            pixelFormatCode = Self.fourCharCode(pixelFormat)
             sampleLayer.flush()
             timelineBroken = true
             DiaryStore.shared.add(
                 "软件内核小窗自有层格式描述建立："
-                    + "\(width)x\(height) · 像素格式 \(pixelFormat)"
+                    + "\(width)x\(height) · 像素格式"
+                    + " \(pixelFormatCode)（\(pixelFormat)）"
             )
         }
         guard let formatDescription else { return }
