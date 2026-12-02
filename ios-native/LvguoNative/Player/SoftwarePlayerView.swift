@@ -63,6 +63,16 @@ import UIKit
 /// 案（timeRange / isPlaybackPaused）各落首条取证，
 /// 并给 timeRange 加时长兜底——内核答案时长无效/
 /// 为零而总长已知时桥替答，避免系统据此判不可用
+/// 修复轮 22（2.0.5 真机日记证据全绿、possible 仍
+/// 恒假）：卡点定性为内核喂其采样层的帧时间线——
+/// KSPlayer 2.3.4 源码实证，内核入队时 PTS 写
+/// .zero、duration 写 .invalid 且每帧带
+/// DisplayImmediately，系统建不起播放时间线，借层
+/// 路线原理上无解。桥改绑 App 自有采样层（见
+/// SoftwarePiPFrameTap）：帧由旁路按播放器时钟打
+/// 正确时间戳入队，控制器绑层身份随之恒定，格式
+/// 标记改从旁路的格式描述取；层 failed 的 flush
+/// 自愈也随层主权移交旁路，桥只报状态不再代冲
 final class SoftwarePiPPlaybackDelegateProxy:
     NSObject, AVPictureInPictureSampleBufferPlaybackDelegate {
     weak var player: KSMEPlayer?
@@ -203,22 +213,23 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// runDeferredTeardown 执行完再放开
     var deferredTeardownOwner: AnyObject?
     /// 小窗源的现取现用来源（coordinator 注入）：返回
-    /// 当前软件内核的 displayLayer 与内核本体；容器
-    /// 未入窗时返回 nil——控制器只在图层入窗后才自建
+    /// App 自有采样层（修复轮 22 起，不再借内核
+    /// displayLayer）、帧旁路与内核本体；容器未入窗
+    /// 时返回 nil——控制器只在图层入窗后才自建
     /// （修复轮 13，见类头注释）。修复轮 18：就绪判据
     /// 从「内核渲染视图 kernelIsPresented」改为「本
     /// App 容器入窗」——旧判据在真机健康播放时仍报
     /// 未上屏（2.0.1 日记），拿它当门槛会让源在关键
     /// 时刻取不到、桥守着旧图层控制器不重建
     var sourceProvider:
-        (() -> (layer: AVSampleBufferDisplayLayer, player: KSMEPlayer)?)?
+        (() -> (layer: AVSampleBufferDisplayLayer, player: KSMEPlayer,
+                tap: SoftwarePiPFrameTap)?)?
     /// 采样层健康行去重（修复轮 18）：refreshController
     /// 被进度回调以约 10 次/秒驱动，健康行只在内容
     /// 变化时落一条；源缺失告警同样只在进入缺失态时
     /// 落一条，避免刷爆日记环
     private var lastHealthLine = ""
     private var sourceMissingLogged = false
-    private var failedFlushLayerID: ObjectIdentifier?
     /// 控制器建成时绑定层的格式描述标记（修复轮 20）：
     /// 控制器若赶在层拿到格式描述之前建成，系统对它的
     /// possible 评估可能终生不翻真（2.0.2 日记定性：
@@ -268,7 +279,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         sourceMissingLogged = false
         playbackProxy.player = source.player
         noteLayerHealth(source: source)
-        let formatToken = Self.formatToken(of: source)
+        let formatToken = source.tap.formatToken
         if let controller,
            controller.contentSource?.sampleBufferDisplayLayer
                === source.layer {
@@ -303,67 +314,27 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         buildController(source: source)
     }
 
-    /// 当前格式的尺寸标记：格式未知为 nil（CI 补丁 1：
-    /// 本 SDK 的 AVSampleBufferDisplayLayer 没有
-    /// formatDescription 成员，格式改从正在喂给该层
-    /// 的帧取——桥在既有核对路径上读 MetalPlayView
-    /// 当前帧的 CVPixelBuffer 宽高，即入层帧的格式
-    /// 尺寸。CI 补丁 2：尚无帧时直接返回 nil，不再
-    /// 回落内核 naturalSize——它是 MainActor 隔离
-    /// 属性、桥的 nonisolated 上下文读不了；且无帧
-    /// 即无格式、与旧版 description==nil 完全同
-    /// 分支，正是控制器延后自建想要的门槛）
-    private static func formatToken(
-        of source: (layer: AVSampleBufferDisplayLayer,
-                    player: KSMEPlayer)
-    ) -> String? {
-        let metalView = source.player.videoOutput
-            as? MetalPlayView
-        if let cvBuffer = metalView?.pixelBuffer?
-            .cvPixelBuffer {
-            let width = CVPixelBufferGetWidth(cvBuffer)
-            let height = CVPixelBufferGetHeight(cvBuffer)
-            if width > 0, height > 0 {
-                return "\(width)x\(height)"
-            }
-        }
-        return nil
-    }
-
-    /// 采样层健康埋点 + failed 自愈（修复轮 18）：每次
-    /// 核对时顺带看三件事——绑定层身份、层状态、当前
-    /// 解码帧有没有 CVPixelBuffer（没有 = 帧只走
-    /// Metal 直渲、采样层无帧可吃，小窗 possible 必然
-    /// 为假，KSPlayer 2.3.4 的 10 位平面格式帧走的
-    /// 正是这条路）。层进入 failed 时主动 flush 一次
-    /// （同一层只冲一次，恢复渲染后复位）——旧版全仓
-    /// 没有任何地方对失败层做恢复，possible 一旦因
-    /// 它变假就是终生假
+    /// 采样层健康埋点（修复轮 18 设立，轮 22 改对自有
+    /// 层取证）：每次核对时看绑定层身份、层状态、帧供
+    /// 给状态。层 failed 的 flush 自愈自轮 22 起归帧
+    /// 旁路（层的主人）负责，桥不再代冲；帧状态优先
+    /// 报旁路的实际入队数——旧版「帧带 CVPixelBuffer」
+    /// 只证明内核渲染视图手里有帧，不证明帧进了被绑
+    /// 的层（轮 22 定性正是栽在这里）
     private func noteLayerHealth(
-        source: (layer: AVSampleBufferDisplayLayer, player: KSMEPlayer)
+        source: (layer: AVSampleBufferDisplayLayer, player: KSMEPlayer,
+                 tap: SoftwarePiPFrameTap)
     ) {
         let layerID = ObjectIdentifier(source.layer)
-        if source.layer.status == .failed {
-            if failedFlushLayerID != layerID {
-                failedFlushLayerID = layerID
-                source.layer.flush()
-                DiaryStore.shared.add(
-                    "软件内核小窗：采样层状态 failed，已 flush 尝试恢复（层 \(layerID)）"
-                )
-            }
-        } else if failedFlushLayerID == layerID,
-                  source.layer.status == .rendering {
-            failedFlushLayerID = nil
-            DiaryStore.shared.add(
-                "软件内核小窗：采样层已恢复渲染（层 \(layerID)）"
-            )
-        }
         let metalView = source.player.videoOutput as? MetalPlayView
         let frameState: String
-        if let pixelBuffer = metalView?.pixelBuffer {
+        if source.tap.enqueuedCount > 0 {
+            frameState = "帧带 CVPixelBuffer（自有层已入队"
+                + " \(source.tap.enqueuedCount) 帧）"
+        } else if let pixelBuffer = metalView?.pixelBuffer {
             frameState = pixelBuffer.cvPixelBuffer != nil
-                ? "帧带 CVPixelBuffer（采样层有帧可吃）"
-                : "帧无 CVPixelBuffer（帧只走 Metal 直渲，采样层无帧）"
+                ? "帧带 CVPixelBuffer（自有层尚未入队）"
+                : "帧无 CVPixelBuffer（帧只走 Metal 直渲，自有层无帧）"
         } else {
             frameState = "尚无解码帧"
         }
@@ -400,19 +371,21 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             + " · 宿主入窗 \(metalView?.window != nil)"
         let line = "层 \(layerID) · 状态 \(source.layer.status.rawValue)"
             + " · readyForDisplay \(source.layer.isReadyForDisplay)"
-            + " · 格式 \(Self.formatToken(of: source) ?? "无")"
+            + " · 格式 \(source.tap.formatToken ?? "无")"
             + " · possible \(isPossible) · \(frameState)"
             + " · \(boundText) · \(treeText)"
+            + " · \(source.tap.healthSummary)"
         guard line != lastHealthLine else { return }
         lastHealthLine = line
         DiaryStore.shared.add("软件内核小窗采样层：\(line)")
     }
 
     private func buildController(
-        source: (layer: AVSampleBufferDisplayLayer, player: KSMEPlayer)
+        source: (layer: AVSampleBufferDisplayLayer, player: KSMEPlayer,
+                 tap: SoftwarePiPFrameTap)
     ) {
         teardownController()
-        builtFormatToken = Self.formatToken(of: source)
+        builtFormatToken = source.tap.formatToken
         formatWaitLogged = false
         playbackProxy.player = source.player
         let contentSource = AVPictureInPictureController.ContentSource(
@@ -635,6 +608,367 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     ) {
         // 播放页仍以 fullScreenCover 呈现着，直接恢复即可
         completionHandler(true)
+    }
+}
+
+// MARK: - 软件内核小窗自有采样层帧旁路（修复轮 22）
+
+/// 自有采样层帧旁路（修复轮 22）：借内核采样层的路
+/// 线在 2.0.5 真机被判死——App 侧条件全绿（层入树、
+/// 层框非零、代理答案正常、音频会话正确、同层绑
+/// 定），possible 仍恒假。KSPlayer 2.3.4 源码实证
+/// 给出根因：MetalPlayView 的
+/// AVSampleBufferDisplayView.enqueue 入队时把
+/// PTS 写成 .zero、duration 写成 .invalid，并给
+/// 每帧打 DisplayImmediately=true（真正的帧时间
+/// 只出现在一行日志里，正确写法被注释掉）——系统
+/// 拿这种帧建不起播放时间线，possible 在原理上
+/// 不可能翻真。本类换打法：App 自建一只
+/// AVSampleBufferDisplayLayer，用 CADisplayLink
+/// 在内核的渲染节拍上被动旁路渲染视图当前帧的
+/// CVPixelBuffer（公开面 VideoOutput.pixelBuffer，
+/// 只读、不改主渲染路径、不增加解码、不动主路
+/// 帧），按播放器时钟（KSMEPlayer.
+/// currentPlaybackTime）给每帧组带正确 PTS 与时
+/// 长的 CMSampleBuffer 入队自有层；层挂
+/// controlTimebase 锚主机时钟，锚点与速率随播放
+/// 位置/倍速/暂停同步，让系统能建起播放时间线。
+/// 宿主视图以 layerClass 承载该层、插在渲染视图
+/// 最底层（MetalPlayView.didAddSubview 会把子视
+/// 图约束钉满，尺寸天然跟随），不透明度保持 1、
+/// 不隐藏——资格判定面前不做任何规避动作
+final class SoftwarePiPFrameTap {
+    /// 帧源（coordinator 注入）：宿主视图插入的渲
+    /// 染视图、取当前帧的视频输出、取播放器时钟/
+    /// 状态/倍速的内核本体
+    var frameSourceProvider:
+        (() -> (hostView: UIView, output: VideoOutput,
+                player: KSMEPlayer))?
+    /// 自有采样层（小窗桥绑它建控制器）
+    var sampleLayer: AVSampleBufferDisplayLayer {
+        hostView.sampleLayer
+    }
+    /// 当前格式标记（格式描述建立后才有，与旧版帧
+    /// 尺寸标记同为「宽x高」格式）：桥按它决定控
+    /// 制器自建/重建时机
+    private(set) var formatToken: String?
+    private(set) var enqueuedCount = 0
+    private(set) var droppedCount = 0
+
+    private let hostView = SoftwarePiPSampleView()
+    private var linkProxy: SoftwarePiPTapLinkProxy?
+    private var displayLink: CADisplayLink?
+    private var started = false
+    private weak var insertedHostView: UIView?
+    private var timebase: CMTimebase?
+    private var timebaseRate: Double = 0
+    private var anchored = false
+    /// 帧流中断标记：seek 冲刷/格式变化/换宿主后
+    /// 置位，下一帧强制冲掉旧时间线样本并重锚
+    private var timelineBroken = true
+    private var formatDescription: CMVideoFormatDescription?
+    private var formatKey = ""
+    private var lastFramePointer: UnsafeMutableRawPointer?
+    private var lastPTS: Double = -1
+    private var lastDuration: Double = 1.0 / 30.0
+    private var firstEnqueueLogged = false
+    private var failedFlushActive = false
+    private var lastLoggedRate: Double?
+
+    func start() {
+        guard !started else { return }
+        started = true
+        var created: CMTimebase?
+        _ = CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &created
+        )
+        timebase = created
+        sampleLayer.controlTimebase = created
+        sampleLayer.videoGravity = .resizeAspect
+        let proxy = SoftwarePiPTapLinkProxy()
+        proxy.tap = self
+        linkProxy = proxy
+        let link = CADisplayLink(
+            target: proxy,
+            selector: #selector(SoftwarePiPTapLinkProxy.onTick)
+        )
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        DiaryStore.shared.add("软件内核小窗自有层旁路启动（等待解码帧）")
+    }
+
+    func stop() {
+        guard started else { return }
+        started = false
+        displayLink?.invalidate()
+        displayLink = nil
+        linkProxy = nil
+        hostView.removeFromSuperview()
+        insertedHostView = nil
+        DiaryStore.shared.add(
+            "软件内核小窗自有层旁路停止（共入队 \(enqueuedCount) 帧"
+                + " · 丢弃 \(droppedCount) 帧）"
+        )
+    }
+
+    /// 时间线重置（换集）：旧集帧的时间线作废，下
+    /// 一帧重锚；格式描述保留（同源换集多半同格
+    /// 式，真变了会在帧处理里按新键重建）
+    func resetTimeline() {
+        timelineBroken = true
+        lastPTS = -1
+        lastFramePointer = nil
+        sampleLayer.flush()
+        DiaryStore.shared.add("软件内核小窗自有层时间线重置（换集）")
+    }
+
+    /// 健康摘要（桥的采样层健康行尾巴，与旧行同行
+    /// 对照）：入队/丢弃计数、末帧 PTS、时间基速率
+    var healthSummary: String {
+        let ptsText = lastPTS >= 0
+            ? String(format: "%.1f", lastPTS) : "无"
+        return "自有层入队 \(enqueuedCount) · 丢弃 \(droppedCount)"
+            + " · 末 PTS \(ptsText) · 时间基 rate"
+            + " \(String(format: "%.2f", timebaseRate))"
+    }
+
+    /// 旁路节拍（CADisplayLink 经弱代理转发，主线
+    /// 程）：取帧源 → 宿主视图跟随渲染视图 → 层
+    /// failed 自愈 → 时间基速率同步 → 新帧入队
+    func tick() {
+        guard started,
+              let source = frameSourceProvider?() else { return }
+        if insertedHostView !== source.hostView {
+            hostView.removeFromSuperview()
+            source.hostView.insertSubview(hostView, at: 0)
+            insertedHostView = source.hostView
+            timelineBroken = true
+        }
+        if recoverLayerIfFailed() { return }
+        syncTimebaseRate(player: source.player)
+        guard let pixelBuffer = source.output.pixelBuffer?
+            .cvPixelBuffer else {
+            // 内核冲刷（seek 等）后帧暂缺，下一帧按
+            // 新时间线重锚；帧身份一并清掉——冲刷后
+            // 的新帧可能复用同一块池化缓冲，只比指针
+            // 会把它误判成旧帧跳过
+            timelineBroken = true
+            lastFramePointer = nil
+            return
+        }
+        let pointer = Unmanaged.passUnretained(pixelBuffer)
+            .toOpaque()
+        guard pointer != lastFramePointer else { return }
+        lastFramePointer = pointer
+        enqueueFrame(pixelBuffer, player: source.player)
+    }
+
+    /// 层 failed 自愈（老桥逻辑移交，修复轮 22）：
+    /// 同一层只冲一次，恢复渲染后复位并落日记
+    private func recoverLayerIfFailed() -> Bool {
+        if sampleLayer.status == .failed {
+            if !failedFlushActive {
+                failedFlushActive = true
+                sampleLayer.flush()
+                timelineBroken = true
+                DiaryStore.shared.add(
+                    "软件内核小窗自有层状态 failed，已 flush 尝试恢复"
+                )
+            }
+            return true
+        }
+        if failedFlushActive,
+           sampleLayer.status == .rendering {
+            failedFlushActive = false
+            DiaryStore.shared.add("软件内核小窗自有层已恢复渲染")
+        }
+        return false
+    }
+
+    /// 时间基速率与播放状态同步：暂停归零、恢复/
+    /// 变速按当前播放位置重锚（只挪锚不冲样本——
+    /// 已入队样本的 PTS 是绝对流位置，换锚后经新
+    /// 时间基映射仍然自洽）
+    private func syncTimebaseRate(player: KSMEPlayer) {
+        let desired = player.isPlaying
+            ? Double(player.playbackRate) : 0
+        guard abs(desired - timebaseRate) > 0.001 else { return }
+        anchor(at: player.currentPlaybackTime, rate: desired)
+        if lastLoggedRate != desired {
+            lastLoggedRate = desired
+            DiaryStore.shared.add(
+                "软件内核小窗自有层时间基速率"
+                    + " → \(String(format: "%.2f", desired))"
+                    + "（\(desired > 0 ? "播放" : "暂停")）"
+            )
+        }
+    }
+
+    /// 锚定时间基：锚点流位置 ↔ 此刻主机时钟，速
+    /// 率为播放倍速（暂停为 0）
+    private func anchor(at position: Double, rate: Double) {
+        guard let timebase, position.isFinite else { return }
+        let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
+        _ = CMTimebaseSetRateAndAnchorTime(
+            timebase, rate: rate,
+            anchorTime: CMTime(
+                seconds: position, preferredTimescale: 600),
+            anchorHostTime: hostTime
+        )
+        timebaseRate = rate
+        anchored = true
+    }
+
+    /// 一帧的入队：格式描述按帧键（宽/高/像素格
+    /// 式）建立与缓存；时间线连续性按层时钟与播
+    /// 放位置的偏离判定，跳变/seek 冲旧样本重锚；
+    /// PTS 取播放器时钟并做单调钳制，时长取相邻
+    /// PTS 差；绝不设 DisplayImmediately
+    private func enqueueFrame(
+        _ pixelBuffer: CVPixelBuffer, player: KSMEPlayer
+    ) {
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let pixelFormat = CVPixelBufferGetPixelFormatType(
+            pixelBuffer)
+        let key = "\(width)x\(height)/\(pixelFormat)"
+        if key != formatKey {
+            var created: CMVideoFormatDescription?
+            let status =
+                CMVideoFormatDescriptionCreateForImageBuffer(
+                    allocator: kCFAllocatorDefault,
+                    imageBuffer: pixelBuffer,
+                    videoFormatDescriptionOut: &created
+                )
+            guard status == noErr, let created else {
+                DiaryStore.shared.add(
+                    "软件内核小窗自有层格式描述建立失败"
+                        + "（OSStatus \(status)）"
+                )
+                return
+            }
+            formatDescription = created
+            formatKey = key
+            formatToken = "\(width)x\(height)"
+            sampleLayer.flush()
+            timelineBroken = true
+            DiaryStore.shared.add(
+                "软件内核小窗自有层格式描述建立："
+                    + "\(width)x\(height) · 像素格式 \(pixelFormat)"
+            )
+        }
+        guard let formatDescription else { return }
+        var position = player.currentPlaybackTime
+        guard position.isFinite else { return }
+        if position < 0 { position = 0 }
+        // 时间线连续性：未锚/帧流中断/层时钟与播放
+        // 位置偏离超 1 秒（seek、长缓冲）都冲掉旧样
+        // 本重锚——残留旧时间线样本会让新位置的帧被
+        // 系统当成历史帧丢弃；0.75~1 秒的漂移只挪
+        // 锚不冲样本
+        let layerTime = timebase.map {
+            CMTimebaseGetTime($0).seconds
+        } ?? position
+        let drift = abs(position - layerTime)
+        if !anchored || timelineBroken || drift > 1.0 {
+            let wasAnchored = anchored
+            sampleLayer.flush()
+            anchor(at: position, rate: timebaseRate)
+            timelineBroken = false
+            lastPTS = -1
+            DiaryStore.shared.add(
+                "软件内核小窗自有层时间线"
+                    + "\(wasAnchored ? "重锚" : "锚定")"
+                    + "：PTS \(String(format: "%.1f", position)) 秒"
+            )
+        } else if drift > 0.75 {
+            anchor(at: position, rate: timebaseRate)
+        }
+        // PTS 单调钳制：播放器时钟源于音频时钟，相
+        // 邻帧位置可能微退，入队时间戳必须递增
+        if lastPTS >= 0, position <= lastPTS {
+            position = lastPTS + 0.001
+        }
+        // 时长取相邻 PTS 差（首帧/重锚后无前差，用
+        // 1/30 缺省；异常差回落上一帧时长）
+        var duration = 1.0 / 30.0
+        if lastPTS >= 0 {
+            let delta = position - lastPTS
+            duration = (delta >= 0.002 && delta <= 0.5)
+                ? delta : lastDuration
+        }
+        if sampleLayer.requiresFlushToResumeDecoding {
+            sampleLayer.flush()
+            timelineBroken = true
+            DiaryStore.shared.add(
+                "软件内核小窗自有层要求冲刷恢复解码，已 flush"
+            )
+            return
+        }
+        guard sampleLayer.isReadyForMoreMediaData else {
+            droppedCount += 1
+            lastPTS = position
+            lastDuration = duration
+            return
+        }
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(
+                seconds: duration, preferredTimescale: 600),
+            presentationTimeStamp: CMTime(
+                seconds: position, preferredTimescale: 600),
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuffer: CMSampleBuffer?
+        let status = CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pixelBuffer,
+            formatDescription: formatDescription,
+            sampleTiming: &timing,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard status == noErr, let sampleBuffer else {
+            droppedCount += 1
+            return
+        }
+        sampleLayer.enqueue(sampleBuffer)
+        enqueuedCount += 1
+        if !firstEnqueueLogged {
+            firstEnqueueLogged = true
+            DiaryStore.shared.add(
+                "软件内核小窗自有层首帧入队：PTS"
+                    + " \(String(format: "%.1f", position)) 秒"
+            )
+        }
+        lastPTS = position
+        lastDuration = duration
+    }
+}
+
+/// 自有采样层的宿主视图（修复轮 22）：layerClass
+/// 即 AVSampleBufferDisplayLayer，与内核
+/// AVSampleBufferDisplayView 同款承载法；插在渲染
+/// 视图最底层，尺寸由 MetalPlayView.didAddSubview
+/// 的钉满约束跟随宿主视图
+final class SoftwarePiPSampleView: UIView {
+    override class var layerClass: AnyClass {
+        AVSampleBufferDisplayLayer.self
+    }
+
+    var sampleLayer: AVSampleBufferDisplayLayer {
+        // swiftlint:disable:next force_cast
+        layer as! AVSampleBufferDisplayLayer
+    }
+}
+
+/// CADisplayLink 弱目标代理（修复轮 22）：link 强
+/// 持 target、旁路又持 link，代理隔断成环
+private final class SoftwarePiPTapLinkProxy: NSObject {
+    weak var tap: SoftwarePiPFrameTap?
+
+    @objc func onTick() {
+        tap?.tick()
     }
 }
 
@@ -924,6 +1258,11 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 软件内核小窗桥（修复轮 11 建桥，轮 13 改为
         /// 桥自建控制器，见 SoftwarePiPBridge 类头注释）
         private weak var pipBridge: SoftwarePiPBridge?
+        /// 小窗自有采样层帧旁路（修复轮 22）：attach
+        /// 时随会话建立、teardownNow 时停；小窗进行
+        /// 中退出页面走延迟拆除时它随 coordinator 被
+        /// 桥续命，帧供给不中断
+        private var pipTap: SoftwarePiPFrameTap?
 
         func attach(
             container: SoftwarePlayerContainerView, request: PlaybackRequest,
@@ -976,26 +1315,47 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             finished = false
             firstFrameReported = false
             trackInfoReported = false
-            // 小窗桥的小窗源（修复轮 13）：桥自建控制器
-            // 需要内核当前的 displayLayer 与内核本体；
-            // 容器未入窗时返回 nil、桥不建控制器
-            // （桥弱持有 coordinator 的 layer，不成环）。
-            // 修复轮 18：就绪判据改用本 App 容器的入窗
-            // 状态——旧判据 kernelIsPresented 查的是内核
-            // 渲染视图（MetalPlayView）的 window/frame，
-            // 2.0.1 真机健康播放时心跳仍报「未上屏」，
-            // 拿它当门槛会让桥在图层更换后取不到新源、
-            // 守着旧图层控制器不重建，possible 终生假。
-            // 容器是 SwiftUI 真正摆上屏的那只视图，它的
-            // 入窗状态才是可靠信号；图层本身是否在吃帧
-            // 由桥的采样层健康行单独取证（noteLayerHealth）
+            // 小窗自有采样层帧旁路（修复轮 22）：不再
+            // 借内核 displayLayer（其入队时间线被内核
+            // 写死成零 PTS + DisplayImmediately，见
+            // SoftwarePiPFrameTap 类头注释）——旁路在
+            // 内核渲染节拍上把当前帧按播放器时钟打时
+            // 间戳喂进 App 自有采样层，桥改绑自有层。
+            // 旁路随会话建立，帧源现取现用（内核换渲
+            // 染视图时旁路在节拍里自行跟随）
+            pipTap?.stop()
+            let pipTap = SoftwarePiPFrameTap()
+            pipTap.frameSourceProvider = { [weak self] in
+                guard let self,
+                      let mePlayer = self.layer?.player as? KSMEPlayer,
+                      let output = mePlayer.videoOutput
+                else { return nil }
+                return (hostView: output, output: output,
+                        player: mePlayer)
+            }
+            self.pipTap = pipTap
+            pipTap.start()
+            // 小窗桥的小窗源（修复轮 13 设立，轮 22 改
+            // 绑自有层）：桥自建控制器需要自有采样层、
+            // 帧旁路与内核本体；容器未入窗时返回 nil、
+            // 桥不建控制器（桥弱持有 coordinator 的
+            // layer，不成环）。修复轮 18：就绪判据改用
+            // 本 App 容器的入窗状态——旧判据
+            // kernelIsPresented 查的是内核渲染视图
+            // （MetalPlayView）的 window/frame，2.0.1
+            // 真机健康播放时心跳仍报「未上屏」，拿它
+            // 当门槛会让桥在关键时刻取不到新源。容器
+            // 是 SwiftUI 真正摆上屏的那只视图，它的入
+            // 窗状态才是可靠信号；自有层是否在吃帧由
+            // 桥的采样层健康行单独取证（noteLayerHealth）
             pipBridge.sourceProvider = { [weak self] in
                 guard let self,
                       let mePlayer = self.layer?.player as? KSMEPlayer,
-                      let displayLayer = mePlayer.videoOutput?.displayLayer,
+                      let pipTap = self.pipTap,
                       self.container?.window != nil
                 else { return nil }
-                return (layer: displayLayer, player: mePlayer)
+                return (layer: pipTap.sampleLayer,
+                        player: mePlayer, tap: pipTap)
             }
             container.host(layer.player.view)
             // 渲染视图底色透明（修复轮 18）：竖屏播横屏
@@ -1062,6 +1422,8 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                     url: url,
                     options: SoftwarePlayerSurface.makeOptions(for: request)
                 )
+                // 换集：自有层时间线作废待重锚（修复轮 22）
+                pipTap?.resetTimeline()
                 container?.host(layer.player.view)
             }
         }
@@ -1109,6 +1471,11 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             // 继续持有到小窗关闭，摘除后它的 start/stop
             // 只落在已自建的当前控制器上，不再探到新会话
             pipBridge?.sourceProvider = nil
+            // 自有层帧旁路随会话结束停（修复轮 22）：
+            // 延迟拆除路径下 teardownNow 在小窗关闭后
+            // 才执行，旁路在此之前一直供帧
+            pipTap?.stop()
+            pipTap = nil
             if let engine, engine.softwareControl === self {
                 engine.softwareControl = nil
             }
