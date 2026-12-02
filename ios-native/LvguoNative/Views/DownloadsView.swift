@@ -6,6 +6,7 @@ import SwiftUI
 /// 定位符取址、FTP 走 RETR 通道）。
 struct DownloadsView: View {
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var appearance: AppearanceStore
 
     @State private var playRequest: PlaybackRequest?
     @State private var playSession: PlaybackSession?
@@ -110,7 +111,8 @@ struct DownloadsView: View {
                 if job.state == "downloading" || job.state == "queued"
                     || job.state == "paused" || job.state == "converting" {
                     ProgressView(value: job.progress)
-                        .tint(.green)
+                        // 修复轮 27：进度条改跟随主题色
+                        .tint(appearance.themeColor.seed)
                 }
             }
             Spacer()
@@ -121,7 +123,8 @@ struct DownloadsView: View {
                 } label: {
                     Image(systemName: "play.circle.fill")
                         .font(.title2)
-                        .foregroundStyle(.green)
+                        // 修复轮 27：改跟随主题色（旧版写死绿）
+                        .foregroundStyle(appearance.themeColor.seed)
                 }
                 .buttonStyle(.plain)
             case "downloading", "queued":

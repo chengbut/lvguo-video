@@ -9,6 +9,7 @@ import WebKit
 struct ResourcesView: View {
     @EnvironmentObject private var store: ModuleStore
     @EnvironmentObject private var fileStore: FileSourceStore
+    @EnvironmentObject private var appearance: AppearanceStore
     @State private var installURL = ""
     @State private var installing = false
     @State private var message: String?
@@ -63,7 +64,22 @@ struct ResourcesView: View {
                         NavigationLink {
                             FileSourceOpenView(source: source)
                         } label: {
-                            FileSourceRow(source: source)
+                            FileSourceRow(
+                                source: source,
+                                isCurrent: fileStore.currentSourceId
+                                    == source.id
+                            )
+                        }
+                        // 设为当前（修复轮 27）：与模块同款，
+                        // 首页文件模式优先呈现当前源的片库
+                        .swipeActions(edge: .leading) {
+                            if fileStore.sources.count > 1,
+                               fileStore.currentSourceId != source.id {
+                                Button("设为当前") {
+                                    fileStore.setCurrentSource(source.id)
+                                }
+                                .tint(appearance.themeColor.seed)
+                            }
                         }
                         .swipeActions(edge: .trailing) {
                             Button("删除", role: .destructive) {

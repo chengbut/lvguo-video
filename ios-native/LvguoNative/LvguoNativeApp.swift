@@ -13,6 +13,8 @@ struct LvguoNativeApp: App {
     @StateObject private var downloadPreferencesStore: DownloadPreferencesStore
     @StateObject private var danmakuPreferencesStore: DanmakuPreferencesStore
     @StateObject private var coverBlurState: CoverBlurState
+    /// 刮削片库（修复轮 27）
+    @StateObject private var libraryStore: LibraryStore
 
     init() {
         // 播放 / 画中画依赖 .playback 音频会话，尽早配置
@@ -55,6 +57,9 @@ struct LvguoNativeApp: App {
         _coverBlurState = StateObject(
             wrappedValue: CoverBlurState(appearance: appearance)
         )
+        _libraryStore = StateObject(
+            wrappedValue: LibraryStore(dataDirectory: dataDirectory)
+        )
     }
 
     var body: some Scene {
@@ -70,6 +75,7 @@ struct LvguoNativeApp: App {
                 .environmentObject(downloadPreferencesStore)
                 .environmentObject(danmakuPreferencesStore)
                 .environmentObject(coverBlurState)
+                .environmentObject(libraryStore)
         }
     }
 }

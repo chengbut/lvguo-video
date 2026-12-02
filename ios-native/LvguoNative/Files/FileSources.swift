@@ -176,16 +176,29 @@ struct FileHistoryRecord: Identifiable {
 final class FileSourceStore: ObservableObject {
     @Published private(set) var sources: [FileSource] = []
     @Published private(set) var progress: [String: FileProgress] = [:]
+    /// 当前文件源（修复轮 27）：与模块的「当前」同款
+    /// 概念——首页文件模式优先呈现当前源的刮削片库；
+    /// 落盘 file-source-state.json，所选源被删后回落
+    /// 到第一个现存源
+    @Published private(set) var currentSourceId: String = ""
 
     private let sourcesFile: URL
     private let progressFile: URL
+    private let stateFile: URL
     static let progressLimit = 300
 
     init(dataDirectory: URL) {
         sourcesFile = dataDirectory.appendingPathComponent("file-sources.json")
         progressFile = dataDirectory.appendingPathComponent("file-progress.json")
+        stateFile = dataDirectory.appendingPathComponent("file-source-state.json")
         if let rows = AppData.readJSON(sourcesFile) as? [Any] {
             sources = rows.compactMap { ($0 as? [String: Any]).map(FileSource.fromJSON) }
+        }
+        if let dict = AppData.readJSON(stateFile) as? [String: Any] {
+            currentSourceId = JSON.dictString(dict["current"])
+        }
+        if !sources.contains(where: { $0.id == currentSourceId }) {
+            currentSourceId = sources.first?.id ?? ""
         }
         if let dict = AppData.readJSON(progressFile) as? [String: Any] {
             var loaded: [String: FileProgress] = [:]
@@ -202,6 +215,17 @@ final class FileSourceStore: ObservableObject {
         sources.first { $0.id == id }
     }
 
+    /// 当前文件源（修复轮 27）：选中值失效时回落第一个
+    var currentSource: FileSource? {
+        sources.first { $0.id == currentSourceId } ?? sources.first
+    }
+
+    func setCurrentSource(_ id: String) {
+        guard sources.contains(where: { $0.id == id }) else { return }
+        currentSourceId = id
+        AppData.writeJSON(["current": id], to: stateFile)
+    }
+
     /// 全部文件播放记录，按最近播放倒序（历史页「文件」分组用）
     var records: [FileHistoryRecord] {
         progress
@@ -216,6 +240,10 @@ final class FileSourceStore: ObservableObject {
 
     func remove(id: String) {
         sources.removeAll { $0.id == id }
+        if currentSourceId == id {
+            currentSourceId = sources.first?.id ?? ""
+            AppData.writeJSON(["current": currentSourceId], to: stateFile)
+        }
         saveSources()
     }
 

@@ -13,6 +13,7 @@ import SwiftUI
 /// 文件侧保持记录列表 + 按定位符重新取址续播。
 struct HistoryView: View {
     @EnvironmentObject private var moduleStore: ModuleStore
+    @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var historyStore: HistoryStore
     @EnvironmentObject private var fileStore: FileSourceStore
     @EnvironmentObject private var settings: SettingsStore
@@ -29,6 +30,10 @@ struct HistoryView: View {
     @State private var showPlayer = false
     @State private var query = ""
     @State private var sourceFilter = ""
+    /// 只显示收藏（修复轮 27，用户定）：历史页默认
+    /// 只显示收藏，提供开关关掉看全部；开关不持久
+    /// 化，每次进历史页都回到默认（只看收藏）
+    @State private var favoritesOnly = true
 
     var body: some View {
         NavigationStack {
@@ -141,6 +146,10 @@ struct HistoryView: View {
         if !selectedSource.isEmpty, entry.source != selectedSource {
             return false
         }
+        // 收藏过滤（修复轮 27）：与按源分开叠加生效
+        if favoritesOnly, !entry.favorite {
+            return false
+        }
         let keyword = query.trimmingCharacters(in: .whitespaces).lowercased()
         if keyword.isEmpty { return true }
         return entry.title.lowercased().contains(keyword)
@@ -151,6 +160,7 @@ struct HistoryView: View {
     private var stationContent: some View {
         VStack(spacing: 12) {
             searchField
+            favoritesToggle
             if sourceOptions.count > 1 {
                 sourceChips
             }
@@ -158,6 +168,7 @@ struct HistoryView: View {
         }
         // 筛选切换补过渡动画（修复轮 15，F3）
         .animation(.easeInOut(duration: 0.2), value: sourceFilter)
+        .animation(.easeInOut(duration: 0.2), value: favoritesOnly)
         // 选中源消失回落（修复轮 20，条目 1；轮 26 改
         // 落点）：当前筛选源被卸载后 sourceOptions 不
         // 再包含它，清掉选择、由 selectedSource 落到
@@ -196,6 +207,25 @@ struct HistoryView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal)
+    }
+
+    /// 只显示收藏开关行（修复轮 27）：与搜索框同款
+    /// 玻璃行，星标 + 文案 + 开关；默认开
+    private var favoritesToggle: some View {
+        HStack(spacing: 8) {
+            Image(systemName: favoritesOnly ? "star.fill" : "star")
+                .foregroundStyle(favoritesOnly
+                    ? appearance.themeColor.seed : .secondary)
+            Text("只显示收藏")
+                .font(.subheadline)
+            Spacer()
+            Toggle("", isOn: $favoritesOnly)
+                .labelsHidden()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
         .padding(.horizontal)
     }
@@ -259,11 +289,19 @@ struct HistoryView: View {
                 description: Text("从站源看过的剧会出现在这里。")
             )
         } else if visible.isEmpty {
-            ContentUnavailableView(
-                "没有匹配的观看记录",
-                systemImage: "magnifyingglass",
-                description: Text("换个关键词或来源试试。")
-            )
+            if favoritesOnly {
+                ContentUnavailableView(
+                    "暂无收藏",
+                    systemImage: "star",
+                    description: Text("这个来源还没有收藏的剧。在详情页点星标收藏，或关掉「只显示收藏」看全部历史。")
+                )
+            } else {
+                ContentUnavailableView(
+                    "没有匹配的观看记录",
+                    systemImage: "magnifyingglass",
+                    description: Text("换个关键词或来源试试。")
+                )
+            }
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -290,6 +328,19 @@ struct HistoryView: View {
                                         }
                                         .buttonStyle(.plain)
                                         .contextMenu {
+                                            Button {
+                                                historyStore.setFavorite(
+                                                    dramaId: entry.dramaId,
+                                                    favorite: !entry.favorite
+                                                )
+                                            } label: {
+                                                Label(
+                                                    entry.favorite
+                                                        ? "取消收藏" : "收藏",
+                                                    systemImage: entry.favorite
+                                                        ? "star.slash" : "star"
+                                                )
+                                            }
                                             Button("删除记录", role: .destructive) {
                                                 historyStore.remove(dramaId: entry.dramaId)
                                             }
@@ -410,7 +461,8 @@ struct HistoryView: View {
                         .foregroundStyle(.secondary)
                     if progress.duration > 0 {
                         ProgressView(value: min(1, progress.position / progress.duration))
-                            .tint(.green)
+                            // 修复轮 27：进度条改跟随主题色
+                            .tint(appearance.themeColor.seed)
                     }
                 }
                 Spacer()
@@ -522,6 +574,7 @@ struct HistoryView: View {
 /// 历史海报格，对齐 Flutter _HistoryPoster：封面 2:3、
 /// 底部集数进度条、标题、进度文案、来源标签。
 private struct HistoryPosterCell: View {
+    @EnvironmentObject private var appearance: AppearanceStore
     let entry: StationHistoryEntry
     let sourceName: String
     /// 继续播放控件（修复轮 26）：有 onResume 时封面
@@ -568,7 +621,8 @@ private struct HistoryPosterCell: View {
                             Rectangle()
                                 .fill(Color.white.opacity(0.35))
                             Rectangle()
-                                .fill(Color.green)
+                                // 修复轮 27：进度条改跟随主题色
+                                .fill(appearance.themeColor.seed)
                                 .frame(width: proxy.size.width * progress)
                         }
                     }
@@ -577,6 +631,18 @@ private struct HistoryPosterCell: View {
             }
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 10))
+            // 收藏角标（修复轮 27）：已收藏的封面右上角
+            // 一颗主题色星
+            .overlay(alignment: .topTrailing) {
+                if entry.favorite {
+                    Image(systemName: "star.fill")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(appearance.themeColor.seed)
+                        .padding(5)
+                        .background(.black.opacity(0.45), in: Circle())
+                        .padding(5)
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if let onResume {
                     Button(action: onResume) {

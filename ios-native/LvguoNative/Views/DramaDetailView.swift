@@ -9,6 +9,7 @@ struct DramaDetailView: View {
     let item: DramaItem
 
     @EnvironmentObject private var historyStore: HistoryStore
+    @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var downloadPreferences:
@@ -46,6 +47,28 @@ struct DramaDetailView: View {
 
     private var historyEntry: StationHistoryEntry? {
         historyStore.entry(forDramaId: displayDrama.id)
+    }
+
+    /// 是否已收藏（修复轮 27）
+    private var isFavorite: Bool {
+        historyEntry?.favorite ?? false
+    }
+
+    private func toggleFavorite() {
+        if let entry = historyEntry {
+            historyStore.setFavorite(
+                dramaId: entry.dramaId, favorite: !entry.favorite
+            )
+        } else {
+            var entry = StationHistoryEntry()
+            entry.dramaId = displayDrama.id
+            entry.source = provider.manifest.id
+            entry.sourceId = displayDrama.sourceId
+            entry.title = displayDrama.title
+            entry.coverURL = displayDrama.coverURL
+            entry.totalEpisodes = displayDrama.totalEpisodes
+            historyStore.favoriteEntry(entry)
+        }
     }
 
     var body: some View {
@@ -98,7 +121,10 @@ struct DramaDetailView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .glassEffect(
-                .regular.tint(isError ? .red.opacity(0.08) : .green.opacity(0.08)),
+                // 修复轮 27：成功提示底色改跟随主题色
+                // （旧版写死绿，不跟「外观 → 主题色」）
+                .regular.tint(isError ? .red.opacity(0.08)
+                    : appearance.themeColor.seed.opacity(0.08)),
                 in: RoundedRectangle(cornerRadius: 16)
             )
     }
@@ -174,8 +200,24 @@ struct DramaDetailView: View {
             .coverBlur(source: provider.manifest.id, explore: false)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(displayDrama.title)
-                    .font(.headline)
+                HStack(alignment: .top, spacing: 8) {
+                    Text(displayDrama.title)
+                        .font(.headline)
+                    Spacer(minLength: 0)
+                    // 收藏星标（修复轮 27）：点亮进历史页
+                    // 的收藏；还没看过也能先收藏（建一条
+                    // 无进度的历史条目承载标记）
+                    Button {
+                        toggleFavorite()
+                    } label: {
+                        Image(systemName: isFavorite
+                            ? "star.fill" : "star")
+                            .font(.body)
+                            .foregroundStyle(isFavorite
+                                ? appearance.themeColor.seed : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
                 if displayDrama.totalEpisodes > 0 {
                     Text("共 \(displayDrama.totalEpisodes) 集")
                         .font(.caption)
@@ -191,7 +233,11 @@ struct DramaDetailView: View {
             Spacer(minLength: 0)
         }
         .padding(14)
-        .glassEffect(.regular.tint(.green.opacity(0.08)), in: RoundedRectangle(cornerRadius: 20))
+        // 修复轮 27：头部卡底色改跟随主题色（旧版写死绿）
+        .glassEffect(
+            .regular.tint(appearance.themeColor.seed.opacity(0.08)),
+            in: RoundedRectangle(cornerRadius: 20)
+        )
     }
 
     /// 续播目标集下标：按历史里的集号在最新选集里匹配
@@ -248,7 +294,11 @@ struct DramaDetailView: View {
                 .padding(.vertical, 11)
             }
             .buttonStyle(.plain)
-            .glassEffect(.regular.tint(.green.opacity(0.30)), in: Capsule())
+            // 修复轮 27：继续播放按钮改跟随主题色（旧版写死绿）
+            .glassEffect(
+                .regular.tint(appearance.themeColor.seed.opacity(0.30)),
+                in: Capsule()
+            )
             .disabled(resolvingIndex != nil)
         }
         .padding(.horizontal, 16)

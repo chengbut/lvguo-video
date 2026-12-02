@@ -485,6 +485,7 @@ struct PlayerPage: View {
     var initialResolve: (() async -> PlaybackRequest?)? = nil
 
     @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var danmakuPreferences: DanmakuPreferencesStore
     @StateObject private var engine = PlaybackEngine()
     @StateObject private var danmakuController = DanmakuController()
@@ -2676,7 +2677,8 @@ struct PlayerPage: View {
                 }
                 showControls()
             }
-            .tint(.green)
+            // 修复轮 27：进度条改跟随主题色（旧版写死绿）
+            .tint(appearance.themeColor.seed)
             .frame(height: 28)
         }
         .frame(height: 28)
@@ -2941,6 +2943,7 @@ struct PlaybackSettingsSheet: View {
     let onLock: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var danmakuPreferences: DanmakuPreferencesStore
     @State private var showDanmakuSettings = false
 
@@ -3131,7 +3134,8 @@ struct PlaybackSettingsSheet: View {
                 Spacer()
                 if checked {
                     Image(systemName: "checkmark")
-                        .foregroundStyle(.green)
+                        // 修复轮 27：选中对勾改跟随主题色
+                        .foregroundStyle(appearance.themeColor.seed)
                         .fontWeight(.semibold)
                 }
             }

@@ -145,6 +145,10 @@ final class SettingsStore: ObservableObject {
             }
         }
     }
+    /// TMDB API Key（修复轮 27，刮削片库用）：用户在
+    /// 「片库设置」里自填（themoviedb.org 免费申请）；
+    /// 空 = 刮削只走 Bangumi。只存本机设置文件，不外传
+    @Published var tmdbApiKey: String { didSet { save() } }
     /// 自动画中画默认开的一次性迁移标记（修复轮 13）：
     /// 随 save() 一起落盘；缺失时把 autoPictureInPicture
     /// 强制置 true 一次并写标记，之后以用户设置为准
@@ -196,6 +200,7 @@ final class SettingsStore: ObservableObject {
         let storedKernel = JSON.dictString(dict["kernelPreference"])
         kernelPreference = KernelPreference(rawValue: storedKernel) != nil
             ? storedKernel : KernelPreference.auto.rawValue
+        tmdbApiKey = JSON.dictString(dict["tmdbApiKey"])
         // 引擎侧镜像在 init 同步一次（didSet 在 init 里
         // 不触发）：引擎读到的偏好与设置页始终一致
         KernelPreferenceStore.sync(
@@ -231,6 +236,7 @@ final class SettingsStore: ObservableObject {
             "boostZoneWidth": boostZoneWidth,
             "videoFit": videoFit,
             "kernelPreference": kernelPreference,
+            "tmdbApiKey": tmdbApiKey,
         ], to: file)
     }
 }
@@ -311,6 +317,9 @@ struct StationHistoryEntry: Identifiable {
     var position: Double = 0
     var duration: Double = 0
     var updatedAt: Date = Date()
+    /// 收藏标记（修复轮 27）：随条目落盘；进度回写
+    /// （HistoryStore.record）必须保留，不许覆盖掉
+    var favorite: Bool = false
 
     var id: String { dramaId }
     var finished: Bool { duration > 1 && position >= duration - 1 }
@@ -328,6 +337,7 @@ struct StationHistoryEntry: Identifiable {
             "position": position,
             "duration": duration,
             "updatedAt": AppData.isoString(updatedAt),
+            "favorite": favorite,
         ]
     }
 
@@ -344,6 +354,7 @@ struct StationHistoryEntry: Identifiable {
         entry.episodeLabel = JSON.dictString(dict["episodeLabel"])
         entry.position = (dict["position"] as? NSNumber)?.doubleValue ?? 0
         entry.duration = (dict["duration"] as? NSNumber)?.doubleValue ?? 0
+        entry.favorite = JSON.dictBool(dict["favorite"])
         entry.updatedAt = AppData.parseISODate(dict["updatedAt"]) ?? Date(timeIntervalSince1970: 0)
         return entry
     }
@@ -383,9 +394,40 @@ final class HistoryStore: ObservableObject {
 
     func record(_ entry: StationHistoryEntry) {
         guard entry.position >= 0.1 || entry.duration > 0 else { return }
+        var entry = entry
+        // 收藏保留（修复轮 27）：进度回写整条替换时，
+        // 收藏标记从旧条目继承，不许被新条目冲掉
+        if let old = entries.first(where: { $0.dramaId == entry.dramaId }),
+           old.favorite {
+            entry.favorite = true
+        }
         var next = entries.filter { $0.dramaId != entry.dramaId }
         next.insert(entry, at: 0)
         entries = Array(next.prefix(Self.limit))
+        save()
+    }
+
+    /// 收藏开关（修复轮 27）：条目不存在时无操作（收
+    /// 藏建立在历史之上，没有历史就没有可收藏的条目）
+    func setFavorite(dramaId: String, favorite: Bool) {
+        guard let index = entries.firstIndex(where: { $0.dramaId == dramaId })
+        else { return }
+        entries[index].favorite = favorite
+        save()
+    }
+
+    /// 收藏一部还没看过的剧（修复轮 27）：详情页星标
+    /// 在无历史条目时用它建条（只带剧目信息、无进
+    /// 度），已有条目则只改标记
+    func favoriteEntry(_ entry: StationHistoryEntry) {
+        if entries.contains(where: { $0.dramaId == entry.dramaId }) {
+            setFavorite(dramaId: entry.dramaId, favorite: true)
+            return
+        }
+        var entry = entry
+        entry.favorite = true
+        entries.insert(entry, at: 0)
+        entries = Array(entries.prefix(Self.limit))
         save()
     }
 

@@ -666,14 +666,23 @@ struct StationFeedView: View {
     /// 尾部（距尾 3 条）时续拉下一页并去重追加
     private func prefetchNextAndMaybeLoadMore() {
         guard let index = activeIndex else { return }
-        if items.indices.contains(index + 1) {
-            let next = items[index + 1]
-            detailCache.prefetch(next, provider: provider)
-            resolveCache.prefetch(
-                item: next, provider: provider,
-                detailCache: detailCache,
-                entry: historyStore.entry(forDramaId: next.id)
-            )
+        // 预取深度 2（修复轮 27，治「切换还是卡」）：
+        // 旧版只预取下一条——取址（模块 JS + 网络签
+        // 名）常要 1~3 秒，用户看一条停不到 2 秒就
+        // 滑走时，下一条的预取还没落地、落地即冷启
+        // 动。现在下两条都提前拉详情 + 预解析地址，
+        // 给取址留出两条的观看时长；引擎预热仍只做
+        // 紧邻一条（不抢带宽，见 isNextItem）
+        for offset in [1, 2] {
+            if items.indices.contains(index + offset) {
+                let ahead = items[index + offset]
+                detailCache.prefetch(ahead, provider: provider)
+                resolveCache.prefetch(
+                    item: ahead, provider: provider,
+                    detailCache: detailCache,
+                    entry: historyStore.entry(forDramaId: ahead.id)
+                )
+            }
         }
         if hasMore, !loadingMore, index >= items.count - 3 {
             loadingMore = true

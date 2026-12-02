@@ -6,6 +6,7 @@ import SwiftUI
 struct HomeView: View {
     @EnvironmentObject private var store: ModuleStore
     @EnvironmentObject private var fileStore: FileSourceStore
+    @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var blurState: CoverBlurState
     @State private var sourceKind: SourceKind = .station
@@ -367,16 +368,30 @@ struct HomeView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 24)
         } else {
-            VStack(spacing: 10) {
-                ForEach(fileStore.sources) { source in
-                    NavigationLink {
-                        FileSourceOpenView(source: source)
-                    } label: {
-                        FileSourceRow(source: source)
-                            .padding(14)
+            VStack(alignment: .leading, spacing: 20) {
+                // 当前源的刮削片库（修复轮 27）：资源页
+                // 设为当前 + 选夹刮削后，这里呈海报墙
+                if let current = fileStore.currentSource {
+                    let libShows = library.shows(forSource: current.id)
+                    if !libShows.isEmpty {
+                        LibrarySectionView(source: current, shows: libShows)
                     }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16))
+                }
+                VStack(spacing: 10) {
+                    ForEach(fileStore.sources) { source in
+                        NavigationLink {
+                            FileSourceOpenView(source: source)
+                        } label: {
+                            FileSourceRow(
+                                source: source,
+                                isCurrent: fileStore.currentSource?.id
+                                    == source.id
+                            )
+                            .padding(14)
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16))
+                    }
                 }
             }
         }
@@ -420,6 +435,17 @@ struct HomeView: View {
         }
         loading = !restoredFromCache
         defer { loading = false }
+        if restoredFromCache, !selectedCategory.isEmpty {
+            // 并行刷新（修复轮 27，治「打开软件卡」）：
+            // 有缓存时分类已知——第一页刷新与分类刷新
+            // 两路并发，不再串行等 categories() 回来才
+            // 拉第一页（旧版两段网络串行，慢模块下开屏
+            // 后还要再等一整轮才换上新内容）
+            let categoryTask = Task { await refreshCategories() }
+            await loadFirstPage(keepItemsOnFailure: true)
+            await categoryTask.value
+            return
+        }
         do {
             categories = try await provider.categories(
                 timeout: Self.homeCallTimeout
@@ -440,6 +466,26 @@ struct HomeView: View {
                     "首页后台刷新失败，保留缓存内容：\(error.localizedDescription)"
                 )
             }
+        }
+    }
+
+    /// 分类表单独刷新（修复轮 27）：只换分类表、不动
+    /// 已选分类（第一页已按缓存分类并行刷新）；失败
+    /// 静默保留缓存分类
+    @MainActor
+    private func refreshCategories() async {
+        guard let provider = store.currentProvider() else { return }
+        do {
+            let fresh = try await provider.categories(
+                timeout: Self.homeCallTimeout
+            )
+            if !fresh.isEmpty {
+                categories = fresh
+            }
+        } catch {
+            DiaryStore.shared.add(
+                "首页分类刷新失败，保留缓存分类：\(error.localizedDescription)"
+            )
         }
     }
 

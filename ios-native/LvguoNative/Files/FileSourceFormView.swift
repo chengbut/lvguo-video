@@ -225,17 +225,31 @@ struct FileSourceFormView: View {
 
 /// 文件源卡片行（首页文件模式与资源页共用）：名称 + 类型 + 主机
 struct FileSourceRow: View {
+    @EnvironmentObject private var appearance: AppearanceStore
     let source: FileSource
+    /// 当前文件源标记（修复轮 27）：与模块行的「当前」
+    /// 徽标同款，资源页/首页文件模式共用
+    var isCurrent: Bool = false
 
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: source.nativeMode ? "cloud" : "externaldrive")
                 .font(.title3)
-                .foregroundStyle(.green)
+                // 修复轮 27：图标改跟随主题色（旧版写死绿）
+                .foregroundStyle(appearance.themeColor.seed)
             VStack(alignment: .leading, spacing: 2) {
-                Text(source.name)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(source.name)
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+                    if isCurrent {
+                        Text("当前")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .glassEffect(.regular, in: Capsule())
+                    }
+                }
                 Text("\(source.type.label) · \(source.host)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
