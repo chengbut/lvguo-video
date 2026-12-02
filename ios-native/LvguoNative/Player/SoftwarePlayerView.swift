@@ -812,9 +812,10 @@ final class SoftwarePiPFrameTap {
         guard let timebase, position.isFinite else { return }
         let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
         _ = CMTimebaseSetRateAndAnchorTime(
-            timebase, rate,
-            CMTime(seconds: position, preferredTimescale: 600),
-            hostTime
+            timebase, rate: rate,
+            anchorTime: CMTime(
+                seconds: position, preferredTimescale: 600),
+            immediateSourceTime: hostTime
         )
         timebaseRate = rate
         anchored = true
