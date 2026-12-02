@@ -62,15 +62,42 @@ struct ResourcesView: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(fileStore.sources) { source in
+                        // 与模块同等待遇（修复轮 29 补修，用
+                        // 户点名）：卡片上直达「设为当前」「删
+                        // 除」按钮，不再藏滑动手势（旧版单个
+                        // 文件源时滑动设为当前根本不出现）；
+                        // 「当前」徽标认统一当前——文件类内部
+                        // 当前 + 首页跟随在文件类才是真当前
                         VStack(alignment: .leading, spacing: 8) {
                             NavigationLink {
                                 FileSourceOpenView(source: source)
                             } label: {
                                 FileSourceRow(
                                     source: source,
-                                    isCurrent: fileStore.currentSourceId
-                                        == source.id
+                                    isCurrent: settings.homeFollowKind == "file"
+                                        && fileStore.currentSourceId == source.id
                                 )
+                            }
+                            HStack(spacing: 10) {
+                                if !(settings.homeFollowKind == "file"
+                                    && fileStore.currentSourceId == source.id) {
+                                    Button {
+                                        fileStore.setCurrentSource(source.id)
+                                        settings.homeFollowKind = "file"
+                                    } label: {
+                                        Label("设为当前", systemImage: "checkmark.circle")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                                Button(role: .destructive) {
+                                    pendingDeleteFileSource = source
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                Spacer()
                             }
                             // 源下方设置（修复轮 29 追加，用户
                             // 定）：这个源在首页怎么呈现
@@ -90,20 +117,6 @@ struct ResourcesView: View {
                                 }
                                 .pickerStyle(.segmented)
                                 .frame(maxWidth: 200)
-                            }
-                        }
-                        // 设为当前（修复轮 27）：与模块同款，
-                        // 首页文件模式优先呈现当前源的片库；
-                        // 修复轮 29 追加：设为当前同时把首页
-                        // 跟随切到文件源（统一当前，最后设的赢）
-                        .swipeActions(edge: .leading) {
-                            if fileStore.sources.count > 1,
-                               fileStore.currentSourceId != source.id {
-                                Button("设为当前") {
-                                    fileStore.setCurrentSource(source.id)
-                                    settings.homeFollowKind = "file"
-                                }
-                                .tint(appearance.themeColor.seed)
                             }
                         }
                         .swipeActions(edge: .trailing) {
@@ -190,7 +203,11 @@ struct ResourcesView: View {
     }
 
     private func moduleRow(_ module: InstalledModule) -> some View {
+        // 「当前」徽标认统一当前（修复轮 29 补修）：模块
+        // 类内部当前 + 首页跟随也在模块类，才是真当前；
+        // 文件源后来被设为当前时，这里的徽标要让位
         let isCurrent = module.id == store.currentSourceId
+            && settings.homeFollowKind == "module"
         // 动作呈现对齐 Flutter _InstalledCard（修复轮 11
         // 第 6 项）：「设为当前」「卸载」是卡片上的直达
         // 按钮，不再藏进省略号菜单；启用开关仍在行尾。

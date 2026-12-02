@@ -214,20 +214,21 @@ private struct SearchDramaCell: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 14)
-                    .fill(.quaternary)
-                if item.coverURL.isEmpty {
-                    Image(systemName: "play.rectangle.on.rectangle")
-                        .foregroundStyle(.secondary)
-                } else {
-                    // 自建封面加载器（修复轮 15，F1）
-                    CoverImageView(url: URL(string: item.coverURL))
+            // 同首页格（修复轮 29 补修）：封面框定死
+            // 2:3、图片只作 overlay，防横版封面撑宽格子
+            RoundedRectangle(cornerRadius: 14)
+                .fill(.quaternary)
+                .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                .overlay {
+                    if item.coverURL.isEmpty {
+                        Image(systemName: "play.rectangle.on.rectangle")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        CoverImageView(url: URL(string: item.coverURL))
+                    }
                 }
-            }
-            .aspectRatio(2.0 / 3.0, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .coverBlur(source: moduleId, explore: true)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .coverBlur(source: moduleId, explore: true)
             Text(item.title)
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(.primary)

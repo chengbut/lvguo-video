@@ -622,18 +622,19 @@ private struct HistoryPosterCell: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .bottom) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(.quaternary)
-                    if entry.coverURL.isEmpty {
-                        Image(systemName: "play.rectangle.on.rectangle")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        // 自建封面加载器（修复轮 15，F1）
-                        CoverImageView(url: URL(string: entry.coverURL))
+                // 同首页格（修复轮 29 补修）：封面框定死
+                // 2:3、图片只作 overlay，防横版封面撑宽格子
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(.quaternary)
+                    .overlay {
+                        if entry.coverURL.isEmpty {
+                            Image(systemName: "play.rectangle.on.rectangle")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            CoverImageView(url: URL(string: entry.coverURL))
+                        }
                     }
-                }
-                .coverBlur(source: entry.source, explore: false)
+                    .coverBlur(source: entry.source, explore: false)
                 if entry.totalEpisodes > 0 {
                     GeometryReader { proxy in
                         ZStack(alignment: .leading) {

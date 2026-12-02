@@ -76,11 +76,15 @@ struct HomeView: View {
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
-                        VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 10) {
                             headerRow
-                            GlassSegmentedControl(selection: sourceKindBinding)
-                            if sourceKind == .station {
-                                stationModeToggle
+                            // 页头第二行只剩分段（修复轮 29
+                            // 补修）：推荐流/网格切换撤出页
+                            // 头——与资源页该源下方的「首页
+                            // 展示」设置重复，只留一处
+                            HStack(spacing: 8) {
+                                GlassSegmentedControl(selection: sourceKindBinding)
+                                Spacer()
                             }
                         }
                         .padding()
@@ -116,13 +120,14 @@ struct HomeView: View {
             // 四个 Tab 根页改 .inline 小标题统一口径
             .toolbar(.hidden, for: .navigationBar)
             .task(id: store.currentSourceId) {
-                // 当前模块的首页展示方式（修复轮 29 追
-                // 加）：资源页该源下方设置定的推荐流/网
-                // 格，切到这个源时按它来；页内切换钮仍
-                // 可临时改
-                stationMode = settings.moduleHomeMode(store.currentSourceId)
-                    == "grid" ? .grid : .feed
+                // 切到哪个模块就按哪个模块的「首页展示」
+                // 设置呈现（修复轮 29 追加/补修）
+                applyStationMode()
                 await reloadFromModule()
+            }
+            // 资源页改了当前模块的展示设置，首页立即跟随
+            .onChange(of: settings.moduleHomeModes) { _, _ in
+                applyStationMode()
             }
         }
     }
@@ -135,55 +140,12 @@ struct HomeView: View {
             && store.currentModule != nil && !items.isEmpty
     }
 
-    /// 流/网格切换（修复轮 17）：小号玻璃胶囊，选中
-    /// 态与分类 chip 同口径（修复轮 21 起中性白 tint，
-    /// 见条目 3）。修复轮 19 起本体抽出供悬浮页头内
-    /// 联用（无前置 Spacer 版）；compact 供悬浮页头
-    /// 单行布局收紧横向内边距（修复轮 21，条目 2）
-    private var stationModeToggle: some View {
-        HStack {
-            Spacer()
-            stationModeToggleInline()
-        }
-    }
-
-    private func stationModeToggleInline(compact: Bool = false) -> some View {
-        HStack(spacing: 6) {
-            stationModeButton(
-                .feed, title: "推荐流",
-                icon: "play.rectangle.on.rectangle", compact: compact
-            )
-            stationModeButton(
-                .grid, title: "网格",
-                icon: "square.grid.2x2", compact: compact
-            )
-        }
-    }
-
-    private func stationModeButton(
-        _ mode: StationViewMode, title: String, icon: String,
-        compact: Bool = false
-    ) -> some View {
-        Button {
-            stationMode = mode
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                Text(title)
-            }
-            .font(.caption.weight(
-                stationMode == mode ? .semibold : .regular
-            ))
-            .padding(.horizontal, compact ? 8 : 10)
-            .padding(.vertical, 5)
-        }
-        .buttonStyle(.plain)
-        .glassEffect(
-            stationMode == mode
-                ? .regular.tint(.white.opacity(0.35))
-                : .regular,
-            in: Capsule()
-        )
+    /// 首页展示方式应用（修复轮 29 补修）：推荐流/网
+    /// 格只由资源页该源下方的设置决定，页头切换钮已
+    /// 撤；切模块时与设置变更时都经这里重应用
+    private func applyStationMode() {
+        stationMode = settings.moduleHomeMode(store.currentSourceId)
+            == "grid" ? .grid : .feed
     }
 
     /// 悬浮页头（修复轮 18 首版为散落的胶囊组；修复
@@ -201,19 +163,19 @@ struct HomeView: View {
     /// .clear 容器上、现落 .clear 玻璃圆钮
     private var floatingHeader: some View {
         HStack(spacing: 8) {
-            // 当前源名字胶囊（修复轮 29 追加）：首页跟随
-            // 资源页设的当前源，名字就摆在页头；分段切
-            // 换撤出悬浮头（跟随在资源页定，网格/文件
-            // 布局里仍可切），搜索等按钮保留原位
+            // 当前源名字胶囊（修复轮 29 追加；补修再调）：
+            // 与右侧按钮同高（36）、同字号口径，不再是
+            // 一颗小一号的胶囊；推荐流/网格切换已撤出
+            // 页头（与资源页该源下方的「首页展示」设置
+            // 重复，用户定只留资源页一处）
             Text(currentSourceName)
-                .font(.caption.weight(.semibold))
+                .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .frame(height: 36)
                 .glassEffect(.clear.interactive(), in: Capsule())
             Spacer()
             if sourceKind == .station {
-                stationModeToggleInline(compact: true)
                 stationHeaderActions(floating: true)
             }
         }
@@ -613,22 +575,26 @@ private struct DramaCell: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 14)
-                    .fill(.quaternary)
-                if item.coverURL.isEmpty {
-                    Image(systemName: "play.rectangle.on.rectangle")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                } else {
-                    // 自建封面加载器（修复轮 15，F1）：
-                    // 内存缓存 + 降采样 + 淡入
-                    CoverImageView(url: URL(string: item.coverURL))
+            // 封面框定死 2:3、图片只作 overlay 填充（修
+            // 复轮 29 补修）：旧写法把 CoverImageView 放
+            // 进 ZStack，横版封面会按图片自身尺寸把格子
+            // 撑宽、整列溢出屏幕（Taiav 等横封面模块真
+            // 机实证）；竖封面模块看不出来。overlay 内容
+            // 不参与底板尺寸，格子只由列宽决定
+            RoundedRectangle(cornerRadius: 14)
+                .fill(.quaternary)
+                .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                .overlay {
+                    if item.coverURL.isEmpty {
+                        Image(systemName: "play.rectangle.on.rectangle")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        CoverImageView(url: URL(string: item.coverURL))
+                    }
                 }
-            }
-            .aspectRatio(2.0 / 3.0, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .coverBlur(source: moduleId, explore: true)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .coverBlur(source: moduleId, explore: true)
 
             Text(item.title)
                 .font(.footnote.weight(.medium))
