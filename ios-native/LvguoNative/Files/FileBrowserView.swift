@@ -71,6 +71,15 @@ struct FileBrowserView: View {
                 )
             } else if let entries {
                 List {
+                    if source.kind == .mobile {
+                        // 免流友好提示（修复轮 28）：移动云盘
+                        // 取址走官方接口、播放是官方 CDN 预签
+                        // 直链（无头），计费按地址识别时有
+                        // 机会计入定向免流——只提示，不承诺
+                        Text("蜂窝网络播放移动云盘视频，可能计入中国移动云盘定向免流，以中国移动实际计费为准。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     if let notice {
                         Text(notice)
                             .font(.footnote)

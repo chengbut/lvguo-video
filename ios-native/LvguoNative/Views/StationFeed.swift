@@ -744,6 +744,9 @@ private struct FeedCellView: View {
     @State private var resolving = false
     @State private var failed = false
     @State private var openingFull = false
+    /// 画面区点按暂停/播放的中央闪现图标（修复轮 28）
+    @State private var flashSymbol: String?
+    @State private var flashGeneration = 0
     @State private var showPlayer = false
     @State private var fullRequest: PlaybackRequest?
     /// 全屏延迟取址（修复轮 26）：openFullScreen 存、
@@ -876,60 +879,74 @@ private struct FeedCellView: View {
                 .frame(height: 250)
             }
             .allowsHitTesting(false)
-            // 信息区顺序（修复轮 19，用户 21:13 定）：
-            // 剧名（主标题、整行）→ 集数/状态行 → 简介
-            // （最多两行）→ 全屏提示；整区上移避让悬浮
-            // 标签栏（见 feedBottomInset），不再钻到
-            // 标签栏后面被压住裁切（2.0.2 真机图 B）
+            // 信息区（修复轮 28，用户 20:46–21:28 定）：
+            // 点按分区——只有底部信息区点按进全屏，
+            // 其余区域点按只暂停/播放；剧名/集数/简介
+            // 全装小玻璃胶囊：剧名过长横向滚动（跑马
+            // 灯）、简介不滚动、高度随字数自适应；最
+            // 右圆形箭头示意进入剧集。命中只落在信息
+            // 行本身的矩形（contentShape 钉死），所见
+            // 即所触，不留隐形热区、不穿透
             VStack(alignment: .leading, spacing: 6) {
                 Spacer()
-                Text(drama.title)
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                HStack(spacing: 8) {
-                    if let label = currentEpisodeLabel {
-                        Text("第 \(label) 集")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(.white.opacity(0.22), in: Capsule())
-                    } else if drama.totalEpisodes > 0 {
-                        Text("共 \(drama.totalEpisodes) 集")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(.white.opacity(0.22), in: Capsule())
-                    }
-                    if resolving {
-                        HStack(spacing: 5) {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(.white)
-                            Text("正在打开…")
-                                .font(.caption)
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        MarqueeText(
+                            text: drama.title, font: .headline,
+                            maxWidth: infoColumnWidth - 20
+                        )
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(.white.opacity(0.22), in: Capsule())
+                        HStack(spacing: 8) {
+                            if let label = currentEpisodeLabel {
+                                Text("第 \(label) 集")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.white.opacity(0.22), in: Capsule())
+                            } else if drama.totalEpisodes > 0 {
+                                Text("共 \(drama.totalEpisodes) 集")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.white.opacity(0.22), in: Capsule())
+                            }
+                            if resolving {
+                                HStack(spacing: 5) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .tint(.white)
+                                    Text("正在打开…")
+                                        .font(.caption)
+                                }
+                                .foregroundStyle(.white.opacity(0.85))
+                            } else if failed {
+                                Text("打开失败，点按重试")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
                         }
-                        .foregroundStyle(.white.opacity(0.85))
-                    } else if failed {
-                        Text("打开失败，点按重试")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
+                        if !drama.desc.isEmpty {
+                            Text(drama.desc)
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.85))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(.white.opacity(0.16), in: Capsule())
+                                .frame(maxWidth: infoColumnWidth, alignment: .leading)
+                        }
                     }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .background(.white.opacity(0.22), in: Circle())
                 }
-                if !drama.desc.isEmpty {
-                    Text(drama.desc)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.75))
-                        .lineLimit(2)
-                }
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.caption2)
-                    Text("点击全屏观看")
-                        .font(.caption2)
-                }
-                .foregroundStyle(.white.opacity(0.6))
-                .padding(.top, 2)
+                .contentShape(Rectangle())
+                .onTapGesture { handleInfoTap() }
             }
             // 宽度钉死条目宽、横向内边距收进宽度内（修复
             // 轮 20）：旧版 frame(maxWidth:.infinity) 吃了
@@ -937,10 +954,21 @@ private struct FeedCellView: View {
             // 外侧，文字按 ≈540 宽排版后居中裁切——剧名
             // 只剩末字、简介两行左右出界（2.0.3 图 1 量
             // 图：简介每行实排 42 字以上，屏内应为 30 字）
+            // 修复轮 28：不再整区关命中——Spacer 不吃
+            // 手势、自动放行到条目点按（暂停/播放），
+            // 只有信息行矩形进全屏
             .padding(.horizontal, 16)
             .frame(width: cellSize.width, alignment: .leading)
             .padding(.bottom, feedBottomInset)
-            .allowsHitTesting(false)
+            if let flashSymbol {
+                Image(systemName: flashSymbol)
+                    .font(.system(size: 40, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .padding(20)
+                    .background(.black.opacity(0.35), in: Circle())
+                    .frame(width: cellSize.width, height: cellSize.height)
+                    .allowsHitTesting(false)
+            }
             if openingFull {
                 ProgressView()
                     .tint(.white)
@@ -949,7 +977,7 @@ private struct FeedCellView: View {
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture { handleTap() }
+        .onTapGesture { handleSurfaceTap() }
         .onAppear {
             // 重新出现先撤销待关停（修复轮 18）：布局
             // 抖动造成的瞬时消失不许再把引擎关死
@@ -1042,7 +1070,15 @@ private struct FeedCellView: View {
         return chapters[session.index].episodeLabel
     }
 
-    private func handleTap() {
+    /// 信息区左列可用宽（修复轮 28）：整宽减左右
+    /// 边距 32、箭头圆 30 与中间距 10
+    private var infoColumnWidth: CGFloat {
+        max(80, cellSize.width - 72)
+    }
+
+    /// 信息区点按（修复轮 28）：唯一的进全屏入口；
+    /// 失败态点按先重试激活
+    private func handleInfoTap() {
         if failed {
             started = false
             Task { await activateIfNeeded() }
@@ -1050,6 +1086,31 @@ private struct FeedCellView: View {
         }
         guard started, session != nil, !openingFull else { return }
         openFullScreen()
+    }
+
+    /// 画面区点按（修复轮 28）：只暂停/播放，中央
+    /// 闪现对应图标；失败态点按重试激活
+    private func handleSurfaceTap() {
+        if failed {
+            started = false
+            Task { await activateIfNeeded() }
+            return
+        }
+        guard started, session != nil else { return }
+        let wasPlaying = engine.isPlaying
+        engine.togglePlayPause()
+        flashGeneration += 1
+        let generation = flashGeneration
+        withAnimation(.easeOut(duration: 0.15)) {
+            flashSymbol = wasPlaying ? "pause.fill" : "play.fill"
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            guard generation == flashGeneration else { return }
+            withAnimation(.easeIn(duration: 0.25)) {
+                flashSymbol = nil
+            }
+        }
     }
 
     /// 激活：首次组装会话并解析当前集（只解析当前条）；
@@ -1358,5 +1419,54 @@ private struct FeedCellView: View {
             )
         }
         showPlayer = true
+    }
+}
+
+/// 剧名跑马灯（修复轮 28）：文字宽于给定上限时
+/// 左右往返滚动显示，短文字静止左对齐；文字宽
+/// 度用 onGeometryChange 实测，不估算字宽
+private struct MarqueeText: View {
+    let text: String
+    var font: Font
+    var maxWidth: CGFloat
+
+    @State private var textWidth: CGFloat = 0
+    @State private var offset: CGFloat = 0
+
+    private var overflow: CGFloat { max(0, textWidth - maxWidth) }
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Text(text)
+                .font(font)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { _, width in
+                    textWidth = width
+                }
+                .offset(x: -offset)
+        }
+        .frame(
+            width: textWidth > 0 ? min(textWidth, maxWidth) : nil,
+            alignment: .leading
+        )
+        .clipped()
+        .onAppear { restartAnimation() }
+        .onChange(of: overflow) { _, _ in restartAnimation() }
+    }
+
+    private func restartAnimation() {
+        offset = 0
+        let distance = overflow
+        guard distance > 0 else { return }
+        withAnimation(
+            .linear(duration: Double(distance) / 28)
+                .delay(1.1)
+                .repeatForever(autoreverses: true)
+        ) {
+            offset = distance
+        }
     }
 }
