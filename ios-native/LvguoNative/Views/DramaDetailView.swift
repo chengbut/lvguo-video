@@ -30,18 +30,28 @@ struct DramaDetailView: View {
     @State private var downloadMode = false
     @State private var selectedGroup = 0
     @State private var errorExpanded = false
+    /// 多季合并（修复轮 30）：在详情页内切季时替换的
+    /// 当前条目；nil = 用打开本页时传入的 item
+    @State private var currentItem: DramaItem?
+    /// 同系列各季（按季号排序，含当前季）；不足两季
+    /// 时为空，选季行不出现
+    @State private var seasons: [(season: Int, label: String, entry: DramaItem)] = []
+    @State private var seasonLookupDone = false
+
+    /// 本页当前条目（切季后为所选季的条目）
+    private var activeItem: DramaItem { currentItem ?? item }
 
     /// 头部展示的剧目：detail() 的结果优先，但封面/标题/总集数/
     /// 简介在 detail 里为空时回落到列表页传进来的 item——
     /// Flutter 版头部一直用传入的剧目、只从 detail 取选集；
     /// 旧版整体替换会把已有的封面弄丢（真机首测实证）。
     private var displayDrama: DramaItem {
-        guard var merged = drama else { return item }
-        if merged.coverURL.isEmpty { merged.coverURL = item.coverURL }
-        if merged.title.isEmpty { merged.title = item.title }
-        if merged.totalEpisodes <= 0 { merged.totalEpisodes = item.totalEpisodes }
-        if merged.desc.isEmpty { merged.desc = item.desc }
-        if merged.sourceId.isEmpty { merged.sourceId = item.sourceId }
+        guard var merged = drama else { return activeItem }
+        if merged.coverURL.isEmpty { merged.coverURL = activeItem.coverURL }
+        if merged.title.isEmpty { merged.title = activeItem.title }
+        if merged.totalEpisodes <= 0 { merged.totalEpisodes = activeItem.totalEpisodes }
+        if merged.desc.isEmpty { merged.desc = activeItem.desc }
+        if merged.sourceId.isEmpty { merged.sourceId = activeItem.sourceId }
         return merged
     }
 
@@ -76,6 +86,9 @@ struct DramaDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 header
+                if seasons.count >= 2 {
+                    seasonPicker
+                }
                 if let errorText {
                     errorNotice(errorText)
                 }
@@ -239,6 +252,102 @@ struct DramaDetailView: View {
             .regular.tint(appearance.themeColor.seed.opacity(0.08)),
             in: RoundedRectangle(cornerRadius: 20)
         )
+    }
+
+    /// 选季行（修复轮 30）：同系列各季合成一页，点任
+    /// 意一季在本页内换季（重拉该季详情与选集），不
+    /// 用退回列表再找。当前季按条目 id 对号高亮
+    private var seasonPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("选季")
+                .font(.subheadline.weight(.semibold))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(seasons, id: \.season) { entry in
+                        Button {
+                            switchSeason(entry)
+                        } label: {
+                            Text(entry.label)
+                                .font(.footnote.weight(
+                                    entry.entry.id == activeItem.id
+                                        ? .semibold : .regular
+                                ))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(
+                            entry.entry.id == activeItem.id
+                                ? .regular.tint(.white.opacity(0.35))
+                                : .regular,
+                            in: Capsule()
+                        )
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    /// 切季：换当前条目、清掉上一季的详情与选集状态，
+    /// 重新走 loadDetail（选季列表已查到，不重查）
+    private func switchSeason(
+        _ target: (season: Int, label: String, entry: DramaItem)
+    ) {
+        guard target.entry.id != activeItem.id else { return }
+        currentItem = target.entry
+        drama = nil
+        chapters = []
+        selectedGroup = 0
+        errorText = nil
+        message = nil
+        resolvingIndex = nil
+        Task { await loadDetail() }
+    }
+
+    /// 同系列各季查找（修复轮 30）：当前标题能解析出
+    /// 季标记才查——拿系列名调模块搜索（最多两页），
+    /// 结果里标题解析后系列名一致的按季号收拢；同季
+    /// 多条时优先与当前条目同 id 的那条。不足两季不
+    /// 显示选季行。失败静默（不打扰正常看剧）
+    private func lookupSeasons() async {
+        guard let parsed = SeriesSeason.parse(activeItem.title),
+              let query = SeriesSeason.searchQuery(for: activeItem.title)
+        else { return }
+        var found: [Int: (season: Int, label: String, entry: DramaItem)] = [:]
+        found[parsed.season] = (parsed.season, parsed.label, activeItem)
+        do {
+            var page = 1
+            var hasMore = true
+            while hasMore, page <= 2 {
+                let result = try await provider.search(page: page, query: query)
+                for candidate in result.items {
+                    guard let hit = SeriesSeason.parse(candidate.title),
+                          hit.base == parsed.base
+                    else { continue }
+                    if let existing = found[hit.season] {
+                        if candidate.id == activeItem.id {
+                            found[hit.season] = (hit.season, hit.label, candidate)
+                        } else if existing.entry.id != activeItem.id,
+                                  candidate.sourceId == existing.entry.sourceId {
+                            continue
+                        }
+                    } else {
+                        found[hit.season] = (hit.season, hit.label, candidate)
+                    }
+                }
+                hasMore = result.hasMore
+                page += 1
+            }
+        } catch {
+            DiaryStore.shared.add(
+                "选季查找失败（静默）：\(error.localizedDescription)"
+            )
+        }
+        let sorted = found.values.sorted { $0.season < $1.season }
+        if sorted.count >= 2 {
+            seasons = sorted
+        }
     }
 
     /// 续播目标集下标：按历史里的集号在最新选集里匹配
@@ -416,7 +525,7 @@ struct DramaDetailView: View {
         loading = true
         defer { loading = false }
         do {
-            let result = try await provider.detail(sourceId: item.sourceId)
+            let result = try await provider.detail(sourceId: activeItem.sourceId)
             drama = result.drama
             chapters = result.chapters
             // 默认停在续播集所在的那一组（Flutter 同）
@@ -425,6 +534,11 @@ struct DramaDetailView: View {
             }
         } catch {
             errorText = error.localizedDescription
+        }
+        // 多季查找只做一次（修复轮 30）：切季复用结果
+        if !seasonLookupDone {
+            seasonLookupDone = true
+            await lookupSeasons()
         }
     }
 

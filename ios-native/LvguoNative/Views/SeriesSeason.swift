@@ -1,0 +1,128 @@
+import Foundation
+
+/// 多季剧的标题解析（修复轮 30）：模块把每一季当独立
+/// 条目返回（《xxx 第一季》《xxx 第七季》各是一部剧），
+/// 宿主按标题里的季标记把同系列各季认出来，在详情页
+/// 里合成一个选季入口。只认明确标记（第X季 / 第X部 /
+/// Season N），不猜裸数字后缀，避免把不相干的剧误合并。
+struct SeriesSeason {
+    /// 系列名（去掉季标记后的标题，比较用已归一化）
+    let base: String
+    /// 季号（从 1 起）
+    let season: Int
+    /// 展示标签（标题里的原始写法，如「第七季」「第2季」）
+    let label: String
+
+    /// 归一化：去全部空白与常见分隔符、转小写，比较
+    /// 系列名时用，避免「xxx·第七季」与「xxx 第七季」
+    /// 这类写法差异把同系列拆散
+    static func normalizeBase(_ text: String) -> String {
+        let separators: Set<Character> = [
+            " ", "　", "·", "-", "—", "_", "：", ":", "、", "•", "/",
+        ]
+        return text
+            .filter { !separators.contains($0) && !$0.isWhitespace }
+            .lowercased()
+    }
+
+    /// 中文数字 → Int（一…九十九）；解析不出返回 nil
+    static func chineseNumber(_ text: String) -> Int? {
+        let digits: [Character: Int] = [
+            "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+            "六": 6, "七": 7, "八": 8, "九": 9,
+        ]
+        if text == "十" { return 10 }
+        if let ten = text.firstIndex(of: "十") {
+            let head = text[text.startIndex..<ten]
+            let tail = text[text.index(after: ten)...]
+            let tens = head.isEmpty ? 1 : digits[head.first ?? " "]
+            let ones = tail.isEmpty ? 0 : digits[tail.first ?? " "]
+            guard let tens, let ones else { return nil }
+            return tens * 10 + ones
+        }
+        if text.count == 1, let value = digits[text.first ?? " "] {
+            return value
+        }
+        return nil
+    }
+
+    /// 从标题解析季标记；没有明确标记返回 nil
+    static func parse(_ title: String) -> SeriesSeason? {
+        // 模式一：第X季 / 第X部（X 中文数字或阿拉伯数字）
+        if let parsed = parseChineseMarker(title) {
+            return parsed
+        }
+        // 模式二：Season N（大小写不敏感，常在结尾）
+        if let range = title.range(
+            of: #"(?i)season\s*(\d{1,3})"#,
+            options: .regularExpression
+        ) {
+            let numberText = title[range].lowercased()
+                .replacingOccurrences(of: "season", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            if let season = Int(numberText), season >= 1 {
+                var base = title
+                base.removeSubrange(range)
+                let baseNormalized = normalizeBase(base)
+                if !baseNormalized.isEmpty {
+                    return SeriesSeason(
+                        base: baseNormalized, season: season,
+                        label: "第 \(season) 季"
+                    )
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseChineseMarker(_ title: String) -> SeriesSeason? {
+        guard let start = title.firstIndex(of: "第") else { return nil }
+        let rest = title[title.index(after: start)...]
+        guard let markerIndex = rest.firstIndex(where: { $0 == "季" || $0 == "部" })
+        else { return nil }
+        let numberText = String(rest[rest.startIndex..<markerIndex])
+        let season: Int?
+        if !numberText.isEmpty, numberText.allSatisfy({ $0.isNumber }) {
+            season = Int(numberText)
+        } else {
+            season = chineseNumber(numberText)
+        }
+        guard let season, season >= 1 else { return nil }
+        var base = title
+        base.removeSubrange(start...markerIndex)
+        let baseNormalized = normalizeBase(base)
+        guard !baseNormalized.isEmpty else { return nil }
+        return SeriesSeason(
+            base: baseNormalized, season: season,
+            label: "第\(numberText)\(title[markerIndex])"
+        )
+    }
+
+    /// 搜索查询词：归一化前的系列名（用解析时的原始
+    /// 切法取标题去掉标记后的文本，带空格更贴近模块
+    /// 搜索的模糊匹配）
+    static func searchQuery(for title: String) -> String? {
+        guard parse(title) != nil else { return nil }
+        if let start = title.firstIndex(of: "第") {
+            let rest = title[title.index(after: start)...]
+            if let markerIndex = rest.firstIndex(where: { $0 == "季" || $0 == "部" }) {
+                var base = title
+                base.removeSubrange(start...markerIndex)
+                let trimmed = base.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                )
+                return trimmed.isEmpty ? nil : trimmed
+            }
+        }
+        if let range = title.range(
+            of: #"(?i)season\s*(\d{1,3})"#,
+            options: .regularExpression
+        ) {
+            var base = title
+            base.removeSubrange(range)
+            let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return nil
+    }
+}
