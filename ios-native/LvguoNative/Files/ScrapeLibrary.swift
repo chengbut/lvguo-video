@@ -90,7 +90,7 @@ static func fromJSON(_ dict: [String: Any]) -> ScrapedShow? {
 var show = ScrapedShow()
 show.id = JSON.dictString(dict["id"])
 show.sourceId = JSON.dictString(dict["sourceId"])
-guard!show.id.isEmpty,!show.sourceId.isEmpty else { return nil}
+guard !show.id.isEmpty, !show.sourceId.isEmpty else { return nil}
 show.folderRef = JSON.dictString(dict["folderRef"])
 show.folderName = JSON.dictString(dict["folderName"])
 show.queryTitle = JSON.dictString(dict["queryTitle"])
@@ -103,9 +103,9 @@ show.metaSource = JSON.dictString(dict["metaSource"])
 show.externalId = JSON.dictString(dict["externalId"])
 show.mediaKind = JSON.dictString(dict["mediaKind"]).isEmpty
 ? "tv": JSON.dictString(dict["mediaKind"])
-show.episodes = (dict["episodes"] as? [Any]?? [])
+show.episodes = (dict["episodes"] as? [Any] ?? [])
 .compactMap { ($0 as? [String: Any]).map(ScrapedEpisode.fromJSON)}
-show.updatedAt = AppData.parseISODate(dict["updatedAt"])?? Date(timeIntervalSince1970: 0)
+show.updatedAt = AppData.parseISODate(dict["updatedAt"]) ?? Date(timeIntervalSince1970: 0)
 return show
 }
 }
@@ -137,7 +137,7 @@ func upsert(_ show: ScrapedShow) {
 var next = shows.filter {
 !($0.sourceId == show.sourceId
 && $0.folderRef == show.folderRef
-&& $0.id!= show.id)
+&& $0.id != show.id)
 }
 if let index = next.firstIndex(where: { $0.id == show.id}) {
 next[index] = show
@@ -188,47 +188,47 @@ var work = (fileName as NSString).deletingPathExtension
 if let match = firstMatch(
 #"(?i)S(\d{1,2})\s*E(\d{1,3})"#, in: work
 ) {
-parsed.season = Int(match[1])?? 1
-parsed.episode = Int(match[2])?? 0
+parsed.season = Int(match[1]) ?? 1
+parsed.episode = Int(match[2]) ?? 0
 work = remove(work, match)
 }
 // 第 X 季
 if parsed.season == 1,
 let match = firstMatch(#"第\s*(\d{1,2})\s*季"#, in: work) {
-parsed.season = Int(match[1])?? 1
+parsed.season = Int(match[1]) ?? 1
 work = remove(work, match)
 }
 if parsed.season == 1,
 let match = firstMatch(#"(?i)Season\s*(\d{1,2})"#, in: work) {
-parsed.season = Int(match[1])?? 1
+parsed.season = Int(match[1]) ?? 1
 work = remove(work, match)
 }
 // 集号：第 X 集/话、EPxx、[xx]、- xx、结尾数字
 if parsed.episode == 0,
 let match = firstMatch(#"第\s*(\d{1,3})\s*[集话話]"#, in: work) {
-parsed.episode = Int(match[1])?? 0
+parsed.episode = Int(match[1]) ?? 0
 work = remove(work, match)
 }
 if parsed.episode == 0,
 let match = firstMatch(#"(?i)\bEP\s*(\d{1,3})\b"#, in: work) {
-parsed.episode = Int(match[1])?? 0
+parsed.episode = Int(match[1]) ?? 0
 work = remove(work, match)
 }
 if parsed.episode == 0,
 let match = firstMatch(#"\[\s*(\d{1,3})(?:v\d)?\s*\]"#, in: work) {
-parsed.episode = Int(match[1])?? 0
+parsed.episode = Int(match[1]) ?? 0
 work = remove(work, match)
 }
 if parsed.episode == 0,
 let match = firstMatch(#"\s-\s(\d{1,3})(?=\s|$)"#, in: work) {
-parsed.episode = Int(match[1])?? 0
+parsed.episode = Int(match[1]) ?? 0
 work = remove(work, match)
 }
 parsed.title = cleanTitle(work)
 if parsed.episode == 0 {
 // 结尾独立数字兜底（如「剧名 12」「剧名_12」）
 if let match = firstMatch(#"[\s._](\d{1,3})$"#, in: parsed.title) {
-parsed.episode = Int(match[1])?? 0
+parsed.episode = Int(match[1]) ?? 0
 parsed.title = remove(parsed.title, match)
 .trimmingCharacters(in:.whitespaces)
 }
@@ -258,7 +258,7 @@ words = words.filter { word in
 // 结尾年份（如 2019）去掉，不当剧名一部分
 if let last = words.last,
 last.count == 4, Int(last)!= nil,
-(1900...2099).contains(Int(last)?? 0) {
+(1900...2099).contains(Int(last) ?? 0) {
 words.removeLast()
 }
 return words.joined(separator: " ")
