@@ -67,6 +67,7 @@ struct DramaDetailView: View {
             entry.title = displayDrama.title
             entry.coverURL = displayDrama.coverURL
             entry.totalEpisodes = displayDrama.totalEpisodes
+            entry.normalizeSourceId()
             historyStore.favoriteEntry(entry)
         }
     }
@@ -441,6 +442,7 @@ struct DramaDetailView: View {
         entry.position = position
         entry.duration = duration
         entry.updatedAt = Date()
+        entry.normalizeSourceId()
         return entry
     }
 

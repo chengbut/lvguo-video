@@ -1,0 +1,75 @@
+import ActivityKit
+import SwiftUI
+import WidgetKit
+
+@main
+struct LvguoWidgetsBundle: WidgetBundle {
+    var body: some Widget {
+        PlaybackLiveActivity()
+    }
+}
+
+/// 正在播放实时活动（修复轮 29）：锁屏横幅 +
+/// 灵动岛展开/紧凑/最小三种形态。数据由主 App
+/// 的 PlaybackActivityManager 推送（剧名固定，
+/// 集数/播放态/进度随播随更）
+struct PlaybackLiveActivity: Widget {
+    var body: some WidgetConfiguration {
+        ActivityConfiguration(
+            for: PlaybackActivityAttributes.self
+        ) { context in
+            // 锁屏横幅
+            HStack(spacing: 12) {
+                Image(systemName: context.state.isPlaying
+                    ? "play.circle.fill" : "pause.circle.fill")
+                    .font(.title2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(context.attributes.dramaTitle)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Text(context.state.episodeLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                ProgressView(
+                    value: min(max(context.state.progress, 0), 1)
+                )
+                .frame(width: 64)
+            }
+            .padding(16)
+        } dynamicIsland: { context in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) {
+                    Image(systemName: context.state.isPlaying
+                        ? "play.circle.fill" : "pause.circle.fill")
+                        .font(.title3)
+                }
+                DynamicIslandExpandedRegion(.trailing) {
+                    Text(context.state.episodeLabel)
+                        .font(.caption.weight(.semibold))
+                }
+                DynamicIslandExpandedRegion(.bottom) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(context.attributes.dramaTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        ProgressView(
+                            value: min(
+                                max(context.state.progress, 0), 1
+                            )
+                        )
+                    }
+                }
+            } compactLeading: {
+                Image(systemName: "play.circle.fill")
+            } compactTrailing: {
+                Text(context.state.episodeLabel)
+                    .font(.caption2.weight(.semibold))
+                    .frame(maxWidth: 48)
+            } minimal: {
+                Image(systemName: "play.circle.fill")
+            }
+        }
+    }
+}

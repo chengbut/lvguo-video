@@ -117,13 +117,19 @@ final class LibraryStore: ObservableObject {
 @Published private(set) var shows: [ScrapedShow] = []
 
 private let file: URL
+/// 持续刮削名单落盘（修复轮 29）：刮过的文件夹
+private let watchedFile: URL
 
 init(dataDirectory: URL) {
 file = dataDirectory.appendingPathComponent("library.json")
+watchedFile = dataDirectory.appendingPathComponent("scrape-watched.json")
 if let rows = AppData.readJSON(file) as? [Any] {
 shows = rows
 .compactMap { ($0 as? [String: Any]).flatMap(ScrapedShow.fromJSON)}
 .sorted { $0.title < $1.title}
+}
+if let rows = AppData.readJSON(watchedFile) as? [Any] {
+watchedFolders = rows.compactMap { $0 as? [String: String] }
 }
 }
 
@@ -155,6 +161,172 @@ save()
 
 private func save() {
 AppData.writeJSON(shows.map { $0.toJSON()}, to: file)
+}
+
+// MARK: - 后台刮削队列与持续刮削（修复轮 29）
+
+struct ScrapeJob: Identifiable {
+let id = UUID()
+var source: FileSource
+var folderRef: String?
+var folderName: String
+var tmdbKey: String
+var phase: String = "排队中"
+}
+
+/// 正在刮的任务（片库头部进度行读它）
+@Published private(set) var activeScrapeJob: ScrapeJob?
+/// 还在排队的任务数
+@Published private(set) var queuedScrapeCount = 0
+/// 最近一次刮削的结果一句话（片库头部展示）
+@Published var lastScrapeNote: String?
+
+private var scrapeQueue: [ScrapeJob] = []
+private var scrapeWorker: Task<Void, Never>?
+private var watchedFolders: [[String: String]] = []
+private var continuousChecked = false
+
+private static func scrapeKey(
+sourceId: String, folderRef: String?
+) -> String {
+sourceId + "|" + (folderRef ?? "")
+}
+
+/// 点即开刮（修复轮 29，用户定「只要点了就刮削、
+/// 后台持续」）：入队后台串行执行、点按立刻返回；
+/// 同一夹已在刮或已排队则不重复入队。刮过的文件
+/// 夹记入持续名单，之后每次打开 App 自动回查新
+/// 文件（见 kickContinuousScrape）
+@discardableResult
+func enqueueScrape(
+source: FileSource, folderRef: String?,
+folderName: String, tmdbKey: String
+) -> Bool {
+let key = Self.scrapeKey(
+sourceId: source.id, folderRef: folderRef
+)
+if let active = activeScrapeJob,
+   Self.scrapeKey(
+    sourceId: active.source.id, folderRef: active.folderRef
+   ) == key {
+return false
+}
+if scrapeQueue.contains(where: {
+Self.scrapeKey(
+    sourceId: $0.source.id, folderRef: $0.folderRef
+) == key
+}) {
+return false
+}
+rememberWatched(
+sourceId: source.id, folderRef: folderRef ?? "",
+folderName: folderName
+)
+scrapeQueue.append(ScrapeJob(
+source: source, folderRef: folderRef,
+folderName: folderName, tmdbKey: tmdbKey
+))
+queuedScrapeCount = scrapeQueue.count
+startScrapeWorkerIfNeeded()
+return true
+}
+
+private func startScrapeWorkerIfNeeded() {
+guard scrapeWorker == nil else { return }
+scrapeWorker = Task { [weak self] in
+guard let self else { return }
+while !self.scrapeQueue.isEmpty {
+let job = self.scrapeQueue.removeFirst()
+self.queuedScrapeCount = self.scrapeQueue.count
+self.activeScrapeJob = job
+let jobId = job.id
+let outcome = await ScrapeEngine.run(
+source: job.source, folderRef: job.folderRef,
+folderName: job.folderName, tmdbKey: job.tmdbKey,
+library: self
+) { [weak self] phase in
+self?.updateScrapePhase(jobId: jobId, phase: phase)
+}
+if outcome.fileCount == 0,
+   let first = outcome.notes.first {
+self.lastScrapeNote = "「\(job.folderName)」\(first)"
+} else {
+self.lastScrapeNote =
+"「\(job.folderName)」刮削完成："
++ "\(outcome.showCount) 部剧 / "
++ "\(outcome.fileCount) 个文件，匹配 "
++ "\(outcome.matchedCount) 部"
+}
+self.activeScrapeJob = nil
+}
+self.scrapeWorker = nil
+}
+}
+
+private func updateScrapePhase(jobId: UUID, phase: String) {
+if activeScrapeJob?.id == jobId {
+activeScrapeJob?.phase = phase
+}
+}
+
+private func rememberWatched(
+sourceId: String, folderRef: String, folderName: String
+) {
+let exists = watchedFolders.contains {
+$0["sourceId"] == sourceId && $0["folderRef"] == folderRef
+}
+if !exists {
+watchedFolders.append([
+"sourceId": sourceId, "folderRef": folderRef,
+"folderName": folderName,
+])
+AppData.writeJSON(watchedFolders, to: watchedFile)
+}
+}
+
+/// 持续回查（修复轮 29）：每次进程生命周期只查一
+/// 轮——逐个回查刮过的文件夹，发现库里没有的新
+/// 文件就自动入队重刮（整夹重刮、入库整部替换，
+/// 幂等）；源离线/读取失败静默跳过，不打扰用户。
+/// iOS 杀进程后无法常驻，靠下次打开自动接上
+func kickContinuousScrape(
+sources: [FileSource], tmdbKey: String
+) {
+guard !continuousChecked else { return }
+continuousChecked = true
+let watched = watchedFolders
+guard !watched.isEmpty else { return }
+Task {
+for entry in watched {
+guard let sourceId = entry["sourceId"],
+      let folderRef = entry["folderRef"],
+      let folderName = entry["folderName"],
+      let source = sources.first(where: {
+        $0.id == sourceId
+      })
+else { continue }
+let client = createFileSourceClient(source)
+guard let files = try? await ScrapeEngine.collectFiles(
+client: client,
+rootPath: folderRef.isEmpty ? nil : folderRef,
+rootName: folderName
+) else { continue }
+let knownRefs = Set(
+shows.filter {
+$0.sourceId == sourceId && $0.folderRef == folderRef
+}.flatMap { $0.episodes.map(\.fileRef) }
+)
+if files.contains(where: {
+!knownRefs.contains($0.entry.href)
+}) {
+enqueueScrape(
+source: source,
+folderRef: folderRef.isEmpty ? nil : folderRef,
+folderName: folderName, tmdbKey: tmdbKey
+)
+}
+}
+}
 }
 }
 

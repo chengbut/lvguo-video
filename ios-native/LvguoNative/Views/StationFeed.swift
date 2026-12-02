@@ -218,6 +218,7 @@ enum StationPlaybackFactory {
                 entry.position = position
                 entry.duration = duration
                 entry.updatedAt = Date()
+                entry.normalizeSourceId()
                 return entry
             }()
             Task { @MainActor in
@@ -535,6 +536,11 @@ struct StationFeedView: View {
     @State private var page = 1
     @State private var hasMore = false
     @State private var loadingMore = false
+    /// 冷启动扩池只做一次（修复轮 29）
+    @State private var poolWidened = false
+    /// 本实例绑定的分类（修复轮 29）：initialItems
+    /// 变化时靠它区分「同分类新到货」与「切了分类」
+    @State private var boundCategoryId = ""
     @State private var activeId: String?
     @State private var detailCache = FeedDetailCache()
     @State private var resolveCache = FeedResolveCache()
@@ -577,6 +583,7 @@ struct StationFeedView: View {
         .background(Color.black)
         .onAppear {
             if items.isEmpty {
+                boundCategoryId = categoryId
                 var seen = Set<String>()
                 let deduped = initialItems.filter {
                     seen.insert($0.id).inserted
@@ -593,7 +600,11 @@ struct StationFeedView: View {
                     // 首条提前预解析（修复轮 23）：馈流
                     // 一出现就开始取址，首条激活时多半
                     // 已落地或在途可等，省掉冷启动串行
-                    // 等待（治「首个视频出画慢」）
+                    // 等待（治「首个视频出画慢」）。修复
+                    // 轮 29：详情也一并预取——旧版只预
+                    // 解析地址，首条激活仍要串行等一整
+                    // 轮详情拉取才轮到取址
+                    detailCache.prefetch(first, provider: provider)
                     resolveCache.prefetch(
                         item: first, provider: provider,
                         detailCache: detailCache,
@@ -602,6 +613,13 @@ struct StationFeedView: View {
                     )
                 }
                 prefetchNextAndMaybeLoadMore()
+                // 扩池（修复轮 29，用户定「拉推荐是宿
+                // 主的事」）：第一页池子太小、每次打开
+                // 就那几部来回——后台多拉两页并进池，
+                // 再把未播部分按未看优先重新洗牌（当
+                // 前条与已播部分不动），每次打开 lineup
+                // 都不一样，且不打扰正在播的条
+                Task { await widenPool() }
             }
             updateGate()
         }
@@ -611,6 +629,9 @@ struct StationFeedView: View {
         .onChange(of: activeId) { _, newId in
             if let newId { FeedSeenStore.markSeen(newId) }
             prefetchNextAndMaybeLoadMore()
+        }
+        .onChange(of: initialItems) { _, newItems in
+            handleFreshInitialItems(newItems)
         }
         .onChange(of: scenePhase) { _, _ in updateGate() }
         .onChange(of: tabSelection.selected) { _, _ in updateGate() }
@@ -705,6 +726,98 @@ struct StationFeedView: View {
             }
         }
     }
+
+    /// 首页刷新到货 / 切分类（修复轮 29）：本视图实
+    /// 例不重建时 initialItems 会变——同分类的新第
+    /// 一页把没见过的并进池尾再重排（模块刚给的新
+    /// 剧也进来，每次打开换一批的另一半）；分类变
+    /// 了整表重置到新分类（防跨分类串池）
+    private func handleFreshInitialItems(_ newItems: [DramaItem]) {
+        guard !items.isEmpty else { return }
+        if boundCategoryId != categoryId {
+            boundCategoryId = categoryId
+            var seen = Set<String>()
+            let deduped = newItems.filter {
+                seen.insert($0.id).inserted
+            }
+            items = Self.freshOrder(deduped)
+            page = initialPage
+            hasMore = initialHasMore
+            activeId = items.first?.id
+            poolWidened = false
+            if let first = items.first {
+                FeedSeenStore.markSeen(first.id)
+                detailCache.prefetch(first, provider: provider)
+                resolveCache.prefetch(
+                    item: first, provider: provider,
+                    detailCache: detailCache,
+                    entry: historyStore.entry(
+                        forDramaId: first.id)
+                )
+            }
+            prefetchNextAndMaybeLoadMore()
+            Task { await widenPool() }
+            return
+        }
+        var seen = Set(items.map(\.id))
+        let fresh = newItems.filter {
+            seen.insert($0.id).inserted
+        }
+        guard !fresh.isEmpty else { return }
+        items.append(contentsOf: fresh)
+        reorderUpcoming()
+        prefetchNextAndMaybeLoadMore()
+        DiaryStore.shared.add(
+            "推荐流并入首页新到货 \(fresh.count) 条，"
+                + "池共 \(items.count) 条"
+        )
+    }
+
+    /// 冷启动扩池（修复轮 29）：后台多拉三页并进池
+    /// 子（去重），再重排未播尾部。池子只来自模块列
+    /// 表接口的分页——宿主能决定的是拉多少、怎么排
+    private func widenPool() async {
+        guard !poolWidened else { return }
+        poolWidened = true
+        var pulled = 0
+        while hasMore, pulled < 3 {
+            let next = page + 1
+            guard let result = try? await provider.catalogPage(
+                page: next, category: categoryId
+            ) else { break }
+            var seen = Set(items.map(\.id))
+            let fresh = result.items.filter {
+                seen.insert($0.id).inserted
+            }
+            items.append(contentsOf: fresh)
+            page = next
+            hasMore = result.hasMore
+            pulled += 1
+        }
+        if pulled > 0 {
+            reorderUpcoming()
+            prefetchNextAndMaybeLoadMore()
+        }
+    }
+
+    /// 重排未播尾部（修复轮 29）：当前条及之前不动，
+    /// 之后的部分未看打乱在前、已看打乱在后——与冷
+    /// 启动 freshOrder 同口径，扩池后每次打开的后续
+    /// 顺序仍是新的
+    private func reorderUpcoming() {
+        guard let index = activeIndex,
+              items.count > index + 1 else { return }
+        let head = Array(items[...index])
+        let tail = Array(items[(index + 1)...])
+        let seen = FeedSeenStore.seenIDs()
+        let unseen = tail.filter { !seen.contains($0.id) }.shuffled()
+        let watched = tail.filter { seen.contains($0.id) }.shuffled()
+        items = head + unseen + watched
+        DiaryStore.shared.add(
+            "推荐流扩池重排：共 \(items.count) 条，"
+                + "未看 \(unseen.count) 条排在前面"
+        )
+    }
 }
 
 /// 推荐流的一条：封面打底（加载/失败/解析中占位），
@@ -763,6 +876,9 @@ private struct FeedCellView: View {
     /// 与正式激活共用 attemptActivation，靠本标记与
     /// 激活代次防叠加
     @State private var preheating = false
+    /// 预热任务句柄（修复轮 29）：激活时若预热在途，
+    /// 先等它落地再决策，不再整段重启作废预热
+    @State private var preheatTask: Task<Void, Never>?
 
     init(
         item: DramaItem, provider: ModuleProvider,
@@ -876,76 +992,49 @@ private struct FeedCellView: View {
                     colors: [.clear, .black.opacity(0.65)],
                     startPoint: .top, endPoint: .bottom
                 )
-                .frame(height: 250)
+                .frame(height: 160)
             }
             .allowsHitTesting(false)
-            // 信息区（修复轮 28，用户 20:46–21:28 定）：
-            // 点按分区——只有底部信息区点按进全屏，
-            // 其余区域点按只暂停/播放；剧名/集数/简介
-            // 全装小玻璃胶囊：剧名过长横向滚动（跑马
-            // 灯）、简介不滚动、高度随字数自适应；最
-            // 右圆形箭头示意进入剧集。命中只落在信息
-            // 行本身的矩形（contentShape 钉死），所见
-            // 即所触，不留隐形热区、不穿透
+            // 信息区（修复轮 29，用户 22:20 定）：简介
+            // 整段删掉；剧名+集数+状态+箭头合并成一个
+            // 玻璃胶囊控件，点它进全屏，其余区域点按
+            // 只暂停/播放。剧名过长在控件内横向滚动
+            // （跑马灯）。命中只落在胶囊本身（content
+            // Shape 钉死），所见即所触、不留隐形热区
             VStack(alignment: .leading, spacing: 6) {
                 Spacer()
-                HStack(alignment: .center, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        MarqueeText(
-                            text: drama.title, font: .headline,
-                            maxWidth: infoColumnWidth - 20
-                        )
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(.white.opacity(0.22), in: Capsule())
-                        HStack(spacing: 8) {
-                            if let label = currentEpisodeLabel {
-                                Text("第 \(label) 集")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(.white.opacity(0.22), in: Capsule())
-                            } else if drama.totalEpisodes > 0 {
-                                Text("共 \(drama.totalEpisodes) 集")
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(.white.opacity(0.22), in: Capsule())
-                            }
-                            if resolving {
-                                HStack(spacing: 5) {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .tint(.white)
-                                    Text("正在打开…")
-                                        .font(.caption)
-                                }
-                                .foregroundStyle(.white.opacity(0.85))
-                            } else if failed {
-                                Text("打开失败，点按重试")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                        }
-                        if !drama.desc.isEmpty {
-                            Text(drama.desc)
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.85))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(.white.opacity(0.16), in: Capsule())
-                                .frame(maxWidth: infoColumnWidth, alignment: .leading)
-                        }
+                HStack(spacing: 8) {
+                    MarqueeText(
+                        text: drama.title, font: .headline,
+                        maxWidth: infoColumnWidth - 78
+                    )
+                    .foregroundStyle(.white)
+                    if let label = currentEpisodeLabel {
+                        Text("第 \(label) 集")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.9))
+                    } else if drama.totalEpisodes > 0 {
+                        Text("共 \(drama.totalEpisodes) 集")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.9))
                     }
-                    Spacer(minLength: 0)
+                    if resolving {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                    } else if failed {
+                        Text("打开失败，重试")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(.white)
-                        .frame(width: 30, height: 30)
-                        .background(.white.opacity(0.22), in: Circle())
                 }
-                .contentShape(Rectangle())
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.white.opacity(0.22), in: Capsule())
+                .contentShape(Capsule())
                 .onTapGesture { handleInfoTap() }
             }
             // 宽度钉死条目宽、横向内边距收进宽度内（修复
@@ -1122,6 +1211,17 @@ private struct FeedCellView: View {
     /// await 后无声收手，不碰新激活的状态；③ 每一环
     /// 落日记（旧版激活链零日记，失败无从取证）
     private func activateIfNeeded() async {
+        // 预热在途先等它落地（修复轮 29）：旧版在预热
+        // 还在拉详情/取址时就整段重启、代次自增把在
+        // 途预热作废、取址白做一遍——快滑时几乎每条
+        // 都撞上，画面长时间停在封面。等预热跑完，
+        // 下方按引擎实际状态决策：已装载待命的直接
+        // play()，预热失败已复位 started 的照常整段
+        // 激活，不再有重复劳动
+        if let preheatTask {
+            await preheatTask.value
+            self.preheatTask = nil
+        }
         if started {
             // 已有激活在途：它会把流程走完，不叠第二份
             if activating { return }
@@ -1305,8 +1405,11 @@ private struct FeedCellView: View {
         guard isNext, !started, !preheating, !gate.suspended
         else { return }
         preheating = true
-        Task {
-            defer { preheating = false }
+        preheatTask = Task {
+            defer {
+                preheating = false
+                preheatTask = nil
+            }
             // 修复轮 26：预热延迟 1 秒 → 0.35 秒——
             // 1 秒时快滑的用户每条都等不到预热落地、
             // 全程冷启动（2.0.9 真机「首页切换不流

@@ -491,6 +491,9 @@ struct PlayerPage: View {
     @StateObject private var danmakuController = DanmakuController()
     @StateObject private var pipBridge = PiPBridge()
     @StateObject private var softwarePipBridge = SoftwarePiPBridge()
+    /// 灵动岛 / 锁屏正在播放（修复轮 29）
+    @StateObject private var activityManager =
+        PlaybackActivityManager()
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
 
@@ -499,6 +502,10 @@ struct PlayerPage: View {
     /// 引擎 .loading 并列驱动
     @State private var initialResolving = false
     @State private var initialResolveTask: Task<Void, Never>?
+    /// 加载看门狗（修复轮 29）：加载态（页内取址 /
+    /// 引擎 .loading）持续 30 秒不落定就强制落失败
+    /// 页，不许无限转圈（真机卡「正在检查可用变体」）
+    @State private var loadingWatchdog: Task<Void, Never>?
     @State private var switching = false
     @State private var controlsVisible = true
     @State private var locked = false
@@ -1032,6 +1039,11 @@ struct PlayerPage: View {
                 .opacity(0.02)
         }
         .statusBarHidden(true)
+        // 白屏兜底（修复轮 29）：播放页恒深色 + 黑底
+        // 兜底——盖呈现的首帧布局未稳时也不许露出浅
+        // 色空白（详情页点继续播放「白屏」截图对策）
+        .preferredColorScheme(.dark)
+        .background(Color.black.ignoresSafeArea())
         .sheet(isPresented: $showSettings) {
             PlaybackSettingsSheet(
                 engine: engine,
@@ -1075,6 +1087,11 @@ struct PlayerPage: View {
         .onAppear(perform: start)
         .onDisappear {
             initialResolveTask?.cancel()
+            loadingWatchdog?.cancel()
+            // 灵动岛活动与锁屏正在播放随页收尾（修复
+            // 轮 29）；切后台不走 onDisappear，活动
+            // 在后台/锁屏期间照常存续
+            activityManager.end()
             engine.notePlayerPageExited()
             if settings.keepScreenAwake {
                 UIApplication.shared.isIdleTimerDisabled = false
@@ -1118,6 +1135,12 @@ struct PlayerPage: View {
                     pipBridge.start(manual: false)
                 }
             }
+            // 回前台恢复（修复轮 29）：旧版只管去后台
+            // 的自动小窗，回来无人管——切后台/熄屏后
+            // 引擎被系统停住或卸空就再也播不了
+            if phase == .active {
+                recoverAfterBackground()
+            }
         }
         .onChange(of: engine.phase) { _, phase in
             // 切集卡收尾（修复轮 25）：新集首帧就绪 →
@@ -1129,6 +1152,13 @@ struct PlayerPage: View {
                 prefetchNeighborEpisodes()
             } else if phase == .failed {
                 clearEpisodeCard()
+            }
+            // 加载看门狗（修复轮 29）：进加载态开始计
+            // 时，落定（ready/failed）或回 idle 即撤
+            if phase == .loading {
+                armLoadingWatchdog()
+            } else {
+                cancelLoadingWatchdog()
             }
         }
         .onChange(of: settings.autoPictureInPicture) { _, enabled in
@@ -1149,6 +1179,16 @@ struct PlayerPage: View {
         // 5 秒计时，卡顿恢复等引擎侧翻转会把隐藏时点
         // 反复推后或提前；现隐藏时点只由统一判据决定
         .onChange(of: engine.isPlaying) { _, _ in noteControlsInteraction() }
+        // 灵动岛 / 锁屏进度同步（修复轮 29）：秒数变
+        // 化才实质刷新（管理器内有同秒去重），集数
+        // 与播放态随同带上
+        .onChange(of: engine.currentTime) { _, time in
+            activityManager.update(
+                isPlaying: engine.isPlaying, elapsed: time,
+                duration: engine.duration,
+                episodeLabel: activityEpisodeLabel
+            )
+        }
         // 引擎一次性提示（修复轮 18）：强制内核档的
         // 结构回退明示——不静默换核，用户要能看到
         .onChange(of: engine.noticeText) { _, notice in
@@ -1160,6 +1200,16 @@ struct PlayerPage: View {
         .onChange(of: danmakuPreferences.merge) { _, _ in
             danmakuController.reprocess(preferences: danmakuPreferences)
         }
+    }
+
+    /// 灵动岛 / 锁屏用的当前集标签（修复轮 29）：
+    /// 无会话（文件播放等）时为空
+    private var activityEpisodeLabel: String {
+        guard let session else { return "" }
+        if session.episodeLabels.indices.contains(session.index) {
+            return "第 \(session.episodeLabels[session.index]) 集"
+        }
+        return "第 \(session.index + 1) 集"
     }
 
     // MARK: 生命周期
@@ -1196,11 +1246,20 @@ struct PlayerPage: View {
             UIApplication.shared.isIdleTimerDisabled = true
         }
         wireEngine()
+        // 灵动岛 / 锁屏正在播放（修复轮 29）：挂引擎
+        // 并起活动，标题用会话剧名（无会话时用请求
+        // 标题，文件播放同理）
+        activityManager.attach(engine: engine)
+        activityManager.begin(
+            title: session?.displayTitle ?? request.title,
+            episodeLabel: activityEpisodeLabel
+        )
         if let initialResolve {
             // 延迟首播（修复轮 26）：页已推入，先出加载
             // 态（封面背景 + 转圈），取址在页内完成；
             // 取不到 → 失败页（带返回），不回入口页报错
             initialResolving = true
+            armLoadingWatchdog()
             initialResolveTask = Task {
                 let resolved = await initialResolve()
                 guard !Task.isCancelled else { return }
@@ -1220,6 +1279,58 @@ struct PlayerPage: View {
             loadDanmaku()
         }
         scheduleControlsHide()
+    }
+
+    /// 加载看门狗（修复轮 29）：30 秒到点时若仍在加
+    /// 载态（页内取址未回 / 引擎还停在 .loading 的
+    /// 变体检查等阶段），记日记并强制落失败页（有
+    /// 重试与返回出口），不再无限转圈等人
+    private func armLoadingWatchdog() {
+        loadingWatchdog?.cancel()
+        loadingWatchdog = Task {
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard !Task.isCancelled else { return }
+            guard initialResolving || engine.phase == .loading
+            else { return }
+            DiaryStore.shared.add(
+                "播放页加载看门狗触发：卡在「\(engine.loadingMessage)」"
+                    + "已 30 秒，强制落失败页"
+            )
+            engine.failInitialLoad(
+                message: "加载超时（卡在「\(engine.loadingMessage)」），请点重试"
+            )
+        }
+    }
+
+    private func cancelLoadingWatchdog() {
+        loadingWatchdog?.cancel()
+        loadingWatchdog = nil
+    }
+
+    /// 回前台恢复（修复轮 29）：切后台/熄屏回来播不
+    /// 了的修法——引擎已就绪但被系统停住（播放意图
+    /// 还在、实际没在播）就续播；引擎被卸空（idle
+    /// 且手里有可播请求）就按当前请求重装；还在加
+    /// 载的把看门狗重新计时，防后台把计时冻住
+    private func recoverAfterBackground() {
+        if engine.phase == .ready, !engine.isPaused,
+           !engine.isPlaying {
+            DiaryStore.shared.add(
+                "播放页回前台：引擎被停住，按播放意图续播"
+            )
+            engine.play()
+        } else if engine.phase == .idle,
+                  activeRequest.url != nil
+                    || !activeRequest.variants.isEmpty {
+            DiaryStore.shared.add(
+                "播放页回前台：引擎已卸空，重装当前请求续播"
+            )
+            engine.load(
+                effectiveRequest(activeRequest), autoplay: true
+            )
+        } else if engine.phase == .loading || initialResolving {
+            armLoadingWatchdog()
+        }
     }
 
     /// 弹幕加载：会话带弹幕数据源（模块声明能力）才取；

@@ -359,11 +359,33 @@ struct StationHistoryEntry: Identifiable {
         return entry
     }
 
+    /// 详情查找用的源内 id（修复轮 29）：老条目（含
+    /// Flutter 迁移与早期版本记录）的 sourceId 可能
+    /// 为空，拿空 id 调 detail() 会让模块回落到默认
+    /// /第一部剧——「历史点哪部都播第一个节目」的
+    /// 根。dramaId 是 "source:sourceId" 复合键，
+    /// sourceId 缺失时从它剥出来
+    var resolvedSourceId: String {
+        if !sourceId.isEmpty { return sourceId }
+        guard let colon = dramaId.firstIndex(of: ":") else {
+            return dramaId
+        }
+        return String(dramaId[dramaId.index(after: colon)...])
+    }
+
+    /// 落盘前补齐 sourceId（修复轮 29）：拼条目时
+    /// sourceId 为空就按复合键回填，新条目不再带空
+    mutating func normalizeSourceId() {
+        if sourceId.isEmpty {
+            sourceId = resolvedSourceId
+        }
+    }
+
     var dramaItem: DramaItem {
         DramaItem(
             id: dramaId,
             source: source,
-            sourceId: sourceId,
+            sourceId: resolvedSourceId,
             title: title,
             desc: "",
             coverURL: coverURL,

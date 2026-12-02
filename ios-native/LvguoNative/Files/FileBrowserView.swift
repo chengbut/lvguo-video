@@ -13,6 +13,8 @@ struct FileBrowserView: View {
     @EnvironmentObject private var fileStore: FileSourceStore
     @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var settings: SettingsStore
     @State private var entries: [FileEntry]?
     @State private var errorText: String?
     @State private var loading = true
@@ -23,15 +25,6 @@ struct FileBrowserView: View {
     /// 点播取链进行中（修复轮 16）：防重复点按并发取链，
     /// 并给等待期一个明确的界面反馈（见 play）
     @State private var opening = false
-    /// 刮削目标（修复轮 27）：文件夹行长按菜单或本页
-    /// 工具栏发起，sheet 打开 ScrapeFolderView 执行
-    @State private var scrapeTarget: ScrapeTarget?
-
-    struct ScrapeTarget: Identifiable {
-        var ref: String?
-        var name: String
-        var id: String { (ref ?? "root") + "|" + name }
-    }
 
     private var client: FileSourceClient { createFileSourceClient(source) }
 
@@ -114,24 +107,19 @@ struct FileBrowserView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    // 刮削当前文件夹（修复轮 27）：在本页
-                    // 直接对本夹（含根目录）发起刮削
+                    // 刮削当前文件夹（修复轮 29）：点即
+                    // 入队后台刮，不再弹执行页守着看
                     Button {
-                        scrapeTarget = ScrapeTarget(
+                        startScrape(
                             ref: path,
-                            name: path == nil ? source.name : pathLabel
+                            name: path == nil
+                                ? source.name : pathLabel
                         )
                     } label: {
                         Image(systemName: "wand.and.stars")
                     }
                 }
             }
-        }
-        .sheet(item: $scrapeTarget) { target in
-            ScrapeFolderView(
-                source: source, folderRef: target.ref,
-                folderName: target.name
-            )
         }
         .task { await load() }
         .fullScreenCover(isPresented: $showPlayer) {
@@ -151,6 +139,19 @@ struct FileBrowserView: View {
         }
     }
 
+    /// 点即开刮（修复轮 29）：入队后台执行，本页只
+    /// 给一句反馈；刮削进度与结果在首页片库顶部看
+    private func startScrape(ref: String?, name: String) {
+        if library.enqueueScrape(
+            source: source, folderRef: ref,
+            folderName: name, tmdbKey: settings.tmdbApiKey
+        ) {
+            notice = "已开始后台刮削「\(name)」，完成后自动进片库"
+        } else {
+            notice = "「\(name)」已在刮削队列中"
+        }
+    }
+
     @ViewBuilder
     private func row(_ entry: FileEntry) -> some View {
         if entry.isDirectory {
@@ -163,13 +164,12 @@ struct FileBrowserView: View {
             } label: {
                 entryLabel(entry, progress: nil)
             }
-            // 刮削入口（修复轮 27）：长按文件夹选「刮削
-            // 此文件夹」，把这一夹的视频整理进片库
+            // 刮削入口（修复轮 29）：长按文件夹选「刮削
+            // 此文件夹」，点即入队后台刮，进度在首页
+            // 片库顶部看
             .contextMenu {
                 Button {
-                    scrapeTarget = ScrapeTarget(
-                        ref: entry.href, name: entry.name
-                    )
+                    startScrape(ref: entry.href, name: entry.name)
                 } label: {
                     Label("刮削此文件夹", systemImage: "wand.and.stars")
                 }

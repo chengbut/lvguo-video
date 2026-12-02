@@ -2,7 +2,9 @@ import SwiftUI
 
 /// 片库界面组（修复轮 27）：首页文件源页的海报墙
 /// （当前源的刮削成果）、剧目详情（集列表 + 播放）、
-/// 刮削执行页、手动改绑页、片库设置（TMDB Key）。
+/// 手动改绑页、片库设置（TMDB Key）。刮削自修复
+/// 轮 29 起改走 LibraryStore 后台队列（点即开刮、
+/// 进度在片库区头部），不再有刮削执行页。
 /// 数据 = LibraryStore（ScrapeLibrary.swift），与资
 /// 源页「设为当前 + 选夹刮削」联动同一份数据。
 
@@ -13,6 +15,7 @@ import SwiftUI
 /// 回到文件夹浏览
 struct LibrarySectionView: View {
     @EnvironmentObject private var appearance: AppearanceStore
+    @EnvironmentObject private var library: LibraryStore
     let source: FileSource
     let shows: [ScrapedShow]
     @State private var showSettings = false
@@ -44,6 +47,29 @@ struct LibrarySectionView: View {
                         .glassEffect(.regular, in: Capsule())
                 }
                 .buttonStyle(.plain)
+            }
+            // 后台刮削状态（修复轮 29）：本源正在刮的
+            // 显进度行，最近一次结果显一句话——刮削在
+            // 后台跑，用户在这里看得到它在动
+            if let job = library.activeScrapeJob,
+               job.source.id == source.id {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("刮削中：\(job.folderName) · \(job.phase)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    if library.queuedScrapeCount > 0 {
+                        Text("另有 \(library.queuedScrapeCount) 个排队")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if let note = library.lastScrapeNote {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
@@ -110,6 +136,7 @@ struct LibraryShowView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var fileStore: FileSourceStore
     @EnvironmentObject private var appearance: AppearanceStore
+    @EnvironmentObject private var settings: SettingsStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var playRequest: PlaybackRequest?
@@ -117,8 +144,8 @@ struct LibraryShowView: View {
     @State private var showPlayer = false
     @State private var opening = false
     @State private var notice: String?
+    @State private var infoNote: String?
     @State private var showRebind = false
-    @State private var showRescrape = false
 
     private var show: ScrapedShow? {
         library.shows.first { $0.id == showId }
@@ -144,6 +171,11 @@ struct LibraryShowView: View {
                             Text(notice)
                                 .font(.footnote)
                                 .foregroundStyle(.red)
+                        }
+                        if let infoNote {
+                            Text(infoNote)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
                         if show.metaSource.isEmpty {
                             Text("这部还没匹配到封面信息（按文件夹名展示）。点右上角菜单「重新匹配」可手动选正确的剧目。")
@@ -173,7 +205,19 @@ struct LibraryShowView: View {
                         Label("重新匹配", systemImage: "arrow.triangle.2.circlepath")
                     }
                     Button {
-                        showRescrape = true
+                        if let show, let source {
+                            if library.enqueueScrape(
+                                source: source,
+                                folderRef: show.folderRef.isEmpty
+                                    ? nil : show.folderRef,
+                                folderName: show.folderName,
+                                tmdbKey: settings.tmdbApiKey
+                            ) {
+                                infoNote = "已开始后台重刮「\(show.folderName)」"
+                            } else {
+                                infoNote = "这个文件夹已在刮削队列中"
+                            }
+                        }
                     } label: {
                         Label("重刮此文件夹", systemImage: "wand.and.stars")
                     }
@@ -191,16 +235,6 @@ struct LibraryShowView: View {
         .sheet(isPresented: $showRebind) {
             if let show {
                 RebindShowView(show: show)
-            }
-        }
-        .sheet(isPresented: $showRescrape) {
-            if let show, let source {
-                ScrapeFolderView(
-                    source: source,
-                    folderRef: show.folderRef.isEmpty
-                        ? nil : show.folderRef,
-                    folderName: show.folderName
-                )
             }
         }
         .fullScreenCover(isPresented: $showPlayer) {
@@ -430,78 +464,6 @@ struct LibraryShowView: View {
             showPlayer = true
         } catch {
             notice = "打开失败：\(error.localizedDescription)"
-        }
-    }
-}
-
-// MARK: - 刮削执行页
-
-/// 刮削执行页：打开即跑，实时显示阶段文案，结束
-/// 给结果汇总（识别几部/匹配几部/注意事项）
-struct ScrapeFolderView: View {
-    let source: FileSource
-    let folderRef: String?
-    let folderName: String
-
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var settings: SettingsStore
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var started = false
-    @State private var running = false
-    @State private var phase = ""
-    @State private var outcome: ScrapeOutcome?
-
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                if running {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text(phase)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                if let outcome {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("共找到 \(outcome.fileCount) 个视频文件，整理成 \(outcome.showCount) 部，匹配到封面信息 \(outcome.matchedCount) 部。")
-                            .font(.body)
-                        ForEach(outcome.notes, id: \.self) { note in
-                            Text(note)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                        Text("片库在「首页 → 文件源」里看；匹配错的进剧目页用「重新匹配」纠正。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-            }
-            .padding()
-            .navigationTitle("刮削「\(folderName)」")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(running ? "请稍候" : "完成") { dismiss() }
-                        .disabled(running)
-                }
-            }
-            .task {
-                guard !started else { return }
-                started = true
-                running = true
-                let result = await ScrapeEngine.run(
-                    source: source, folderRef: folderRef,
-                    folderName: folderName,
-                    tmdbKey: settings.tmdbApiKey,
-                    library: library,
-                    progress: { phase = $0 }
-                )
-                outcome = result
-                running = false
-            }
         }
     }
 }

@@ -7,6 +7,7 @@ struct HomeView: View {
     @EnvironmentObject private var store: ModuleStore
     @EnvironmentObject private var fileStore: FileSourceStore
     @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var blurState: CoverBlurState
     @State private var sourceKind: SourceKind = .station
@@ -77,7 +78,17 @@ struct HomeView: View {
                 }
             }
             .animation(.easeInOut(duration: 0.2), value: sourceKind)
-            .onAppear { navSuspended = false }
+            .onAppear {
+                navSuspended = false
+                // 持续刮削回查（修复轮 29）：每次打开
+                // App 进首页时，把刮过的文件夹回查一
+                // 遍，有新文件自动后台重刮（进程内只
+                // 查一轮，细节见 LibraryStore）
+                library.kickContinuousScrape(
+                    sources: fileStore.sources,
+                    tmdbKey: settings.tmdbApiKey
+                )
+            }
             // 紧凑自定义头（修复轮 15，UI-1）：系统大标题栏
             // 约 120pt、内容自屏幕约 21% 处才开始；隐藏
             // 系统标题栏、自绘一行「标题 + 搜索」与分段

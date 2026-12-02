@@ -370,9 +370,28 @@ struct HistoryView: View {
         Task {
             defer { resumingStationId = nil }
             guard let detail = try? await provider.detail(
-                sourceId: entry.sourceId
+                sourceId: entry.resolvedSourceId
             ), !detail.chapters.isEmpty else {
                 notice = "详情加载失败，请重试"
+                return
+            }
+            // 对号校验（修复轮 29）：模块返回的剧与点
+            // 的条目对不上（返回里带了可核对的 id 且
+            // 明确不是本条）就不许播——宁可拦下提示，
+            // 不再默默播成别的剧；核对材料记日记供定案
+            let returnedKey = detail.drama.sourceId.isEmpty
+                ? detail.drama.id : detail.drama.sourceId
+            if !returnedKey.isEmpty,
+               returnedKey != entry.resolvedSourceId,
+               returnedKey != entry.dramaId {
+                DiaryStore.shared.add(
+                    "历史续播被拦下：点的是《\(entry.title)》"
+                        + "（dramaId \(entry.dramaId)，"
+                        + "查找 id \(entry.resolvedSourceId)），"
+                        + "模块返回《\(detail.drama.title)》"
+                        + "（\(returnedKey)），对不上"
+                )
+                notice = "这部剧的详情对不上，已取消续播"
                 return
             }
             let drama = StationPlaybackFactory.mergedDrama(
