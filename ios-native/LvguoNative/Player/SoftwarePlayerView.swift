@@ -643,7 +643,7 @@ final class SoftwarePiPFrameTap {
     /// 状态/倍速的内核本体
     var frameSourceProvider:
         (() -> (hostView: UIView, output: VideoOutput,
-                player: KSMEPlayer))?
+                player: KSMEPlayer)?)?
     /// 自有采样层（小窗桥绑它建控制器）
     var sampleLayer: AVSampleBufferDisplayLayer {
         hostView.sampleLayer
@@ -812,10 +812,9 @@ final class SoftwarePiPFrameTap {
         guard let timebase, position.isFinite else { return }
         let hostTime = CMClockGetTime(CMClockGetHostTimeClock())
         _ = CMTimebaseSetRateAndAnchorTime(
-            timebase, rate: rate,
-            anchorTime: CMTime(
-                seconds: position, preferredTimescale: 600),
-            anchorHostTime: hostTime
+            timebase, rate,
+            CMTime(seconds: position, preferredTimescale: 600),
+            hostTime
         )
         timebaseRate = rate
         anchored = true
@@ -840,7 +839,7 @@ final class SoftwarePiPFrameTap {
                 CMVideoFormatDescriptionCreateForImageBuffer(
                     allocator: kCFAllocatorDefault,
                     imageBuffer: pixelBuffer,
-                    videoFormatDescriptionOut: &created
+                    formatDescriptionOut: &created
                 )
             guard status == noErr, let created else {
                 DiaryStore.shared.add(
