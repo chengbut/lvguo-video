@@ -430,8 +430,28 @@ final class PlaybackSession {
     var onSelectEpisode: ((PlaybackSession, Int) async -> PlaybackRequest?)?
     /// 恢复时重新取址（重走 resolveMedia / 重新 target）
     var onRefresh: ((PlaybackSession) async -> PlaybackRequest?)?
+    /// 相邻集预解析缓存（修复轮 25）：预解析好的请求
+    /// 按集号存这里，上下集/选集 handler 先查缓存、
+    /// 命中就不必在切集当口再走一遍模块取址（切集
+    /// 卡的主因）；新鲜度 5 分钟（签名地址会老化，
+    /// 与馈流预解析同口径）；恢复路径 onRefresh 不
+    /// 查缓存、永远重新取址，缓存里的地址播不动时
+    /// 恢复链会自己换新
+    var episodeCache: [Int: (request: PlaybackRequest, at: Date)] = [:]
+    /// 预解析指定集（不推进 index、不动 canNext /
+    /// canPrevious）：工厂注入，播放页在当前集就绪
+    /// 后对相邻集调用，结果存 episodeCache；本地
+    /// 文件等无模块取址的会话不注入（nil = 不预取）
+    var onPrefetchEpisode: ((PlaybackSession, Int) async -> Void)?
     /// 本地播放失败时的「改为在线播放」
     var onlineFallback: ((PlaybackSession) async -> PlaybackRequest?)?
+
+    /// 查预解析缓存：命中且在新鲜期内才返回
+    func cachedEpisode(_ index: Int) -> PlaybackRequest? {
+        guard let hit = episodeCache[index] else { return nil }
+        guard Date().timeIntervalSince(hit.at) < 300 else { return nil }
+        return hit.request
+    }
     /// handler 取址失败时的原始错误（播放页以 toast 透出）
     var lastError: String?
     /// 弹幕数据源：站源详情页注入（模块声明弹幕能力才有），
@@ -509,6 +529,35 @@ struct PlayerPage: View {
     }
     @State private var dragKind: DragKind = .none
     @State private var dragStartPosition: Double = 0
+
+    // 切集滑动效状态（修复轮 25，抖音式）：竖屏上下
+    // 滑切集时画面跟手、目标集封面卡从屏幕边缘跟入，
+    // 松手整页滑过交接；封面卡定格后停留到新集首帧
+    // 出现再淡出——治「横版视频竖屏播时切集看不出
+    // 来」（旧版只有一行小字提示 + 硬切黑屏加载）
+    @State private var episodeSlideOffset: CGFloat = 0
+    @State private var episodeCard: EpisodeSwitchCard?
+    @State private var episodeCardSettled = false
+    @State private var episodeCardOpacity: Double = 1
+    /// 切集卡代次：迟到的动画收尾任务凭它作废
+    @State private var episodeCardGeneration = 0
+
+    private struct EpisodeSwitchCard {
+        let targetIndex: Int
+        let label: String
+        let isNext: Bool
+        /// 卡在滑动轴上的基准位移：从下方跟入为
+        /// +屏高、从上方跟入为 -屏高；定格后归 0
+        /// （与画面偏移的快照互换在卡的遮盖下完成，
+        /// 见 settleEpisodeCard）
+        var baseOffset: CGFloat
+    }
+
+    /// 切集滑动的整屏跨度（窗口高，取不到回落主屏高）
+    private var slideSpan: CGFloat {
+        if windowSize.height > 0 { return windowSize.height }
+        return UIScreen.main.bounds.height
+    }
 
     private var activeRequest: PlaybackRequest { currentRequest ?? request }
     private var fit: VideoFitMode {
@@ -799,6 +848,49 @@ struct PlayerPage: View {
         .ignoresSafeArea()
     }
 
+    /// 切集封面卡层（修复轮 25）：剧目封面打底 +
+    /// 大号集数 + 定格后的加载转圈；位置 = 跟手偏
+    /// 移 + 卡自身基准位移。跟手阶段不吃手势（拖动
+    /// 不被抢），定格后吃手势挡住底层滑动（控件层
+    /// 在其上照常可用，慢切集时返回键是出口）
+    @ViewBuilder
+    private var episodeSwitchCardLayer: some View {
+        if let card = episodeCard {
+            ZStack {
+                if let backdropCoverURL {
+                    CoverImageView(
+                        url: backdropCoverURL, maxPixelSize: 720
+                    )
+                    .frame(
+                        width: surfacePinnedWidth,
+                        height: surfacePinnedHeight
+                    )
+                    .clipped()
+                }
+                Color.black.opacity(backdropCoverURL == nil ? 1 : 0.38)
+                VStack(spacing: 12) {
+                    Text("第 \(card.label) 集")
+                        .font(.system(size: 34, weight: .bold))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.6), radius: 6)
+                    if episodeCardSettled, engine.phase != .ready {
+                        ProgressView()
+                            .controlSize(.large)
+                            .tint(.white)
+                    }
+                }
+            }
+            .frame(
+                width: surfacePinnedWidth,
+                height: surfacePinnedHeight
+            )
+            .offset(y: episodeSlideOffset + card.baseOffset)
+            .opacity(episodeCardOpacity)
+            .allowsHitTesting(episodeCardSettled)
+            .ignoresSafeArea()
+        }
+    }
+
     /// 锁定态锁钮层（CI 补丁 3 从 body 抽出）：原
     /// 闭包内三处 padding 是「三目 + 算术」嵌在修饰
     /// 符实参里，同属超时风险形状，一并抽出并先把
@@ -864,28 +956,52 @@ struct PlayerPage: View {
             // （显形 + 重新计时），与点按显形同路
             GeometryReader { proxy in
                 Color.clear
-                    .onChange(of: proxy.size) { _, _ in
-                        showControls()
+                    .onChange(of: proxy.size) { _, newSize in
+                        // 转屏去抖（修复轮 25）：旋转动画
+                        // 期间尺寸逐帧变、每帧 showControls
+                        // 会反复重排隐藏计时并牵动整页重
+                        // 渲（竖转横卡顿的一环）——改等尺
+                        // 寸落定 0.25 秒再显形计时（轮 12
+                        // 「转屏后控件消失」的修复保留）
+                        sizeSettleWork?.cancel()
+                        let work = DispatchWorkItem {
+                            showControls()
+                            DiaryStore.shared.add(
+                                "播放页尺寸落定：\(Int(newSize.width))x\(Int(newSize.height))"
+                            )
+                        }
+                        sizeSettleWork = work
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 0.25, execute: work
+                        )
                     }
             }
             .ignoresSafeArea()
             .allowsHitTesting(false)
-            surfaceLayer
+            // 播放表面 + 弹幕（修复轮 25）：切集滑动效
+            // 时整组跟手/滑出，偏移只作用这一组；控件
+            // 层钉死窗口的既有布局不跟随、不受影响
+            Group {
+                surfaceLayer
 
-            // 弹幕层在画面之上、手势层之下（弹幕不吃手势）；
-            // 无弹幕数据源或开关关闭时自身不渲染。
-            // 锚定（修复轮 11）：旧版弹幕层铺满全屏，竖屏
-            // letterbox 时弹幕飘进上下黑边（真机截图里压
-            // 到标题栏上方）。对齐 Flutter danmaku_overlay
-            // ——弹幕盒子就是视频画面矩形：系统内核按
-            // PlayerContainerView.frame 同一公式（fit +
-            // presentationSize）算，软件内核按其
-            // contentMode + naturalSize 算（scaleAspectFit/
-            // Fill 等比、scaleToFill 全屏）。尺寸未知时
-            // 回退全屏（与旧行为一致，不丢弹幕）
-            danmakuLayer
+                // 弹幕层在画面之上、手势层之下（弹幕不吃手势）；
+                // 无弹幕数据源或开关关闭时自身不渲染。
+                // 锚定（修复轮 11）：旧版弹幕层铺满全屏，竖屏
+                // letterbox 时弹幕飘进上下黑边（真机截图里压
+                // 到标题栏上方）。对齐 Flutter danmaku_overlay
+                // ——弹幕盒子就是视频画面矩形：系统内核按
+                // PlayerContainerView.frame 同一公式（fit +
+                // presentationSize）算，软件内核按其
+                // contentMode + naturalSize 算（scaleAspectFit/
+                // Fill 等比、scaleToFill 全屏）。尺寸未知时
+                // 回退全屏（与旧行为一致，不丢弹幕）
+                danmakuLayer
+            }
+            .offset(y: episodeSlideOffset)
 
             gestureSurface
+
+            episodeSwitchCardLayer
 
             centerOverlays
 
@@ -987,6 +1103,18 @@ struct PlayerPage: View {
                 } else {
                     pipBridge.start(manual: false)
                 }
+            }
+        }
+        .onChange(of: engine.phase) { _, phase in
+            // 切集卡收尾（修复轮 25）：新集首帧就绪 →
+            // 封面卡淡出交接；落失败 → 立即撤卡走失败
+            // 页。顺带在每次就绪后预解析相邻集（修复
+            // 轮 25 切集提速：命中缓存时切集跳过取址）
+            if phase == .ready {
+                dismissEpisodeCard()
+                prefetchNeighborEpisodes()
+            } else if phase == .failed {
+                clearEpisodeCard()
             }
         }
         .onChange(of: settings.autoPictureInPicture) { _, enabled in
@@ -1095,7 +1223,9 @@ struct PlayerPage: View {
                 return
             }
             guard settings.autoAdvance else { return }
-            Task { await switchEpisode(previous: false) }
+            Task {
+                await switchEpisode(previous: false, coverStyle: .none)
+            }
         }
         engine.onOutroReached = {
             if sleepOption == .episodeEnd {
@@ -1103,7 +1233,9 @@ struct PlayerPage: View {
                 return
             }
             guard settings.autoAdvance else { return }
-            Task { await switchEpisode(previous: false) }
+            Task {
+                await switchEpisode(previous: false, coverStyle: .none)
+            }
         }
         engine.onRecover = { [self] reason, attempt in
             await recoverRequest(reason: reason, attempt: attempt)
@@ -1139,16 +1271,162 @@ struct PlayerPage: View {
 
     // MARK: 切集 / 选集 / 清晰度
 
-    private func switchEpisode(previous: Bool) async {
+    /// 切集封面卡的带入方式（修复轮 25）
+    private enum EpisodeCoverStyle {
+        /// 按钮切集：程序化滑入封面卡再切
+        case animate
+        /// 手势切集：卡已由拖动带入并定格
+        case alreadyUp
+        /// 自动连播：不带卡，集尾自然衔接
+        case none
+    }
+
+    private func switchEpisode(
+        previous: Bool, coverStyle: EpisodeCoverStyle = .animate
+    ) async {
         guard let session, !switching else { return }
         switching = true
         defer { switching = false }
         saveProgressNow()
         session.lastError = nil
+        if coverStyle == .animate {
+            await raiseEpisodeCard(previous: previous)
+        }
         let next = previous
             ? await session.onPrevious?(session)
             : await session.onNext?(session)
         await applySwitched(next, fallbackMessage: previous ? "上一集加载失败" : "下一集加载失败")
+    }
+
+    /// 按钮切集的封面卡带入（修复轮 25）：目标集封
+    /// 面卡从屏幕边缘滑入、整页滑过（0.28 秒）后定
+    /// 格——与手势路径的松手动画共用同一套状态
+    private func raiseEpisodeCard(previous: Bool) async {
+        guard episodeCard == nil, let session else { return }
+        let target = previous ? session.index - 1 : session.index + 1
+        guard session.episodeLabels.indices.contains(target)
+        else { return }
+        episodeCardGeneration += 1
+        episodeCard = EpisodeSwitchCard(
+            targetIndex: target,
+            label: session.episodeLabels[target],
+            isNext: !previous,
+            baseOffset: previous ? -slideSpan : slideSpan
+        )
+        episodeCardSettled = false
+        episodeCardOpacity = 1
+        withAnimation(.easeOut(duration: 0.28)) {
+            episodeSlideOffset = previous ? slideSpan : -slideSpan
+        }
+        try? await Task.sleep(nanoseconds: 280_000_000)
+        settleEpisodeCard()
+    }
+
+    /// 封面卡定格（修复轮 25）：卡的基准位移与画面
+    /// 偏移做快照互换（卡归 0、画面归 0）——互换在
+    /// 卡的全屏遮盖下完成，用户看不到画面归位；此
+    /// 后卡停留展示集号与加载转圈，直到新集首帧就
+    /// 绪由 dismissEpisodeCard 淡出交接
+    private func settleEpisodeCard() {
+        guard var card = episodeCard else { return }
+        card.baseOffset = 0
+        episodeCard = card
+        episodeSlideOffset = 0
+        episodeCardSettled = true
+    }
+
+    /// 封面卡淡出（修复轮 25）：新集首帧已就绪时调
+    /// 用；未定格的卡（异常路径）直接清
+    private func dismissEpisodeCard() {
+        guard episodeCard != nil else { return }
+        guard episodeCardSettled else {
+            clearEpisodeCard()
+            return
+        }
+        episodeCardGeneration += 1
+        let generation = episodeCardGeneration
+        withAnimation(.easeOut(duration: 0.25)) {
+            episodeCardOpacity = 0
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 260_000_000)
+            guard generation == episodeCardGeneration else { return }
+            episodeCard = nil
+            episodeCardSettled = false
+            episodeCardOpacity = 1
+            episodeSlideOffset = 0
+        }
+    }
+
+    /// 封面卡立即清除（失败/打断路径，修复轮 25）
+    private func clearEpisodeCard() {
+        episodeCardGeneration += 1
+        episodeCard = nil
+        episodeCardSettled = false
+        episodeCardOpacity = 1
+        episodeSlideOffset = 0
+    }
+
+    /// 手势切集松手提交（修复轮 25）：卡方向与目标
+    /// 一致时整页滑过（0.3 秒）后定格、再走正式切
+    /// 集；不一致（拖动中途反向过头）丢卡走普通切集
+    private func commitEpisodeSwipe(previous: Bool) {
+        guard let card = episodeCard, card.isNext == !previous
+        else {
+            clearEpisodeCard()
+            Task {
+                await switchEpisode(previous: previous, coverStyle: .none)
+            }
+            return
+        }
+        episodeCardGeneration += 1
+        withAnimation(.easeOut(duration: 0.3)) {
+            episodeSlideOffset = card.isNext ? -slideSpan : slideSpan
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            settleEpisodeCard()
+            await switchEpisode(previous: previous, coverStyle: .alreadyUp)
+        }
+    }
+
+    /// 手势切集未达阈值（修复轮 25）：画面与跟入的
+    /// 卡一起弹回原位，随后清卡
+    private func cancelEpisodeSwipe() {
+        guard episodeCard != nil else {
+            episodeSlideOffset = 0
+            return
+        }
+        episodeCardGeneration += 1
+        let generation = episodeCardGeneration
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+            episodeSlideOffset = 0
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 330_000_000)
+            guard generation == episodeCardGeneration,
+                  !episodeCardSettled else { return }
+            episodeCard = nil
+        }
+    }
+
+    /// 相邻集预解析（修复轮 25）：当前集就绪后把下
+    /// 一集（优先）与上一集的地址提前解析进会话缓
+    /// 存——切集时 handler 命中缓存、跳过模块取址，
+    /// 只剩引擎起播（治播放页切集卡）。顺序执行不
+    /// 与播放抢带宽；无预解析注入的会话（本地文件
+    /// 等）直接跳过
+    private func prefetchNeighborEpisodes() {
+        guard let session,
+              let onPrefetch = session.onPrefetchEpisode
+        else { return }
+        let index = session.index
+        let canNext = session.canNext
+        let canPrevious = session.canPrevious
+        Task {
+            if canNext { await onPrefetch(session, index + 1) }
+            if canPrevious { await onPrefetch(session, index - 1) }
+        }
     }
 
     private func selectEpisode(_ index: Int) async {
@@ -1163,6 +1441,9 @@ struct PlayerPage: View {
 
     private func applySwitched(_ next: PlaybackRequest?, fallbackMessage: String) async {
         guard let next else {
+            // 切集没成（修复轮 25）：封面卡立即撤下，
+            // 别把用户留在卡上干等
+            clearEpisodeCard()
             if let error = session?.lastError {
                 showToast(error)
             } else {
@@ -1189,6 +1470,9 @@ struct PlayerPage: View {
     // MARK: 控件显隐 / 提示
 
     @State private var hideWork: DispatchWorkItem?
+    /// 转屏尺寸落定计时（修复轮 25）：见 body 尺寸
+    /// 观察处的去抖说明
+    @State private var sizeSettleWork: DispatchWorkItem?
     @State private var hintWork: DispatchWorkItem?
     @State private var toastWork: DispatchWorkItem?
     /// 最后一次控件层交互时刻（修复轮 15）：隐藏的统一
@@ -1528,6 +1812,44 @@ struct PlayerPage: View {
             } else {
                 episodeHint = nil
             }
+            // 跟手滑动（修复轮 25）：位移越过 8pt 且
+            // 方向上有目标集时建卡，画面与卡按位移联
+            // 动（只许朝目标方向滑，不许反向拖过头）
+            let dy = value.translation.height
+            if episodeCard == nil, abs(dy) > 8 {
+                if dy < 0, session.canNext {
+                    let target = session.index + 1
+                    if session.episodeLabels.indices.contains(target) {
+                        episodeCardGeneration += 1
+                        episodeCard = EpisodeSwitchCard(
+                            targetIndex: target,
+                            label: session.episodeLabels[target],
+                            isNext: true, baseOffset: slideSpan
+                        )
+                        episodeCardSettled = false
+                        episodeCardOpacity = 1
+                    }
+                } else if dy > 0, session.canPrevious {
+                    let target = session.index - 1
+                    if session.episodeLabels.indices.contains(target) {
+                        episodeCardGeneration += 1
+                        episodeCard = EpisodeSwitchCard(
+                            targetIndex: target,
+                            label: session.episodeLabels[target],
+                            isNext: false, baseOffset: -slideSpan
+                        )
+                        episodeCardSettled = false
+                        episodeCardOpacity = 1
+                    }
+                }
+            }
+            if let card = episodeCard {
+                if card.isNext {
+                    episodeSlideOffset = max(-slideSpan, min(0, dy))
+                } else {
+                    episodeSlideOffset = max(0, min(slideSpan, dy))
+                }
+            }
         case .none:
             break
         }
@@ -1547,10 +1869,14 @@ struct PlayerPage: View {
                 engine.seek(to: target)
             }
         case .episode:
+            // 松手（修复轮 25）：过阈值走滑动效提交，
+            // 未达阈值画面与卡一起弹回
             if value.translation.height < -60 {
-                Task { await switchEpisode(previous: false) }
+                commitEpisodeSwipe(previous: false)
             } else if value.translation.height > 60 {
-                Task { await switchEpisode(previous: true) }
+                commitEpisodeSwipe(previous: true)
+            } else {
+                cancelEpisodeSwipe()
             }
         default:
             break
@@ -1562,7 +1888,9 @@ struct PlayerPage: View {
 
     @ViewBuilder
     private var centerOverlays: some View {
-        if engine.phase == .loading {
+        // 切集卡在场时（修复轮 25）加载态由卡自己表
+        // 达（集号 + 转圈），不再叠一层黑罩转圈
+        if engine.phase == .loading, episodeCard == nil {
             ZStack {
                 Color.black.opacity(0.55).ignoresSafeArea()
                 VStack(spacing: 12) {
@@ -1834,6 +2162,36 @@ struct PlayerPage: View {
                 }
                 return 150
             }()
+            // 横屏边距修正（修复轮 25）：横屏时窗口安
+            // 全区顶多为 0，顶栏胶囊直接贴屏边（用户
+            // 截图实证）；且挖孔只在一侧、左右边距天
+            // 然不对称。横屏一律：顶边距保底 10、左右
+            // 取两侧安全区的较大值对称施加。竖屏维持
+            // 既有取值一字不变
+            let padTop: CGFloat = {
+                if portrait {
+                    return insets.top
+                }
+                return max(insets.top, 10)
+            }()
+            let padLeading: CGFloat = {
+                if portrait {
+                    return insets.leading
+                }
+                return max(insets.leading, insets.trailing)
+            }()
+            let padTrailing: CGFloat = {
+                if portrait {
+                    return insets.trailing
+                }
+                return max(insets.leading, insets.trailing)
+            }()
+            let lockLeading: CGFloat = {
+                if portrait {
+                    return insets.leading + 10
+                }
+                return max(insets.leading, insets.trailing) + 10
+            }()
             // 默认居中对齐：栏体钉死窗口尺寸后靠它在
             // 协商层内双向居中、与窗口中心重合（修复轮 19）
             ZStack {
@@ -1865,17 +2223,17 @@ struct PlayerPage: View {
                         bottomControls
                     }
                 }
-                .padding(.top, insets.top)
+                .padding(.top, padTop)
                 .padding(.bottom, insets.bottom + 2)
-                .padding(.leading, insets.leading)
-                .padding(.trailing, insets.trailing)
+                .padding(.leading, padLeading)
+                .padding(.trailing, padTrailing)
                 .frame(width: layoutSize.width, height: layoutSize.height)
 
                 HStack {
                     lockButton(peekOnly: false)
                     Spacer()
                 }
-                .padding(.leading, insets.leading + 10)
+                .padding(.leading, lockLeading)
                 .frame(width: layoutSize.width, height: layoutSize.height)
             }
         }

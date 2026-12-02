@@ -231,6 +231,8 @@ enum StationPlaybackFactory {
             session.index = next
             session.canPrevious = true
             session.canNext = next < chapters.count - 1
+            // 预解析命中（修复轮 25）：切集跳过取址
+            if let cached = session.cachedEpisode(next) { return cached }
             return await resolveRequest(
                 provider: provider, drama: drama, chapters: chapters,
                 index: next, startPosition: 0, session: session
@@ -242,6 +244,8 @@ enum StationPlaybackFactory {
             session.index = previous
             session.canPrevious = previous > 0
             session.canNext = true
+            // 预解析命中（修复轮 25）：切集跳过取址
+            if let cached = session.cachedEpisode(previous) { return cached }
             return await resolveRequest(
                 provider: provider, drama: drama, chapters: chapters,
                 index: previous, startPosition: 0, session: session
@@ -252,6 +256,8 @@ enum StationPlaybackFactory {
             session.index = index
             session.canPrevious = index > 0
             session.canNext = index < chapters.count - 1
+            // 预解析命中（修复轮 25）：选集跳过取址
+            if let cached = session.cachedEpisode(index) { return cached }
             return await resolveRequest(
                 provider: provider, drama: drama, chapters: chapters,
                 index: index, startPosition: 0, session: session
@@ -262,6 +268,18 @@ enum StationPlaybackFactory {
                 provider: provider, drama: drama, chapters: chapters,
                 index: session.index, startPosition: 0, session: session
             )
+        }
+        // 相邻集预解析（修复轮 25）：只取址存缓存，
+        // 不推进 index；失败静默（切集时会正常再取）
+        session.onPrefetchEpisode = { session, index in
+            guard chapters.indices.contains(index),
+                  session.cachedEpisode(index) == nil else { return }
+            if let request = await resolveRequest(
+                provider: provider, drama: drama, chapters: chapters,
+                index: index, startPosition: 0, session: session
+            ) {
+                session.episodeCache[index] = (request, Date())
+            }
         }
         // 弹幕数据源：模块声明弹幕能力才注入（流内不
         // 渲染弹幕，注入是给点开后的全屏页用的，与
@@ -537,6 +555,7 @@ struct StationFeedView: View {
                             item: item,
                             provider: provider,
                             isActive: item.id == activeId,
+                            isNext: isNextItem(item),
                             detailCache: detailCache,
                             resolveCache: resolveCache,
                             gate: gate,
@@ -613,6 +632,15 @@ struct StationFeedView: View {
         return items.firstIndex { $0.id == activeId }
     }
 
+    /// 是否紧邻当前条的下一条（修复轮 25）：只有
+    /// 下一条参与引擎预热，预热面收窄到一条、不抢
+    /// 当前条的带宽
+    private func isNextItem(_ item: DramaItem) -> Bool {
+        guard let index = activeIndex else { return false }
+        return items.indices.contains(index + 1)
+            && items[index + 1].id == item.id
+    }
+
     /// 冷启动新鲜序（修复轮 23）：未看过的打乱在前、
     /// 已看过的打乱在后——先推没看过的，看完一轮再
     /// 循环已看的；两组各自随机，每次打开顺序不同。
@@ -678,6 +706,9 @@ private struct FeedCellView: View {
     let item: DramaItem
     let provider: ModuleProvider
     let isActive: Bool
+    /// 紧邻当前条的下一条（修复轮 25）：为真时提前
+    /// 装载引擎待命（预热），滑到即播
+    let isNext: Bool
     let detailCache: FeedDetailCache
     let resolveCache: FeedResolveCache
     @ObservedObject var gate: FeedPlaybackGate
@@ -713,16 +744,22 @@ private struct FeedCellView: View {
     /// 延迟关停（修复轮 18）：条目消失先只暂停，关停
     /// 排到 2 秒后且可被重新出现取消——见 onDisappear
     @State private var pendingShutdown: Task<Void, Never>?
+    /// 引擎预热进行中（修复轮 25）：下一条提前装载
+    /// 与正式激活共用 attemptActivation，靠本标记与
+    /// 激活代次防叠加
+    @State private var preheating = false
 
     init(
         item: DramaItem, provider: ModuleProvider,
-        isActive: Bool, detailCache: FeedDetailCache,
+        isActive: Bool, isNext: Bool,
+        detailCache: FeedDetailCache,
         resolveCache: FeedResolveCache,
         gate: FeedPlaybackGate, cellSize: CGSize
     ) {
         self.item = item
         self.provider = provider
         self.isActive = isActive
+        self.isNext = isNext
         self.detailCache = detailCache
         self.resolveCache = resolveCache
         _gate = ObservedObject(wrappedValue: gate)
@@ -909,6 +946,12 @@ private struct FeedCellView: View {
             if isActive, !gate.suspended {
                 Task { await activateIfNeeded() }
             }
+            // 建视图时就已是下一条（修复轮 25）：直接预热
+            if isNext { startPreheat() }
+        }
+        .onChange(of: isNext) { _, next in
+            // 刚成为下一条（修复轮 25）：开始引擎预热
+            if next { startPreheat() }
         }
         .onChange(of: isActive) { _, active in
             if active {
@@ -1060,7 +1103,7 @@ private struct FeedCellView: View {
                 )
             }
             let outcome = await attemptActivation(
-                generation: generation
+                generation: generation, autoplay: true
             )
             switch outcome {
             case .loaded, .deferred:
@@ -1092,7 +1135,7 @@ private struct FeedCellView: View {
     /// 装载。deferred = 代次已过期或当前被挂起，不算
     /// 失败、不消耗重试
     private func attemptActivation(
-        generation: Int
+        generation: Int, autoplay: Bool
     ) async -> ActivationOutcome {
         DiaryStore.shared.add("推荐流激活开始：《\(item.title)》拉详情")
         guard let detail = await detailCache.detail(
@@ -1142,7 +1185,7 @@ private struct FeedCellView: View {
                 )
                 return .deferred
             }
-            engine.load(effectiveRequest(request), autoplay: true)
+            engine.load(effectiveRequest(request), autoplay: autoplay)
             return .loaded
         }
         DiaryStore.shared.add(
@@ -1165,10 +1208,45 @@ private struct FeedCellView: View {
             return .deferred
         }
         DiaryStore.shared.add(
-            "推荐流激活：《\(drama.title)》已取址，装载引擎开始播放"
+            "推荐流激活：《\(drama.title)》已取址，"
+                + (autoplay ? "装载引擎开始播放" : "装载引擎预热待命")
         )
-        engine.load(effectiveRequest(resolved), autoplay: true)
+        engine.load(effectiveRequest(resolved), autoplay: autoplay)
         return .loaded
+    }
+
+    /// 下一条引擎预热（修复轮 25）：成为下一条后延
+    /// 迟 1 秒（让当前条先起播、不抢它的带宽）走一
+    /// 遍完整装载但不发声播放——引擎把流打开、缓冲
+    /// 垫好、首帧解出待命；用户滑到时激活路径发现
+    /// started 已真、引擎不在 idle/failed，直接
+    /// play() 续上，省掉取址+开流+等首帧的整段串行
+    /// 等待（治「首页预览加载卡」）。失败静默：不亮
+    /// 失败 UI，激活时照常自动重试。代次不自增（借
+    /// 当前代次）：激活一旦开始（代次自增），在途预
+    /// 热在下一个守门处自动收手，不会双重装载
+    private func startPreheat() {
+        guard isNext, !started, !preheating, !gate.suspended
+        else { return }
+        preheating = true
+        Task {
+            defer { preheating = false }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard isNext, !started, !gate.suspended else { return }
+            DiaryStore.shared.add(
+                "推荐流预热：《\(item.title)》提前装载待命"
+            )
+            started = true
+            let outcome = await attemptActivation(
+                generation: activationGeneration, autoplay: false
+            )
+            if outcome == .failed {
+                started = false
+                DiaryStore.shared.add(
+                    "推荐流预热：《\(item.title)》未成，留待激活时重试"
+                )
+            }
+        }
     }
 
     /// 引擎接线（与全屏页同语义的最小集）：进度写历史

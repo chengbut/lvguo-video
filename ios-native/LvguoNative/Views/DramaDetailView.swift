@@ -410,6 +410,8 @@ struct DramaDetailView: View {
             session.index = next
             session.canPrevious = true
             session.canNext = next < chapters.count - 1
+            // 预解析命中（修复轮 25）：切集跳过取址
+            if let cached = session.cachedEpisode(next) { return cached }
             return await resolveRequest(index: next, startPosition: 0, session: session)
         }
         session.onPrevious = { [self] session in
@@ -418,6 +420,8 @@ struct DramaDetailView: View {
             session.index = previous
             session.canPrevious = previous > 0
             session.canNext = true
+            // 预解析命中（修复轮 25）：切集跳过取址
+            if let cached = session.cachedEpisode(previous) { return cached }
             return await resolveRequest(index: previous, startPosition: 0, session: session)
         }
         session.onSelectEpisode = { [self] session, index in
@@ -425,10 +429,23 @@ struct DramaDetailView: View {
             session.index = index
             session.canPrevious = index > 0
             session.canNext = index < chapters.count - 1
+            // 预解析命中（修复轮 25）：选集跳过取址
+            if let cached = session.cachedEpisode(index) { return cached }
             return await resolveRequest(index: index, startPosition: 0, session: session)
         }
         session.onRefresh = { [self] session in
             await resolveRequest(index: session.index, startPosition: 0, session: session)
+        }
+        // 相邻集预解析（修复轮 25）：只取址存缓存，
+        // 不推进 index；失败静默（切集时会正常再取）
+        session.onPrefetchEpisode = { [self] session, index in
+            guard chapters.indices.contains(index),
+                  session.cachedEpisode(index) == nil else { return }
+            if let request = await resolveRequest(
+                index: index, startPosition: 0, session: session
+            ) {
+                session.episodeCache[index] = (request, Date())
+            }
         }
         // 弹幕数据源：模块声明弹幕能力才注入（与原版一致——
         // 弹幕只对有弹幕数据的源可用，其余源渲染层保持空）

@@ -1431,7 +1431,9 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         // 后半集的网络抖动，治馈流卡顿）；播放页请求
         // 不带标记、保持默认，与馈流同内容对比后定参
         if request.isFeedContext {
-            options.preferredForwardBufferDuration = 1.5
+            // 修复轮 25：起播阈值 1.5 → 1.0 秒（下一
+            // 条已由馈流预热引擎，当前条起播等待再压）
+            options.preferredForwardBufferDuration = 1.0
             options.maxBufferDuration = 60
         }
         // 凭据头（Referer/User-Agent/Cookie 等）整体透传
