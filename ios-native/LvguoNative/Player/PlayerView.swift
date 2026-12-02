@@ -478,6 +478,11 @@ final class PlaybackSession {
 struct PlayerPage: View {
     let request: PlaybackRequest
     var session: PlaybackSession? = nil
+    /// 延迟首播取址（修复轮 26）：有值时先进页再取址
+    /// （request 只作占位、不装载），取到才装载引擎；
+    /// 入口页不再等取址完才推页——治「点继续播放先
+    /// 卡几秒才进界面」（详情页/历史/馈流全屏共用）
+    var initialResolve: (() async -> PlaybackRequest?)? = nil
 
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var danmakuPreferences: DanmakuPreferencesStore
@@ -489,6 +494,10 @@ struct PlayerPage: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var currentRequest: PlaybackRequest?
+    /// 延迟首播取址进行中（修复轮 26）：加载态由它与
+    /// 引擎 .loading 并列驱动
+    @State private var initialResolving = false
+    @State private var initialResolveTask: Task<Void, Never>?
     @State private var switching = false
     @State private var controlsVisible = true
     @State private var locked = false
@@ -505,6 +514,9 @@ struct PlayerPage: View {
     @State private var levelBadge: (icon: String, fraction: Double)?
     @State private var episodeHint: String?
     @State private var boostActive = false
+    /// 长按序贯手势的落点已判定标记（修复轮 26）：一
+    /// 次按下只判一次区，抬手复位
+    @State private var boostPressTracked = false
     @State private var scrubValue: Double?
 
     // 播放设置面板状态（会话级，对齐 Flutter 播放设置 sheet）
@@ -1061,6 +1073,7 @@ struct PlayerPage: View {
         }
         .onAppear(perform: start)
         .onDisappear {
+            initialResolveTask?.cancel()
             engine.notePlayerPageExited()
             if settings.keepScreenAwake {
                 UIApplication.shared.isIdleTimerDisabled = false
@@ -1182,8 +1195,29 @@ struct PlayerPage: View {
             UIApplication.shared.isIdleTimerDisabled = true
         }
         wireEngine()
-        engine.load(effectiveRequest(request), autoplay: true)
-        loadDanmaku()
+        if let initialResolve {
+            // 延迟首播（修复轮 26）：页已推入，先出加载
+            // 态（封面背景 + 转圈），取址在页内完成；
+            // 取不到 → 失败页（带返回），不回入口页报错
+            initialResolving = true
+            initialResolveTask = Task {
+                let resolved = await initialResolve()
+                guard !Task.isCancelled else { return }
+                initialResolving = false
+                guard let resolved else {
+                    engine.failInitialLoad(
+                        message: session?.lastError ?? "这一集加载失败"
+                    )
+                    return
+                }
+                currentRequest = resolved
+                engine.load(effectiveRequest(resolved), autoplay: true)
+                loadDanmaku()
+            }
+        } else {
+            engine.load(effectiveRequest(request), autoplay: true)
+            loadDanmaku()
+        }
         scheduleControlsHide()
     }
 
@@ -1657,23 +1691,82 @@ struct PlayerPage: View {
                     .onChanged { value in handleDragChanged(value) }
                     .onEnded { value in handleDragEnded(value) }
             )
-            .onLongPressGesture(
-                minimumDuration: 0.3, maximumDistance: 12,
-                pressing: { pressing in
-                    // 长按倍速开关守门（修复轮 20）：关掉后
-                    // 长按不触发临时倍速；仅此一处条件，
-                    // 单击 / 双击 / 滑动手势不受影响
-                    if settings.longPressBoostEnabled, !locked,
-                       engine.phase == .ready, !engine.isPaused {
-                        boostActive = pressing
-                        engine.applyTransientRate(pressing
-                            ? Float(settings.boostSpeed)
-                            : engine.playbackRate)
-                        if pressing { showControls() }
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.3, maximumDistance: 12)
+                    .sequenced(
+                        before: DragGesture(
+                            minimumDistance: 0, coordinateSpace: .local
+                        )
+                    )
+                    .onChanged { value in
+                        // 长按倍速落点分区（修复轮 26，用户
+                        // 定）：改用带落点的序贯手势——序列
+                        // 第二段给出按下位置，落点在倍速区
+                        // 内才触发；开关守门（修复轮 20）与
+                        // 分区判定都在 beginBoost 一处
+                        if case .second(_, let drag?) = value,
+                           !boostPressTracked {
+                            boostPressTracked = true
+                            if boostZoneAllows(at: drag.startLocation) {
+                                beginBoost()
+                            }
+                        }
                     }
-                },
-                perform: {}
+                    .onEnded { _ in
+                        boostPressTracked = false
+                        endBoost()
+                    }
             )
+    }
+
+    /// 长按倍速开始（修复轮 20 开关守门 + 修复轮 26
+    /// 分区）：开关关、锁定、未就绪、暂停中都不触发
+    private func beginBoost() {
+        guard settings.longPressBoostEnabled, !locked,
+              engine.phase == .ready, !engine.isPaused else { return }
+        boostActive = true
+        engine.applyTransientRate(Float(settings.boostSpeed))
+        showControls()
+    }
+
+    /// 长按倍速结束：恢复常速（只在真正触发过时）
+    private func endBoost() {
+        guard boostActive else { return }
+        boostActive = false
+        engine.applyTransientRate(engine.playbackRate)
+    }
+
+    /// 落点是否在长按倍速区内（修复轮 26，用户定）：
+    /// 横屏一律不触发；竖屏按设置——中央模式只有中央
+    /// 带（宽 = boostZoneWidth 占比）可触发，两侧模式
+    /// 只有左右各 boostZoneWidth 宽、垂直中间段
+    /// （25%–75%）的两条可触发
+    private func boostZoneAllows(at point: CGPoint) -> Bool {
+        let size = windowSize
+        guard size.width > 0, size.height > 0 else { return false }
+        if size.width > size.height { return false }
+        let fraction = CGFloat(
+            min(max(settings.boostZoneWidth, 0.1), 0.8)
+        )
+        if settings.boostZone == "sides" {
+            guard point.y >= size.height * 0.25,
+                  point.y <= size.height * 0.75 else { return false }
+            return point.x <= size.width * fraction
+                || point.x >= size.width * (1 - fraction)
+        }
+        let margin = size.width * (1 - fraction) / 2
+        return point.x >= margin && point.x <= size.width - margin
+    }
+
+    /// 横屏中间区域判定（修复轮 26，用户定）：横屏中
+    /// 间带（宽 = boostZoneWidth 占比）上下滑换集，
+    /// 两侧保持亮度（左）/ 音量（右）竖滑
+    private func isLandscapeCenter(point: CGPoint, width: CGFloat) -> Bool {
+        let fraction = CGFloat(
+            min(max(settings.boostZoneWidth, 0.1), 0.8)
+        )
+        let margin = width * (1 - fraction) / 2
+        return point.x >= margin && point.x <= width - margin
     }
 
     /// 单击 toggle（修复轮 16 改即时、修复轮 17 去序列
@@ -1774,6 +1867,16 @@ struct PlayerPage: View {
                 // 设置优先，其次设置开的切集）。阈值与
                 // 提示沿用既有切集实现（60pt、松手生效）
                 dragKind = .episode
+            } else if size.width > size.height,
+                      let session, session.canNext || session.canPrevious,
+                      isLandscapeCenter(
+                          point: value.startLocation, width: size.width
+                      ) {
+                // 横屏中间区域切集（修复轮 26，用户定）：
+                // 横屏左右保持亮度（左）/ 音量（右）竖滑，
+                // 中间带上下滑换集——排在亮度/音量仲裁
+                // 之前按落点分流
+                dragKind = .episode
             } else if settings.swipeLevels {
                 let brightness = value.startLocation.x < size.width / 2
                 dragKind = .level(
@@ -1786,6 +1889,12 @@ struct PlayerPage: View {
                 dragKind = .episode
             } else {
                 return
+            }
+            // 手指真拖动了就不再是原地长按（修复轮 26）：
+            // 倍速中的拖动先收倍速，手势按拖动走
+            if boostActive {
+                boostPressTracked = false
+                endBoost()
             }
         }
         switch dragKind {
@@ -1890,7 +1999,8 @@ struct PlayerPage: View {
     private var centerOverlays: some View {
         // 切集卡在场时（修复轮 25）加载态由卡自己表
         // 达（集号 + 转圈），不再叠一层黑罩转圈
-        if engine.phase == .loading, episodeCard == nil {
+        if engine.phase == .loading || initialResolving,
+           episodeCard == nil {
             ZStack {
                 Color.black.opacity(0.55).ignoresSafeArea()
                 VStack(spacing: 12) {

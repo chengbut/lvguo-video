@@ -3796,6 +3796,13 @@ final class PlaybackEngine: ObservableObject {
         }
     }
 
+    /// 入口延迟取址失败（修复轮 26）：播放页先进页再
+    /// 取址，取不到地址时把失败呈现在失败页（带返回
+    /// 出口），不再让入口页原地卡住或只弹一句错
+    func failInitialLoad(message: String) {
+        failNow(reason: "open_exception", raw: message)
+    }
+
     private func failNow(reason: String, raw: String) {
         intentToPlay = false
         player.pause()

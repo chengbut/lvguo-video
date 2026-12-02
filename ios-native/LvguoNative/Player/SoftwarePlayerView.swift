@@ -1419,23 +1419,23 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         // 全局默认一旦被改动这条通路会静默关闭；这里在
         // 每请求的选项上显式置 .plane 钉死
         options.display = .plane
-        // 推荐流缓冲定参（修复轮 23，KSPlayer 2.3.4
-        // KSOptions 源码核实默认值：起播阈值
-        // preferredForwardBufferDuration 3.0 秒、缓冲
-        // 上限 maxBufferDuration 30.0 秒，本 App 此前
-        // 从未覆盖）：馈流与播放页共用本工厂、只按请
-        // 求标记分流——起播阈值降到 1.5 秒（playable()
-        // 对首播视频要求已加载时长达阈值才判可播，阈
-        // 值即起播等待，馈流短剧优先秒开），缓冲上限
-        // 提到 60 秒（单集多在 1–2 分钟，深缓冲兜住
-        // 后半集的网络抖动，治馈流卡顿）；播放页请求
-        // 不带标记、保持默认，与馈流同内容对比后定参
-        if request.isFeedContext {
-            // 修复轮 25：起播阈值 1.5 → 1.0 秒（下一
-            // 条已由馈流预热引擎，当前条起播等待再压）
-            options.preferredForwardBufferDuration = 1.0
-            options.maxBufferDuration = 60
-        }
+        // 缓冲定参（修复轮 23 起、轮 25/26 收口，
+        // KSPlayer 2.3.4 KSOptions 源码核实默认值：
+        // 起播阈值 preferredForwardBufferDuration
+        // 3.0 秒、缓冲上限 maxBufferDuration 30.0
+        // 秒）：起播阈值即起播等待（playable() 要求
+        // 已加载时长达阈值才判可播）——轮 23 馈流先
+        // 降到 1.5、轮 25 降到 1.0，轮 26 起播放页
+        // 同口径（不再按 isFeedContext 分流）；缓冲
+        // 上限 60 秒（单集多在 1–2 分钟，深缓冲兜
+        // 住后半集的网络抖动）
+        // 修复轮 26：起播阈值全场统一 1.0 秒——播放
+        // 页此前没覆盖、吃 KSPlayer 默认 3.0 秒，切
+        // 集时封面卡要等满 3 秒缓冲才交接（2.0.9 真
+        // 机「切集一点都不流畅」的主因之一）；缓冲
+        // 上限同馈流 60 秒兜后半集抖动
+        options.preferredForwardBufferDuration = 1.0
+        options.maxBufferDuration = 60
         // 凭据头（Referer/User-Agent/Cookie 等）整体透传
         options.appendHeader(request.headers)
         // 计划自带 CENC 密钥（修复轮 10）：经 KSPlayer

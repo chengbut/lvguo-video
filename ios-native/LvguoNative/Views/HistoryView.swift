@@ -7,6 +7,9 @@ import SwiftUI
 /// 由详情页的「继续播放」按集号定位续播集——Flutter 就是这个
 /// 流程。旧版在这里拿迁移来的数组下标直接定位并直接取址播放，
 /// 集号与下标对不上时误报「这一集已经不存在了」，已废除。
+/// 修复轮 26（用户定）：站源历史按源分开显示、不再混排
+/// （无「全部来源」档，选哪个源只显示哪个源）；每个条目
+/// 封面带「继续播放」按钮，点按直接续播进播放页。
 /// 文件侧保持记录列表 + 按定位符重新取址续播。
 struct HistoryView: View {
     @EnvironmentObject private var moduleStore: ModuleStore
@@ -19,6 +22,10 @@ struct HistoryView: View {
     @State private var resumingId: String?
     @State private var playRequest: PlaybackRequest?
     @State private var playSession: PlaybackSession?
+    /// 站源续播的延迟取址（修复轮 26）：resumeStation
+    /// 存、播放页页内执行；文件续播置空
+    @State private var pendingResumeResolve: (() async -> PlaybackRequest?)?
+    @State private var resumingStationId: String?
     @State private var showPlayer = false
     @State private var query = ""
     @State private var sourceFilter = ""
@@ -62,7 +69,10 @@ struct HistoryView: View {
             }
             .fullScreenCover(isPresented: $showPlayer) {
                 if let playRequest {
-                    PlayerPage(request: playRequest, session: playSession)
+                    PlayerPage(
+                        request: playRequest, session: playSession,
+                        initialResolve: pendingResumeResolve
+                    )
                 } else {
                     // 兜底（修复轮 16，同云盘播放链）：
                     // 地址没准备好时不留空白盖
@@ -98,9 +108,9 @@ struct HistoryView: View {
     /// 筛选来源只列当前实际存在的来源（修复轮 20，
     /// 条目 1）：旧版按历史记录里出现过的源生成 chip，
     /// 模块已卸载的源也照样挂在行里（用户 21:17 定
-    /// 「全部来源里面，源不存在了就不显示」）。现按
-    /// 已装模块过滤；选中的筛选源消失时回落「全部
-    /// 来源」（见 stationContent 的 onChange）
+    /// 「源不存在了就不显示」）。现按已装模块过滤；
+    /// 选中的源消失时落到第一个现存源（轮 26 起按
+    /// 源分开显示、无「全部来源」，见 selectedSource）
     private var sourceOptions: [String] {
         let installed = Set(moduleStore.modules.map(\.id))
         var seen: [String] = []
@@ -116,8 +126,19 @@ struct HistoryView: View {
         moduleStore.modules.first { $0.id == sourceId }?.name ?? sourceId
     }
 
+    /// 当前显示的源（修复轮 26，用户定）：历史页按源
+    /// 分开显示、不再混排——没有「全部来源」这一档，
+    /// 选哪个源只显示哪个源；未选或所选源已消失时
+    /// 落到第一个现存源
+    private var selectedSource: String {
+        if sourceOptions.contains(sourceFilter) {
+            return sourceFilter
+        }
+        return sourceOptions.first ?? ""
+    }
+
     private func matches(_ entry: StationHistoryEntry) -> Bool {
-        if !sourceFilter.isEmpty, entry.source != sourceFilter {
+        if !selectedSource.isEmpty, entry.source != selectedSource {
             return false
         }
         let keyword = query.trimmingCharacters(in: .whitespaces).lowercased()
@@ -137,9 +158,10 @@ struct HistoryView: View {
         }
         // 筛选切换补过渡动画（修复轮 15，F3）
         .animation(.easeInOut(duration: 0.2), value: sourceFilter)
-        // 选中源消失回落（修复轮 20，条目 1）：当前筛选
-        // 源被卸载后 sourceOptions 不再包含它，自动回
-        // 「全部来源」，不留一个筛不出任何东西的死筛选
+        // 选中源消失回落（修复轮 20，条目 1；轮 26 改
+        // 落点）：当前筛选源被卸载后 sourceOptions 不
+        // 再包含它，清掉选择、由 selectedSource 落到
+        // 第一个现存源，不留一个筛不出任何东西的死筛选
         .onChange(of: sourceOptions) { _, options in
             if !sourceFilter.isEmpty, !options.contains(sourceFilter) {
                 sourceFilter = ""
@@ -178,37 +200,40 @@ struct HistoryView: View {
         .padding(.horizontal)
     }
 
-    /// 首 chip 的锚定 id（修复轮 20，条目 2）
-    private static let allSourcesChipID = "history-all-sources"
+    /// 源 chip 的锚定 id（修复轮 20，条目 2）
+    private static func sourceChipID(_ source: String) -> String {
+        "history-src-\(source)"
+    }
 
     private var sourceChips: some View {
         // 左缘裁切修复（修复轮 20，条目 2）：真机图量得
-        // chip 行整体左移 ≈43pt——首 chip「全部来源」被
-        // 切掉「全」字（恰为首 chip 宽之半），而同页搜
-        // 索框、网格左缘都在 16pt 正常，偏移只发生在
-        // 横向 ScrollView 内部（内容初始偏移）。修法：
-        // 横向边距改走 contentMargins（滚动内容口径），
-        // 并用 ScrollViewReader 在出现时把首 chip 锚定
-        // 左缘，初始偏移确定性归零
+        // chip 行整体左移 ≈43pt——首 chip 被切掉半字，
+        // 而同页搜索框、网格左缘都在 16pt 正常，偏移
+        // 只发生在横向 ScrollView 内部（内容初始偏
+        // 移）。修法：横向边距改走 contentMargins（滚
+        // 动内容口径），并用 ScrollViewReader 在出现
+        // 时把首 chip 锚定左缘，初始偏移确定性归零。
+        // 轮 26 起没有「全部来源」chip，锚定第一个源
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    sourceChip(title: "全部来源", value: "")
-                        .id(Self.allSourcesChipID)
                     ForEach(sourceOptions, id: \.self) { sourceId in
                         sourceChip(title: sourceName(sourceId), value: sourceId)
+                            .id(Self.sourceChipID(sourceId))
                     }
                 }
             }
             .contentMargins(.horizontal, 16, for: .scrollContent)
             .onAppear {
-                proxy.scrollTo(Self.allSourcesChipID, anchor: .leading)
+                if let first = sourceOptions.first {
+                    proxy.scrollTo(Self.sourceChipID(first), anchor: .leading)
+                }
             }
         }
     }
 
     private func sourceChip(title: String, value: String) -> some View {
-        let selected = sourceFilter == value
+        let selected = selectedSource == value
         return Button {
             sourceFilter = value
         } label: {
@@ -258,7 +283,9 @@ struct HistoryView: View {
                                         } label: {
                                             HistoryPosterCell(
                                                 entry: entry,
-                                                sourceName: sourceName(entry.source)
+                                                sourceName: sourceName(entry.source),
+                                                resuming: resumingStationId == entry.dramaId,
+                                                onResume: { resumeStation(entry) }
                                             )
                                         }
                                         .buttonStyle(.plain)
@@ -276,6 +303,56 @@ struct HistoryView: View {
                 .padding(.horizontal)
                 .padding(.bottom, 16)
             }
+        }
+    }
+
+    /// 历史条目直接续播（修复轮 26）：先取详情定续播
+    /// 集与会话（快），媒体取址进播放页后再做（延迟
+    /// 首播），不必先进详情页再点一次继续播放
+    private func resumeStation(_ entry: StationHistoryEntry) {
+        guard resumingStationId == nil else { return }
+        guard let provider = moduleStore.provider(for: entry.source) else {
+            notice = "源模块未安装或已停用，无法续播"
+            return
+        }
+        resumingStationId = entry.dramaId
+        Task {
+            defer { resumingStationId = nil }
+            guard let detail = try? await provider.detail(
+                sourceId: entry.sourceId
+            ), !detail.chapters.isEmpty else {
+                notice = "详情加载失败，请重试"
+                return
+            }
+            let drama = StationPlaybackFactory.mergedDrama(
+                detail: detail.drama, fallback: entry.dramaItem
+            )
+            let chapters = detail.chapters
+            let index = StationPlaybackFactory.resumeIndex(
+                chapters: chapters, entry: entry
+            )
+            let start = StationPlaybackFactory.resumeStart(
+                chapters: chapters, index: index, entry: entry
+            )
+            let session = StationPlaybackFactory.makeSession(
+                provider: provider, drama: drama, chapters: chapters,
+                startIndex: index, historyStore: historyStore,
+                settings: settings
+            )
+            playSession = session
+            playRequest = PlaybackRequest(
+                url: nil,
+                title: "\(drama.title) · \(chapters[index].episodeLabel)",
+                startPosition: start,
+                sourceId: provider.manifest.id
+            )
+            pendingResumeResolve = {
+                await StationPlaybackFactory.resolveRequest(
+                    provider: provider, drama: drama, chapters: chapters,
+                    index: index, startPosition: start, session: session
+                )
+            }
+            showPlayer = true
         }
     }
 
@@ -433,6 +510,8 @@ struct HistoryView: View {
             }
             playSession = session
             playRequest = request
+            // 文件续播地址已备好，不走延迟取址（修复轮 26）
+            pendingResumeResolve = nil
             showPlayer = true
         } catch {
             notice = error.localizedDescription
@@ -445,6 +524,10 @@ struct HistoryView: View {
 private struct HistoryPosterCell: View {
     let entry: StationHistoryEntry
     let sourceName: String
+    /// 继续播放控件（修复轮 26）：有 onResume 时封面
+    /// 右下角出按钮，点按直接续播，不必先进详情页
+    var resuming: Bool = false
+    var onResume: (() -> Void)? = nil
 
     private var progress: Double {
         guard entry.totalEpisodes > 0 else { return 0 }
@@ -494,6 +577,25 @@ private struct HistoryPosterCell: View {
             }
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(alignment: .bottomTrailing) {
+                if let onResume {
+                    Button(action: onResume) {
+                        Group {
+                            if resuming {
+                                ProgressView().tint(.white)
+                            } else {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .frame(width: 30, height: 30)
+                        .background(.black.opacity(0.5), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(5)
+                }
+            }
             Text(entry.title)
                 .font(.subheadline.weight(.medium))
                 .lineLimit(1)

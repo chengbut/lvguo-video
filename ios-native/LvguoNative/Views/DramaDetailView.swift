@@ -22,6 +22,9 @@ struct DramaDetailView: View {
     @State private var resolvingIndex: Int?
     @State private var playRequest: PlaybackRequest?
     @State private var playSession: PlaybackSession?
+    /// 延迟首播取址（修复轮 26）：play() 只存它、立即
+    /// 推页，取址由播放页在页内执行
+    @State private var pendingInitialResolve: (() async -> PlaybackRequest?)?
     @State private var showPlayer = false
     @State private var downloadMode = false
     @State private var selectedGroup = 0
@@ -80,7 +83,10 @@ struct DramaDetailView: View {
         .onChange(of: errorText) { _, _ in errorExpanded = false }
         .fullScreenCover(isPresented: $showPlayer) {
             if let playRequest {
-                PlayerPage(request: playRequest, session: playSession)
+                PlayerPage(
+                    request: playRequest, session: playSession,
+                    initialResolve: pendingInitialResolve
+                )
             }
         }
     }
@@ -230,7 +236,7 @@ struct DramaDetailView: View {
 
             Button {
                 guard let index = resumeIndex else { return }
-                Task { await play(chapter: chapters[index], index: index) }
+                play(chapter: chapters[index], index: index)
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "play.fill")
@@ -321,7 +327,7 @@ struct DramaDetailView: View {
                         if downloadMode {
                             Task { await enqueueDownload(chapter: chapter, index: index) }
                         } else {
-                            Task { await play(chapter: chapter, index: index) }
+                            play(chapter: chapter, index: index)
                         }
                     } label: {
                         HStack(spacing: 4) {
@@ -520,41 +526,54 @@ struct DramaDetailView: View {
         )
     }
 
-    private func play(chapter: ChapterItem, index: Int, startPosition: Double? = nil) async {
-        resolvingIndex = index
+    private func play(chapter: ChapterItem, index: Int, startPosition: Double? = nil) {
         errorText = nil
-        defer { resolvingIndex = nil }
-        do {
-            let plan = try await provider.resolveMedia(
-                drama: displayDrama,
-                chapter: chapter,
-                index: index,
-                total: chapters.count
-            )
-            // 续播点（对齐 Flutter _startAt）：显式传入优先；
-            // 否则只有「正是历史里那一集（按集号比对）且没看完」
-            // 才带进度，其余从头播
-            var start = startPosition ?? 0
-            if startPosition == nil,
-               let entry = historyEntry, !entry.finished,
-               Int(chapter.episodeLabel) != nil,
-               Int(chapter.episodeLabel) == Int(entry.episodeLabel) {
-                start = entry.position
-            }
-            if let request = requestFromPlan(
-                plan,
-                title: "\(displayDrama.title) · \(chapter.episodeLabel)",
-                start: start
-            ) {
-                playSession = makeSession(startIndex: index)
-                playRequest = request
-                showPlayer = true
-            } else {
-                errorText = "模块没有返回可播放地址"
-            }
-        } catch {
-            errorText = error.localizedDescription
+        // 续播点（对齐 Flutter _startAt）：显式传入优先；
+        // 否则只有「正是历史里那一集（按集号比对）且没看完」
+        // 才带进度，其余从头播
+        var start = startPosition ?? 0
+        if startPosition == nil,
+           let entry = historyEntry, !entry.finished,
+           Int(chapter.episodeLabel) != nil,
+           Int(chapter.episodeLabel) == Int(entry.episodeLabel) {
+            start = entry.position
         }
+        let session = makeSession(startIndex: index)
+        playSession = session
+        // 延迟首播（修复轮 26）：先进播放页再取址——
+        // 旧版在详情页等 resolveMedia 完才推页，取址
+        // 几秒就原地卡几秒（2.0.9 真机「点继续播放会
+        // 卡顿，然后才进入播放界面」）；占位请求只带
+        // 标题/续播点、不装载，取址挪进页内做
+        playRequest = PlaybackRequest(
+            url: nil,
+            title: "\(displayDrama.title) · \(chapter.episodeLabel)",
+            startPosition: start,
+            sourceId: provider.manifest.id
+        )
+        pendingInitialResolve = {
+            do {
+                let plan = try await provider.resolveMedia(
+                    drama: displayDrama,
+                    chapter: chapter,
+                    index: index,
+                    total: chapters.count
+                )
+                guard let resolved = requestFromPlan(
+                    plan,
+                    title: "\(displayDrama.title) · \(chapter.episodeLabel)",
+                    start: start
+                ) else {
+                    session.lastError = "模块没有返回可播放地址"
+                    return nil
+                }
+                return resolved
+            } catch {
+                session.lastError = error.localizedDescription
+                return nil
+            }
+        }
+        showPlayer = true
     }
 
     private func enqueueDownload(chapter: ChapterItem, index: Int) async {

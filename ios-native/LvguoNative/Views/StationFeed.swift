@@ -737,6 +737,9 @@ private struct FeedCellView: View {
     @State private var openingFull = false
     @State private var showPlayer = false
     @State private var fullRequest: PlaybackRequest?
+    /// 全屏延迟取址（修复轮 26）：openFullScreen 存、
+    /// 播放页页内执行
+    @State private var pendingFullResolve: (() async -> PlaybackRequest?)?
     /// 激活代次（修复轮 18）：每次新激活自增，滑走
     /// 也自增；在途的旧激活在每个 await 后核对代次，
     /// 过期就无声收手、不许碰新激活的状态
@@ -1005,7 +1008,10 @@ private struct FeedCellView: View {
         }
         .fullScreenCover(isPresented: $showPlayer) {
             if let fullRequest, let session {
-                PlayerPage(request: fullRequest, session: session)
+                PlayerPage(
+                    request: fullRequest, session: session,
+                    initialResolve: pendingFullResolve
+                )
             }
         }
         .onChange(of: showPlayer) { _, shown in
@@ -1231,7 +1237,11 @@ private struct FeedCellView: View {
         preheating = true
         Task {
             defer { preheating = false }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            // 修复轮 26：预热延迟 1 秒 → 0.35 秒——
+            // 1 秒时快滑的用户每条都等不到预热落地、
+            // 全程冷启动（2.0.9 真机「首页切换不流
+            // 畅」）；0.35 秒仍给当前条留起播窗口
+            try? await Task.sleep(nanoseconds: 350_000_000)
             guard isNext, !started, !gate.suspended else { return }
             DiaryStore.shared.add(
                 "推荐流预热：《\(item.title)》提前装载待命"
@@ -1314,26 +1324,30 @@ private struct FeedCellView: View {
         }
     }
 
-    /// 点条目进全屏：以流内当前集/当前进度重新取址组
-    /// 装请求（签名地址新鲜度与详情页点播同口径），会
-    /// 话共用同一个，进度与选集状态无缝接续
+    /// 点条目进全屏：会话共用同一个，进度与选集状态
+    /// 无缝接续。延迟首播（修复轮 26）：旧版先在流内
+    /// 等取址完才推页、点开先卡几秒；现占位先进页，
+    /// 以流内当前集/当前进度重新取址在页内完成（签
+    /// 名地址新鲜度与详情页点播同口径），取不到时播
+    /// 放页出失败页、不再回流内弹「打开失败」
     private func openFullScreen() {
         guard let session else { return }
-        openingFull = true
         engine.pause()
-        Task {
-            defer { openingFull = false }
-            let position = engine.currentTime
-            guard let request = await StationPlaybackFactory.resolveRequest(
+        let position = engine.currentTime
+        let index = session.index
+        fullRequest = PlaybackRequest(
+            url: nil,
+            title: drama.title,
+            startPosition: position,
+            sourceId: provider.manifest.id
+        )
+        pendingFullResolve = {
+            await StationPlaybackFactory.resolveRequest(
                 provider: provider, drama: drama, chapters: chapters,
-                index: session.index, startPosition: position,
+                index: index, startPosition: position,
                 session: session
-            ) else {
-                failed = true
-                return
-            }
-            fullRequest = request
-            showPlayer = true
+            )
         }
+        showPlayer = true
     }
 }

@@ -268,6 +268,26 @@ struct PlaybackSettingsView: View {
                     }
                 }
                 .disabled(!settings.longPressBoostEnabled)
+                // 长按倍速区域（修复轮 26，用户定）：模式
+                // 二选一 + 宽度可调；倍速区外上下滑换集；
+                // 横屏默认无长按倍速（左右亮度/音量、中
+                // 间区域上下滑换集）
+                Picker("长按倍速区域", selection: $settings.boostZone) {
+                    Text("中央区域").tag("center")
+                    Text("两侧中间条").tag("sides")
+                }
+                .disabled(!settings.longPressBoostEnabled)
+                HStack {
+                    Text("区域宽度")
+                    Slider(
+                        value: $settings.boostZoneWidth,
+                        in: 0.2...0.6, step: 0.02
+                    )
+                    Text("\(Int((settings.boostZoneWidth * 100).rounded()))%")
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 38, alignment: .trailing)
+                }
+                .disabled(!settings.longPressBoostEnabled)
                 Picker("默认画面比例", selection: $settings.videoFit) {
                     ForEach(VideoFitMode.allCases, id: \.self) { mode in
                         Text(mode.label).tag(mode.rawValue)

@@ -7,24 +7,36 @@ import UIKit
 /// 显示尺寸降采样，列表滚动时格子复用即重载、整块跳图、
 /// 大图全尺寸解码吃内存与帧率——是滚动不跟手的最大
 /// 单一来源。本加载器：NSCache 内存缓存（按 URL 键）+
-/// 后台队列经 ImageIO 按目标像素降采样解码 + 载入淡入；
-/// 磁盘层仍走 URLSession 默认的 URLCache，与「清理
-/// 缓存」（StorageService.clearCache 一并清本缓存）
-/// 口径对齐。占位与 coverBlur 修饰行为由调用点保持。
+/// 后台队列经 ImageIO 按目标像素降采样解码 + 载入淡入。
+/// 磁盘层（修复轮 26）：自建文件缓存，不看图床的缓存
+/// 头（旧版只靠 URLCache，no-store 的封面重开 App 即
+/// 全量重下，2.0.9 真机历史页整页灰格）；同一 URL 的
+/// 并发请求合并成一次。「清理缓存」连本层一并清。
+/// 占位与 coverBlur 修饰行为由调用点保持。
 final class CoverImageCache {
     static let shared = CoverImageCache()
 
     private let cache = NSCache<NSURL, UIImage>()
+    /// 在途合并表（修复轮 26）：同一 URL 并发只发一
+    /// 次请求——旧版每个格子各拉一遍，整页封面互相
+    /// 抢带宽（2.0.9 真机历史页整页灰格的一环）
+    private let lock = NSLock()
+    private var inFlight: [NSURL: Task<UIImage?, Never>] = [:]
 
     private init() {
         cache.countLimit = 300
         cache.totalCostLimit = 64 << 20
+        // 磁盘层超限清扫（修复轮 26）：启动后后台跑
+        Task.detached(priority: .background) {
+            Self.trimDiskCache()
+        }
     }
 
-    /// 清空内存缓存（「清理缓存」调用；磁盘层 URLCache
-    /// 由 StorageService.clearCache 一并处理）
+    /// 清空缓存（「清理缓存」调用）：内存 + 自建磁盘
+    /// 层一并清
     static func clear() {
         shared.cache.removeAllObjects()
+        try? FileManager.default.removeItem(at: diskDirectory)
     }
 
     func image(for url: URL) -> UIImage? {
@@ -39,18 +51,44 @@ final class CoverImageCache {
         cache.setObject(image, forKey: url as NSURL, cost: cost)
     }
 
-    /// 取图：命中缓存直接返回；未命中走网络 + 降采样，
-    /// 结果回填缓存。预取与视图加载共用同一条路
-    func load(url: URL, maxPixelSize: CGFloat) async -> UIImage? {
+    /// 取图：内存 → 自建磁盘层 → 网络（回填两层）。
+    /// 磁盘层（修复轮 26）：URLSession 的 HTTP 缓存
+    /// 会被图床的 no-store 头绕过，旧版重开 App 即
+    /// 全量重下；自建文件层不看响应头，看过的封面
+    /// 重开秒出。在途请求合并、只发一次
+    func load(
+        url: URL, maxPixelSize: CGFloat,
+        priority: TaskPriority = .userInitiated
+    ) async -> UIImage? {
         if let cached = image(for: url) {
             return cached
         }
-        let loaded = await Task.detached(priority: .utility) {
+        let key = url as NSURL
+        lock.lock()
+        if let existing = inFlight[key] {
+            lock.unlock()
+            return await existing.value
+        }
+        let task = Task.detached(priority: priority) {
             () -> UIImage? in
+            if let data = Self.diskData(for: url) {
+                return Self.downsampledImage(
+                    data: data, maxPixelSize: maxPixelSize
+                )
+            }
             guard let (data, _) = try? await URLSession.shared.data(from: url)
             else { return nil }
-            return Self.downsampledImage(data: data, maxPixelSize: maxPixelSize)
-        }.value
+            Self.storeDiskData(data, for: url)
+            return Self.downsampledImage(
+                data: data, maxPixelSize: maxPixelSize
+            )
+        }
+        inFlight[key] = task
+        lock.unlock()
+        let loaded = await task.value
+        lock.lock()
+        inFlight[key] = nil
+        lock.unlock()
         if let loaded {
             store(loaded, for: url)
         }
@@ -62,8 +100,81 @@ final class CoverImageCache {
     static func prefetch(urls: [URL]) {
         for url in urls where shared.image(for: url) == nil {
             Task.detached(priority: .background) {
-                _ = await shared.load(url: url, maxPixelSize: 512)
+                _ = await shared.load(
+                    url: url, maxPixelSize: 512, priority: .background
+                )
             }
+        }
+    }
+
+    // MARK: - 磁盘层（修复轮 26）
+
+    /// 封面磁盘目录（Caches/cover-cache）：键 = URL
+    /// 的 FNV-1a 64 位哈希 + 长度，同 URL 恒同文件
+    private static var diskDirectory: URL {
+        let base = FileManager.default.urls(
+            for: .cachesDirectory, in: .userDomainMask
+        )[0]
+        return base.appendingPathComponent(
+            "cover-cache", isDirectory: true
+        )
+    }
+
+    private static func diskFileURL(for url: URL) -> URL {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in url.absoluteString.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        let hex = String(hash, radix: 16)
+        let padded = String(repeating: "0", count: max(0, 16 - hex.count)) + hex
+        return diskDirectory.appendingPathComponent(
+            "\(padded)-\(url.absoluteString.count)"
+        )
+    }
+
+    private static func diskData(for url: URL) -> Data? {
+        let file = diskFileURL(for: url)
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        // 命中刷新修改时间，淘汰按最久未用排序
+        try? FileManager.default.setAttributes(
+            [.modificationDate: Date()], ofItemAtPath: file.path
+        )
+        return data
+    }
+
+    private static func storeDiskData(_ data: Data, for url: URL) {
+        try? FileManager.default.createDirectory(
+            at: diskDirectory, withIntermediateDirectories: true
+        )
+        try? data.write(to: diskFileURL(for: url), options: .atomic)
+    }
+
+    /// 磁盘层上限约 200MB：超出时按修改时间删最旧
+    private static func trimDiskCache() {
+        let manager = FileManager.default
+        let keys: [URLResourceKey] = [
+            .fileSizeKey, .contentModificationDateKey,
+        ]
+        guard let files = try? manager.contentsOfDirectory(
+            at: diskDirectory, includingPropertiesForKeys: keys
+        ) else { return }
+        var entries: [(url: URL, size: Int, date: Date)] = []
+        var total = 0
+        for file in files {
+            let values = try? file.resourceValues(forKeys: Set(keys))
+            let size = values?.fileSize ?? 0
+            total += size
+            entries.append(
+                (file, size, values?.contentModificationDate ?? .distantPast)
+            )
+        }
+        let limit = 200 << 20
+        guard total > limit else { return }
+        for entry in entries.sorted(by: { $0.date < $1.date }) {
+            if total <= limit { break }
+            try? manager.removeItem(at: entry.url)
+            total -= entry.size
         }
     }
 

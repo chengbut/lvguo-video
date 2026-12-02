@@ -125,6 +125,13 @@ final class SettingsStore: ObservableObject {
     /// 长按不再触发临时倍速（手势层以此开关守门，
     /// 其他手势不受影响）
     @Published var longPressBoostEnabled: Bool { didSet { save() } }
+    /// 长按倍速区域模式（修复轮 26，用户定）：center
+    /// 中央区域 / sides 两侧中间条，二选一
+    @Published var boostZone: String { didSet { save() } }
+    /// 长按倍速区域宽度占比（修复轮 26）：0.2–0.6；
+    /// 中央模式 = 中央带宽占比，两侧模式 = 每侧条宽
+    /// 占比；横屏中间切集区域同用此宽度
+    @Published var boostZoneWidth: Double { didSet { save() } }
     @Published var videoFit: String { didSet { save() } }
     /// 播放内核偏好（修复轮 18）：auto / system /
     /// software，默认 auto。didSet 除落盘外同步引擎侧
@@ -180,6 +187,10 @@ final class SettingsStore: ObservableObject {
         boostSpeed = storedBoost > 0 ? storedBoost : 2.0
         longPressBoostEnabled = dict["longPressBoostEnabled"] == nil
             ? true : JSON.dictBool(dict["longPressBoostEnabled"])
+        let storedZone = JSON.dictString(dict["boostZone"])
+        boostZone = storedZone == "sides" ? "sides" : "center"
+        let storedZoneWidth = (dict["boostZoneWidth"] as? NSNumber)?.doubleValue ?? 0.34
+        boostZoneWidth = min(max(storedZoneWidth, 0.2), 0.6)
         let storedFit = JSON.dictString(dict["videoFit"])
         videoFit = VideoFitMode(rawValue: storedFit) != nil ? storedFit : VideoFitMode.auto.rawValue
         let storedKernel = JSON.dictString(dict["kernelPreference"])
@@ -216,6 +227,8 @@ final class SettingsStore: ObservableObject {
             "autoPipDefaultV2Applied": autoPipDefaultV2Applied,
             "boostSpeed": boostSpeed,
             "longPressBoostEnabled": longPressBoostEnabled,
+            "boostZone": boostZone,
+            "boostZoneWidth": boostZoneWidth,
             "videoFit": videoFit,
             "kernelPreference": kernelPreference,
         ], to: file)
