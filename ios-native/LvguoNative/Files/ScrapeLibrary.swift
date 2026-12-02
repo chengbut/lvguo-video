@@ -251,13 +251,13 @@ text = text.replacingOccurrences(of: ".", with: " ")
 text = text.replacingOccurrences(of: "_", with: " ")
 var words = text
 .components(separatedBy:.whitespaces)
-.filter {!$0.isEmpty}
+.filter { !$0.isEmpty }
 words = words.filter { word in
 !noiseTokens.contains(word.lowercased())
 }
 // 结尾年份（如 2019）去掉，不当剧名一部分
 if let last = words.last,
-last.count == 4, Int(last)!= nil,
+last.count == 4, Int(last) != nil,
 (1900...2099).contains(Int(last) ?? 0) {
 words.removeLast()
 }
@@ -279,7 +279,7 @@ var groups: [String]
 var range: Range<String.Index>
 
 subscript(index: Int) -> String {
-groups.indices.contains(index)? groups[index]: ""
+groups.indices.contains(index) ? groups[index] : ""
 }
 }
 
