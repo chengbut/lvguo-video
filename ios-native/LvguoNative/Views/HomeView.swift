@@ -10,7 +10,27 @@ struct HomeView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var blurState: CoverBlurState
-    @State private var sourceKind: SourceKind = .station
+    /// 首页跟随的源类（修复轮 29 追加，用户定）：不再
+    /// 是首页本地状态——跟随资源页「设为当前」的统一
+    /// 当前（最后设的那类赢，存在设置里）；首页分段
+    /// 切换也写回同一处，两边始终一致
+    private var sourceKind: SourceKind {
+        settings.homeFollowKind == "file" ? .file : .station
+    }
+
+    private var sourceKindBinding: Binding<SourceKind> {
+        Binding(
+            get: { sourceKind },
+            set: { settings.homeFollowKind = $0 == .file ? "file" : "module" }
+        )
+    }
+
+    /// 首页页头呈现的当前源名字（修复轮 29 追加）
+    private var currentSourceName: String {
+        sourceKind == .station
+            ? (store.currentModule?.name ?? "站源")
+            : (fileStore.currentSource?.name ?? "文件源")
+    }
 
     @State private var categories: [CatalogCategory] = []
     @State private var selectedCategory = ""
@@ -58,7 +78,7 @@ struct HomeView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         VStack(alignment: .leading, spacing: 16) {
                             headerRow
-                            GlassSegmentedControl(selection: $sourceKind)
+                            GlassSegmentedControl(selection: sourceKindBinding)
                             if sourceKind == .station {
                                 stationModeToggle
                             }
@@ -96,6 +116,12 @@ struct HomeView: View {
             // 四个 Tab 根页改 .inline 小标题统一口径
             .toolbar(.hidden, for: .navigationBar)
             .task(id: store.currentSourceId) {
+                // 当前模块的首页展示方式（修复轮 29 追
+                // 加）：资源页该源下方设置定的推荐流/网
+                // 格，切到这个源时按它来；页内切换钮仍
+                // 可临时改
+                stationMode = settings.moduleHomeMode(store.currentSourceId)
+                    == "grid" ? .grid : .feed
                 await reloadFromModule()
             }
         }
@@ -175,7 +201,16 @@ struct HomeView: View {
     /// .clear 容器上、现落 .clear 玻璃圆钮
     private var floatingHeader: some View {
         HStack(spacing: 8) {
-            GlassSegmentedControl(selection: $sourceKind, compact: true)
+            // 当前源名字胶囊（修复轮 29 追加）：首页跟随
+            // 资源页设的当前源，名字就摆在页头；分段切
+            // 换撤出悬浮头（跟随在资源页定，网格/文件
+            // 布局里仍可切），搜索等按钮保留原位
+            Text(currentSourceName)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .glassEffect(.clear.interactive(), in: Capsule())
             Spacer()
             if sourceKind == .station {
                 stationModeToggleInline(compact: true)
@@ -247,6 +282,11 @@ struct HomeView: View {
     /// 头标题纯占高，删后其余控件整体上移
     private var headerRow: some View {
         HStack(spacing: 8) {
+            // 当前源名字（修复轮 29 追加）：跟随资源页
+            // 设的当前源；搜索按钮保留原位（右侧不动）
+            Text(currentSourceName)
+                .font(.headline)
+                .lineLimit(1)
             Spacer()
             if sourceKind == .station {
                 stationHeaderActions(floating: false)
@@ -378,32 +418,30 @@ struct HomeView: View {
             )
             .frame(maxWidth: .infinity)
             .padding(.vertical, 24)
-        } else {
+        } else if let current = fileStore.currentSource {
+            // 首页跟随当前文件源（修复轮 29 追加）：只呈
+            // 这一个源；呈现方式按资源页该源下方的设置
+            // ——片库网格（刮削海报墙）或文件列表（打开
+            // 浏览）。其余源在资源页里
             VStack(alignment: .leading, spacing: 20) {
-                // 当前源的刮削片库（修复轮 27）：资源页
-                // 设为当前 + 选夹刮削后，这里呈海报墙
-                if let current = fileStore.currentSource {
+                if settings.fileHomeMode(current.id) == "grid" {
                     let libShows = library.shows(forSource: current.id)
                     if !libShows.isEmpty {
                         LibrarySectionView(source: current, shows: libShows)
+                    } else {
+                        Text("这个源还没有片库。在文件浏览里选文件夹点「刮削片库」，刮完这里就是海报墙。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                VStack(spacing: 10) {
-                    ForEach(fileStore.sources) { source in
-                        NavigationLink {
-                            FileSourceOpenView(source: source)
-                        } label: {
-                            FileSourceRow(
-                                source: source,
-                                isCurrent: fileStore.currentSource?.id
-                                    == source.id
-                            )
-                            .padding(14)
-                        }
-                        .buttonStyle(.plain)
-                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16))
-                    }
+                NavigationLink {
+                    FileSourceOpenView(source: current)
+                } label: {
+                    FileSourceRow(source: current, isCurrent: true)
+                        .padding(14)
                 }
+                .buttonStyle(.plain)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16))
             }
         }
     }

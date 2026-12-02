@@ -149,6 +149,27 @@ final class SettingsStore: ObservableObject {
     /// 「片库设置」里自填（themoviedb.org 免费申请）；
     /// 空 = 刮削只走 Bangumi。只存本机设置文件，不外传
     @Published var tmdbApiKey: String { didSet { save() } }
+    /// 首页跟随的源类（修复轮 29 追加，用户定）：资源页
+    /// 里不管文件源还是模块源点「设为当前」，最后设的
+    /// 那类赢——首页跟随它呈现。"module" / "file"
+    @Published var homeFollowKind: String { didSet { save() } }
+    /// 每个模块在首页的展示方式（修复轮 29 追加）：
+    /// moduleId → "feed"（推荐流，默认）/ "grid"（网格）；
+    /// 在资源页该源下方的设置里改
+    @Published var moduleHomeModes: [String: String] { didSet { save() } }
+    /// 每个文件源在首页的展示方式（修复轮 29 追加）：
+    /// sourceId → "grid"（片库网格，默认）/ "list"（文件列表）
+    @Published var fileHomeModes: [String: String] { didSet { save() } }
+
+    /// 模块首页展示方式读取（缺省推荐流）
+    func moduleHomeMode(_ id: String) -> String {
+        moduleHomeModes[id] == "grid" ? "grid" : "feed"
+    }
+
+    /// 文件源首页展示方式读取（缺省片库网格）
+    func fileHomeMode(_ id: String) -> String {
+        fileHomeModes[id] == "list" ? "list" : "grid"
+    }
     /// 自动画中画默认开的一次性迁移标记（修复轮 13）：
     /// 随 save() 一起落盘；缺失时把 autoPictureInPicture
     /// 强制置 true 一次并写标记，之后以用户设置为准
@@ -201,6 +222,10 @@ final class SettingsStore: ObservableObject {
         kernelPreference = KernelPreference(rawValue: storedKernel) != nil
             ? storedKernel : KernelPreference.auto.rawValue
         tmdbApiKey = JSON.dictString(dict["tmdbApiKey"])
+        homeFollowKind = JSON.dictString(dict["homeFollowKind"]) == "file"
+            ? "file" : "module"
+        moduleHomeModes = dict["moduleHomeModes"] as? [String: String] ?? [:]
+        fileHomeModes = dict["fileHomeModes"] as? [String: String] ?? [:]
         // 引擎侧镜像在 init 同步一次（didSet 在 init 里
         // 不触发）：引擎读到的偏好与设置页始终一致
         KernelPreferenceStore.sync(
@@ -237,6 +262,9 @@ final class SettingsStore: ObservableObject {
             "videoFit": videoFit,
             "kernelPreference": kernelPreference,
             "tmdbApiKey": tmdbApiKey,
+            "homeFollowKind": homeFollowKind,
+            "moduleHomeModes": moduleHomeModes,
+            "fileHomeModes": fileHomeModes,
         ], to: file)
     }
 }

@@ -10,6 +10,7 @@ struct ResourcesView: View {
     @EnvironmentObject private var store: ModuleStore
     @EnvironmentObject private var fileStore: FileSourceStore
     @EnvironmentObject private var appearance: AppearanceStore
+    @EnvironmentObject private var settings: SettingsStore
     @State private var installURL = ""
     @State private var installing = false
     @State private var message: String?
@@ -61,22 +62,46 @@ struct ResourcesView: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(fileStore.sources) { source in
-                        NavigationLink {
-                            FileSourceOpenView(source: source)
-                        } label: {
-                            FileSourceRow(
-                                source: source,
-                                isCurrent: fileStore.currentSourceId
-                                    == source.id
-                            )
+                        VStack(alignment: .leading, spacing: 8) {
+                            NavigationLink {
+                                FileSourceOpenView(source: source)
+                            } label: {
+                                FileSourceRow(
+                                    source: source,
+                                    isCurrent: fileStore.currentSourceId
+                                        == source.id
+                                )
+                            }
+                            // 源下方设置（修复轮 29 追加，用户
+                            // 定）：这个源在首页怎么呈现
+                            HStack(spacing: 8) {
+                                Text("首页展示")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Picker(
+                                    "首页展示",
+                                    selection: Binding(
+                                        get: { settings.fileHomeMode(source.id) },
+                                        set: { settings.fileHomeModes[source.id] = $0 }
+                                    )
+                                ) {
+                                    Text("片库网格").tag("grid")
+                                    Text("文件列表").tag("list")
+                                }
+                                .pickerStyle(.segmented)
+                                .frame(maxWidth: 200)
+                            }
                         }
                         // 设为当前（修复轮 27）：与模块同款，
-                        // 首页文件模式优先呈现当前源的片库
+                        // 首页文件模式优先呈现当前源的片库；
+                        // 修复轮 29 追加：设为当前同时把首页
+                        // 跟随切到文件源（统一当前，最后设的赢）
                         .swipeActions(edge: .leading) {
                             if fileStore.sources.count > 1,
                                fileStore.currentSourceId != source.id {
                                 Button("设为当前") {
                                     fileStore.setCurrentSource(source.id)
+                                    settings.homeFollowKind = "file"
                                 }
                                 .tint(appearance.themeColor.seed)
                             }
@@ -209,6 +234,9 @@ struct ResourcesView: View {
                 if !isCurrent, module.enabled {
                     Button {
                         store.setCurrent(module.id)
+                        // 首页跟随切到模块源（修复轮 29
+                        // 追加：统一当前，最后设的赢）
+                        settings.homeFollowKind = "module"
                     } label: {
                         Label("设为当前", systemImage: "checkmark.circle")
                     }
@@ -247,6 +275,25 @@ struct ResourcesView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 Spacer()
+            }
+            // 源下方设置（修复轮 29 追加，用户定）：这个
+            // 模块在首页怎么呈现——推荐流还是网格
+            HStack(spacing: 8) {
+                Text("首页展示")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker(
+                    "首页展示",
+                    selection: Binding(
+                        get: { settings.moduleHomeMode(module.id) },
+                        set: { settings.moduleHomeModes[module.id] = $0 }
+                    )
+                ) {
+                    Text("推荐流").tag("feed")
+                    Text("网格").tag("grid")
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 200)
             }
         }
     }
@@ -367,6 +414,7 @@ struct ResourcesView: View {
                 let data = try Data(contentsOf: url)
                 let manifest = try store.installPackage(data: data)
                 store.setCurrent(manifest.id)
+                settings.homeFollowKind = "module"
                 message = "模块「\(manifest.name)」安装成功，已设为当前。"
             } catch {
                 message = "\(error)"
@@ -382,6 +430,7 @@ struct ResourcesView: View {
         do {
             let manifest = try await store.installFromURL(installURL)
             store.setCurrent(manifest.id)
+            settings.homeFollowKind = "module"
             message = "模块「\(manifest.name)」安装成功，已设为当前。"
             installURL = ""
             showAddModule = false
