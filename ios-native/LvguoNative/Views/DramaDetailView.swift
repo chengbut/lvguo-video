@@ -300,7 +300,7 @@ struct DramaDetailView: View {
                             .buttonStyle(.plain)
                             .glassEffect(
                                 selectedGroup == group
-                                    ? .regular.tint(.green.opacity(0.35))
+                                    ? .regular.tint(.white.opacity(0.35))
                                     : .regular,
                                 in: Capsule()
                             )

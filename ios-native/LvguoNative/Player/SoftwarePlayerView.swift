@@ -57,15 +57,34 @@ import UIKit
 /// 一次来查询的时刻——这是「系统确实在评估这只
 /// 控制器」的一手证据；内核已拆除时返回安全缺省
 /// （无限时间轴 + 已暂停），不假造播放状态
+/// 修复轮 21 复核（条目 0(a)）：播放代理自轮 13 起
+/// 就已提供（ContentSource 建源时即传入本代理），
+/// 「缺代理」嫌疑排除；本轮把系统问到的两个关键答
+/// 案（timeRange / isPlaybackPaused）各落首条取证，
+/// 并给 timeRange 加时长兜底——内核答案时长无效/
+/// 为零而总长已知时桥替答，避免系统据此判不可用
 final class SoftwarePiPPlaybackDelegateProxy:
     NSObject, AVPictureInPictureSampleBufferPlaybackDelegate {
     weak var player: KSMEPlayer?
     private var queryLogged = false
+    /// 查询结果落盘去重（修复轮 21）：系统问什么、桥
+    /// 答什么各落首条——2.0.4 日记只证明系统来问过，
+    /// 没留下桥的答案，possible 恒假时无从判断是不是
+    /// 答案本身不合用（如 timeRange 时长为 0/无效，
+    /// 系统会直接判不可用）
+    private var timeRangeLogged = false
+    private var pausedLogged = false
 
     private func noteQueryIfNeeded() {
         guard !queryLogged else { return }
         queryLogged = true
         DiaryStore.shared.add("小窗系统已开始查询回放状态（控制器进入评估）")
+    }
+
+    private static func timeText(_ time: CMTime) -> String {
+        if !time.isValid { return "无效" }
+        if time.isIndefinite { return "无限" }
+        return String(format: "%.1f 秒", time.seconds)
     }
 
     func pictureInPictureController(
@@ -85,8 +104,42 @@ final class SoftwarePiPPlaybackDelegateProxy:
             return CMTimeRange(
                 start: .negativeInfinity, duration: .positiveInfinity)
         }
-        return player.pictureInPictureControllerTimeRangeForPlayback(
-            pictureInPictureController)
+        let forwarded = player
+            .pictureInPictureControllerTimeRangeForPlayback(
+                pictureInPictureController)
+        // 答案兜底（修复轮 21）：内核给的时长无效/为零
+        // 而内核总长已知时，系统会把这只控制器判为不
+        // 可用——桥以总长替答并落盘；时长为无限（直播
+        // 形）或正常正值时原样转发，只落首条答案取证
+        let duration = forwarded.duration
+        let usable = duration.isValid
+            && (duration.isIndefinite || duration.seconds > 0)
+        if !usable, player.duration > 0 {
+            if !timeRangeLogged {
+                timeRangeLogged = true
+                DiaryStore.shared.add(
+                    "小窗回放查询：内核 timeRange 时长"
+                        + "\(Self.timeText(duration)) 不可用，"
+                        + "桥以总长 \(Int(player.duration)) 秒替答"
+                )
+            }
+            return CMTimeRange(
+                start: .zero,
+                duration: CMTime(
+                    seconds: player.duration,
+                    preferredTimescale: 600
+                )
+            )
+        }
+        if !timeRangeLogged {
+            timeRangeLogged = true
+            DiaryStore.shared.add(
+                "小窗回放查询：timeRange 起点"
+                    + "\(Self.timeText(forwarded.start)) 时长"
+                    + "\(Self.timeText(duration))（内核原样）"
+            )
+        }
+        return forwarded
     }
 
     func pictureInPictureControllerIsPlaybackPaused(
@@ -94,8 +147,15 @@ final class SoftwarePiPPlaybackDelegateProxy:
     ) -> Bool {
         noteQueryIfNeeded()
         guard let player else { return true }
-        return player.pictureInPictureControllerIsPlaybackPaused(
+        let paused = player.pictureInPictureControllerIsPlaybackPaused(
             pictureInPictureController)
+        if !pausedLogged {
+            pausedLogged = true
+            DiaryStore.shared.add(
+                "小窗回放查询：isPlaybackPaused → \(paused)"
+            )
+        }
+        return paused
     }
 
     func pictureInPictureController(
@@ -319,11 +379,30 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         } else {
             boundText = "控制器 未建"
         }
+        // 图层树取证（修复轮 21，条目 0(b)）：2.0.4 日记
+        // 里层身份/状态/帧都对，唯独没记层在不在窗口图
+        // 层树、bounds 多大——采样层若未入树或尺寸为零，
+        // 系统对 possible 的评估同样终生不翻真。父链记
+        // superlayer 向上四级类名，无父层直记「未入树」
+        var superChain: [String] = []
+        var superNode = source.layer.superlayer
+        while let current = superNode, superChain.count < 4 {
+            superChain.append(String(describing: type(of: current)))
+            superNode = current.superlayer
+        }
+        let chainText = superChain.isEmpty
+            ? "未入树"
+            : superChain.joined(separator: " ← ")
+        let layerBounds = source.layer.bounds
+        let treeText = "层框"
+            + " \(Int(layerBounds.width))×\(Int(layerBounds.height))"
+            + " · 父链 \(chainText)"
+            + " · 宿主入窗 \(metalView?.window != nil)"
         let line = "层 \(layerID) · 状态 \(source.layer.status.rawValue)"
             + " · readyForDisplay \(source.layer.isReadyForDisplay)"
             + " · 格式 \(Self.formatToken(of: source) ?? "无")"
             + " · possible \(isPossible) · \(frameState)"
-            + " · \(boundText)"
+            + " · \(boundText) · \(treeText)"
         guard line != lastHealthLine else { return }
         lastHealthLine = line
         DiaryStore.shared.add("软件内核小窗采样层：\(line)")
@@ -464,8 +543,16 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     private func startNow(manual: Bool) {
         guard let controller else { return }
         lastStartManual = manual
+        // 请求时刻音频会话复核（修复轮 21，条目 0(c)）：
+        // category 不是 .playback 时系统同样不给
+        // possible——此前只查过系统内核链，这里在每次
+        // 启动请求落一行软件链的实测值
+        let audioSession = AVAudioSession.sharedInstance()
         DiaryStore.shared.add(
-            "软件内核小窗启动请求（manual=\(manual) possible=\(isPossible)）")
+            "软件内核小窗启动请求（manual=\(manual) possible=\(isPossible)）"
+                + " 音频会话 category=\(audioSession.category.rawValue)"
+                + " mode=\(audioSession.mode.rawValue)"
+        )
         controller.startPictureInPicture()
         startWatchdog?.cancel()
         // 看门狗 2.5 秒（修复轮 16，与系统内核桥对齐）：
@@ -860,8 +947,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 if let view = self.layer?.player.view {
                     self.container?.host(view)
                 }
-                // 小窗控制器只在图层入窗后自建（修复轮 13）：
-                // 入窗这一刻正是源就绪的时刻，立即核对一次
+                // 采样层入树/尺寸先复核（修复轮 21，条目
+                // 0(b)），再催桥核对小窗源（修复轮 13：入
+                // 窗这一刻正是源就绪的时刻，立即核对一次）
+                self.syncPiPLayerLayout()
                 self.pipBridge?.refreshController()
                 if !self.windowAttachLogged {
                     self.windowAttachLogged = true
@@ -928,6 +1017,36 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 状态/进度回调里的 refreshController 驱动
         private func attachPiPController() {
             pipBridge?.refreshController()
+        }
+
+        /// 采样层入树/尺寸复核（修复轮 21，条目 0(b)）：
+        /// 小窗的内容源层若不在窗口图层树里、或 bounds
+        /// 为零，系统对 possible 的评估终生不翻真——而
+        /// 层状态 rendering 只证明渲染器在吃帧，不证明
+        /// 层挂在树上。入窗与每次状态回调时核对：层没
+        /// 父层就挂到渲染视图的图层上（同帧同源，挂上
+        /// 后它显示的正是内核在喂的画面），尺寸与宿主
+        /// bounds 不一致就同步。已入树时只同步尺寸，
+        /// 不动内核既有布局；每次真动手都落日记取证
+        private func syncPiPLayerLayout() {
+            guard let mePlayer = layer?.player as? KSMEPlayer,
+                  let displayLayer = mePlayer.videoOutput?.displayLayer,
+                  let hostView = layer?.player.view
+            else { return }
+            if displayLayer.superlayer == nil {
+                hostView.layer.addSublayer(displayLayer)
+                DiaryStore.shared.add(
+                    "软件内核小窗：采样层原本不在图层树，"
+                        + "已挂到渲染视图图层（宿主"
+                        + " \(Int(hostView.bounds.width))"
+                        + "×\(Int(hostView.bounds.height))）"
+                )
+            }
+            let hostBounds = hostView.bounds
+            if hostBounds.width > 0, hostBounds.height > 0,
+               displayLayer.frame != hostBounds {
+                displayLayer.frame = hostBounds
+            }
         }
 
         func update(request: PlaybackRequest, fit: VideoFitMode) {
@@ -1012,6 +1131,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             // 拆除/延迟拆除后断开回写通道（修复轮 15）
             guard !tornDown, !deferredTeardown else { return }
             container?.host(layer.player.view)
+            // 采样层入树/尺寸复核（修复轮 21，条目 0(b)）：
+            // 赶在桥核对小窗源之前，层若刚被内核换建、
+            // 还没入树/没尺寸，先在这里补齐
+            syncPiPLayerLayout()
             // 小窗源核对（修复轮 12 设立、轮 13 改自建）：
             // 内核换 displayLayer 时桥按新图层重建自家
             // 控制器，每次状态回调都核对一次；自动启动

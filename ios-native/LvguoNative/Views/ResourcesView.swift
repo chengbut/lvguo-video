@@ -166,7 +166,7 @@ struct ResourcesView: View {
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .glassEffect(.regular.tint(.green.opacity(0.4)), in: Capsule())
+                                .glassEffect(.regular.tint(.white.opacity(0.35)), in: Capsule())
                         }
                     }
                     Text("\(module.id) · v\(module.manifest?.version ?? "-")")

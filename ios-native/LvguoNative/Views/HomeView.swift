@@ -98,28 +98,33 @@ struct HomeView: View {
     }
 
     /// 流/网格切换（修复轮 17）：小号玻璃胶囊，选中
-    /// 态与分类 chip 同口径（绿 tint）。修复轮 19 起
-    /// 本体抽出供悬浮页头容器内联用（无前置 Spacer 版）
+    /// 态与分类 chip 同口径（修复轮 21 起中性白 tint，
+    /// 见条目 3）。修复轮 19 起本体抽出供悬浮页头内
+    /// 联用（无前置 Spacer 版）；compact 供悬浮页头
+    /// 单行布局收紧横向内边距（修复轮 21，条目 2）
     private var stationModeToggle: some View {
         HStack {
             Spacer()
-            stationModeToggleInline
+            stationModeToggleInline()
         }
     }
 
-    private var stationModeToggleInline: some View {
+    private func stationModeToggleInline(compact: Bool = false) -> some View {
         HStack(spacing: 6) {
             stationModeButton(
-                .feed, title: "推荐流", icon: "play.rectangle.on.rectangle"
+                .feed, title: "推荐流",
+                icon: "play.rectangle.on.rectangle", compact: compact
             )
             stationModeButton(
-                .grid, title: "网格", icon: "square.grid.2x2"
+                .grid, title: "网格",
+                icon: "square.grid.2x2", compact: compact
             )
         }
     }
 
     private func stationModeButton(
-        _ mode: StationViewMode, title: String, icon: String
+        _ mode: StationViewMode, title: String, icon: String,
+        compact: Bool = false
     ) -> some View {
         Button {
             stationMode = mode
@@ -131,61 +136,50 @@ struct HomeView: View {
             .font(.caption.weight(
                 stationMode == mode ? .semibold : .regular
             ))
-            .padding(.horizontal, 10)
+            .padding(.horizontal, compact ? 8 : 10)
             .padding(.vertical, 5)
         }
         .buttonStyle(.plain)
         .glassEffect(
             stationMode == mode
-                ? .regular.tint(.green.opacity(0.35))
+                ? .regular.tint(.white.opacity(0.35))
                 : .regular,
             in: Capsule()
         )
     }
 
     /// 悬浮页头（修复轮 18 首版为散落的胶囊组；修复
-    /// 轮 19 收成一个容器）：推荐流模式下叠在画面顶
-    /// 部的一整块玻璃容器——第一行「首页」标题 + 眼睛
-    /// /搜索，第二行站源/文件源分段 + 推荐流/网格并
-    /// 排。全组统一贴顶部安全区下方、左右边距 16 与
-    /// 页面内容对齐，不占布局高度。旧版三件套各带各
-    /// 的玻璃、各占一行还左右不一（模式切换靠 Spacer
-    /// 顶到右侧单独一行），在全屏画面上散落三个高度、
-    /// 压住人物额头（2.0.2 真机图 B），本轮合并
+    /// 轮 19 收成一个容器；修复轮 21 再拆开，条目 1/2）：
+    /// 2.0.4 真机反馈——整块容器还是太大、压人物额头，
+    /// 用户定：删掉「首页」标题行，其余上移，并拆成
+    /// 一个个独立小胶囊（分段一个、推荐流一个、网格
+    /// 一个、搜索一个），不要一整块玻璃容器。现为单
+    /// 行：分段（compact 收紧内边距）+ 模式切换 + 眼睛
+    /// /搜索，各自带玻璃、互不相连；轮 20 测得单行放
+    /// 不下是旧尺寸（分段横向内边距 18、切换钮 10），
+    /// compact 后总宽收进屏宽。各胶囊透明度保持各自
+    /// 原观感：分段/切换钮原本就是 .regular 胶囊贴在
+    /// 容器上、沿用 .regular；眼睛/搜索原本直接落在
+    /// .clear 容器上、现落 .clear 玻璃圆钮
     private var floatingHeader: some View {
-        // 改小改透（修复轮 20，条目 4）：2.0.3 真机图 1
-        // 里容器整块盖住人物脸——行间距 8→6、纵向内边距
-        // 10→6、悬浮按钮 36→32（见 stationHeaderActions），
-        // 容器玻璃由 .regular 换 .clear（专为压媒体设计
-        // 的高透变体），内部分段/切换钮保留各自玻璃保
-        // 证可读。单行放不下（分段 + 切换 + 搜索实测超
-        // 屏宽），两行保留但总高压缩约 14pt
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text("首页")
-                    .font(.headline.weight(.bold))
-                Spacer()
-                if sourceKind == .station {
-                    stationHeaderActions(floating: true)
-                }
-            }
-            HStack(spacing: 10) {
-                GlassSegmentedControl(selection: $sourceKind)
-                Spacer()
-                stationModeToggleInline
+        HStack(spacing: 8) {
+            GlassSegmentedControl(selection: $sourceKind, compact: true)
+            Spacer()
+            if sourceKind == .station {
+                stationModeToggleInline(compact: true)
+                stationHeaderActions(floating: true)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .glassEffect(.clear, in: RoundedRectangle(cornerRadius: 24))
         .padding(.horizontal, 16)
         .padding(.top, 4)
     }
 
     /// 站源侧页头按钮（封面模糊眼睛 + 搜索）：悬浮
-    /// 容器与流内页头共用。floating 决定外观——悬浮
-    /// 时按钮不再各自带玻璃圆底（容器已是玻璃，图标
-    /// 直接落容器上，36×36 命中框）；流内保持原玻璃圆钮
+    /// 页头与流内页头共用。floating 决定外观——修复
+    /// 轮 21 前悬浮时图标直接落整块容器玻璃上，容器
+    /// 拆掉后各钮自带玻璃圆底：悬浮用 .clear（它们原
+    /// 本就落在 .clear 容器上，透明度保持），36×36；
+    /// 流内保持原 .regular 玻璃圆钮 38×38
     private func stationHeaderActions(floating: Bool) -> some View {
         HStack(spacing: 8) {
             // 封面模糊眼睛按钮（外观设置开启「封面模糊
@@ -197,8 +191,9 @@ struct HomeView: View {
                     if floating {
                         Image(systemName: blurState.mode == "off"
                             ? "eye.slash" : "eye")
-                            .frame(width: 32, height: 32)
-                            .contentShape(Rectangle())
+                            .frame(width: 36, height: 36)
+                            .glassEffect(.clear.interactive(), in: Circle())
+                            .contentShape(Circle())
                     } else {
                         Image(systemName: blurState.mode == "off"
                             ? "eye.slash" : "eye")
@@ -213,8 +208,9 @@ struct HomeView: View {
             } label: {
                 if floating {
                     Image(systemName: "magnifyingglass")
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
+                        .frame(width: 36, height: 36)
+                        .glassEffect(.clear.interactive(), in: Circle())
+                        .contentShape(Circle())
                 } else {
                     Image(systemName: "magnifyingglass")
                         .frame(width: 38, height: 38)
@@ -231,13 +227,14 @@ struct HomeView: View {
         }
     }
 
-    /// 自定义页头（流内版，网格/文件源模式）：标题与
-    /// 站源侧按钮一行放完。悬浮版已由 floatingHeader
-    /// 独立承载（修复轮 19），不再走这里
+    /// 自定义页头（流内版，网格/文件源模式）：只剩
+    /// 站源侧按钮一行（搜索/眼睛靠右）。悬浮版已由
+    /// floatingHeader 独立承载（修复轮 19），不再走
+    /// 这里。「首页」标题行删除（修复轮 21，条目 1）：
+    /// 与悬浮页头同口径——底部 Tab 已标「首页」，页
+    /// 头标题纯占高，删后其余控件整体上移
     private var headerRow: some View {
         HStack(spacing: 8) {
-            Text("首页")
-                .font(.title2.weight(.bold))
             Spacer()
             if sourceKind == .station {
                 stationHeaderActions(floating: false)
@@ -278,7 +275,7 @@ struct HomeView: View {
                             .buttonStyle(.plain)
                             .glassEffect(
                                 selectedCategory == category.id
-                                    ? .regular.tint(.green.opacity(0.35))
+                                    ? .regular.tint(.white.opacity(0.35))
                                     : .regular,
                                 in: Capsule()
                             )

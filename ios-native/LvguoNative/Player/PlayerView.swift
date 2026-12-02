@@ -1664,7 +1664,7 @@ struct PlayerPage: View {
                             .font(.system(size: 34))
                             .foregroundStyle(.white)
                             .frame(width: 72, height: 72)
-                            .glassEffect(.regular, in: Circle())
+                            .glassEffect(.clear, in: Circle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -1682,7 +1682,7 @@ struct PlayerPage: View {
                                 .font(.system(size: 28))
                                 .foregroundStyle(.white)
                                 .frame(width: 68, height: 68)
-                                .glassEffect(.regular, in: Circle())
+                                .glassEffect(.clear, in: Circle())
                         }
                         .buttonStyle(.plain)
                         .padding(.trailing, 20)
@@ -1746,7 +1746,7 @@ struct PlayerPage: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .glassEffect(.regular, in: Capsule())
+                    .glassEffect(.clear, in: Capsule())
                 } else if let episodeHint {
                     badgeCapsule(episodeHint)
                 }
@@ -1768,7 +1768,7 @@ struct PlayerPage: View {
             .foregroundStyle(.white)
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .glassEffect(.regular, in: Capsule())
+            .glassEffect(.clear, in: Capsule())
     }
 
     // MARK: 顶部栏与底部控件
@@ -1786,6 +1786,9 @@ struct PlayerPage: View {
     /// 「第 X 集」小字行），不再有第二条分离的宽条；
     /// 横屏工具栏同样收进一个胶囊。栏体布局尺寸钉死
     /// 窗口（见 windowSize），不吃协商尺寸。
+    /// 修复轮 21（条目 4）：顶/底栏胶囊、锁钮、暂停钮、
+    /// 徽章的玻璃由 .regular 改 .clear，与首页悬浮页头
+    /// 同透明度（2.0.4 真机反馈播放页控件偏实偏灰）。
     private var chrome: some View {
         GeometryReader { proxy in
             // 注意：本 GeometryReader 自带 ignoresSafeArea，
@@ -1942,7 +1945,7 @@ struct PlayerPage: View {
             .padding(.leading, 2)
             .padding(.trailing, 12)
             .frame(height: 44)
-            .glassEffect(.regular, in: Capsule())
+            .glassEffect(.clear, in: Capsule())
 
             Spacer()
 
@@ -1991,7 +1994,7 @@ struct PlayerPage: View {
             }
             .padding(.trailing, 2)
             .frame(height: 44)
-            .glassEffect(.regular, in: Capsule())
+            .glassEffect(.clear, in: Capsule())
         }
         .padding(.horizontal, 12)
         .foregroundStyle(.white)
@@ -2020,7 +2023,7 @@ struct PlayerPage: View {
         // 不再由内容（工具栏实际排布）决定宽窄，横屏下
         // 明确贴底安全区、左右与顶栏对齐，不悬空不缩水
         .frame(maxWidth: .infinity)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24))
+        .glassEffect(.clear, in: RoundedRectangle(cornerRadius: 24))
         .padding(.horizontal, 12)
     }
 
@@ -2064,7 +2067,7 @@ struct PlayerPage: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24))
+        .glassEffect(.clear, in: RoundedRectangle(cornerRadius: 24))
         .padding(.horizontal, 12)
         .foregroundStyle(.white)
         .buttonStyle(.plain)
@@ -2357,8 +2360,12 @@ struct PlayerPage: View {
             Image(systemName: locked ? "lock.fill" : "lock.open")
                 .font(.headline)
                 .padding(10)
+                // 透明度看齐首页（修复轮 21，条目 4）：
+                // 旧版 .glass 按钮样式是 .regular 量级，
+                // 与顶/底栏同批改 .clear 玻璃圆底
+                .glassEffect(.clear.interactive(), in: Circle())
         }
-        .buttonStyle(.glass)
+        .buttonStyle(.plain)
     }
 
     // MARK: 定时停止 / 截图
@@ -2698,7 +2705,7 @@ struct EpisodeGridSheet: View {
                         .buttonStyle(.plain)
                         .glassEffect(
                             index == current
-                                ? .regular.tint(.green.opacity(0.35))
+                                ? .regular.tint(.white.opacity(0.35))
                                 : .regular,
                             in: RoundedRectangle(cornerRadius: 12)
                         )

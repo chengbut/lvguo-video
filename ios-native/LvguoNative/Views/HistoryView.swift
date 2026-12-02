@@ -219,7 +219,7 @@ struct HistoryView: View {
         }
         .buttonStyle(.plain)
         .glassEffect(
-            selected ? .regular.tint(.green.opacity(0.35)) : .regular,
+            selected ? .regular.tint(.white.opacity(0.35)) : .regular,
             in: Capsule()
         )
     }
@@ -508,8 +508,8 @@ private struct HistoryPosterCell: View {
                 .padding(.vertical, 2)
                 // 来源标签改原生玻璃（修复轮 15，G3）：与
                 // 首页分类 chip 同口径，不再纯色填充模拟
-                .glassEffect(.regular.tint(.green.opacity(0.35)), in: Capsule())
-                .foregroundStyle(.green)
+                .glassEffect(.regular.tint(.white.opacity(0.35)), in: Capsule())
+                .foregroundStyle(.primary)
                 .lineLimit(1)
         }
     }
