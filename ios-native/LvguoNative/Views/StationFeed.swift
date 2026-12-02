@@ -174,7 +174,10 @@ enum StationPlaybackFactory {
             quality: plan.quality,
             sourceId: provider.manifest.id,
             expectedDuration: Double(plan.durationMs) / 1000,
-            decryptionKeyHex: plan.decryptionKeyHex
+            decryptionKeyHex: plan.decryptionKeyHex,
+            // 本工厂只供推荐流（详情页有自己的组装）：
+            // 请求一律带馈流标记，缓冲定参按标记分流
+            isFeedContext: true
         )
     }
 
@@ -341,6 +344,140 @@ final class FeedDetailCache {
     }
 }
 
+// MARK: - 推荐流已看记录（修复轮 23）
+
+/// 推荐流已看记录：条目成为当前条即记一笔、落盘
+/// 保留最近 300 条。冷启动排序时未看的优先（见
+/// StationFeedView.freshOrder）——用户定的口径是
+/// 「每次打开先推没看过的，看完一轮再循环」
+enum FeedSeenStore {
+    private static let cap = 300
+    private static var cachedIDs: [String]?
+
+    private static var fileURL: URL {
+        AppData.directory.appendingPathComponent("feed-seen.json")
+    }
+
+    static func seenIDs() -> Set<String> { Set(loadIDs()) }
+
+    static func markSeen(_ id: String) {
+        var ids = loadIDs()
+        ids.removeAll { $0 == id }
+        ids.append(id)
+        if ids.count > cap {
+            ids.removeFirst(ids.count - cap)
+        }
+        cachedIDs = ids
+        AppData.writeJSON(["ids": ids], to: fileURL)
+    }
+
+    private static func loadIDs() -> [String] {
+        if let cached = cachedIDs { return cached }
+        let dict = AppData.readJSONDictionary(fileURL)
+        let ids = (dict?["ids"] as? [Any] ?? []).compactMap {
+            $0 as? String
+        }
+        cachedIDs = ids
+        return ids
+    }
+}
+
+// MARK: - 推荐流预解析缓存（修复轮 23）
+
+/// 推荐流预解析缓存：下一条（与冷启动首条）在用户
+/// 看当前条时提前把媒体地址也解析好——旧版只预取
+/// 详情，切换时仍要整段等 resolveMedia，是「切换
+/// 慢」的主段。命中条件：集号与激活时算出的一致、
+/// 且解析时间在 5 分钟内（签名地址时效未知，超时
+/// 不复用、宁可重新解析）；在途任务可被激活直接
+/// await，同一条任务不重复取址
+final class FeedResolveCache {
+    private struct Entry {
+        var request: PlaybackRequest
+        var index: Int
+        var createdAt: Date
+    }
+
+    private var storage: [String: Entry] = [:]
+    private var inFlight: [String: Task<PlaybackRequest?, Never>] = [:]
+
+    private static let freshness: TimeInterval = 300
+
+    func prefetch(
+        item: DramaItem, provider: ModuleProvider,
+        detailCache: FeedDetailCache, entry: StationHistoryEntry?
+    ) {
+        let id = item.id
+        guard storage[id] == nil, inFlight[id] == nil else { return }
+        let task = Task { [weak self] () -> PlaybackRequest? in
+            // 先让出一拍：保证 inFlight 登记先于任务体
+            // 推进（任务若在登记前跑完，自清会落空）
+            await Task.yield()
+            guard let self else { return nil }
+            let resolved = await self.resolve(
+                item: item, provider: provider,
+                detailCache: detailCache, entry: entry
+            )
+            self.inFlight[id] = nil
+            if let resolved {
+                self.storage[id] = Entry(
+                    request: resolved.request,
+                    index: resolved.index,
+                    createdAt: Date()
+                )
+                DiaryStore.shared.add(
+                    "推荐流预解析完成：《\(item.title)》"
+                        + "第 \(resolved.index + 1) 集地址已缓存"
+                )
+            }
+            return resolved?.request
+        }
+        inFlight[id] = task
+    }
+
+    /// 激活取缓存：新鲜且集号一致才给
+    func take(item: DramaItem, index: Int) -> PlaybackRequest? {
+        guard let entry = storage[item.id],
+              entry.index == index,
+              Date().timeIntervalSince(entry.createdAt) < Self.freshness
+        else { return nil }
+        return entry.request
+    }
+
+    /// 等在途预解析落地（没有在途任务立即返回）：
+    /// 任务落地前已把结果写进 storage，调用方随后
+    /// 用 take 取用（集号/新鲜度在那里统一把关）
+    func awaitInFlight(id: String) async {
+        guard let task = inFlight[id] else { return }
+        _ = await task.value
+    }
+
+    private func resolve(
+        item: DramaItem, provider: ModuleProvider,
+        detailCache: FeedDetailCache, entry: StationHistoryEntry?
+    ) async -> (request: PlaybackRequest, index: Int)? {
+        guard let detail = await detailCache.detail(
+            for: item, provider: provider
+        ), !detail.chapters.isEmpty else { return nil }
+        let index = StationPlaybackFactory.resumeIndex(
+            chapters: detail.chapters, entry: entry
+        )
+        let start = StationPlaybackFactory.resumeStart(
+            chapters: detail.chapters, index: index, entry: entry
+        )
+        // 取址的错误出口只需要一个会话壳承接
+        // lastError；预解析失败静默（激活时会自己再
+        // 解析并按重试流程报错）
+        let scratch = PlaybackSession()
+        guard let request = await StationPlaybackFactory.resolveRequest(
+            provider: provider, drama: detail.drama,
+            chapters: detail.chapters, index: index,
+            startPosition: start, session: scratch
+        ) else { return nil }
+        return (request, index)
+    }
+}
+
 // MARK: - 红果式竖滑推荐流（修复轮 17）
 
 /// 推荐流播放挂起闸门（修复轮 18）：离开推荐流的
@@ -360,7 +497,8 @@ final class FeedPlaybackGate: ObservableObject {
 /// 滚近尾部时按页续拉。播放面与全屏页同一套表面
 /// 视图（PlayerLayerView / SoftwarePlayerSurface）+
 /// 同一个 PlaybackEngine 类，内核路由/CENC/带头处理
-/// 全走现成逻辑；只解析当前条，下一条只预取详情
+/// 全走现成逻辑；当前条解析播放，下一条预取详情 +
+/// 预解析媒体地址（修复轮 23）
 struct StationFeedView: View {
     let provider: ModuleProvider
     let categoryId: String
@@ -372,6 +510,7 @@ struct StationFeedView: View {
     var navSuspended: Bool = false
 
     @EnvironmentObject private var tabSelection: TabSelectionStore
+    @EnvironmentObject private var historyStore: HistoryStore
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var items: [DramaItem] = []
@@ -380,6 +519,7 @@ struct StationFeedView: View {
     @State private var loadingMore = false
     @State private var activeId: String?
     @State private var detailCache = FeedDetailCache()
+    @State private var resolveCache = FeedResolveCache()
     @StateObject private var gate = FeedPlaybackGate()
 
     var body: some View {
@@ -398,6 +538,7 @@ struct StationFeedView: View {
                             provider: provider,
                             isActive: item.id == activeId,
                             detailCache: detailCache,
+                            resolveCache: resolveCache,
                             gate: gate,
                             cellSize: proxy.size
                         )
@@ -418,10 +559,29 @@ struct StationFeedView: View {
         .onAppear {
             if items.isEmpty {
                 var seen = Set<String>()
-                items = initialItems.filter { seen.insert($0.id).inserted }
+                let deduped = initialItems.filter {
+                    seen.insert($0.id).inserted
+                }
+                // 冷启动新鲜序（修复轮 23）：未看打乱在
+                // 前、已看打乱在后——每次打开先推没看
+                // 过的，看完一轮再循环已看的
+                items = Self.freshOrder(deduped)
                 page = initialPage
                 hasMore = initialHasMore
                 activeId = items.first?.id
+                if let first = items.first {
+                    FeedSeenStore.markSeen(first.id)
+                    // 首条提前预解析（修复轮 23）：馈流
+                    // 一出现就开始取址，首条激活时多半
+                    // 已落地或在途可等，省掉冷启动串行
+                    // 等待（治「首个视频出画慢」）
+                    resolveCache.prefetch(
+                        item: first, provider: provider,
+                        detailCache: detailCache,
+                        entry: historyStore.entry(
+                            forDramaId: first.id)
+                    )
+                }
                 prefetchNextAndMaybeLoadMore()
             }
             updateGate()
@@ -429,7 +589,8 @@ struct StationFeedView: View {
         .onDisappear {
             gate.suspended = true
         }
-        .onChange(of: activeId) { _, _ in
+        .onChange(of: activeId) { _, newId in
+            if let newId { FeedSeenStore.markSeen(newId) }
             prefetchNextAndMaybeLoadMore()
         }
         .onChange(of: scenePhase) { _, _ in updateGate() }
@@ -452,12 +613,39 @@ struct StationFeedView: View {
         return items.firstIndex { $0.id == activeId }
     }
 
-    /// 滑到新条目时：预取下一条详情（不解析媒体）；
-    /// 接近尾部（距尾 3 条）时续拉下一页并去重追加
+    /// 冷启动新鲜序（修复轮 23）：未看过的打乱在前、
+    /// 已看过的打乱在后——先推没看过的，看完一轮再
+    /// 循环已看的；两组各自随机，每次打开顺序不同。
+    /// 网格模式不走本视图，仍是模块原序
+    private static func freshOrder(
+        _ source: [DramaItem]
+    ) -> [DramaItem] {
+        let seen = FeedSeenStore.seenIDs()
+        let unseen = source.filter { !seen.contains($0.id) }.shuffled()
+        let watched = source.filter { seen.contains($0.id) }.shuffled()
+        if !watched.isEmpty {
+            DiaryStore.shared.add(
+                "推荐流冷启动排序：共 \(source.count) 条，"
+                    + "未看 \(unseen.count) 条优先"
+                    + "（已看记录 \(seen.count) 条）"
+            )
+        }
+        return unseen + watched
+    }
+
+    /// 滑到新条目时：预取下一条详情 + 预解析下一条
+    /// 媒体地址（修复轮 23，旧版只预取详情）；接近
+    /// 尾部（距尾 3 条）时续拉下一页并去重追加
     private func prefetchNextAndMaybeLoadMore() {
         guard let index = activeIndex else { return }
         if items.indices.contains(index + 1) {
-            detailCache.prefetch(items[index + 1], provider: provider)
+            let next = items[index + 1]
+            detailCache.prefetch(next, provider: provider)
+            resolveCache.prefetch(
+                item: next, provider: provider,
+                detailCache: detailCache,
+                entry: historyStore.entry(forDramaId: next.id)
+            )
         }
         if hasMore, !loadingMore, index >= items.count - 3 {
             loadingMore = true
@@ -491,6 +679,7 @@ private struct FeedCellView: View {
     let provider: ModuleProvider
     let isActive: Bool
     let detailCache: FeedDetailCache
+    let resolveCache: FeedResolveCache
     @ObservedObject var gate: FeedPlaybackGate
     /// 条目实测尺寸（修复轮 20）：由外层 GeometryReader
     /// 传入，条目内封面 / 双内核表面 / 信息层一律按它
@@ -528,12 +717,14 @@ private struct FeedCellView: View {
     init(
         item: DramaItem, provider: ModuleProvider,
         isActive: Bool, detailCache: FeedDetailCache,
+        resolveCache: FeedResolveCache,
         gate: FeedPlaybackGate, cellSize: CGSize
     ) {
         self.item = item
         self.provider = provider
         self.isActive = isActive
         self.detailCache = detailCache
+        self.resolveCache = resolveCache
         _gate = ObservedObject(wrappedValue: gate)
         self.cellSize = cellSize
         _drama = State(initialValue: item)
@@ -608,6 +799,21 @@ private struct FeedCellView: View {
                     )
                     .frame(width: cellSize.width, height: cellSize.height)
                 }
+            }
+            // 出画前封面占位（修复轮 23）：播放表面在首
+            // 帧前是纯黑，引擎未就绪（phase != .ready）
+            // 期间把同一张封面盖在表面之上，出画后撤
+            // 掉——切换/首开不再先闪一段黑屏。失败态也
+            // 保持封面（phase == .failed 不等于 ready）
+            if started, engine.phase != .ready,
+               !item.coverURL.isEmpty {
+                CoverImageView(
+                    url: URL(string: item.coverURL), maxPixelSize: 720
+                )
+                .frame(width: cellSize.width, height: cellSize.height)
+                .clipped()
+                .coverBlur(source: provider.manifest.id, explore: true)
+                .allowsHitTesting(false)
             }
             // 底部信息层（不吃手势，点按整条进全屏）；
             // 渐变罩高度随信息区上移加高（修复轮 19），
@@ -800,11 +1006,20 @@ private struct FeedCellView: View {
         if started {
             // 已有激活在途：它会把流程走完，不叠第二份
             if activating { return }
-            if engine.phase == .idle {
+            if engine.phase == .idle || engine.phase == .failed {
+                // 引擎已关停过、或上次装载落进失败态：
+                // 只 play() 是空转，整段重新激活（修复
+                // 轮 23：旧版对 .failed 只跳过 play 就
+                // 返回，条目永远停在失败画面没人重试）
+                if engine.phase == .failed {
+                    DiaryStore.shared.add(
+                        "推荐流：《\(item.title)》引擎处于失败态，整段重新激活"
+                    )
+                }
                 started = false
             } else {
                 syncFromHistory()
-                if engine.phase != .failed { engine.play() }
+                engine.play()
                 return
             }
         }
@@ -821,20 +1036,74 @@ private struct FeedCellView: View {
                 activating = false
             }
         }
-        DiaryStore.shared.add("推荐流激活开始：《\(item.title)》拉详情")
         PlaybackEngine.configureAudioSession()
+        // 首开自动重试（修复轮 23）：首开失败多是 CDN
+        // 节点运气（403 按集独立，新开一集重新抽一次
+        // 节点）——退避 1/2/4 秒、共 4 次尝试，每次都
+        // 重新走详情/取址换运气；用尽才置 failed 亮
+        // 「打开失败」UI，不让用户手点。滑走（代次变
+        // 化）即停，不给已离开的条目续命
+        let maxAttempts = 4
+        let backoffs: [UInt64] = [
+            1_000_000_000, 2_000_000_000, 4_000_000_000
+        ]
+        for attempt in 1...maxAttempts {
+            if attempt > 1 {
+                try? await Task.sleep(
+                    nanoseconds: backoffs[attempt - 2]
+                )
+                guard generation == activationGeneration
+                else { return }
+                DiaryStore.shared.add(
+                    "推荐流激活重试：《\(item.title)》"
+                        + "第 \(attempt) 次尝试"
+                )
+            }
+            let outcome = await attemptActivation(
+                generation: generation
+            )
+            switch outcome {
+            case .loaded, .deferred:
+                return
+            case .failed:
+                guard generation == activationGeneration
+                else { return }
+                if attempt == maxAttempts {
+                    DiaryStore.shared.add(
+                        "推荐流激活失败：《\(item.title)》"
+                            + "自动重试 \(maxAttempts) 次用尽，显示失败"
+                    )
+                    failed = true
+                    started = false
+                }
+            }
+        }
+    }
+
+    private enum ActivationOutcome {
+        case loaded
+        case deferred
+        case failed
+    }
+
+    /// 一次完整的激活尝试（修复轮 23 从
+    /// activateIfNeeded 拆出，供自动重试循环复用）：
+    /// 拉详情 → 组装会话 → 取址（预解析缓存优先）→
+    /// 装载。deferred = 代次已过期或当前被挂起，不算
+    /// 失败、不消耗重试
+    private func attemptActivation(
+        generation: Int
+    ) async -> ActivationOutcome {
+        DiaryStore.shared.add("推荐流激活开始：《\(item.title)》拉详情")
         guard let detail = await detailCache.detail(
             for: item, provider: provider
         ), !detail.chapters.isEmpty else {
-            guard generation == activationGeneration else { return }
             DiaryStore.shared.add(
                 "推荐流激活失败：《\(item.title)》详情为空或拉取失败"
             )
-            failed = true
-            started = false
-            return
+            return .failed
         }
-        guard generation == activationGeneration else { return }
+        guard generation == activationGeneration else { return .deferred }
         drama = detail.drama
         chapters = detail.chapters
         let entry = historyStore.entry(forDramaId: drama.id)
@@ -851,34 +1120,55 @@ private struct FeedCellView: View {
         )
         session = newSession
         wireEngine(session: newSession)
+        // 预解析复用（修复轮 23）：命中新鲜缓存（集号
+        // 一致）直接装载，省掉整段取址等待；有在途预
+        // 解析就等它落地（同一条任务，不重复取址）
+        var request = resolveCache.take(item: item, index: index)
+        if request == nil {
+            await resolveCache.awaitInFlight(id: item.id)
+            guard generation == activationGeneration
+            else { return .deferred }
+            request = resolveCache.take(item: item, index: index)
+        }
+        if let request {
+            DiaryStore.shared.add(
+                "推荐流激活：《\(drama.title)》命中预解析缓存，跳过取址"
+            )
+            // 取址期间被挂起（切标签/进后台）：不装载，
+            // 留 started + idle，闸门恢复时重入会整段重来
+            guard !gate.suspended else {
+                DiaryStore.shared.add(
+                    "推荐流激活：《\(drama.title)》已取址但当前被挂起，暂不装载"
+                )
+                return .deferred
+            }
+            engine.load(effectiveRequest(request), autoplay: true)
+            return .loaded
+        }
         DiaryStore.shared.add(
             "推荐流激活：《\(drama.title)》详情到手（共 \(chapters.count) 集，播第 \(index + 1) 集），开始取址"
         )
-        guard let request = await StationPlaybackFactory.resolveRequest(
+        guard let resolved = await StationPlaybackFactory.resolveRequest(
             provider: provider, drama: drama, chapters: chapters,
             index: index, startPosition: start, session: newSession
         ) else {
-            guard generation == activationGeneration else { return }
             DiaryStore.shared.add(
                 "推荐流激活失败：《\(drama.title)》取址失败：\(newSession.lastError ?? "未知")"
             )
-            failed = true
-            started = false
-            return
+            return .failed
         }
-        guard generation == activationGeneration else { return }
-        // 取址期间被挂起（切标签/进后台）：不装载，
-        // 留 started + idle，闸门恢复时重入会整段重来
+        guard generation == activationGeneration else { return .deferred }
         guard !gate.suspended else {
             DiaryStore.shared.add(
                 "推荐流激活：《\(drama.title)》已取址但当前被挂起，暂不装载"
             )
-            return
+            return .deferred
         }
         DiaryStore.shared.add(
             "推荐流激活：《\(drama.title)》已取址，装载引擎开始播放"
         )
-        engine.load(effectiveRequest(request), autoplay: true)
+        engine.load(effectiveRequest(resolved), autoplay: true)
+        return .loaded
     }
 
     /// 引擎接线（与全屏页同语义的最小集）：进度写历史

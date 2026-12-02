@@ -73,6 +73,17 @@ import UIKit
 /// 正确时间戳入队，控制器绑层身份随之恒定，格式
 /// 标记改从旁路的格式描述取；层 failed 的 flush
 /// 自愈也随层主权移交旁路，桥只报状态不再代冲
+/// 修复轮 23（2.0.6 真机：自有层全绿、possible 仍
+/// 恒假）：本轮以取证为主——事件代理其实自轮 13
+/// 起已接（created.delegate = self，willStart/
+/// didStart/didStop/failedToStart/restore 都在），
+/// 真正缺的是 willStop 未实现、failedToStart 没记
+/// underlying error 链、restore 没落日记，本轮补
+/// 齐；点小窗的最后一条 possible 门控（控制器刚
+/// 重建时只登记待启动）拆掉，登记之外立即调一次
+/// 系统启动逼系统表态；启动时刻起每秒一行对齐快
+/// 照（时间基时刻 vs 末帧 PTS）；控制器创建时记
+/// 运行时 UIBackgroundModes 与代理被查状态
 final class SoftwarePiPPlaybackDelegateProxy:
     NSObject, AVPictureInPictureSampleBufferPlaybackDelegate {
     weak var player: KSMEPlayer?
@@ -90,6 +101,11 @@ final class SoftwarePiPPlaybackDelegateProxy:
         queryLogged = true
         DiaryStore.shared.add("小窗系统已开始查询回放状态（控制器进入评估）")
     }
+
+    /// 系统是否已来查询过回放状态（修复轮 23）：桥
+    /// 在控制器创建时把这一状态一并落盘，与「首查
+    /// 时」的既有日志互为对照
+    var hasBeenQueried: Bool { queryLogged }
 
     private static func timeText(_ time: CMTime) -> String {
         if !time.isValid { return "无效" }
@@ -256,6 +272,10 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     private var pendingStart = false
     private var pendingStartManual = false
     private var pendingWatchdog: DispatchWorkItem?
+    /// 对齐快照序列（修复轮 23）：启动请求时刻起每
+    /// 秒一行、共 5 秒，把时间基时刻与末帧 PTS 的差
+    /// 值摆到明面上；小窗开始/关闭/失败即取消
+    private var alignmentSnapshotWorks: [DispatchWorkItem] = []
 
     /// 核对小窗源（coordinator 在入窗、内核状态/进度
     /// 回调里高频调用）：源未就绪（未上屏）直接返回；
@@ -427,6 +447,20 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
                 + " 格式 \(builtFormatToken ?? "无")"
                 + " 时长 \(Int(source.player.duration)) 秒）"
         )
+        // 创建时刻取证（修复轮 23）：小窗的文档级前置
+        // 条件 UIBackgroundModes 含 audio——工程配置
+        // 里有不等于运行时读得到，这里读 Bundle 实际
+        // 值落盘；系统是否已来查过回放代理同行对照
+        let backgroundModes = Bundle.main.object(
+            forInfoDictionaryKey: "UIBackgroundModes"
+        ) as? [String] ?? []
+        DiaryStore.shared.add(
+            "软件内核小窗取证：运行时 UIBackgroundModes"
+                + "=\(backgroundModes)"
+                + "（含 audio：\(backgroundModes.contains("audio"))）"
+                + " · 回放代理此前已被系统查询："
+                + "\(playbackProxy.hasBeenQueried)"
+        )
         // 待启动补启兜底（修复轮 20）：新控制器开局
         // possible 即为真时，KVO 的「变化」回调不会再
         // 触发（值与桥内 isPossible 相同被去重），待启动
@@ -441,6 +475,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     private func teardownController() {
         startWatchdog?.cancel()
         startWatchdog = nil
+        cancelAlignmentSnapshots()
         possibleObservation = nil
         controller?.delegate = nil
         controller = nil
@@ -492,6 +527,14 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             pendingWatchdog = watchdog
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 6, execute: watchdog)
+            // 门控拆除（修复轮 23）：登记之外同时立即
+            // 调一次系统启动——这是点小窗路径上最后一
+            // 条 possible 门控（新控制器未评估完就只等
+            // 不调）。立即调一次逼系统表态：要么失败回
+            // 调把原因说出来，要么无响应由 2.5 秒看门
+            // 狗落盘；待启动登记保留作兜底，didStart
+            // 会把登记与看门狗一并清掉，不会重复启动
+            startNow(manual: manual)
             return
         }
         startNow(manual: manual)
@@ -525,8 +568,11 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             "软件内核小窗启动请求（manual=\(manual) possible=\(isPossible)）"
                 + " 音频会话 category=\(audioSession.category.rawValue)"
                 + " mode=\(audioSession.mode.rawValue)"
+                + " 最近一次 setActive："
+                + "\(PlaybackEngine.lastAudioSessionActivationNote ?? "无记录")"
         )
         controller.startPictureInPicture()
+        beginAlignmentSnapshots()
         startWatchdog?.cancel()
         // 看门狗 2.5 秒（修复轮 16，与系统内核桥对齐）：
         // 采样缓冲小窗的系统评估（回放委托查询往返）
@@ -550,6 +596,61 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         controller?.stopPictureInPicture()
     }
 
+    /// 对齐快照（修复轮 23）：启动请求时刻先记一行，
+    /// 之后每秒一行共 5 秒——时间基当前时刻、自有层
+    /// 末帧 PTS、两者差值、层状态、possible、
+    /// supported 同行摆出。possible 若因时间线对齐
+    /// 问题被系统判死，差值会直接露馅；若差值健康
+    /// 而 possible 仍假，嫌疑就转到时间线之外
+    private func beginAlignmentSnapshots() {
+        cancelAlignmentSnapshots()
+        logAlignmentSnapshot(moment: "启动请求时刻")
+        for second in 1...5 {
+            let work = DispatchWorkItem { [weak self] in
+                self?.logAlignmentSnapshot(moment: "+\(second) 秒")
+            }
+            alignmentSnapshotWorks.append(work)
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + .seconds(second), execute: work)
+        }
+    }
+
+    private func cancelAlignmentSnapshots() {
+        alignmentSnapshotWorks.forEach { $0.cancel() }
+        alignmentSnapshotWorks.removeAll()
+    }
+
+    private func logAlignmentSnapshot(moment: String) {
+        guard let source = sourceProvider?() else {
+            DiaryStore.shared.add(
+                "软件内核小窗对齐快照（\(moment)）：小窗源不可用")
+            return
+        }
+        let baseTime = source.tap.timebaseNowSeconds
+        let lastPTS = source.tap.lastEnqueuedPTS
+        let baseText = baseTime.map {
+            String(format: "%.2f", $0)
+        } ?? "无"
+        let ptsText = lastPTS.map {
+            String(format: "%.2f", $0)
+        } ?? "无"
+        let diffText: String
+        if let baseTime, let lastPTS {
+            diffText = String(format: "%+.2f", baseTime - lastPTS)
+        } else {
+            diffText = "无"
+        }
+        DiaryStore.shared.add(
+            "软件内核小窗对齐快照（\(moment)）：时间基时刻"
+                + " \(baseText) · 末帧 PTS \(ptsText)"
+                + " · 差 \(diffText)"
+                + " · 层状态 \(source.layer.status.rawValue)"
+                + " · possible \(isPossible)"
+                + " · supported"
+                + " \(AVPictureInPictureController.isPictureInPictureSupported())"
+        )
+    }
+
     func runDeferredTeardown() {
         let handler = deferredTeardownHandler
         deferredTeardownHandler = nil
@@ -569,6 +670,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         _ controller: AVPictureInPictureController
     ) {
         startWatchdog?.cancel()
+        cancelAlignmentSnapshots()
         // 待启动已达成，清掉登记与看门狗（修复轮 17）
         pendingWatchdog?.cancel()
         pendingWatchdog = nil
@@ -577,10 +679,20 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         DiaryStore.shared.add("软件内核小窗已开始")
     }
 
+    /// 即将停止（修复轮 23 补齐）：事件代理六个回调
+    /// 里此前唯一缺席的一个，补上后 willStart →
+    /// didStart → willStop → didStop 全程有行可查
+    func pictureInPictureControllerWillStopPictureInPicture(
+        _ controller: AVPictureInPictureController
+    ) {
+        DiaryStore.shared.add("软件内核小窗即将关闭")
+    }
+
     func pictureInPictureControllerDidStopPictureInPicture(
         _ controller: AVPictureInPictureController
     ) {
         startWatchdog?.cancel()
+        cancelAlignmentSnapshots()
         isActive = false
         DiaryStore.shared.add("软件内核小窗已关闭")
         onStopped?()
@@ -591,14 +703,41 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         failedToStartPictureInPictureWithError error: Error
     ) {
         startWatchdog?.cancel()
-        let nsError = error as NSError
+        cancelAlignmentSnapshots()
+        // 系统拒绝的原话（修复轮 23）：domain/code/
+        // 描述之外把 underlying error 链逐层原文记
+        // 下——顶层描述常是笼统的「操作无法完成」，
+        // 真正原因（层/时间线/音频会话）多在链的下层
         DiaryStore.shared.add(
-            "软件内核小窗启动失败：\(error.localizedDescription)"
-                + "（\(nsError.domain) \(nsError.code)）"
+            "软件内核小窗启动失败（系统原话）："
+                + Self.describeErrorChain(error)
         )
         if lastStartManual {
             onFailed?("小窗启动失败，请重试")
         }
+    }
+
+    /// NSError 链原文（修复轮 23）：沿
+    /// NSUnderlyingErrorKey 逐层展开（上限 5 层），
+    /// 每层记 domain、code、localizedDescription，
+    /// 有 localizedFailureReason 一并记
+    private static func describeErrorChain(_ error: Error) -> String {
+        var parts: [String] = []
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsError = current, depth < 5 {
+            var line = "[\(depth)] \(nsError.domain)"
+                + " code=\(nsError.code)"
+                + " \(nsError.localizedDescription)"
+            if let reason = nsError.localizedFailureReason {
+                line += "（reason：\(reason)）"
+            }
+            parts.append(line)
+            current = nsError.userInfo[NSUnderlyingErrorKey]
+                as? NSError
+            depth += 1
+        }
+        return parts.joined(separator: " → ")
     }
 
     func pictureInPictureController(
@@ -606,6 +745,10 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
             completionHandler: @escaping (Bool) -> Void
     ) {
+        // 落盘（修复轮 23）：此前此回调静默应允，系统
+        // 有没有来要过恢复界面在日记里无迹可寻
+        DiaryStore.shared.add(
+            "软件内核小窗请求恢复界面（播放页仍在，直接应允）")
         // 播放页仍以 fullScreenCover 呈现着，直接恢复即可
         completionHandler(true)
     }
@@ -724,6 +867,20 @@ final class SoftwarePiPFrameTap {
         DiaryStore.shared.add("软件内核小窗自有层时间线重置（换集）")
     }
 
+    /// 时间基当前时刻（修复轮 23 对齐快照取证）：
+    /// 与末帧 PTS 同行对照，差值即系统眼里这条时间
+    /// 线与帧流的对齐程度
+    var timebaseNowSeconds: Double? {
+        guard let timebase else { return nil }
+        let time = CMTimebaseGetTime(timebase)
+        return time.isValid ? time.seconds : nil
+    }
+
+    /// 自有层末帧 PTS（修复轮 23 对齐快照取证）
+    var lastEnqueuedPTS: Double? {
+        lastPTS >= 0 ? lastPTS : nil
+    }
+
     /// 健康摘要（桥的采样层健康行尾巴，与旧行同行
     /// 对照）：入队/丢弃计数、末帧 PTS、时间基速率
     var healthSummary: String {
@@ -798,10 +955,20 @@ final class SoftwarePiPFrameTap {
         anchor(at: player.currentPlaybackTime, rate: desired)
         if lastLoggedRate != desired {
             lastLoggedRate = desired
+            // 速率变更带原因（修复轮 23）：2.0.6 日记
+            // 11:18:05.1 速率在退出播放页前 0.5 秒先
+            // 变 0.00——设定点就是本方法（旁路每拍按
+            // isPlaying 同步），本行把当拍的 isPlaying/
+            // 倍速/位置一并记下，下一份日记能分清是
+            // 谁让 isPlaying 先落的假
             DiaryStore.shared.add(
                 "软件内核小窗自有层时间基速率"
                     + " → \(String(format: "%.2f", desired))"
                     + "（\(desired > 0 ? "播放" : "暂停")）"
+                    + " 触发：旁路节拍同步"
+                    + "（isPlaying=\(player.isPlaying)"
+                    + " playbackRate=\(player.playbackRate)"
+                    + " 位置 \(String(format: "%.1f", player.currentPlaybackTime))）"
             )
         }
     }
@@ -1208,6 +1375,21 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         // 全局默认一旦被改动这条通路会静默关闭；这里在
         // 每请求的选项上显式置 .plane 钉死
         options.display = .plane
+        // 推荐流缓冲定参（修复轮 23，KSPlayer 2.3.4
+        // KSOptions 源码核实默认值：起播阈值
+        // preferredForwardBufferDuration 3.0 秒、缓冲
+        // 上限 maxBufferDuration 30.0 秒，本 App 此前
+        // 从未覆盖）：馈流与播放页共用本工厂、只按请
+        // 求标记分流——起播阈值降到 1.5 秒（playable()
+        // 对首播视频要求已加载时长达阈值才判可播，阈
+        // 值即起播等待，馈流短剧优先秒开），缓冲上限
+        // 提到 60 秒（单集多在 1–2 分钟，深缓冲兜住
+        // 后半集的网络抖动，治馈流卡顿）；播放页请求
+        // 不带标记、保持默认，与馈流同内容对比后定参
+        if request.isFeedContext {
+            options.preferredForwardBufferDuration = 1.5
+            options.maxBufferDuration = 60
+        }
         // 凭据头（Referer/User-Agent/Cookie 等）整体透传
         options.appendHeader(request.headers)
         // 计划自带 CENC 密钥（修复轮 10）：经 KSPlayer

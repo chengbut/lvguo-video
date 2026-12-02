@@ -45,6 +45,11 @@ struct PlaybackRequest {
     /// 流转，绝不进日记/失败页）：有值时加密流固定
     /// 走软件内核并经 FFmpeg decryption_key 传入
     var decryptionKeyHex: String = ""
+    /// 推荐流来源标记（修复轮 23）：馈流与播放页共用
+    /// 同一套引擎/选项工厂，缓冲定参只按此标记分流
+    /// （软件内核起播阈值/缓冲上限、系统内核前向缓冲
+    /// 目标），播放页直开的请求不带标记、保持默认
+    var isFeedContext: Bool = false
 
     var isPlayable: Bool { url != nil || playlistText != nil }
 
@@ -2146,12 +2151,36 @@ final class PlaybackEngine: ObservableObject {
         DiaryStore.shared.add("播放引擎已关停（退出播放页）")
     }
 
+    /// 最近一次音频会话激活记录（修复轮 23 取证）：
+    /// 软件内核小窗的启动请求日志引用它，回答「本
+    /// App 何时调过 setActive(true)、成没成」——
+    /// category/mode 只是配置，系统给不给 possible
+    /// 还看会话是否真的激活过
+    private(set) static var lastAudioSessionActivationNote: String?
+
     static func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let stamp = formatter.string(from: Date())
         do {
             try session.setCategory(.playback, mode: .moviePlayback)
             try session.setActive(true)
+            lastAudioSessionActivationNote =
+                "\(stamp) setCategory(.playback/.moviePlayback)"
+                + " + setActive(true) 成功"
+            DiaryStore.shared.add(
+                "音频会话已激活：setCategory(.playback"
+                    + "/.moviePlayback) + setActive(true) 成功"
+                    + "（\(stamp)）"
+            )
         } catch {
+            lastAudioSessionActivationNote =
+                "\(stamp) 激活失败：\(error.localizedDescription)"
+            DiaryStore.shared.add(
+                "音频会话激活失败：\(error.localizedDescription)"
+                    + "（\(stamp)）"
+            )
             print("[Playback] audio session error: \(error)")
         }
     }
@@ -2755,6 +2784,15 @@ final class PlaybackEngine: ObservableObject {
     /// 建 AVPlayerItem 并装上状态观察（首载与直连兜底共用）
     private func installItem(asset: AVURLAsset, generation: Int) {
         let item = AVPlayerItem(asset: asset)
+        // 推荐流前向缓冲目标（修复轮 23）：默认 0 是
+        // 「由系统决定」，馈流里实测后半集容易饿缓冲
+        // 卡顿——馈流条目显式给 5 秒前向缓冲目标（只
+        // 影响缓冲深度，不推迟起播判定）；播放页请求
+        // 不带标记、维持系统默认，与馈流同内容对比后
+        // 定此值
+        if currentRequest?.isFeedContext == true {
+            item.preferredForwardBufferDuration = 5
+        }
         applyVideoEQ(to: item)
         itemStatusObservation = item.observe(\AVPlayerItem.status, options: [.new]) { [weak self] item, _ in
             DispatchQueue.main.async {
