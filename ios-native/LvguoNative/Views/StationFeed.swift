@@ -1138,6 +1138,17 @@ private struct FeedCellView: View {
                     request: fullRequest, session: session,
                     initialResolve: pendingFullResolve
                 )
+            } else {
+                // 兜底（修复轮 34，同历史页轮 16 口径）：
+                // 请求没备好时不留空白盖，给关闭出口，
+                // 不让用户对着白屏只能强退
+                ContentUnavailableView {
+                    Label("没能打开播放", systemImage: "play.slash")
+                } description: {
+                    Text("播放地址没有准备好，请关闭后重试。")
+                } actions: {
+                    Button("关闭") { showPlayer = false }
+                }
             }
         }
         .onChange(of: showPlayer) { _, shown in

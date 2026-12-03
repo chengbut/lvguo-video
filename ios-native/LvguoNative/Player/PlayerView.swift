@@ -1279,7 +1279,23 @@ struct PlayerPage: View {
             initialResolving = true
             armLoadingWatchdog()
             initialResolveTask = Task {
-                let outcome = await resolveWithTimeout(initialResolve)
+                var outcome = await resolveWithTimeout(initialResolve)
+                // 首播取址自动重试一次（修复轮 34）：模块
+                // 取流是间歇性的（同一集重试几次又能通，
+                // 403/设备注册皆然），馈流首开早有自动重
+                // 试、页内取址一直没有——失败或超时先自
+                // 动再试一次（隔 1.5 秒、看门狗重新计
+                // 时），两次都不行才落失败页
+                var firstTrySucceeded = false
+                if case .resolved = outcome { firstTrySucceeded = true }
+                if !firstTrySucceeded, !Task.isCancelled {
+                    DiaryStore.shared.add("播放页首播取址未成，自动重试一次")
+                    armLoadingWatchdog()
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    if !Task.isCancelled {
+                        outcome = await resolveWithTimeout(initialResolve)
+                    }
+                }
                 guard !Task.isCancelled else { return }
                 initialResolving = false
                 switch outcome {

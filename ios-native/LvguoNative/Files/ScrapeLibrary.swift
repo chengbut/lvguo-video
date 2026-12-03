@@ -523,7 +523,7 @@ withTemplate: replacement
 
 /// 一条元数据候选（搜索结果/改绑列表共用）
 struct MetaCandidate: Identifiable {
-    var source: String = ""       // tmdb / bangumi
+    var source: String = ""       // tmdb / bangumi / douban / maoyan / bilibili
     var externalId: String = ""
     var kind: String = "tv"       // tv / movie
     var title: String = ""
@@ -547,6 +547,22 @@ enum ScrapeHTTP {
             as? [String: Any] ?? [:]
     }
 
+    /// 顶层是数组的 JSON（豆瓣搜索）：可选 Referer
+    /// （豆瓣无 Referer 时常返空/403）
+    static func getJSONArray(
+        _ url: URL, referer: String? = nil
+    ) async throws -> [Any] {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        if let referer {
+            request.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        let (data, _) = try await URLSession.shared.data(for: request)
+        return (try? JSONSerialization.jsonObject(with: data))
+            as? [Any] ?? []
+    }
+
     static func postJSON(
         _ url: URL, body: [String: Any]
     ) async throws -> [String: Any] {
@@ -562,32 +578,48 @@ enum ScrapeHTTP {
     }
 }
 
-/// 双源元数据服务（用户定案：TMDB 主 + Bangumi 补
-/// 动漫 + 手动纠错）。每源独立失败互不拖累；TMDB
-/// 无 Key 或请求失败时上层自动只用 Bangumi 结果
+/// 多源元数据服务（用户定案：TMDB 主 + 国内豆瓣/
+/// 猫眼补真人剧电影 + Bangumi/Bilibili 补动漫 +
+/// 手动纠错）。每源独立失败互不拖累；TMDB 无 Key
+/// 或请求失败时上层自动只用其余各源结果
 enum MetadataService {
-    /// 双源搜索：TMDB 在前（有 Key 才查）、Bangumi
-    /// 在后；改绑列表与自动匹配共用
+    /// 多源搜索：TMDB 在前（有 Key 才查），其后
+    /// Bangumi、豆瓣、猫眼、Bilibili；改绑列表与
+    /// 自动匹配共用
     static func searchAll(
         title: String, tmdbKey: String
     ) async -> (candidates: [MetaCandidate], tmdbFailed: Bool) {
-        var candidates: [MetaCandidate] = []
-        var tmdbFailed = false
-        if !tmdbKey.isEmpty {
+        // 五源并发（修复轮 34 刮削优化）：原先逐源串行，
+        // 一部剧最坏要等五轮网络往返；并发查、合并顺序
+        // 不变（TMDB → Bangumi → 豆瓣 → 猫眼 →
+        // Bilibili），挑条逻辑不受影响
+        func tmdbPart() async -> (list: [MetaCandidate], failed: Bool) {
+            guard !tmdbKey.isEmpty else { return ([], false) }
             do {
-                candidates += try await tmdbSearch(title: title, key: tmdbKey)
+                let list = try await tmdbSearch(title: title, key: tmdbKey)
+                return (list, false)
             } catch {
-                tmdbFailed = true
+                return ([], true)
             }
         }
-        if let bangumi = try? await bangumiSearch(title: title) {
-            candidates += bangumi
-        }
-        return (candidates, tmdbFailed)
+        async let tmdbResult = tmdbPart()
+        async let bangumiResult = (try? await bangumiSearch(title: title)) ?? []
+        async let doubanResult = (try? await doubanSearch(title: title)) ?? []
+        async let maoyanResult = (try? await maoyanSearch(title: title)) ?? []
+        async let bilibiliResult = (try? await bilibiliSearch(title: title)) ?? []
+        let tmdb = await tmdbResult
+        var candidates: [MetaCandidate] = []
+        candidates += tmdb.list
+        candidates += await bangumiResult
+        candidates += await doubanResult
+        candidates += await maoyanResult
+        candidates += await bilibiliResult
+        return (candidates, tmdb.failed)
     }
 
-    /// 自动匹配挑条：标题归一化相等优先（TMDB 先），
-    /// 否则 TMDB 第一条，再否则 Bangumi 第一条
+    /// 自动匹配挑条：标题归一化相等优先，其次按源
+    /// 偏好 TMDB → 豆瓣 → 猫眼 → Bangumi →
+    /// Bilibili 取各源第一条，最后任意第一条
     static func pick(
         from candidates: [MetaCandidate], queryTitle: String
     ) -> MetaCandidate? {
@@ -602,6 +634,11 @@ enum MetadataService {
         }
         if let tmdb = candidates.first(where: { $0.source == "tmdb" }) {
             return tmdb
+        }
+        for source in ["douban", "maoyan", "bangumi", "bilibili"] {
+            if let hit = candidates.first(where: { $0.source == source }) {
+                return hit
+            }
         }
         return candidates.first
     }
@@ -657,6 +694,7 @@ enum MetadataService {
             }
             return titles.isEmpty ? [:] : [1: titles]
         }
+        // 豆瓣/猫眼/Bilibili 无免 Key 的集标题接口，不取（返回空表）
         return [:]
     }
 
@@ -738,6 +776,147 @@ enum MetadataService {
             if candidates.count >= 8 { break }
         }
         return candidates
+    }
+
+    // MARK: 豆瓣
+
+    /// 豆瓣公开搜索（免 Key）：中文条目与海报最全的
+    /// 国内源；接口无 Referer 时常返空，故带 Referer
+    private static func doubanSearch(
+        title: String
+    ) async throws -> [MetaCandidate] {
+        let query = title.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed
+        ) ?? title
+        guard let url = URL(string:
+            "https://movie.douban.com/j/search_subjects?type=all"
+            + "&sort=recommend&page_limit=20&query=\(query)"
+        ) else { return [] }
+        let rows = try await ScrapeHTTP.getJSONArray(
+            url, referer: "https://movie.douban.com/"
+        )
+        var candidates: [MetaCandidate] = []
+        for row in rows {
+            guard let dict = row as? [String: Any] else { continue }
+            var candidate = MetaCandidate()
+            candidate.source = "douban"
+            candidate.externalId = JSON.dictString(dict["id"])
+            candidate.kind = "tv"
+            candidate.title = JSON.dictString(dict["title"])
+            let subTitle = JSON.dictString(dict["sub_title"])
+            candidate.originalTitle = subTitle == candidate.title
+                ? "" : subTitle
+            candidate.coverURL = JSON.dictString(dict["cover"])
+            candidate.year = JSON.dictString(dict["year"])
+            if !candidate.title.isEmpty {
+                candidates.append(candidate)
+            }
+            if candidates.count >= 8 { break }
+        }
+        return candidates
+    }
+
+    // MARK: 猫眼
+
+    /// 猫眼搜索（免 Key）：国内影视库，电影/剧集分
+    /// 区返回；海报地址里的 w.h 是尺寸占位，替换为
+    /// 固定尺寸才可直出
+    private static func maoyanSearch(
+        title: String
+    ) async throws -> [MetaCandidate] {
+        let query = title.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed
+        ) ?? title
+        guard let url = URL(string:
+            "https://i.maoyan.com/ajax/search?kw=\(query)&cityId=1"
+        ) else { return [] }
+        let json = try await ScrapeHTTP.getJSON(url)
+        var candidates: [MetaCandidate] = []
+        for (section, kind) in [("movies", "movie"), ("tv", "tv")] {
+            let list = (json[section] as? [String: Any])?["list"]
+                as? [Any] ?? []
+            for row in list {
+                guard let dict = row as? [String: Any] else { continue }
+                var candidate = MetaCandidate()
+                candidate.source = "maoyan"
+                candidate.externalId = "\(JSON.dictInt(dict["id"]))"
+                candidate.kind = kind
+                candidate.title = JSON.dictString(dict["nm"])
+                candidate.originalTitle = JSON.dictString(dict["enm"])
+                candidate.coverURL = JSON.dictString(dict["img"])
+                    .replacingOccurrences(of: "/w.h/", with: "/128.180/")
+                candidate.year = String(
+                    JSON.dictString(dict["rt"]).prefix(4)
+                )
+                if !candidate.title.isEmpty {
+                    candidates.append(candidate)
+                }
+                if candidates.count >= 8 { break }
+            }
+            if candidates.count >= 8 { break }
+        }
+        return candidates
+    }
+
+    // MARK: Bilibili
+
+    /// Bilibili 番剧搜索（免 Key）：补国内动漫条目；
+    /// 标题带 <em> 高亮标签，入库前剥掉
+    private static func bilibiliSearch(
+        title: String
+    ) async throws -> [MetaCandidate] {
+        let query = title.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed
+        ) ?? title
+        guard let url = URL(string:
+            "https://api.bilibili.com/x/web-interface/search/type"
+            + "?search_type=media_bangumi&keyword=\(query)&page=1"
+        ) else { return [] }
+        let json = try await ScrapeHTTP.getJSON(url)
+        let rows = (json["data"] as? [String: Any])?["result"]
+            as? [Any] ?? []
+        let yearFormatter = DateFormatter()
+        yearFormatter.dateFormat = "yyyy"
+        var candidates: [MetaCandidate] = []
+        for row in rows {
+            guard let dict = row as? [String: Any] else { continue }
+            var candidate = MetaCandidate()
+            candidate.source = "bilibili"
+            candidate.externalId = "\(JSON.dictInt(dict["season_id"]))"
+            candidate.kind = "tv"
+            candidate.title = stripTags(JSON.dictString(dict["title"]))
+            candidate.overview = JSON.dictString(dict["desc"])
+            var cover = JSON.dictString(dict["cover"])
+            if cover.hasPrefix("//") { cover = "https:" + cover }
+            candidate.coverURL = cover
+            let pubdate = JSON.dictInt64(dict["pubdate"])
+            if pubdate > 0 {
+                candidate.year = yearFormatter.string(
+                    from: Date(timeIntervalSince1970: TimeInterval(pubdate))
+                )
+            }
+            if !candidate.title.isEmpty {
+                candidates.append(candidate)
+            }
+            if candidates.count >= 8 { break }
+        }
+        return candidates
+    }
+
+    /// 剥 HTML 标签（Bilibili 搜索标题的高亮 <em> 等）
+    private static func stripTags(_ text: String) -> String {
+        var result = ""
+        var inTag = false
+        for character in text {
+            if character == "<" {
+                inTag = true
+            } else if character == ">" {
+                inTag = false
+            } else if !inTag {
+                result.append(character)
+            }
+        }
+        return result
     }
 }
 
@@ -883,9 +1062,41 @@ enum ScrapeEngine {
                 tmdbFailedNoted = true
                 outcome.notes.append("TMDB 连接失败，已自动转 Bangumi 匹配（可在片库设置里检查 Key 或网络后重刮）。")
             }
-            if let candidate = MetadataService.pick(
+            var candidate = MetadataService.pick(
                 from: search.candidates, queryTitle: group.queryTitle
-            ) {
+            )
+            if candidate == nil {
+                // 换词重试（修复轮 34 刮削优化）：原名没
+                // 匹配上时，依次试去季标记名与系列头名
+                // （《全球死考：副标题第七季》这类靠头名
+                // 才能认亲），命中即止，每部剧最多多搜
+                // 两轮；全程留痕方便判读
+                var variants: [String] = []
+                if let stripped = SeriesSeason.searchQuery(
+                    for: group.queryTitle
+                ), stripped != group.queryTitle {
+                    variants.append(stripped)
+                }
+                if let head = SeriesSeason.headQuery(for: group.queryTitle),
+                   head != group.queryTitle, !variants.contains(head) {
+                    variants.append(head)
+                }
+                for variant in variants {
+                    DiaryStore.shared.add(
+                        "刮削换词重试：《\(group.queryTitle)》改用「\(variant)」"
+                    )
+                    let retry = await MetadataService.searchAll(
+                        title: variant, tmdbKey: tmdbKey
+                    )
+                    if let hit = MetadataService.pick(
+                        from: retry.candidates, queryTitle: variant
+                    ) {
+                        candidate = hit
+                        break
+                    }
+                }
+            }
+            if let candidate {
                 let titles = await MetadataService.episodeTitles(
                     candidate: candidate, seasons: show.seasons,
                     tmdbKey: tmdbKey

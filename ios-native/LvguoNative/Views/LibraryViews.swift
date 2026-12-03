@@ -8,6 +8,18 @@ import SwiftUI
 /// 数据 = LibraryStore（ScrapeLibrary.swift），与资
 /// 源页「设为当前 + 选夹刮削」联动同一份数据。
 
+/// 元数据源标识 → 展示名（片库详情与改绑列表共用）
+func metaSourceLabel(_ source: String) -> String {
+    switch source {
+    case "tmdb": return "TMDB"
+    case "bangumi": return "Bangumi"
+    case "douban": return "豆瓣"
+    case "maoyan": return "猫眼"
+    case "bilibili": return "Bilibili"
+    default: return ""
+    }
+}
+
 // MARK: - 首页片库区
 
 /// 首页文件模式顶部的片库区：当前源已刮削的剧目
@@ -247,8 +259,7 @@ struct LibraryShowView: View {
         let metaLine = [
             show.year.isEmpty ? "" : show.year,
             "共 \(show.episodes.count) 集",
-            show.metaSource == "tmdb" ? "TMDB"
-                : (show.metaSource == "bangumi" ? "Bangumi" : ""),
+            metaSourceLabel(show.metaSource),
         ].filter { !$0.isEmpty }.joined(separator: " · ")
         return HStack(alignment: .top, spacing: 14) {
             ZStack {
@@ -495,7 +506,7 @@ struct RebindShowView: View {
                 .padding(.vertical, 9)
                 .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
                 if settings.tmdbApiKey.isEmpty {
-                    Text("未填 TMDB Key，当前只有 Bangumi 结果；真人剧/电影请先在片库设置里填 Key。")
+                    Text("未填 TMDB Key，当前走豆瓣/猫眼/Bangumi/Bilibili 匹配；填 Key 后 TMDB 优先。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -532,8 +543,7 @@ struct RebindShowView: View {
                                 Text([
                                     candidate.year,
                                     candidate.kind == "movie" ? "电影" : "剧集",
-                                    candidate.source == "tmdb"
-                                        ? "TMDB" : "Bangumi",
+                                    metaSourceLabel(candidate.source),
                                     candidate.originalTitle,
                                 ].filter { !$0.isEmpty }
                                     .joined(separator: " · "))

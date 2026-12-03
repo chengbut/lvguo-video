@@ -75,26 +75,64 @@ struct SeriesSeason {
         return nil
     }
 
-    private static func parseChineseMarker(_ title: String) -> SeriesSeason? {
-        guard let start = title.firstIndex(of: "第") else { return nil }
-        let rest = title[title.index(after: start)...]
-        guard let markerIndex = rest.firstIndex(where: { $0 == "季" || $0 == "部" })
-        else { return nil }
-        let numberText = String(rest[rest.startIndex..<markerIndex])
-        let season: Int?
-        if !numberText.isEmpty, numberText.allSatisfy({ $0.isNumber }) {
-            season = Int(numberText)
-        } else {
-            season = chineseNumber(numberText)
+    /// 中文季标记的落点（修复轮 34）：逐个候选「第」扫
+    /// 描，每个只看其后 5 字内的「季/部」，数字段先去
+    /// 空格再解析（阿拉伯/中文数字都认），第一个解析
+    /// 成功的就是季标记。旧版只认第一个「第」且数字
+    /// 段不去空格——《全球死考：刚下刑场你让我去考试
+    /// 第七季》真机标题带空格/异位时直接判「无季标
+    /// 记」，选季整链没启动（2.1.3 日记实锤）
+    private static func chineseMarkerSpan(
+        _ title: String
+    ) -> (range: Range<String.Index>, season: Int, label: String)? {
+        var searchFrom = title.startIndex
+        while let start = title[searchFrom...].firstIndex(of: "第") {
+            let afterStart = title.index(after: start)
+            var cursor = afterStart
+            var steps = 0
+            var markerIndex: String.Index?
+            while cursor < title.endIndex, steps <= 5 {
+                if title[cursor] == "季" || title[cursor] == "部" {
+                    markerIndex = cursor
+                    break
+                }
+                cursor = title.index(after: cursor)
+                steps += 1
+            }
+            guard let markerIndex else {
+                searchFrom = afterStart
+                continue
+            }
+            let rawNumber = String(title[afterStart..<markerIndex])
+            let numberText = rawNumber.filter { !$0.isWhitespace }
+            let season: Int?
+            if !numberText.isEmpty,
+               numberText.allSatisfy({ $0.isNumber }) {
+                season = Int(numberText)
+            } else {
+                season = chineseNumber(numberText)
+            }
+            if let season, season >= 1 {
+                return (
+                    range: start..<title.index(after: markerIndex),
+                    season: season,
+                    label: "第\(numberText)\(title[markerIndex])"
+                )
+            }
+            searchFrom = afterStart
         }
-        guard let season, season >= 1 else { return nil }
+        return nil
+    }
+
+    private static func parseChineseMarker(_ title: String) -> SeriesSeason? {
+        guard let span = chineseMarkerSpan(title) else { return nil }
         var base = title
-        base.removeSubrange(start...markerIndex)
+        base.removeSubrange(span.range)
         let baseNormalized = normalizeBase(base)
         guard !baseNormalized.isEmpty else { return nil }
         return SeriesSeason(
-            base: baseNormalized, season: season,
-            label: "第\(numberText)\(title[markerIndex])"
+            base: baseNormalized, season: span.season,
+            label: span.label
         )
     }
 
@@ -130,16 +168,13 @@ struct SeriesSeason {
     /// 搜索的模糊匹配）
     static func searchQuery(for title: String) -> String? {
         guard parse(title) != nil else { return nil }
-        if let start = title.firstIndex(of: "第") {
-            let rest = title[title.index(after: start)...]
-            if let markerIndex = rest.firstIndex(where: { $0 == "季" || $0 == "部" }) {
-                var base = title
-                base.removeSubrange(start...markerIndex)
-                let trimmed = base.trimmingCharacters(
-                    in: .whitespacesAndNewlines
-                )
-                return trimmed.isEmpty ? nil : trimmed
-            }
+        if let span = chineseMarkerSpan(title) {
+            var base = title
+            base.removeSubrange(span.range)
+            let trimmed = base.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
+            return trimmed.isEmpty ? nil : trimmed
         }
         if let range = title.range(
             of: #"(?i)season\s*(\d{1,3})"#,
