@@ -94,6 +94,10 @@ final class ModuleStore: ObservableObject {
         modules = loaded
         if currentModule == nil {
             currentSourceId = loaded.first(where: { $0.enabled && $0.isUsable })?.id ?? ""
+            // 自愈结果落盘（优化轮 ⑨ 数据层）：旧版只
+            // 改内存，盘上 current 继续指向已停用模块，
+            // 每次启动重复自愈、矛盾状态长期存在
+            saveLibraryState()
         }
     }
 
@@ -103,8 +107,18 @@ final class ModuleStore: ObservableObject {
 
     func setCurrent(_ id: String) {
         guard modules.contains(where: { $0.id == id && $0.isUsable }) else { return }
+        // 设为当前即启用（优化轮 ⑨ 数据层）：旧版只查
+        // isUsable，已停用模块也能被设成当前——存储
+        // 层 currentModule 要求 enabled、资源页徽标不
+        // 要求，两边口径打架成「顶着当前徽标、开关却
+        // 是关的」。设当前时一并启用，状态自此一致
+        let wasDisabled = disabledIds.contains(id)
+        if wasDisabled {
+            disabledIds.remove(id)
+        }
         currentSourceId = id
         saveLibraryState()
+        if wasDisabled { reload() }
     }
 
     func setEnabled(_ id: String, _ enabled: Bool) {

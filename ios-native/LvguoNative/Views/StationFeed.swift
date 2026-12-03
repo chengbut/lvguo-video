@@ -551,6 +551,13 @@ final class FeedResolveCache {
 /// 阶段 + 首页导航挂起），条目只观察这一个开关
 final class FeedPlaybackGate: ObservableObject {
     @Published var suspended = false
+    /// 切条末帧交接（修复轮 36）：滑走的条把自己最
+    /// 后一帧定格存进闸门，滑入的新条在自身首帧就
+    /// 绪前拿它作过渡打底——切换瞬间不再整屏跳回
+    /// 封面海报。仅软件内核有公开快照 API，系统内
+    /// 核条目采不到帧、不交接（保持封面打底）
+    @Published var handoffFrame: UIImage?
+    @Published var handoffSourceId: String?
 }
 
 /// 站源推荐流：全屏条目上下滑动切换（分页吸附），
@@ -924,6 +931,10 @@ private struct FeedCellView: View {
     /// 预热任务句柄（修复轮 29）：激活时若预热在途，
     /// 先等它落地再决策，不再整段重启作废预热
     @State private var preheatTask: Task<Void, Never>?
+    /// 氛围填充采样帧（修复轮 36）：横屏内容在播时
+    /// 每 4 秒经软件内核采样一帧当前画面，作上下留
+    /// 边的模糊背景；无帧时氛围层用封面图兜底
+    @State private var ambientFrame: UIImage?
 
     init(
         item: DramaItem, provider: ModuleProvider,
@@ -972,11 +983,99 @@ private struct FeedCellView: View {
         return size.height >= size.width ? .crop : .auto
     }
 
+    /// 当前内容实测尺寸（按活动内核取，与 feedFit 同源）
+    private var contentSize: CGSize {
+        engine.activeKernel == .software
+            ? engine.softwarePresentationSize
+            : engine.presentationSize
+    }
+
+    /// 横屏内容（修复轮 36）：画面在竖屏条目里上下
+    /// 留边，需要氛围填充
+    private var isLandscapeContent: Bool {
+        contentSize.height > 0
+            && contentSize.width > contentSize.height
+    }
+
+    /// 氛围采样开关（修复轮 36）：当前条、软件内核、
+    /// 横屏、已就绪且在播时才采样当前帧喂氛围层
+    private var ambientSamplingActive: Bool {
+        isActive && !gate.suspended
+            && engine.activeKernel == .software
+            && engine.phase == .ready
+            && engine.isPlaying
+            && isLandscapeContent
+    }
+
+    /// 氛围填充层（修复轮 36，用户点名）：正在播的
+    /// 画面本身放大 + 高斯模糊 + 压暗作背景——取材
+    /// 于内容本身、与画面同色系，没有封面原图填充
+    /// 的拼缝与切脸；采不到帧（刚开播 / 系统内核）
+    /// 时用封面图同款模糊压暗兜底。放大 1.25 倍是
+    /// 为盖住高斯模糊的边缘透光，压暗让中间的清晰
+    /// 画面跳出来
+    private var ambientBackground: some View {
+        ZStack {
+            Group {
+                if let ambientFrame {
+                    Image(uiImage: ambientFrame)
+                        .resizable()
+                        .scaledToFill()
+                } else if !item.coverURL.isEmpty {
+                    CoverImageView(
+                        url: URL(string: item.coverURL),
+                        maxPixelSize: 360
+                    )
+                } else {
+                    Color.black
+                }
+            }
+            .frame(width: cellSize.width, height: cellSize.height)
+            .scaleEffect(1.25)
+            .blur(radius: 34)
+            .clipped()
+            Color.black.opacity(0.38)
+        }
+        .frame(width: cellSize.width, height: cellSize.height)
+        .clipped()
+        .allowsHitTesting(false)
+    }
+
+    /// 上一条末帧定格（修复轮 36）：经闸门交接来的
+    /// 上一条最后一帧，本条首帧就绪前作过渡打底；
+    /// 是否使用由调用点的条件把关（当前条、未就绪、
+    /// 交接帧存在且不是本条自己的），这里只管渲染
+    private var handoffCover: some View {
+        Group {
+            if let frame = gate.handoffFrame {
+                Image(uiImage: frame)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(
+                        width: cellSize.width,
+                        height: cellSize.height
+                    )
+                    .clipped()
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
     var body: some View {
         ZStack {
             Color.black
-            // 封面打底：解析中/失败时就是占位画面
-            if !item.coverURL.isEmpty {
+            // 打底画面：刚滑入且自身首帧未就绪时，先用
+            // 上一条的末帧定格（经闸门交接，修复轮 36）
+            // 顶替——切换瞬间不再整屏跳回封面海报；没
+            // 有交接帧（冷启动首条 / 系统内核条目采不
+            // 到帧）时用封面打底：解析中/失败时就是占
+            // 位画面
+            if isActive, engine.phase != .ready,
+               engine.phase != .failed,
+               gate.handoffFrame != nil,
+               gate.handoffSourceId != item.id {
+                handoffCover
+            } else if !item.coverURL.isEmpty {
                 CoverImageView(
                     url: URL(string: item.coverURL), maxPixelSize: 720
                 )
@@ -985,6 +1084,12 @@ private struct FeedCellView: View {
                 .frame(width: cellSize.width, height: cellSize.height)
                 .clipped()
                 .coverBlur(source: provider.manifest.id, explore: true)
+            }
+            // 横屏氛围填充（修复轮 36）：横屏内容的上下
+            // 留边改垫氛围层（当前画面放大模糊压暗，见
+            // ambientBackground），不再露封面原图
+            if isLandscapeContent {
+                ambientBackground
             }
             // 播放面：与全屏页同一套表面视图（系统内核
             // PlayerLayerView / 软件内核 SoftwarePlayer
@@ -1013,20 +1118,31 @@ private struct FeedCellView: View {
                     .frame(width: cellSize.width, height: cellSize.height)
                 }
             }
-            // 出画前封面占位（修复轮 23）：播放表面在首
-            // 帧前是纯黑，引擎未就绪（phase != .ready）
-            // 期间把同一张封面盖在表面之上，出画后撤
-            // 掉——切换/首开不再先闪一段黑屏。失败态也
-            // 保持封面（phase == .failed 不等于 ready）
-            if started, engine.phase != .ready,
-               !item.coverURL.isEmpty {
-                CoverImageView(
-                    url: URL(string: item.coverURL), maxPixelSize: 720
-                )
-                .frame(width: cellSize.width, height: cellSize.height)
-                .clipped()
-                .coverBlur(source: provider.manifest.id, explore: true)
-                .allowsHitTesting(false)
+            // 出画前占位（修复轮 23）：播放表面在首帧
+            // 前是纯黑，引擎未就绪（phase != .ready）
+            // 期间把占位盖在表面之上，出画后撤掉——
+            // 切换/首开不再先闪一段黑屏。失败态也保持
+            // 占位（phase == .failed 不等于 ready）。
+            // 占位取材（修复轮 36）：横屏用氛围层（与
+            // 就绪后的留边填充一致、不跳变）；竖屏用
+            // 上一条末帧定格顶替封面；都没有才用封面
+            if started, engine.phase != .ready {
+                if isLandscapeContent {
+                    ambientBackground
+                } else if isActive, engine.phase != .failed,
+                          gate.handoffFrame != nil,
+                          gate.handoffSourceId != item.id {
+                    handoffCover
+                } else if !item.coverURL.isEmpty {
+                    CoverImageView(
+                        url: URL(string: item.coverURL),
+                        maxPixelSize: 720
+                    )
+                    .frame(width: cellSize.width, height: cellSize.height)
+                    .clipped()
+                    .coverBlur(source: provider.manifest.id, explore: true)
+                    .allowsHitTesting(false)
+                }
             }
             // 底部信息层（不吃手势，点按整条进全屏）；
             // 渐变罩高度随信息区上移加高（修复轮 19），
@@ -1140,6 +1256,10 @@ private struct FeedCellView: View {
                 activationGeneration += 1
                 activating = false
                 resolving = false
+                // 末帧交接（修复轮 36）：暂停前先把当
+                // 前帧定格存进闸门，给滑入的新条作过
+                // 渡打底
+                captureHandoffFrame()
                 engine.pause()
             }
         }
@@ -1151,6 +1271,11 @@ private struct FeedCellView: View {
                 if isActive { engine.pause() }
             } else if isActive {
                 Task { await activateIfNeeded() }
+            } else if isNext {
+                // 补预热（修复轮 36）：成为下一条时若正
+                // 挂起，startPreheat 被挂起守门挡下、之
+                // 后无人再触发；闸门恢复时在这里补上
+                startPreheat()
             }
         }
         .onDisappear {
@@ -1207,6 +1332,22 @@ private struct FeedCellView: View {
                 Task { await activateIfNeeded() }
             }
         }
+        .task(id: ambientSamplingActive) {
+            // 氛围帧采样（修复轮 36）：开关合上期间每
+            // 4 秒经软件内核控制面采一帧当前画面喂氛
+            // 围层；开关断开（滑走/暂停/切内核/内容转
+            // 竖屏）时任务随 id 变化自动取消
+            guard ambientSamplingActive else { return }
+            while !Task.isCancelled {
+                if let cgImage = await engine.softwareControl?
+                    .kernelSnapshot() {
+                    ambientFrame = UIImage(cgImage: cgImage)
+                }
+                try? await Task.sleep(
+                    nanoseconds: 4_000_000_000
+                )
+            }
+        }
     }
 
     private var currentEpisodeLabel: String? {
@@ -1254,6 +1395,31 @@ private struct FeedCellView: View {
             guard generation == flashGeneration else { return }
             withAnimation(.easeIn(duration: 0.25)) {
                 flashSymbol = nil
+            }
+        }
+    }
+
+    /// 末帧交接（修复轮 36）：本条在播且是软件内核
+    /// 时，把当前帧定格存进闸门，滑入的新条在自身
+    /// 首帧就绪前拿它作过渡打底。系统内核没有公开
+    /// 快照 API（kernelSnapshot 只在软件内核控制协
+    /// 议上），采不到就不交接、新条保持封面打底。
+    /// 采样是异步任务、与随后的暂停并行：暂停不清
+    /// 已渲染帧，采到的仍是最后画面
+    private func captureHandoffFrame() {
+        guard started, engine.phase == .ready,
+              engine.activeKernel == .software,
+              let control = engine.softwareControl
+        else { return }
+        let sourceId = item.id
+        let title = item.title
+        Task {
+            if let cgImage = await control.kernelSnapshot() {
+                gate.handoffFrame = UIImage(cgImage: cgImage)
+                gate.handoffSourceId = sourceId
+                DiaryStore.shared.add(
+                    "推荐流末帧交接：《\(title)》末帧已存闸门作切条过渡"
+                )
             }
         }
     }

@@ -1235,6 +1235,10 @@ final class LocalFileServer {
     private let proxyLock = NSLock()
     /// 在途代理连接（连接标识 → 取流对象），防被提前释放
     private var activeProxyFetches: [ObjectIdentifier: MediaProxyFetch] = [:]
+    /// 同一资源的在途取流（token|远端地址 → 取流对象，
+    /// 优化轮 ⑧）：seek 换 Range 时按它找到并中止旧取流；
+    /// 不同子路径（播放列表分片）是不同资源、互不影响
+    private var activeProxyFetchByResource: [String: MediaProxyFetch] = [:]
 
     private init() {}
 
@@ -1450,9 +1454,28 @@ final class LocalFileServer {
         )
         let key = ObjectIdentifier(connection)
         activeProxyFetches[key] = fetch
+        // seek 换 Range（优化轮 ⑧）：同一资源的新请求
+        // 到达即中止旧取流。旧版只靠客户端关连接时经
+        // stateUpdateHandler 顺带中止——客户端新开连接
+        // seek、旧连接还开着时，新旧两条上游流并行占
+        // CDN 连接，旧流迟迟不断。不同远端地址（播放
+        // 列表子路径分片）键不同，不受影响
+        let resourceKey = token + "|" + remote.absoluteString
+        if let previous = activeProxyFetchByResource[resourceKey],
+           previous !== fetch {
+            DiaryStore.shared.add(
+                "媒体代理：同资源新请求到达，中止旧取流（seek 换 Range）"
+            )
+            previous.abort()
+        }
+        activeProxyFetchByResource[resourceKey] = fetch
         fetch.onFinished = { [weak self] in
             self?.queue.async {
                 self?.activeProxyFetches.removeValue(forKey: key)
+                if self?.activeProxyFetchByResource[resourceKey] === fetch {
+                    self?.activeProxyFetchByResource
+                        .removeValue(forKey: resourceKey)
+                }
             }
         }
         connection.stateUpdateHandler = { state in
@@ -1732,6 +1755,46 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
     private func commit(_ http: HTTPURLResponse) {
         committed = true
         finalStatus = http.statusCode
+        // 账目校准（优化轮 ⑧）：rangeStart 此前只是客
+        // 户端请求头里的声明值，上游未必按它供数——
+        // 200 全量回复（忽略 Range）实际起点是 0，206
+        // 的实际起点以 Content-Range 为准，后缀 Range
+        //（bytes=-N）在 init 里更是根本算不出起点。续
+        // 传的偏移与完整度判定全从 rangeStart 起算，
+        // 账面起点与真实首字节一旦错位，续传就会拼出
+        // 带洞/重叠的字节流喂给解码器（参考帧丢失、
+        // POC 错误的根源之一），而转发给客户端的状态
+        // 行/Content-Range/Content-Length 又都是上游
+        // 原值、表面自洽，等于把残缺流伪装成连续流。
+        // 这里按响应把账面校准到真实起点；转发口径
+        // 不动（上游原值本就与真实起点自洽）
+        let requestedStart = rangeStart
+        if http.statusCode == 200 {
+            // 上游忽略 Range 全量供数：正文从第 0 字节起
+            rangeStart = 0
+            rangeExpectedBytes = -1
+        } else if http.statusCode == 206,
+                  let contentRange = http.value(
+                      forHTTPHeaderField: "Content-Range"
+                  ) {
+            let rangeText = contentRange.hasPrefix("bytes ")
+                ? String(contentRange.dropFirst(6)) : contentRange
+            let headText = rangeText.split(separator: "/").first
+                .map(String.init) ?? rangeText
+            let bounds = headText.split(separator: "-")
+            if let first = bounds.first, let actualStart = Int64(first) {
+                rangeStart = actualStart
+                if bounds.count > 1, let actualEnd = Int64(bounds[1]),
+                   actualEnd >= actualStart {
+                    rangeExpectedBytes = actualEnd - actualStart + 1
+                }
+            }
+        }
+        if rangeStart != requestedStart {
+            DiaryStore.shared.add(
+                "媒体代理：\(logDescription) 上游实际起点 \(rangeStart) 与请求起点 \(requestedStart) 不一致，续传账目按实际起点校准"
+            )
+        }
         // 资源总长（修复轮 38，断点续传的依据）：优先
         // Content-Range 的总量，其次 200 的全长，再次
         // 206 的「起点 + 本段长」
@@ -1846,6 +1909,7 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
                tryResume() {
                 return
             }
+            noteTruncationIfIncomplete()
             taskDone = true
             maybeFinish()
             return
@@ -1854,8 +1918,25 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
         if committed, tryResume() {
             return
         }
+        noteTruncationIfIncomplete()
         taskDone = true
         maybeFinish()
+    }
+
+    /// 流收尾完整度核对（优化轮 ⑧）：续传耗尽或上游
+    /// 提前收尾、字节没传全时，在日记里标明断点位置
+    /// 与缺失量。连接随后按 Content-Length 未兑现关
+    /// 闭，解码端能明确按数据缺失处理（丢弃残帧、走
+    /// 恢复阶梯），而不是把残缺流误当连续流硬解
+    private func noteTruncationIfIncomplete() {
+        guard committed, !aborted else { return }
+        let target = rangeExpectedBytes >= 0
+            ? rangeExpectedBytes
+            : (totalLength > 0 ? totalLength - rangeStart : -1)
+        guard target > 0, forwardedBytes < target else { return }
+        DiaryStore.shared.add(
+            "媒体代理：\(logDescription) 流未传全即收尾（已转发 \(forwardedBytes)/\(target) 字节，断点在第 \(rangeStart + forwardedBytes) 字节），按截断关闭"
+        )
     }
 
     /// 断点续传（修复轮 38）：已提交、总长已知、还没

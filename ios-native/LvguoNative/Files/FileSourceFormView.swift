@@ -230,6 +230,11 @@ struct FileSourceRow: View {
     /// 当前文件源标记（修复轮 27）：与模块行的「当前」
     /// 徽标同款，资源页/首页文件模式共用
     var isCurrent: Bool = false
+    /// 手写箭头开关（优化轮 ⑪）：首页卡片里没有系统
+    /// 箭头、靠它指示可点；资源页把它放进 List 的
+    /// NavigationLink 后系统还会再加一个披露箭头，
+    /// 两个叠成「>>」——资源页传 false 关掉手写的
+    var showsChevron: Bool = true
 
     var body: some View {
         HStack(spacing: 12) {
@@ -256,9 +261,11 @@ struct FileSourceRow: View {
                     .lineLimit(1)
             }
             Spacer()
-            Image(systemName: "chevron.right")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .contentShape(Rectangle())
     }

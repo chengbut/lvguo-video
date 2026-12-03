@@ -214,7 +214,8 @@ struct LibraryShowView: View {
                                 folderRef: show.folderRef.isEmpty
                                     ? nil : show.folderRef,
                                 folderName: show.folderName,
-                                tmdbKey: settings.tmdbApiKey
+                                tmdbKey: settings.tmdbApiKey,
+                                force: true
                             ) {
                                 infoNote = "已开始后台重刮「\(show.folderName)」"
                             } else {

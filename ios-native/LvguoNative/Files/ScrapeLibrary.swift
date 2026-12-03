@@ -137,13 +137,20 @@ func shows(forSource sourceId: String) -> [ScrapedShow] {
 shows.filter { $0.sourceId == sourceId}
 }
 
-/// 刮削结果入库：同源同文件夹的旧条目整部替换
-/// （重刮 = 刷新），手动改绑过的按 id 走 update
+/// 刮削结果入库：同一部剧的旧条目整部替换（重刮
+/// = 刷新），手动改绑过的按 id 走 update。「同一
+/// 部剧」按同源 + 同文件夹 + 同检索名（归一化）认
+/// （优化轮 ⑬）——旧版按同夹一刀切，同夹的其他剧
+/// 会被连带删掉，一夹多剧永远只剩最后刮的一部
 func upsert(_ show: ScrapedShow) {
+let identity = ScrapeNameParser.normalize(show.queryTitle)
 var next = shows.filter {
-!($0.sourceId == show.sourceId
+if $0.id == show.id { return false }
+let sameWork = $0.sourceId == show.sourceId
 && $0.folderRef == show.folderRef
-&& $0.id != show.id)
+&& !identity.isEmpty
+&& ScrapeNameParser.normalize($0.queryTitle) == identity
+return !sameWork
 }
 if let index = next.firstIndex(where: { $0.id == show.id}) {
 next[index] = show
@@ -171,6 +178,9 @@ var source: FileSource
 var folderRef: String?
 var folderName: String
 var tmdbKey: String
+/// 手动重刮（优化轮 ⑭）：为真时已匹配条目也重新
+/// 匹配，不走锁定沿用；自动/持续刮削恒为假
+var force: Bool = false
 var phase: String = "排队中"
 }
 
@@ -200,7 +210,8 @@ sourceId + "|" + (folderRef ?? "")
 @discardableResult
 func enqueueScrape(
 source: FileSource, folderRef: String?,
-folderName: String, tmdbKey: String
+folderName: String, tmdbKey: String,
+force: Bool = false
 ) -> Bool {
 let key = Self.scrapeKey(
 sourceId: source.id, folderRef: folderRef
@@ -235,7 +246,8 @@ folderName: folderName
 )
 scrapeQueue.append(ScrapeJob(
 source: source, folderRef: folderRef,
-folderName: folderName, tmdbKey: tmdbKey
+folderName: folderName, tmdbKey: tmdbKey,
+force: force
 ))
 queuedScrapeCount = scrapeQueue.count
 startScrapeWorkerIfNeeded()
@@ -254,7 +266,7 @@ let jobId = job.id
 let outcome = await ScrapeEngine.run(
 source: job.source, folderRef: job.folderRef,
 folderName: job.folderName, tmdbKey: job.tmdbKey,
-library: self
+force: job.force, library: self
 ) { [weak self] phase in
 self?.updateScrapePhase(jobId: jobId, phase: phase)
 }
@@ -432,6 +444,102 @@ parsed.title = remove(parsed.title, match)
 }
 if parsed.title.isEmpty {
 parsed.title = cleanTitle(folderName)
+}
+return parsed
+}
+
+/// 文件夹名是否为纯数字/季集标记形态（优化轮 ⑫）：
+/// 这类名字（如「45」「第2季」「Season 2」「S02」）
+/// 不是剧名、只携带季/集号信息。返回的 season /
+/// episode 为 0 表示该项无信息；四位年份数只认
+/// 形态、不当集号
+static func numericFolderInfo(
+_ rawName: String
+) -> (isNumeric: Bool, season: Int, episode: Int) {
+let raw = rawName.trimmingCharacters(in:.whitespaces)
+if let match = firstMatch(#"^(\d{1,4})$"#, in: raw) {
+let number = Int(match[1]) ?? 0
+if (1900...2099).contains(number) {
+return (true, 0, 0)
+}
+return (true, 0, number)
+}
+let cleaned = cleanTitle(rawName)
+if let match = firstMatch(#"^第\s*(\d{1,2})\s*季$"#, in: cleaned) {
+return (true, Int(match[1]) ?? 0, 0)
+}
+if let match = firstMatch(#"^第\s*(\d{1,3})\s*[集话話]$"#, in: cleaned) {
+return (true, 0, Int(match[1]) ?? 0)
+}
+if let match = firstMatch(#"(?i)^Season\s*(\d{1,2})$"#, in: cleaned) {
+return (true, Int(match[1]) ?? 0, 0)
+}
+if let match = firstMatch(#"(?i)^S(\d{1,2})$"#, in: cleaned) {
+return (true, Int(match[1]) ?? 0, 0)
+}
+return (false, 0, 0)
+}
+
+/// 带文件夹链的解析（优化轮 ⑫⑬）：folderChain 是
+/// 从刮削根到文件所在文件夹的文件夹名序列（末位
+/// 是所在文件夹）。纯数字/季集标记文件夹不当剧
+/// 名：数字转季/集号，剧名向上继承最近的非数字
+/// 祖先文件夹；文件名本身解析出的标题若只是数
+/// 字（如「45.mp4」），同样不当剧名、数字转集号
+static func parse(
+fileName: String, folderChain: [String]
+) -> Parsed {
+var parsed = parse(
+fileName: fileName, folderName: folderChain.last ?? ""
+)
+// 标题（文件名或所在文件夹名兜底给出的）若只是
+// 数字/季集标记，不是剧名：清空待继承，数字在
+// 集号空缺时转作集号
+if !parsed.title.isEmpty {
+let info = numericFolderInfo(parsed.title)
+if info.isNumeric {
+if parsed.episode == 0 {
+parsed.episode = info.episode
+}
+parsed.title = ""
+}
+}
+// 文件名里有没有显式季标记（有则文件夹的季号
+// 不覆盖，与单夹解析同口径）
+let stem = (fileName as NSString).deletingPathExtension
+let fileHasSeason = firstMatch(
+#"(?i)S\d{1,2}\s*E\d{1,3}"#, in: stem
+) != nil || firstMatch(
+#"第\s*\d{1,2}\s*季"#, in: stem
+) != nil || firstMatch(
+#"(?i)Season\s*\d{1,2}"#, in: stem
+) != nil
+// 从内向外走文件夹链：数字/季集标记夹贡献季集
+// 号（内层优先、先到先得），第一个能清洗出非
+// 空标题的普通文件夹就是继承剧名
+var inheritedTitle = ""
+var folderSeason = 0
+var folderEpisode = 0
+for name in folderChain.reversed() {
+let info = numericFolderInfo(name)
+if info.isNumeric {
+if folderSeason == 0 { folderSeason = info.season }
+if folderEpisode == 0 { folderEpisode = info.episode }
+continue
+}
+let cleaned = cleanTitle(name)
+if cleaned.isEmpty { continue }
+inheritedTitle = cleaned
+break
+}
+if !fileHasSeason, parsed.season == 1, folderSeason > 0 {
+parsed.season = folderSeason
+}
+if parsed.episode == 0, folderEpisode > 0 {
+parsed.episode = folderEpisode
+}
+if parsed.title.isEmpty {
+parsed.title = inheritedTitle
 }
 return parsed
 }
@@ -934,13 +1042,20 @@ enum ScrapeEngine {
     private static let maxFiles = 3000
 
     /// 递归收集某文件夹下全部视频文件（只读文件名，
-    /// 不动文件本体）；返回文件 + 所在文件夹名
+    /// 不动文件本体）；返回文件 + 所在文件夹名 +
+    /// 文件夹链（从刮削根到所在文件夹的名字序列，
+    /// 供解析时向上继承剧名，见 ScrapeNameParser）
     static func collectFiles(
         client: FileSourceClient, rootPath: String?, rootName: String
-    ) async throws -> [(entry: FileEntry, folderName: String)] {
-        var collected: [(entry: FileEntry, folderName: String)] = []
-        var queue: [(path: String?, name: String, depth: Int)] =
-            [(rootPath, rootName, 0)]
+    ) async throws -> [(
+        entry: FileEntry, folderName: String, folderChain: [String]
+    )] {
+        var collected: [(
+            entry: FileEntry, folderName: String, folderChain: [String]
+        )] = []
+        var queue: [(
+            path: String?, name: String, depth: Int, chain: [String]
+        )] = [(rootPath, rootName, 0, [rootName])]
         while !queue.isEmpty {
             let current = queue.removeFirst()
             let entries = try await client.list(current.path)
@@ -949,11 +1064,15 @@ enum ScrapeEngine {
                     if current.depth < maxDepth {
                         queue.append((
                             path: entry.href, name: entry.name,
-                            depth: current.depth + 1
+                            depth: current.depth + 1,
+                            chain: current.chain + [entry.name]
                         ))
                     }
                 } else if entry.isVideo {
-                    collected.append((entry: entry, folderName: current.name))
+                    collected.append((
+                        entry: entry, folderName: current.name,
+                        folderChain: current.chain
+                    ))
                     if collected.count >= maxFiles { return collected }
                 }
             }
@@ -962,17 +1081,20 @@ enum ScrapeEngine {
     }
 
     /// 完整刮削：收集 → 解析分组 → 双源匹配 → 入库。
-    /// 同文件夹重刮整部替换（LibraryStore.upsert 口径）
+    /// 已匹配条目默认锁定沿用、只增量更新文件列表
+    /// （优化轮 ⑭）；force 为真（手动重刮）才重新匹配
     @MainActor
     static func run(
         source: FileSource, folderRef: String?, folderName: String,
-        tmdbKey: String, library: LibraryStore,
+        tmdbKey: String, force: Bool = false, library: LibraryStore,
         progress: @escaping (String) -> Void
     ) async -> ScrapeOutcome {
         var outcome = ScrapeOutcome()
         let client = createFileSourceClient(source)
         progress("正在读取「\(folderName)」的文件列表…")
-        let files: [(entry: FileEntry, folderName: String)]
+        let files: [(
+            entry: FileEntry, folderName: String, folderChain: [String]
+        )]
         do {
             files = try await collectFiles(
                 client: client, rootPath: folderRef, rootName: folderName
@@ -998,8 +1120,11 @@ enum ScrapeEngine {
         var groups: [String: Group] = [:]
         var groupOrder: [String] = []
         for file in files {
+            // 带文件夹链解析（优化轮 ⑫）：数字/季集标
+            // 记子文件夹不当剧名，向上继承祖先剧名
             let parsed = ScrapeNameParser.parse(
-                fileName: file.entry.name, folderName: file.folderName
+                fileName: file.entry.name,
+                folderChain: file.folderChain
             )
             let key = ScrapeNameParser.normalize(parsed.title)
             let groupKey = key.isEmpty ? "folder:\(file.folderName)" : key
@@ -1014,16 +1139,33 @@ enum ScrapeEngine {
             groups[groupKey]?.items.append((file.entry, parsed))
         }
 
+        // 本夹既有条目快照（优化轮 ⑬⑭）：锁定沿用按
+        // 检索名认亲；本轮没产出对应分组、但文件全在
+        // 本次扫描里的旧条目是被归并掉的旧碎片，轮
+        // 末清理（见循环后）
+        let preExisting = library.shows(forSource: source.id).filter {
+            $0.folderRef == (folderRef ?? "")
+        }
+
         var tmdbFailedNoted = false
         for groupKey in groupOrder {
             guard let group = groups[groupKey] else { continue }
-            progress("正在匹配《\(group.queryTitle)》…")
             var show = ScrapedShow()
             show.sourceId = source.id
             show.folderRef = folderRef ?? ""
             show.folderName = folderName
             show.queryTitle = group.queryTitle
             show.title = group.queryTitle
+            // 同源同夹同检索名的既有条目（优化轮 ⑭）：
+            // 有就沿用它的 id（详情页按 id 认条目，重
+            // 刮不许换 id），已匹配的在下面走锁定沿用
+            let existing = preExisting.first {
+                ScrapeNameParser.normalize($0.queryTitle)
+                    == ScrapeNameParser.normalize(group.queryTitle)
+            }
+            if let existing {
+                show.id = existing.id
+            }
 
             // 集列表先建好（集号 0 的按文件名序在季内补号）
             var episodes: [ScrapedEpisode] = []
@@ -1054,6 +1196,54 @@ enum ScrapeEngine {
             }
             show.episodes = episodes
 
+            // 锁定沿用（优化轮 ⑭）：已匹配条目（自动匹
+            // 配过或手动改绑过）不再重新搜索——元数据
+            // 整套沿用、已有集的季/集号/标题按文件绑
+            // 定原样保留，只让新文件进列表；手动重刮
+            // （force）才落回下面的重新匹配
+            if let existing, !existing.metaSource.isEmpty, !force {
+                show.title = existing.title
+                show.originalTitle = existing.originalTitle
+                show.overview = existing.overview
+                show.coverURL = existing.coverURL
+                show.year = existing.year
+                show.metaSource = existing.metaSource
+                show.externalId = existing.externalId
+                show.mediaKind = existing.mediaKind
+                let oldByRef = Dictionary(
+                    existing.episodes.map { ($0.fileRef, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                show.episodes = show.episodes.map {
+                    oldByRef[$0.fileRef] ?? $0
+                }
+                DiaryStore.shared.add(
+                    "刮削锁定：《\(existing.title)》已匹配过，"
+                        + "沿用既有元数据、仅增量更新文件列表"
+                )
+                outcome.matchedCount += 1
+                show.updatedAt = Date()
+                library.upsert(show)
+                outcome.showCount += 1
+                continue
+            }
+            // 纯数字检索名不送匹配（优化轮 ⑫）：没有可
+            // 继承的剧名时（如直接刮数字文件夹本身），
+            // 搜了也永远匹配不到，只建未匹配条目
+            if ScrapeNameParser.numericFolderInfo(
+                group.queryTitle
+            ).isNumeric {
+                DiaryStore.shared.add(
+                    "刮削跳过匹配：《\(group.queryTitle)》是纯数字名、"
+                        + "无可继承的剧名，只建未匹配条目"
+                )
+                show.updatedAt = Date()
+                library.upsert(show)
+                outcome.showCount += 1
+                continue
+            }
+
+            progress("正在匹配《\(group.queryTitle)》…")
             // 双源匹配 + 集标题
             let search = await MetadataService.searchAll(
                 title: group.queryTitle, tmdbKey: tmdbKey
@@ -1107,6 +1297,34 @@ enum ScrapeEngine {
             show.updatedAt = Date()
             library.upsert(show)
             outcome.showCount += 1
+        }
+
+        // 旧碎片清理（优化轮 ⑬）：旧条目的文件全部出
+        // 现在本次扫描里、本轮却没有它的分组，说明
+        // 这些文件已被归并进新条目（如旧版按数字文
+        // 件夹拆出的「45」条目），删掉防新旧并存
+        let scannedRefs = Set(files.map { $0.entry.href })
+        let groupIdentities = Set(
+            groupOrder.compactMap { key in
+                groups[key].map {
+                    ScrapeNameParser.normalize($0.queryTitle)
+                }
+            }
+        )
+        for old in preExisting {
+            let identity = ScrapeNameParser.normalize(old.queryTitle)
+            if !identity.isEmpty, groupIdentities.contains(identity) {
+                continue
+            }
+            guard !old.episodes.isEmpty,
+                  old.episodes.allSatisfy({
+                      scannedRefs.contains($0.fileRef)
+                  })
+            else { continue }
+            DiaryStore.shared.add(
+                "刮削归并：旧碎片条目《\(old.title)》的文件已并入新条目，移除"
+            )
+            library.removeShow(id: old.id)
         }
         progress("刮削完成")
         return outcome

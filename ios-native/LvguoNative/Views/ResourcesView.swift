@@ -76,9 +76,13 @@ struct ResourcesView: View {
                         NavigationLink {
                             FileSourceOpenView(source: source)
                         } label: {
+                            // 优化轮 ⑪：List 里的 NavigationLink
+                            // 自带披露箭头，行组件的手写箭头要
+                            // 关掉，否则两个箭头叠成「>>」
                             FileSourceRow(
                                 source: source,
-                                isCurrent: isCurrentFile
+                                isCurrent: isCurrentFile,
+                                showsChevron: false
                             )
                         }
                         .swipeActions(edge: .trailing) {
@@ -104,7 +108,10 @@ struct ResourcesView: View {
                                         fileStore.setCurrentSource(source.id)
                                         settings.homeFollowKind = "file"
                                     } label: {
+                                        // 优化轮 ⑩：按钮文字不许
+                                        // 折行（与模块行同口径）
                                         Label("设为当前", systemImage: "checkmark.circle")
+                                            .lineLimit(1)
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
@@ -113,6 +120,7 @@ struct ResourcesView: View {
                                     pendingDeleteFileSource = source
                                 } label: {
                                     Label("删除", systemImage: "trash")
+                                        .lineLimit(1)
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -219,8 +227,14 @@ struct ResourcesView: View {
     private func moduleRow(_ module: InstalledModule) -> some View {
         // 「当前」徽标认统一当前（修复轮 29 补修）：模块
         // 类内部当前 + 首页跟随也在模块类，才是真当前；
-        // 文件源后来被设为当前时，这里的徽标要让位
+        // 文件源后来被设为当前时，这里的徽标要让位。
+        // 优化轮 ⑨：再叠一层 module.enabled——存储层
+        // currentModule 本就要求启用中才算当前（首页取
+        // 的也是它），徽标若不跟这个口径，盘上 current
+        // 指向已停用模块时就会出现「开关是关的、徽标
+        // 却亮着」的状态矛盾；当前源必然是启用态
         let isCurrent = module.id == store.currentSourceId
+            && module.enabled
             && settings.homeFollowKind == "module"
         // 动作呈现对齐 Flutter _InstalledCard（修复轮 11
         // 第 6 项）：「设为当前」「卸载」是卡片上的直达
@@ -272,7 +286,11 @@ struct ResourcesView: View {
                         // 追加：统一当前，最后设的赢）
                         settings.homeFollowKind = "module"
                     } label: {
+                        // 优化轮 ⑩：按钮文字不许折行——旧版
+                        // 「设为当前」折成两行把胶囊撑得比
+                        // 单行的「卸载」高，同排必须等高
                         Label("设为当前", systemImage: "checkmark.circle")
+                            .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -289,12 +307,14 @@ struct ResourcesView: View {
                         if invokingLoginId == module.id {
                             Label {
                                 Text("打开中…")
+                                    .lineLimit(1)
                             } icon: {
                                 ProgressView()
                                     .controlSize(.small)
                             }
                         } else {
                             Label("模块登录", systemImage: "person.circle")
+                                .lineLimit(1)
                         }
                     }
                     .buttonStyle(.bordered)
@@ -305,6 +325,7 @@ struct ResourcesView: View {
                     pendingDelete = module
                 } label: {
                     Label("卸载", systemImage: "trash")
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

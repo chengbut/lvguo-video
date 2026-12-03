@@ -516,6 +516,9 @@ struct PlayerPage: View {
     /// 延迟首播取址进行中（修复轮 26）：加载态由它与
     /// 引擎 .loading 并列驱动
     @State private var initialResolving = false
+    /// 首启已完成（优化轮 ㉕㉑）：同一页第二次 start
+    /// 只同步设置，不重走取址/加载全链
+    @State private var didStart = false
     @State private var initialResolveTask: Task<Void, Never>?
     /// 加载看门狗（修复轮 29）：加载态（页内取址 /
     /// 引擎 .loading）持续 30 秒不落定就强制落失败
@@ -541,6 +544,10 @@ struct PlayerPage: View {
     /// 次按下只判一次区，抬手复位
     @State private var boostPressTracked = false
     @State private var scrubValue: Double?
+    /// 进度条松手后的钉住释放计时（优化轮 ㉔）：seek
+    /// 落位前 scrubValue 不清、滑块不回跳；引擎位置
+    /// 追上时经 onChange 提前释放，本计时只作兜底
+    @State private var scrubReleaseWork: DispatchWorkItem?
 
     // 播放设置面板状态（会话级，对齐 Flutter 播放设置 sheet）
     @State private var fitOverride: VideoFitMode?
@@ -576,6 +583,24 @@ struct PlayerPage: View {
     @State private var episodeCardOpacity: Double = 1
     /// 切集卡代次：迟到的动画收尾任务凭它作废
     @State private var episodeCardGeneration = 0
+    /// 上一集末帧快照（优化轮 ⑰）：切集瞬间抓当前
+    /// 帧作卡面打底——新集帧未上屏前用户看到的是上
+    /// 一集真实画面（定格）而非封面 + 转圈或黑屏；
+    /// 抓不到（系统内核/无帧）时为空、卡面回落剧目
+    /// 封面（既有行为）
+    @State private var episodeCardSnapshot: UIImage?
+    /// 氛围填充采样帧（优化轮 ⑤）：软件内核在播时
+    /// 每 4 秒采一帧当前画面，作横屏留边的模糊底
+    @State private var ambientFrame: UIImage?
+
+    /// 氛围采样开关：软件内核、已就绪、在播才采
+    private var ambientSamplingActive: Bool {
+        engine.activeKernel == .software
+            && engine.phase == .ready
+            && engine.isPlaying
+    }
+    /// 首帧等待代次（优化轮 ⑰）：迟到的轮询凭它作废
+    @State private var cardFrameWaitGeneration = 0
 
     private struct EpisodeSwitchCard {
         let targetIndex: Int
@@ -778,16 +803,49 @@ struct PlayerPage: View {
 
     @ViewBuilder
     private var backdropLayer: some View {
-        if let backdropCoverURL {
-            CoverImageView(url: backdropCoverURL, maxPixelSize: 240)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-                .scaleEffect(1.08)
-                .blur(radius: 36)
-                .overlay(Color.black.opacity(0.45))
-                .ignoresSafeArea()
-        } else {
-            Color.black.ignoresSafeArea()
+        Group {
+            if let ambientFrame {
+                // 氛围填充（优化轮 ⑤，用户 22:53 点名）：
+                // 正在播的画面本身放大 + 高斯模糊 + 压
+                // 暗，与推荐流同一套参数；与画面同色
+                // 系，没有封面原图填充的拼缝与切脸
+                Image(uiImage: ambientFrame)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .scaleEffect(1.25)
+                    .blur(radius: 34)
+                    .overlay(Color.black.opacity(0.38))
+                    .ignoresSafeArea()
+            } else if let backdropCoverURL {
+                // 采不到帧时的兜底（刚开播 / 系统内核）：
+                // 封面图同款模糊压暗（修复轮 18 原路）
+                CoverImageView(url: backdropCoverURL, maxPixelSize: 240)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .scaleEffect(1.08)
+                    .blur(radius: 36)
+                    .overlay(Color.black.opacity(0.45))
+                    .ignoresSafeArea()
+            } else {
+                Color.black.ignoresSafeArea()
+            }
+        }
+        .task(id: ambientSamplingActive) {
+            // 氛围帧采样：开关合上期间每 4 秒采一帧；
+            // 暂停 / 切内核 / 未就绪时任务随 id 变化
+            // 自动取消，保留最后一帧作背景
+            guard ambientSamplingActive else { return }
+            while !Task.isCancelled {
+                if let cgImage = await engine.softwareControl?
+                    .kernelSnapshot() {
+                    ambientFrame = UIImage(cgImage: cgImage)
+                }
+                try? await Task.sleep(
+                    nanoseconds: 4_000_000_000
+                )
+            }
         }
     }
 
@@ -910,7 +968,19 @@ struct PlayerPage: View {
     private var episodeSwitchCardLayer: some View {
         if let card = episodeCard {
             ZStack {
-                if let backdropCoverURL {
+                if let snapshot = episodeCardSnapshot {
+                    // 末帧打底（优化轮 ⑰）：上一集最后
+                    // 一帧定格铺满，新集首帧就绪交接前
+                    // 画面不空窗
+                    Image(uiImage: snapshot)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(
+                            width: surfacePinnedWidth,
+                            height: surfacePinnedHeight
+                        )
+                        .clipped()
+                } else if let backdropCoverURL {
                     CoverImageView(
                         url: backdropCoverURL, maxPixelSize: 720
                     )
@@ -920,9 +990,12 @@ struct PlayerPage: View {
                     )
                     .clipped()
                 }
-                Color.black.opacity(backdropCoverURL == nil ? 1 : 0.38)
+                Color.black.opacity(
+                    episodeCardSnapshot == nil && backdropCoverURL == nil
+                        ? 1 : 0.38
+                )
                 VStack(spacing: 12) {
-                    Text("第 \(card.label) 集")
+                    Text(episodeDisplayText(card.label))
                         .font(.system(size: 34, weight: .bold))
                         .foregroundStyle(.white)
                         .shadow(color: .black.opacity(0.6), radius: 6)
@@ -1069,6 +1142,10 @@ struct PlayerPage: View {
 
             if controlsVisible, !locked, engine.phase != .failed {
                 chrome
+                    // 显隐淡入淡出（优化轮 ㉒）：与
+                    // showControls/hideControls 的基线
+                    // 动画配套，chrome 不再硬切
+                    .transition(.opacity)
             }
             lockPeekLayer
             if engine.isPaused, engine.phase == .ready, !locked {
@@ -1089,8 +1166,9 @@ struct PlayerPage: View {
         .sheet(isPresented: $showSettings) {
             PlaybackSettingsSheet(
                 engine: engine,
-                variants: activeRequest.variants,
-                currentQuality: activeRequest.quality,
+                qualityOptions: qualityDisplayOptions(
+                    for: activeRequest
+                ),
                 currentSpeed: settings.speed,
                 fit: fit,
                 eqBrightness: $eqBrightness,
@@ -1114,7 +1192,11 @@ struct PlayerPage: View {
                     setLocked(true)
                 }
             )
-            .presentationDetents([.medium, .large])
+            // 面板收紧（优化轮 ⑳）：倍速/清晰度/画面
+            // 比例改胶囊后首屏内容大幅变矮，初始档位
+            // 由 .medium 降到 0.45 高，其余区段上滑
+            // 到 .large 看全
+            .presentationDetents([.fraction(0.45), .large])
         }
         .sheet(isPresented: $showEpisodes) {
             EpisodeGridSheet(
@@ -1134,6 +1216,7 @@ struct PlayerPage: View {
             // 轮 29）；切后台不走 onDisappear，活动
             // 在后台/锁屏期间照常存续
             activityManager.end()
+            engine.onSoftwarePiPActivity = nil
             engine.notePlayerPageExited()
             if settings.keepScreenAwake {
                 UIApplication.shared.isIdleTimerDisabled = false
@@ -1190,7 +1273,9 @@ struct PlayerPage: View {
             // 页。顺带在每次就绪后预解析相邻集（修复
             // 轮 25 切集提速：命中缓存时切集跳过取址）
             if phase == .ready {
-                dismissEpisodeCard()
+                // 交接绑首帧证据（优化轮 ⑰）：软件内
+                // 核 ready ≠ 帧上屏，见 dismissCardOnFirstFrame
+                dismissCardOnFirstFrame()
                 prefetchNeighborEpisodes()
             } else if phase == .failed {
                 clearEpisodeCard()
@@ -1244,12 +1329,50 @@ struct PlayerPage: View {
         }
     }
 
+    /// 集数标签归一（优化轮 ⑯）：各来源的
+    /// episodeLabels 格式不一——模块的 currentEpisode
+    /// 原样字符串可能已是「第 190 集」、片库来源是
+    /// 「第 190 集 标题」、文件来源是纯文件名、历史
+    /// 来源是纯数字。此前三处拼装无条件再包一层
+    /// 「第…集」，与已带包裹的标签叠成「第 第 190
+    /// 集 集」。这里统一拆解重拼：已带「第…集」包
+    /// 裹的取其中数字与「集」后后缀、只留一对；纯
+    /// 数字包一对；其余文本（文件名等）原样返回
+    private func episodeDisplayText(_ raw: String) -> String {
+        let text = raw.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return text }
+        if text.hasPrefix("第") {
+            let rest = text.dropFirst()
+                .trimmingCharacters(in: .whitespaces)
+            let digits = rest.prefix(while: { $0.isNumber })
+            if !digits.isEmpty {
+                var tail = rest.dropFirst(digits.count)
+                    .trimmingCharacters(in: .whitespaces)
+                if tail.hasPrefix("集") {
+                    tail = tail.dropFirst()
+                        .trimmingCharacters(in: .whitespaces)
+                    let base = "第 \(digits) 集"
+                    return tail.isEmpty ? base : "\(base) \(tail)"
+                }
+            }
+            // 「第」开头但拆不出数字 + 集：本身已是完整
+            // 标签，原样返回不再加包
+            return text
+        }
+        if text.allSatisfy({ $0.isNumber }) {
+            return "第 \(text) 集"
+        }
+        return text
+    }
+
     /// 灵动岛 / 锁屏用的当前集标签（修复轮 29）：
     /// 无会话（文件播放等）时为空
     private var activityEpisodeLabel: String {
         guard let session else { return "" }
         if session.episodeLabels.indices.contains(session.index) {
-            return "第 \(session.episodeLabels[session.index]) 集"
+            return episodeDisplayText(
+                session.episodeLabels[session.index]
+            )
         }
         return "第 \(session.index + 1) 集"
     }
@@ -1257,6 +1380,20 @@ struct PlayerPage: View {
     // MARK: 生命周期
 
     private func start() {
+        // 恢复防重入（优化轮 ㉕㉑）：小窗恢复/前台回
+        // 归可能让 onAppear 重跑 start——同一页第二
+        // 次只同步小窗设置，绝不重走取址/变体门控/
+        // 内核打开全链（那正是恢复时卡「正在检查可
+        // 用变体」、位置归零的来源）
+        if didStart {
+            pipBridge.autoStartEnabled = settings.autoPictureInPicture
+            softwarePipBridge.autoStartEnabled
+                = settings.autoPictureInPicture
+            engine.pipAutoEnabled = settings.autoPictureInPicture
+            DiaryStore.shared.add("播放页恢复：start 防重入，跳过重载")
+            return
+        }
+        didStart = true
         // 打开留痕（修复轮 32）：与详情页「点播放」一
         // 条成对——有前者没后者 = 冻在页面打开之前
         DiaryStore.shared.add("播放页打开：《\(request.title)》")
@@ -1299,6 +1436,23 @@ struct PlayerPage: View {
             title: session?.displayTitle ?? request.title,
             episodeLabel: activityEpisodeLabel
         )
+        // 小窗期间关灵动岛、小窗关闭再恢复（优化轮 ㉗）：
+        // 活动状态由引擎经软件小窗桥回调过来；页面
+        // 退出时清掉回调——小窗关闭的恢复只对仍在的
+        // 页面生效，已退出的页不再重建活动
+        engine.onSoftwarePiPActivity = { [weak self] active in
+            guard let self else { return }
+            if active {
+                activityManager.end()
+                DiaryStore.shared.add("小窗期间灵动岛活动已关闭")
+            } else {
+                activityManager.begin(
+                    title: session?.displayTitle ?? request.title,
+                    episodeLabel: activityEpisodeLabel
+                )
+                DiaryStore.shared.add("小窗关闭：灵动岛活动已恢复")
+            }
+        }
         if let initialResolve {
             // 延迟首播（修复轮 26）：页已推入，先出加载
             // 态（封面背景 + 转圈），取址在页内完成；
@@ -1421,12 +1575,18 @@ struct PlayerPage: View {
         } else if engine.phase == .idle,
                   activeRequest.url != nil
                     || !activeRequest.variants.isEmpty {
+            // 真卸空才重装，且必须带回离开时的位置
+            // （优化轮 ㉑：旧版从原始请求重装、位置归零）
+            var reload = effectiveRequest(activeRequest)
+            if engine.currentTime > 5,
+               engine.currentTime > reload.startPosition {
+                reload.startPosition = engine.currentTime
+            }
             DiaryStore.shared.add(
                 "播放页回前台：引擎已卸空，重装当前请求续播"
+                    + "（起始位置 \(Int(reload.startPosition)) 秒）"
             )
-            engine.load(
-                effectiveRequest(activeRequest), autoplay: true
-            )
+            engine.load(reload, autoplay: true)
         } else if engine.phase == .loading || initialResolving {
             armLoadingWatchdog()
         }
@@ -1526,6 +1686,18 @@ struct PlayerPage: View {
         case none
     }
 
+    /// 上一集末帧抓取（优化轮 ⑰）：只走软件内核的
+    /// kernelSnapshot（读当前解码帧、不落盘）；系统
+    /// 内核没有对应的无副作用取帧口子（captureScreenshot
+    /// 会写文件），回落封面卡
+    private func captureLastFrameImage() async -> UIImage? {
+        guard engine.activeKernel == .software,
+              let cgImage = await engine.softwareControl?
+                .kernelSnapshot()
+        else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+
     private func switchEpisode(
         previous: Bool, coverStyle: EpisodeCoverStyle = .animate
     ) async {
@@ -1534,6 +1706,12 @@ struct PlayerPage: View {
         defer { switching = false }
         saveProgressNow()
         session.lastError = nil
+        if coverStyle != .none {
+            // 切集瞬间先抓末帧（优化轮 ⑰）：必须赶在
+            // onNext/onPrevious 触发新集加载之前——加载
+            // 一开始旧帧就没了
+            episodeCardSnapshot = await captureLastFrameImage()
+        }
         if coverStyle == .animate {
             await raiseEpisodeCard(previous: previous)
         }
@@ -1560,10 +1738,11 @@ struct PlayerPage: View {
         )
         episodeCardSettled = false
         episodeCardOpacity = 1
-        withAnimation(.easeOut(duration: 0.28)) {
+        // 位移动效统一走面板基线（优化轮 ㉒）
+        withAnimation(PlayerPage.panelAnim) {
             episodeSlideOffset = previous ? slideSpan : -slideSpan
         }
-        try? await Task.sleep(nanoseconds: 280_000_000)
+        try? await Task.sleep(nanoseconds: 330_000_000)
         settleEpisodeCard()
     }
 
@@ -1590,7 +1769,7 @@ struct PlayerPage: View {
         }
         episodeCardGeneration += 1
         let generation = episodeCardGeneration
-        withAnimation(.easeOut(duration: 0.25)) {
+        withAnimation(PlayerPage.controlsAnim) {
             episodeCardOpacity = 0
         }
         Task {
@@ -1600,16 +1779,59 @@ struct PlayerPage: View {
             episodeCardSettled = false
             episodeCardOpacity = 1
             episodeSlideOffset = 0
+            episodeCardSnapshot = nil
         }
     }
 
     /// 封面卡立即清除（失败/打断路径，修复轮 25）
     private func clearEpisodeCard() {
         episodeCardGeneration += 1
+        cardFrameWaitGeneration += 1
         episodeCard = nil
         episodeCardSettled = false
         episodeCardOpacity = 1
         episodeSlideOffset = 0
+        episodeCardSnapshot = nil
+    }
+
+    /// 切集卡交接判定（优化轮 ⑰）：软件内核的
+    /// phase == .ready 只代表内核自报就绪（其位置是
+    /// 墙钟推算），帧可能还没上屏——旧版一 ready 就
+    /// 撤卡，撤完只剩黑屏/定格配转圈（用户截图实
+    /// 证：时长已拿到、帧没上）。改绑首帧证据：软
+    /// 件内核等 kernelHasRenderedFrame() 为真才撤
+    /// 卡；150ms 轮询、上限 4 秒兜底撤卡（帧证据异
+    /// 常时不把用户永困在卡上，之后由引擎的未上屏
+    /// 自愈/看门狗接手）。系统内核的 ready 由条目
+    /// 状态驱动、帧随至，沿用即撤
+    private func dismissCardOnFirstFrame() {
+        guard episodeCard != nil else { return }
+        guard engine.activeKernel == .software,
+              let control = engine.softwareControl else {
+            dismissEpisodeCard()
+            return
+        }
+        if control.kernelHasRenderedFrame() {
+            dismissEpisodeCard()
+            return
+        }
+        cardFrameWaitGeneration += 1
+        let generation = cardFrameWaitGeneration
+        Task {
+            for _ in 0..<26 {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard generation == cardFrameWaitGeneration,
+                      episodeCard != nil else { return }
+                if control.kernelHasRenderedFrame() { break }
+            }
+            guard generation == cardFrameWaitGeneration
+            else { return }
+            DiaryStore.shared.add(
+                "切集卡交接：首帧证据等待结束"
+                    + "（已渲染=\(control.kernelHasRenderedFrame())）"
+            )
+            dismissEpisodeCard()
+        }
     }
 
     /// 手势切集松手提交（修复轮 25）：卡方向与目标
@@ -1625,11 +1847,11 @@ struct PlayerPage: View {
             return
         }
         episodeCardGeneration += 1
-        withAnimation(.easeOut(duration: 0.3)) {
+        withAnimation(PlayerPage.panelAnim) {
             episodeSlideOffset = card.isNext ? -slideSpan : slideSpan
         }
         Task {
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? await Task.sleep(nanoseconds: 330_000_000)
             settleEpisodeCard()
             await switchEpisode(previous: previous, coverStyle: .alreadyUp)
         }
@@ -1644,7 +1866,7 @@ struct PlayerPage: View {
         }
         episodeCardGeneration += 1
         let generation = episodeCardGeneration
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+        withAnimation(PlayerPage.panelAnim) {
             episodeSlideOffset = 0
         }
         Task {
@@ -1652,6 +1874,7 @@ struct PlayerPage: View {
             guard generation == episodeCardGeneration,
                   !episodeCardSettled else { return }
             episodeCard = nil
+            episodeCardSnapshot = nil
         }
     }
 
@@ -1704,12 +1927,26 @@ struct PlayerPage: View {
 
     private func switchQuality(_ variant: PlaybackVariant) {
         let current = activeRequest
-        guard variant.quality != current.quality else { return }
+        // 判重改按变体本体（优化轮 ⑳）：同画质多线
+        // 路只比 quality 会把换线路误判成「已是当
+        // 前」直接跳过；url / 列表文本任一不同即真
+        // 切换
+        guard variant.quality != current.quality
+            || variant.url != current.url
+            || variant.playlistText != current.playlistText
+        else { return }
         var switched = current.withVariant(variant)
         switched.startPosition = engine.currentTime
         currentRequest = switched
         engine.load(switched, autoplay: true)
-        showToast("已切换到 \(variant.label)")
+        let title = qualityDisplayOptions(for: current)
+            .first {
+                $0.variant.quality == variant.quality
+                    && $0.variant.url == variant.url
+                    && $0.variant.playlistText
+                        == variant.playlistText
+            }?.title ?? variant.label
+        showToast("已切换到 \(title)")
     }
 
     // MARK: 控件显隐 / 提示
@@ -1761,7 +1998,11 @@ struct PlayerPage: View {
     }
 
     private func showControls() {
-        controlsVisible = true
+        // 显隐统一走动效基线（优化轮 ㉒）：旧版直接
+        // 置位、chrome 硬切出现
+        withAnimation(PlayerPage.controlsAnim) {
+            controlsVisible = true
+        }
         // 唤出时刻是隐藏计时的可信起点（修复轮 16）
         controlsShownAt = Date()
         controlsMenuOpen = false
@@ -1780,7 +2021,9 @@ struct PlayerPage: View {
             noteControlsInteraction()
             return
         }
-        controlsVisible = false
+        withAnimation(PlayerPage.controlsAnim) {
+            controlsVisible = false
+        }
         hideWork?.cancel()
         noteControlsInteraction()
     }
@@ -1825,7 +2068,9 @@ struct PlayerPage: View {
                !engine.isStalled, !showSettings, !showEpisodes,
                !controlsMenuOpen,
                scrubValue == nil, dragKind == .none {
-                controlsVisible = false
+                withAnimation(PlayerPage.controlsAnim) {
+                    controlsVisible = false
+                }
             } else if controlsVisible {
                 scheduleControlsHide()
             }
@@ -1875,7 +2120,9 @@ struct PlayerPage: View {
         locked = value
         lockPeek = false
         if value {
-            controlsVisible = false
+            withAnimation(PlayerPage.controlsAnim) {
+                controlsVisible = false
+            }
             showHint("已锁定，点屏幕显示锁图标")
         } else {
             showHint("已解锁")
@@ -1889,7 +2136,18 @@ struct PlayerPage: View {
         Color.clear
             .contentShape(Rectangle())
             .ignoresSafeArea()
-            .gesture(
+            // 双击改 simultaneous（优化轮 ㉓）：此前双
+            // 击是全页唯一的独占手势（.gesture），独占
+            // 识别器在手势仲裁里优先级最高、要等它裁
+            // 决才放行同场点按——控件第一次点按被拖住
+            // /吞掉、要点第二次的温床。改与单击/拖动/
+            // 长按同为 simultaneous：识别器只旁观、不
+            // 仲裁放行，按钮点按一次到位。双击与单击
+            // 的先后处理沿用轮 17 的 lastDoubleTapAt
+            // 跳过机制（本就按 simultaneous 顺序不定设
+            // 计）。控件层在手势层之上、按钮均为普通
+            // Button，点按不经本层
+            .simultaneousGesture(
                 SpatialTapGesture(count: 2)
                     .onEnded { value in handleDoubleTap(at: value.location) }
             )
@@ -2023,7 +2281,9 @@ struct PlayerPage: View {
         if controlsVisibleBeforeDoubleTap {
             if !controlsVisible { showControls() }
         } else if controlsVisible {
-            controlsVisible = false
+            withAnimation(PlayerPage.controlsAnim) {
+                controlsVisible = false
+            }
             hideWork?.cancel()
             noteControlsInteraction()
         }
@@ -2315,7 +2575,7 @@ struct PlayerPage: View {
                             .frame(width: 72, height: 72)
                             .glassEffect(.clear, in: Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PlayerPressButtonStyle())
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height)
             } else {
@@ -2333,7 +2593,7 @@ struct PlayerPage: View {
                                 .frame(width: 68, height: 68)
                                 .glassEffect(.clear, in: Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PlayerPressButtonStyle())
                         .padding(.trailing, 20)
                         .padding(.bottom, 92)
                     }
@@ -2385,6 +2645,10 @@ struct PlayerPage: View {
                         : "快退 \(Int(streakSeconds)) 秒")
                 } else if let target = dragSeekTarget {
                     badgeCapsule("\(clockText(target)) / \(clockText(engine.duration))")
+                } else if let scrub = scrubValue {
+                    // 进度条拖动目标时间气泡（优化轮
+                    // ㉔）：与全屏拖动的气泡同款
+                    badgeCapsule("\(clockText(scrub)) / \(clockText(engine.duration))")
                 } else if let levelBadge {
                     HStack(spacing: 10) {
                         Image(systemName: levelBadge.icon)
@@ -2677,7 +2941,7 @@ struct PlayerPage: View {
         }
         .padding(.horizontal, 12)
         .foregroundStyle(.white)
-        .buttonStyle(.plain)
+        .buttonStyle(PlayerPressButtonStyle())
     }
 
     private static func wallClock(_ date: Date) -> String {
@@ -2749,7 +3013,7 @@ struct PlayerPage: View {
         .glassEffect(.clear, in: RoundedRectangle(cornerRadius: 24))
         .padding(.horizontal, 12)
         .foregroundStyle(.white)
-        .buttonStyle(.plain)
+        .buttonStyle(PlayerPressButtonStyle())
     }
 
     /// 底部胶囊里的集数小字（修复轮 19）：只出「第 X 集」，
@@ -2758,7 +3022,9 @@ struct PlayerPage: View {
         guard let session,
               session.episodeLabels.indices.contains(session.index)
         else { return nil }
-        return "第 \(session.episodeLabels[session.index]) 集"
+        return episodeDisplayText(
+            session.episodeLabels[session.index]
+        )
     }
 
     private var portraitToolbar: some View {
@@ -2818,17 +3084,20 @@ struct PlayerPage: View {
             .simultaneousGesture(
                 TapGesture().onEnded { controlsMenuOpened() }
             )
-            if session?.onSelectEpisode != nil {
-                Button {
-                    showEpisodes = true
-                } label: {
-                    Image(systemName: "list.number")
-                        .frame(width: 40, height: 44)
-                }
+            // 全屏按钮（优化轮 ⑲）：原在此处的是选集
+            // 列表按钮，与胶囊左下角的集数入口重复（用
+            // 户点名没用）——换成全屏：竖屏点按转横屏
+            // 铺满、横屏点按回竖屏。选集仍走左下角集
+            // 数入口（竖屏）与上下集/滑动切集
+            Button {
+                toggleFullscreen()
+            } label: {
+                Image(systemName: fullscreenIconName)
+                    .frame(width: 40, height: 44)
             }
         }
         .foregroundStyle(.white)
-        .buttonStyle(.plain)
+        .buttonStyle(PlayerPressButtonStyle())
     }
 
     /// 定时停止菜单（横屏工具栏与竖屏底部胶囊共用，
@@ -2881,9 +3150,20 @@ struct PlayerPage: View {
                 ),
                 in: 0...max(engine.duration, 1)
             ) { editing in
-                if !editing, let value = scrubValue {
+                // 拖动解耦（优化轮 ㉔）：拖动中 set 只写
+                // 本地 scrubValue（滑块与时间标签走
+                // displayPosition 本地跟手），不碰引擎；
+                // 松手才发一次 seek。旧版松手即清
+                // scrubValue——软件内核 seek 慢，滑块立
+                // 刻弹回旧位置、等 seek 落位再跳过去，
+                // 观感就是拖动卡顿。现松手后钉住目标值，
+                // 等引擎位置追上（下方 onChange）或 2 秒
+                // 兜底才释放
+                if editing {
+                    scrubReleaseWork?.cancel()
+                } else if let value = scrubValue {
                     engine.seek(to: value)
-                    scrubValue = nil
+                    scheduleScrubRelease()
                 }
                 showControls()
             }
@@ -2892,6 +3172,30 @@ struct PlayerPage: View {
             .frame(height: 28)
         }
         .frame(height: 28)
+        // 钉住提前释放（优化轮 ㉔）：引擎位置追上目标
+        // （1.5 秒内）即清 scrubValue，滑块无缝交回
+        // 引擎位置；追不上由 scheduleScrubRelease 的
+        // 2 秒兜底释放
+        .onChange(of: engine.currentTime) { _, now in
+            if let target = scrubValue, abs(now - target) < 1.5 {
+                scrubReleaseWork?.cancel()
+                scrubValue = nil
+            }
+        }
+    }
+
+    /// 进度条钉住兜底释放（优化轮 ㉔）：松手 seek 后
+    /// 2 秒引擎仍没落位（seek 超时由引擎侧处理），
+    /// UI 不再无限钉住、滑块回到实际位置
+    private func scheduleScrubRelease() {
+        scrubReleaseWork?.cancel()
+        let work = DispatchWorkItem { [self] in
+            scrubValue = nil
+        }
+        scrubReleaseWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 2, execute: work
+        )
     }
 
     private var toolbar: some View {
@@ -2936,15 +3240,24 @@ struct PlayerPage: View {
                 .padding(.horizontal, 4)
             if activeRequest.variants.count > 1 {
                 Menu {
-                    ForEach(activeRequest.variants.sorted(by: { $0.quality > $1.quality }), id: \.quality) { variant in
+                    // 同画质多线路（优化轮 ⑳）：与设置
+                    // 面板共用展示项——线路标注 + 本体
+                    // 选中态；旧版以 quality 为 ForEach
+                    // id，重复画质 id 冲突行为未定义
+                    ForEach(
+                        qualityDisplayOptions(for: activeRequest)
+                    ) { option in
                         Button {
-                            switchQuality(variant)
+                            switchQuality(option.variant)
                             showControls()
                         } label: {
-                            if variant.quality == activeRequest.quality {
-                                Label(variant.label, systemImage: "checkmark")
+                            if option.isCurrent {
+                                Label(
+                                    option.title,
+                                    systemImage: "checkmark"
+                                )
                             } else {
-                                Text(variant.label)
+                                Text(option.title)
                             }
                         }
                     }
@@ -3002,13 +3315,14 @@ struct PlayerPage: View {
             .simultaneousGesture(
                 TapGesture().onEnded { controlsMenuOpened() }
             )
-            if session?.onSelectEpisode != nil {
-                Button {
-                    showEpisodes = true
-                } label: {
-                    Image(systemName: "list.number")
-                        .frame(width: 40, height: 48)
-                }
+            // 全屏按钮（优化轮 ⑲）：原选集列表按钮与
+            // 竖屏胶囊的集数入口重复，换成全屏切换；
+            // 横屏下选集走上下集按钮与滑动切集
+            Button {
+                toggleFullscreen()
+            } label: {
+                Image(systemName: fullscreenIconName)
+                    .frame(width: 40, height: 48)
             }
             sleepMenu
             // 小窗按钮常显（修复轮 13，同顶栏）；
@@ -3023,7 +3337,7 @@ struct PlayerPage: View {
             .opacity(pipPossibleNow ? 1 : 0.45)
         }
         .foregroundStyle(.white)
-        .buttonStyle(.plain)
+        .buttonStyle(PlayerPressButtonStyle())
     }
 
     private var qualityLabel: String {
@@ -3031,6 +3345,40 @@ struct PlayerPage: View {
             return "\(activeRequest.quality)P"
         }
         return activeRequest.variants.map(\.quality).max().map { "\($0)P" } ?? "自动"
+    }
+
+    /// 全屏按钮图标（优化轮 ⑲）：当前横屏出「退出
+    /// 全屏」、竖屏出「进入全屏」
+    private var fullscreenIconName: String {
+        windowSize.width > windowSize.height
+            ? "arrow.down.right.and.arrow.up.left"
+            : "arrow.up.left.and.arrow.down.right"
+    }
+
+    /// 全屏切换（优化轮 ⑲）：iOS 16+ 用窗口场景的
+    /// requestGeometryUpdate 请求方向——竖屏请求横
+    /// 屏铺满、横屏请求回竖屏。系统拒绝（系统方向
+    /// 锁定等）时把原因记进日记，不静默
+    private func toggleFullscreen() {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene }).first
+        else { return }
+        let toLandscape = windowSize.width <= windowSize.height
+        let mask: UIInterfaceOrientationMask =
+            toLandscape ? .landscape : .portrait
+        scene.requestGeometryUpdate(
+            UIWindowScene.GeometryPreferences.iOS(
+                interfaceOrientations: mask
+            )
+        ) { error in
+            DiaryStore.shared.add(
+                "全屏切换未生效：\(error.localizedDescription)"
+            )
+        }
+        showControls()
     }
 
     private func lockButton(peekOnly: Bool) -> some View {
@@ -3045,12 +3393,22 @@ struct PlayerPage: View {
                 // 与顶/底栏同批改 .clear 玻璃圆底
                 .glassEffect(.clear.interactive(), in: Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PlayerPressButtonStyle())
     }
 
     // MARK: 定时停止 / 截图
 
     static let speedOptions: [Double] = [0.5, 0.75, 1.0, 1.1, 1.25, 1.5, 2.0, 3.0]
+
+    /// 控件动效基线（优化轮 ㉒）：全页统一两条曲线
+    /// ——显隐走 easeInOut 0.22（此前 chrome 显隐是
+    /// 无动画硬切、与切集卡的动画并存就是「有的瞬
+    /// 切有的慢动」）；面板/卡片位移走适中 spring
+    /// （与切集卡弹回的既有手感同参）。按压反馈见
+    /// PlayerPressButtonStyle
+    static let controlsAnim: Animation = .easeInOut(duration: 0.22)
+    static let panelAnim: Animation =
+        .spring(response: 0.32, dampingFraction: 0.86)
 
     private var sleepSectionLabel: String {
         switch sleepOption {
@@ -3125,6 +3483,70 @@ struct PlayerPage: View {
     }
 }
 
+/// 播放页按钮按压反馈（优化轮 ㉒）：.plain 样式没
+/// 有任何按压反馈，点按看起来像没生效（与 ㉓ 的
+/// 「点了没反应」观感互相叠加）。按下缩 0.9 + 淡
+/// 0.75、松手回弹，时长压在显隐基线之内
+private struct PlayerPressButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.9 : 1)
+            .opacity(configuration.isPressed ? 0.75 : 1)
+            .animation(
+                .easeInOut(duration: 0.15),
+                value: configuration.isPressed
+            )
+    }
+}
+
+/// 清晰度展示项（优化轮 ⑳）：同画质多线路变体在
+/// 旧列表里是多行一模一样的「720P」——ForEach 以
+/// quality 为 id、重复 id 行为未定义；点按又被
+/// switchQuality 的 quality 判重挡住，两个 720P
+/// 点谁都一样。这里按画质分组：单线路沿用原标
+/// 签，多线路标「720P · 线路N」区分；isCurrent 按
+/// 变体本体（url / 列表文本）判定，不只看画质
+struct QualityDisplayOption: Identifiable {
+    let variant: PlaybackVariant
+    let title: String
+    let isCurrent: Bool
+    let id: String
+}
+
+/// 按请求构造清晰度展示项：画质降序（与旧列表同
+/// 序），当前变体按本体匹配标出
+func qualityDisplayOptions(
+    for request: PlaybackRequest
+) -> [QualityDisplayOption] {
+    let sorted = request.variants.sorted {
+        $0.quality > $1.quality
+    }
+    var totals: [Int: Int] = [:]
+    for variant in sorted {
+        totals[variant.quality, default: 0] += 1
+    }
+    var seen: [Int: Int] = [:]
+    return sorted.enumerated().map { index, variant in
+        var title = variant.label
+        if (totals[variant.quality] ?? 0) > 1 {
+            let line = (seen[variant.quality] ?? 0) + 1
+            seen[variant.quality] = line
+            title = "\(variant.label) · 线路\(line)"
+        }
+        let isCurrent = variant.quality == request.quality
+            && variant.url == request.url
+            && variant.playlistText == request.playlistText
+        let rawKey = variant.url?.absoluteString
+            ?? variant.playlistText ?? ""
+        return QualityDisplayOption(
+            variant: variant,
+            title: title,
+            isCurrent: isCurrent,
+            id: "\(rawKey)#\(index)"
+        )
+    }
+}
+
 // MARK: - 播放设置面板
 
 /// 播放设置：条目与顺序对齐 Flutter playback_sheets.dart
@@ -3134,8 +3556,9 @@ struct PlayerPage: View {
 /// 只给一行说明（见 README 对齐表）。
 struct PlaybackSettingsSheet: View {
     @ObservedObject var engine: PlaybackEngine
-    let variants: [PlaybackVariant]
-    let currentQuality: Int
+    /// 清晰度展示项（优化轮 ⑳）：调用方按当前请求
+    /// 算好（同画质多线路已分组标注、选中态按本体）
+    let qualityOptions: [QualityDisplayOption]
     let currentSpeed: Double
     let fit: VideoFitMode
     @Binding var eqBrightness: Int
@@ -3161,34 +3584,44 @@ struct PlaybackSettingsSheet: View {
         NavigationStack {
             List {
                 Section("倍速") {
-                    ForEach(PlayerPage.speedOptions, id: \.self) { speed in
-                        checkRow(
-                            title: speedLabel(speed),
-                            checked: speed == currentSpeed
-                        ) {
-                            onSpeed(speed)
+                    chipGrid {
+                        ForEach(
+                            PlayerPage.speedOptions, id: \.self
+                        ) { speed in
+                            chipButton(
+                                title: speedLabel(speed),
+                                selected: speed == currentSpeed
+                            ) {
+                                onSpeed(speed)
+                            }
                         }
                     }
                 }
-                if variants.count > 1 {
+                if qualityOptions.count > 1 {
                     Section("清晰度") {
-                        ForEach(
-                            variants.sorted(by: { $0.quality > $1.quality }),
-                            id: \.quality
-                        ) { variant in
-                            checkRow(
-                                title: variant.label,
-                                checked: variant.quality == currentQuality
-                            ) {
-                                onQuality(variant)
+                        chipGrid {
+                            ForEach(qualityOptions) { option in
+                                chipButton(
+                                    title: option.title,
+                                    selected: option.isCurrent
+                                ) {
+                                    onQuality(option.variant)
+                                }
                             }
                         }
                     }
                 }
                 Section("画面比例") {
-                    ForEach(VideoFitMode.allCases, id: \.self) { mode in
-                        checkRow(title: mode.label, checked: mode == fit) {
-                            onFit(mode)
+                    chipGrid {
+                        ForEach(
+                            VideoFitMode.allCases, id: \.self
+                        ) { mode in
+                            chipButton(
+                                title: mode.label,
+                                selected: mode == fit
+                            ) {
+                                onFit(mode)
+                            }
                         }
                     }
                 }
@@ -3332,6 +3765,53 @@ struct PlaybackSettingsSheet: View {
                 .font(.callout.monospacedDigit())
                 .frame(width: 40, alignment: .trailing)
         }
+    }
+
+    /// 选项胶囊组（优化轮 ⑳）：倍速/清晰度/画面比
+    /// 例由整行列表改横排小胶囊——旧版 8 个倍速占
+    /// 8 行、面板大半屏；自适应网格两行内排完，
+    /// 面板高度随之收紧
+    private func chipGrid<Content: View>(
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        LazyVGrid(
+            columns: [
+                GridItem(.adaptive(minimum: 72), spacing: 8)
+            ],
+            alignment: .leading,
+            spacing: 8,
+            content: content
+        )
+        .listRowInsets(
+            EdgeInsets(
+                top: 8, leading: 16, bottom: 8, trailing: 16
+            )
+        )
+        .listRowBackground(Color.clear)
+    }
+
+    private func chipButton(
+        title: String, selected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(
+                    selected ? .semibold : .regular
+                ))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(
+            selected
+                ? .regular.tint(
+                    appearance.themeColor.seed.opacity(0.5)
+                )
+                : .regular,
+            in: Capsule()
+        )
     }
 
     private func checkRow(

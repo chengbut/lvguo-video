@@ -1864,6 +1864,9 @@ final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
 protocol SoftwareKernelControlling: AnyObject {
     func kernelPlay()
     func kernelPause()
+    /// 引擎关停时的即时拆除：stop 同步执行，不等
+    /// 视图拆除（优化轮 ⑥ 软件内核单实例纪律）
+    func kernelStop()
     func kernelSeek(to seconds: Double)
     func kernelSetRate(_ rate: Float)
     func kernelSetMuted(_ muted: Bool)
@@ -1946,6 +1949,10 @@ final class PlaybackEngine: ObservableObject {
     // 恢复预算（Flutter PlaybackRecoveryBudget）
     private var recoveryAttempts = 0
     private var recoveryRefreshes = 0
+    /// 本次用户播放的发起时刻（优化轮 ⑮）：恢复链
+    /// 总时限的起算点，只在用户发起的新播放时重置，
+    /// 恢复链内的重开不重置
+    private var chainStartedAt = Date()
     private var recovering = false
     /// 恢复/重试取址任务句柄（修复轮 14，H6）：旧版两个
     /// Task 不捕获代次、不可取消，醒来无条件 load 旧集
@@ -2048,6 +2055,11 @@ final class PlaybackEngine: ObservableObject {
     private var softwareLastStateName = ""
     private var softwareReadyAt: Date?
     private var softwareFirstFrameSeen = false
+    /// 软件小窗活动期间（优化轮 ⑦）：帧走小窗旁路、
+    /// 页内进度回调停摆，卡死/未上屏判定一律暂停；
+    /// 小窗关闭时由 noteSoftwarePiPActivity 重置进度
+    /// 基线，给恢复留出重新推进的宽限
+    private var softwarePipActive = false
     private var softwareNotPresentedLogged = false
     private var softwareLastHeartbeatAt = Date.distantPast
     /// 回环媒体代理（修复轮 7）：软件内核本次打开用的
@@ -2130,6 +2142,15 @@ final class PlaybackEngine: ObservableObject {
     func shutdown() {
         guard !didShutdown else { return }
         didShutdown = true
+        // 软件内核同步关停（优化轮 ⑥）：旧版 shutdown
+        // 只停系统内核，软件内核全靠视图拆除来停——
+        // 拆除被小窗延迟时旧实例继续出声、与新实例
+        // 叠成双声音。引擎关停即命令软件内核即时拆除
+        if let control = softwareControl {
+            DiaryStore.shared.add("播放引擎关停：同步关停软件内核")
+            control.kernelStop()
+            softwareControl = nil
+        }
         recoveryTask?.cancel()
         recoveryTask = nil
         retryTask?.cancel()
@@ -2225,6 +2246,7 @@ final class PlaybackEngine: ObservableObject {
         if !inRecoveryChain {
             // 新的一次用户播放：格式失败计数、定性与
             // 探针结果全部重置；恢复链内的重开保留
+            chainStartedAt = Date()
             formatFailureRetries = 0
             chainFormatFatal = false
             probeVerdict = nil
@@ -2567,6 +2589,7 @@ final class PlaybackEngine: ObservableObject {
     /// 结论都经主队列送达，计数无竞态。
     private func probeAllVariants(
         targets: [VariantAuditTarget], sourceId: String, generation: Int,
+        onTargetVerdict: ((VariantAuditTarget, VariantVerdict) -> Void)? = nil,
         completion: (([Int: VariantVerdict]) -> Void)?
     ) {
         for target in targets where target.url == nil {
@@ -2603,6 +2626,7 @@ final class PlaybackEngine: ObservableObject {
                 let verdict = Self.verdict(from: findings)
                 for target in group {
                     verdicts[target.number] = verdict
+                    onTargetVerdict?(target, verdict)
                 }
                 if generation == self.loadGeneration {
                     for target in group {
@@ -2626,13 +2650,17 @@ final class PlaybackEngine: ObservableObject {
         }
     }
 
-    /// 明文优先门控：先探全部变体（并发），再决策——
-    /// 所选变体明文/未判定 → 按原计划打开；所选加密
-    /// 且有明文变体 → 改选序号最靠前的明文变体；
-    /// 全部直链变体均加密且无播放列表变体兜底 →
-    /// 如实失败（不进恢复阶梯：重取地址只会再拿到
-    /// 同一批加密变体）。整体 12 秒未出结论按原
-    /// 计划打开，迟到的结论只落审计行、不再改选。
+    /// 明文优先门控（优化轮改快速决策）：探针并发跑，
+    /// 但不再等全部探完——所选变体的结论一到且无须
+    /// 找替代（明文/未判定/自带密钥）就立即打开，其
+    /// 余变体的审计转后台只落日记；只有所选加密且无
+    /// 密钥时才等齐结论找明文/带钥替代。整体上限 4
+    /// 秒：到时按已得结论处理。决策规则——所选变体
+    /// 明文/未判定 → 按原计划打开；所选加密且有明文
+    /// 变体 → 改选序号最靠前的明文变体；全部直链变
+    /// 体均加密且无播放列表变体兜底 → 如实失败（不
+    /// 进恢复阶梯：重取地址只会再拿到同一批加密变
+    /// 体）。迟到的结论只落审计行、不再改选。
     /// 修复轮 10 的优先级调整：所选变体自带密钥时
     /// 排在明文优先之前（不改选，路由层固定软件内
     /// 核带钥打开）；所选无密钥、无明文时再改选自
@@ -2658,16 +2686,8 @@ final class PlaybackEngine: ObservableObject {
             }
             self.openWithRouting(finalRequest ?? request, generation: generation)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
-            guard let self, generation == self.loadGeneration,
-                  !decided else { return }
-            DiaryStore.shared.add("变体审计：检查超时，按原计划打开")
-            decide(nil, false)
-        }
-        probeAllVariants(
-            targets: targets, sourceId: request.sourceId,
-            generation: generation
-        ) { [weak self] verdicts in
+        var collected: [Int: VariantVerdict] = [:]
+        let evaluate: ([Int: VariantVerdict]) -> Void = { [weak self] verdicts in
             guard let self, !decided else { return }
             guard case .encrypted = verdicts[selected.number] ?? .unknown("") else {
                 decide(nil, false)
@@ -2741,6 +2761,39 @@ final class PlaybackEngine: ObservableObject {
             let anyKeyed = urlTargets.contains { $0.hasKey }
             decide(nil, allEncrypted && !anyKeyed && !hasPlaylistFallback)
         }
+        // 整体上限 4 秒：到时按已得结论处理（未判定
+        // 的变体在 evaluate 里按未判定走，与旧超时口径
+        // 一致，但不再干等全部探针探完）
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, generation == self.loadGeneration,
+                  !decided else { return }
+            DiaryStore.shared.add("变体审计：检查超时，按已得结论处理")
+            evaluate(collected)
+        }
+        probeAllVariants(
+            targets: targets, sourceId: request.sourceId,
+            generation: generation,
+            onTargetVerdict: { [weak self] target, verdict in
+                guard let self, generation == self.loadGeneration,
+                      !decided else { return }
+                collected[target.number] = verdict
+                guard target.isSelected else { return }
+                // 所选变体已判定且无须找替代（明文 /
+                // 未判定 / 自带密钥）→ 立即打开；其余
+                // 变体的审计继续在后台跑完、只落日记
+                if case .encrypted = verdict, !selected.hasKey {
+                    return
+                }
+                DiaryStore.shared.add(
+                    "变体审计：所选变体已判定，先行打开（其余审计转后台）"
+                )
+                decide(nil, false)
+            },
+            completion: { [weak self] verdicts in
+                guard let self, !decided else { return }
+                evaluate(verdicts)
+            }
+        )
     }
 
     /// 系统内核打开：组装 AVURLAsset（带头走资源代理）
@@ -3344,6 +3397,18 @@ final class PlaybackEngine: ObservableObject {
         DiaryStore.shared.add(
             "软件内核首帧已渲染（视图状态：\(softwareControl?.kernelViewStateDescription() ?? "无视图")）"
         )
+        // 首帧即就绪证据（优化轮 ②）：readyToPlay 状
+        // 态回调丢失/迟到时，位置（墙钟推算）照走、
+        // 封面却永不撤，就是用户看到的假播放——解码
+        // 帧真到了就按首帧置就绪、撤封面；反之帧永
+        // 远不到时 phase 停在 loading，30 秒加载超时
+        // 会如实失败，不再无限假播放
+        if phase == .loading {
+            DiaryStore.shared.add(
+                "软件内核首帧先于就绪状态到达，按首帧置就绪"
+            )
+            noteSoftwareReady()
+        }
     }
 
     /// 软件内核已就绪（出画面前一步）：置 ready，
@@ -3402,6 +3467,12 @@ final class PlaybackEngine: ObservableObject {
         }
         bufferedPosition = buffered
         isPlaying = playing
+        // seek 落地探测（优化轮 ㉔）：内核 seek 完成
+        // 回调没来时，位置进入目标 2 秒内也算落地
+        if softwareSeekInFlight,
+           abs(time - softwareSeekIssuedTarget) <= 2 {
+            noteSoftwareSeekFinished()
+        }
         // 缓冲首次越过 0 单独记一行（修复轮 7）：build 6
         // 的故障形态正是缓冲恒 0，这一跃迁是取流活
         // 过来的最早证据，与恒 0 挂起一眼可分
@@ -3420,7 +3491,8 @@ final class PlaybackEngine: ObservableObject {
         // 上屏条件（首帧已渲染 + 视图在 window 内且
         // frame 非零）→ 明确记「在播但画面未上屏」并
         // 触发一次重挂自愈，与「真失败」区分开
-        if phase == .ready, !softwareNotPresentedLogged,
+        if phase == .ready, !softwarePipActive,
+           !softwareNotPresentedLogged,
            let readyAt = softwareReadyAt,
            Date().timeIntervalSince(readyAt) > 5,
            !(softwareFirstFrameSeen
@@ -3453,7 +3525,7 @@ final class PlaybackEngine: ObservableObject {
         if let a = abA, let b = abB, time >= b {
             seek(to: a)
         }
-        if intentToPlay, phase == .ready,
+        if intentToPlay, phase == .ready, !softwarePipActive,
            Date().timeIntervalSince(lastProgressAt) > 10 {
             lastProgressAt = Date()
             softwareKernelFailed("软件内核画面长时间没有进度")
@@ -3589,6 +3661,26 @@ final class PlaybackEngine: ObservableObject {
         return result
     }
 
+    /// 小窗活动状态通知（优化轮 ⑦）：小窗开启 → 暂
+    /// 停卡死与未上屏判定；小窗关闭 → 进度基线与就
+    /// 绪时刻从恢复当刻重算。旧版小窗期间页内进度
+    /// 停摆、基线冻结，恢复后 0.2 秒看门狗就误判
+    /// 「画面长时间没有进度」、触发整条无谓重载链
+    /// 软件小窗活动状态外发（优化轮 ㉗）：播放页借
+    /// 它在小窗期间关灵动岛活动、小窗关闭再恢复
+    var onSoftwarePiPActivity: ((Bool) -> Void)?
+    func noteSoftwarePiPActivity(_ active: Bool) {
+        if active {
+            softwarePipActive = true
+        } else {
+            softwarePipActive = false
+            lastProgressAt = Date()
+            if phase == .ready { softwareReadyAt = Date() }
+            DiaryStore.shared.add("软件内核小窗关闭：卡死判定基线已重置（恢复宽限）")
+        }
+        onSoftwarePiPActivity?(active)
+    }
+
     /// 软件内核独立看门狗（修复轮 14，H7）：每 5 秒
     /// 自查一轮，不依赖任何进度回调——旧版卡死判定
     /// 写在 noteSoftwareProgress 内部，内核挂死、回
@@ -3605,6 +3697,7 @@ final class PlaybackEngine: ObservableObject {
                   self.activeKernel == .software else { return }
             self.armSoftwareStallWatchdog(generation: generation)
             guard self.intentToPlay, self.phase == .ready,
+                  !self.softwarePipActive,
                   Date().timeIntervalSince(self.lastProgressAt) > 10
             else { return }
             // 先刷新计时防连环触发：失败处理会进恢复
@@ -3659,12 +3752,21 @@ final class PlaybackEngine: ObservableObject {
         onProgress?(currentTime, duration)
     }
 
+    /// 软件内核 seek 串行化状态（优化轮 ㉔）：队列
+    /// 深度 1——在飞一个、只记最新目标；旧版每次调
+    /// 用都直发内核，拖动时一串 seek 叠着取流解密，
+    /// 卡界面甚至挂死不播
+    private var softwareSeekInFlight = false
+    private var softwareSeekIssuedTarget: Double = 0
+    private var softwareSeekLatestTarget: Double = 0
+    private var softwareSeekOrigin: Double = 0
+    private var softwareSeekSerial = 0
+
     func seek(to seconds: Double) {
         let target = max(0, seconds)
         lastProgressAt = Date()
         if activeKernel == .software {
-            currentTime = target
-            softwareControl?.kernelSeek(to: target)
+            requestSoftwareSeek(target)
             return
         }
         player.seek(
@@ -3672,6 +3774,54 @@ final class PlaybackEngine: ObservableObject {
             toleranceBefore: .zero,
             toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600)
         )
+    }
+
+    /// 软件内核 seek 入口（优化轮 ㉔）：一串 seek 只
+    /// 保留最新目标——在飞时只更新目标不新发，等在
+    /// 飞的落地后直接追最新目标
+    private func requestSoftwareSeek(_ target: Double) {
+        if !softwareSeekInFlight {
+            softwareSeekOrigin = currentTime
+        }
+        currentTime = target
+        softwareSeekLatestTarget = target
+        if softwareSeekInFlight { return }
+        issueSoftwareSeek(target)
+    }
+
+    private func issueSoftwareSeek(_ target: Double) {
+        softwareSeekInFlight = true
+        softwareSeekIssuedTarget = target
+        softwareSeekSerial += 1
+        let serial = softwareSeekSerial
+        softwareControl?.kernelSeek(to: target)
+        // seek 硬超时 6 秒（优化轮 ㉔）：内核 seek 挂
+        // 死（代理按新偏移取流不回）时放弃本次、回
+        // seek 前的位置续播，绝不挂死界面
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            guard let self, self.softwareSeekInFlight,
+                  self.softwareSeekSerial == serial else { return }
+            DiaryStore.shared.add(
+                "软件内核 seek 超时 6 秒，放弃并回原位 "
+                    + "\(Int(self.softwareSeekOrigin)) 秒续播"
+            )
+            self.softwareSeekInFlight = false
+            self.softwareSeekSerial += 1
+            self.currentTime = self.softwareSeekOrigin
+            self.softwareControl?.kernelSeek(to: self.softwareSeekOrigin)
+        }
+    }
+
+    /// 软件内核 seek 落地（coordinator 的 seek 完成
+    /// 回调与进度探测共用）：有更新的目标在等就直
+    /// 接追过去，没有就收尾
+    func noteSoftwareSeekFinished() {
+        guard softwareSeekInFlight else { return }
+        softwareSeekInFlight = false
+        softwareSeekSerial += 1
+        if abs(softwareSeekLatestTarget - softwareSeekIssuedTarget) > 0.5 {
+            issueSoftwareSeek(softwareSeekLatestTarget)
+        }
     }
 
     /// 长按倍速的临时速率：只改当前内核的实际速率，
@@ -3722,6 +3872,17 @@ final class PlaybackEngine: ObservableObject {
             scheduleRecovery(reason: reason, raw: raw, attempt: recoveryAttempts)
             return
         }
+        // 恢复链总时限（优化轮 ⑮）：单次用户播放从
+        // 发起到落失败页最多 75 秒——旧版阶梯 6 次尝
+        // 试叠加每次最长 30 秒加载超时与无超时的重新
+        // 取址，能转好几分钟，观感就是无限转圈
+        if Date().timeIntervalSince(chainStartedAt) > 75 {
+            DiaryStore.shared.add(
+                "恢复链已达总时限 75 秒，停止重试落失败页"
+            )
+            failNow(reason: reason, raw: raw)
+            return
+        }
         guard recoveryAttempts < 6, onRecover != nil else {
             // 恢复预算耗尽仍没打开、软件内核还没试过：
             // 先换软件内核同计划再试一次（云盘修复）。
@@ -3756,6 +3917,25 @@ final class PlaybackEngine: ObservableObject {
         scheduleRecovery(reason: reason, raw: raw, attempt: attempt)
     }
 
+    /// 带硬超时的异步执行（优化轮 ⑮）：超时返回 nil，
+    /// 原任务随任务组取消
+    private func withTimeout<T>(
+        seconds: Double, _ operation: @escaping () async -> T?
+    ) async -> T? {
+        await withTaskGroup(of: T?.self) { group in
+            group.addTask { await operation() }
+            group.addTask {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(seconds * 1_000_000_000)
+                )
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
     /// 恢复阶梯的一次取址调度（普通失败与格式类确认
     /// 共用）：退避后问 onRecover 要新计划，拿到就重开
     /// （标记恢复链，load 不重置格式失败计数）；拿不到
@@ -3775,7 +3955,17 @@ final class PlaybackEngine: ObservableObject {
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard let self, generation == self.loadGeneration else { return }
             let recover = self.onRecover
-            let fresh = await recover?(reason, attempt)
+            // 重新取址也要有硬超时（优化轮 ⑮）：模块
+            // 取址挂死时旧版无限 await，整条恢复链永
+            // 远停在转圈；20 秒不回按取不到处理
+            let fresh: PlaybackRequest?
+            if let recover {
+                fresh = await self.withTimeout(seconds: 20) {
+                    await recover(reason, attempt)
+                }
+            } else {
+                fresh = nil
+            }
             guard generation == self.loadGeneration else { return }
             self.recovering = false
             if var fresh {
@@ -3805,6 +3995,12 @@ final class PlaybackEngine: ObservableObject {
     }
 
     private func failNow(reason: String, raw: String) {
+        // 落失败页即终局（优化轮 ⑮）：取消未醒的恢
+        // 复任务，防失败页出现后恢复链又把播放拉回
+        // 转圈（无限转圈的另一半根源）
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        recovering = false
         intentToPlay = false
         player.pause()
         phase = .failed

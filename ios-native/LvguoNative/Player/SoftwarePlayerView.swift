@@ -224,6 +224,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     @Published var isPossible = false
     @Published var isActive = false
     var onStopped: (() -> Void)?
+    /// 小窗活动状态变化（优化轮 ⑦）：coordinator 借
+    /// 它通知引擎暂停/恢复卡死判定并重置恢复基线
+    var onActivityChanged: ((Bool) -> Void)?
     var onFailed: ((String) -> Void)?
     /// coordinator 注册的延迟拆除（小窗中退出页面时
     /// teardown 先挂起，小窗关闭后由托管方调用）
@@ -521,7 +524,13 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         guard let controller else {
             DiaryStore.shared.add(
                 "软件内核小窗启动请求但控制器未就绪（源未上屏）")
-            if manual { onFailed?("小窗暂不可用") }
+            if manual {
+                onFailed?("小窗暂不可用")
+            } else {
+                // 自动路径：源尚未备好不是定局，1 秒
+                // 后重试一次（优化轮 ㉖）
+                scheduleAutoStartRetry()
+            }
             return
         }
         if controller !== controllerBefore {
@@ -556,6 +565,28 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             return
         }
         startNow(manual: manual)
+    }
+
+    /// 自动启动重试（优化轮 ㉖）：回桌面那一瞬间小
+    /// 窗源可能还没备好（控制器未建 / possible 未
+    /// 翻真），一次启动落空就静默失败、用户无感知。
+    /// 自动路径（manual=false）失败后 1 秒重试一次，
+    /// 只重试一次、成功即清；手动路径不重试（失败
+    /// 立即 toast，让用户自己再点）
+    private var autoStartRetryWork: DispatchWorkItem?
+    private func scheduleAutoStartRetry() {
+        guard autoStartRetryWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.autoStartRetryWork = nil
+            guard !self.isActive else { return }
+            DiaryStore.shared.add(
+                "软件内核小窗自动启动重试一次（回桌面时首启未就绪）"
+            )
+            self.start(manual: false)
+        }
+        autoStartRetryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
     }
 
     /// 待启动补启（修复轮 17）：possible 翻真时由 KVO
@@ -694,6 +725,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         pendingWatchdog = nil
         pendingStart = false
         isActive = true
+        onActivityChanged?(true)
         DiaryStore.shared.add("软件内核小窗已开始")
     }
 
@@ -716,6 +748,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         startWatchdog?.cancel()
         cancelAlignmentSnapshots()
         isActive = false
+        onActivityChanged?(false)
         DiaryStore.shared.add("软件内核小窗已关闭")
         onStopped?()
     }
@@ -1493,6 +1526,13 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         if !request.decryptionKeyHex.isEmpty {
             options.formatContextOptions["decryption_key"] = request.decryptionKeyHex
         }
+        // 打开提速（优化轮 ③）：FFmpeg 默认探测上限
+        // probesize 5MB / analyzeduration 5 秒，慢 CDN
+        // 上光探测就耗数秒、还排在变体门控之后串行发
+        // 生。压到 2MB / 2 秒：短剧流的流信息在文件
+        // 头部足够判定，moov 定位不受 probesize 约束
+        options.formatContextOptions["probesize"] = "2097152"
+        options.formatContextOptions["analyzeduration"] = "2000000"
         if request.startPosition > 0 {
             options.startPlayTime = request.startPosition
         }
@@ -1537,6 +1577,13 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 中退出页面走延迟拆除时它随 coordinator 被
         /// 桥续命，帧供给不中断
         private var pipTap: SoftwarePiPFrameTap?
+        /// 软件内核单实例登记（优化轮 ⑥）：全 App 同
+        /// 一时刻只许一个软件内核会话存活发声。新会话
+        /// attach 时若登记着已成孤儿的旧会话（小窗延
+        /// 迟拆除遗留 / 引擎已释放 / 控制权已易主），
+        /// 先同步关停它再建新层——双声音的根源就是旧
+        /// 实例没停干净、新实例又开口
+        private static weak var liveCoordinator: Coordinator?
 
         func attach(
             container: SoftwarePlayerContainerView, request: PlaybackRequest,
@@ -1546,6 +1593,11 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             self.container = container
             self.engine = engine
             self.pipBridge = pipBridge
+            // 小窗活动状态转引擎（优化轮 ⑦）：开启暂
+            // 停卡死判定、关闭重置恢复基线
+            pipBridge.onActivityChanged = { [weak self] active in
+                self?.engine?.noteSoftwarePiPActivity(active)
+            }
             pipBridge.deferredTeardownHandler = { [weak self] in
                 self?.teardownNow()
             }
@@ -1573,6 +1625,17 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 }
             }
             guard let url = request.url else { return }
+            // 单实例纪律（优化轮 ⑥）：登记在册的旧会话
+            // 若已成孤儿（延迟拆除中 / 引擎已释放 / 控
+            // 制权已易主），先同步关停再建新层；仍在正
+            // 常服务的旧会话（推荐流相邻条目）不动
+            if let previous = Self.liveCoordinator, previous !== self,
+               !previous.tornDown,
+               previous.deferredTeardown || previous.engine == nil
+                || previous.engine?.softwareControl !== previous {
+                previous.forceStopForReplacement()
+            }
+            Self.liveCoordinator = self
             // 强制 FFmpeg 内核：不让 KSPlayerLayer 先试
             // 它自带的 AVPlayer 实现（那正是拒收这类
             // 格式的内核），也不启用它的二线自动切换，
@@ -1702,6 +1765,22 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             }
         }
 
+        /// 孤儿会话替换关停（优化轮 ⑥）：小窗在播先停
+        /// 小窗（其 didStop 回调会再走一遍延迟拆除，
+        /// tornDown 守门保证单次），随后即时拆除——
+        /// stop 同步执行，新会话 attach 完成时旧会话
+        /// 必已静音
+        func forceStopForReplacement() {
+            DiaryStore.shared.add(
+                "软件内核单实例纪律：新会话开启，同步关停孤儿旧会话"
+            )
+            if pipBridge?.isActive == true {
+                pipBridge?.stop()
+            }
+            deferredTeardown = false
+            teardownNow(immediateStop: true)
+        }
+
         func teardown() {
             // 小窗进行中退出播放页（修复轮 11）：内核
             // 不能停——小窗的帧源就是这个 layer。拆除
@@ -1734,9 +1813,12 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 视图脱挂；② 下一 runloop 才 stop()；③ 再
         /// 下一拍才把 layer 置 nil。全程凭 tornDown
         /// 只执行一次
-        func teardownNow() {
+        func teardownNow(immediateStop: Bool = false) {
             guard !tornDown else { return }
             tornDown = true
+            if Self.liveCoordinator === self {
+                Self.liveCoordinator = nil
+            }
             FFmpegDiaryLogHandler.shared.endSession()
             pendingErrorWork?.cancel()
             finished = true
@@ -1756,6 +1838,15 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             guard let layerToStop = layer else { return }
             layerToStop.player.view?.removeFromSuperview()
             container?.host(nil)
+            if immediateStop {
+                // 替换/引擎关停路径（优化轮 ⑥）：同步
+                // stop，不等下一拍——新会话开口前旧会
+                // 话必须已经静音；stop 已同步完成，layer
+                // 随即置 nil，不再走两拍拆除
+                layerToStop.stop()
+                if layer === layerToStop { layer = nil }
+                return
+            }
             DispatchQueue.main.async { [weak self] in
                 layerToStop.stop()
                 DispatchQueue.main.async { [weak self] in
@@ -1924,8 +2015,16 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             layer?.player.pause()
         }
 
+        func kernelStop() {
+            teardownNow(immediateStop: true)
+        }
+
         func kernelSeek(to seconds: Double) {
-            layer?.player.seek(time: seconds) { _ in }
+            layer?.player.seek(time: seconds) { [weak self] _ in
+                // seek 落地回告引擎（优化轮 ㉔）：引擎
+                // 据此串行化 seek 队列、追最新目标
+                self?.engine?.noteSoftwareSeekFinished()
+            }
         }
 
         func kernelSetRate(_ rate: Float) {

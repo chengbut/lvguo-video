@@ -662,13 +662,18 @@ private struct HistoryPosterCell: View {
                             if resuming {
                                 ProgressView().tint(.white)
                             } else {
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 12, weight: .bold))
+                                // 优化轮 ⑱（用户点名）：继续
+                                // 播放按钮由播放三角图标改成
+                                // 文字「继续播放」胶囊
+                                Text("继续播放")
+                                    .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.white)
+                                    .lineLimit(1)
                             }
                         }
-                        .frame(width: 30, height: 30)
-                        .background(.black.opacity(0.5), in: Circle())
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.55), in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .padding(5)
