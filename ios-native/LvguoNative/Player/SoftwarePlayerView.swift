@@ -1062,7 +1062,8 @@ final class SoftwarePiPFrameTap {
     /// 把防抖的待定候选清掉，免得它事后又把速率打回
     /// 去；全程留痕，下次真机一验便知
     func applyPiPPlayState(_ playing: Bool) {
-        guard let player = frameSourceProvider?().player else { return }
+        guard let source = frameSourceProvider?() else { return }
+        let player = source.player
         let rate = playing ? Double(player.playbackRate) : 0
         pendingRate = nil
         anchor(at: player.currentPlaybackTime, rate: rate)
