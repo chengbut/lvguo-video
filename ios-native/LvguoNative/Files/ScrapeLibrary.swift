@@ -209,6 +209,11 @@ if let active = activeScrapeJob,
    Self.scrapeKey(
     sourceId: active.source.id, folderRef: active.folderRef
    ) == key {
+// 入队留痕（修复轮 32）：刮削全链静默是「刮削也
+// 没有」无从定位的根源——入队/跳过/完成都记日记
+DiaryStore.shared.add(
+"刮削跳过：「\(folderName)」已在刮或已排队"
+)
 return false
 }
 if scrapeQueue.contains(where: {
@@ -216,8 +221,14 @@ Self.scrapeKey(
     sourceId: $0.source.id, folderRef: $0.folderRef
 ) == key
 }) {
+DiaryStore.shared.add(
+"刮削跳过：「\(folderName)」已在刮或已排队"
+)
 return false
 }
+DiaryStore.shared.add(
+"刮削入队：「\(folderName)」(源「\(source.name)」)"
+)
 rememberWatched(
 sourceId: source.id, folderRef: folderRef ?? "",
 folderName: folderName
@@ -247,6 +258,14 @@ library: self
 ) { [weak self] phase in
 self?.updateScrapePhase(jobId: jobId, phase: phase)
 }
+DiaryStore.shared.add(
+"刮削完成：「\(job.folderName)」"
++ "\(outcome.showCount) 部剧 / "
++ "\(outcome.fileCount) 个文件，匹配 "
++ "\(outcome.matchedCount) 部"
++ (outcome.notes.isEmpty
+    ? "" : "；注：\(outcome.notes.joined(separator: "；"))")
+)
 if outcome.fileCount == 0,
    let first = outcome.notes.first {
 self.lastScrapeNote = "「\(job.folderName)」\(first)"
@@ -295,6 +314,12 @@ sources: [FileSource], tmdbKey: String
 guard !continuousChecked else { return }
 continuousChecked = true
 let watched = watchedFolders
+// 回查留痕（修复轮 32）：名单是空的就明说——用户
+// 以为「打开就自动刮」，其实从没刮过的文件夹不在
+// 名单里，这行就是判读依据
+DiaryStore.shared.add(
+"持续刮削回查：已刮过的文件夹 \(watched.count) 个"
+)
 guard !watched.isEmpty else { return }
 Task {
 for entry in watched {

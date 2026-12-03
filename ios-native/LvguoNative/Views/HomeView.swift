@@ -18,13 +18,6 @@ struct HomeView: View {
         settings.homeFollowKind == "file" ? .file : .station
     }
 
-    private var sourceKindBinding: Binding<SourceKind> {
-        Binding(
-            get: { sourceKind },
-            set: { settings.homeFollowKind = $0 == .file ? "file" : "module" }
-        )
-    }
-
     /// 首页页头呈现的当前源名字（修复轮 29 追加）
     private var currentSourceName: String {
         sourceKind == .station
@@ -81,14 +74,13 @@ struct HomeView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         VStack(alignment: .leading, spacing: 10) {
                             headerRow
-                            // 页头第二行只剩分段（修复轮 29
-                            // 补修）：推荐流/网格切换撤出页
-                            // 头——与资源页该源下方的「首页
-                            // 展示」设置重复，只留一处
-                            HStack(spacing: 8) {
-                                GlassSegmentedControl(selection: sourceKindBinding)
-                                Spacer()
-                            }
+                            // 「站源/文件源」分段已删（修复轮
+                            // 32，用户点名）：与资源页「设为
+                            // 当前」重复——首页只跟随资源页
+                            // 的决定，不再自带切换开关（切
+                            // 到网格源时它冒出来、流源时又
+                            // 不在，正是用户说的「切换其他
+                            // 源会自动出现」）
                         }
                         .padding()
                         ScrollView {
@@ -138,6 +130,12 @@ struct HomeView: View {
             // 源页改当前源切回首页时旧源推荐流会残留顶
             // 上来（2.1.0 真机「切换其他源会自动出现」）
             .onChange(of: store.currentSourceId) { _, newId in
+                // 跟随留痕（修复轮 32）：「设为当前」链路
+                // 定位用——资源页点按与首页实际跟随各记
+                // 一条，日记一对就知道断在哪一段
+                DiaryStore.shared.add(
+                    "首页跟随：当前模块变为「\(store.currentModule?.name ?? newId)」"
+                )
                 applyStationMode()
                 if itemsModuleId != newId {
                     items = []
@@ -147,6 +145,17 @@ struct HomeView: View {
                     page = 1
                     hasMore = false
                 }
+            }
+            .onChange(of: settings.homeFollowKind) { _, newKind in
+                DiaryStore.shared.add(
+                    "首页跟随：源类变为 \(newKind == "file" ? "文件源" : "站源")"
+                        + "，当前文件源「\(fileStore.currentSource?.name ?? "无")」"
+                )
+            }
+            .onChange(of: fileStore.currentSourceId) { _, _ in
+                DiaryStore.shared.add(
+                    "首页跟随：当前文件源变为「\(fileStore.currentSource?.name ?? "无")」"
+                )
             }
         }
     }
@@ -410,7 +419,12 @@ struct HomeView: View {
                     if !libShows.isEmpty {
                         LibrarySectionView(source: current, shows: libShows)
                     } else {
-                        Text("这个源还没有片库。在文件浏览里选文件夹点「刮削片库」，刮完这里就是海报墙。")
+                        // 空片库引导（修复轮 32）：把刮削入
+                        // 口说到明处——点下方卡片进文件浏览，
+                        // 长按一个文件夹选「刮削片库」（或
+                        // 工具栏魔杖），刮完这里就是海报墙；
+                        // 刮过的文件夹之后每次打开自动回查
+                        Text("这个源还没有片库。点下方卡片进文件浏览，长按一个文件夹选「刮削片库」，刮完这里就是海报墙。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }

@@ -173,11 +173,11 @@ struct DownloadsView: View {
             if job.isHLS, job.hlsTotal > 0 {
                 parts.append("分片 \(job.hlsDone)/\(job.hlsTotal)")
             } else if job.bytes > 0 {
-                parts.append(sizeLabel(job.bytes))
+                parts.append(storageSizeText(job.bytes))
             }
         }
         if job.state == "completed", job.bytes > 0 {
-            parts.append(sizeLabel(job.bytes))
+            parts.append(storageSizeText(job.bytes))
         }
         return parts.filter { !$0.isEmpty }.joined(separator: " · ")
     }

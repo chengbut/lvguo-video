@@ -207,14 +207,16 @@ enum ThemeColorOption: String, CaseIterable {
 }
 
 /// 外观设置：键名与 Flutter LocalStore 的全局设置一致
-/// （themeMode / pureBlack / followSystemColor / themeColor /
+/// （themeMode / pureBlack / themeColor /
 /// displayMode / historyTab / blurCoversButton /
 /// blurCoversLaunch / blurAllCovers），单独落盘 appearance.json。
+/// followSystemColor 已删（修复轮 32 清理）：落盘回读
+/// 齐全却全树无任何生效读取点，是个假设置项；旧
+/// appearance.json 里的同名键从此被忽略，无害
 @MainActor
 final class AppearanceStore: ObservableObject {
     @Published var themeMode: String { didSet { save() } }
     @Published var pureBlack: Bool { didSet { save() } }
-    @Published var followSystemColor: Bool { didSet { save() } }
     @Published var themeColorName: String { didSet { save() } }
     @Published var displayMode: String { didSet { save() } }
     @Published var historyTab: Bool { didSet { save() } }
@@ -246,8 +248,6 @@ final class AppearanceStore: ObservableObject {
         let mode = JSON.dictString(source["themeMode"])
         themeMode = Self.themeModes.contains { $0.0 == mode } ? mode : "system"
         pureBlack = JSON.dictBool(source["pureBlack"])
-        followSystemColor = source["followSystemColor"] == nil
-            ? true : JSON.dictBool(source["followSystemColor"])
         let colorName = JSON.dictString(source["themeColor"])
         themeColorName = ThemeColorOption(rawValue: colorName)?.rawValue
             ?? ThemeColorOption.orange.rawValue
@@ -292,7 +292,6 @@ final class AppearanceStore: ObservableObject {
         AppData.writeJSON([
             "themeMode": themeMode,
             "pureBlack": pureBlack,
-            "followSystemColor": followSystemColor,
             "themeColor": themeColorName,
             "displayMode": displayMode,
             "historyTab": historyTab,

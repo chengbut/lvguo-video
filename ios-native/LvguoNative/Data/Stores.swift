@@ -351,6 +351,10 @@ struct StationHistoryEntry: Identifiable {
 
     var id: String { dramaId }
     var finished: Bool { duration > 1 && position >= duration - 1 }
+    /// 集号（修复轮 32 收敛）：标签能转数字就用标签，
+    /// 否则按 0 基下标 +1——原先同一表达式在历史/详情/
+    /// 推荐流四处各抄一份，统一收回条目本体
+    var episodeNumber: Int { Int(episodeLabel) ?? episodeIndex + 1 }
 
     func toJSON() -> [String: Any] {
         [

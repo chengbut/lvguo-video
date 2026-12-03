@@ -53,4 +53,26 @@ if [ "$BUILD_RC" != "0" ] && grep -q "Build input files cannot be found" build.l
     BUILD_RC=${PIPESTATUS[0]}
   fi
 fi
+if [ "$BUILD_RC" = "0" ]; then
+  # 体积收口（修复轮 32）：xcodebuild build 不做安装期
+  # strip，主可执行带着完整符号表出厂（2.1.1 实测
+  # __LINKEDIT 约 12.3 MB、16 万符号）。打包前对主程
+  # 序与小组件可执行做 strip -S -x（去调试与本地符
+  # 号，保留动态链接所需部分，等价 Xcode 发布
+  # strip）；本包为 unsigned、安装时由侧载工具重签，
+  # 无签名顺序问题。strip 失败不拖垮构建，只记日志
+  while IFS= read -r app; do
+    for exe in "$app/LvguoNative" \
+      "$app/PlugIns/LvguoWidgets.appex/LvguoWidgets"; do
+      if [ -f "$exe" ]; then
+        if strip -S -x "$exe"; then
+          echo "stripped: $exe" | tee -a build.log
+        else
+          echo "strip failed (ignored): $exe" | tee -a build.log
+        fi
+      fi
+    done
+  done < <(find build/DerivedData/Build/Products -maxdepth 2 \
+    -name "LvguoNative.app" -type d 2>/dev/null | sort -u)
+fi
 exit $BUILD_RC

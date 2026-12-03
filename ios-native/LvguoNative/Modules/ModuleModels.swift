@@ -154,10 +154,7 @@ struct ChapterItem: Identifiable {
     var id: String = ""
     var title: String = ""
     var episodeLabel: String = ""
-    var videoUrl: String = ""
     var referer: String = ""
-    var pageUrl: String = ""
-    var mediaSize: Int64 = 0
     var mediaType: String = ""
     var raw: [String: Any] = [:]
 
@@ -165,10 +162,9 @@ struct ChapterItem: Identifiable {
         var item = ChapterItem()
         item.id = JSON.dictString(dict["id"])
         item.title = JSON.dictString(dict["title"])
-        item.videoUrl = JSON.dictString(dict["videoUrl"])
+        // videoUrl / pageUrl / mediaSize 已删（修复轮 32
+        // 清理）：只写不读；模块原样回传走 raw 字典，不受影响
         item.referer = JSON.dictString(dict["referer"])
-        item.pageUrl = JSON.dictString(dict["pageUrl"])
-        item.mediaSize = JSON.dictInt64(dict["mediaSize"])
         item.mediaType = JSON.dictString(dict["mediaType"])
         item.episodeLabel = episodeString(dict["currentEpisode"], fallback: index + 1)
         if item.title.isEmpty {
@@ -215,7 +211,6 @@ struct MediaCredentials {
     var origin: String = ""
     var referer: String = ""
     var userAgent: String = ""
-    var expiresMs: Int64 = 0
 
     static func parse(_ value: Any?) -> MediaCredentials? {
         guard let dict = value as? [String: Any] else { return nil }
@@ -224,7 +219,8 @@ struct MediaCredentials {
         credentials.origin = JSON.dictString(dict["origin"])
         credentials.referer = JSON.dictString(dict["referer"])
         credentials.userAgent = JSON.dictString(dict["userAgent"])
-        credentials.expiresMs = JSON.dictInt64(dict["expiresMs"])
+        // expiresMs 已删（修复轮 32 清理）：解码后从未
+        // 用于任何过期判断，只写不读
         return credentials
     }
 }

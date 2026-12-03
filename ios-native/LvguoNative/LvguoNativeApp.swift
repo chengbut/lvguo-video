@@ -19,15 +19,13 @@ struct LvguoNativeApp: App {
     init() {
         // 播放 / 画中画依赖 .playback 音频会话，尽早配置
         PlaybackEngine.configureAudioSession()
-        // 首次启动数据迁移必须赶在任何 Store 读盘之前：
-        // 把旧 Flutter 版容器里的数据（模块/历史/设置/文件源）
-        // 合并进原生存储，只读旧数据、失败不毁数据。
+        // 旧 Flutter 版数据迁移已移除（修复轮 32，用户
+        // 定）：当年同包名覆盖安装时把旧版的模块/历史/
+        // 设置/文件源搬进原生存储，数据早已搬完、旧版也
+        // 已弃用，Migration 整模块删除。已搬入的数据在
+        // 原生存储里，不受影响
         let dataDirectory = AppData.directory
-        Migration.runIfNeeded(dataDirectory: dataDirectory)
         DiaryStore.shared.add("应用启动")
-        if let report = Migration.lastReport {
-            DiaryStore.shared.add("旧版数据迁移：\(report.summary)")
-        }
         let appearance = AppearanceStore(dataDirectory: dataDirectory)
         // 资源设置先于下载管理器建：它的 init 会把代理/下载
         // 策略同步进线程安全快照，各网络层建会话时读

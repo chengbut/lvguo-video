@@ -1215,6 +1215,9 @@ struct PlayerPage: View {
     // MARK: 生命周期
 
     private func start() {
+        // 打开留痕（修复轮 32）：与详情页「点播放」一
+        // 条成对——有前者没后者 = 冻在页面打开之前
+        DiaryStore.shared.add("播放页打开：《\(request.title)》")
         PlaybackEngine.configureAudioSession()
         // 自动小窗标志以本 App 设置为准同步到两个桥
         // （修复轮 12）：系统内核靠它走标准自动链路；

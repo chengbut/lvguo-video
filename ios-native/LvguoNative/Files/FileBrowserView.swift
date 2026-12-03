@@ -230,7 +230,7 @@ struct FileBrowserView: View {
         if entry.isDirectory { return "文件夹" }
         if entry.isVideo {
             var parts: [String] = []
-            if entry.size > 0 { parts.append(sizeLabel(entry.size)) }
+            if entry.size > 0 { parts.append(storageSizeText(entry.size)) }
             if let progress, !progress.finished, progress.position > 0 {
                 parts.append("看到 \(clockText(progress.position))")
             }
@@ -397,18 +397,9 @@ struct FileBrowserView: View {
     }
 }
 
-/// 文件大小标签（对齐 Flutter _sizeLabel）
-func sizeLabel(_ bytes: Int64) -> String {
-    let gb = 1024.0 * 1024 * 1024
-    let mb = 1024.0 * 1024
-    if Double(bytes) >= gb {
-        return String(format: "%.1f GB", Double(bytes) / gb)
-    }
-    if Double(bytes) >= mb {
-        return String(format: "%.0f MB", Double(bytes) / mb)
-    }
-    return String(format: "%.0f KB", Double(bytes) / 1024)
-}
+/// 文件大小标签已收敛（修复轮 32）：原 sizeLabel 与
+/// 设置页 storageSizeText 是同一概念的两份实现且口
+/// 径不一致（取整位数不同），统一用 storageSizeText
 
 /// 打开一个文件源：HTTP 拉取直接播那条直链；其余进文件浏览页
 /// （对齐 Flutter openFileSource）

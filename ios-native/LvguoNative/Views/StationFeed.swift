@@ -126,7 +126,7 @@ enum StationPlaybackFactory {
     ) -> Int {
         guard !chapters.isEmpty else { return 0 }
         guard let entry else { return 0 }
-        let episodeNumber = Int(entry.episodeLabel) ?? entry.episodeIndex + 1
+        let episodeNumber = entry.episodeNumber
         return HistoryResume.chapterIndex(
             chapters: chapters, episodeNumber: episodeNumber,
             finished: entry.finished

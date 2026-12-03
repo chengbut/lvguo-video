@@ -77,7 +77,6 @@ struct MineView: View {
                             HistoryView()
                         }
                     }
-                    migrationCard
                     Text(AppVersion.display)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -146,31 +145,9 @@ struct MineView: View {
         .buttonStyle(.plain)
     }
 
-    private var migrationCard: some View {
-        HStack(spacing: 14) {
-            Image(systemName: "arrow.triangle.2.circlepath")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-                .frame(width: 24)
-            Text("旧版数据迁移")
-            Spacer()
-            Text(migrationSummary)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.trailing)
-        }
-        .padding(.horizontal, 16)
-        .frame(minHeight: 60)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20))
-    }
-
-    private var migrationSummary: String {
-        if let report = Migration.lastReport {
-            return report.summary
-        }
-        let marker = Migration.markerURL(moduleStore.dataDirectory)
-        return FileManager.default.fileExists(atPath: marker.path) ? "已迁移" : "未执行"
-    }
+    // 「旧版数据迁移」卡片已删（修复轮 32）：旧 Flutter
+    // 版数据早已搬完，Migration 整模块移除（见 App 入
+    // 口同轮改动），我的页不再展示迁移状态
 }
 
 /// 倍速显示：用普通字符串拼（Swift 字符串插值给最短形，

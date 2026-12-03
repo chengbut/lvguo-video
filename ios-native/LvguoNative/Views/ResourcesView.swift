@@ -93,6 +93,11 @@ struct ResourcesView: View {
                             HStack(spacing: 10) {
                                 if !isCurrentFile {
                                     Button {
+                                        // 点按留痕（修复轮 32）：按钮
+                                        // 到底有没有执行，日记为证
+                                        DiaryStore.shared.add(
+                                            "资源页点按：设文件源「\(source.name)」为当前"
+                                        )
                                         fileStore.setCurrentSource(source.id)
                                         settings.homeFollowKind = "file"
                                     } label: {
@@ -256,6 +261,9 @@ struct ResourcesView: View {
             HStack(spacing: 10) {
                 if !isCurrent, module.enabled {
                     Button {
+                        DiaryStore.shared.add(
+                            "资源页点按：设模块「\(module.name)」为当前"
+                        )
                         store.setCurrent(module.id)
                         // 首页跟随切到模块源（修复轮 29
                         // 追加：统一当前，最后设的赢）

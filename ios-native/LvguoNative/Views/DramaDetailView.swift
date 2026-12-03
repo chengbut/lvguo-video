@@ -315,7 +315,17 @@ struct DramaDetailView: View {
     /// 果（含扫描数与命中数）记日记，下次不出选季行
     /// 时凭日记就能定位卡在哪一环
     private func lookupSeasons() async {
-        guard let parsed = SeriesSeason.parse(activeItem.title),
+        // 开头留痕（修复轮 32）：2.1.1 真机「选季还是
+        // 没有」且日记里找不到查找行——旧版只在查完
+        // 才记一条，解析不过/没跑到就无痕；现一进门
+        // 先记解析结果，跑没跑、卡哪一环都有据
+        let parsedOpt = SeriesSeason.parse(activeItem.title)
+        DiaryStore.shared.add(
+            "选季查找开始：《\(activeItem.title)》"
+                + (parsedOpt.map { "解析为第 \($0.season) 季" }
+                    ?? "标题无季标记，不查")
+        )
+        guard let parsed = parsedOpt,
               let baseQuery = SeriesSeason.searchQuery(for: activeItem.title)
         else { return }
         var found: [Int: (season: Int, label: String, entry: DramaItem)] = [:]
@@ -383,7 +393,7 @@ struct DramaDetailView: View {
     private var resumeIndex: Int? {
         guard !chapters.isEmpty else { return nil }
         guard let entry = historyEntry else { return 0 }
-        let episodeNumber = Int(entry.episodeLabel) ?? entry.episodeIndex + 1
+        let episodeNumber = entry.episodeNumber
         return HistoryResume.chapterIndex(
             chapters: chapters, episodeNumber: episodeNumber, finished: entry.finished
         )
@@ -731,6 +741,13 @@ struct DramaDetailView: View {
            Int(chapter.episodeLabel) == Int(entry.episodeLabel) {
             start = entry.position
         }
+        // 入口留痕（修复轮 32）：继续播放白屏定位——
+        // 点按先记一条，之后播放页打开、取址开始各有
+        // 一条，三条一对就知道冻在哪一段
+        DiaryStore.shared.add(
+            "点播放：《\(displayDrama.title)》第 \(chapter.episodeLabel) 集"
+                + "，续播点 \(Int(start)) 秒"
+        )
         let session = makeSession(startIndex: index)
         playSession = session
         // 延迟首播（修复轮 26）：先进播放页再取址——

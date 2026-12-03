@@ -1051,24 +1051,11 @@ struct DiagnosticsView: View {
         return version.isEmpty ? "版本未知" : "版本 \(version)"
     }
 
-    private var migrationSummary: String {
-        if let report = Migration.lastReport {
-            return report.summary
-        }
-        let marker = Migration.markerURL(moduleStore.dataDirectory)
-        return FileManager.default.fileExists(atPath: marker.path)
-            ? "已迁移" : "未执行"
-    }
-
     var body: some View {
         SettingsGroupPage(title: "诊断") {
             GlassSettingsCard {
                 ValueSettingsRow(
                     title: "绿果视频（原生版）", value: versionText
-                )
-                SettingsRowDivider()
-                ValueSettingsRow(
-                    title: "旧版数据迁移", value: migrationSummary
                 )
                 SettingsRowDivider()
                 ValueSettingsRow(
@@ -1144,29 +1131,11 @@ struct DiagnosticsView: View {
                 }
                 .buttonStyle(.plain)
             }
-            GlassSettingsCard {
-                NavigationLink {
-                    PiPControlExperimentView()
-                } label: {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("小窗对照实验")
-                                .foregroundStyle(.primary)
-                            Text("用合成画面喂同一套小窗层，对照定位小窗不可用的原因")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
+            // 「小窗对照实验」入口已删（修复轮 32 清理）：
+            // 实验使命达成——2026-12-03 真机日记两次给出
+            // possible=true，合成帧路径与全部前提已证通；
+            // 实验文件 PiPControlExperiment.swift 一并移
+            // 除，git 历史里可随时找回
             GlassSettingsCard {
                 if let exportURL {
                     ShareLink(item: exportURL) {

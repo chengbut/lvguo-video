@@ -603,12 +603,12 @@ private struct HistoryPosterCell: View {
 
     private var progress: Double {
         guard entry.totalEpisodes > 0 else { return 0 }
-        let episodeNumber = Int(entry.episodeLabel) ?? entry.episodeIndex + 1
+        let episodeNumber = entry.episodeNumber
         return min(1, Double(episodeNumber) / Double(entry.totalEpisodes))
     }
 
     private var caption: String {
-        let episodeNumber = Int(entry.episodeLabel) ?? entry.episodeIndex + 1
+        let episodeNumber = entry.episodeNumber
         if entry.finished,
            entry.totalEpisodes <= 0 || episodeNumber >= entry.totalEpisodes {
             return "已看完"

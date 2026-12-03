@@ -14,11 +14,8 @@ struct ModuleManifest: Equatable {
     var capabilities: [String] = []
     /// Go 侧为 *bool：缺失即校验失败，原生侧用 Optional 保留这一语义
     var adult: Bool? = nil
-    var allowEmptyCatalog: Bool = false
     var group: String = ""
-    var groupName: String = ""
     var entryName: String = ""
-    var baseUrl: String = ""
     var mediaAuthPaths: [String] = []
     /// 登录入口命令（修复轮 20 条目 8，可选，缺失/空串即无
     /// 入口）：非空表示模块在资源页声明了一个登录入口，
@@ -69,11 +66,11 @@ struct ModuleManifest: Equatable {
         if let adult = dict["adult"] as? Bool {
             manifest.adult = adult
         }
-        manifest.allowEmptyCatalog = JSON.dictBool(dict["allowEmptyCatalog"])
+        // allowEmptyCatalog / groupName / baseUrl 三个字段
+        // 已删（修复轮 32 清理）：全树只写不读，解码走字典
+        // 取值、删字段不影响模块 JSON 解析
         manifest.group = JSON.dictString(dict["group"])
-        manifest.groupName = JSON.dictString(dict["groupName"])
         manifest.entryName = JSON.dictString(dict["entryName"])
-        manifest.baseUrl = JSON.dictString(dict["baseUrl"])
         manifest.mediaAuthPaths = JSON.dictStringArray(dict["mediaAuthPaths"])
         manifest.loginEntry = JSON.dictString(dict["loginEntry"])
         try manifest.validate()
