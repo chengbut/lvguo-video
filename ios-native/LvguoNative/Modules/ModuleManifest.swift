@@ -44,7 +44,7 @@ struct ModuleManifest: Equatable {
     static let knownCapabilities: Set<String> = [
         "search", "account", "suggestions", "recommendations", "danmaku",
         "devices", "rankings", "seasons", "cover", "metadata", "catalogState",
-        "mediaAuth",
+        "mediaAuth", "login", "historySync",
     ]
     /// Go moduleIDPattern：^[a-z0-9][a-z0-9_-]{0,31}$
     private static let idPattern = try! NSRegularExpression(
@@ -86,6 +86,16 @@ struct ModuleManifest: Equatable {
         manifest.loginEntry = JSON.dictString(dict["loginEntry"])
         manifest.historySyncEntry = JSON.dictString(dict["historySyncEntry"])
         try manifest.validate()
+        let unknown = manifest.capabilities.filter {
+            !Self.knownCapabilities.contains($0)
+        }
+        if !unknown.isEmpty {
+            DiaryStore.shared.add(
+                "模块 \(manifest.id) 声明了宿主未知的能力 "
+                    + "[\(unknown.joined(separator: ", "))]"
+                    + "，已忽略（不影响安装与使用）"
+            )
+        }
         return manifest
     }
 
@@ -111,11 +121,11 @@ struct ModuleManifest: Equatable {
         guard adult != nil else {
             throw ModuleValidationError(message: "模块缺少 adult 声明")
         }
-        for capability in capabilities {
-            guard Self.knownCapabilities.contains(capability) else {
-                throw ModuleValidationError(message: "未知的模块能力 \(capability)")
-            }
-        }
+        // 未知能力不再拦安装（修复轮 36）：模块演进比
+        // 宿主快，新能力（如登录、历史同步）先出现在模
+        // 块清单里是常态——宿主不认识的能力忽略即可，
+        // 认不全不该把整个模块拒之门外。未知名在解析
+        // 后留一条日记便于对照（见 parse）
         let hasMediaAuth = capabilities.contains("mediaAuth")
         guard hasMediaAuth == !mediaAuthPaths.isEmpty else {
             throw ModuleValidationError(message: "媒体鉴权能力与 mediaAuthPaths 须同时声明")
