@@ -4,6 +4,21 @@ import SwiftUI
 /// 点集 → resolveMedia() 拿播放计划 → PlayerPage 播放（headers 沿用一期注入）。
 /// 播放进度写站源历史（可续播），播完按设置自动连播下一集；
 /// 「下载」模式下点集改为入队下载（走 resolveMedia 取址）。
+
+/// 一次播放启动的全部入参（修复轮 34）：请求 + 会话 +
+/// 页内取址闭包打包成一个 Identifiable 值，详情页用它
+/// 单值驱动 fullScreenCover(item:)——替代旧版四个状态
+/// 分开写 + 封面内容 if let 读 playRequest 的写法：
+/// 呈现与状态写入赛跑时封面可能拿到空内容（白屏且
+/// 播放页永不创建）；单值写入后内容永远非空，每次
+/// 点播都是新 id，呈现异常也不会卡死在旧状态上
+private struct PlayerLaunch: Identifiable {
+    let id = UUID()
+    let request: PlaybackRequest
+    let session: PlaybackSession
+    let initialResolve: (() async -> PlaybackRequest?)?
+}
+
 struct DramaDetailView: View {
     let provider: ModuleProvider
     let item: DramaItem
@@ -21,12 +36,10 @@ struct DramaDetailView: View {
     @State private var errorText: String?
     @State private var message: String?
     @State private var resolvingIndex: Int?
-    @State private var playRequest: PlaybackRequest?
-    @State private var playSession: PlaybackSession?
-    /// 延迟首播取址（修复轮 26）：play() 只存它、立即
-    /// 推页，取址由播放页在页内执行
-    @State private var pendingInitialResolve: (() async -> PlaybackRequest?)?
-    @State private var showPlayer = false
+    /// 播放启动值（修复轮 34）：play() 打包好一次写
+    /// 入，封面按 item 呈现；延迟首播取址（修复轮
+    /// 26）装在启动值里，取址由播放页在页内执行
+    @State private var playerLaunch: PlayerLaunch?
     @State private var downloadMode = false
     @State private var selectedGroup = 0
     @State private var errorExpanded = false
@@ -118,13 +131,11 @@ struct DramaDetailView: View {
         }
         .task { await loadDetail() }
         .onChange(of: errorText) { _, _ in errorExpanded = false }
-        .fullScreenCover(isPresented: $showPlayer) {
-            if let playRequest {
-                PlayerPage(
-                    request: playRequest, session: playSession,
-                    initialResolve: pendingInitialResolve
-                )
-            }
+        .fullScreenCover(item: $playerLaunch) { launch in
+            PlayerPage(
+                request: launch.request, session: launch.session,
+                initialResolve: launch.initialResolve
+            )
         }
     }
 
@@ -331,6 +342,14 @@ struct DramaDetailView: View {
         var found: [Int: (season: Int, label: String, entry: DramaItem)] = [:]
         found[parsed.season] = (parsed.season, parsed.label, activeItem)
         var queries: [(query: String, maxPage: Int)] = [(baseQuery, 2)]
+        // 全标题原样再搜一路（修复轮 33）：有的模块搜索
+        // 只认完整标题，去标记后的查询反而搜不到东西
+        let fullTitle = activeItem.title.trimmingCharacters(
+            in: .whitespaces
+        )
+        if fullTitle != baseQuery {
+            queries.append((fullTitle, 2))
+        }
         if let head = SeriesSeason.headQuery(for: activeItem.title),
            head != baseQuery {
             queries.append((head, 4))
@@ -749,19 +768,18 @@ struct DramaDetailView: View {
                 + "，续播点 \(Int(start)) 秒"
         )
         let session = makeSession(startIndex: index)
-        playSession = session
         // 延迟首播（修复轮 26）：先进播放页再取址——
         // 旧版在详情页等 resolveMedia 完才推页，取址
         // 几秒就原地卡几秒（2.0.9 真机「点继续播放会
         // 卡顿，然后才进入播放界面」）；占位请求只带
         // 标题/续播点、不装载，取址挪进页内做
-        playRequest = PlaybackRequest(
+        let placeholder = PlaybackRequest(
             url: nil,
             title: "\(displayDrama.title) · \(chapter.episodeLabel)",
             startPosition: start,
             sourceId: provider.manifest.id
         )
-        pendingInitialResolve = {
+        let resolve: () async -> PlaybackRequest? = {
             do {
                 let plan = try await provider.resolveMedia(
                     drama: displayDrama,
@@ -783,7 +801,15 @@ struct DramaDetailView: View {
                 return nil
             }
         }
-        showPlayer = true
+        // 单次写入启动值并呈现（修复轮 34）：请求/会话/
+        // 取址闭包同属一个值，封面内容不再靠 if let 读
+        // 另一个状态；打开留痕（修复轮 33）保留，与
+        // PlayerPage 创建/打开两行成链二分白屏卡点
+        playerLaunch = PlayerLaunch(
+            request: placeholder, session: session,
+            initialResolve: resolve
+        )
+        DiaryStore.shared.add("点播放·已请求打开播放页")
     }
 
     private func enqueueDownload(chapter: ChapterItem, index: Int) async {

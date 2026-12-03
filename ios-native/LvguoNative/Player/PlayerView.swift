@@ -484,6 +484,21 @@ struct PlayerPage: View {
     /// 卡几秒才进界面」（详情页/历史/馈流全屏共用）
     var initialResolve: (() async -> PlaybackRequest?)? = nil
 
+    init(
+        request: PlaybackRequest,
+        session: PlaybackSession? = nil,
+        initialResolve: (() async -> PlaybackRequest?)? = nil
+    ) {
+        self.request = request
+        self.session = session
+        self.initialResolve = initialResolve
+        // 创建留痕（修复轮 33）：继续播放白屏二分定位——
+        // 「点播放·已请求打开」之后、「播放页打开」之前，
+        // 本行是中间站：有它 = 页面已建、卡在出现之前；
+        // 没它 = 卡在请求打开到建页之间
+        DiaryStore.shared.add("播放页已创建：《\(request.title)》")
+    }
+
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var danmakuPreferences: DanmakuPreferencesStore
