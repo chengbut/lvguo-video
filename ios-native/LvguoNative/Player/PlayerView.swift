@@ -1440,15 +1440,20 @@ struct PlayerPage: View {
         // 活动状态由引擎经软件小窗桥回调过来；页面
         // 退出时清掉回调——小窗关闭的恢复只对仍在的
         // 页面生效，已退出的页不再重建活动
-        engine.onSoftwarePiPActivity = { [weak self] active in
-            guard let self else { return }
+        // 注意：PlayerPage 是 struct，不能 [weak self]
+        // （CI #88 报错点）。闭包只用到活动管理器与
+        // 会话/请求/集数标签，显式抓值即可；活动管理
+        // 器对引擎是弱引用，不成环
+        let episodeLabel = activityEpisodeLabel
+        engine.onSoftwarePiPActivity = {
+            [activityManager, session, request] active in
             if active {
                 activityManager.end()
                 DiaryStore.shared.add("小窗期间灵动岛活动已关闭")
             } else {
                 activityManager.begin(
                     title: session?.displayTitle ?? request.title,
-                    episodeLabel: activityEpisodeLabel
+                    episodeLabel: episodeLabel
                 )
                 DiaryStore.shared.add("小窗关闭：灵动岛活动已恢复")
             }
