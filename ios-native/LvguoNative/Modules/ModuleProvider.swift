@@ -183,6 +183,64 @@ struct ModuleProvider {
         return try await account(command: manifest.historySyncEntry, payload: nil)
     }
 
+    /// 单入口账号通道（修复轮 37）：模块在其文档里定
+    /// 的统一入口 accountEntry(action, payload)，返回
+    /// {ok, data, error}。宿主只用它做两件不碰凭据的
+    /// 事：查账号状态（status）、拉观看历史（history）。
+    /// 登录本身（发码/验码）不在宿主侧发生。导出缺失
+    /// 或调用失败一律返回 nil
+    func accountEntry(action: String) async -> Any? {
+        do {
+            return try await pool.call(
+                "accountEntry",
+                arguments: [action, [String: Any]()]
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    /// 历史同步（双通道版，修复轮 37）：优先清单声明
+    /// 的 historySyncEntry 命令；没声明但能力含
+    /// history 的，走单入口 accountEntry("history")，
+    /// 解开 {ok, data:{items}}（或 data 直接是数组）
+    /// 后把条目数组交给调用方走既有解析合并
+    func syncHistoryFlexible() async throws -> Any? {
+        if manifest.hasHistorySyncEntry {
+            return try await syncHistory()
+        }
+        guard manifest.capabilities.contains("history") else {
+            return nil
+        }
+        guard let raw = await accountEntry(action: "history") else {
+            return nil
+        }
+        guard let dict = raw as? [String: Any] else { return raw }
+        if let ok = dict["ok"] as? Bool, !ok { return nil }
+        let data = dict["data"] ?? dict
+        if let dataDict = data as? [String: Any],
+           let items = dataDict["items"] {
+            return items
+        }
+        return data
+    }
+
+    /// 账号状态摘要（修复轮 37）：经单入口查 status，
+    /// 只回「已登录（账号名）/ 未登录」一句给界面展示；
+    /// 查不到返回 nil。账号名只进界面提示，不进日记
+    func accountStatusSummary() async -> String? {
+        guard let raw = await accountEntry(action: "status") else {
+            return nil
+        }
+        guard let dict = raw as? [String: Any] else { return nil }
+        if let ok = dict["ok"] as? Bool, !ok { return nil }
+        let data = (dict["data"] as? [String: Any]) ?? dict
+        let loggedIn = (data["loggedIn"] as? Bool) ?? false
+        guard loggedIn else { return "未登录" }
+        let name = (data["name"] as? String) ?? ""
+        return name.isEmpty ? "已登录" : "已登录（\(name)）"
+    }
+
     /// 模块是否声明弹幕能力（manifest capabilities 含 danmaku，
     /// 与 Go module_capabilities 的 DanmakuProvider 判定一致）
     var supportsDanmaku: Bool {

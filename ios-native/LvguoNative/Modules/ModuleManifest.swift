@@ -44,7 +44,7 @@ struct ModuleManifest: Equatable {
     static let knownCapabilities: Set<String> = [
         "search", "account", "suggestions", "recommendations", "danmaku",
         "devices", "rankings", "seasons", "cover", "metadata", "catalogState",
-        "mediaAuth", "login", "historySync",
+        "mediaAuth", "login", "historySync", "history",
     ]
     /// Go moduleIDPattern：^[a-z0-9][a-z0-9_-]{0,31}$
     private static let idPattern = try! NSRegularExpression(

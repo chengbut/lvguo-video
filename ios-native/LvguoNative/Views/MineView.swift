@@ -19,6 +19,7 @@ struct MineView: View {
     @State private var loginNotice: LoginNotice?
     @State private var invokingModuleId: String?
     @State private var syncingModuleId: String?
+    @State private var statusModuleId: String?
     /// 登录页关掉后要自动同步历史的模块（修复轮 35，
     /// 用户口径「登录了就抓取」）：唤起登录时若模块声
     /// 明了 historySyncEntry 就登记，网页页一关就同步
@@ -187,12 +188,16 @@ struct MineView: View {
 
     // MARK: - 模块登录区（修复轮 35）
 
-    /// 声明了登录入口或历史同步命令的模块（「我的」页
-    /// 顶部登录区的数据源）：都没声明的模块不出现
+    /// 声明了登录入口、历史同步命令，或能力含
+    /// login/history 的模块（「我的」页顶部登录区的数
+    /// 据源，修复轮 37 补能力约定）：都不沾的模块不出现
     private var loginModules: [InstalledModule] {
         moduleStore.modules.filter { module in
             guard let manifest = module.manifest else { return false }
-            return manifest.hasLoginEntry || manifest.hasHistorySyncEntry
+            return manifest.hasLoginEntry
+                || manifest.hasHistorySyncEntry
+                || manifest.capabilities.contains("login")
+                || manifest.capabilities.contains("history")
         }
     }
 
@@ -237,7 +242,8 @@ struct MineView: View {
                 .font(.subheadline.weight(.medium))
                 .lineLimit(1)
             Spacer()
-            if module.manifest?.hasHistorySyncEntry == true {
+            if module.manifest?.hasHistorySyncEntry == true
+                || module.manifest?.capabilities.contains("history") == true {
                 Button {
                     Task { await invokeSyncHistory(module) }
                 } label: {
@@ -264,6 +270,19 @@ struct MineView: View {
                 }
                 .buttonStyle(.glassProminent)
                 .disabled(invokingModuleId != nil)
+            } else if module.manifest?.capabilities.contains("login") == true {
+                Button {
+                    Task { await invokeAccountStatus(module) }
+                } label: {
+                    if statusModuleId == module.id {
+                        ProgressView()
+                    } else {
+                        Text("账号状态")
+                            .font(.subheadline.weight(.medium))
+                    }
+                }
+                .buttonStyle(.glass)
+                .disabled(statusModuleId != nil)
             }
         }
     }
@@ -344,7 +363,7 @@ struct MineView: View {
         syncingModuleId = module.id
         defer { syncingModuleId = nil }
         do {
-            let payload = try await provider.syncHistory()
+            let payload = try await provider.syncHistoryFlexible()
             let parsed = ModuleHistorySync.entries(
                 from: payload, moduleId: module.id
             )
@@ -362,6 +381,36 @@ struct MineView: View {
                 "历史同步失败：模块 \(module.id)（\(error)）"
             )
             loginNotice = LoginNotice(text: "同步历史失败：\(error)")
+        }
+    }
+
+    /// 账号状态（修复轮 37）：单入口模块没有自有登录
+    /// 页时，「我的」页给一个状态查询——经 accountEntry
+    /// 查 status 并展示。只查状态，不做登录动作；日
+    /// 记只记登录与否，不记账号名
+    private func invokeAccountStatus(_ module: InstalledModule) async {
+        guard let provider = moduleStore.provider(for: module.id) else {
+            loginNotice = LoginNotice(
+                text: "模块「\(module.name)」当前不可用，无法查询状态。"
+            )
+            return
+        }
+        statusModuleId = module.id
+        defer { statusModuleId = nil }
+        if let summary = await provider.accountStatusSummary() {
+            DiaryStore.shared.add(
+                "账号状态查询：模块 \(module.id)（\(summary.hasPrefix("已登录") ? "已登录" : "未登录")）"
+            )
+            loginNotice = LoginNotice(
+                text: "模块「\(module.name)」账号状态：\(summary)。"
+                    + (summary == "未登录"
+                        ? "登录请在模块自己的登录页完成。"
+                        : "")
+            )
+        } else {
+            loginNotice = LoginNotice(
+                text: "模块「\(module.name)」没有返回账号状态。"
+            )
         }
     }
 }
