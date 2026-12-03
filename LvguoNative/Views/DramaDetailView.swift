@@ -1,0 +1,836 @@
+import SwiftUI
+
+/// 详情页：模块 detail() 拉剧目信息与集数列表，
+/// 点集 → resolveMedia() 拿播放计划 → PlayerPage 播放（headers 沿用一期注入）。
+/// 播放进度写站源历史（可续播），播完按设置自动连播下一集；
+/// 「下载」模式下点集改为入队下载（走 resolveMedia 取址）。
+struct DramaDetailView: View {
+    let provider: ModuleProvider
+    let item: DramaItem
+
+    @EnvironmentObject private var historyStore: HistoryStore
+    @EnvironmentObject private var appearance: AppearanceStore
+    @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var downloadPreferences:
+        DownloadPreferencesStore
+
+    @State private var drama: DramaItem?
+    @State private var chapters: [ChapterItem] = []
+    @State private var loading = true
+    @State private var errorText: String?
+    @State private var message: String?
+    @State private var resolvingIndex: Int?
+    @State private var playRequest: PlaybackRequest?
+    @State private var playSession: PlaybackSession?
+    /// 延迟首播取址（修复轮 26）：play() 只存它、立即
+    /// 推页，取址由播放页在页内执行
+    @State private var pendingInitialResolve: (() async -> PlaybackRequest?)?
+    @State private var showPlayer = false
+    @State private var downloadMode = false
+    @State private var selectedGroup = 0
+    @State private var errorExpanded = false
+    /// 多季合并（修复轮 30）：在详情页内切季时替换的
+    /// 当前条目；nil = 用打开本页时传入的 item
+    @State private var currentItem: DramaItem?
+    /// 同系列各季（按季号排序，含当前季）；不足两季
+    /// 时为空，选季行不出现
+    @State private var seasons: [(season: Int, label: String, entry: DramaItem)] = []
+    @State private var seasonLookupDone = false
+
+    /// 本页当前条目（切季后为所选季的条目）
+    private var activeItem: DramaItem { currentItem ?? item }
+
+    /// 头部展示的剧目：detail() 的结果优先，但封面/标题/总集数/
+    /// 简介在 detail 里为空时回落到列表页传进来的 item——
+    /// Flutter 版头部一直用传入的剧目、只从 detail 取选集；
+    /// 旧版整体替换会把已有的封面弄丢（真机首测实证）。
+    private var displayDrama: DramaItem {
+        guard var merged = drama else { return activeItem }
+        if merged.coverURL.isEmpty { merged.coverURL = activeItem.coverURL }
+        if merged.title.isEmpty { merged.title = activeItem.title }
+        if merged.totalEpisodes <= 0 { merged.totalEpisodes = activeItem.totalEpisodes }
+        if merged.desc.isEmpty { merged.desc = activeItem.desc }
+        if merged.sourceId.isEmpty { merged.sourceId = activeItem.sourceId }
+        return merged
+    }
+
+    private var historyEntry: StationHistoryEntry? {
+        historyStore.entry(forDramaId: displayDrama.id)
+    }
+
+    /// 是否已收藏（修复轮 27）
+    private var isFavorite: Bool {
+        historyEntry?.favorite ?? false
+    }
+
+    private func toggleFavorite() {
+        if let entry = historyEntry {
+            historyStore.setFavorite(
+                dramaId: entry.dramaId, favorite: !entry.favorite
+            )
+        } else {
+            var entry = StationHistoryEntry()
+            entry.dramaId = displayDrama.id
+            entry.source = provider.manifest.id
+            entry.sourceId = displayDrama.sourceId
+            entry.title = displayDrama.title
+            entry.coverURL = displayDrama.coverURL
+            entry.totalEpisodes = displayDrama.totalEpisodes
+            entry.normalizeSourceId()
+            historyStore.favoriteEntry(entry)
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                header
+                if seasons.count >= 2 {
+                    seasonPicker
+                }
+                if let errorText {
+                    errorNotice(errorText)
+                }
+                if let message {
+                    notice(message, isError: false)
+                }
+                if loading && chapters.isEmpty {
+                    ProgressView("正在加载详情…")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 32)
+                } else {
+                    episodeList
+                }
+            }
+            .padding()
+        }
+        .navigationTitle(displayDrama.title)
+        .navigationBarTitleDisplayMode(.inline)
+        // 全屏 push（对齐 Flutter：详情页在壳外全屏呈现）：
+        // 隐藏底部 tab bar，否则详情页底部胶囊会与 tab bar
+        // 双层叠加（真机 1.2 截图实证）
+        .toolbar(.hidden, for: .tabBar)
+        .safeAreaInset(edge: .bottom) {
+            if !chapters.isEmpty {
+                bottomCapsule
+            }
+        }
+        .task { await loadDetail() }
+        .onChange(of: errorText) { _, _ in errorExpanded = false }
+        .fullScreenCover(isPresented: $showPlayer) {
+            if let playRequest {
+                PlayerPage(
+                    request: playRequest, session: playSession,
+                    initialResolve: pendingInitialResolve
+                )
+            }
+        }
+    }
+
+    private func notice(_ text: String, isError: Bool) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(isError ? .red : .secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .glassEffect(
+                // 修复轮 27：成功提示底色改跟随主题色
+                // （旧版写死绿，不跟「外观 → 主题色」）
+                .regular.tint(isError ? .red.opacity(0.08)
+                    : appearance.themeColor.seed.opacity(0.08)),
+                in: RoundedRectangle(cornerRadius: 16)
+            )
+    }
+
+    /// 错误卡（修复轮 3 改可折叠）：模块取流失败会把整条
+    /// 尝试链拼成一段长文（签名/App/网页/官网各路径），默认
+    /// 只显示首个失败原因，点「展开全文」看完整原文——展开
+    /// 后是原文一字不删，透出原则不变。
+    private func errorNotice(_ text: String) -> some View {
+        let summary = Self.errorSummary(text)
+        let collapsible = summary != text
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(errorExpanded || !collapsible ? text : summary)
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if collapsible {
+                Button {
+                    errorExpanded.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(errorExpanded ? "收起" : "展开全文")
+                        Image(systemName: errorExpanded ? "chevron.up" : "chevron.down")
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.red.opacity(0.8))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .glassEffect(
+            .regular.tint(.red.opacity(0.08)),
+            in: RoundedRectangle(cornerRadius: 16)
+        )
+    }
+
+    /// 摘要 = 首个失败原因：优先第一行；单行长文取第一个
+    /// 「；」之前的段落（模块错误链正是以「；」拼接各路径）；
+    /// 段落仍过长时截到 90 字（仅折叠态的显示截断，展开
+    /// 全文不受影响）。
+    static func errorSummary(_ text: String) -> String {
+        let firstLine = text.split(separator: "\n", omittingEmptySubsequences: false)
+            .first.map(String.init) ?? text
+        var summary = firstLine
+        if summary.count > 90,
+           let cut = summary.firstIndex(of: "；"),
+           cut != summary.startIndex {
+            summary = String(summary[..<cut])
+        }
+        if summary.count > 90 {
+            summary = String(summary.prefix(90)) + "…"
+        }
+        return summary
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14)
+                    .fill(.quaternary)
+                if displayDrama.coverURL.isEmpty {
+                    Image(systemName: "play.rectangle.on.rectangle")
+                        .foregroundStyle(.secondary)
+                } else {
+                    // 自建封面加载器（修复轮 15，F1）
+                    CoverImageView(url: URL(string: displayDrama.coverURL))
+                }
+            }
+            .frame(width: 100, height: 150)
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .coverBlur(source: provider.manifest.id, explore: false)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(displayDrama.title)
+                        .font(.headline)
+                    Spacer(minLength: 0)
+                    // 收藏星标（修复轮 27）：点亮进历史页
+                    // 的收藏；还没看过也能先收藏（建一条
+                    // 无进度的历史条目承载标记）
+                    Button {
+                        toggleFavorite()
+                    } label: {
+                        Image(systemName: isFavorite
+                            ? "star.fill" : "star")
+                            .font(.body)
+                            .foregroundStyle(isFavorite
+                                ? appearance.themeColor.seed : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                if displayDrama.totalEpisodes > 0 {
+                    Text("共 \(displayDrama.totalEpisodes) 集")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if !displayDrama.desc.isEmpty {
+                    Text(displayDrama.desc)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(5)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        // 修复轮 27：头部卡底色改跟随主题色（旧版写死绿）
+        .glassEffect(
+            .regular.tint(appearance.themeColor.seed.opacity(0.08)),
+            in: RoundedRectangle(cornerRadius: 20)
+        )
+    }
+
+    /// 选季行（修复轮 30）：同系列各季合成一页，点任
+    /// 意一季在本页内换季（重拉该季详情与选集），不
+    /// 用退回列表再找。当前季按条目 id 对号高亮
+    private var seasonPicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("选季")
+                .font(.subheadline.weight(.semibold))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(seasons, id: \.season) { entry in
+                        Button {
+                            switchSeason(entry)
+                        } label: {
+                            Text(entry.label)
+                                .font(.footnote.weight(
+                                    entry.entry.id == activeItem.id
+                                        ? .semibold : .regular
+                                ))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(
+                            entry.entry.id == activeItem.id
+                                ? .regular.tint(.white.opacity(0.35))
+                                : .regular,
+                            in: Capsule()
+                        )
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    /// 切季：换当前条目、清掉上一季的详情与选集状态，
+    /// 重新走 loadDetail（选季列表已查到，不重查）
+    private func switchSeason(
+        _ target: (season: Int, label: String, entry: DramaItem)
+    ) {
+        guard target.entry.id != activeItem.id else { return }
+        currentItem = target.entry
+        drama = nil
+        chapters = []
+        selectedGroup = 0
+        errorText = nil
+        message = nil
+        resolvingIndex = nil
+        Task { await loadDetail() }
+    }
+
+    /// 同系列各季查找（修复轮 30；轮 31 改多路）：当
+    /// 前标题能解析出季标记才查。命中判定 = 系列名
+    /// 一致，或系列头一致（各季副标题常不同，只靠全
+    /// 名互相搜不到——2.1.0 真机《全球死考》第七季没
+    /// 出选季行的根源）；查询两路：系列全名 2 页 +
+    /// 系列头 4 页。同季多条时优先与当前条目同 id
+    /// 的那条。不足两季不显示选季行。失败静默，但结
+    /// 果（含扫描数与命中数）记日记，下次不出选季行
+    /// 时凭日记就能定位卡在哪一环
+    private func lookupSeasons() async {
+        // 开头留痕（修复轮 32）：2.1.1 真机「选季还是
+        // 没有」且日记里找不到查找行——旧版只在查完
+        // 才记一条，解析不过/没跑到就无痕；现一进门
+        // 先记解析结果，跑没跑、卡哪一环都有据
+        let parsedOpt = SeriesSeason.parse(activeItem.title)
+        DiaryStore.shared.add(
+            "选季查找开始：《\(activeItem.title)》"
+                + (parsedOpt.map { "解析为第 \($0.season) 季" }
+                    ?? "标题无季标记，不查")
+        )
+        guard let parsed = parsedOpt,
+              let baseQuery = SeriesSeason.searchQuery(for: activeItem.title)
+        else { return }
+        var found: [Int: (season: Int, label: String, entry: DramaItem)] = [:]
+        found[parsed.season] = (parsed.season, parsed.label, activeItem)
+        var queries: [(query: String, maxPage: Int)] = [(baseQuery, 2)]
+        // 全标题原样再搜一路（修复轮 33）：有的模块搜索
+        // 只认完整标题，去标记后的查询反而搜不到东西
+        let fullTitle = activeItem.title.trimmingCharacters(
+            in: .whitespaces
+        )
+        if fullTitle != baseQuery {
+            queries.append((fullTitle, 2))
+        }
+        if let head = SeriesSeason.headQuery(for: activeItem.title),
+           head != baseQuery {
+            queries.append((head, 4))
+        }
+        var scanned = 0
+        for plan in queries {
+            do {
+                var page = 1
+                var hasMore = true
+                while hasMore, page <= plan.maxPage {
+                    let result = try await provider.search(
+                        page: page, query: plan.query
+                    )
+                    scanned += result.items.count
+                    for candidate in result.items {
+                        guard let hit = SeriesSeason.parse(candidate.title)
+                        else { continue }
+                        let sameSeries = hit.base == parsed.base
+                            || SeriesSeason.sameHead(
+                                candidate.title, activeItem.title
+                            )
+                        guard sameSeries else { continue }
+                        if let existing = found[hit.season] {
+                            if candidate.id == activeItem.id {
+                                found[hit.season] = (
+                                    hit.season, hit.label, candidate
+                                )
+                            } else if existing.entry.id != activeItem.id,
+                                      candidate.sourceId
+                                        == existing.entry.sourceId {
+                                continue
+                            }
+                        } else {
+                            found[hit.season] = (
+                                hit.season, hit.label, candidate
+                            )
+                        }
+                    }
+                    hasMore = result.hasMore
+                    page += 1
+                }
+            } catch {
+                DiaryStore.shared.add(
+                    "选季查找失败（静默）：\(error.localizedDescription)"
+                )
+            }
+        }
+        DiaryStore.shared.add(
+            "选季查找：《\(activeItem.title)》扫 \(scanned) 条、命中 \(found.count) 季"
+        )
+        let sorted = found.values.sorted { $0.season < $1.season }
+        if sorted.count >= 2 {
+            seasons = sorted
+        }
+    }
+
+    /// 续播目标集下标：按历史里的集号在最新选集里匹配
+    /// （HistoryResume，与 Flutter resumeEpisodeIndex 一致）；
+    /// 没有历史时从第一集开始。
+    private var resumeIndex: Int? {
+        guard !chapters.isEmpty else { return nil }
+        guard let entry = historyEntry else { return 0 }
+        let episodeNumber = entry.episodeNumber
+        return HistoryResume.chapterIndex(
+            chapters: chapters, episodeNumber: episodeNumber, finished: entry.finished
+        )
+    }
+
+    /// 底部悬浮胶囊，照搬 Flutter 详情页：左「下载选集」开关，
+    /// 右主按钮（继续播放 / 重播 / 播放 · 第 N 集）。
+    /// 双胶囊外包 GlassEffectContainer 成组（修复轮 15，
+    /// G2）：相邻玻璃统一采样、边缘融合，不再各自为政；
+    /// 容器内不再嵌套玻璃，胶囊保留各自 glassEffect
+    private var bottomCapsule: some View {
+        GlassEffectContainer(spacing: 8) {
+            bottomCapsuleContent
+        }
+    }
+
+    private var bottomCapsuleContent: some View {
+        HStack(spacing: 10) {
+            Button {
+                downloadMode.toggle()
+                message = downloadMode ? "下载模式：点一集就下载这一集" : nil
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: downloadMode ? "checkmark" : "arrow.down.circle")
+                    Text(downloadMode ? "完成" : "下载选集")
+                        .font(.subheadline.weight(.medium))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular, in: Capsule())
+
+            Button {
+                guard let index = resumeIndex else { return }
+                play(chapter: chapters[index], index: index)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "play.fill")
+                    Text(mainPlayTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+            }
+            .buttonStyle(.plain)
+            // 修复轮 27：继续播放按钮改跟随主题色（旧版写死绿）
+            .glassEffect(
+                .regular.tint(appearance.themeColor.seed.opacity(0.30)),
+                in: Capsule()
+            )
+            .disabled(resolvingIndex != nil)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    private var mainPlayTitle: String {
+        guard let index = resumeIndex else { return "播放" }
+        let label = chapters[index].episodeLabel
+        guard let entry = historyEntry else {
+            return "播放 · 第 \(label) 集"
+        }
+        if entry.finished {
+            return "重播 · 第 \(label) 集"
+        }
+        return "继续播放 · 第 \(label) 集"
+    }
+
+    /// 每组集数（对齐 Flutter episodeGroupSize = 30）
+    private static let groupSize = 30
+
+    private var groupCount: Int {
+        (chapters.count + Self.groupSize - 1) / Self.groupSize
+    }
+
+    private func groupLabel(_ group: Int) -> String {
+        let start = group * Self.groupSize
+        let end = min(chapters.count, start + Self.groupSize) - 1
+        guard chapters.indices.contains(start), chapters.indices.contains(end) else {
+            return ""
+        }
+        let first = chapters[start].episodeLabel
+        let last = chapters[end].episodeLabel
+        return first == last ? first : "\(first)-\(last)"
+    }
+
+    private var episodeList: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(downloadMode ? "点选要下载的集数（\(chapters.count)）" : "选集（\(chapters.count)）")
+                .font(.subheadline.weight(.semibold))
+            if groupCount > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(0..<groupCount, id: \.self) { group in
+                            Button {
+                                selectedGroup = group
+                            } label: {
+                                Text(groupLabel(group))
+                                    .font(.footnote.weight(
+                                        selectedGroup == group ? .semibold : .regular
+                                    ))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                            }
+                            .buttonStyle(.plain)
+                            .glassEffect(
+                                selectedGroup == group
+                                    ? .regular.tint(.white.opacity(0.35))
+                                    : .regular,
+                                in: Capsule()
+                            )
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+            let start = min(selectedGroup, max(0, groupCount - 1)) * Self.groupSize
+            let end = min(chapters.count, start + Self.groupSize)
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 76), spacing: 10)],
+                spacing: 10
+            ) {
+                ForEach(Array(chapters[start..<end].enumerated()), id: \.offset) { offset, chapter in
+                    let index = start + offset
+                    Button {
+                        if downloadMode {
+                            Task { await enqueueDownload(chapter: chapter, index: index) }
+                        } else {
+                            play(chapter: chapter, index: index)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if resolvingIndex == index {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                            if downloadMode {
+                                Image(systemName: "arrow.down")
+                                    .font(.caption2)
+                            }
+                            Text(chapter.episodeLabel)
+                                .font(.footnote)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
+                    .disabled(resolvingIndex != nil)
+                }
+            }
+            if chapters.isEmpty && !loading {
+                Text("模块没有返回集数")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: - 数据
+
+    private func loadDetail() async {
+        loading = true
+        defer { loading = false }
+        do {
+            let result = try await provider.detail(sourceId: activeItem.sourceId)
+            drama = result.drama
+            chapters = result.chapters
+            // 默认停在续播集所在的那一组（Flutter 同）
+            if let index = resumeIndex {
+                selectedGroup = index / Self.groupSize
+            }
+        } catch {
+            errorText = error.localizedDescription
+        }
+        // 多季查找只做一次（修复轮 30）：切季复用结果
+        if !seasonLookupDone {
+            seasonLookupDone = true
+            await lookupSeasons()
+        }
+    }
+
+    private func makeEntry(index: Int, position: Double, duration: Double) -> StationHistoryEntry {
+        var entry = StationHistoryEntry()
+        entry.dramaId = displayDrama.id
+        entry.source = displayDrama.source.isEmpty ? provider.manifest.id : displayDrama.source
+        entry.sourceId = displayDrama.sourceId
+        entry.title = displayDrama.title
+        entry.coverURL = displayDrama.coverURL
+        entry.totalEpisodes = displayDrama.totalEpisodes
+        entry.episodeIndex = index
+        entry.episodeLabel = chapters.indices.contains(index)
+            ? chapters[index].episodeLabel : "\(index + 1)"
+        entry.position = position
+        entry.duration = duration
+        entry.updatedAt = Date()
+        entry.normalizeSourceId()
+        return entry
+    }
+
+    /// 组装一次播放会话：进度回调写历史，上下集/选集 handler
+    /// 自行推进 session.index 并重新取址；取址失败把原始错误
+    /// 写进 session.lastError，播放页会原样透出（不再静默吞掉）。
+    private func makeSession(startIndex: Int) -> PlaybackSession {
+        let session = PlaybackSession()
+        session.index = startIndex
+        session.canPrevious = startIndex > 0
+        session.canNext = startIndex < chapters.count - 1
+        session.displayTitle = displayDrama.title
+        session.coverURL = displayDrama.coverURL
+        session.episodeLabels = chapters.map(\.episodeLabel)
+        session.onProgress = { [self] session, position, duration in
+            guard settings.recordHistory else { return }
+            let entry = makeEntry(index: session.index, position: position, duration: duration)
+            historyStore.record(entry)
+        }
+        session.onNext = { [self] session in
+            let next = session.index + 1
+            guard chapters.indices.contains(next) else { return nil }
+            session.index = next
+            session.canPrevious = true
+            session.canNext = next < chapters.count - 1
+            // 预解析命中（修复轮 25）：切集跳过取址
+            if let cached = session.cachedEpisode(next) { return cached }
+            return await resolveRequest(index: next, startPosition: 0, session: session)
+        }
+        session.onPrevious = { [self] session in
+            let previous = session.index - 1
+            guard chapters.indices.contains(previous) else { return nil }
+            session.index = previous
+            session.canPrevious = previous > 0
+            session.canNext = true
+            // 预解析命中（修复轮 25）：切集跳过取址
+            if let cached = session.cachedEpisode(previous) { return cached }
+            return await resolveRequest(index: previous, startPosition: 0, session: session)
+        }
+        session.onSelectEpisode = { [self] session, index in
+            guard chapters.indices.contains(index) else { return nil }
+            session.index = index
+            session.canPrevious = index > 0
+            session.canNext = index < chapters.count - 1
+            // 预解析命中（修复轮 25）：选集跳过取址
+            if let cached = session.cachedEpisode(index) { return cached }
+            return await resolveRequest(index: index, startPosition: 0, session: session)
+        }
+        session.onRefresh = { [self] session in
+            await resolveRequest(index: session.index, startPosition: 0, session: session)
+        }
+        // 相邻集预解析（修复轮 25）：只取址存缓存，
+        // 不推进 index；失败静默（切集时会正常再取）
+        session.onPrefetchEpisode = { [self] session, index in
+            guard chapters.indices.contains(index),
+                  session.cachedEpisode(index) == nil else { return }
+            if let request = await resolveRequest(
+                index: index, startPosition: 0, session: session
+            ) {
+                session.episodeCache[index] = (request, Date())
+            }
+        }
+        // 弹幕数据源：模块声明弹幕能力才注入（与原版一致——
+        // 弹幕只对有弹幕数据的源可用，其余源渲染层保持空）
+        if provider.supportsDanmaku {
+            session.danmakuProvider = provider
+            let drama = displayDrama
+            let allChapters = chapters
+            session.danmakuTaskForEpisode = { index in
+                guard allChapters.indices.contains(index) else { return nil }
+                return ModuleProvider.mediaTask(
+                    drama: drama, chapter: allChapters[index],
+                    index: index, total: allChapters.count
+                )
+            }
+        }
+        return session
+    }
+
+    private func resolveRequest(
+        index: Int, startPosition: Double, session: PlaybackSession
+    ) async -> PlaybackRequest? {
+        guard chapters.indices.contains(index) else { return nil }
+        do {
+            let plan = try await provider.resolveMedia(
+                drama: displayDrama,
+                chapter: chapters[index],
+                index: index,
+                total: chapters.count
+            )
+            guard let request = requestFromPlan(
+                plan,
+                title: "\(displayDrama.title) · \(chapters[index].episodeLabel)",
+                start: startPosition
+            ) else {
+                session.lastError = "模块没有返回可播放地址"
+                return nil
+            }
+            return request
+        } catch {
+            session.lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// 播放计划 → 播放请求：地址型与播放列表文本型都可播
+    /// （文本型经播放引擎的资源代理在本地合成），全部画质
+    /// 变体随请求带走，供清晰度切换与备用线路恢复使用。
+    private func requestFromPlan(
+        _ plan: MediaPlan, title: String, start: Double
+    ) -> PlaybackRequest? {
+        guard plan.isPlayable else { return nil }
+        let variants = plan.variants.filter(\.isPlayable).map { variant in
+            PlaybackVariant(
+                quality: variant.quality,
+                url: URL(string: variant.url),
+                playlistText: variant.playlistText.isEmpty ? nil : variant.playlistText,
+                headers: variant.headers,
+                decryptionKeyHex: variant.decryptionKeyHex
+            )
+        }
+        return PlaybackRequest(
+            url: URL(string: plan.url),
+            playlistText: plan.playlistText.isEmpty ? nil : plan.playlistText,
+            headers: plan.headers,
+            title: title,
+            startPosition: start,
+            variants: variants,
+            quality: plan.quality,
+            sourceId: provider.manifest.id,
+            expectedDuration: Double(plan.durationMs) / 1000,
+            decryptionKeyHex: plan.decryptionKeyHex
+        )
+    }
+
+    private func play(chapter: ChapterItem, index: Int, startPosition: Double? = nil) {
+        errorText = nil
+        // 续播点（对齐 Flutter _startAt）：显式传入优先；
+        // 否则只有「正是历史里那一集（按集号比对）且没看完」
+        // 才带进度，其余从头播
+        var start = startPosition ?? 0
+        if startPosition == nil,
+           let entry = historyEntry, !entry.finished,
+           Int(chapter.episodeLabel) != nil,
+           Int(chapter.episodeLabel) == Int(entry.episodeLabel) {
+            start = entry.position
+        }
+        // 入口留痕（修复轮 32）：继续播放白屏定位——
+        // 点按先记一条，之后播放页打开、取址开始各有
+        // 一条，三条一对就知道冻在哪一段
+        DiaryStore.shared.add(
+            "点播放：《\(displayDrama.title)》第 \(chapter.episodeLabel) 集"
+                + "，续播点 \(Int(start)) 秒"
+        )
+        let session = makeSession(startIndex: index)
+        playSession = session
+        // 延迟首播（修复轮 26）：先进播放页再取址——
+        // 旧版在详情页等 resolveMedia 完才推页，取址
+        // 几秒就原地卡几秒（2.0.9 真机「点继续播放会
+        // 卡顿，然后才进入播放界面」）；占位请求只带
+        // 标题/续播点、不装载，取址挪进页内做
+        playRequest = PlaybackRequest(
+            url: nil,
+            title: "\(displayDrama.title) · \(chapter.episodeLabel)",
+            startPosition: start,
+            sourceId: provider.manifest.id
+        )
+        pendingInitialResolve = {
+            do {
+                let plan = try await provider.resolveMedia(
+                    drama: displayDrama,
+                    chapter: chapter,
+                    index: index,
+                    total: chapters.count
+                )
+                guard let resolved = requestFromPlan(
+                    plan,
+                    title: "\(displayDrama.title) · \(chapter.episodeLabel)",
+                    start: start
+                ) else {
+                    session.lastError = "模块没有返回可播放地址"
+                    return nil
+                }
+                return resolved
+            } catch {
+                session.lastError = error.localizedDescription
+                return nil
+            }
+        }
+        showPlayer = true
+        // 打开留痕（修复轮 33）：与 PlayerPage 创建/打开
+        // 两行成链，二分继续播放白屏卡点
+        DiaryStore.shared.add("点播放·已请求打开播放页")
+    }
+
+    private func enqueueDownload(chapter: ChapterItem, index: Int) async {
+        // VIP 集与「默认包含 VIP 集」偏好（原版批量选集同语义）：
+        // 章节标记 vip 且偏好未开时不入队，只提示
+        if (chapter.raw["vip"] as? Bool) == true,
+           !downloadPreferences.includeVip {
+            message = "第 \(chapter.episodeLabel) 集是 VIP 集，"
+                + "未加入下载（可在「我的 → 下载」打开默认包含 VIP 集）"
+            return
+        }
+        resolvingIndex = index
+        defer { resolvingIndex = nil }
+        do {
+            _ = try await downloads.enqueueStation(
+                provider: provider,
+                drama: displayDrama,
+                chapter: chapter,
+                index: index,
+                total: chapters.count
+            )
+            message = "已加入下载：第 \(chapter.episodeLabel) 集（在「下载」页看进度）"
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+}
+
+/// 秒数 → m:ss / h:mm:ss（与 Flutter 版 _clock 同格式）
+func clockText(_ seconds: Double) -> String {
+    let total = Int(seconds.rounded())
+    let hours = total / 3600
+    let minutes = (total % 3600) / 60
+    let rest = total % 60
+    func two(_ part: Int) -> String { String(format: "%02d", part) }
+    return hours > 0
+        ? "\(hours):\(two(minutes)):\(two(rest))"
+        : "\(two(minutes)):\(two(rest))"
+}
