@@ -321,7 +321,9 @@ struct MineView: View {
             if let url = URL(string: urlText),
                let scheme = url.scheme?.lowercased(),
                scheme == "https" || scheme == "http" {
-                if module.manifest?.hasHistorySyncEntry == true {
+                if module.manifest?.hasHistorySyncEntry == true
+                    || module.manifest?.capabilities
+                        .contains("history") == true {
                     syncAfterLoginId = module.id
                 }
                 loginWebTarget = ModuleLoginWebTarget(url: url)
@@ -342,13 +344,20 @@ struct MineView: View {
         )
     }
 
-    /// 登录页关闭后：登记过同步的模块自动同步一次
+    /// 登录页关闭后（修复轮 39）：先让模块经会话桥
+    /// 取回登录会话（pullSession），再自动同步一次
+    /// 历史到本机
     private func handleLoginSheetDismiss() {
         guard let moduleId = syncAfterLoginId else { return }
         syncAfterLoginId = nil
         guard let module = loginModules.first(where: { $0.id == moduleId })
         else { return }
-        Task { await invokeSyncHistory(module) }
+        Task {
+            if let provider = moduleStore.provider(for: module.id) {
+                _ = await provider.pullSession()
+            }
+            await invokeSyncHistory(module)
+        }
     }
 
     /// 同步历史：调模块声明的同步命令，返回数组合并

@@ -172,25 +172,78 @@ struct ModuleProvider {
     /// 据输入、不收集不存储任何账号信息
     func login() async throws -> Any? {
         do {
-            return try await account(command: manifest.loginEntry, payload: nil)
+            let raw = try await account(
+                command: manifest.loginEntry, payload: nil
+            )
+            return unwrapLoginResult(raw)
         } catch {
             // 单入口模块没有 account 导出（修复轮 38）：
-            // 改走 accountEntry(命令名)，解开 {ok, data}
-            // 后把 data 交回既有结果处理（带 url 开模块
-            // 自有登录页、带 message 展示）；ok=false 时
-            // 把模块的错误文案当 message 展示
+            // 改走 accountEntry(命令名)
             guard let raw = await accountEntry(action: manifest.loginEntry)
             else { throw error }
-            if let dict = raw as? [String: Any] {
-                if let ok = dict["ok"] as? Bool, !ok {
-                    let message = (dict["error"] as? String)
-                        ?? "模块登录入口返回失败"
-                    return ["message": message]
-                }
-                if let data = dict["data"] { return data }
-            }
-            return raw
+            return unwrapLoginResult(raw)
         }
+    }
+
+    /// 解开模块账号通道的 {ok, data, error} 信封（修
+    /// 复轮 39）：模块按它自己文档的约定返回信封，
+    /// account 通道旧版没解这层，data 里的 url 到不
+    /// 了结果处理、登录页弹不出来——两个通道统一在
+    /// 这里解：ok=false → 错误文案当 message；其余
+    /// → data 本体（无 data 键则原样）。不是信封的
+    /// 返回原样通过。日记只记字段名与是否含 url，
+    /// 不记任何值
+    private func unwrapLoginResult(_ raw: Any?) -> Any? {
+        let result = Self.unwrapAccountEnvelope(raw)
+        if let dict = result as? [String: Any] {
+            let keys = dict.keys.sorted().joined(separator: ", ")
+            let hasURL = ((dict["url"] as? String) ?? "").isEmpty == false
+            DiaryStore.shared.add(
+                "模块登录返回：字段 [\(keys)]\(hasURL ? "，含登录页地址" : "")"
+            )
+        } else if result == nil {
+            DiaryStore.shared.add("模块登录返回：空")
+        } else {
+            DiaryStore.shared.add("模块登录返回：非字典类型")
+        }
+        return result
+    }
+
+    /// {ok, data, error} 信封解包（模块文档约定的统
+    /// 一返回形）：带 ok/data 键才按信封处理
+    static func unwrapAccountEnvelope(_ raw: Any?) -> Any? {
+        guard let dict = raw as? [String: Any] else { return raw }
+        guard dict["ok"] != nil || dict["data"] != nil else { return raw }
+        if let ok = dict["ok"] as? Bool, !ok {
+            let message = (dict["error"] as? String)
+                ?? "模块账号入口返回失败"
+            return ["message": message]
+        }
+        return dict["data"] ?? dict
+    }
+
+    /// 登录页关闭后取回会话（修复轮 39）：模块的会
+    /// 话桥约定——登录页把会话存到模块自有后端，宿
+    /// 主关页后调 pullSession，模块用自己的 deviceId
+    /// 把会话换回本地。宿主不经手会话内容，只记结
+    /// 果（登录与否、模块内历史条数）。模块没这条
+    /// 命令时静默返回 nil
+    func pullSession() async -> [String: Any]? {
+        var raw: Any? = try? await account(
+            command: "pullSession", payload: nil
+        )
+        if raw == nil {
+            raw = await accountEntry(action: "pullSession")
+        }
+        guard let unwrapped = Self.unwrapAccountEnvelope(raw),
+              let dict = unwrapped as? [String: Any],
+              dict["message"] == nil else { return nil }
+        let loggedIn = (dict["loggedIn"] as? Bool) ?? false
+        let count = (dict["historyCount"] as? Int) ?? 0
+        DiaryStore.shared.add(
+            "登录会话取回：模块 \(manifest.id) \(loggedIn ? "已登录" : "未登录")（模块内历史 \(count) 条）"
+        )
+        return dict
     }
 
     /// 历史同步（修复轮 35）：把清单 historySyncEntry

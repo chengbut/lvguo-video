@@ -23,6 +23,9 @@ struct ResourcesView: View {
     @State private var invokingLoginId: String?
     /// 模块自有登录页的呈现目标（修复轮 20 条目 8）
     @State private var loginWebTarget: ModuleLoginWebTarget?
+    /// 最近一次打开登录页的模块 id（修复轮 39，关页
+    /// 后经会话桥取回会话用）
+    @State private var lastLoginModuleId: String?
 
     var body: some View {
         NavigationStack {
@@ -154,7 +157,7 @@ struct ResourcesView: View {
             // 模块自有登录页（修复轮 20 条目 8）：页面归
             // 模块，宿主只呈现——不读 Cookie、不注入脚本、
             // 不留存页面里的任何输入
-            .sheet(item: $loginWebTarget) { target in
+            .sheet(item: $loginWebTarget, onDismiss: handleLoginSheetDismiss) { target in
                 NavigationStack {
                     ModuleLoginWebView(url: target.url)
                         .ignoresSafeArea(edges: .bottom)
@@ -362,6 +365,7 @@ struct ResourcesView: View {
             if let url = URL(string: urlText),
                let scheme = url.scheme?.lowercased(),
                scheme == "https" || scheme == "http" {
+                lastLoginModuleId = module.id
                 loginWebTarget = ModuleLoginWebTarget(url: url)
                 return
             }
@@ -376,6 +380,20 @@ struct ResourcesView: View {
             return
         }
         message = "已唤起模块「\(module.name)」的登录流程，后续步骤由模块完成。"
+    }
+
+    /// 登录页关闭后（修复轮 39）：让模块经会话桥取
+    /// 回登录会话（pullSession）；历史合并在「我
+    /// 的」页的同步历史里做
+    private func handleLoginSheetDismiss() {
+        guard let moduleId = lastLoginModuleId else { return }
+        lastLoginModuleId = nil
+        Task {
+            guard let provider = store.provider(for: moduleId) else {
+                return
+            }
+            _ = await provider.pullSession()
+        }
     }
 
     // MARK: - 安装
