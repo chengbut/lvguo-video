@@ -3454,7 +3454,7 @@ final class PlaybackEngine: ObservableObject {
             seek(to: a)
         }
         if intentToPlay, phase == .ready,
-           Date().timeIntervalSince(lastProgressAt) > 20 {
+           Date().timeIntervalSince(lastProgressAt) > 10 {
             lastProgressAt = Date()
             softwareKernelFailed("软件内核画面长时间没有进度")
         }
@@ -3590,13 +3590,14 @@ final class PlaybackEngine: ObservableObject {
     }
 
     /// 软件内核独立看门狗（修复轮 14，H7）：每 5 秒
-    /// 自查一轮，不依赖任何进度回调——旧版 20 秒卡死
-    /// 判定写在 noteSoftwareProgress 内部，内核挂死、
-    /// 回调一停就永远触发不了，ready 后挂死就是永久
+    /// 自查一轮，不依赖任何进度回调——旧版卡死判定
+    /// 写在 noteSoftwareProgress 内部，内核挂死、回
+    /// 调一停就永远触发不了，ready 后挂死就是永久
     /// 黑屏。这里与回调无关：意图播放、已就绪、位置
-    /// 20 秒没推进 → 走既有软件内核失败路径。用户
-    /// 主动暂停（intentToPlay = false）不触发；代次
-    /// 变化（切集/重开）或切走软件内核时自停
+    /// 10 秒没推进（修复轮 38 由 20 秒收紧）→ 走既
+    /// 有软件内核失败路径。用户主动暂停
+    /// （intentToPlay = false）不触发；代次变化（切
+    /// 集/重开）或切走软件内核时自停
     private func armSoftwareStallWatchdog(generation: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self,
@@ -3604,7 +3605,7 @@ final class PlaybackEngine: ObservableObject {
                   self.activeKernel == .software else { return }
             self.armSoftwareStallWatchdog(generation: generation)
             guard self.intentToPlay, self.phase == .ready,
-                  Date().timeIntervalSince(self.lastProgressAt) > 20
+                  Date().timeIntervalSince(self.lastProgressAt) > 10
             else { return }
             // 先刷新计时防连环触发：失败处理会进恢复
             // 链或换内核，代次/内核随之变化，看门狗
@@ -3925,14 +3926,15 @@ final class PlaybackEngine: ObservableObject {
         if speedTick % 2 == 0 {
             updateNetworkSpeed()
         }
-        // 位置推进监测：意图播放且已就绪时，位置 20 秒不动 = 卡死
+        // 位置推进监测：意图播放且已就绪时，位置 10 秒不动 = 卡死
+        // （修复轮 38 由 20 秒收紧；失败原因码沿用旧名不改）
         if position > lastPosition + 0.25 {
             lastPosition = position
             lastProgressAt = Date()
         }
         recordChainSuccessIfNeeded(kernel: .avplayer, position: position)
         if intentToPlay, phase == .ready, !recovering,
-           Date().timeIntervalSince(lastProgressAt) > 20 {
+           Date().timeIntervalSince(lastProgressAt) > 10 {
             lastProgressAt = Date()
             handleFailure(reason: "position_stalled_20s", raw: lastRawError)
         }

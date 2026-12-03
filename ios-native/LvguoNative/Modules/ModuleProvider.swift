@@ -171,7 +171,26 @@ struct ModuleProvider {
     /// → 展示文案；其余 → 视为流程已唤起。宿主不提供凭
     /// 据输入、不收集不存储任何账号信息
     func login() async throws -> Any? {
-        try await account(command: manifest.loginEntry, payload: nil)
+        do {
+            return try await account(command: manifest.loginEntry, payload: nil)
+        } catch {
+            // 单入口模块没有 account 导出（修复轮 38）：
+            // 改走 accountEntry(命令名)，解开 {ok, data}
+            // 后把 data 交回既有结果处理（带 url 开模块
+            // 自有登录页、带 message 展示）；ok=false 时
+            // 把模块的错误文案当 message 展示
+            guard let raw = await accountEntry(action: manifest.loginEntry)
+            else { throw error }
+            if let dict = raw as? [String: Any] {
+                if let ok = dict["ok"] as? Bool, !ok {
+                    let message = (dict["error"] as? String)
+                        ?? "模块登录入口返回失败"
+                    return ["message": message]
+                }
+                if let data = dict["data"] { return data }
+            }
+            return raw
+        }
     }
 
     /// 历史同步（修复轮 35）：把清单 historySyncEntry

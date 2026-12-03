@@ -1550,6 +1550,13 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
     private var forwardedBytes: Int64 = 0
     private var finished = false
     private var aborted = false
+    // 断点续传（修复轮 38）：已提交响应后上游断流时，
+    // 从已收字节处续接同一条客户端流，不整路作废
+    private var totalLength: Int64 = -1
+    private var rangeStart: Int64 = 0
+    private var rangeExpectedBytes: Int64 = -1
+    private var resumeAttempts = 0
+    private var resumeRangeOverride: String?
 
     init(
         registration: MediaProxyRegistration, remoteURL: URL,
@@ -1559,6 +1566,15 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
         self.remoteURL = remoteURL
         self.rangeHeader = rangeHeader
         self.connection = connection
+        if let rangeHeader,
+           rangeHeader.hasPrefix("bytes=") {
+            let parts = rangeHeader.dropFirst(6).split(separator: "-")
+            rangeStart = Int64(parts.first ?? "") ?? 0
+            if parts.count > 1, let end = Int64(parts[1]),
+               end >= rangeStart {
+                rangeExpectedBytes = end - rangeStart + 1
+            }
+        }
     }
 
     /// 日记描述：远端地址类型@主机 + 本次 Range（不带
@@ -1616,8 +1632,8 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
         for (name, value) in registration.headers {
             request.setValue(value, forHTTPHeaderField: name)
         }
-        if let rangeHeader {
-            request.setValue(rangeHeader, forHTTPHeaderField: "Range")
+        if let effectiveRange = resumeRangeOverride ?? rangeHeader {
+            request.setValue(effectiveRange, forHTTPHeaderField: "Range")
         }
         let configuration: URLSessionConfiguration
         switch variant {
@@ -1685,6 +1701,29 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
             completionHandler(.cancel)
             return
         }
+        if committed {
+            // 断点续传的响应（修复轮 38）：响应头早已发
+            // 给客户端，这里只收正文；且必须是 206 且
+            // 起点与已收字节严丝合缝，否则宁可截断也不
+            // 能把错位字节接进流里
+            let expectedStart = rangeStart + forwardedBytes
+            var startMatches = false
+            if http.statusCode == 206,
+               let contentRange = http.value(
+                   forHTTPHeaderField: "Content-Range"
+               ),
+               contentRange.hasPrefix("bytes ") {
+                let startText = contentRange.dropFirst(6)
+                    .split(separator: "-").first ?? ""
+                startMatches = Int64(startText) == expectedStart
+            }
+            guard startMatches else {
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+            return
+        }
         commit(http)
         completionHandler(.allow)
     }
@@ -1693,6 +1732,22 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
     private func commit(_ http: HTTPURLResponse) {
         committed = true
         finalStatus = http.statusCode
+        // 资源总长（修复轮 38，断点续传的依据）：优先
+        // Content-Range 的总量，其次 200 的全长，再次
+        // 206 的「起点 + 本段长」
+        if let contentRange = http.value(
+               forHTTPHeaderField: "Content-Range"
+           ),
+           let totalText = contentRange.split(separator: "/").last,
+           let total = Int64(totalText), total > 0 {
+            totalLength = total
+        } else if http.statusCode == 200,
+                  http.expectedContentLength >= 0 {
+            totalLength = http.expectedContentLength
+        } else if http.statusCode == 206,
+                  http.expectedContentLength >= 0 {
+            totalLength = rangeStart + http.expectedContentLength
+        }
         if (200...299).contains(http.statusCode) {
             let variant = variantOrder[variantIndex]
             let host = (remoteURL.host ?? "").lowercased()
@@ -1786,12 +1841,56 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
                     "媒体代理：\(logDescription) 传输中断：\(nsError.domain) \(nsError.code)（已转发 \(forwardedBytes) 字节）"
                 )
             }
+            if nsError.domain == NSURLErrorDomain,
+               nsError.code != NSURLErrorCancelled,
+               tryResume() {
+                return
+            }
             taskDone = true
             maybeFinish()
             return
         }
+        // 无错误但字节没传全（上游提前干净收尾）：同样续传
+        if committed, tryResume() {
+            return
+        }
         taskDone = true
         maybeFinish()
+    }
+
+    /// 断点续传（修复轮 38）：已提交、总长已知、还没
+    /// 传全时，从已收字节处重新发 Range 请求，把正文
+    /// 接回同一条客户端流。上限 3 次；客户端已断开
+    /// （aborted）或已收全时不续。返回 true 表示已安
+    /// 排续传、本轮不要收尾
+    private func tryResume() -> Bool {
+        // 本次请求应收的字节数：定端 Range 按其长度，
+        // 开放 Range / 全量按总长折算；已收满不续
+        let target = rangeExpectedBytes >= 0
+            ? rangeExpectedBytes
+            : (totalLength > 0 ? totalLength - rangeStart : -1)
+        guard committed, !aborted, !finished,
+              target > 0,
+              forwardedBytes < target,
+              resumeAttempts < 3 else { return false }
+        resumeAttempts += 1
+        let resumeFrom = rangeStart + forwardedBytes
+        if rangeExpectedBytes >= 0 {
+            // 定端 Range：续传也封顶在原请求末端，不多送
+            resumeRangeOverride =
+                "bytes=\(resumeFrom)-\(rangeStart + rangeExpectedBytes - 1)"
+        } else {
+            resumeRangeOverride = "bytes=\(resumeFrom)-"
+        }
+        taskSuspended = false
+        DiaryStore.shared.add(
+            "媒体代理：\(logDescription) 断点续传第 \(resumeAttempts) 次（从第 \(resumeFrom) 字节起，总长 \(totalLength)）"
+        )
+        let delay = 0.5 * Double(resumeAttempts)
+        workQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.startAttempt()
+        }
+        return true
     }
 
     func urlSession(
