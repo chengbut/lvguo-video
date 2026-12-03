@@ -11,10 +11,14 @@ enum AppVersion {
     }
 }
 
-/// 播放调试日记，对齐 Flutter DiaryService：内存环形日志
-/// （上限 500 条，条目格式 [HH:mm:ss.S] 消息），应用事件、
-/// 模块日志、播放与下载失败都汇到这里，诊断页可查看、
-/// 复制、导出与清空。不落盘（与 Flutter 一致，重启清空）。
+/// 播放调试日记：环形日志（上限 500 条，条目格式
+/// [HH:mm:ss.S] 消息），应用事件、模块日志、播放与
+/// 下载失败都汇到这里，诊断页可查看、复制、导出与
+/// 清空。落盘（修复轮 31）：旧版纯内存、重启即清——
+/// 2.0.13 真机「继续播放白屏」时用户只能强退，白屏
+/// 那一刻的记录随进程一起没了、事后无从定位。现每
+/// 条即时追写 diary-log.txt，启动时载回，强退也留
+/// 得下现场
 final class DiaryStore: ObservableObject {
     static let shared = DiaryStore()
 
@@ -22,7 +26,30 @@ final class DiaryStore: ObservableObject {
 
     static let limit = 500
 
-    private init() {}
+    private var fileHandle: FileHandle?
+    /// 落盘重写计数（修复轮 31）：内存环到上限后文件
+    /// 只追写会涨过 500 条，每 100 次追写整表重写一次
+    private var appendsSinceRewrite = 0
+
+    private static var logFileURL: URL {
+        AppData.directory.appendingPathComponent("diary-log.txt")
+    }
+
+    private init() {
+        let url = Self.logFileURL
+        try? FileManager.default.createDirectory(
+            at: AppData.directory, withIntermediateDirectories: true
+        )
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+        }
+        if let text = try? String(contentsOf: url, encoding: .utf8) {
+            let lines = text.split(separator: "\n").map(String.init)
+            entries = Array(lines.suffix(Self.limit))
+        }
+        fileHandle = try? FileHandle(forWritingTo: url)
+        _ = try? fileHandle?.seekToEnd()
+    }
 
     var fullText: String { entries.joined(separator: "\n") }
 
@@ -39,6 +66,9 @@ final class DiaryStore: ObservableObject {
 
     func clear() {
         entries = []
+        // 落盘同步清（修复轮 31）：内存与文件始终一致
+        try? fileHandle?.truncate(atOffset: 0)
+        try? fileHandle?.synchronize()
     }
 
     private func append(_ entry: String) {
@@ -46,6 +76,28 @@ final class DiaryStore: ObservableObject {
         if entries.count > Self.limit {
             entries.removeFirst(entries.count - Self.limit)
         }
+        // 即时追写落盘（修复轮 31）：append 只在主线程
+        // 跑（add 已收口），文件句柄无需额外同步
+        if let data = (entry + "\n").data(using: .utf8) {
+            try? fileHandle?.write(contentsOf: data)
+        }
+        // 文件侧也要守上限：内存环到上限后每 100 次
+        // 追写整表重写一次，文件行数不无限涨
+        if entries.count >= Self.limit {
+            appendsSinceRewrite += 1
+            if appendsSinceRewrite >= 100 {
+                appendsSinceRewrite = 0
+                rewriteFile()
+            }
+        }
+    }
+
+    private func rewriteFile() {
+        let text = entries.joined(separator: "\n") + "\n"
+        try? text.write(to: Self.logFileURL, atomically: true, encoding: .utf8)
+        try? fileHandle?.close()
+        fileHandle = try? FileHandle(forWritingTo: Self.logFileURL)
+        _ = try? fileHandle?.seekToEnd()
     }
 
     private static func clock(_ date: Date) -> String {

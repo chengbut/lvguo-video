@@ -1261,18 +1261,24 @@ struct PlayerPage: View {
             initialResolving = true
             armLoadingWatchdog()
             initialResolveTask = Task {
-                let resolved = await initialResolve()
+                let outcome = await resolveWithTimeout(initialResolve)
                 guard !Task.isCancelled else { return }
                 initialResolving = false
-                guard let resolved else {
+                switch outcome {
+                case .resolved(let resolved):
+                    currentRequest = resolved
+                    engine.load(effectiveRequest(resolved), autoplay: true)
+                    loadDanmaku()
+                case .failed:
                     engine.failInitialLoad(
                         message: session?.lastError ?? "这一集加载失败"
                     )
-                    return
+                case .timedOut:
+                    DiaryStore.shared.add("播放页取址 20 秒硬超时，落失败页")
+                    engine.failInitialLoad(
+                        message: "取址超时（20 秒），请点重试"
+                    )
                 }
-                currentRequest = resolved
-                engine.load(effectiveRequest(resolved), autoplay: true)
-                loadDanmaku()
             }
         } else {
             engine.load(effectiveRequest(request), autoplay: true)
@@ -1305,6 +1311,38 @@ struct PlayerPage: View {
     private func cancelLoadingWatchdog() {
         loadingWatchdog?.cancel()
         loadingWatchdog = nil
+    }
+
+    /// 取址结果（修复轮 31）：超时与取址失败分开报错
+    private enum ResolveOutcome {
+        case resolved(PlaybackRequest)
+        case failed
+        case timedOut
+    }
+
+    /// 页内取址的硬超时竞速（修复轮 31）：模块内部可
+    /// 能自己重试很久（设备注册失败循环等），20 秒没
+    /// 结果就先落失败页（可重试），不等它耗完；底层
+    /// 调用停不掉的由它去，页面不再陪绑。30 秒看门
+    /// 狗继续作引擎加载阶段的兜底
+    private func resolveWithTimeout(
+        _ resolve: @escaping () async -> PlaybackRequest?
+    ) async -> ResolveOutcome {
+        await withTaskGroup(of: ResolveOutcome.self) { group in
+            group.addTask {
+                if let resolved = await resolve() {
+                    return .resolved(resolved)
+                }
+                return .failed
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                return .timedOut
+            }
+            let first = await group.next() ?? .failed
+            group.cancelAll()
+            return first
+        }
     }
 
     /// 回前台恢复（修复轮 29）：切后台/熄屏回来播不

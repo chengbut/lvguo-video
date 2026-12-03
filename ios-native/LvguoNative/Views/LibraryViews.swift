@@ -97,20 +97,9 @@ private struct LibraryPosterCell: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            // 同首页格（修复轮 29 补修）：封面框定死
-            // 2:3、图片只作 overlay，防横版封面撑宽格子
-            RoundedRectangle(cornerRadius: 10)
-                .fill(.quaternary)
-                .aspectRatio(2.0 / 3.0, contentMode: .fit)
-                .overlay {
-                    if show.coverURL.isEmpty {
-                        Image(systemName: "play.rectangle.on.rectangle")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        CoverImageView(url: URL(string: show.coverURL))
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+            // 同首页格（修复轮 31 改 CoverFrame）：2:3
+            // 定死 + 图层强制裁切，防横版封面串格
+            CoverFrame(coverURL: show.coverURL, cornerRadius: 10)
             Text(show.title)
                 .font(.subheadline.weight(.medium))
                 .lineLimit(1)

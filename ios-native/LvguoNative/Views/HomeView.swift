@@ -35,6 +35,9 @@ struct HomeView: View {
     @State private var categories: [CatalogCategory] = []
     @State private var selectedCategory = ""
     @State private var items: [DramaItem] = []
+    /// 当前条目所属模块（修复轮 31）：切源时凭它识别
+    /// 并清掉旧源条目，防旧源内容顶着新源名字残留
+    @State private var itemsModuleId = ""
     @State private var page = 1
     @State private var hasMore = false
     @State private var loading = false
@@ -129,6 +132,22 @@ struct HomeView: View {
             .onChange(of: settings.moduleHomeModes) { _, _ in
                 applyStationMode()
             }
+            // 切源即时收口（修复轮 31）：当前模块一变，
+            // 不等 .task 重载，先按新源设置落模式并清掉
+            // 旧源条目——旧版只靠 .task(id:) 重跑，从资
+            // 源页改当前源切回首页时旧源推荐流会残留顶
+            // 上来（2.1.0 真机「切换其他源会自动出现」）
+            .onChange(of: store.currentSourceId) { _, newId in
+                applyStationMode()
+                if itemsModuleId != newId {
+                    items = []
+                    itemsModuleId = newId
+                    categories = []
+                    selectedCategory = ""
+                    page = 1
+                    hasMore = false
+                }
+            }
         }
     }
 
@@ -138,6 +157,7 @@ struct HomeView: View {
     private var showsFeed: Bool {
         sourceKind == .station && stationMode == .feed
             && store.currentModule != nil && !items.isEmpty
+            && itemsModuleId == store.currentSourceId
     }
 
     /// 首页展示方式应用（修复轮 29 补修）：推荐流/网
@@ -350,7 +370,6 @@ struct HomeView: View {
                         }
                     }
                 }
-                .animation(.easeInOut(duration: 0.2), value: items.map(\.id))
                 if hasMore {
                     Button {
                         Task { await loadNextPage() }
@@ -432,7 +451,8 @@ struct HomeView: View {
         ) {
             categories = cached.categories
             selectedCategory = cached.selectedCategory
-            items = cached.items
+            items = Self.deduped(cached.items)
+            itemsModuleId = provider.manifest.id
             page = 1
             hasMore = cached.hasMore
             restoredFromCache = true
@@ -500,6 +520,15 @@ struct HomeView: View {
         }
     }
 
+    /// 条目按 id 去重（修复轮 31）：模块分页可能重叠
+    /// （目录变动时上页尾巴重现到下页头），重复 id 进
+    /// 网格 ForEach 会让身份错乱、点错条目——替换与
+    /// 追加都过一遍，只留第一条
+    private static func deduped(_ list: [DramaItem]) -> [DramaItem] {
+        var seen = Set<String>()
+        return list.filter { seen.insert($0.id).inserted }
+    }
+
     @MainActor
     private func loadFirstPage(keepItemsOnFailure: Bool = false) async {
         guard let provider = store.currentProvider(), !selectedCategory.isEmpty else { return }
@@ -511,7 +540,8 @@ struct HomeView: View {
                 page: 1, category: selectedCategory,
                 timeout: Self.homeCallTimeout
             )
-            items = result.items
+            items = Self.deduped(result.items)
+            itemsModuleId = provider.manifest.id
             page = 1
             hasMore = result.hasMore
             prefetchCovers()
@@ -550,7 +580,7 @@ struct HomeView: View {
         do {
             let next = page + 1
             let result = try await provider.catalogPage(page: next, category: selectedCategory)
-            items.append(contentsOf: result.items)
+            items = Self.deduped(items + result.items)
             page = next
             hasMore = result.hasMore
             prefetchCovers()
@@ -575,25 +605,11 @@ private struct DramaCell: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            // 封面框定死 2:3、图片只作 overlay 填充（修
-            // 复轮 29 补修）：旧写法把 CoverImageView 放
-            // 进 ZStack，横版封面会按图片自身尺寸把格子
-            // 撑宽、整列溢出屏幕（Taiav 等横封面模块真
-            // 机实证）；竖封面模块看不出来。overlay 内容
-            // 不参与底板尺寸，格子只由列宽决定
-            RoundedRectangle(cornerRadius: 14)
-                .fill(.quaternary)
-                .aspectRatio(2.0 / 3.0, contentMode: .fit)
-                .overlay {
-                    if item.coverURL.isEmpty {
-                        Image(systemName: "play.rectangle.on.rectangle")
-                            .font(.title3)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        CoverImageView(url: URL(string: item.coverURL))
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 14))
+            // 封面框（修复轮 31 改 CoverFrame）：2:3 定
+            // 死 + 图层强制裁切；轮 29 补修的 overlay 写
+            // 法仍被图片撑出格外、串格误点，本框颜色层
+            // 定框、图层定界，详见 CoverFrame 注释
+            CoverFrame(coverURL: item.coverURL, cornerRadius: 14)
                 .coverBlur(source: moduleId, explore: true)
 
             Text(item.title)

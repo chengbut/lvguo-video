@@ -68,19 +68,30 @@ struct ResourcesView: View {
                         // 文件源时滑动设为当前根本不出现）；
                         // 「当前」徽标认统一当前——文件类内部
                         // 当前 + 首页跟随在文件类才是真当前
-                        VStack(alignment: .leading, spacing: 8) {
-                            NavigationLink {
-                                FileSourceOpenView(source: source)
-                            } label: {
-                                FileSourceRow(
-                                    source: source,
-                                    isCurrent: settings.homeFollowKind == "file"
-                                        && fileStore.currentSourceId == source.id
-                                )
+                        let isCurrentFile = settings.homeFollowKind == "file"
+                            && fileStore.currentSourceId == source.id
+                        NavigationLink {
+                            FileSourceOpenView(source: source)
+                        } label: {
+                            FileSourceRow(
+                                source: source,
+                                isCurrent: isCurrentFile
+                            )
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button("删除", role: .destructive) {
+                                pendingDeleteFileSource = source
                             }
+                        }
+                        // 操作行独立成行（修复轮 31）：旧版
+                        // 把链接、按钮、选择器塞进同一个
+                        // List 行，行内的 NavigationLink 会
+                        // 吞掉按钮与选择器的点按——「设为当
+                        // 前」点了没反应、首页不跟随的根源
+                        // 就在这里；拆成独立行后各控件可点
+                        VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 10) {
-                                if !(settings.homeFollowKind == "file"
-                                    && fileStore.currentSourceId == source.id) {
+                                if !isCurrentFile {
                                     Button {
                                         fileStore.setCurrentSource(source.id)
                                         settings.homeFollowKind = "file"
@@ -117,11 +128,6 @@ struct ResourcesView: View {
                                 }
                                 .pickerStyle(.segmented)
                                 .frame(maxWidth: 200)
-                            }
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button("删除", role: .destructive) {
-                                pendingDeleteFileSource = source
                             }
                         }
                     }

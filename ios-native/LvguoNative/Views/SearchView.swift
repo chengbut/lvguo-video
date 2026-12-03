@@ -214,20 +214,9 @@ private struct SearchDramaCell: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            // 同首页格（修复轮 29 补修）：封面框定死
-            // 2:3、图片只作 overlay，防横版封面撑宽格子
-            RoundedRectangle(cornerRadius: 14)
-                .fill(.quaternary)
-                .aspectRatio(2.0 / 3.0, contentMode: .fit)
-                .overlay {
-                    if item.coverURL.isEmpty {
-                        Image(systemName: "play.rectangle.on.rectangle")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        CoverImageView(url: URL(string: item.coverURL))
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 14))
+            // 同首页格（修复轮 31 改 CoverFrame）：2:3
+            // 定死 + 图层强制裁切，防横版封面串格
+            CoverFrame(coverURL: item.coverURL, cornerRadius: 14)
                 .coverBlur(source: moduleId, explore: true)
             Text(item.title)
                 .font(.footnote.weight(.medium))

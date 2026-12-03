@@ -622,18 +622,11 @@ private struct HistoryPosterCell: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .bottom) {
-                // 同首页格（修复轮 29 补修）：封面框定死
-                // 2:3、图片只作 overlay，防横版封面撑宽格子
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(.quaternary)
-                    .overlay {
-                        if entry.coverURL.isEmpty {
-                            Image(systemName: "play.rectangle.on.rectangle")
-                                .foregroundStyle(.secondary)
-                        } else {
-                            CoverImageView(url: URL(string: entry.coverURL))
-                        }
-                    }
+                // 同首页格（修复轮 31 改 CoverFrame）：2:3
+                // 定死 + 图层强制裁切，防横版封面串格；
+                // 外层 ZStack 只叠进度条与收藏角标，尺寸
+                // 由 CoverFrame 决定（旧外层 aspectRatio 撤）
+                CoverFrame(coverURL: entry.coverURL, cornerRadius: 10)
                     .coverBlur(source: entry.source, explore: false)
                 if entry.totalEpisodes > 0 {
                     GeometryReader { proxy in
@@ -649,7 +642,6 @@ private struct HistoryPosterCell: View {
                     .frame(height: 3)
                 }
             }
-            .aspectRatio(2.0 / 3.0, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 10))
             // 收藏角标（修复轮 27）：已收藏的封面右上角
             // 一颗主题色星

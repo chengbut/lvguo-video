@@ -305,45 +305,72 @@ struct DramaDetailView: View {
         Task { await loadDetail() }
     }
 
-    /// 同系列各季查找（修复轮 30）：当前标题能解析出
-    /// 季标记才查——拿系列名调模块搜索（最多两页），
-    /// 结果里标题解析后系列名一致的按季号收拢；同季
-    /// 多条时优先与当前条目同 id 的那条。不足两季不
-    /// 显示选季行。失败静默（不打扰正常看剧）
+    /// 同系列各季查找（修复轮 30；轮 31 改多路）：当
+    /// 前标题能解析出季标记才查。命中判定 = 系列名
+    /// 一致，或系列头一致（各季副标题常不同，只靠全
+    /// 名互相搜不到——2.1.0 真机《全球死考》第七季没
+    /// 出选季行的根源）；查询两路：系列全名 2 页 +
+    /// 系列头 4 页。同季多条时优先与当前条目同 id
+    /// 的那条。不足两季不显示选季行。失败静默，但结
+    /// 果（含扫描数与命中数）记日记，下次不出选季行
+    /// 时凭日记就能定位卡在哪一环
     private func lookupSeasons() async {
         guard let parsed = SeriesSeason.parse(activeItem.title),
-              let query = SeriesSeason.searchQuery(for: activeItem.title)
+              let baseQuery = SeriesSeason.searchQuery(for: activeItem.title)
         else { return }
         var found: [Int: (season: Int, label: String, entry: DramaItem)] = [:]
         found[parsed.season] = (parsed.season, parsed.label, activeItem)
-        do {
-            var page = 1
-            var hasMore = true
-            while hasMore, page <= 2 {
-                let result = try await provider.search(page: page, query: query)
-                for candidate in result.items {
-                    guard let hit = SeriesSeason.parse(candidate.title),
-                          hit.base == parsed.base
-                    else { continue }
-                    if let existing = found[hit.season] {
-                        if candidate.id == activeItem.id {
-                            found[hit.season] = (hit.season, hit.label, candidate)
-                        } else if existing.entry.id != activeItem.id,
-                                  candidate.sourceId == existing.entry.sourceId {
-                            continue
-                        }
-                    } else {
-                        found[hit.season] = (hit.season, hit.label, candidate)
-                    }
-                }
-                hasMore = result.hasMore
-                page += 1
-            }
-        } catch {
-            DiaryStore.shared.add(
-                "选季查找失败（静默）：\(error.localizedDescription)"
-            )
+        var queries: [(query: String, maxPage: Int)] = [(baseQuery, 2)]
+        if let head = SeriesSeason.headQuery(for: activeItem.title),
+           head != baseQuery {
+            queries.append((head, 4))
         }
+        var scanned = 0
+        for plan in queries {
+            do {
+                var page = 1
+                var hasMore = true
+                while hasMore, page <= plan.maxPage {
+                    let result = try await provider.search(
+                        page: page, query: plan.query
+                    )
+                    scanned += result.items.count
+                    for candidate in result.items {
+                        guard let hit = SeriesSeason.parse(candidate.title)
+                        else { continue }
+                        let sameSeries = hit.base == parsed.base
+                            || SeriesSeason.sameHead(
+                                candidate.title, activeItem.title
+                            )
+                        guard sameSeries else { continue }
+                        if let existing = found[hit.season] {
+                            if candidate.id == activeItem.id {
+                                found[hit.season] = (
+                                    hit.season, hit.label, candidate
+                                )
+                            } else if existing.entry.id != activeItem.id,
+                                      candidate.sourceId
+                                        == existing.entry.sourceId {
+                                continue
+                            }
+                        } else {
+                            found[hit.season] = (
+                                hit.season, hit.label, candidate
+                            )
+                        }
+                    }
+                    hasMore = result.hasMore
+                    page += 1
+                }
+            } catch {
+                DiaryStore.shared.add(
+                    "选季查找失败（静默）：\(error.localizedDescription)"
+                )
+            }
+        }
+        DiaryStore.shared.add(
+            "选季查找：《\(activeItem.title)》扫 \(scanned) 条、命中 \(found.count) 季"
+        )
         let sorted = found.values.sorted { $0.season < $1.season }
         if sorted.count >= 2 {
             seasons = sorted

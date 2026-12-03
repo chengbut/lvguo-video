@@ -29,3 +29,38 @@ extension View {
         modifier(CoverBlurModifier(source: source, explore: explore))
     }
 }
+
+/// 网格封面框（修复轮 31）：2:3 定死、图层强制裁切
+/// 在框内——横版封面再宽也只能待在自己格子里。
+/// 教训（2.1.0 真机）：旧写法 RoundedRectangle +
+/// overlay(CoverImageView)，图片视图（ZStack + 满幅
+/// 图）会按图片自身比例把布局撑出格外，图串到邻格、
+/// 点到的是邻格溢出的图（点第一格进第二格）；只读
+/// 代码验不出来。本框改用 Color.clear 定框（颜色层
+/// 不会被内容撑大），图层 frame 定界 + clipped 双
+/// 重收口，点击形与可见框严格一致。四处网格共用
+struct CoverFrame: View {
+    let coverURL: String
+    var cornerRadius: CGFloat = 14
+
+    var body: some View {
+        Color.clear
+            .aspectRatio(2.0 / 3.0, contentMode: .fit)
+            .overlay {
+                ZStack {
+                    RoundedRectangle(cornerRadius: cornerRadius)
+                        .fill(.quaternary)
+                    if coverURL.isEmpty {
+                        Image(systemName: "play.rectangle.on.rectangle")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        CoverImageView(url: URL(string: coverURL))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
+    }
+}

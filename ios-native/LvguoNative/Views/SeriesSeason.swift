@@ -98,6 +98,33 @@ struct SeriesSeason {
         )
     }
 
+    /// 系列头查询词（修复轮 31）：系列名里第一个强分
+    /// 隔符之前的部分（如《全球死考：刚下刑场…》→
+    /// 「全球死考」）。同一系列各季副标题常完全不同，
+    /// 只靠系列全名互相搜不到，靠头兜底认亲；没有分
+    /// 隔符时返回 nil（头即系列名本身，不必另查）
+    static func headQuery(for title: String) -> String? {
+        guard let base = searchQuery(for: title) else { return nil }
+        let separators: Set<Character> = [
+            "：", ":", "·", "-", "—", "_", "、", "•", "/",
+        ]
+        guard let cut = base.firstIndex(where: { separators.contains($0) })
+        else { return nil }
+        let head = String(base[base.startIndex..<cut])
+            .trimmingCharacters(in: .whitespaces)
+        return head.isEmpty ? nil : head
+    }
+
+    /// 两个标题是否同系列头（归一化比较，修复轮 31）：
+    /// 头太短（不足 2 字）不认，防误合
+    static func sameHead(_ lhs: String, _ rhs: String) -> Bool {
+        guard let a = headQuery(for: lhs), let b = headQuery(for: rhs)
+        else { return false }
+        let normalizedA = normalizeBase(a)
+        return normalizedA.count >= 2
+            && normalizedA == normalizeBase(b)
+    }
+
     /// 搜索查询词：归一化前的系列名（用解析时的原始
     /// 切法取标题去掉标记后的文本，带空格更贴近模块
     /// 搜索的模糊匹配）
