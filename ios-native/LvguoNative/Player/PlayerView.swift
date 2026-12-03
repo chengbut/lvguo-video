@@ -842,6 +842,24 @@ struct PlayerPage: View {
         }
     }
 
+    /// 小窗激活时的页内占位（修复轮 35）：黑底 + 小窗
+    /// 图标与文案，盖住仍在渲染的页内表面，消除双显；
+    /// 不吃手势（手势层在其上方，且自身也放行）
+    private var pipPlaceholderLayer: some View {
+        ZStack {
+            Color.black
+            VStack(spacing: 10) {
+                Image(systemName: "pip.enter")
+                    .font(.system(size: 34))
+                Text("正在小窗播放")
+                    .font(.subheadline)
+            }
+            .foregroundStyle(.white.opacity(0.85))
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+
     /// 弹幕层（CI 补丁 3 从 body 抽出）：原闭包内的
     /// 基准尺寸 if 赋值处在 run #56 报 780 行类型
     /// 检查超时；抽出单独成属性后，闭包内中间量
@@ -1033,6 +1051,15 @@ struct PlayerPage: View {
                 danmakuLayer
             }
             .offset(y: episodeSlideOffset)
+
+            // 小窗双显修复（修复轮 35）：小窗激活时页内
+            // 表面仍在渲染（软件内核旁路喂帧的设计下，
+            // 页内表面没人熄），与浮窗同播一幅画——盖
+            // 一层占位把页内这幅挡住，只留浮窗；关窗
+            // （isActive 落假）即自动撤下
+            if pipBridge.isActive || softwarePipBridge.isActive {
+                pipPlaceholderLayer
+            }
 
             gestureSurface
 

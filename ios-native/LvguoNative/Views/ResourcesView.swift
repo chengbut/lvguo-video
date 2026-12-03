@@ -471,17 +471,19 @@ struct ResourcesView: View {
     }
 }
 
-/// 模块登录页的呈现目标（修复轮 20 条目 8）
-private struct ModuleLoginWebTarget: Identifiable {
+/// 模块登录页的呈现目标（修复轮 20 条目 8；修复轮
+/// 35 起「我的」页登录区共用，去 private）
+struct ModuleLoginWebTarget: Identifiable {
     let url: URL
     var id: String { url.absoluteString }
 }
 
-/// 纯呈现的模块登录页（修复轮 20 条目 8）：默认配置的
+/// 纯呈现的模块登录页（修复轮 20 条目 8；修复轮
+/// 35 起「我的」页登录区共用，去 private）：默认配置的
 /// WKWebView 只负责把模块自有页面打开，不读 Cookie、
 /// 不注入脚本、不挂消息通道，宿主接触不到页面里的
 /// 任何输入与凭据
-private struct ModuleLoginWebView: UIViewRepresentable {
+struct ModuleLoginWebView: UIViewRepresentable {
     let url: URL
 
     func makeUIView(context: Context) -> WKWebView {

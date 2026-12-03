@@ -426,6 +426,73 @@ struct StationHistoryEntry: Identifiable {
     }
 }
 
+/// 模块历史同步的返回解析（修复轮 35）：模块经
+/// account(historySyncEntry) 返回的观看历史数组 →
+/// 本地历史条目。字段宽容读取：title 必填；源内 id
+/// 依次认 sourceId / id / dramaId，都缺时以标题兜底
+/// 成键（条目可见，续播要等模块能按标题认领）；
+/// episodeIndex 按集号（第 N 集，1 基）解读、
+/// episodeLabel 给了优先；positionSeconds/position、
+/// durationSeconds/duration、coverURL/cover 各取其
+/// 一。单条解析不出只跳过该条，不整批失败
+enum ModuleHistorySync {
+    static func entries(
+        from payload: Any?, moduleId: String
+    ) -> [StationHistoryEntry] {
+        guard let rows = payload as? [Any] else { return [] }
+        var result: [StationHistoryEntry] = []
+        for case let dict as [String: Any] in rows {
+            let title = JSON.dictString(dict["title"])
+            guard !title.isEmpty else { continue }
+            var entry = StationHistoryEntry()
+            entry.source = moduleId
+            entry.title = title
+            var sourceId = JSON.dictString(dict["sourceId"])
+            if sourceId.isEmpty { sourceId = JSON.dictString(dict["id"]) }
+            if sourceId.isEmpty {
+                sourceId = JSON.dictString(dict["dramaId"])
+            }
+            // 模块直接回了复合键（模块id:源内id）时剥掉
+            // 前缀，避免拼出双重前缀
+            let prefix = "\(moduleId):"
+            if sourceId.hasPrefix(prefix) {
+                sourceId = String(sourceId.dropFirst(prefix.count))
+            }
+            if sourceId.isEmpty { sourceId = "title:" + title }
+            entry.sourceId = sourceId
+            entry.dramaId = "\(moduleId):\(sourceId)"
+            let cover = JSON.dictString(dict["coverURL"])
+            entry.coverURL = cover.isEmpty
+                ? JSON.dictString(dict["cover"]) : cover
+            entry.totalEpisodes = JSON.dictInt(dict["totalEpisodes"])
+            let label = JSON.dictString(dict["episodeLabel"])
+            let number = JSON.dictInt(dict["episodeIndex"])
+            if !label.isEmpty {
+                entry.episodeLabel = label
+                entry.episodeIndex = max(
+                    (Int(label) ?? number) - 1, 0
+                )
+            } else if number > 0 {
+                entry.episodeLabel = "\(number)"
+                entry.episodeIndex = number - 1
+            }
+            entry.position = doubleValue(
+                dict["positionSeconds"] ?? dict["position"]
+            )
+            entry.duration = doubleValue(
+                dict["durationSeconds"] ?? dict["duration"]
+            )
+            entry.updatedAt = Date()
+            result.append(entry)
+        }
+        return result
+    }
+
+    private static func doubleValue(_ value: Any?) -> Double {
+        (value as? NSNumber)?.doubleValue ?? 0
+    }
+}
+
 @MainActor
 final class HistoryStore: ObservableObject {
     @Published private(set) var entries: [StationHistoryEntry] = []
@@ -459,6 +526,36 @@ final class HistoryStore: ObservableObject {
         next.insert(entry, at: 0)
         entries = Array(next.prefix(Self.limit))
         save()
+    }
+
+    /// 模块历史同步合并（修复轮 35）：把模块经 account
+    /// 通道返回的历史条目并入本地——同 dramaId 以同步
+    /// 条目为准（收藏标记从旧条目继承），本地独有的条
+    /// 目不动、不删；合并后按更新时间倒序、总量仍受
+    /// limit 约束，一次落盘。同步条目允许零进度（账号
+    /// 侧只有剧目级记录时仍是有效历史），故不走
+    /// record() 的进度门槛；返回实际并入条数
+    @discardableResult
+    func mergeSynced(_ synced: [StationHistoryEntry]) -> Int {
+        var merged = 0
+        var next = entries
+        for var entry in synced {
+            guard !entry.dramaId.isEmpty, !entry.title.isEmpty
+            else { continue }
+            entry.normalizeSourceId()
+            if let old = next.first(where: { $0.dramaId == entry.dramaId }),
+               old.favorite {
+                entry.favorite = true
+            }
+            next.removeAll { $0.dramaId == entry.dramaId }
+            next.append(entry)
+            merged += 1
+        }
+        guard merged > 0 else { return 0 }
+        next.sort { $0.updatedAt > $1.updatedAt }
+        entries = Array(next.prefix(Self.limit))
+        save()
+        return merged
     }
 
     /// 收藏开关（修复轮 27）：条目不存在时无操作（收

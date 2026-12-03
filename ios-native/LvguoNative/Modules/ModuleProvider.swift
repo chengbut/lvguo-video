@@ -174,6 +174,15 @@ struct ModuleProvider {
         try await account(command: manifest.loginEntry, payload: nil)
     }
 
+    /// 历史同步（修复轮 35）：把清单 historySyncEntry
+    /// 声明的命令经 account 通道交给模块，模块按自己
+    /// 的账号体系返回观看历史数组，宿主只合并、不解
+    /// 读账号凭据。未声明命令时直接返回 nil
+    func syncHistory() async throws -> Any? {
+        guard manifest.hasHistorySyncEntry else { return nil }
+        return try await account(command: manifest.historySyncEntry, payload: nil)
+    }
+
     /// 模块是否声明弹幕能力（manifest capabilities 含 danmaku，
     /// 与 Go module_capabilities 的 DanmakuProvider 判定一致）
     var supportsDanmaku: Bool {

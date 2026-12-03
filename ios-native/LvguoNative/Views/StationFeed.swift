@@ -422,12 +422,53 @@ final class FeedResolveCache {
 
     private static let freshness: TimeInterval = 300
 
+    /// 预取失败退避（修复轮 35，请求节制）：同一模块
+    /// 预解析连续失败满 3 次后，60 秒内不再为它发预
+    /// 取——模块接口挂了的时候，推荐流预热/预取会一
+    /// 轮轮重打同样的失败请求，既费流量也容易被对方
+    /// 风控盯上。只限预取：用户点开的正片解析不走这
+    /// 里、永不节流；预取成功一次即清零
+    private var failureStreaks:
+        [String: (count: Int, last: Date, skipLogged: Bool)] = [:]
+
+    private func prefetchAllowed(moduleId: String) -> Bool {
+        guard let streak = failureStreaks[moduleId],
+              streak.count >= 3 else { return true }
+        guard Date().timeIntervalSince(streak.last) < 60 else {
+            return true
+        }
+        if !streak.skipLogged {
+            failureStreaks[moduleId] = (
+                streak.count, streak.last, true
+            )
+            DiaryStore.shared.add(
+                "推荐流预取退避：模块 \(moduleId) 连续失败 "
+                    + "\(streak.count) 次，60 秒内暂停预取"
+                    + "（点开播放不受影响）"
+            )
+        }
+        return false
+    }
+
+    private func notePrefetchResult(moduleId: String, success: Bool) {
+        if success {
+            failureStreaks[moduleId] = nil
+        } else {
+            let old = failureStreaks[moduleId]
+            failureStreaks[moduleId] = (
+                (old?.count ?? 0) + 1, Date(), old?.skipLogged ?? false
+            )
+        }
+    }
+
     func prefetch(
         item: DramaItem, provider: ModuleProvider,
         detailCache: FeedDetailCache, entry: StationHistoryEntry?
     ) {
         let id = item.id
         guard storage[id] == nil, inFlight[id] == nil else { return }
+        guard prefetchAllowed(moduleId: provider.manifest.id)
+        else { return }
         let task = Task { [weak self] () -> PlaybackRequest? in
             // 先让出一拍：保证 inFlight 登记先于任务体
             // 推进（任务若在登记前跑完，自清会落空）
@@ -436,6 +477,10 @@ final class FeedResolveCache {
             let resolved = await self.resolve(
                 item: item, provider: provider,
                 detailCache: detailCache, entry: entry
+            )
+            self.notePrefetchResult(
+                moduleId: provider.manifest.id,
+                success: resolved != nil
             )
             self.inFlight[id] = nil
             if let resolved {

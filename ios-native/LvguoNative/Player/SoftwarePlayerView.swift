@@ -87,6 +87,10 @@ import UIKit
 final class SoftwarePiPPlaybackDelegateProxy:
     NSObject, AVPictureInPictureSampleBufferPlaybackDelegate {
     weak var player: KSMEPlayer?
+    /// 帧旁路（修复轮 35）：桥在 refreshController 里
+    /// 与 player 一并注入，setPlaying 转发后直接让旁
+    /// 路即时锚定时间基速率（见 tap.applyPiPPlayState）
+    weak var tap: SoftwarePiPFrameTap?
     private var queryLogged = false
     /// 查询结果落盘去重（修复轮 21）：系统问什么、桥
     /// 答什么各落首条——2.0.4 日记只证明系统来问过，
@@ -120,6 +124,10 @@ final class SoftwarePiPPlaybackDelegateProxy:
         noteQueryIfNeeded()
         player?.pictureInPictureController(
             pictureInPictureController, setPlaying: playing)
+        // 点按即时锚定（修复轮 35）：转发给内核之后，
+        // 让帧旁路立刻把时间基速率对齐到新状态，不等
+        // 帧节拍的防抖窗口（暂停后帧流停摆，等不到）
+        tap?.applyPiPPlayState(playing)
     }
 
     func pictureInPictureControllerTimeRangeForPlayback(
@@ -271,6 +279,10 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// 对刚建的新控制器立即 start 注定落空
     private var pendingStart = false
     private var pendingStartManual = false
+    /// 恢复沉降窗口截止时刻（修复轮 35）：willStop 时
+    /// 置为当前时刻 +0.6 秒，refreshController 在窗口
+    /// 内跳过重建逻辑，治小窗返回播放页那一瞬的抖动
+    private var restoreSettleUntil: TimeInterval = 0
     private var pendingWatchdog: DispatchWorkItem?
     /// 对齐快照序列（修复轮 23）：启动请求时刻起每
     /// 秒一行、共 5 秒，把时间基时刻与末帧 PTS 的差
@@ -298,6 +310,12 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         }
         sourceMissingLogged = false
         playbackProxy.player = source.player
+        playbackProxy.tap = source.tap
+        // 恢复沉降窗口（修复轮 35）：小窗关闭、界面恢
+        // 复的那一拍里源会瞬时翻动（宿主重挂），此时
+        // 按格式标记重建控制器纯属添乱——窗口内只更
+        // 新代理引用，不重建、不记健康行
+        if CACurrentMediaTime() < restoreSettleUntil { return }
         noteLayerHealth(source: source)
         let formatToken = source.tap.formatToken
         if let controller,
@@ -685,7 +703,11 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     func pictureInPictureControllerWillStopPictureInPicture(
         _ controller: AVPictureInPictureController
     ) {
-        DiaryStore.shared.add("软件内核小窗即将关闭")
+        // 恢复沉降（修复轮 35）：接下来 0.6 秒是界面恢
+        // 复的抖动期，refreshController 只更新代理引
+        // 用、不重建控制器（见 restoreSettleUntil）
+        restoreSettleUntil = CACurrentMediaTime() + 0.6
+        DiaryStore.shared.add("软件内核小窗即将关闭（恢复沉降窗口 0.6 秒）")
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(
@@ -1028,6 +1050,29 @@ final class SoftwarePiPFrameTap {
         )
         timebaseRate = rate
         anchored = true
+    }
+
+    /// 小窗点按播放/暂停的即时锚定（修复轮 35）：系统
+    /// 点按经播放代理 setPlaying 到达时直接调用——不
+    /// 走帧节拍的 0.4 秒防抖。旧路的问题：暂停后帧流
+    /// 停摆，防抖等不到「连续稳定 0.4 秒」的窗口，时
+    /// 间基速率停在旧值，系统侧的播放状态与实际对不
+    /// 上，点按概率落空（2.1.4 真机报）。点按是明确
+    /// 的用户意图，直接按内核当前位置与倍速锚定，并
+    /// 把防抖的待定候选清掉，免得它事后又把速率打回
+    /// 去；全程留痕，下次真机一验便知
+    func applyPiPPlayState(_ playing: Bool) {
+        guard let player = frameSourceProvider?().player else { return }
+        let rate = playing ? Double(player.playbackRate) : 0
+        pendingRate = nil
+        anchor(at: player.currentPlaybackTime, rate: rate)
+        lastLoggedRate = rate
+        DiaryStore.shared.add(
+            "软件内核小窗点按\(playing ? "播放" : "暂停")"
+                + "：时间基速率即时锚定为 "
+                + "\(String(format: "%.2f", rate))"
+                + "（位置 \(String(format: "%.1f", player.currentPlaybackTime))）"
+        )
     }
 
     /// 一帧的入队：格式描述按帧键（宽/高/像素格

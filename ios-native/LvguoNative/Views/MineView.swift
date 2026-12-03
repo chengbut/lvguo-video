@@ -14,11 +14,21 @@ struct MineView: View {
     @EnvironmentObject private var downloadPreferences:
         DownloadPreferencesStore
     @EnvironmentObject private var resourceSettings: ResourceSettingsStore
+    @EnvironmentObject private var historyStore: HistoryStore
+    @State private var loginWebTarget: ModuleLoginWebTarget?
+    @State private var loginNotice: LoginNotice?
+    @State private var invokingModuleId: String?
+    @State private var syncingModuleId: String?
+    /// 登录页关掉后要自动同步历史的模块（修复轮 35，
+    /// 用户口径「登录了就抓取」）：唤起登录时若模块声
+    /// 明了 historySyncEntry 就登记，网页页一关就同步
+    @State private var syncAfterLoginId: String?
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 12) {
+                    moduleLoginSection
                     entry(
                         icon: "paintpalette",
                         title: "外观",
@@ -97,6 +107,32 @@ struct MineView: View {
             )
             .navigationTitle("我的")
             .navigationBarTitleDisplayMode(.inline)
+            // 模块自有登录页（修复轮 35）：与资源页同一套
+            // 纯呈现网页页，宿主不读 Cookie、不注入脚本
+            .sheet(item: $loginWebTarget, onDismiss: handleLoginSheetDismiss) { target in
+                NavigationStack {
+                    ModuleLoginWebView(url: target.url)
+                        .ignoresSafeArea(edges: .bottom)
+                        .navigationTitle("模块登录")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") { loginWebTarget = nil }
+                            }
+                        }
+                }
+            }
+            .alert(
+                "模块登录",
+                isPresented: Binding(
+                    get: { loginNotice != nil },
+                    set: { if !$0 { loginNotice = nil } }
+                )
+            ) {
+                Button("好", role: .cancel) { loginNotice = nil }
+            } message: {
+                Text(loginNotice?.text ?? "")
+            }
         }
     }
 
@@ -148,6 +184,192 @@ struct MineView: View {
     // 「旧版数据迁移」卡片已删（修复轮 32）：旧 Flutter
     // 版数据早已搬完，Migration 整模块移除（见 App 入
     // 口同轮改动），我的页不再展示迁移状态
+
+    // MARK: - 模块登录区（修复轮 35）
+
+    /// 声明了登录入口或历史同步命令的模块（「我的」页
+    /// 顶部登录区的数据源）：都没声明的模块不出现
+    private var loginModules: [InstalledModule] {
+        moduleStore.modules.filter { module in
+            guard let manifest = module.manifest else { return false }
+            return manifest.hasLoginEntry || manifest.hasHistorySyncEntry
+        }
+    }
+
+    /// 顶部登录区：用户定放「我的」页最上面。登录页与
+    /// 登录流程归模块（loginEntry 唤起、返回 url 开模
+    /// 块自有页面），宿主只放入口；声明了同步命令的模
+    /// 块多一个「同步历史」，登录页关闭后也会自动同
+    /// 步一次（用户口径：登录了就抓取）
+    @ViewBuilder
+    private var moduleLoginSection: some View {
+        if !loginModules.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 14) {
+                    Image(systemName: "person.circle")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("模块登录")
+                            .font(.body.weight(.medium))
+                        Text("登录模块账号、同步观看历史")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+                ForEach(loginModules) { module in
+                    moduleLoginRow(module)
+                }
+            }
+            .padding(16)
+            .glassEffect(
+                .regular, in: RoundedRectangle(cornerRadius: 20)
+            )
+        }
+    }
+
+    private func moduleLoginRow(_ module: InstalledModule) -> some View {
+        HStack(spacing: 10) {
+            Text(module.name)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+            Spacer()
+            if module.manifest?.hasHistorySyncEntry == true {
+                Button {
+                    Task { await invokeSyncHistory(module) }
+                } label: {
+                    if syncingModuleId == module.id {
+                        ProgressView()
+                    } else {
+                        Text("同步历史")
+                            .font(.subheadline.weight(.medium))
+                    }
+                }
+                .buttonStyle(.glass)
+                .disabled(syncingModuleId != nil)
+            }
+            if module.manifest?.hasLoginEntry == true {
+                Button {
+                    Task { await invokeLogin(module) }
+                } label: {
+                    if invokingModuleId == module.id {
+                        ProgressView()
+                    } else {
+                        Text("登录")
+                            .font(.subheadline.weight(.medium))
+                    }
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(invokingModuleId != nil)
+            }
+        }
+    }
+
+    /// 唤起模块自己的登录流程（与资源页同一通道）：
+    /// 日记只记模块 id 与命令名，不记返回内容
+    private func invokeLogin(_ module: InstalledModule) async {
+        guard let provider = moduleStore.provider(for: module.id) else {
+            loginNotice = LoginNotice(
+                text: "模块「\(module.name)」当前不可用，无法打开登录。"
+            )
+            return
+        }
+        invokingModuleId = module.id
+        defer { invokingModuleId = nil }
+        DiaryStore.shared.add(
+            "模块登录入口（我的页）：唤起模块 \(module.id) 的登录流程（命令 \(provider.manifest.loginEntry)）"
+        )
+        do {
+            let result = try await provider.login()
+            handleLoginResult(result, module: module)
+        } catch {
+            loginNotice = LoginNotice(
+                text: "模块「\(module.name)」登录唤起失败：\(error)"
+            )
+        }
+    }
+
+    /// 登录命令返回值的通用解读（与资源页一致）：字典
+    /// 带 url → 打开模块自有登录页（并登记关页后自动
+    /// 同步）；带 message 或纯字符串 → 展示文案；其
+    /// 余 → 视为流程已由模块接管
+    private func handleLoginResult(_ result: Any?, module: InstalledModule) {
+        if let dict = result as? [String: Any] {
+            let urlText = JSON.nativeText(dict["url"])
+            if let url = URL(string: urlText),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "https" || scheme == "http" {
+                if module.manifest?.hasHistorySyncEntry == true {
+                    syncAfterLoginId = module.id
+                }
+                loginWebTarget = ModuleLoginWebTarget(url: url)
+                return
+            }
+            let text = JSON.dictString(dict["message"])
+            if !text.isEmpty {
+                loginNotice = LoginNotice(text: text)
+                return
+            }
+        }
+        if let text = result as? String, !text.isEmpty {
+            loginNotice = LoginNotice(text: text)
+            return
+        }
+        loginNotice = LoginNotice(
+            text: "模块「\(module.name)」的登录流程已唤起。"
+        )
+    }
+
+    /// 登录页关闭后：登记过同步的模块自动同步一次
+    private func handleLoginSheetDismiss() {
+        guard let moduleId = syncAfterLoginId else { return }
+        syncAfterLoginId = nil
+        guard let module = loginModules.first(where: { $0.id == moduleId })
+        else { return }
+        Task { await invokeSyncHistory(module) }
+    }
+
+    /// 同步历史：调模块声明的同步命令，返回数组合并
+    /// 进本地历史，结果以文案告知并留痕
+    private func invokeSyncHistory(_ module: InstalledModule) async {
+        guard let provider = moduleStore.provider(for: module.id) else {
+            loginNotice = LoginNotice(
+                text: "模块「\(module.name)」当前不可用，无法同步。"
+            )
+            return
+        }
+        syncingModuleId = module.id
+        defer { syncingModuleId = nil }
+        do {
+            let payload = try await provider.syncHistory()
+            let parsed = ModuleHistorySync.entries(
+                from: payload, moduleId: module.id
+            )
+            let merged = historyStore.mergeSynced(parsed)
+            DiaryStore.shared.add(
+                "历史同步：模块 \(module.id) 返回 \(parsed.count) 条、并入 \(merged) 条"
+            )
+            loginNotice = LoginNotice(
+                text: merged > 0
+                    ? "已同步 \(merged) 条历史记录。"
+                    : "没有拿到可同步的历史记录（模块未返回数据，或条目不完整）。"
+            )
+        } catch {
+            DiaryStore.shared.add(
+                "历史同步失败：模块 \(module.id)（\(error)）"
+            )
+            loginNotice = LoginNotice(text: "同步历史失败：\(error)")
+        }
+    }
+}
+
+/// 登录区文案提示的呈现目标（修复轮 35）
+private struct LoginNotice: Identifiable {
+    let id = UUID()
+    let text: String
 }
 
 /// 倍速显示：用普通字符串拼（Swift 字符串插值给最短形，

@@ -29,6 +29,17 @@ struct ModuleManifest: Equatable {
     /// 显示「模块登录」按钮）
     var hasLoginEntry: Bool { !loginEntry.isEmpty }
 
+    /// 历史同步命令（修复轮 35，可选，缺失/空串即无同
+    /// 步）：非空表示模块能经 account 通道返回账号的观
+    /// 看历史，宿主在「我的」页登录区提供「同步历史」，
+    /// 拿到返回数组后合并进本地历史。数据格式与合并规
+    /// 则在宿主侧（ModuleHistorySync），模块只负责按自
+    /// 己的账号体系产出记录；宿主不读模块账号凭据
+    var historySyncEntry: String = ""
+
+    /// 是否声明了历史同步命令
+    var hasHistorySyncEntry: Bool { !historySyncEntry.isEmpty }
+
     static let apiVersion = 1
     static let knownCapabilities: Set<String> = [
         "search", "account", "suggestions", "recommendations", "danmaku",
@@ -73,6 +84,7 @@ struct ModuleManifest: Equatable {
         manifest.entryName = JSON.dictString(dict["entryName"])
         manifest.mediaAuthPaths = JSON.dictStringArray(dict["mediaAuthPaths"])
         manifest.loginEntry = JSON.dictString(dict["loginEntry"])
+        manifest.historySyncEntry = JSON.dictString(dict["historySyncEntry"])
         try manifest.validate()
         return manifest
     }
