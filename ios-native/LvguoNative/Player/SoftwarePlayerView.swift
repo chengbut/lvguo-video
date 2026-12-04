@@ -838,10 +838,11 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
 final class SoftwarePiPFrameTap {
     /// 帧源（coordinator 注入）：宿主视图插入的渲
     /// 染视图、取当前帧的视频输出、取播放器时钟/
-    /// 状态/倍速的内核本体
+    /// 状态/倍速的内核本体，外加引擎暂停意图（取
+    /// 不到引擎时为 nil，时间基判据退化为只看帧流）
     var frameSourceProvider:
         (() -> (hostView: UIView, output: VideoOutput,
-                player: KSMEPlayer)?)?
+                player: KSMEPlayer, enginePaused: Bool?)?)?
     /// 自有采样层（小窗桥绑它建控制器）
     var sampleLayer: AVSampleBufferDisplayLayer {
         hostView.sampleLayer
@@ -871,6 +872,13 @@ final class SoftwarePiPFrameTap {
     /// 面上——对照实验判读要拿它与实验的 BGRA 对照
     private var pixelFormatCode = ""
     private var lastFramePointer: UnsafeMutableRawPointer?
+    /// 最近一帧成功入队的时刻（CACurrentMediaTime
+    /// 时基，2.2.1 修复线 A）：时间基判据的帧流新
+    /// 鲜度证据，0 = 尚无帧入队过
+    private var lastFrameEnqueuedAt: TimeInterval = 0
+    /// 「内核误报暂停被帧流抑制」已留痕标记（2.2.1
+    /// 修复线 A）：同一次误报事件只记一行日记
+    private var glitchSuppressionLogged = false
     private var lastPTS: Double = -1
     private var lastDuration: Double = 1.0 / 30.0
     private var firstEnqueueLogged = false
@@ -979,7 +987,8 @@ final class SoftwarePiPFrameTap {
             timelineBroken = true
         }
         if recoverLayerIfFailed() { return }
-        syncTimebaseRate(player: source.player)
+        syncTimebaseRate(player: source.player,
+                         enginePaused: source.enginePaused)
         guard let pixelBuffer = source.output.pixelBuffer?
             .cvPixelBuffer else {
             // 内核冲刷（seek 等）后帧暂缺，下一帧按
@@ -1037,14 +1046,44 @@ final class SoftwarePiPFrameTap {
     /// 变速只迟 0.4 秒生效。注：+2 秒快照里速率稳
     /// 定 1.00 时 possible 照样为假，防抖是卫生修
     /// 复、不冒充主因（round24 诊断定性）
-    private func syncTimebaseRate(player: KSMEPlayer) {
-        let desired = player.isPlaying
+    /// 判据改版（2.2.1 修复线 A）：2.2.0 真机日记
+    /// 实证小窗期间内核 isPlaying 会持续误报暂停满
+    /// 0.4 秒，旧判据只看它就把时间基归零、帧停摆
+    /// 小窗冻住。新判据：用户意图在播（帧源给得出
+    /// 引擎暂停意图时以它为准，真暂停意图先行归
+    /// 零、不等帧流过期；给不出时退化为只看帧流）
+    /// 且内核仍在产帧（isPlaying 为真，或最近 1.0
+    /// 秒内有帧成功入队）才保速率；内核停产帧满
+    /// 1.0 秒后帧流过期、照常归零（小窗内暂停约
+    /// 1.4 秒含防抖延迟生效，可接受）
+    private func syncTimebaseRate(
+        player: KSMEPlayer, enginePaused: Bool?
+    ) {
+        let now = CACurrentMediaTime()
+        let framesFlowing = lastFrameEnqueuedAt > 0
+            && now - lastFrameEnqueuedAt <= 1.0
+        let intentPlaying = enginePaused.map { !$0 } ?? true
+        let kernelProducing = player.isPlaying || framesFlowing
+        let desired = (intentPlaying && kernelProducing)
             ? Double(player.playbackRate) : 0
+        // 误报暂停抑制留痕（同一次事件只记一行）：
+        // 内核报暂停、帧仍在流、意图在播——本拍靠
+        // 帧流保住速率，没让时间基冻住
+        let suppressingGlitch = desired > 0
+            && !player.isPlaying && framesFlowing
+        if suppressingGlitch {
+            if !glitchSuppressionLogged {
+                glitchSuppressionLogged = true
+                DiaryStore.shared.add(
+                    "小窗时间基：内核瞬时报暂停但帧仍在流，保持速率不冻结")
+            }
+        } else {
+            glitchSuppressionLogged = false
+        }
         if abs(desired - timebaseRate) <= 0.001 {
             pendingRate = nil
             return
         }
-        let now = CACurrentMediaTime()
         if let pendingRate, abs(pendingRate - desired) <= 0.001 {
             guard now - pendingRateSince >= 0.4 else { return }
             self.pendingRate = nil
@@ -1224,6 +1263,7 @@ final class SoftwarePiPFrameTap {
         }
         sampleLayer.enqueue(sampleBuffer)
         enqueuedCount += 1
+        lastFrameEnqueuedAt = CACurrentMediaTime()
         if !firstEnqueueLogged {
             firstEnqueueLogged = true
             DiaryStore.shared.add(
@@ -1668,7 +1708,8 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                       let output = mePlayer.videoOutput
                 else { return nil }
                 return (hostView: output, output: output,
-                        player: mePlayer)
+                        player: mePlayer,
+                        enginePaused: self.engine?.isPaused)
             }
             self.pipTap = pipTap
             pipTap.start()

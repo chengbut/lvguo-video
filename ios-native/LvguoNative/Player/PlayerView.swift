@@ -525,6 +525,12 @@ struct PlayerPage: View {
     /// 页，不许无限转圈（真机卡「正在检查可用变体」）
     @State private var loadingWatchdog: Task<Void, Never>?
     @State private var switching = false
+    /// 切集装载在途（2.2.1 线 B）：applySwitched 发
+    /// 起 isSwitch 装载时置真、引擎落定（ready /
+    /// failed / idle）即清——在途期间中央加载浮层
+    /// 不许出（无封面卡的自动连播切集也会闪「正在
+    /// 准备播放」一类字眼，用户点名不要）
+    @State private var switchLoadActive = false
     @State private var controlsVisible = true
     @State private var locked = false
     @State private var lockPeek = false
@@ -959,11 +965,11 @@ struct PlayerPage: View {
         .ignoresSafeArea()
     }
 
-    /// 切集封面卡层（修复轮 25）：剧目封面打底 +
-    /// 大号集数 + 定格后的加载转圈；位置 = 跟手偏
-    /// 移 + 卡自身基准位移。跟手阶段不吃手势（拖动
-    /// 不被抢），定格后吃手势挡住底层滑动（控件层
-    /// 在其上照常可用，慢切集时返回键是出口）
+    /// 切集封面卡层（修复轮 25）：上一集末帧/剧目
+    /// 封面打底，卡上零文字零转圈（2.2.1 线 B）；位
+    /// 置 = 跟手偏移 + 卡自身基准位移。跟手阶段不吃
+    /// 手势（拖动不被抢），定格后吃手势挡住底层滑动
+    /// （控件层在其上照常可用，慢切集时返回键是出口）
     @ViewBuilder
     private var episodeSwitchCardLayer: some View {
         if let card = episodeCard {
@@ -994,17 +1000,11 @@ struct PlayerPage: View {
                     episodeCardSnapshot == nil && backdropCoverURL == nil
                         ? 1 : 0.38
                 )
-                VStack(spacing: 12) {
-                    Text(episodeDisplayText(card.label))
-                        .font(.system(size: 34, weight: .bold))
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.6), radius: 6)
-                    if episodeCardSettled, engine.phase != .ready {
-                        ProgressView()
-                            .controlSize(.large)
-                            .tint(.white)
-                    }
-                }
+                // 卡上零文字（2.2.1 线 B，用户点名）：
+                // 旧版卡中央有大号集数 + 定格转圈，切
+                // 集时「加载中」一类字眼全出自这里——
+                // 整段删掉，切集期间卡上只有末帧/封面
+                // 打底，不渲染任何文字与转圈
             }
             .frame(
                 width: surfacePinnedWidth,
@@ -1268,6 +1268,9 @@ struct PlayerPage: View {
             }
         }
         .onChange(of: engine.phase) { _, phase in
+            // 切集装载落定即清旗（2.2.1 线 B）：离开
+            // 加载态后中央浮层的冷启动文案恢复原样
+            if phase != .loading { switchLoadActive = false }
             // 切集卡收尾（修复轮 25）：新集首帧就绪 →
             // 封面卡淡出交接；落失败 → 立即撤卡走失败
             // 页。顺带在每次就绪后预解析相邻集（修复
@@ -1571,6 +1574,16 @@ struct PlayerPage: View {
     /// 且手里有可播请求）就按当前请求重装；还在加
     /// 载的把看门狗重新计时，防后台把计时冻住
     private func recoverAfterBackground() {
+        // 小窗进行中不碰引擎（2.2.1 线 B）：小窗/灵动
+        // 岛回来时引擎正由小窗链路托管，前台恢复的
+        // 续播/重装判断只会与小窗打架（2.2.0 真机：
+        // 回来卡顿播不了）——任一小窗激活直接跳过
+        if softwarePipBridge.isActive || pipBridge.isActive {
+            DiaryStore.shared.add(
+                "播放页回前台：小窗进行中，跳过恢复检查"
+            )
+            return
+        }
         if engine.phase == .ready, !engine.isPaused,
            !engine.isPlaying {
             DiaryStore.shared.add(
@@ -1897,7 +1910,18 @@ struct PlayerPage: View {
         let canNext = session.canNext
         let canPrevious = session.canPrevious
         Task {
-            if canNext { await onPrefetch(session, index + 1) }
+            if canNext {
+                await onPrefetch(session, index + 1)
+                // 下一集预热（2.2.1 线 B）：取址缓存命
+                // 中才做——变体门控提前跑完、代理头部
+                // 提前缓冲，切集时这两段不再现等；未
+                // 命中（取址失败/无缓存）直接跳过。只
+                // 预热下一集，上一集不做
+                if let nextRequest = session.cachedEpisode(index + 1) {
+                    PlaybackEngine.warmVariantGate(for: nextRequest)
+                    LocalFileServer.shared.warmProxyHead(for: nextRequest)
+                }
+            }
             if canPrevious { await onPrefetch(session, index - 1) }
         }
     }
@@ -1925,6 +1949,7 @@ struct PlayerPage: View {
             return
         }
         currentRequest = next
+        switchLoadActive = true
         engine.load(effectiveRequest(next), autoplay: true, isSwitch: true)
         loadDanmaku()
         showControls()
@@ -2474,9 +2499,11 @@ struct PlayerPage: View {
     @ViewBuilder
     private var centerOverlays: some View {
         // 切集卡在场时（修复轮 25）加载态由卡自己表
-        // 达（集号 + 转圈），不再叠一层黑罩转圈
+        // 达，不再叠一层黑罩转圈；切集装载在途（无卡
+        // 的自动连播）同样不出浮层（2.2.1 线 B）——
+        // 画面留上一集末帧，新集就绪直接交接
         if engine.phase == .loading || initialResolving,
-           episodeCard == nil {
+           episodeCard == nil, !switchLoadActive {
             ZStack {
                 Color.black.opacity(0.55).ignoresSafeArea()
                 VStack(spacing: 12) {
@@ -3383,6 +3410,13 @@ struct PlayerPage: View {
                 "全屏切换未生效：\(error.localizedDescription)"
             )
         }
+        // 发起留痕（2.2.1 线 B）：errorHandler 只在系
+        // 统拒绝时回调，旧版成功路径日记无行、全屏点
+        // 了没反应无从定性——发起即记一行，与失败行
+        // 成对：有发起无失败 = 已请求成功，问题在别处
+        DiaryStore.shared.add(
+            "全屏切换已发起（目标：\(toLandscape ? "横屏" : "竖屏")）"
+        )
         showControls()
     }
 

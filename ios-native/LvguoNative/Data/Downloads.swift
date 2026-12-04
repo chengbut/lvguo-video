@@ -1239,6 +1239,12 @@ final class LocalFileServer {
     /// 优化轮 ⑧）：seek 换 Range 时按它找到并中止旧取流；
     /// 不同子路径（播放列表分片）是不同资源、互不影响
     private var activeProxyFetchByResource: [String: MediaProxyFetch] = [:]
+    /// 预热头部暂存（优化轮 2.2.1 线 D）：最多 2 条、
+    /// TTL 90 秒，键为远端地址全文；预热器在途登记防
+    /// 同地址重复预热。两者都由 headWarmLock 守护
+    private var proxyHeadWarms: [ProxyHeadWarmEntry] = []
+    private var activeHeadWarmers: [String: MediaProxyHeadWarmer] = [:]
+    private let headWarmLock = NSLock()
 
     private init() {}
 
@@ -1312,6 +1318,96 @@ final class LocalFileServer {
         proxyLock.lock()
         proxyRegistrations.removeValue(forKey: token)
         proxyLock.unlock()
+    }
+
+    // MARK: 媒体代理头部预热（优化轮 2.2.1 线 D）
+
+    /// 下一集头部预热：播放页在上一集播放时调用，把
+    /// 下一集远端流的头部字节先取下来暂存；切集时
+    /// MediaProxyFetch 命中后先发头部、再从头部长度
+    /// 处续上游，省掉首段往返。选址与凭据口径与引擎
+    /// 注册回环代理时完全一致（软件内核路由）：非本
+    /// 地、http(s)、非播放列表才走代理，预热也只对
+    /// 这类地址做；播放列表的分片由内核自行拉取，预
+    /// 热无从下手。异步执行、不阻塞，失败静默（只记
+    /// 日记）。预热走独立会话直取远端，不登记为资源
+    /// 在途取流——不触发 ⑧ 的 seek 掐断旧取流，也
+    /// 不被它掐断
+    func warmProxyHead(for request: PlaybackRequest) {
+        guard !request.isLocal, let url = request.url,
+              url.scheme == "http" || url.scheme == "https" else {
+            return
+        }
+        if url.path.lowercased().hasSuffix(".m3u8") {
+            DiaryStore.shared.add(
+                "代理头部预热跳过：播放列表地址不预热（\(PlaybackResourceLoader.classify(url))）"
+            )
+            return
+        }
+        let key = url.absoluteString
+        headWarmLock.lock()
+        pruneProxyHeadWarmsLocked()
+        let covered = proxyHeadWarms.contains {
+            $0.remoteURL.absoluteString == key
+        } || activeHeadWarmers[key] != nil
+        headWarmLock.unlock()
+        guard !covered else { return }
+        let warmer = MediaProxyHeadWarmer(
+            url: url, headers: request.headers,
+            sourceId: request.sourceId
+        )
+        headWarmLock.lock()
+        activeHeadWarmers[key] = warmer
+        headWarmLock.unlock()
+        warmer.onComplete = { [weak self] entry in
+            guard let self else { return }
+            self.headWarmLock.lock()
+            self.activeHeadWarmers.removeValue(forKey: key)
+            self.headWarmLock.unlock()
+            if let entry {
+                self.storeProxyHeadWarm(entry)
+                DiaryStore.shared.add(
+                    "代理头部预热完成：\(entry.data.count) 字节"
+                )
+            } else {
+                DiaryStore.shared.add(
+                    "代理头部预热失败（静默）：\(PlaybackResourceLoader.classify(url))"
+                )
+            }
+        }
+        warmer.start()
+    }
+
+    /// 取走一份未过期的预热头部（一次性消费）：远端
+    /// 地址须与本次取流的远端地址完全一致才命中
+    func takeProxyHeadWarm(for remoteURL: URL) -> ProxyHeadWarmEntry? {
+        headWarmLock.lock()
+        defer { headWarmLock.unlock() }
+        pruneProxyHeadWarmsLocked()
+        guard let index = proxyHeadWarms.firstIndex(where: {
+            $0.remoteURL.absoluteString == remoteURL.absoluteString
+        }) else { return nil }
+        return proxyHeadWarms.remove(at: index)
+    }
+
+    private func storeProxyHeadWarm(_ entry: ProxyHeadWarmEntry) {
+        headWarmLock.lock()
+        pruneProxyHeadWarmsLocked()
+        proxyHeadWarms.removeAll {
+            $0.remoteURL.absoluteString
+                == entry.remoteURL.absoluteString
+        }
+        proxyHeadWarms.append(entry)
+        while proxyHeadWarms.count > 2 {
+            proxyHeadWarms.removeFirst()
+        }
+        headWarmLock.unlock()
+    }
+
+    /// 过期清理（调用时须已持 headWarmLock）：TTL 90 秒
+    private func pruneProxyHeadWarmsLocked() {
+        let cutoff = Date().addingTimeInterval(-90)
+        proxyHeadWarms.removeAll { $0.storedAt < cutoff }
     }
 
     private func handle(_ connection: NWConnection) {
@@ -1516,6 +1612,176 @@ final class MediaProxyRegistration {
     }
 }
 
+/// 一份预热头部（优化轮 2.2.1 线 D）：远端流最前面
+/// 的一段字节 + 预热响应的定版口径（状态/类型/范围/
+/// 预期长度）。消费时状态行与响应头以它为准，账目
+/// 推导与 MediaProxyFetch.commit 同规
+struct ProxyHeadWarmEntry {
+    let remoteURL: URL
+    let data: Data
+    /// 只存 200 / 206（206 的起点在存入时已验为 0）
+    let statusCode: Int
+    let contentType: String?
+    /// 206 时的原始 Content-Range（头部段范围）
+    let contentRange: String?
+    /// 预热响应的 expectedContentLength：200 时是全
+    /// 长、206 时是头部段长，未知为 -1
+    let expectedContentLength: Int64
+    /// 预热流是自然收尾（未触 2MB 上限被截停）：为
+    /// 真时头部即全量正文，消费时不再发上游请求
+    let reachedEnd: Bool
+    let storedAt: Date
+
+    /// 资源总长：Content-Range 总量优先，其次 200
+    /// 的响应预期长度（全长）。206 无 Content-Range
+    /// 时本段长不等于总长，宁可报未知（预热器存入
+    /// 时已强制 206 必带 Content-Range，此路只是兜底）
+    var totalLength: Int64 {
+        if let contentRange,
+           let totalText = contentRange.split(separator: "/").last,
+           let total = Int64(totalText), total > 0 {
+            return total
+        }
+        if statusCode == 200, expectedContentLength >= 0 {
+            return expectedContentLength
+        }
+        return -1
+    }
+}
+
+/// 头部预热器（优化轮 2.2.1 线 D）：独立 URLSession
+/// 对远端发 Range bytes=0-2097151，收满 2MB 立即截
+/// 停、流自然结束也停；只把 200 / 206（起点 0）的
+/// 响应交给 LocalFileServer 暂存，其余一律回 nil
+/// （失败静默）。凭据头与代理设置与 MediaProxyFetch
+/// 同口径；不登记资源在途取流（与 ⑧ 互不干扰）
+final class MediaProxyHeadWarmer: NSObject, URLSessionDataDelegate {
+    static let byteLimit = 2 * 1024 * 1024
+
+    private let remoteURL: URL
+    private let headers: [String: String]
+    private let sourceId: String
+    private var received = Data()
+    private var response: HTTPURLResponse?
+    private var hitLimit = false
+    private var completed = false
+    var onComplete: ((ProxyHeadWarmEntry?) -> Void)?
+
+    init(url: URL, headers: [String: String], sourceId: String) {
+        self.remoteURL = url
+        self.headers = headers
+        self.sourceId = sourceId
+        super.init()
+    }
+
+    func start() {
+        var request = URLRequest(url: remoteURL)
+        request.timeoutInterval = 20
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        request.setValue(
+            "bytes=0-\(Self.byteLimit - 1)",
+            forHTTPHeaderField: "Range"
+        )
+        let configuration = URLSessionConfiguration.default
+        ProxySettings.configure(
+            configuration,
+            effective: ProxySettings.effective(
+                forModule: sourceId.isEmpty ? nil : sourceId
+            )
+        )
+        let created = URLSession(
+            configuration: configuration, delegate: self,
+            delegateQueue: nil
+        )
+        created.dataTask(with: request).resume()
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        self.response = response as? HTTPURLResponse
+        completionHandler(.allow)
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask,
+        didReceive data: Data
+    ) {
+        guard !hitLimit else { return }
+        received.append(data)
+        if received.count >= Self.byteLimit {
+            hitLimit = true
+            received = Data(received.prefix(Self.byteLimit))
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        session.invalidateAndCancel()
+        guard !completed else { return }
+        completed = true
+        // 被 2MB 上限截停时 error 是 Cancelled，但已
+        // 收字节有效、照常存入（reachedEnd 为假）
+        let reachedEnd = error == nil && !hitLimit
+        guard let http = response, !received.isEmpty else {
+            onComplete?(nil)
+            return
+        }
+        var storedRange: String?
+        switch http.statusCode {
+        case 200:
+            break
+        case 206:
+            let rawRange = http.value(
+                forHTTPHeaderField: "Content-Range"
+            )
+            guard let rawRange, rawRange.hasPrefix("bytes "),
+                  Int64(rawRange.dropFirst(6)
+                      .split(separator: "-").first ?? "") == 0
+            else {
+                onComplete?(nil)
+                return
+            }
+            storedRange = rawRange
+        default:
+            onComplete?(nil)
+            return
+        }
+        onComplete?(ProxyHeadWarmEntry(
+            remoteURL: remoteURL,
+            data: received,
+            statusCode: http.statusCode,
+            contentType: http.value(forHTTPHeaderField: "Content-Type"),
+            contentRange: storedRange,
+            expectedContentLength: http.expectedContentLength,
+            reachedEnd: reachedEnd,
+            storedAt: Date()
+        ))
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        // 与 MediaProxyFetch 同口径：跳转时补回凭据头
+        var request = request
+        for (name, value) in headers
+        where request.value(forHTTPHeaderField: name) == nil {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        completionHandler(request)
+    }
+}
+
 /// 一次回环连接的远端取流：把客户端（软件内核）的
 /// Range 透传给远端，响应流式转发回客户端。
 /// 传输与系统内核/模块桥同一套：
@@ -1580,6 +1846,12 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
     private var rangeExpectedBytes: Int64 = -1
     private var resumeAttempts = 0
     private var resumeRangeOverride: String?
+    // 头部预热消费（优化轮 2.2.1 线 D）：命中预热时
+    // 头部先暂存不发，等上游对续传起点的校验通过才
+    // 定版发出；校验未过一字节未发、整段弃用走原流程
+    private var warmEntry: ProxyHeadWarmEntry?
+    private var warmValidationPending = false
+    private var warmFallbackRestart = false
 
     init(
         registration: MediaProxyRegistration, remoteURL: URL,
@@ -1609,8 +1881,46 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
 
     func start() {
         workQueue.async { [weak self] in
-            self?.startRound()
+            guard let self else { return }
+            // 头部即全量时 adopt 内部直接定版收尾、
+            // 不再发上游请求（返回 true）；其余情况
+            // （含待校验的续传）照常走尝试轮次
+            if self.adoptWarmHeadIfAvailable() { return }
+            self.startRound()
         }
+    }
+
+    /// 预热头部认领：只接「从 0 起的开放式请求」——
+    /// 定端 Range 的长度账目、后缀 Range 的起点都无
+    /// 法由头部顶替，一丝不确定就不用（正确性优先
+    /// 于提速）。远端地址须与预热时完全一致（暂存消
+    /// 费在 LocalFileServer.takeProxyHeadWarm）。返回
+    /// true 表示已定版收尾、不要再走 startRound
+    private func adoptWarmHeadIfAvailable() -> Bool {
+        let fromZero = rangeHeader.map {
+            $0.hasPrefix("bytes=0-")
+        } ?? true
+        guard rangeStart == 0, rangeExpectedBytes == -1,
+              fromZero,
+              let entry = LocalFileServer.shared
+                  .takeProxyHeadWarm(for: remoteURL)
+        else { return false }
+        if entry.reachedEnd
+            || (entry.totalLength > 0
+                && Int64(entry.data.count) >= entry.totalLength) {
+            // 头部即全量正文：直接以预热口径定版发
+            // 出，不发上游请求
+            commitWarmHead(entry, resumeResponse: nil)
+            taskDone = true
+            maybeFinish()
+            return true
+        }
+        // 头部暂存、先向上游发续传请求验起点：通过
+        // 才定版发头部（见 handleWarmValidation）
+        warmEntry = entry
+        resumeRangeOverride = "bytes=\(entry.data.count)-"
+        warmValidationPending = true
+        return false
     }
 
     /// 客户端断开（内核切集/退出/换核）：静默中止
@@ -1722,6 +2032,15 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
            Date() < deadline {
             pendingHTTPStatus = 403
             completionHandler(.cancel)
+            return
+        }
+        if warmValidationPending {
+            // 预热头部续传校验（优化轮 2.2.1 线 D）：
+            // 头部尚未发给客户端，本响应只决定头部的
+            // 去留，校验逻辑见 handleWarmValidation
+            handleWarmValidation(
+                http, completionHandler: completionHandler
+            )
             return
         }
         if committed {
@@ -1838,6 +2157,140 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
         pump()
     }
 
+    /// 预热头部续传校验（优化轮 2.2.1 线 D）：上游对
+    /// 「从头部长度处续」的回应必须是 206 且
+    /// Content-Range 起点与头部长度严丝合缝、总长两
+    /// 侧都有值时还必须一致、且 206 的总长必须有据
+    /// （定版头要按全程范围重写 Content-Range）——
+    /// 全过才把头部定版发出并放行本响应续流。回 200
+    /// 表示上游忽略 Range 全量供数：弃用暂存头部、
+    /// 本响应直接按原流程定版（正文从 0 起、无重复
+    /// 无空洞）。其余情况一律取消本响应、弃用头部，
+    /// 由 didComplete 按客户端原始请求重开原流程
+    private func handleWarmValidation(
+        _ http: HTTPURLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let entry = warmEntry else {
+            warmValidationPending = false
+            completionHandler(.cancel)
+            return
+        }
+        let headCount = Int64(entry.data.count)
+        if http.statusCode == 200 {
+            DiaryStore.shared.add(
+                "媒体代理：\(logDescription) 预热续传被上游忽略（200 全量），弃用预热头部走原流程"
+            )
+            clearWarmStaging()
+            commit(http)
+            completionHandler(.allow)
+            return
+        }
+        var startMatches = false
+        var resumeTotal: Int64 = -1
+        if http.statusCode == 206,
+           let contentRange = http.value(
+               forHTTPHeaderField: "Content-Range"
+           ),
+           contentRange.hasPrefix("bytes ") {
+            let startText = contentRange.dropFirst(6)
+                .split(separator: "-").first ?? ""
+            startMatches = Int64(startText) == headCount
+            if let totalText = contentRange.split(separator: "/").last,
+               let total = Int64(totalText), total > 0 {
+                resumeTotal = total
+            }
+        }
+        let warmTotal = entry.totalLength
+        let totalsConflict = warmTotal > 0 && resumeTotal > 0
+            && warmTotal != resumeTotal
+        let totalKnown = warmTotal > 0 || resumeTotal > 0
+            || entry.statusCode == 200
+        if startMatches, !totalsConflict, totalKnown {
+            warmValidationPending = false
+            warmEntry = nil
+            resumeRangeOverride = nil
+            commitWarmHead(entry, resumeResponse: http)
+            completionHandler(.allow)
+            return
+        }
+        DiaryStore.shared.add(
+            "媒体代理：\(logDescription) 预热续传起点校验未过（状态 \(http.statusCode)），弃用预热头部走原流程"
+        )
+        clearWarmStaging()
+        warmFallbackRestart = true
+        completionHandler(.cancel)
+    }
+
+    private func clearWarmStaging() {
+        warmEntry = nil
+        warmValidationPending = false
+        resumeRangeOverride = nil
+    }
+
+    /// 预热头部定版：以预热时存下的响应口径给客户端
+    /// 发状态行与关键头，随后把头部字节作为首段正文
+    /// 入队。账目与 commit() 同规：起点恒 0（预热请
+    /// 求从 bytes=0- 起取、206 起点在存入时已验为
+    /// 0）；总长按预热条目推导、缺失时用续传响应的
+    /// Content-Range 总量补；206 的 Content-Range 按
+    /// 全程范围重写（预热存的是头部段范围，直接转发
+    /// 会把整条流截成头部长度）。定版后上游断流走
+    /// 既有 ⑧ 断点续传（expectedStart 按
+    /// rangeStart + forwardedBytes 校验，头部字节已
+    /// 计入 forwardedBytes，严丝合缝）
+    private func commitWarmHead(
+        _ entry: ProxyHeadWarmEntry,
+        resumeResponse: HTTPURLResponse?
+    ) {
+        committed = true
+        finalStatus = entry.statusCode
+        rangeStart = 0
+        rangeExpectedBytes = -1
+        var total = entry.totalLength
+        if total <= 0, let resumeResponse,
+           let contentRange = resumeResponse.value(
+               forHTTPHeaderField: "Content-Range"
+           ),
+           let totalText = contentRange.split(separator: "/").last,
+           let resumeTotal = Int64(totalText), resumeTotal > 0 {
+            total = resumeTotal
+        }
+        totalLength = total
+        if let resumeResponse,
+           (200...299).contains(resumeResponse.statusCode) {
+            // 与 commit() 同规：成功变体按主机记住
+            let variant = variantOrder[variantIndex]
+            let host = (remoteURL.host ?? "").lowercased()
+            Self.variantLock.lock()
+            if Self.variantByHost[host] != variant.rawValue {
+                Self.variantByHost[host] = variant.rawValue
+            }
+            Self.variantLock.unlock()
+        }
+        let phrase = HTTPURLResponse.localizedString(
+            forStatusCode: entry.statusCode
+        )
+        var head = "HTTP/1.1 \(entry.statusCode) \(phrase)\r\n"
+        let contentType = entry.contentType
+            ?? "application/octet-stream"
+        head += "Content-Type: \(contentType)\r\n"
+        if entry.statusCode == 206, total > 0 {
+            head += "Content-Range: bytes 0-\(total - 1)/\(total)\r\n"
+        }
+        if total >= 0 {
+            head += "Content-Length: \(total)\r\n"
+        }
+        head += "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+        outBuffer.append(Data(head.utf8))
+        outBuffer.append(entry.data)
+        forwardedBytes += Int64(entry.data.count)
+        DiaryStore.shared.add(
+            "代理头部预热命中：先发 \(entry.data.count) 字节"
+        )
+        pump()
+    }
+
     func urlSession(
         _ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data
     ) {
@@ -1861,6 +2314,15 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
         guard !finished else { return }
         if aborted {
             finish()
+            return
+        }
+        // 预热续传校验未过后的重开（优化轮 2.2.1 线
+        // D）：取消是本类在响应校验里自己下的、头部一
+        // 字节未发，落到这里只做一件事——按客户端原
+        // 始请求从头走原流程（续传覆盖已在校验处清掉）
+        if warmFallbackRestart {
+            warmFallbackRestart = false
+            startRound()
             return
         }
         // 403 退避重试：换一轮（变体顺序重排）再取

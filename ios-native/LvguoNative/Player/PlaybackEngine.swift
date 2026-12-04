@@ -2557,6 +2557,126 @@ final class PlaybackEngine: ObservableObject {
         return .plaintext
     }
 
+    // MARK: 变体门控预热缓存（优化轮 2.2.1 线 C）
+
+    /// 预热缓存条目：定性结论 + 写入时刻（TTL 判定）
+    private struct VariantVerdictCacheEntry {
+        var verdict: VariantVerdict
+        var storedAt: Date
+    }
+
+    /// 门控结论缓存：变体 URL → 定性。详情页/推荐流
+    /// 预解析出下一集计划后，播放页经 warmVariantGate
+    /// 提前探完，切集 load 的门控直接命中、省掉探针
+    /// 往返。只存确定性结论（加密/明文）：unknown 多
+    /// 是探针瞬时失败，缓存它会把一次抖动放大成
+    /// 5 分钟的误判窗口，且旧行为里 unknown 在每次
+    /// load 都有机会被实探纠正——不因预热改变这一点
+    private static var variantVerdictCache:
+        [String: VariantVerdictCacheEntry] = [:]
+    private static let variantVerdictCacheLock = NSLock()
+    private static let variantVerdictCacheTTL: TimeInterval = 300
+    private static let variantVerdictCacheLimit = 64
+
+    /// 查缓存：过期即删并按未命中处理
+    private static func cachedVariantVerdict(
+        for urlString: String
+    ) -> VariantVerdict? {
+        variantVerdictCacheLock.lock()
+        defer { variantVerdictCacheLock.unlock() }
+        guard let entry = variantVerdictCache[urlString] else {
+            return nil
+        }
+        if Date().timeIntervalSince(entry.storedAt)
+            > variantVerdictCacheTTL {
+            variantVerdictCache[urlString] = nil
+            return nil
+        }
+        return entry.verdict
+    }
+
+    /// 写缓存：unknown 不入缓存（见缓存声明处注释）；
+    /// 超过容量上限先清过期条目，仍满则淘汰最旧一条
+    private static func storeVariantVerdict(
+        _ verdict: VariantVerdict, for urlString: String
+    ) {
+        if case .unknown = verdict { return }
+        variantVerdictCacheLock.lock()
+        defer { variantVerdictCacheLock.unlock() }
+        if variantVerdictCache[urlString] == nil,
+           variantVerdictCache.count >= variantVerdictCacheLimit {
+            let now = Date()
+            variantVerdictCache = variantVerdictCache.filter {
+                now.timeIntervalSince($0.value.storedAt)
+                    <= variantVerdictCacheTTL
+            }
+            if variantVerdictCache.count
+                >= variantVerdictCacheLimit,
+               let oldest = variantVerdictCache.min(by: {
+                   $0.value.storedAt < $1.value.storedAt
+               }) {
+                variantVerdictCache[oldest.key] = nil
+            }
+        }
+        variantVerdictCache[urlString] = VariantVerdictCacheEntry(
+            verdict: verdict, storedAt: Date()
+        )
+    }
+
+    /// 门控预热（优化轮 2.2.1 线 C）：播放页在当前集
+    /// 就绪后对下一集计划调用——按 load() 相同口径构
+    /// 建审计目标（本地文件不审计、目标构建共用
+    /// variantAuditTargets，不另抄一份），对未缓存/
+    /// 已过期的直链变体提前发结构探针回写缓存，切集
+    /// 时门控直接命中。全程异步、失败静默（探针失败
+    /// 只得出 unknown、不入缓存，切集时照旧实探）
+    static func warmVariantGate(for request: PlaybackRequest) {
+        guard !request.isLocal else { return }
+        let targets = variantAuditTargets(for: request)
+        var firstByURL: [String: VariantAuditTarget] = [:]
+        for target in targets where isHTTP(target.url) {
+            let key = target.url!.absoluteString
+            if firstByURL[key] == nil { firstByURL[key] = target }
+        }
+        let total = firstByURL.count
+        guard total > 0 else { return }
+        let pending = firstByURL.filter {
+            cachedVariantVerdict(for: $0.key) == nil
+        }
+        let jobs: [(key: String, target: VariantAuditTarget, url: URL)] =
+            pending.compactMap { key, target in
+                guard let url = target.url else { return nil }
+                return (key: key, target: target, url: url)
+            }
+        guard !jobs.isEmpty else {
+            DiaryStore.shared.add(
+                "变体门控预热完成：\(request.title)（探 \(total) 个变体，0 个新探）"
+            )
+            return
+        }
+        let counterLock = NSLock()
+        var remaining = jobs.count
+        for job in jobs {
+            _ = MP4StructureProbe.start(
+                url: job.url, headers: job.target.headers,
+                sourceId: request.sourceId
+            ) { findings in
+                storeVariantVerdict(
+                    verdict(from: findings), for: job.key
+                )
+                counterLock.lock()
+                remaining -= 1
+                let done = remaining == 0
+                counterLock.unlock()
+                if done {
+                    DiaryStore.shared.add(
+                        "变体门控预热完成：\(request.title)（探 \(total) 个变体，\(jobs.count) 个新探）"
+                    )
+                }
+            }
+        }
+    }
+
     /// 审计结论一行：序号、标注、主机 → 加密/明文/未判定
     private static func variantAuditLine(
         target: VariantAuditTarget, verdict: VariantVerdict,
@@ -2586,11 +2706,14 @@ final class PlaybackEngine: ObservableObject {
     /// 一行审计日记；所选目标额外落完整结构行（与
     /// 旧版单探针同样的细节量）。completion 在全部
     /// 直链目标有结论时回调（序号 → 定性）；探针
-    /// 结论都经主队列送达，计数无竞态。
+    /// 结论都经主队列送达，计数无竞态。命中预热缓存
+    /// 的地址不发探针、结论经主队列直接送达，
+    /// completion 第二参报告本次结论是否全部来自
+    /// 缓存；实探结论回写缓存供后续命中
     private func probeAllVariants(
         targets: [VariantAuditTarget], sourceId: String, generation: Int,
         onTargetVerdict: ((VariantAuditTarget, VariantVerdict) -> Void)? = nil,
-        completion: (([Int: VariantVerdict]) -> Void)?
+        completion: (([Int: VariantVerdict], Bool) -> Void)?
     ) {
         for target in targets where target.url == nil {
             DiaryStore.shared.add(
@@ -2608,7 +2731,7 @@ final class PlaybackEngine: ObservableObject {
             )
         }
         guard !urlTargets.isEmpty else {
-            completion?([:])
+            completion?([:], true)
             return
         }
         var byURL: [String: [VariantAuditTarget]] = [:]
@@ -2617,32 +2740,59 @@ final class PlaybackEngine: ObservableObject {
         }
         var verdicts: [Int: VariantVerdict] = [:]
         var remaining = byURL.count
+        var allFromCache = true
+        // 结论送达统一口（缓存命中与实探共用）：记账、
+        // 快速决策回调、审计日记的顺序与旧版实探路径
+        // 完全一致；缓存命中的组没有 findings，审计行
+        // 不带轨道明细、所选组也不再补完整结构行
+        let deliver: (
+            [VariantAuditTarget], VariantVerdict,
+            MP4StructureProbe.Findings?
+        ) -> Void = { [weak self] group, verdict, findings in
+            guard let self else { return }
+            for target in group {
+                verdicts[target.number] = verdict
+                onTargetVerdict?(target, verdict)
+            }
+            if generation == self.loadGeneration {
+                for target in group {
+                    DiaryStore.shared.add(Self.variantAuditLine(
+                        target: target, verdict: verdict, findings: findings
+                    ))
+                }
+                if let findings,
+                   group.contains(where: { $0.isSelected }) {
+                    DiaryStore.shared.add(findings.line)
+                }
+            }
+            remaining -= 1
+            if remaining == 0 {
+                self.auditProbes.removeAll()
+                completion?(verdicts, allFromCache)
+            }
+        }
         for group in byURL.values {
             guard let first = group.first, let url = first.url else { continue }
+            if let cached = Self.cachedVariantVerdict(
+                for: url.absoluteString
+            ) {
+                // 命中预热缓存：不发探针，结论经主队列
+                // 异步送达（与实探同一时序口径，调用方
+                // 的防重入/代次守卫照常生效）
+                DispatchQueue.main.async {
+                    deliver(group, cached, nil)
+                }
+                continue
+            }
+            allFromCache = false
             let probe = MP4StructureProbe.start(
                 url: url, headers: first.headers, sourceId: sourceId
-            ) { [weak self] findings in
-                guard let self else { return }
+            ) { findings in
                 let verdict = Self.verdict(from: findings)
-                for target in group {
-                    verdicts[target.number] = verdict
-                    onTargetVerdict?(target, verdict)
-                }
-                if generation == self.loadGeneration {
-                    for target in group {
-                        DiaryStore.shared.add(Self.variantAuditLine(
-                            target: target, verdict: verdict, findings: findings
-                        ))
-                    }
-                    if group.contains(where: { $0.isSelected }) {
-                        DiaryStore.shared.add(findings.line)
-                    }
-                }
-                remaining -= 1
-                if remaining == 0 {
-                    self.auditProbes.removeAll()
-                    completion?(verdicts)
-                }
+                Self.storeVariantVerdict(
+                    verdict, for: url.absoluteString
+                )
+                deliver(group, verdict, findings)
             }
             // 探针自持至结论送达（见 MP4StructureProbe.start）；
             // 引擎另登记一份，新一次 load 时统一作废
@@ -2670,6 +2820,21 @@ final class PlaybackEngine: ObservableObject {
         targets: [VariantAuditTarget], selected: VariantAuditTarget,
         request: PlaybackRequest, generation: Int
     ) {
+        // 预热全命中留痕（优化轮 2.2.1 线 C）：本次门控
+        // 参与决策的全部直链变体在缓存里都有新鲜结论
+        // 时记一行——决策仍走下面的探针/缓存统一送达
+        // 口，evaluate/decide 规则与未预热时完全一致，
+        // 只是省掉网络往返
+        let gateHTTPURLs = Set(
+            targets.filter { Self.isHTTP($0.url) }
+                .compactMap { $0.url?.absoluteString }
+        )
+        if !gateHTTPURLs.isEmpty,
+           gateHTTPURLs.allSatisfy({
+               Self.cachedVariantVerdict(for: $0) != nil
+           }) {
+            DiaryStore.shared.add("变体门控命中预热缓存（切集）")
+        }
         var decided = false
         let decide: (PlaybackRequest?, Bool) -> Void = { [weak self] finalRequest, allEncrypted in
             guard let self, !decided,
@@ -2789,7 +2954,7 @@ final class PlaybackEngine: ObservableObject {
                 )
                 decide(nil, false)
             },
-            completion: { [weak self] verdicts in
+            completion: { [weak self] verdicts, _ in
                 guard let self, !decided else { return }
                 evaluate(verdicts)
             }
