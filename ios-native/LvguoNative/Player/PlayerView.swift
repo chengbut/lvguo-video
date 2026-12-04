@@ -1980,7 +1980,7 @@ struct PlayerPage: View {
                 // 预热下一集，上一集不做
                 if let nextRequest = session.cachedEpisode(index + 1) {
                     PlaybackEngine.warmVariantGate(for: nextRequest)
-                    LocalFileServer.shared.warmProxyHead(for: nextRequest)
+                    LocalFileServer.shared.warmProxyFull(for: nextRequest)
                 }
             }
             if canPrevious { await onPrefetch(session, index - 1) }

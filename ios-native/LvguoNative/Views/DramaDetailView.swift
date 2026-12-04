@@ -40,6 +40,10 @@ struct DramaDetailView: View {
     /// 入，封面按 item 呈现；延迟首播取址（修复轮
     /// 26）装在启动值里，取址由播放页在页内执行
     @State private var playerLaunch: PlayerLaunch?
+    /// 入口预热去重（2.2.3）：已预热的首集键（条目
+    /// id|集下标），同键只热一次；切季换条目后键变
+    /// 化，会对新首集再热一次
+    @State private var warmedStartKey: String?
     @State private var downloadMode = false
     @State private var selectedGroup = 0
     @State private var errorExpanded = false
@@ -591,10 +595,54 @@ struct DramaDetailView: View {
         } catch {
             errorText = error.localizedDescription
         }
+        // 入口预热（2.2.3）：首集一确定就后台取址
+        // 预热，赶在用户点开之前把冷起成本花掉
+        warmStartEpisode()
         // 多季查找只做一次（修复轮 30）：切季复用结果
         if !seasonLookupDone {
             seasonLookupDone = true
             await lookupSeasons()
+        }
+    }
+
+    /// 入口预热（2.2.3）：详情加载完、首集（续播目
+    /// 标集）一确定，立刻在后台把这一集取址并预
+    /// 热——变体门控先探完、整条流预下到本地，用
+    /// 户点开时不再冷起（播放页内的下一集预热管
+    /// 不到「点开第一集」）。失败静默：点开时走正
+    /// 常取址链兜底。同一首集只热一次（页级键去
+    /// 重）；切季换条目后键变化，对新首集再热一次
+    private func warmStartEpisode() {
+        guard let index = resumeIndex,
+              chapters.indices.contains(index) else { return }
+        let key = "\(activeItem.id)|\(index)"
+        guard warmedStartKey != key else { return }
+        warmedStartKey = key
+        let chapter = chapters[index]
+        let total = chapters.count
+        Task {
+            do {
+                let plan = try await provider.resolveMedia(
+                    drama: displayDrama,
+                    chapter: chapter,
+                    index: index,
+                    total: total
+                )
+                guard let request = requestFromPlan(
+                    plan,
+                    title: "\(displayDrama.title) · \(chapter.episodeLabel)",
+                    start: 0
+                ) else { return }
+                PlaybackEngine.warmVariantGate(for: request)
+                LocalFileServer.shared.warmProxyFull(for: request)
+                DiaryStore.shared.add(
+                    "入口预热：《\(displayDrama.title)》"
+                        + "第 \(chapter.episodeLabel) 集已取址，"
+                        + "门控与整流预下已在后台进行"
+                )
+            } catch {
+                // 静默：点开时正常取址兜底
+            }
         }
     }
 

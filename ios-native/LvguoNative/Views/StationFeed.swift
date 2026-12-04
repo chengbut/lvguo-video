@@ -493,6 +493,12 @@ final class FeedResolveCache {
                     "推荐流预解析完成：《\(item.title)》"
                         + "第 \(resolved.index + 1) 集地址已缓存"
                 )
+                // 预热同口径（2.2.3 补线）：地址一到
+                // 手就把门控探完、整条流预下到本地，
+                // 滑到这条时全是热的；两个 API 都异
+                // 步静默，失败不影响预解析结果
+                PlaybackEngine.warmVariantGate(for: resolved.request)
+                LocalFileServer.shared.warmProxyFull(for: resolved.request)
             }
             return resolved?.request
         }

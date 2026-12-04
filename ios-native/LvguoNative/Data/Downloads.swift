@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 import Network
 
@@ -1245,7 +1246,12 @@ final class LocalFileServer {
     private var proxyHeadWarms: [ProxyHeadWarmEntry] = []
     private var activeHeadWarmers: [String: MediaProxyHeadWarmer] = [:]
     private let headWarmLock = NSLock()
-
+    /// 整集预下在途登记（优化轮 2.2.3 线 A）：键为远端
+    /// 地址全文，防同地址重复整下；完整缓存条目本身
+    /// 落在 Caches/proxy-prefetch/ 目录里（文件 + JSON
+    /// 元数据），不进内存表，查时读盘校验
+    private var activeFullWarmers: [String: MediaProxyFullWarmer] = [:]
+    private let fullWarmLock = NSLock()
     private init() {}
 
     /// 启动（已启动则直接返回基址）。root 是 downloads 目录，
@@ -1408,6 +1414,179 @@ final class LocalFileServer {
     private func pruneProxyHeadWarmsLocked() {
         let cutoff = Date().addingTimeInterval(-90)
         proxyHeadWarms.removeAll { $0.storedAt < cutoff }
+    }
+
+    // MARK: 媒体代理整集预下（优化轮 2.2.3 线 A）
+
+    /// 整集预下目录：Caches/proxy-prefetch/，每个远端
+    /// 地址一份三件套——<键>.bin 完整正文、<键>.json
+    /// 元数据（远端地址/总长/类型/完成时刻）、下载中
+    /// 的 <键>.part。键是远端地址全文的 SHA256，消费
+    /// 时再用元数据里的地址原文全等校验，哈希撞了也
+    /// 只会落空、不会喂错字节
+    private var fullPrefetchDirectory: URL {
+        FileManager.default.urls(
+            for: .cachesDirectory, in: .userDomainMask
+        )[0].appendingPathComponent("proxy-prefetch", isDirectory: true)
+    }
+
+    private static func fullPrefetchKey(for url: URL) -> String {
+        SHA256.hash(data: Data(url.absoluteString.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 下一集整集预下：用户口径「带宽无所谓，不能因
+    /// 为程序让我等待」——直链媒体文件整条先下到本地，
+    /// 切集时 MediaProxyFetch 直接从本地文件供流，取
+    /// 流段耗时归零。选址口径与 warmProxyHead 一致；
+    /// 播放列表（.m3u8）没有单文件正文可下，转调头部
+    /// 预热走原逻辑。异步执行、不阻塞，失败静默（只
+    /// 记日记）；预下走独立会话，不登记资源在途取流
+    /// （与 ⑧ 的 seek 掐断互不干扰，同头部预热口径）
+    func warmProxyFull(for request: PlaybackRequest) {
+        guard !request.isLocal, let url = request.url,
+              url.scheme == "http" || url.scheme == "https" else {
+            return
+        }
+        if url.path.lowercased().hasSuffix(".m3u8") {
+            warmProxyHead(for: request)
+            return
+        }
+        evictFullPrefetchesIfNeeded()
+        guard fullPrefetchEntry(for: url) == nil else { return }
+        let key = url.absoluteString
+        fullWarmLock.lock()
+        let alreadyActive = activeFullWarmers[key] != nil
+        fullWarmLock.unlock()
+        guard !alreadyActive else { return }
+        let warmer = MediaProxyFullWarmer(
+            url: url, headers: request.headers,
+            sourceId: request.sourceId,
+            directory: fullPrefetchDirectory,
+            fileKey: Self.fullPrefetchKey(for: url)
+        )
+        fullWarmLock.lock()
+        activeFullWarmers[key] = warmer
+        fullWarmLock.unlock()
+        let title = request.title
+        warmer.onComplete = { [weak self] entry in
+            guard let self else { return }
+            self.fullWarmLock.lock()
+            self.activeFullWarmers.removeValue(forKey: key)
+            self.fullWarmLock.unlock()
+            if let entry {
+                self.evictFullPrefetchesIfNeeded()
+                let label = title.isEmpty
+                    ? PlaybackResourceLoader.classify(url) : title
+                DiaryStore.shared.add(
+                    "代理整集预下完成：\(entry.totalLength) 字节（\(label)）"
+                )
+            } else {
+                DiaryStore.shared.add(
+                    "代理整集预下失败（静默）：\(PlaybackResourceLoader.classify(url))"
+                )
+            }
+        }
+        warmer.start()
+    }
+
+    /// 查一份完整可用的整集预下（不消费：本地文件可
+    /// 被多次取流共享）。命中条件全过才返回——元数
+    /// 据在、地址原文与查询地址全等、总长为正、正文
+    /// 文件实际大小与总长严丝合缝；任一不过（没下完
+    /// 的根本没有元数据、被淘汰、文件损坏/被截短）
+    /// 清掉残片按未命中处理，取流回退原上游流程
+    func fullPrefetchEntry(for remoteURL: URL) -> ProxyFullPrefetchEntry? {
+        let fileKey = Self.fullPrefetchKey(for: remoteURL)
+        let directory = fullPrefetchDirectory
+        let metaURL = directory
+            .appendingPathComponent(fileKey + ".json")
+        let fileURL = directory
+            .appendingPathComponent(fileKey + ".bin")
+        let fileManager = FileManager.default
+        guard let metaData = try? Data(contentsOf: metaURL) else {
+            return nil
+        }
+        let parsed = (try? JSONSerialization.jsonObject(
+            with: metaData
+        )) as? [String: Any]
+        let storedTotal = (parsed?["total"] as? NSNumber)?.int64Value
+        let fileSize = (try? fileManager.attributesOfItem(
+            atPath: fileURL.path
+        ))?[.size] as? NSNumber
+        guard let parsed,
+              parsed["url"] as? String == remoteURL.absoluteString,
+              let total = storedTotal, total > 0,
+              fileSize?.int64Value == total else {
+            // 元数据与正文对不上：残片留着只会反复落空，
+            // 清掉让下次预下重来
+            try? fileManager.removeItem(at: metaURL)
+            try? fileManager.removeItem(at: fileURL)
+            return nil
+        }
+        return ProxyFullPrefetchEntry(
+            remoteURL: remoteURL,
+            fileURL: fileURL,
+            totalLength: total,
+            contentType: parsed["type"] as? String,
+            storedAt: Date(timeIntervalSince1970:
+                (parsed["at"] as? NSNumber)?.doubleValue ?? 0)
+        )
+    }
+
+    /// 缓存总量治理：完整文件最多 3 个、总字节上限
+    /// 1.5GB，超限按完成时刻最旧淘汰。只动 .bin/.json
+    /// 完整条目；下载中的 .part 正在写、绝不碰，无在
+    /// 途下载又无完整条目的 .part 是上次崩溃的残片，
+    /// 顺手清掉
+    private func evictFullPrefetchesIfNeeded() {
+        let directory = fullPrefetchDirectory
+        let fileManager = FileManager.default
+        guard let names = try? fileManager.contentsOfDirectory(
+            atPath: directory.path
+        ) else { return }
+        fullWarmLock.lock()
+        let activeKeys = Set(activeFullWarmers.values.map { $0.fileKey })
+        fullWarmLock.unlock()
+        var complete: [(key: String, at: Double, size: Int64)] = []
+        var totalBytes: Int64 = 0
+        for name in names {
+            if name.hasSuffix(".json") {
+                let key = String(name.dropLast(".json".count))
+                let metaURL = directory.appendingPathComponent(name)
+                let binURL = directory
+                    .appendingPathComponent(key + ".bin")
+                guard let metaData = try? Data(contentsOf: metaURL),
+                      let parsed = (try? JSONSerialization
+                          .jsonObject(with: metaData)) as? [String: Any],
+                      let size = (try? fileManager.attributesOfItem(
+                          atPath: binURL.path
+                      ))?[.size] as? NSNumber else { continue }
+                complete.append((
+                    key: key,
+                    at: (parsed["at"] as? NSNumber)?.doubleValue ?? 0,
+                    size: size.int64Value
+                ))
+                totalBytes += size.int64Value
+            } else if name.hasSuffix(".part") {
+                let key = String(name.dropLast(".part".count))
+                if !activeKeys.contains(key) {
+                    try? fileManager.removeItem(
+                        at: directory.appendingPathComponent(name)
+                    )
+                }
+            }
+        }
+        complete.sort { $0.at < $1.at }
+        while complete.count > 3 || totalBytes > 1_500_000_000 {
+            guard let victim = complete.first else { break }
+            complete.removeFirst()
+            totalBytes -= victim.size
+            for ext in ["bin", "json"] {
+                try? fileManager.removeItem(at: directory
+                    .appendingPathComponent(victim.key + "." + ext))
+            }
+        }
     }
 
     private func handle(_ connection: NWConnection) {
@@ -1782,6 +1961,226 @@ final class MediaProxyHeadWarmer: NSObject, URLSessionDataDelegate {
     }
 }
 
+/// 一份整集预下条目（优化轮 2.2.3 线 A）：正文完整
+/// 落在本地文件里，元数据（地址/总长/类型/完成时
+/// 刻）在 LocalFileServer 侧以 JSON 存盘、查时校验
+/// 后生成本条目。取流命中后从 fileURL 按 Range 切
+/// 片供流，可被多次取流共享、不一次性消费
+struct ProxyFullPrefetchEntry {
+    let remoteURL: URL
+    let fileURL: URL
+    let totalLength: Int64
+    let contentType: String?
+    let storedAt: Date
+}
+
+/// 整集预下器（优化轮 2.2.3 线 A）：独立 URLSession
+/// 把远端直链媒体整条流式写进 Caches/proxy-prefetch/
+/// 的 .part 文件，完整且字节数与上游声明严丝合缝
+/// 才转正为 .bin 并写元数据；中途失败/字节对不上
+/// 一律删残片回 nil（失败静默）。凭据头与代理设置
+/// 与 MediaProxyFetch 同口径；不登记资源在途取流
+/// （与 ⑧ 互不干扰）。预下与播放全速并行（用户
+/// 2026-12-04 口径：带宽无所谓，不许程序让人等；
+/// URLSession 下载几乎不占 CPU，不与解码抢资源）
+final class MediaProxyFullWarmer: NSObject, URLSessionDataDelegate {
+    private let remoteURL: URL
+    private let headers: [String: String]
+    private let sourceId: String
+    private let directory: URL
+    let fileKey: String
+    private var session: URLSession?
+    private var fileHandle: FileHandle?
+    private var received: Int64 = 0
+    private var expectedTotal: Int64 = -1
+    private var contentType: String?
+    private var responseAccepted = false
+    private var writeFailed = false
+    private var completed = false
+    var onComplete: ((ProxyFullPrefetchEntry?) -> Void)?
+
+    private var partURL: URL {
+        directory.appendingPathComponent(fileKey + ".part")
+    }
+    private var binURL: URL {
+        directory.appendingPathComponent(fileKey + ".bin")
+    }
+    private var metaURL: URL {
+        directory.appendingPathComponent(fileKey + ".json")
+    }
+
+    init(
+        url: URL, headers: [String: String], sourceId: String,
+        directory: URL, fileKey: String
+    ) {
+        self.remoteURL = url
+        self.headers = headers
+        self.sourceId = sourceId
+        self.directory = directory
+        self.fileKey = fileKey
+        super.init()
+    }
+
+    func start() {
+        let fileManager = FileManager.default
+        do {
+            try fileManager.createDirectory(
+                at: directory, withIntermediateDirectories: true
+            )
+            if fileManager.fileExists(atPath: partURL.path) {
+                try fileManager.removeItem(at: partURL)
+            }
+            guard fileManager.createFile(atPath: partURL.path, contents: nil),
+                  let handle = try? FileHandle(forWritingTo: partURL) else {
+                finish(with: nil)
+                return
+            }
+            fileHandle = handle
+        } catch {
+            finish(with: nil)
+            return
+        }
+        var request = URLRequest(url: remoteURL)
+        request.timeoutInterval = 120
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 120
+        configuration.timeoutIntervalForResource = 3600
+        ProxySettings.configure(
+            configuration,
+            effective: ProxySettings.effective(
+                forModule: sourceId.isEmpty ? nil : sourceId
+            )
+        )
+        let created = URLSession(
+            configuration: configuration, delegate: self,
+            delegateQueue: nil
+        )
+        session = created
+        let dataTask = created.dataTask(with: request)
+        dataTask.resume()
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        switch http.statusCode {
+        case 200:
+            expectedTotal = http.expectedContentLength
+            responseAccepted = true
+        case 206:
+            // 没发 Range 却回 206：只认起点 0 且总长有据的
+            if let rawRange = http.value(
+                   forHTTPHeaderField: "Content-Range"
+               ), rawRange.hasPrefix("bytes "),
+               Int64(rawRange.dropFirst(6)
+                   .split(separator: "-").first ?? "") == 0,
+               let totalText = rawRange.split(separator: "/").last,
+               let total = Int64(totalText), total > 0 {
+                expectedTotal = total
+                responseAccepted = true
+            }
+        default:
+            break
+        }
+        contentType = http.value(forHTTPHeaderField: "Content-Type")
+        completionHandler(responseAccepted ? .allow : .cancel)
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask,
+        didReceive data: Data
+    ) {
+        guard !writeFailed, let fileHandle else { return }
+        do {
+            try fileHandle.write(contentsOf: data)
+            received += Int64(data.count)
+        } catch {
+            writeFailed = true
+            dataTask.cancel()
+            return
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        session.invalidateAndCancel()
+        guard !completed else { return }
+        try? fileHandle?.close()
+        fileHandle = nil
+        let intact = error == nil && responseAccepted && !writeFailed
+            && received > 0
+            && (expectedTotal <= 0 || received == expectedTotal)
+        guard intact else {
+            try? FileManager.default.removeItem(at: partURL)
+            finish(with: nil)
+            return
+        }
+        // 转正：.part → .bin，再写元数据（地址原文/
+        // 总长/类型/完成时刻），消费侧凭元数据校验
+        let fileManager = FileManager.default
+        do {
+            if fileManager.fileExists(atPath: binURL.path) {
+                try fileManager.removeItem(at: binURL)
+            }
+            try fileManager.moveItem(at: partURL, to: binURL)
+            var meta: [String: Any] = [
+                "url": remoteURL.absoluteString,
+                "total": received,
+                "at": Date().timeIntervalSince1970,
+            ]
+            if let contentType { meta["type"] = contentType }
+            let metaData = try JSONSerialization.data(
+                withJSONObject: meta
+            )
+            try metaData.write(to: metaURL, options: .atomic)
+        } catch {
+            try? fileManager.removeItem(at: partURL)
+            try? fileManager.removeItem(at: binURL)
+            finish(with: nil)
+            return
+        }
+        finish(with: ProxyFullPrefetchEntry(
+            remoteURL: remoteURL,
+            fileURL: binURL,
+            totalLength: received,
+            contentType: contentType,
+            storedAt: Date()
+        ))
+    }
+
+    private func finish(with entry: ProxyFullPrefetchEntry?) {
+        guard !completed else { return }
+        completed = true
+        onComplete?(entry)
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        // 与 MediaProxyFetch 同口径：跳转时补回凭据头
+        var request = request
+        for (name, value) in headers
+        where request.value(forHTTPHeaderField: name) == nil {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        completionHandler(request)
+    }
+}
+
 /// 一次回环连接的远端取流：把客户端（软件内核）的
 /// Range 透传给远端，响应流式转发回客户端。
 /// 传输与系统内核/模块桥同一套：
@@ -1852,6 +2251,11 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
     private var warmEntry: ProxyHeadWarmEntry?
     private var warmValidationPending = false
     private var warmFallbackRestart = false
+    // 整集预下本地供流（优化轮 2.2.3 线 A）：命中完
+    // 整预下时从本地文件切片喂流，句柄与剩余字节只
+    // 在 workQueue 上访问
+    private var localHandle: FileHandle?
+    private var localRemaining: Int64 = 0
 
     init(
         registration: MediaProxyRegistration, remoteURL: URL,
@@ -1882,12 +2286,142 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
     func start() {
         workQueue.async { [weak self] in
             guard let self else { return }
-            // 头部即全量时 adopt 内部直接定版收尾、
-            // 不再发上游请求（返回 true）；其余情况
-            // （含待校验的续传）照常走尝试轮次
+            // 整集预下命中直接本地供流（定版收尾，不
+            // 发上游请求）；头部即全量时 adopt 内部定
+            // 版收尾（返回 true）；其余情况（含待校验
+            // 的续传）照常走尝试轮次
+            if self.adoptFullPrefetchIfAvailable() { return }
             if self.adoptWarmHeadIfAvailable() { return }
             self.startRound()
         }
+    }
+
+    /// 整集预下认领（优化轮 2.2.3 线 A）：远端地址命
+    /// 中一份完整预下时，按客户端 Range 从本地文件
+    /// 切片供流——用与上游同形的合成响应走既有
+    /// commit() 定版：状态/Content-Range/总长都按切
+    /// 片真实值填，commit 的 ⑧ 账目校准照常复核（起
+    /// 点由 Content-Range 校准、与本地切片天然一致），
+    /// 字节随后经同一条 outBuffer/pump 通道喂出。
+    /// Range 解析有一丝不确定（多段/越界/损坏）就整
+    /// 段放弃、回退原上游流程。返回 true 表示已定版
+    /// 并开始本地供流，不要再走 startRound
+    private func adoptFullPrefetchIfAvailable() -> Bool {
+        guard let entry = LocalFileServer.shared
+            .fullPrefetchEntry(for: remoteURL) else { return false }
+        let total = entry.totalLength
+        var sliceStart: Int64 = 0
+        var sliceLength = total
+        var status = 200
+        if let rangeHeader, rangeHeader.hasPrefix("bytes=") {
+            let parts = rangeHeader.dropFirst(6).split(
+                separator: "-", omittingEmptySubsequences: false
+            )
+            guard parts.count == 2 else { return false }
+            if parts[0].isEmpty {
+                // 后缀 Range：末尾 N 字节
+                guard let count = Int64(parts[1]), count > 0
+                else { return false }
+                sliceLength = min(count, total)
+                sliceStart = total - sliceLength
+            } else {
+                guard let start = Int64(parts[0]),
+                      start >= 0, start < total else { return false }
+                sliceStart = start
+                if parts[1].isEmpty {
+                    sliceLength = total - start
+                } else if let end = Int64(parts[1]), end >= start {
+                    sliceLength = min(end, total - 1) - start + 1
+                } else {
+                    return false
+                }
+            }
+            status = 206
+        }
+        guard let handle = try? FileHandle(forReadingFrom: entry.fileURL)
+        else { return false }
+        do {
+            try handle.seek(toOffset: UInt64(sliceStart))
+        } catch {
+            try? handle.close()
+            return false
+        }
+        // commit() 的 2xx 成功变体记账要 variantOrder
+        // 已就位（平时由 startRound 填）：本地供流不走
+        // startRound，这里按同口径提前填好
+        variantOrder = Self.variantOrder(for: remoteURL.host ?? "")
+        variantIndex = 0
+        var fields: [String: String] = [
+            "Content-Type": entry.contentType
+                ?? "application/octet-stream",
+            "Content-Length": "\(sliceLength)",
+        ]
+        if status == 206 {
+            fields["Content-Range"] =
+                "bytes \(sliceStart)-\(sliceStart + sliceLength - 1)/\(total)"
+        }
+        guard let response = HTTPURLResponse(
+            url: remoteURL, statusCode: status,
+            httpVersion: "HTTP/1.1", headerFields: fields
+        ) else {
+            try? handle.close()
+            return false
+        }
+        // 账面先对齐切片真实值，commit 的校准复核自然
+        // 无差，不会把本地供流误记成「起点不一致」
+        rangeStart = sliceStart
+        rangeExpectedBytes = status == 206 ? sliceLength : -1
+        localHandle = handle
+        localRemaining = sliceLength
+        commit(response)
+        DiaryStore.shared.add("代理整集预下命中：本地供流")
+        feedLocalFile()
+        return true
+    }
+
+    /// 本地供流喂数：每步最多往 outBuffer 补 256KB，
+    /// 缓冲积压过 1MB 就歇 50ms 等 pump 排空（与上游
+    /// 路径的背压口径一致），防大文件整段读进内存。
+    /// 文件比元数据短（损坏）时按既有截断口径收尾
+    private func feedLocalFile() {
+        guard !finished, !aborted, let handle = localHandle else {
+            return
+        }
+        if localRemaining <= 0 {
+            try? handle.close()
+            localHandle = nil
+            taskDone = true
+            maybeFinish()
+            return
+        }
+        if outBuffer.count > 1 << 20 {
+            workQueue.asyncAfter(deadline: .now() + 0.05) {
+                [weak self] in
+                self?.feedLocalFile()
+            }
+            return
+        }
+        let want = Int(min(Int64(256 * 1024), localRemaining))
+        let chunk: Data?
+        do {
+            chunk = try handle.read(upToCount: want)
+        } catch {
+            chunk = nil
+        }
+        guard let chunk, !chunk.isEmpty else {
+            try? handle.close()
+            localHandle = nil
+            localRemaining = 0
+            noteTruncationIfIncomplete()
+            taskDone = true
+            maybeFinish()
+            return
+        }
+        outBuffer.append(chunk)
+        forwardedBytes += Int64(chunk.count)
+        localRemaining -= Int64(chunk.count)
+        pump()
+        workQueue.async { [weak self] in self?.feedLocalFile() }
     }
 
     /// 预热头部认领：只接「从 0 起的开放式请求」——
@@ -2528,6 +3062,8 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
     private func finish() {
         guard !finished else { return }
         finished = true
+        try? localHandle?.close()
+        localHandle = nil
         connection.cancel()
         onFinished?()
     }
