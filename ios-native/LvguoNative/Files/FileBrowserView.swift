@@ -306,7 +306,7 @@ struct FileBrowserView: View {
                     ref: entry.href
                 )
                 guard let url = URL(string: target.url) else { return nil }
-                return PlaybackRequest(url: url, headers: target.headers, title: entry.name)
+                return PlaybackRequest(url: url, headers: target.headers, title: entry.name, sourceId: source.id)
             } catch {
                 return nil
             }
@@ -375,7 +375,8 @@ struct FileBrowserView: View {
             playSession = makeSession(videos: videos, startIndex: index)
             playRequest = PlaybackRequest(
                 url: url, headers: target.headers,
-                title: entry.name, startPosition: start
+                title: entry.name, startPosition: start,
+                sourceId: source.id
             )
             notice = nil
             showPlayer = true
@@ -469,7 +470,7 @@ struct FileSourceOpenView: View {
         session.displayTitle = source.name
         session.onRefresh = { [source] _ in
             guard let url = URL(string: source.url) else { return nil }
-            return PlaybackRequest(url: url, title: source.name)
+            return PlaybackRequest(url: url, title: source.name, sourceId: source.id)
         }
         session.onProgress = { [fileStore, source] _, position, duration in
             fileStore.saveProgress(
@@ -489,7 +490,8 @@ struct FileSourceOpenView: View {
         }
         playSession = session
         playRequest = PlaybackRequest(
-            url: url, title: source.name, startPosition: start
+            url: url, title: source.name, startPosition: start,
+            sourceId: source.id
         )
         showPlayer = true
     }

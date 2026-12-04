@@ -1229,6 +1229,11 @@ final class LocalFileServer {
     private var root: URL?
     private(set) var port: UInt16 = 0
     private let queue = DispatchQueue(label: "lvguo.localserver")
+    /// 启动串行锁（优化轮 2.2.7）：护住 ensureStarted 的
+    /// 「检查-退役-新建-等待」全过程，防并发调用交错出
+    /// 两个监听互相覆盖。监听状态回调跑在服务队列上、
+    /// 不取这把锁（等待方正持锁轮询，取了只会互等）
+    private let startLock = NSLock()
     /// 媒体代理注册表（修复轮 7）：token → 远端地址/凭据头/来源，
     /// 软件内核经 /proxy/<token> 打开回环地址，实际取流由
     /// MediaProxyFetch 用宿主传输完成（见文件末尾）
@@ -1261,31 +1266,75 @@ final class LocalFileServer {
         return ensureStarted()
     }
 
-    /// 只确保服务在跑（不依赖文件根目录）：媒体代理路由用
+    /// 只确保服务在跑（不依赖文件根目录）：媒体代理路由用。
+    /// 全程持 startLock 串行：检查、退役旧监听、建新监听、
+    /// 等新监听 ready 都在一个临界区里。等待上限仍是
+    /// 1.5 秒，等不到返回 nil（调用方回退直链），旧口径
     private func ensureStarted() -> String? {
+        startLock.lock()
+        defer { startLock.unlock() }
         if let listener, listener.state == .ready, port != 0 {
             return "http://127.0.0.1:\(port)"
         }
+        // 走到这里说明旧监听不在 ready 态（死了或没起来）：
+        // 先退役干净再重建。旧版直接覆盖 listener 且从不清
+        // port：旧监听 .failed 后 port 留着旧值，新监听的
+        // 等待循环一进就退出、把陈旧端口拼进基址返回，
+        // 内核连旧端口 Connection refused（真机坐实）
+        if let stale = listener {
+            stale.stateUpdateHandler = nil
+            stale.newConnectionHandler = nil
+            stale.cancel()
+            listener = nil
+        }
+        port = 0
         do {
             let parameters = NWParameters.tcp
             parameters.requiredInterfaceType = .loopback
             let created = try NWListener(using: parameters)
             created.stateUpdateHandler = { [weak self] state in
-                if case .ready = state {
-                    self?.port = created.port?.rawValue ?? 0
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    // 只认在册监听写的端口：已退役监听的
+                    // 迟到回调不许写脏 port
+                    if self.listener === created {
+                        self.port = created.port?.rawValue ?? 0
+                    }
+                case .failed:
+                    DiaryStore.shared.add(
+                        "媒体代理：监听失败，已失效（下次打开将重建）"
+                    )
+                    if self.listener === created {
+                        self.listener = nil
+                        // port 只描述在册监听，必须随它一起
+                        // 清掉，留着就是下一次的陈旧端口
+                        self.port = 0
+                    }
+                default:
+                    break
                 }
             }
             created.newConnectionHandler = { [weak self] connection in
                 self?.handle(connection)
             }
-            created.start(queue: queue)
             listener = created
-            // 端口在 ready 后才知道，稍等一拍（回环启动很快）
+            created.start(queue: queue)
+            // 等待条件绑在新监听身上：它自己 ready 且 port
+            // 已由它写入才算数，不再看共享 port 的旧值
+            // （回环启动很快，上限仍 1.5 秒）
             let deadline = Date().addingTimeInterval(1.5)
-            while port == 0, Date() < deadline {
+            while Date() < deadline {
+                if created.state == .failed { break }
+                if listener === created,
+                   created.state == .ready, port != 0 { break }
                 Thread.sleep(forTimeInterval: 0.02)
             }
-            return port == 0 ? nil : "http://127.0.0.1:\(port)"
+            guard listener === created, created.state == .ready,
+                  port != 0 else {
+                return nil
+            }
+            return "http://127.0.0.1:\(port)"
         } catch {
             return nil
         }

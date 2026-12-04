@@ -1647,6 +1647,11 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         private var shadowReadyToPlay = false
         private var shadowFirstFrameSeen = false
         private var shadowSettled = false
+        /// 影子状态落记去重（2.2.7 修复 4）：影子层
+        /// 状态回调带「切集影子层：」独立前缀进日
+        /// 记，与主层状态行区分；同名连发只记一次
+        /// （与引擎主层状态去重同口径）
+        private var shadowLastStateName: String?
         /// 已释放影子层的弱引用墓碑：它迟到的
         /// delegate 回调凭此识别并丢弃，不许落进主层
         /// 处理路径（释放时主层可能正在正常播放）
@@ -2282,6 +2287,7 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             shadowReadyToPlay = false
             shadowFirstFrameSeen = false
             shadowSettled = false
+            shadowLastStateName = nil
             if let view = shadow.player.view,
                let container {
                 view.removeFromSuperview()
@@ -2310,6 +2316,7 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             guard let shadow = shadowLayer else { return }
             shadowLayer = nil
             shadowRequest = nil
+            shadowLastStateName = nil
             retiredShadowLayer = shadow
             shadow.player.view?.removeFromSuperview()
             shadow.stop()
@@ -2336,6 +2343,15 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         ) {
             guard let shadow = shadowLayer,
                   layer === shadow else { return }
+            // 影子层状态落记（2.2.7 修复 4）：旧版影
+            // 子回调全程静默，日记里分不清状态/错误
+            // 出自影子还是主层——带独立前缀记一行，
+            // 只落记、不改任何分流逻辑
+            let stateName = state.description
+            if shadowLastStateName != stateName {
+                shadowLastStateName = stateName
+                DiaryStore.shared.add("切集影子层：状态 \(stateName)")
+            }
             switch state {
             case .readyToPlay:
                 shadowReadyToPlay = true
@@ -2375,6 +2391,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 复链，正式播放分毫不受影响
         private func failShadow() {
             guard shadowLayer != nil else { return }
+            // 影子层失败落记（2.2.7 修复 4）：与主层
+            // 失败行区分——这行只代表影子打开失败，
+            // 正式播放不受影响，后续的引擎清账行照旧
+            DiaryStore.shared.add("切集影子层：打开失败，释放影子")
             kernelReleaseShadow()
             engine?.noteShadowSurfaceGone(reason: "预开失败")
         }

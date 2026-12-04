@@ -1562,7 +1562,15 @@ struct PlayerPage: View {
     /// 加载看门狗（修复轮 29）：30 秒到点时若仍在加
     /// 载态（页内取址未回 / 引擎还停在 .loading 的
     /// 变体检查等阶段），记日记并强制落失败页（有
-    /// 重试与返回出口），不再无限转圈等人
+    /// 重试与返回出口），不再无限转圈等人。
+    /// 恢复链让路（2.2.7 修复 1）：引擎恢复链全程
+    /// phase 恒 .loading、链内重开同值赋值不触发
+    /// onChange，本看门狗的 30 秒墙钟永不重置——旧
+    /// 版链启动仅 30 秒、75 秒活跃预算远未用完就被
+    /// 这里抢先落页并顺手取消恢复链（真机坐实）。
+    /// 现在落锤前先判链状态：链仍在预算内活跃就重
+    /// 新武装续等，链自己的结论（成功落定撤狗 / 耗
+    /// 尽自落失败页）优先；取址阶段链未启动，照旧
     private func armLoadingWatchdog() {
         loadingWatchdog?.cancel()
         loadingWatchdog = Task {
@@ -1570,6 +1578,14 @@ struct PlayerPage: View {
             guard !Task.isCancelled else { return }
             guard initialResolving || engine.phase == .loading
             else { return }
+            if !initialResolving,
+               engine.recoveryChainActiveWithinBudget {
+                DiaryStore.shared.add(
+                    "播放页加载看门狗：恢复链进行中，续等"
+                )
+                armLoadingWatchdog()
+                return
+            }
             DiaryStore.shared.add(
                 "播放页加载看门狗触发：卡在「\(engine.loadingMessage)」"
                     + "已 30 秒，强制落失败页"

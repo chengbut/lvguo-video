@@ -389,7 +389,8 @@ struct LibraryShowView: View {
                 guard let url = URL(string: target.url) else { return nil }
                 return PlaybackRequest(
                     url: url, headers: target.headers,
-                    title: "\(show.title) \(label(episode))"
+                    title: "\(show.title) \(label(episode))",
+                    sourceId: source.id
                 )
             } catch {
                 return nil
@@ -461,7 +462,8 @@ struct LibraryShowView: View {
             playSession = session
             playRequest = PlaybackRequest(
                 url: url, headers: target.headers,
-                title: episode.fileName, startPosition: start
+                title: episode.fileName, startPosition: start,
+                sourceId: source.id
             )
             notice = nil
             showPlayer = true

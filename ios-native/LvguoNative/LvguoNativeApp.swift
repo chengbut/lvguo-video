@@ -2,6 +2,8 @@ import SwiftUI
 
 @main
 struct LvguoNativeApp: App {
+    /// 场景阶段（2.2.7 日记上报回前台补检用）
+    @Environment(\.scenePhase) private var scenePhase
     /// 全 App 共享的存储：资源页管理、首页/详情/历史/下载消费同一份
     @StateObject private var moduleStore: ModuleStore
     @StateObject private var fileStore: FileSourceStore
@@ -78,6 +80,15 @@ struct LvguoNativeApp: App {
                 .environmentObject(danmakuPreferencesStore)
                 .environmentObject(coverBlurState)
                 .environmentObject(libraryStore)
+                // 日记上报回前台补检（2.2.7）：回到前台
+                // 时有待发标记立即补发，不等下次冷启动
+                .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase == .active {
+                        Task { @MainActor in
+                            DiaryUploader.shared.noteForegroundActive()
+                        }
+                    }
+                }
         }
     }
 }

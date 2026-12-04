@@ -446,6 +446,19 @@ struct PlaybackSettingsView: View {
     /// 不落设置 JSON 明文）
     @State private var diaryTokenDraft = ""
     @State private var diaryTokenLoaded = false
+    /// 令牌保存失败标记（2.2.7）：写入 Keychain 后回读
+    /// 不一致时置位，字段下方红字提示，不再静默无痕
+    @State private var diaryTokenSaveFailed = false
+    /// 连接状态显示（2.2.7）：从 DiaryUploader 的最近
+    /// 一次检测记录刷新，检测本身在上报器里跑
+    @State private var diaryConnState: DiaryConnectionState?
+    @State private var diaryConnCheckedAt: Date?
+    @State private var diaryConnCurrent = false
+    @State private var diaryConnChecking = false
+    /// 手动上报结果行（2.2.7）：点「立即上报全部日
+    /// 记」后把结果显示在这里，同时上报器写日记行
+    @State private var diaryUploadStatusText: String?
+    @State private var diaryUploadBusy = false
 
     private static let speeds: [Double] = [0.5, 0.75, 1.0, 1.1, 1.25, 1.5, 2.0, 3.0]
     private static let introOptions: [(Int, String)] = [
@@ -536,7 +549,7 @@ struct PlaybackSettingsView: View {
             Toggle(isOn: $settings.diaryUploadEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("日记自动上报")
-                    Text("播放失败后自动把调试日记发到上报仓库，省去手动截图导出")
+                    Text("播放失败后自动把全部调试日记发到上报仓库，也可手动上报，省去手动截图导出")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -559,6 +572,32 @@ struct PlaybackSettingsView: View {
                 Text("令牌只存本机钥匙串，只发日记原文，不带账号与设备信息；留空则不发送。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if diaryTokenSaveFailed {
+                    Text("令牌保存失败，请重新粘贴")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                // 连接状态（2.2.7）：最近一次自检结果+
+                // 时间；令牌/仓库变更后记录即过期，显
+                // 示待重检——用户当场就知道连没连上
+                HStack {
+                    Text("连接状态")
+                    Spacer()
+                    Text(diaryConnStatusText)
+                        .foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button("检测连接") { runDiaryValidation() }
+                        .disabled(diaryConnChecking)
+                    Spacer()
+                    Button("立即上报全部日记") { runDiaryManualUpload() }
+                        .disabled(diaryUploadBusy)
+                }
+                if let diaryUploadStatusText {
+                    Text(diaryUploadStatusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Section("手势与显示") {
                 Toggle("双击快进 / 快退", isOn: $settings.doubleTapSeek)
@@ -613,11 +652,104 @@ struct PlaybackSettingsView: View {
                 diaryTokenDraft = DiaryUploadKeychain.readToken()
                 diaryTokenLoaded = true
             }
+            refreshDiaryConnDisplay()
+            // 进页自动检测（2.2.7）：令牌非空且从未检
+            // 测、或令牌/仓库已变更时自动测一次
+            if diaryShouldAutoValidate {
+                runDiaryValidation()
+            }
         }
+        // 令牌保存后回读校验（2.2.7）：写入结果带回
+        // OSStatus，存完立即回读比对——不一致/写失败
+        // 就红字提示+写日记行，堵住 2.2.6「粘了像存
+        // 了、实际没存进去」的静默坑
         .onChange(of: diaryTokenDraft) { _, newValue in
             if diaryTokenLoaded {
-                DiaryUploadKeychain.writeToken(newValue)
+                let result = DiaryUploadKeychain.writeToken(newValue)
+                let readBack = DiaryUploadKeychain.readToken()
+                let expected = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !result.ok {
+                    if !diaryTokenSaveFailed {
+                        DiaryStore.shared.add("日记自动上报：令牌写入钥匙串失败（OSStatus \(result.status)）")
+                    }
+                    diaryTokenSaveFailed = true
+                } else if readBack != expected {
+                    if !diaryTokenSaveFailed {
+                        DiaryStore.shared.add("日记自动上报：令牌保存后回读不一致")
+                    }
+                    diaryTokenSaveFailed = true
+                } else {
+                    diaryTokenSaveFailed = false
+                }
+                refreshDiaryConnDisplay()
             }
+        }
+        .onChange(of: settings.diaryUploadRepo) { _, _ in
+            refreshDiaryConnDisplay()
+        }
+    }
+
+    // MARK: - 日记上报自检与手动上报（2.2.7）
+
+    private static let diaryTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    private var diaryConnStatusText: String {
+        if diaryConnChecking { return "检测中…" }
+        guard let state = diaryConnState, let at = diaryConnCheckedAt else {
+            return "尚未检测"
+        }
+        if !diaryConnCurrent {
+            return "令牌或仓库已变更，待重新检测"
+        }
+        return "\(state.label) · \(Self.diaryTimeFormatter.string(from: at))"
+    }
+
+    private var diaryShouldAutoValidate: Bool {
+        guard settings.diaryUploadEnabled else { return false }
+        let token = DiaryUploadKeychain.readToken()
+        guard !token.isEmpty else { return false }
+        if DiaryUploader.lastConnectionCheck == nil { return true }
+        return !DiaryUploader.connectionCheckMatches(
+            token: token, repo: settings.diaryUploadRepo
+        )
+    }
+
+    /// 从上报器的持久记录刷新连接状态显示
+    private func refreshDiaryConnDisplay() {
+        if let record = DiaryUploader.lastConnectionCheck {
+            diaryConnState = record.state
+            diaryConnCheckedAt = record.at
+            diaryConnCurrent = DiaryUploader.connectionCheckMatches(
+                token: DiaryUploadKeychain.readToken(),
+                repo: settings.diaryUploadRepo
+            )
+        } else {
+            diaryConnState = nil
+            diaryConnCheckedAt = nil
+            diaryConnCurrent = false
+        }
+    }
+
+    private func runDiaryValidation() {
+        diaryConnChecking = true
+        Task { @MainActor in
+            _ = await DiaryUploader.shared.validateConnection()
+            refreshDiaryConnDisplay()
+            diaryConnChecking = false
+        }
+    }
+
+    private func runDiaryManualUpload() {
+        diaryUploadBusy = true
+        Task { @MainActor in
+            let outcome = await DiaryUploader.shared.manualUpload()
+            diaryUploadStatusText = outcome.label
+            diaryUploadBusy = false
         }
     }
 }

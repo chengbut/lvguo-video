@@ -2644,6 +2644,10 @@ final class PlaybackEngine: ObservableObject {
     private var shadowTakeoverConfirmed = false
     private var shadowTakeoverStartedAt: Date?
     private var shadowMemoryObserver: NSObjectProtocol?
+    /// 影子代次（2.2.7 修复 4）：每次预开与每次清
+    /// 账各推一格，落定截止任务按它守门——影子已
+    /// 换目标 / 接管 / 释放时，旧截止自动作废
+    private var shadowGeneration = 0
 
     private static func episodeShadowKey(
         for request: PlaybackRequest
@@ -2674,6 +2678,8 @@ final class PlaybackEngine: ObservableObject {
         shadowKernel = kernel
         shadowIdentityKey = key
         shadowEpisodeNumber = episodeNumber
+        shadowGeneration += 1
+        let deadlineGeneration = shadowGeneration
         armShadowMemoryWarningRelease()
         switch kernel {
         case .software:
@@ -2688,6 +2694,26 @@ final class PlaybackEngine: ObservableObject {
             control.kernelPrepareShadow(request: routed.request)
         case .avplayer:
             prepareSystemShadow(request: request)
+        }
+        armShadowSettleDeadline(generation: deadlineGeneration)
+    }
+
+    /// 影子落定截止（2.2.7 修复 4）：预开后 15 秒
+    /// 仍未落定的影子按「预开超时」释放——旧版没
+    /// 有截止，一个永不落定（不出首帧也不报失败）
+    /// 的影子会一直挂着解码，直到换目标 / 接管 /
+    /// 退页才被清掉，白占解码与网络。命中时影子
+    /// 必然还停在 .preparing：已落定（.ready）走
+    /// 接管或事件释放、已清账的代次已变，双守门
+    /// 都不误伤
+    private func armShadowSettleDeadline(generation: Int) {
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 15
+        ) { [weak self] in
+            guard let self,
+                  generation == self.shadowGeneration,
+                  self.shadowState == .preparing else { return }
+            self.releaseEpisodeShadow(reason: "预开超时")
         }
     }
 
@@ -2723,8 +2749,10 @@ final class PlaybackEngine: ObservableObject {
     }
 
     /// 影子记账清空（不落日记、不通知表面）：释放与
-    /// 接管消费共用
+    /// 接管消费共用。代次随清账推进（2.2.7 修复
+    /// 4）：未及触发的落定截止就此作废
     private func resetShadowSlot() {
+        shadowGeneration += 1
         shadowState = .none
         shadowIdentityKey = ""
         shadowRoutedRequest = nil
@@ -3721,6 +3749,44 @@ final class PlaybackEngine: ObservableObject {
     /// 命中分类，或探针判定容器不受系统播放器支持
     private var failureIsFormatFatal: Bool {
         chainFormatFatal || probeVerdict?.support == .unsupported
+    }
+
+    /// 回环代理打开失败判定（2.2.7 修复 3）：四条
+    /// 全中才成立——①本次实际打开地址是
+    /// LocalFileServer 的回环代理地址（127.0.0.1
+    /// 的 /proxy/ 路径，只有软件内核会打开它）；
+    /// ②失败原文带打开类特征（can't open input /
+    /// connection refused / could not connect /
+    /// 连接被拒）；③原文不带格式类特征（子串表
+    /// 与 classifySoftwareFailure 的格式口径同一
+    /// 份：读到过字节再报 invalid data 一类的真
+    /// 损坏文件不许混进来）；④探针未判 .unsupported
+    /// （探针定性原样优先）。成立时 handleFailure
+    /// 跳过格式分支、按网络类走正常恢复阶梯
+    private static func isLoopbackOpenFailure(
+        openedURL: URL?, raw: String, probeUnsupported: Bool
+    ) -> Bool {
+        guard !probeUnsupported,
+              let url = openedURL,
+              url.host == "127.0.0.1",
+              url.path.hasPrefix("/proxy/") else { return false }
+        let text = raw.lowercased()
+        let openFeatures = [
+            "can't open input", "cannot open input",
+            "connection refused", "could not connect",
+            "连接被拒",
+        ]
+        let hasOpenFeature = openFeatures.contains { text.contains($0) }
+        guard hasOpenFeature else { return false }
+        let formatFeatures = [
+            "invalid data", "moov atom not found",
+            "decoder not found", "demuxer not found",
+            "could not find codec", "unsupported",
+        ]
+        let hasFormatFeature = formatFeatures.contains {
+            text.contains($0)
+        }
+        return !hasFormatFeature
     }
 
     /// AVPlayerItem 失败时的系统错误原文（含错误日志里的底层原因）
@@ -4832,7 +4898,29 @@ final class PlaybackEngine: ObservableObject {
                 }
             }
         }
-        if formatFatal || failureIsFormatFatal {
+        // 回环打开失败豁免（2.2.7 修复 3）：本次打开
+        // 走本机回环代理、失败又是打开类（连不上、
+        // 打不开）时，本质是代理端口死亡这类瞬时
+        // 传输故障——链内重开会重新注册代理、天然
+        // 换新端口即可恢复，不许被先前误置的
+        // chainFormatFatal 钉进下面「同计划确认 1
+        // 次、不许轮换」的格式死局。豁免口径刻意收
+        // 窄（判定见 isLoopbackOpenFailure：回环打开
+        // + 打开类特征 + 无格式类特征 + 探针未判不
+        // 支持，四条全中才豁免）；真损坏文件与探针
+        // .unsupported 的既有定性原样不动
+        let loopbackOpenFailure = Self.isLoopbackOpenFailure(
+            openedURL: activeKernel == .software
+                ? softwareRequest?.url : nil,
+            raw: raw,
+            probeUnsupported: probeVerdict?.support == .unsupported
+        )
+        if loopbackOpenFailure {
+            DiaryStore.shared.add(
+                "恢复链：回环代理打开失败，按网络故障换路重试（不进格式定性）"
+            )
+        }
+        if !loopbackOpenFailure, formatFatal || failureIsFormatFatal {
             // 确定性失败（媒体损坏/格式不受支持）：同一
             // 计划最多再重取 1 次确认，不进 6 次恢复阶梯。
             // 1.3 build 3 真机实测：同一计划被整体重试
@@ -5177,10 +5265,33 @@ final class PlaybackEngine: ObservableObject {
         }
     }
 
+    /// 恢复链是否仍在预算内活跃（2.2.7 修复 1）：
+    /// 已有恢复尝试在进行（恢复任务退避中，或链内
+    /// 重开已至少试过一次），且链活跃时长未超 75
+    /// 秒总时限——与 handleFailure 的总时限判定同
+    /// 口径（chainActiveElapsed，退后台挂起段扣
+    /// 除）。播放页加载看门狗与 failInitialLoad 据
+    /// 此让路：链还活着时不许页级计时抢先落失败页
+    var recoveryChainActiveWithinBudget: Bool {
+        guard recovering || recoveryAttempts > 0 else { return false }
+        return chainActiveElapsed <= 75
+    }
+
     /// 入口延迟取址失败（修复轮 26）：播放页先进页再
     /// 取址，取不到地址时把失败呈现在失败页（带返回
     /// 出口），不再让入口页原地卡住或只弹一句错
     func failInitialLoad(message: String) {
+        // 双保险（2.2.7 修复 1）：恢复链仍在预算内
+        // 活跃时不落页——页级看门狗落锤前已先判一
+        // 次，这里再拦一道，防任何入口绕过看门狗
+        // 的续等直接把链杀掉。链未启动的取址失败
+        // （本判据为假）照旧落页
+        guard !recoveryChainActiveWithinBudget else {
+            DiaryStore.shared.add(
+                "落失败页请求被拦：恢复链进行中，续等恢复链结论"
+            )
+            return
+        }
         failNow(reason: "open_exception", raw: message)
     }
 

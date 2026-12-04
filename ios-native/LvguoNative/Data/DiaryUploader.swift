@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import UIKit
 
 /// 日记上报令牌的 Keychain 存取（2.2.6 线 3）：App 内此前
 /// 没有 Keychain 存取层（云盘凭据走 FileSources 的 JSON
@@ -31,32 +32,176 @@ enum DiaryUploadKeychain {
         return text
     }
 
-    static func writeToken(_ token: String) {
+    /// 写入结果（2.2.7）：旧实现丢弃 SecItemAdd 的
+    /// OSStatus、写没写进去全程无痕——真机出现过「粘了
+    /// 像存了、实际没存进去、上报器在门口静默退出」。
+    /// 现把成败与状态码带回调用方，由设置页回读校验
+    struct WriteResult {
+        let ok: Bool
+        let status: OSStatus
+    }
+
+    @discardableResult
+    static func writeToken(_ token: String) -> WriteResult {
         SecItemDelete(baseQuery as CFDictionary)
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let data = trimmed.data(using: .utf8) else { return }
+        guard !trimmed.isEmpty else {
+            // 清空即删除：删完就是目标状态，算成功
+            return WriteResult(ok: true, status: errSecSuccess)
+        }
+        guard let data = trimmed.data(using: .utf8) else {
+            return WriteResult(ok: false, status: errSecParam)
+        }
         var attributes = baseQuery
         attributes[kSecValueData as String] = data
-        SecItemAdd(attributes as CFDictionary, nil)
+        let status = SecItemAdd(attributes as CFDictionary, nil)
+        return WriteResult(ok: status == errSecSuccess, status: status)
     }
 }
 
-/// 日记自动上报器（2.2.6 线 3，用户全权授权）：把播放日记
-/// 最近 500 行发到用户私有仓库的 issue，Muse 侧经
-/// GitHub 直接读取——用户不必再截图/导出日记。
+/// 连接检测结果（2.2.7，用户点名要「当场知道连没连
+/// 上」）：设置页「连接状态」行直接显示 label；持久形
+/// 只存枚举与简短原因，绝不存令牌本身
+enum DiaryConnectionState: Equatable {
+    case connected
+    case invalidToken
+    case repoInaccessible
+    case repoFormatInvalid
+    case tokenEmpty
+    case networkFailed(String)
+
+    var label: String {
+        switch self {
+        case .connected: return "已连通"
+        case .invalidToken: return "令牌无效"
+        case .repoInaccessible: return "仓库不存在或无权访问"
+        case .repoFormatInvalid: return "仓库格式不对"
+        case .tokenEmpty: return "令牌为空"
+        case .networkFailed(let reason): return "网络失败（\(reason)）"
+        }
+    }
+
+    /// UserDefaults 持久形（检测记录跨页面/跨启动保留）
+    var storedForm: String {
+        switch self {
+        case .connected: return "connected"
+        case .invalidToken: return "invalidToken"
+        case .repoInaccessible: return "repoInaccessible"
+        case .repoFormatInvalid: return "repoFormatInvalid"
+        case .tokenEmpty: return "tokenEmpty"
+        case .networkFailed(let reason): return "networkFailed|" + reason
+        }
+    }
+
+    static func fromStoredForm(_ raw: String) -> DiaryConnectionState? {
+        switch raw {
+        case "connected": return .connected
+        case "invalidToken": return .invalidToken
+        case "repoInaccessible": return .repoInaccessible
+        case "repoFormatInvalid": return .repoFormatInvalid
+        case "tokenEmpty": return .tokenEmpty
+        default:
+            let prefix = "networkFailed|"
+            if raw.hasPrefix(prefix) {
+                return .networkFailed(String(raw.dropFirst(prefix.count)))
+            }
+            return nil
+        }
+    }
+}
+
+/// 一次上报的结果（2.2.7）：手动上报按钮把 label 显示
+/// 在设置页；自动路径的结果由上报器自己写日记行
+enum DiaryUploadOutcome: Equatable {
+    case sent(lineCount: Int)
+    case failed(reason: String)
+    case skipped(reason: String)
+    case alreadyRunning
+
+    var label: String {
+        switch self {
+        case .sent(let count): return "已上报（\(count) 行）"
+        case .failed(let reason): return "上报失败：\(reason)"
+        case .skipped(let reason): return "未上报：\(reason)"
+        case .alreadyRunning: return "正在上报中，请稍候"
+        }
+    }
+}
+
+/// 后台执行时间租约（2.2.7）：beginBackgroundTask 的到
+/// 期回调与正常结束共用一把锁防重复 end（重复 end 会
+/// 被系统记账异常）。到期 = 后台时间被收回：先留痕再
+/// 结束，待发标记兜底、下次启动/回前台补发
+private final class DiaryBackgroundLease {
+    private let lock = NSLock()
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+    private var ended = false
+
+    func start(named name: String) {
+        let id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            guard let self else { return }
+            DiaryStore.shared.add("日记自动上报：后台时间到期，本轮未完成（待发保留，下次补发）")
+            self.finish()
+        }
+        lock.lock()
+        identifier = id
+        let alreadyEnded = ended
+        lock.unlock()
+        if alreadyEnded, id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+
+    func finish() {
+        lock.lock()
+        if ended {
+            lock.unlock()
+            return
+        }
+        ended = true
+        let target = identifier
+        lock.unlock()
+        if target != .invalid {
+            UIApplication.shared.endBackgroundTask(target)
+        }
+    }
+}
+
+/// 日记上报内部错误（2.2.7）：把 HTTP 状态码带回调用
+/// 方分类——旧实现 postJSON 只抛 badServerResponse，
+/// 401（令牌无效）与断网在日记里长得一模一样，没法查
+private enum DiaryUploadError: Error {
+    case http(status: Int)
+    case transport(reason: String)
+    case badResponse
+}
+
+/// 日记自动上报器（2.2.6 线 3 建，2.2.7 上报线改造）：
+/// 把播放日记全量发到用户私有仓库的 issue，Muse 侧
+/// 经 GitHub 直接读取——用户不必再截图/导出日记。
 ///
-/// 触发与播放侧解耦：所有「落失败页」都会先经 DiaryStore
-/// 写下带标记的日记行，DiaryStore.append 检出标记后回调
-/// 本类装在 DiaryStore.failurePageHook 上的钩子；播放引擎
-/// 与播放页对上报零感知（那两处文件本轮并行线在改，不碰）。
+/// 2.2.7 改造（用户原话：全部日志都传、前后结合、要
+/// 能当场知道连没连上）：
+/// - 内容：当前完整日记（DiaryStore 落盘全量，与日
+///   记页导出同源），不再只截尾段；issue 标题带触发
+///   来源（失败自动 / 启动补发 / 手动上报）
+/// - 触发：失败页防抖 30 秒（保留）、冷启动补发待发
+///   标记（保留）、启动时日记内容较上次成功上报有变
+///   化则自动传一次、回前台有待发标记立即补发、设
+///   置页「立即上报全部日记」按钮手动传
+/// - 自检：validateConnection 用令牌实测仓库与
+///   issues 可达性，结果枚举落设置页「连接状态」行
+/// - 留痕：触发/跳过（逐项写明哪条腿不满足）/发送
+///   成败（带 HTTP 状态码）/Keychain 读写失败全部
+///   写日记行；旧版「静默无痕」是真机排障的盲区
+/// - 抗挂起：防抖等待与上传全程持后台执行时间
 ///
-/// 纪律：开关关或令牌为空 = 完全静默（不发、不置标记）；
-/// 网络走 URLSession 异步，绝不在播放热路径同步执行；
-/// 失败静默置未发送标记、下次启动补发，绝不弹用户可见
-/// 错误；上报内容只有日记原文与版本号，不附账号/设备标识。
-/// 自记的两行日记不含失败页标记、且 DiaryStore 侧显式排
-/// 除「日记自动上报」行，不会自触发递归
+/// 纪律：网络走 URLSession 异步、只在冷路径，绝不
+/// 在播放热路径同步执行；上报内容只有日记原文与版
+/// 本号，不附账号/设备标识；令牌只进 Keychain，绝
+/// 不进日记与上报内容。自记的日记行都带「日记自动
+/// 上报」字样、且 DiaryStore 侧显式排除该字样行，
+/// 不会自触发递归
 @MainActor
 final class DiaryUploader {
     static let shared = DiaryUploader()
@@ -67,16 +212,59 @@ final class DiaryUploader {
     /// 触发计数：上传期间又来了新失败时不清未发送标记，
     /// 上传完再防抖补发一轮（内容取届时最新日记）
     private var triggerCount = 0
+    /// 触发/跳过留痕去重：同一场失败的多行日记会连环
+    /// 回调钩子，相同签名 30/60 秒内只记一行，防刷掉
+    /// 真正的播放日记（环形上限 500 行）
+    private var lastTriggerLogAt = Date.distantPast
+    private var lastSkipSignature = ""
+    private var lastSkipAt = Date.distantPast
 
     private static let pendingKey = "diaryUploadPendingV1"
+    /// 上次成功上报时的日记哈希：启动时比对当前日记，
+    /// 有变化才自动传（没变化不传、不写成功行）
+    private static let lastHashKey = "diaryUploadLastHashV1"
+    /// 连接检测记录（结果/时间/指纹）：指纹 = 令牌与
+    /// 仓库的哈希，设置页据此判断「令牌已变更、待重检」
+    private static let checkStateKey = "diaryUploadCheckStateV1"
+    private static let checkAtKey = "diaryUploadCheckAtV1"
+    private static let checkFingerprintKey = "diaryUploadCheckFingerprintV1"
     /// GitHub issue body 上限 65536 字符：单片 60000 留出
     /// 截断说明与续篇前缀的余量，余量拆评论续发
     private static let chunkLimit = 60_000
 
     private init() {}
 
+    /// 触发来源：写进 issue 标题（titleLabel）与正文
+    /// 首行/日记行（logLabel），三类对外口径与内部
+    /// 细分分开——标题只认失败自动/启动补发/手动上报
+    private enum UploadSource {
+        case failure
+        case launchPending
+        case launchChanged
+        case foreground
+        case manual
+
+        var titleLabel: String {
+            switch self {
+            case .failure: return "失败自动"
+            case .launchPending, .launchChanged, .foreground: return "启动补发"
+            case .manual: return "手动上报"
+            }
+        }
+
+        var logLabel: String {
+            switch self {
+            case .failure: return "失败自动"
+            case .launchPending: return "启动补发（待发标记）"
+            case .launchChanged: return "启动补发（内容有变化）"
+            case .foreground: return "回前台补发"
+            case .manual: return "手动上报"
+            }
+        }
+    }
+
     /// App 启动装配（LvguoNativeApp.init 调用）：装日记钩
-    /// 子 + 有未发送标记时补发（延迟 5 秒，避开启动高峰）
+    /// 子 + 启动检查（延迟 5 秒，避开启动高峰）
     static func bootstrap(settings: SettingsStore) {
         Task { @MainActor in
             shared.install(settings: settings)
@@ -90,44 +278,131 @@ final class DiaryUploader {
                 DiaryUploader.shared.noteFailurePage()
             }
         }
-        guard hasPending, canSend else { return }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
-            await DiaryUploader.shared.performUpload()
+            await DiaryUploader.shared.launchCheck()
+        }
+    }
+
+    /// 启动检查（2.2.7 扩展）：先补发待发标记；没有待
+    /// 发时，若日记内容较上次成功上报有变化且可发送，
+    /// 自动全量传一次（无变化不传、不留痕）
+    private func launchCheck() async {
+        if hasPending {
+            if sendBlockers().isEmpty {
+                DiaryStore.shared.add("日记自动上报：启动补发待发日记")
+            }
+            let lease = beginBackgroundTask(named: "diary-upload-launch")
+            await performUpload(source: .launchPending)
+            lease.finish()
+            return
+        }
+        guard sendBlockers().isEmpty, diaryChangedSinceLastUpload else {
+            return
+        }
+        DiaryStore.shared.add("日记自动上报：启动检测到日记有新内容，自动上报")
+        let lease = beginBackgroundTask(named: "diary-upload-launch")
+        await performUpload(source: .launchChanged)
+        lease.finish()
+    }
+
+    /// 回前台补检（2.2.7，LvguoNativeApp 的 scenePhase
+    /// 回 .active 时调用）：有待发标记立即补发，不等
+    /// 下次冷启动——2.2.6 真机就是栽在「切出去导出日
+    /// 记、防抖被挂起、标记只能等冷启动」
+    func noteForegroundActive() {
+        guard hasPending, !isUploading else { return }
+        Task { @MainActor in
+            if self.sendBlockers().isEmpty {
+                DiaryStore.shared.add("日记自动上报：回前台检测到待发日记，立即补发")
+            }
+            let lease = self.beginBackgroundTask(named: "diary-upload-foreground")
+            await self.performUpload(source: .foreground)
+            lease.finish()
         }
     }
 
     // MARK: - 触发
 
-    /// DiaryStore 检出落失败页行时回调（主线程）：开关与
-    /// 令牌不满足时完全静默；满足则置未发送标记并防抖
-    /// 30 秒——同一场失败的多行日记只发一轮
+    /// DiaryStore 检出落失败页行时回调（主线程）：可发
+    /// 送则置未发送标记并防抖 30 秒——同一场失败的多
+    /// 行日记只发一轮；不可发送记跳过行（哪条腿不满
+    /// 足写明），不再静默
     func noteFailurePage() {
-        guard canSend else { return }
+        let blockers = sendBlockers()
+        guard blockers.isEmpty else {
+            logSkip(blockers: blockers)
+            return
+        }
         triggerCount += 1
         setPending()
+        let now = Date()
+        if now.timeIntervalSince(lastTriggerLogAt) > 30 {
+            lastTriggerLogAt = now
+            DiaryStore.shared.add("日记自动上报：失败页触发，已排队（30 秒后全量上报）")
+        }
         scheduleDebounce()
     }
 
     private func scheduleDebounce() {
         debounceTask?.cancel()
         debounceTask = Task { @MainActor in
+            // 防抖的 30 秒等待连同其后的上传全程持后台
+            // 执行时间：旧版裸 Task.sleep，用户落页后
+            // 一切出 App 就被系统挂起、整轮丢失
+            let lease = DiaryUploader.shared.beginBackgroundTask(named: "diary-upload-debounce")
             try? await Task.sleep(nanoseconds: 30_000_000_000)
-            if Task.isCancelled { return }
-            await DiaryUploader.shared.performUpload()
+            if Task.isCancelled {
+                lease.finish()
+                return
+            }
+            await DiaryUploader.shared.performUpload(source: .failure)
+            lease.finish()
         }
+    }
+
+    /// 手动上报（设置页按钮）：不走防抖、立即全量，
+    /// 结果回给页面显示
+    func manualUpload() async -> DiaryUploadOutcome {
+        let lease = beginBackgroundTask(named: "diary-upload-manual")
+        let outcome = await performUpload(source: .manual)
+        lease.finish()
+        return outcome
     }
 
     // MARK: - 发送条件与未发送标记
 
-    private var canSend: Bool {
-        guard let settings, settings.diaryUploadEnabled else {
-            return false
+    /// 不可发送的原因清单（空 = 可发送）：逐项列出供
+    /// 跳过行与页面文案共用，不再只有一个布尔
+    private func sendBlockers() -> [String] {
+        guard let settings else { return ["设置未就绪"] }
+        var blockers: [String] = []
+        if !settings.diaryUploadEnabled {
+            blockers.append("开关未开")
         }
-        return repoParts != nil && !DiaryUploadKeychain.readToken().isEmpty
+        if DiaryUploadKeychain.readToken().isEmpty {
+            blockers.append("令牌为空")
+        }
+        if repoParts == nil {
+            blockers.append("仓库格式不对")
+        }
+        return blockers
     }
 
-    /// 上报仓库拆 owner/repo：形式不对视为不可发（静默）
+    /// 跳过留痕（去重：同签名 60 秒内只记一行）
+    private func logSkip(blockers: [String]) {
+        let signature = blockers.joined(separator: ",")
+        let now = Date()
+        if signature == lastSkipSignature,
+           now.timeIntervalSince(lastSkipAt) < 60 {
+            return
+        }
+        lastSkipSignature = signature
+        lastSkipAt = now
+        DiaryStore.shared.add("日记自动上报：跳过（\(blockers.joined(separator: "、"))）")
+    }
+
+    /// 上报仓库拆 owner/repo：形式不对视为不可发
     private var repoParts: (owner: String, repo: String)? {
         guard let raw = settings?.diaryUploadRepo else { return nil }
         let parts = raw.trimmingCharacters(in: .whitespaces)
@@ -161,27 +436,79 @@ final class DiaryUploader {
         UserDefaults.standard.set(false, forKey: Self.pendingKey)
     }
 
+    // MARK: - 日记变化检测
+
+    /// FNV-1a 64 位哈希（纯函数、无凭据）：日记变化
+    /// 检测与检测指纹共用，只比对「变没变」，不需
+    /// 密码学强度
+    nonisolated static func fnvHash(_ text: String) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x0000_0100_0000_01b3
+        }
+        return String(hash, radix: 16)
+    }
+
+    private var diaryChangedSinceLastUpload: Bool {
+        guard let stored = UserDefaults.standard.string(forKey: Self.lastHashKey) else {
+            // 从未成功上报过：有内容即视为有变化
+            return true
+        }
+        return stored != Self.fnvHash(DiaryStore.shared.fullText)
+    }
+
+    /// 成功上报后回存哈希：必须在成功行写入日记之后
+    /// 调用——哈希要把上报器自记的那行也算进去，否
+    /// 则下次启动会把「已发送」行误判成新内容再传一轮
+    private func storeLastUploadedHash() {
+        UserDefaults.standard.set(
+            Self.fnvHash(DiaryStore.shared.fullText),
+            forKey: Self.lastHashKey
+        )
+    }
+
+    // MARK: - 后台执行时间
+
+    private func beginBackgroundTask(named name: String) -> DiaryBackgroundLease {
+        let lease = DiaryBackgroundLease()
+        lease.start(named: name)
+        return lease
+    }
+
     // MARK: - 上传
 
-    private func performUpload() async {
-        guard !isUploading, canSend,
-              let parts = repoParts else { return }
+    @discardableResult
+    private func performUpload(source: UploadSource) async -> DiaryUploadOutcome {
+        if isUploading { return .alreadyRunning }
+        let blockers = sendBlockers()
+        guard blockers.isEmpty, let parts = repoParts else {
+            let legs = blockers.isEmpty ? ["仓库格式不对"] : blockers
+            logSkip(blockers: legs)
+            return .skipped(reason: legs.joined(separator: "、"))
+        }
         isUploading = true
         defer { isUploading = false }
         let triggerSnapshot = triggerCount
         let diary = DiaryStore.shared
         let lineCount = diary.entries.count
         let chunks = Self.chunkText(diary.fullText)
-        guard !chunks.isEmpty else { return }
+        guard !chunks.isEmpty else {
+            // 日记为空：没有待发内容，清标记收尾（旧实
+            // 现在此静默 return、未发送标记永不清）
+            clearPending()
+            DiaryStore.shared.add("日记自动上报：日记为空，无内容可上报")
+            return .skipped(reason: "日记为空")
+        }
         let token = DiaryUploadKeychain.readToken()
         do {
-            var firstBody = chunks[0]
+            var firstBody = "触发来源：\(source.logLabel)\n\n" + chunks[0]
             if chunks.count > 1 {
                 firstBody += "\n\n（日记共 \(lineCount) 行，超过单条上限，其余在后续评论）"
             }
             let number = try await createIssue(
                 parts: parts, token: token,
-                title: Self.issueTitle(), body: firstBody
+                title: Self.issueTitle(source: source), body: firstBody
             )
             for index in chunks.indices.dropFirst() {
                 let body = "（续 \(index)/\(chunks.count - 1)）\n" + chunks[index]
@@ -190,28 +517,56 @@ final class DiaryUploader {
                     number: number, body: body
                 )
             }
+            DiaryStore.shared.add("日记自动上报：已发送（\(lineCount) 行）")
             if triggerCount == triggerSnapshot {
                 clearPending()
-            }
-            DiaryStore.shared.add("日记自动上报：已发送（\(lineCount) 行）")
-            if triggerCount != triggerSnapshot {
+                storeLastUploadedHash()
+            } else {
                 // 上传期间又有新失败：标记保留，再防抖一轮
                 scheduleDebounce()
             }
+            return .sent(lineCount: lineCount)
         } catch {
             setPending()
-            DiaryStore.shared.add("日记自动上报失败（静默，下次启动重试）")
+            if let urlError = error as? URLError, urlError.code == .cancelled {
+                // 被新一轮触发取消接管：不算失败，不留
+                // 失败行，新防抖轮会把最新日记发出去
+                return .skipped(reason: "被新的触发接管")
+            }
+            let reason = Self.failureReason(for: error)
+            DiaryStore.shared.add("日记自动上报：发送失败（\(reason)），已置待发，下次补发")
+            return .failed(reason: reason)
         }
     }
 
-    private static func issueTitle() -> String {
+    /// 失败原因口径：HTTP 状态码 + 一句人话，401 与
+    /// 断网从此可分（旧版只记「静默，下次启动重试」）
+    private static func failureReason(for error: Error) -> String {
+        guard let uploadError = error as? DiaryUploadError else {
+            return "未知错误"
+        }
+        switch uploadError {
+        case .http(let status):
+            switch status {
+            case 401: return "HTTP 401，令牌无效"
+            case 403, 404: return "HTTP \(status)，仓库不存在或无权访问"
+            default: return "HTTP \(status)"
+            }
+        case .transport(let reason):
+            return reason
+        case .badResponse:
+            return "服务器响应异常"
+        }
+    }
+
+    private static func issueTitle(source: UploadSource) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
-        return "播放日记 \(formatter.string(from: Date())) · 绿果 \(version)(\(build))"
+        return "播放日记 \(formatter.string(from: Date())) · 绿果 \(version)(\(build)) · \(source.titleLabel)"
     }
 
     /// 按行切分正文为 ≤chunkLimit 的片（单行超限时硬切），
@@ -250,6 +605,105 @@ final class DiaryUploader {
         return chunks
     }
 
+    // MARK: - 连接检测
+
+    /// 最近一次连接检测记录（持久在 UserDefaults）：
+    /// 设置页进页时读它显示，不必每次进页都实测
+    nonisolated static var lastConnectionCheck: (state: DiaryConnectionState, at: Date)? {
+        let defaults = UserDefaults.standard
+        guard let raw = defaults.string(forKey: checkStateKey),
+              let state = DiaryConnectionState.fromStoredForm(raw) else {
+            return nil
+        }
+        let at = Date(timeIntervalSince1970: defaults.double(forKey: checkAtKey))
+        return (state, at)
+    }
+
+    /// 检测记录是否还对应当前令牌+仓库：指纹只存哈
+    /// 希，令牌或仓库任一变更即视为待重检
+    nonisolated static func connectionCheckMatches(token: String, repo: String) -> Bool {
+        guard let stored = UserDefaults.standard.string(forKey: checkFingerprintKey) else {
+            return false
+        }
+        return stored == fingerprint(token: token, repo: repo)
+    }
+
+    nonisolated static func fingerprint(token: String, repo: String) -> String {
+        fnvHash(token + "\n" + repo.trimmingCharacters(in: .whitespaces))
+    }
+
+    /// 连接自检（2.2.7，用户点名）：用当前令牌实测
+    /// 仓库可达 + issues 可达，结果落持久记录并写
+    /// 日记行。令牌只进请求头，绝不进日志/记录
+    func validateConnection() async -> DiaryConnectionState {
+        let state = await performValidation()
+        let defaults = UserDefaults.standard
+        defaults.set(state.storedForm, forKey: Self.checkStateKey)
+        defaults.set(Date().timeIntervalSince1970, forKey: Self.checkAtKey)
+        defaults.set(
+            Self.fingerprint(
+                token: DiaryUploadKeychain.readToken(),
+                repo: settings?.diaryUploadRepo ?? ""
+            ),
+            forKey: Self.checkFingerprintKey
+        )
+        DiaryStore.shared.add("日记自动上报：连接检测——\(state.label)")
+        return state
+    }
+
+    private func performValidation() async -> DiaryConnectionState {
+        let token = DiaryUploadKeychain.readToken()
+        if token.isEmpty { return .tokenEmpty }
+        guard let parts = repoParts else { return .repoFormatInvalid }
+        do {
+            let repoURL = URL(
+                string: "https://api.github.com/repos/\(parts.owner)/\(parts.repo)"
+            )!
+            let repoStatus = try await getStatusCode(url: repoURL, token: token)
+            if let state = Self.state(forHTTPStatus: repoStatus) {
+                return state
+            }
+            let issuesURL = URL(
+                string: "https://api.github.com/repos/\(parts.owner)/\(parts.repo)/issues?per_page=1"
+            )!
+            let issuesStatus = try await getStatusCode(url: issuesURL, token: token)
+            if let state = Self.state(forHTTPStatus: issuesStatus) {
+                return state
+            }
+            return .connected
+        } catch {
+            if let uploadError = error as? DiaryUploadError,
+               case .transport(let reason) = uploadError {
+                return .networkFailed(reason)
+            }
+            return .networkFailed("网络错误")
+        }
+    }
+
+    /// HTTP 状态到检测结论的映射：2xx 返回 nil 表示
+    /// 「这一关过了，继续下一关」
+    private static func state(forHTTPStatus status: Int) -> DiaryConnectionState? {
+        switch status {
+        case 200..<300: return nil
+        case 401: return .invalidToken
+        case 403, 404: return .repoInaccessible
+        default: return .networkFailed("HTTP \(status)")
+        }
+    }
+
+    /// 网络错误的人话口径（上报失败行与连接检测共用）
+    private static func networkReason(for error: Error) -> String {
+        guard let urlError = error as? URLError else { return "网络错误" }
+        switch urlError.code {
+        case .notConnectedToInternet: return "网络错误（无网络连接）"
+        case .timedOut: return "网络错误（请求超时）"
+        case .networkConnectionLost: return "网络错误（连接中断）"
+        case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+            return "网络错误（无法连接服务器）"
+        default: return "网络错误"
+        }
+    }
+
     // MARK: - GitHub API
 
     private func createIssue(
@@ -264,7 +718,7 @@ final class DiaryUploader {
             payload: ["title": title, "body": body]
         )
         guard let number = object["number"] as? Int else {
-            throw URLError(.badServerResponse)
+            throw DiaryUploadError.badResponse
         }
         return number
     }
@@ -295,13 +749,50 @@ final class DiaryUploader {
         request.setValue(
             "application/json", forHTTPHeaderField: "Content-Type"
         )
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode) else {
-            throw URLError(.badServerResponse)
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            throw DiaryUploadError.badResponse
         }
-        let object = try JSONSerialization.jsonObject(with: data)
+        request.httpBody = bodyData
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError {
+            // 任务被取消（新一轮触发接管）要原样上抛，
+            // 不能包成网络错误误记失败行
+            if error.code == .cancelled { throw error }
+            throw DiaryUploadError.transport(reason: Self.networkReason(for: error))
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw DiaryUploadError.badResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw DiaryUploadError.http(status: http.statusCode)
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: data) else {
+            throw DiaryUploadError.badResponse
+        }
         return object as? [String: Any] ?? [:]
+    }
+
+    private func getStatusCode(url: URL, token: String) async throws -> Int {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue(
+            "Bearer \(token)", forHTTPHeaderField: "Authorization"
+        )
+        request.setValue(
+            "application/vnd.github+json", forHTTPHeaderField: "Accept"
+        )
+        let response: URLResponse
+        do {
+            (_, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError {
+            throw DiaryUploadError.transport(reason: Self.networkReason(for: error))
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw DiaryUploadError.badResponse
+        }
+        return http.statusCode
     }
 }
