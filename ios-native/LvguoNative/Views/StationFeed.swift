@@ -2013,6 +2013,14 @@ private struct FeedCellView: View {
         shadowWaitTask?.cancel()
         shadowWaitTask = nil
         engine.pause()
+        // 装载作废（2.2.9）：释放只是 pause + 摘身
+        // 份，引擎的装载仍是其当前代次、phase 停在
+        // .loading——首帧看门狗不会自己停，8 秒后开
+        // 火走恢复链重装同一计划、再武装新看门狗，
+        // 8 秒一轮自持（2.2.8 真机三连）。在此把装
+        // 载正式作废（看门狗/恢复链随释放终止），下
+        // 次激活整段重来时 load() 自会复位作废标记
+        engine.retireCurrentLoad(reason: "推荐流影子释放：\(reason)")
         started = false
         session = nil
         DiaryStore.shared.add(

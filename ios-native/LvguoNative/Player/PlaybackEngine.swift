@@ -2051,6 +2051,15 @@ final class PlaybackEngine: ObservableObject {
     /// 经回环代理取流且代理还在进字节时，每到点延长
     /// 一轮 8 秒，最多 3 次；每次打开由 arm 归零
     private var firstFrameWatchdogExtensions = 0
+    /// 当前装载已被外部释放（2.2.9）：推荐流影子/
+    /// 预热装载被释放时，终止既不走 load()（代次不
+    /// 变）也不走 shutdown()（引擎还要复用），旧版
+    /// 只 pause——phase 停在 .loading、代次仍是当前
+    /// 代次，看门狗与恢复链的一切既有守卫都拦不住，
+    /// 8 秒一轮自持重装（2.2.8 真机三连）。只能靠这
+    /// 个显式标记作废：load() 复位，
+    /// retireCurrentLoad 置位
+    private var loadRetired = false
 
     // 起播阶段计时（2.2.2 线 C）：每次 load 重置，
     // 落 ready 时汇总一行；取不到的阶段记 -。取址
@@ -2272,6 +2281,33 @@ final class PlaybackEngine: ObservableObject {
         DiaryStore.shared.add("播放引擎已关停（退出播放页）")
     }
 
+    /// 装载被外部释放（2.2.9）：推荐流影子释放等路
+    /// 径丢弃当前装载时调用——这类终止既不走 load()
+    /// （代次不变）也不走 shutdown()（引擎还要复
+    /// 用），只 pause 的话首帧看门狗仍按原代次在 8
+    /// 秒开火、恢复链「无剩余变体→重装同一计划」又
+    /// 给同一引擎装上新看门狗，形成 8 秒一轮的自持
+    /// 循环（2.2.8 真机三连，每轮真发网络请求、随
+    /// 时可能与用户真实播放相撞）。作废面：置释放
+    /// 标记（看门狗每拍自检、handleFailure 入口与
+    /// 恢复链重装前都认它）+ 当场取消看门狗/恢复/
+    /// 重试任务并复位恢复中标记。已释放时重复调用
+    /// 直接返回，不重复记账；下一次 load() 复位标记
+    func retireCurrentLoad(reason: String) {
+        guard !loadRetired else { return }
+        loadRetired = true
+        firstFrameWatchdogTask?.cancel()
+        firstFrameWatchdogTask = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        retryTask?.cancel()
+        retryTask = nil
+        recovering = false
+        DiaryStore.shared.add(
+            "装载已随释放作废（\(reason)）：看门狗与恢复链终止"
+        )
+    }
+
     /// 最近一次音频会话激活记录（修复轮 23 取证）：
     /// 软件内核小窗的启动请求日志引用它，回答「本
     /// App 何时调过 setActive(true)、成没成」——
@@ -2386,6 +2422,9 @@ final class PlaybackEngine: ObservableObject {
         stageFirstFrameAt = nil
         startupTimingLogged = false
         firstFrameEvidenceSeen = false
+        // 装载作废标记随新装载复位（2.2.9）：上一
+        // 装载被外部释放不许毒到本次装载
+        loadRetired = false
         failureText = ""
         if !inRecoveryChain {
             // 新的一次用户播放：格式失败计数、定性与
@@ -4726,6 +4765,11 @@ final class PlaybackEngine: ObservableObject {
     /// 增长（流活着、只是慢）走延长；缓冲恒零 +
     /// 字节狂涨才走早退。直连/本地/播放列表（无代
     /// 理 token）无此信号，维持 8 秒原判
+    /// 装载生命期绑定（2.2.9）：装载被外部释放
+    /// （retireCurrentLoad）时本任务被当场取消，漏
+    /// 网时每拍先查释放标记作废；软件内核每拍顺带
+    /// 以 kernelHasRenderedFrame 对齐首帧证据（详
+    /// 见循环内注释）
     private func armFirstFrameWatchdog(generation: Int) {
         firstFrameWatchdogTask?.cancel()
         firstFrameEvidenceSeen = false
@@ -4738,12 +4782,39 @@ final class PlaybackEngine: ObservableObject {
             var stormSampleWaited: TimeInterval = 0
             while true {
                 try? await Task.sleep(nanoseconds: 400_000_000)
-                guard let self, !Task.isCancelled,
+                guard let self else { return }
+                // 装载已随释放作废（2.2.9）：释放路径
+                // 已当场取消本任务，这里是漏网兜底兼
+                // 验证落点——标记在则落一行收手，绝不
+                // 进 handleFailure 给已丢弃的装载续命。
+                // 每拍只多一次布尔读，不构造字符串
+                if self.loadRetired {
+                    DiaryStore.shared.add("首帧看门狗随装载释放作废")
+                    return
+                }
+                guard !Task.isCancelled,
                       generation == self.loadGeneration,
                       !self.firstFrameEvidenceSeen else { return }
                 guard self.phase == .loading
                         || (self.activeKernel == .software
                             && self.phase == .ready) else { return }
+                // 首帧证据对齐（2.2.9）：软件内核的证
+                // 据置位只挂在 KSPlayer 状态委托回调
+                // 里（SoftwarePlayerView 状态回调内查
+                // kernelHasRenderedFrame 后转发）——已
+                // 暂停/脱离窗口的装载帧真渲染了也可能
+                // 再无状态跃迁把证据送达（2.2.8 真机：
+                // 采样层帧在流、看门狗证据恒假、满 8
+                // 秒误开火）。与推荐流影子证据同一口
+                // 径（kernelHasRenderedFrame 查
+                // pixelBuffer 有无，O(1)），每拍顺带核
+                // 对一次：帧已渲染即按证据到达处理
+                if self.activeKernel == .software,
+                   self.softwareControl?.kernelHasRenderedFrame()
+                    == true {
+                    self.noteFirstFrameEvidence()
+                    return
+                }
                 waited += 0.4
                 // 解码风暴早退判定（见函数头注）：仅软
                 // 件内核 + 回环代理 + 缓冲恒零时成立
@@ -5017,6 +5088,18 @@ final class PlaybackEngine: ObservableObject {
         if let generation, generation != loadGeneration {
             DiaryStore.shared.add(
                 "恢复链：过期代次（\(generation)，当前 \(loadGeneration)）的失败已忽略"
+            )
+            return
+        }
+        // 装载已随释放作废（2.2.9）：已释放装载的迟
+        // 到失败（看门狗漏网/内核回调/周期卡死判定）
+        // 不许再进恢复链——链的「无剩余变体→重装同
+        // 一计划」会给已丢弃的引擎重新装载并武装新
+        // 看门狗，链就此自持。整链在此静默终止；正
+        // 常装载从不置此标记，当前代次失败语义不变
+        if loadRetired {
+            DiaryStore.shared.add(
+                "恢复链：装载已随释放作废，失败不再处理"
             )
             return
         }
@@ -5376,6 +5459,18 @@ final class PlaybackEngine: ObservableObject {
             }
             guard generation == self.loadGeneration else { return }
             self.recovering = false
+            // 装载已随释放作废（2.2.9）：退避/取址期
+            // 间装载被释放时（retire 已取消本任务，但
+            // 已在 await 取址的任务取消不保证拦得住），
+            // 拿到新计划也不许重装——重装会给已丢弃
+            // 的引擎武装新看门狗，链就此自持。整链
+            // 静默终止
+            if self.loadRetired {
+                DiaryStore.shared.add(
+                    "恢复链：装载已随释放作废，放弃重装"
+                )
+                return
+            }
             if var fresh {
                 if keepPosition > 1 {
                     fresh.startPosition = keepPosition
