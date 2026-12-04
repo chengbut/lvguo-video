@@ -120,6 +120,11 @@ final class SettingsStore: ObservableObject {
     @Published var showClock: Bool { didSet { save() } }
     @Published var showNetworkSpeed: Bool { didSet { save() } }
     @Published var autoPictureInPicture: Bool { didSet { save() } }
+    /// 后台播放总开关（2.2.4，用户《后台播放标准》定）：
+    /// 默认开。开 = 退到后台/锁屏继续播、灵动岛跟随、
+    /// 自动小窗可生效；关 = 退后台即暂停、回来保持暂停。
+    /// 播放页与灵动岛侧消费此开关，本处只存偏好
+    @Published var backgroundPlaybackEnabled: Bool { didSet { save() } }
     @Published var boostSpeed: Double { didSet { save() } }
     /// 长按倍速开关（修复轮 20）：默认开；关掉后播放页
     /// 长按不再触发临时倍速（手势层以此开关守门，
@@ -208,6 +213,10 @@ final class SettingsStore: ObservableObject {
             autoPictureInPicture = true
             autoPipDefaultV2Applied = true
         }
+        // 后台播放总开关（2.2.4）：键缺失默认开，与
+        // autoAdvance 等默认开偏好同一读法
+        backgroundPlaybackEnabled = dict["backgroundPlaybackEnabled"] == nil
+            ? true : JSON.dictBool(dict["backgroundPlaybackEnabled"])
         let storedBoost = (dict["boostSpeed"] as? NSNumber)?.doubleValue ?? 2.0
         boostSpeed = storedBoost > 0 ? storedBoost : 2.0
         longPressBoostEnabled = dict["longPressBoostEnabled"] == nil
@@ -254,6 +263,7 @@ final class SettingsStore: ObservableObject {
             "showClock": showClock,
             "showNetworkSpeed": showNetworkSpeed,
             "autoPictureInPicture": autoPictureInPicture,
+            "backgroundPlaybackEnabled": backgroundPlaybackEnabled,
             "autoPipDefaultV2Applied": autoPipDefaultV2Applied,
             "boostSpeed": boostSpeed,
             "longPressBoostEnabled": longPressBoostEnabled,

@@ -1609,6 +1609,18 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 「内核自身触发的 paused」（build 6 真机出现
         /// 状态自行变 paused 而触发者不明）
         private var appCommandedPause = false
+        /// 内核自暂停自愈（2.2.4 线 A）：非 App 指令的
+        /// paused 且引擎意图在播时回发播放（系统内核有
+        /// KVO 自愈、软件内核原先缺这一条，退后台几秒
+        /// 回来就永久暂停）。防自旋：以自愈时的位置为
+        /// 锚，进度越过锚点 0.25 秒或首帧到达才算自愈
+        /// 生效、计数清零；连续 3 次无推进就停手，交
+        /// 引擎既有卡顿看门狗/失败路径，不在此另造失败
+        private var selfPauseHealCount = 0
+        private var selfPauseHealAnchor: Double?
+        private var selfPauseHealGaveUp = false
+        /// 最近一次进度回调的位置（自愈锚点取此值）
+        private var lastProgressTime: Double = 0
         /// 软件内核小窗桥（修复轮 11 建桥，轮 13 改为
         /// 桥自建控制器，见 SoftwarePiPBridge 类头注释）
         private weak var pipBridge: SoftwarePiPBridge?
@@ -1692,6 +1704,8 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             finished = false
             firstFrameReported = false
             trackInfoReported = false
+            resetSelfPauseHeal()
+            lastProgressTime = 0
             // 小窗自有采样层帧旁路（修复轮 22）：不再
             // 借内核 displayLayer（其入队时间线被内核
             // 写死成零 PTS + DisplayImmediately，见
@@ -1795,6 +1809,8 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 finished = false
                 firstFrameReported = false
                 trackInfoReported = false
+                resetSelfPauseHeal()
+                lastProgressTime = 0
                 pendingErrorWork?.cancel()
                 layer.set(
                     url: url,
@@ -1934,6 +1950,15 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 engine?.noteSoftwareState(
                     "paused（\(byApp ? "App 指令" : "内核自身触发")）"
                 )
+                // isPlaying 如实回写（2.2.4 线 A）：进度
+                // 回调随暂停停发，不在这里回写就会陈旧
+                // 停在 true，把播放页的补续播判据堵死
+                engine?.noteSoftwarePaused()
+                // 内核自暂停自愈：App 指令暂停绝不顶掉，
+                // 只处理内核自身触发且意图在播的暂停
+                if !byApp {
+                    healSelfPauseIfNeeded()
+                }
             case .playedToTheEnd:
                 engine?.noteSoftwareEnded()
             case .error:
@@ -1958,11 +1983,20 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 buffered: layer.player.playableTime,
                 playing: layer.player.isPlaying
             )
+            lastProgressTime = currentTime
+            // 自愈生效判定（2.2.4 线 A）：进度越过自愈锚
+            // 点 0.25 秒说明播放真推进了，计数清零
+            if let anchor = selfPauseHealAnchor,
+               currentTime > anchor + 0.25 {
+                resetSelfPauseHeal()
+            }
             // 首帧证据：MetalPlayView 拿到并处理了解码
             // 帧后 pixelBuffer 才非空；位置推进是墙钟
             // 推算、与渲染无关，不能单独作数
             if !firstFrameReported, kernelHasRenderedFrame() {
                 firstFrameReported = true
+                // 首帧到达同样算自愈生效（2.2.4 线 A）
+                resetSelfPauseHeal()
                 engine?.noteSoftwareFirstFrame()
             }
         }
@@ -2042,6 +2076,36 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 "软件内核流信息：\(parts.joined(separator: " · "))"
                     + " · 总长 \(Int(player.duration)) 秒"
             )
+        }
+
+        /// 内核自暂停自愈（2.2.4 线 A）：走既有内核播放
+        /// 命令通道 kernelPlay() 回发播放；意图以引擎
+        /// isPaused（=!intentToPlay）为准，用户手点暂停
+        /// 等 App 指令暂停在调用处已按 appCommandedPause
+        /// 排除，这里再以意图兜底一道
+        private func healSelfPauseIfNeeded() {
+            guard let engine, !engine.isPaused else { return }
+            if selfPauseHealCount >= 3 {
+                if !selfPauseHealGaveUp {
+                    selfPauseHealGaveUp = true
+                    DiaryStore.shared.add(
+                        "软件内核自暂停：自愈 3 次无进度推进，停止自愈"
+                    )
+                }
+                return
+            }
+            selfPauseHealCount += 1
+            selfPauseHealAnchor = lastProgressTime
+            DiaryStore.shared.add("软件内核自暂停：按播放意图自动续播")
+            kernelPlay()
+        }
+
+        /// 自愈计数清零：进度越过锚点、首帧到达、换内容
+        /// 三处调用（与 firstFrameReported 同重置口径）
+        private func resetSelfPauseHeal() {
+            selfPauseHealCount = 0
+            selfPauseHealAnchor = nil
+            selfPauseHealGaveUp = false
         }
 
         // MARK: SoftwareKernelControlling

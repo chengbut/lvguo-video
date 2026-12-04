@@ -1242,9 +1242,12 @@ struct PlayerPage: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            // 新一轮场景变化先撤上一轮挂起的延迟复查
-            // （2.2.2 线 A），防多次进出前台叠加补查
-            deferredResumeCheck?.cancel()
+            // 延迟复查的取消口径（2.2.4 线 B 收窄）：
+            // 不再每次场景变化无条件取消——只在页面
+            // 消失（onDisappear）或被更新一次前台事件
+            // 排的新复查取代时取消（排程函数内部先撤
+            // 旧的）；退后台时还挂着的复查到点会因
+            // scenePhase 守卫自行落空，不必在此先撤
             // 切后台自动小窗（修复轮 12）：主链路是两个
             // 桥上按设置同步的 canStartPictureInPicture
             // AutomaticallyFromInline（系统在转场中启动，
@@ -1259,7 +1262,16 @@ struct PlayerPage: View {
             // SoftwarePiPBridge 类头注释），作门槛等于
             // 永远不试；改走桥的静默启动（manual=false，
             // 失败只记日记、不弹 toast）
+            // 后台播放总开关（2.2.4 线 B）：关时退后
+            // 台直接带意图暂停并跳过下方小窗兜底，回
+            // 来保持暂停；开时走既有兜底逻辑分毫不动
             if phase == .background,
+               !settings.backgroundPlaybackEnabled {
+                DiaryStore.shared.add("后台播放已关：退后台暂停")
+                engine.pause()
+            }
+            if phase == .background,
+               settings.backgroundPlaybackEnabled,
                settings.autoPictureInPicture,
                !engine.isPaused {
                 if engine.activeKernel == .software {
@@ -1612,8 +1624,10 @@ struct PlayerPage: View {
     /// 延迟复查排程（2.2.2 线 A）：回前台时小窗还没
     /// 落定就先挂一个 0.8 秒后的补查——到点时两个
     /// 小窗都已落定且页面仍在前台才执行轻量续播；
-    /// 新一轮 scenePhase 变化/页面消失会取消（见
-    /// onChange(scenePhase) 与 onDisappear），防叠加
+    /// 取消口径（2.2.4 线 B 收窄）：只在页面消失或
+    /// 被更新一次前台事件排的新复查取代时取消（本
+    /// 函数开头先撤旧的），scenePhase 变化本身不再
+    /// 无条件取消，防竞态下复查被误撤
     private func scheduleDeferredResumeCheck() {
         deferredResumeCheck?.cancel()
         deferredResumeCheck = Task {
@@ -1669,6 +1683,13 @@ struct PlayerPage: View {
         } else if engine.phase == .loading || initialResolving {
             armLoadingWatchdog()
         }
+        // 无条件延迟复查（2.2.4 线 B）：普通路径也排
+        // 一次——瞬时检查只有一次机会，若内核暂停落
+        // 地晚于检查（挂起期间排队的主队列回调常如
+        // 此），旧版之后再无触发点、永久暂停；0.8 秒
+        // 后的复查与瞬时检查共用判据，小窗进行中时
+        // 其守卫（两桥须 inactive）会自行落空不误伤
+        scheduleDeferredResumeCheck()
     }
 
     /// 弹幕加载：会话带弹幕数据源（模块声明能力）才取；

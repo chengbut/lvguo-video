@@ -509,13 +509,28 @@ struct PlaybackSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            // 后台播放总开关（2.2.4，用户《后台播放标准》）：
+            // 默认开；关 = 退后台即暂停。自动小窗从下方
+            // 「手势与显示」组归位到此行下方——它只在
+            // 后台播放开时生效，本就是这一对（同一绑定
+            // $settings.autoPictureInPicture，存储不变）
+            Toggle(isOn: $settings.backgroundPlaybackEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("后台播放")
+                    Text("切到其他应用或锁屏时继续播放，关闭后退到后台即暂停")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Toggle("自动画中画", isOn: $settings.autoPictureInPicture)
             Section("手势与显示") {
                 Toggle("双击快进 / 快退", isOn: $settings.doubleTapSeek)
                 Toggle("滑动调节亮度 / 音量", isOn: $settings.swipeLevels)
                 Toggle("滑动切换集数", isOn: $settings.swipeEpisodes)
                 Toggle("显示时钟", isOn: $settings.showClock)
                 Toggle("显示网速", isOn: $settings.showNetworkSpeed)
-                Toggle("自动画中画", isOn: $settings.autoPictureInPicture)
+                // 「自动画中画」开关已归位到上方「后台播放」
+                // 行下方（2.2.4），此处不再重复摆
                 // 长按倍速开关（修复轮 20）：默认开；关掉后
                 // 播放页长按不再触发临时倍速，倍率选择随之禁用
                 Toggle("长按倍速", isOn: $settings.longPressBoostEnabled)

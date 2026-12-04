@@ -3661,6 +3661,16 @@ final class PlaybackEngine: ObservableObject {
         isStalled = buffering && intentToPlay
     }
 
+    /// 软件内核落 paused（coordinator 状态回调转发）：
+    /// 进度回调随暂停停发，isPlaying 不在此如实回写
+    /// 就会陈旧停在 true，把播放页回前台补续播的
+    /// 判据（!isPlaying）堵死（2.2.4 线 A；系统内核
+    /// 侧由 KVO 直接写 isPlaying，无此问题）
+    func noteSoftwarePaused() {
+        guard activeKernel == .software else { return }
+        isPlaying = false
+    }
+
     /// 软件内核画面自然尺寸（修复轮 11）：coordinator
     /// 在 readyToPlay 时发布，供播放页算弹幕锚定矩形；
     /// 换内容时由 startSoftwareKernel 的状态重置归零
@@ -4681,11 +4691,24 @@ final class PlaybackEngine: ObservableObject {
             switch type {
             case .began:
                 self.wasPlayingBeforeInterruption = self.intentToPlay
+                DiaryStore.shared.add(
+                    "音频中断开始（中断前\(self.intentToPlay ? "在播" : "未在播")）"
+                )
             case .ended:
                 let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                 let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
                 if self.wasPlayingBeforeInterruption, options.contains(.shouldResume) {
+                    DiaryStore.shared.add("音频中断结束：系统建议续播，恢复播放")
                     self.play()
+                } else if self.wasPlayingBeforeInterruption, self.intentToPlay {
+                    // 无 shouldResume 也按意图续播（2.2.4
+                    // 线 A）：系统不给建议不等于用户想停，
+                    // 中断前在播、意图仍在就接着播——原先
+                    // 此路静默不播且无日记，是排查盲区
+                    DiaryStore.shared.add("音频中断结束：按播放意图续播")
+                    self.play()
+                } else {
+                    DiaryStore.shared.add("音频中断结束：不续播")
                 }
             @unknown default:
                 break
