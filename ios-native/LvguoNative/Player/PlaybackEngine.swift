@@ -1953,6 +1953,48 @@ final class PlaybackEngine: ObservableObject {
     /// 总时限的起算点，只在用户发起的新播放时重置，
     /// 恢复链内的重开不重置
     private var chainStartedAt = Date()
+    /// 恢复链变体排除集（2.2.5 线 A）：本链内已在出
+    /// 首帧前失败过的变体地址。旧版恢复链重取址后
+    /// 按同一选流规则确定性重选画质最高变体，坏节
+    /// 点原样重演、其余变体（含异主机）从未被试；
+    /// 链内重取址的选流跳过排除集（见
+    /// applyRecoveryVariantRotation）。与 chainStartedAt
+    /// 同生命周期，链重置时清空
+    private var chainExcludedVariantURLs: Set<String> = []
+    /// 恢复链挂起累计（2.2.5 线 A）：75 秒总时限改
+    /// 按前台活跃时长计——退后台期间恢复链的看门
+    /// 狗/退避任务被系统冻结、醒来才补跑，墙钟口径
+    /// 下离开几分钟回来必在判定点瞬间判死（真机日
+    /// 记查实）。挂起段由 PlayerView 的 scenePhase
+    /// 接线经 noteAppBackgrounded/noteAppForegrounded
+    /// 喂入；无播放页场景（推荐流）不喂、退化为墙
+    /// 钟口径。chainSuspendedSince 非空 = 正在挂起
+    private var chainSuspendedTotal: TimeInterval = 0
+    private var chainSuspendedSince: Date?
+    /// 恢复链主机级失败记账（2.2.5 线 A 补充，真机
+    /// 日记 14:37 实证）：主机 → 已首帧前失败的变体
+    /// 地址集；另记实播吃过 403 的主机。403 是主
+    /// 机级拒绝（v26 主机全变体探针 403、实播 Range
+    /// 也 403），同主机其余变体必然同墙——同主机
+    /// 累计 2 个变体失败、或任一变体实播 403，该
+    /// 主机整台进链级排除（见 chainExcludedHosts）
+    private var chainFailedVariantURLsByHost: [String: Set<String>] = [:]
+    private var chainHTTP403Hosts: Set<String> = []
+    /// 最近一轮恢复是否真的改选了变体（2.2.5 审
+    /// 查修复）：「正在切换备用线路」文案改由它驱
+    /// 动——旧版按 recoveryRefreshes>=3 机械出现，
+    /// 与轮换是否发生脱钩（没换也显示在切换、真换
+    /// 了的前几轮又不显示）。scheduleRecovery 在
+    /// 轮换调用点据 applyRecoveryVariantRotation
+    /// 的返回值写入，链重置时清零
+    private var chainLastRecoveryRotated = false
+    /// formatFatal 确认重试的一次性跳过轮换标记
+    /// （2.2.5 审查修复）：格式类失败的既有语义是
+    /// 「同计划最多再重取 1 次确认」，确认重试不
+    /// 该被变体轮换改选到别的变体；handleFailure
+    /// 的 formatFatal 分支置位，scheduleRecovery
+    /// 的轮换调用点见标记则本轮跳过并消费
+    private var chainSkipRotationOnce = false
     private var recovering = false
     /// 恢复/重试取址任务句柄（修复轮 14，H6）：旧版两个
     /// Task 不捕获代次、不可取消，醒来无条件 load 旧集
@@ -1983,6 +2025,10 @@ final class PlaybackEngine: ObservableObject {
     /// 已渲染；系统内核 = 条目 readyToPlay，与播放页
     /// 切集卡的既有口径一致）；每次打开由 arm 复位
     private var firstFrameEvidenceSeen = false
+    /// 首帧看门狗已延长次数（2.2.5 线 C）：软件内核
+    /// 经回环代理取流且代理还在进字节时，每到点延长
+    /// 一轮 8 秒，最多 3 次；每次打开由 arm 归零
+    private var firstFrameWatchdogExtensions = 0
 
     // 起播阶段计时（2.2.2 线 C）：每次 load 重置，
     // 落 ready 时汇总一行；取不到的阶段记 -。取址
@@ -2295,6 +2341,14 @@ final class PlaybackEngine: ObservableObject {
             // 新的一次用户播放：格式失败计数、定性与
             // 探针结果全部重置；恢复链内的重开保留
             chainStartedAt = Date()
+            // 恢复链轮换/计时状态随链重置（2.2.5 线 A）
+            chainExcludedVariantURLs.removeAll()
+            chainSuspendedTotal = 0
+            chainSuspendedSince = nil
+            chainFailedVariantURLsByHost.removeAll()
+            chainHTTP403Hosts.removeAll()
+            chainLastRecoveryRotated = false
+            chainSkipRotationOnce = false
             formatFailureRetries = 0
             chainFormatFatal = false
             probeVerdict = nil
@@ -3985,25 +4039,63 @@ final class PlaybackEngine: ObservableObject {
     /// 死无失败回调」的情况变成一次普通失败）。开
     /// 火面：仍在 .loading（两内核通用），或软件内
     /// 核已自报 .ready 但帧永不渲染的假播放；系统
-    /// 内核落 .ready 即已记证据、先被证据守卫挡下
+    /// 内核落 .ready 即已记证据、先被证据守卫挡下。
+    /// 代理存活联动（2.2.5 线 C）：软件内核经回环
+    /// 代理取流时，到点先查代理存活——还在进字节
+    /// 就延长再等一轮（最多 3 次），不抢在代理自
+    /// 愈（20–45 秒尺度）之前落锤；字节已停、无字
+    /// 节、非代理流或系统内核维持原判
     private func armFirstFrameWatchdog(generation: Int) {
         firstFrameWatchdogTask?.cancel()
         firstFrameEvidenceSeen = false
+        firstFrameWatchdogExtensions = 0
         firstFrameWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard let self, !Task.isCancelled,
-                  generation == self.loadGeneration,
-                  !self.firstFrameEvidenceSeen else { return }
-            guard self.phase == .loading
-                    || (self.activeKernel == .software
-                        && self.phase == .ready) else { return }
-            DiaryStore.shared.add(
-                "起播首帧超时 8 秒（\(self.activeKernel.displayName)），进入恢复链"
-            )
-            self.handleFailure(
-                reason: self.loadWasSwitch ? "swap_no_start" : "open_exception",
-                raw: "起播首帧超时（8 秒没有首帧）"
-            )
+            while true {
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                guard let self, !Task.isCancelled,
+                      generation == self.loadGeneration,
+                      !self.firstFrameEvidenceSeen else { return }
+                guard self.phase == .loading
+                        || (self.activeKernel == .software
+                            && self.phase == .ready) else { return }
+                if self.activeKernel == .software,
+                   let token = self.softwareProxyToken,
+                   self.firstFrameWatchdogExtensions < 3 {
+                    let liveness = LocalFileServer.shared
+                        .proxyLiveness(token: token)
+                    if liveness.active, liveness.forwardedBytes > 0,
+                       let lastByteAt = liveness.lastByteAt,
+                       Date().timeIntervalSince(lastByteAt) <= 5 {
+                        self.firstFrameWatchdogExtensions += 1
+                        DiaryStore.shared.add(
+                            "起播首帧看门狗：代理仍在进字节（已送 \(liveness.forwardedBytes) 字节），延长等待（第 \(self.firstFrameWatchdogExtensions) 次）"
+                        )
+                        continue
+                    }
+                }
+                // 落锤口径（2.2.5 审查修复）：没延长过
+                // 时文案与旧版逐字一致；延长过则带上次
+                // 数——旧版写死「8 秒」，延长后实际等
+                // 了 16/24/32 秒，日记会误导排查。新
+                // 文案不含独立 403，不误触 403 匹配
+                let extensions = self.firstFrameWatchdogExtensions
+                if extensions > 0 {
+                    DiaryStore.shared.add(
+                        "起播首帧超时（已延长 \(extensions) 次仍无首帧）（\(self.activeKernel.displayName)），进入恢复链"
+                    )
+                } else {
+                    DiaryStore.shared.add(
+                        "起播首帧超时 8 秒（\(self.activeKernel.displayName)），进入恢复链"
+                    )
+                }
+                self.handleFailure(
+                    reason: self.loadWasSwitch ? "swap_no_start" : "open_exception",
+                    raw: extensions > 0
+                        ? "起播首帧超时（已延长 \(extensions) 次仍无首帧）"
+                        : "起播首帧超时（8 秒没有首帧）"
+                )
+                return
+            }
         }
     }
 
@@ -4181,11 +4273,38 @@ final class PlaybackEngine: ObservableObject {
         lastFailureReason = reason
         lastRawError = raw
         guard !recovering, phase != .failed else { return }
+        // 变体轮换记账（2.2.5 线 A）：本次打开在出首
+        // 帧前失败（首帧看门狗/加载兜底/内核报错都
+        // 汇到这里），把实际打开的所选变体地址记入
+        // 链级排除集，后续链内重取址跳过它改选。出
+        // 首帧后的失败（中途卡死、提前结束）与变体
+        // 本身无关，不记
+        if !firstFrameEvidenceSeen, let failedURL = currentRequest?.url {
+            chainExcludedVariantURLs.insert(failedURL.absoluteString)
+            // 主机级记账（2.2.5 线 A 补充）：按主机
+            // 累计失败变体；实播 403 的主机单独标记，
+            // 供轮换时整台排除。内核报错一落到这里
+            // 即同步记账，下一轮重取址立即改选，不
+            // 等任何超时。403 判死整台主机的代价大，
+            // 标记用严格口径（带 HTTP 语境，2.2.5
+            // 审查修复），防字节数文案误杀
+            if let host = failedURL.host, !host.isEmpty {
+                chainFailedVariantURLsByHost[host, default: []]
+                    .insert(failedURL.absoluteString)
+                if Self.failureLooksLikeHTTP403Strict(raw) {
+                    chainHTTP403Hosts.insert(host)
+                }
+            }
+        }
         if formatFatal || failureIsFormatFatal {
             // 确定性失败（媒体损坏/格式不受支持）：同一
             // 计划最多再重取 1 次确认，不进 6 次恢复阶梯。
             // 1.3 build 3 真机实测：同一计划被整体重试
-            // 十余次、每次错误完全相同，纯属风暴重试
+            // 十余次、每次错误完全相同，纯属风暴重试。
+            // 确认重试保持同计划口径：置一次性标记，
+            // scheduleRecovery 本轮跳过变体轮换（排除
+            // 记账照常），不把「确认」悄悄变成「换一
+            // 个变体再试」（2.2.5 审查修复）
             chainFormatFatal = true
             guard formatFailureRetries < 1, onRecover != nil else {
                 failNow(reason: reason, raw: raw)
@@ -4194,6 +4313,7 @@ final class PlaybackEngine: ObservableObject {
             formatFailureRetries += 1
             recoveryAttempts += 1
             if recoveryRefreshes < 3 { recoveryRefreshes += 1 }
+            chainSkipRotationOnce = true
             loadingMessage = "正在重新获取播放地址确认"
             phase = .loading
             scheduleRecovery(reason: reason, raw: raw, attempt: recoveryAttempts)
@@ -4202,8 +4322,11 @@ final class PlaybackEngine: ObservableObject {
         // 恢复链总时限（优化轮 ⑮）：单次用户播放从
         // 发起到落失败页最多 75 秒——旧版阶梯 6 次尝
         // 试叠加每次最长 30 秒加载超时与无超时的重新
-        // 取址，能转好几分钟，观感就是无限转圈
-        if Date().timeIntervalSince(chainStartedAt) > 75 {
+        // 取址，能转好几分钟，观感就是无限转圈。
+        // 2.2.5 线 A：时限改按前台活跃时长计
+        // （chainActiveElapsed，退后台挂起段扣除），
+        // 不再按墙钟一回来就判死
+        if chainActiveElapsed > 75 {
             DiaryStore.shared.add(
                 "恢复链已达总时限 75 秒，停止重试落失败页"
             )
@@ -4239,7 +4362,12 @@ final class PlaybackEngine: ObservableObject {
         let attempt = recoveryAttempts
         let isRefresh = recoveryRefreshes < 3
         if isRefresh { recoveryRefreshes += 1 }
-        loadingMessage = isRefresh ? "正在重新获取播放地址" : "正在切换备用线路"
+        // 文案与轮换对齐（2.2.5 审查修复）：「正在
+        // 切换备用线路」只在刷新额度用满、且最近一
+        // 轮恢复真的改选过变体时显示；没换过显示
+        // 中性文案，不再按次数机械声称在切换线路
+        loadingMessage = !isRefresh && chainLastRecoveryRotated
+            ? "正在切换备用线路" : "正在重新获取播放地址"
         phase = .loading
         scheduleRecovery(reason: reason, raw: raw, attempt: attempt)
     }
@@ -4263,6 +4391,176 @@ final class PlaybackEngine: ObservableObject {
         }
     }
 
+    /// app 退后台（2.2.5 线 A）：恢复链计时进入挂
+    /// 起段；重复进入不叠加（以首个时刻为准）
+    func noteAppBackgrounded() {
+        if chainSuspendedSince == nil {
+            chainSuspendedSince = Date()
+        }
+    }
+
+    /// app 回前台（2.2.5 线 A）：结算刚结束的挂起
+    /// 段并入累计；链还在恢复中时记一行扣除留痕
+    func noteAppForegrounded() {
+        guard let since = chainSuspendedSince else { return }
+        chainSuspendedSince = nil
+        let suspended = Date().timeIntervalSince(since)
+        chainSuspendedTotal += suspended
+        if suspended >= 1, recovering || recoveryAttempts > 0 {
+            DiaryStore.shared.add(
+                "恢复链计时：已扣除后台挂起 \(Int(suspended.rounded())) 秒"
+            )
+        }
+    }
+
+    /// 恢复链已消耗的前台活跃时长：墙钟链龄减去
+    /// 全部挂起段（含正在进行的这一段）
+    private var chainActiveElapsed: TimeInterval {
+        var suspended = chainSuspendedTotal
+        if let since = chainSuspendedSince {
+            suspended += Date().timeIntervalSince(since)
+        }
+        return Date().timeIntervalSince(chainStartedAt) - suspended
+    }
+
+    /// 链级主机排除集（2.2.5 线 A 补充）：同主机
+    /// 累计 2 个变体首帧前失败、或任一变体实播
+    /// 403 的主机整台入选——403 按主机拒绝（签名/
+    /// 防盗链），同主机其余变体门控探针多半同样
+    /// 403 判不出、实播必然同墙，不必逐个再试
+    private var chainExcludedHosts: Set<String> {
+        var hosts = chainHTTP403Hosts
+        for (host, urls) in chainFailedVariantURLsByHost
+        where urls.count >= 2 {
+            hosts.insert(host)
+        }
+        return hosts
+    }
+
+    /// 失败原文是否为 HTTP 403 类明确拒绝（2.2.5
+    /// 线 A 补充）：FFmpeg/代理原文形如 "HTTP
+    /// error 403 Forbidden"；只认两侧非数字的独
+    /// 立 403，避免字节数等数字误命中
+    private static func failureLooksLikeHTTP403(_ raw: String) -> Bool {
+        let chars = Array(raw)
+        guard chars.count >= 3 else { return false }
+        for index in 0...(chars.count - 3) {
+            guard chars[index] == "4", chars[index + 1] == "0",
+                  chars[index + 2] == "3" else { continue }
+            let beforeOK = index == 0 || !chars[index - 1].isNumber
+            let afterOK = index + 3 >= chars.count
+                || !chars[index + 3].isNumber
+            if beforeOK && afterOK { return true }
+        }
+        return false
+    }
+
+    /// 带 HTTP 语境的 403 判定（2.2.5 审查修复）：
+    /// 主机判死专用严格口径。宽松版只认独立 403，
+    /// "received 403 bytes" 这类字节数文案也会命
+    /// 中——误判只跳一轮退避代价小，但整台主机判
+    /// 死代价大，故主机标记要求语境：原文含 HTTP
+    /// 且含独立 403（如 FFmpeg "HTTP error 403
+    /// Forbidden"）、或含代理原文的 "→ 403"、或
+    /// 含 "403 Forbidden/forbidden"。退避跳过仍
+    /// 用宽松版，不动
+    private static func failureLooksLikeHTTP403Strict(
+        _ raw: String
+    ) -> Bool {
+        if raw.contains("→ 403") { return true }
+        if raw.contains("403 Forbidden")
+            || raw.contains("403 forbidden") { return true }
+        return raw.contains("HTTP")
+            && failureLooksLikeHTTP403(raw)
+    }
+
+    /// 恢复链变体轮换（2.2.5 线 A）：链内重取址拿
+    /// 回的计划若仍选了已失败变体（选流是确定性
+    /// 的，坏节点必然原样重选），在此改选——跳过
+    /// 排除集，优先与已失败者不同 CDN 主机的最高
+    /// 画质，其次同主机下一画质。主机级排除（补
+    /// 充）：已判死主机（chainExcludedHosts）的变
+    /// 体整台剔除、只在其他主机里挑，剔完无可选
+    /// 时退回变体级轮换。改选后的计划仍
+    /// 走 load() 既有门控裁决（加密改选规则照旧
+    /// 生效）。变体与主机排除集皆未命中所选、或
+    /// 无可改选变体时原样返回（两集皆空时初始选
+    /// 流行为与旧版逐字一致；全变体皆排除后回到
+    /// 既有终局行为，不无限轮换）。返回值带
+    /// rotated：本轮是否真的改选了变体——供
+    /// scheduleRecovery 记 chainLastRecoveryRotated
+    /// 驱动「正在切换备用线路」文案（2.2.5 审查
+    /// 修复）
+    private func applyRecoveryVariantRotation(
+        to request: PlaybackRequest
+    ) -> (request: PlaybackRequest, rotated: Bool) {
+        // 触发口径（2.2.5 线 A 补充）：所选变体地址
+        // 命中变体排除集，或所选变体所在主机已整
+        // 台判死——后者覆盖模块重取址换了新签名地
+        // 址（URL 变了、主机没变）的情况，主机排除
+        // 否则永远落不了地
+        guard let selectedURL = request.url,
+              chainExcludedVariantURLs.contains(selectedURL.absoluteString)
+                || chainExcludedHosts.contains(selectedURL.host ?? "")
+        else { return (request, false) }
+        let targets = Self.variantAuditTargets(for: request)
+        guard let selected = targets.first(where: { $0.isSelected })
+        else { return (request, false) }
+        let failedHost = selectedURL.host ?? ""
+        let variantCandidates = targets.filter { target in
+            guard target.variant != nil, let url = target.url
+            else { return false }
+            return !target.isSelected
+                && !chainExcludedVariantURLs.contains(url.absoluteString)
+        }
+        guard !variantCandidates.isEmpty else {
+            DiaryStore.shared.add("恢复链换变体：无剩余变体可换")
+            return (request, false)
+        }
+        // 主机级排除（2.2.5 线 A 补充）：候选先剔除
+        // 已判死的主机；剔完仍有可选才启用，全在
+        // 死主机上时退回变体级轮换（仅单主机可用
+        // 不启用主机排除，避免无路可走）
+        let excludedHosts = chainExcludedHosts
+        let liveHostCandidates = variantCandidates.filter {
+            !excludedHosts.contains($0.url?.host ?? "")
+        }
+        let hostExclusionApplied = excludedHosts.contains(failedHost)
+            && !liveHostCandidates.isEmpty
+        let pool = liveHostCandidates.isEmpty
+            ? variantCandidates : liveHostCandidates
+        let ordered = pool.sorted { a, b in
+            let qa = a.variant?.quality ?? 0
+            let qb = b.variant?.quality ?? 0
+            return qa != qb ? qa > qb : a.number < b.number
+        }
+        guard let pick = ordered.first(where: {
+            ($0.url?.host ?? "") != failedHost
+        }) ?? ordered.first, let variant = pick.variant else {
+            DiaryStore.shared.add("恢复链换变体：无剩余变体可换")
+            return (request, false)
+        }
+        if hostExclusionApplied, let pickHost = pick.url?.host,
+           pickHost != failedHost {
+            // 判死原因入日记（2.2.5 审查修复）：主
+            // 机若仅因一次实播 403 被判死，旧文案写
+            // 「1 个变体失败」会把排查带偏，这里区
+            // 分 403 判死与累计变体失败（计数口径
+            // 不变）
+            let deathReason = chainHTTP403Hosts.contains(failedHost)
+                ? "403 判死"
+                : "累计 \(chainFailedVariantURLsByHost[failedHost]?.count ?? 0) 个变体失败"
+            DiaryStore.shared.add(
+                "恢复链换主机：排除主机 \(failedHost)（\(deathReason)），改选主机 \(pickHost)"
+            )
+        } else {
+            DiaryStore.shared.add(
+                "恢复链换变体：排除 #\(selected.number)（主机 \(failedHost)），改选 #\(pick.number)（主机 \(pick.url?.host ?? "")）"
+            )
+        }
+        return (request.withVariant(variant), true)
+    }
+
     /// 恢复阶梯的一次取址调度（普通失败与格式类确认
     /// 共用）：退避后问 onRecover 要新计划，拿到就重开
     /// （标记恢复链，load 不重置格式失败计数）；拿不到
@@ -4276,7 +4574,15 @@ final class PlaybackEngine: ObservableObject {
         // 不许把用户已切走的新集顶掉
         let generation = loadGeneration
         let backoff: [Double] = [0.8, 1.5, 2.5, 4.0, 6.0, 6.0]
-        let delay = backoff[min(attempt - 1, backoff.count - 1)]
+        // 403 类明确拒绝（2.2.5 线 A 补充）：服务器
+        // 已明确回绝，退避纯属烧 75 秒预算——跳过
+        // 退避、立即重取址换变体/换主机
+        let forbidden = Self.failureLooksLikeHTTP403(raw)
+        let delay = forbidden
+            ? 0 : backoff[min(attempt - 1, backoff.count - 1)]
+        if forbidden {
+            DiaryStore.shared.add("恢复链：上轮为 403 明确拒绝，跳过退避立即重取址")
+        }
         let keepPosition = currentTime
         recoveryTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -4301,6 +4607,24 @@ final class PlaybackEngine: ObservableObject {
             if var fresh {
                 if keepPosition > 1 {
                     fresh.startPosition = keepPosition
+                }
+                // 变体轮换（2.2.5 线 A）：新计划仍选
+                // 已失败变体时在此改选，随后 load 走
+                // 既有门控裁决。formatFatal 确认重试
+                // 例外（审查修复）：其一次性标记在则
+                // 本轮跳过轮换、保持同计划确认，并消
+                // 费标记。轮换结果记入
+                // chainLastRecoveryRotated 驱动加载
+                // 文案（审查修复）
+                if self.chainSkipRotationOnce {
+                    self.chainSkipRotationOnce = false
+                    self.chainLastRecoveryRotated = false
+                } else {
+                    let rotation = self.applyRecoveryVariantRotation(
+                        to: fresh
+                    )
+                    fresh = rotation.request
+                    self.chainLastRecoveryRotated = rotation.rotated
                 }
                 self.inRecoveryChain = true
                 self.load(fresh, autoplay: true, isSwitch: false)

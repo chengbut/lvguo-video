@@ -1326,6 +1326,57 @@ final class LocalFileServer {
         proxyLock.unlock()
     }
 
+    // MARK: 媒体代理存活查询（优化轮 2.2.5 线 B）
+
+    /// 一次存活查询的结果：该注册名下是否有在途取
+    /// 流、在途取流合计已交付字节、最近一次交付时刻
+    struct ProxyLiveness {
+        let active: Bool
+        let forwardedBytes: Int64
+        let lastByteAt: Date?
+    }
+
+    /// 按注册 token 查存活——引擎接线的口径：
+    /// 引擎注册回环代理时拿到的 token（即它保存的
+    /// softwareProxyToken）直接当键。聚合该 token
+    /// 名下全部在途取流（主资源与播放列表子路径分
+    /// 片各一份）：任一在途即活跃，字节为各取流已
+    /// 交付字节之和，时刻取最近一次。记录不单独存：
+    /// 取流结束即从在途表摘除（见 handleProxy 的
+    /// onFinished 清理），查询自然归零，无泄漏面。
+    /// 在途表沿用服务队列约束，这里同步读一拍；调
+    /// 用方是引擎（主线程），不要在服务队列自身上调
+    func proxyLiveness(token: String) -> ProxyLiveness {
+        aggregateProxyLiveness { $0.proxyToken == token }
+    }
+
+    private func aggregateProxyLiveness(
+        matching predicate: (MediaProxyFetch) -> Bool
+    ) -> ProxyLiveness {
+        var result = ProxyLiveness(
+            active: false, forwardedBytes: 0, lastByteAt: nil
+        )
+        queue.sync {
+            var bytes: Int64 = 0
+            var latest: Date?
+            var any = false
+            for fetch in activeProxyFetchByResource.values
+            where predicate(fetch) {
+                any = true
+                let snapshot = fetch.livenessSnapshot()
+                bytes += snapshot.deliveredBytes
+                if let at = snapshot.lastByteAt,
+                   at > (latest ?? .distantPast) {
+                    latest = at
+                }
+            }
+            result = ProxyLiveness(
+                active: any, forwardedBytes: bytes, lastByteAt: latest
+            )
+        }
+        return result
+    }
+
     // MARK: 媒体代理头部预热（优化轮 2.2.1 线 D）
 
     /// 下一集头部预热：播放页在上一集播放时调用，把
@@ -2236,6 +2287,16 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
     private var taskSuspended = false
     private var taskDone = false
     private var forwardedBytes: Int64 = 0
+    // 存活记录（优化轮 2.2.5 线 B）：已成功交付给客
+    // 户端的累计字节与最近一次交付时刻，只在 pump 的
+    // 发送成功回调里更新（全部正文/本地供流/预热头部
+    // 都经 pump 这一条出口，无第二处）。供引擎首帧看
+    // 门狗经 LocalFileServer.proxyLiveness 查询代理是
+    // 否还在进字节。自带锁与写点所在的 workQueue 解
+    // 耦，查询方跨线程读不必跳队列
+    private var deliveredBytes: Int64 = 0
+    private var lastDeliveredAt: Date?
+    private let livenessLock = NSLock()
     private var finished = false
     private var aborted = false
     // 断点续传（修复轮 38）：已提交响应后上游断流时，
@@ -2281,6 +2342,18 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
     private var logDescription: String {
         let range = rangeHeader.map { "Range \($0)" } ?? "全量"
         return "\(PlaybackResourceLoader.classify(remoteURL)) \(range)"
+    }
+
+    /// 注册 token（存活查询的聚合键：引擎注册回环代
+    /// 理时拿到的就是这个 token）
+    var proxyToken: String { registration.token }
+
+    /// 存活快照：已成功交付给客户端的累计字节与最近
+    /// 一次交付时刻（还未交付过任何字节时为 nil）
+    func livenessSnapshot() -> (deliveredBytes: Int64, lastByteAt: Date?) {
+        livenessLock.lock()
+        defer { livenessLock.unlock() }
+        return (deliveredBytes, lastDeliveredAt)
     }
 
     func start() {
@@ -3002,6 +3075,14 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
                 guard let self else { return }
                 self.workQueue.async {
                     self.sending = false
+                    if error == nil {
+                        // 存活记录（优化轮 2.2.5 线 B）：
+                        // 这一段已确认送达客户端，记一笔
+                        self.livenessLock.lock()
+                        self.deliveredBytes += Int64(count)
+                        self.lastDeliveredAt = Date()
+                        self.livenessLock.unlock()
+                    }
                     if error != nil {
                         // 客户端已断开：中止远端取流
                         self.aborted = true

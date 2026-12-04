@@ -1262,6 +1262,13 @@ struct PlayerPage: View {
             // SoftwarePiPBridge 类头注释），作门槛等于
             // 永远不试；改走桥的静默启动（manual=false，
             // 失败只记日记、不弹 toast）
+            // 恢复链计时接线（2.2.5 线 A）：退后台冻
+            // 结恢复链的 75 秒时限、回前台结算扣除；
+            // 只喂引擎记账，不动本处既有分支与延迟
+            // 复查的取消口径
+            if phase == .background {
+                engine.noteAppBackgrounded()
+            }
             // 后台播放总开关（2.2.4 线 B）：关时退后
             // 台直接带意图暂停并跳过下方小窗兜底，回
             // 来保持暂停；开时走既有兜底逻辑分毫不动
@@ -1284,6 +1291,7 @@ struct PlayerPage: View {
             // 的自动小窗，回来无人管——切后台/熄屏后
             // 引擎被系统停住或卸空就再也播不了
             if phase == .active {
+                engine.noteAppForegrounded()
                 recoverAfterBackground()
             }
         }
