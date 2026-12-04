@@ -1325,7 +1325,7 @@ final class LocalFileServer {
             // （回环启动很快，上限仍 1.5 秒）
             let deadline = Date().addingTimeInterval(1.5)
             while Date() < deadline {
-                if created.state == .failed { break }
+                if case .failed = created.state { break }
                 if listener === created,
                    created.state == .ready, port != 0 { break }
                 Thread.sleep(forTimeInterval: 0.02)
