@@ -26,6 +26,13 @@ final class DiaryStore: ObservableObject {
 
     static let limit = 500
 
+    /// 落失败页钩子（2.2.6 线 3，日记自动上报）：上报器
+    /// 启动时装上。所有「落失败页」都会先经本类写下带
+    /// 标记的日记行（引擎的「播放失败：…」与播放页的
+    /// 「…落失败页」），append 检出标记即回调——上报器
+    /// 与播放引擎/播放页零耦合，那两处无需感知上报存在
+    static var failurePageHook: (() -> Void)?
+
     private var fileHandle: FileHandle?
     /// 落盘重写计数（修复轮 31）：内存环到上限后文件
     /// 只追写会涨过 500 条，每 100 次追写整表重写一次
@@ -80,6 +87,14 @@ final class DiaryStore: ObservableObject {
         // 跑（add 已收口），文件句柄无需额外同步
         if let data = (entry + "\n").data(using: .utf8) {
             try? fileHandle?.write(contentsOf: data)
+        }
+        // 落失败页检出（2.2.6 线 3）：命中标记即通知上
+        // 报器（防抖与开关判断在上报器内）。上报器自记
+        // 的两行（「日记自动上报…」）不含标记、且在此
+        // 显式排除，防自触发递归
+        if !entry.contains("日记自动上报"),
+           entry.contains("播放失败：") || entry.contains("落失败页") {
+            Self.failurePageHook?()
         }
         // 文件侧也要守上限：内存环到上限后每 100 次
         // 追写整表重写一次，文件行数不无限涨

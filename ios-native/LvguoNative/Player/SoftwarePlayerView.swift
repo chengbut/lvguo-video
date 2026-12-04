@@ -1636,6 +1636,21 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 先同步关停它再建新层——双声音的根源就是旧
         /// 实例没停干净、新实例又开口
         private static weak var liveCoordinator: Coordinator?
+        /// 切集影子预开（2.2.6 线 2）：为下一集预开
+        /// 的待命层——与主层同处一个 coordinator（层
+        /// 对象可在接管时直接提升为主层，不必换表
+        /// 面）；其 delegate 回调按层身份分流，只更新
+        /// 影子就绪记账，绝不写引擎播放状态；打开失
+        /// 败只通知引擎清影子账，不进正式失败/恢复链
+        private var shadowLayer: KSPlayerLayer?
+        private var shadowRequest: PlaybackRequest?
+        private var shadowReadyToPlay = false
+        private var shadowFirstFrameSeen = false
+        private var shadowSettled = false
+        /// 已释放影子层的弱引用墓碑：它迟到的
+        /// delegate 回调凭此识别并丢弃，不许落进主层
+        /// 处理路径（释放时主层可能正在正常播放）
+        private weak var retiredShadowLayer: KSPlayerLayer?
 
         func attach(
             container: SoftwarePlayerContainerView, request: PlaybackRequest,
@@ -1805,6 +1820,19 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             guard let layer else { return }
             layer.player.contentMode = SoftwarePlayerSurface.contentMode(for: fit)
             if let url = request.url, url != currentURL {
+                // 切集影子接管（2.2.6 线 2）：新地址正
+                // 是影子预开的那一集且已首帧就绪——提
+                // 升影子层为主层，跳过下面的重开；目
+                // 标不是影子那一集时影子先作废再走原路
+                if adoptShadowIfMatching(url: url, fit: fit) {
+                    return
+                }
+                if shadowLayer != nil {
+                    kernelReleaseShadow()
+                    engine?.noteShadowSurfaceGone(
+                        reason: "切集目标变更"
+                    )
+                }
                 currentURL = url
                 finished = false
                 firstFrameReported = false
@@ -1820,6 +1848,61 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 pipTap?.resetTimeline()
                 container?.host(layer.player.view)
             }
+        }
+
+        /// 影子接管（2.2.6 线 2）：影子层已就绪且新
+        /// 地址正是它预开的那一集时，把它提升为主
+        /// 层——旧主层即时关停（单实例纪律，不许叠
+        /// 声）、影子视图转正挂回容器、静音/倍速按引
+        /// 擎当前口径对齐；小窗帧旁路与小窗源都按
+        /// self.layer 现取，接管后自动跟随新主层。
+        /// 首帧证据与就绪直接回告引擎（帧已待命），
+        /// 正式播放由引擎随后的 play 指令驱动
+        private func adoptShadowIfMatching(
+            url: URL, fit: VideoFitMode
+        ) -> Bool {
+            guard let shadow = shadowLayer, shadowSettled,
+                  shadowRequest?.url == url,
+                  let container else { return false }
+            let oldLayer = layer
+            oldLayer?.player.view?.removeFromSuperview()
+            oldLayer?.stop()
+            shadowLayer = nil
+            shadowRequest = nil
+            layer = shadow
+            currentURL = url
+            finished = false
+            firstFrameReported = true
+            trackInfoReported = false
+            resetSelfPauseHeal()
+            lastProgressTime = 0
+            pendingErrorWork?.cancel()
+            if let view = shadow.player.view {
+                view.alpha = 1
+                view.isUserInteractionEnabled = true
+                container.host(view)
+            }
+            shadow.player.contentMode =
+                SoftwarePlayerSurface.contentMode(for: fit)
+            shadow.player.isMuted = engine?.player.isMuted ?? false
+            if let engine {
+                shadow.player.playbackRate = engine.playbackRate
+            }
+            pipTap?.resetTimeline()
+            syncPiPLayerLayout()
+            pipBridge?.refreshController()
+            reportTrackInfoIfNeeded(layer: shadow)
+            engine?.noteShadowAdopted()
+            engine?.noteSoftwareFirstFrame()
+            engine?.noteSoftwareReady()
+            // 影子冻在首帧是暂停态：正式打开靠
+            // isAutoPlay 自行起播，接管层须按引擎意
+            // 图补这一步——意图在播当场恢复播放，意
+            // 图暂停保持冻住（与装载口径一致）
+            if let engine, !engine.isPaused {
+                shadow.player.play()
+            }
+            return true
         }
 
         /// 孤儿会话替换关停（优化轮 ⑥）：小窗在播先停
@@ -1873,6 +1956,16 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         func teardownNow(immediateStop: Bool = false) {
             guard !tornDown else { return }
             tornDown = true
+            // 切集影子随表面拆除（2.2.6 线 2）：待命
+            // 层先停，引擎侧影子账一并清（引擎主动释
+            // 放/关停路径已先调 kernelReleaseShadow，
+            // 到这里影子为空、无操作）
+            if shadowLayer != nil {
+                kernelReleaseShadow()
+                engine?.noteShadowSurfaceGone(
+                    reason: "表面已拆除"
+                )
+            }
             if Self.liveCoordinator === self {
                 Self.liveCoordinator = nil
             }
@@ -1917,6 +2010,20 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
 
         @MainActor
         func player(layer: KSPlayerLayer, state: KSPlayerState) {
+            // 影子层回调分流（2.2.6 线 2）：只更新影
+            // 子就绪记账，绝不落进下面主层的引擎回写
+            if isShadowCallbackLayer(layer) {
+                handleShadowState(layer: layer, state: state)
+                return
+            }
+            // 身份守卫（2.2.6 审查修复）：墓碑只有一
+            // 个弱引用槽，连放两个影子层后，更老的影
+            // 子层既非当前影子也非墓碑，会穿过上面的
+            // 分流——不是当前主层的回调一律丢弃，
+            // 不许落进下面的主层回写（迟到的 .error
+            // 会给健康主播放注入假失败、状态回调会
+            // host 已死层的 view）
+            guard layer === self.layer else { return }
             // 拆除/延迟拆除后断开回写通道（修复轮 15）
             guard !tornDown, !deferredTeardown else { return }
             container?.host(layer.player.view)
@@ -1972,6 +2079,16 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         func player(
             layer: KSPlayerLayer, currentTime: TimeInterval, totalTime: TimeInterval
         ) {
+            // 影子层回调分流（2.2.6 线 2）：只查影子
+            // 自己的首帧证据，不写引擎进度
+            if isShadowCallbackLayer(layer) {
+                handleShadowProgress(layer: layer)
+                return
+            }
+            // 身份守卫（2.2.6 审查修复）：同状态入
+            // 口——穿过影子分流的迟到进度回调若不属
+            // 于当前主层，一律丢弃，不许污染主层进度
+            guard layer === self.layer else { return }
             guard !tornDown, !deferredTeardown else { return }
             // 进度回调约 10 次/秒：顺带核对小窗源
             // （修复轮 12 设立、轮 13 改自建）——格式
@@ -2003,6 +2120,17 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
 
         @MainActor
         func player(layer: KSPlayerLayer, finish error: Error?) {
+            // 影子层回调分流（2.2.6 线 2）：影子打开
+            // 失败只清影子账，不走 reportFailure
+            if isShadowCallbackLayer(layer) {
+                if error != nil { failShadow() }
+                return
+            }
+            // 身份守卫（2.2.6 审查修复）：同状态入
+            // 口——穿过影子分流的迟到 finish 若不属
+            // 于当前主层，一律丢弃，不许给健康主播
+            // 放注入假失败
+            guard layer === self.layer else { return }
             guard !tornDown, !deferredTeardown else { return }
             if let error {
                 pendingErrorWork?.cancel()
@@ -2122,6 +2250,133 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
 
         func kernelStop() {
             teardownNow(immediateStop: true)
+        }
+
+        // MARK: 切集影子（2.2.6 线 2）
+
+        /// 影子预开：与主层同一套打开口径（选项工厂
+        /// 共用），但静音、视图不可见——视图挂进同一
+        /// 容器（在窗内、渲染管线照常跑）、alpha 0、
+        /// 不吃手势、压在主画面之下，是「上屏待命但
+        /// 不可见」形态；解出首帧后冻住（见
+        /// settleShadowIfReady）。表面未就绪（主层不
+        /// 在）时直接回告引擎清账，不假造影子
+        func kernelPrepareShadow(request: PlaybackRequest) {
+            guard !tornDown, layer != nil,
+                  let url = request.url else {
+                engine?.noteShadowSurfaceGone(reason: "预开失败")
+                return
+            }
+            kernelReleaseShadow()
+            KSOptions.firstPlayerType = KSMEPlayer.self
+            KSOptions.secondPlayerType = nil
+            let shadow = KSPlayerLayer(
+                url: url, isAutoPlay: true,
+                options: SoftwarePlayerSurface
+                    .makeOptions(for: request),
+                delegate: self
+            )
+            shadow.player.isMuted = true
+            shadowLayer = shadow
+            shadowRequest = request
+            shadowReadyToPlay = false
+            shadowFirstFrameSeen = false
+            shadowSettled = false
+            if let view = shadow.player.view,
+               let container {
+                view.removeFromSuperview()
+                view.translatesAutoresizingMaskIntoConstraints =
+                    false
+                container.addSubview(view)
+                container.sendSubviewToBack(view)
+                NSLayoutConstraint.activate([
+                    view.topAnchor.constraint(
+                        equalTo: container.topAnchor),
+                    view.leadingAnchor.constraint(
+                        equalTo: container.leadingAnchor),
+                    view.bottomAnchor.constraint(
+                        equalTo: container.bottomAnchor),
+                    view.trailingAnchor.constraint(
+                        equalTo: container.trailingAnchor),
+                ])
+                view.alpha = 0
+                view.isUserInteractionEnabled = false
+            }
+        }
+
+        /// 影子释放：摘视图、即时 stop（与单实例替换
+        /// 关停同口径）；层对象记进墓碑供迟到回调识别
+        func kernelReleaseShadow() {
+            guard let shadow = shadowLayer else { return }
+            shadowLayer = nil
+            shadowRequest = nil
+            retiredShadowLayer = shadow
+            shadow.player.view?.removeFromSuperview()
+            shadow.stop()
+        }
+
+        /// 回调层身份判定：当前影子层或已释放影子层
+        /// （墓碑）的回调都走影子分流——内部再按「是
+        /// 否还是活影子」守门，墓碑回调一律无操作
+        private func isShadowCallbackLayer(
+            _ candidate: KSPlayerLayer
+        ) -> Bool {
+            if let shadowLayer, candidate === shadowLayer {
+                return true
+            }
+            if let retiredShadowLayer,
+               candidate === retiredShadowLayer {
+                return true
+            }
+            return false
+        }
+
+        private func handleShadowState(
+            layer: KSPlayerLayer, state: KSPlayerState
+        ) {
+            guard let shadow = shadowLayer,
+                  layer === shadow else { return }
+            switch state {
+            case .readyToPlay:
+                shadowReadyToPlay = true
+                settleShadowIfReady(layer: shadow)
+            case .error:
+                failShadow()
+            default:
+                break
+            }
+        }
+
+        private func handleShadowProgress(layer: KSPlayerLayer) {
+            guard let shadow = shadowLayer,
+                  layer === shadow,
+                  !shadowFirstFrameSeen,
+                  (layer.player.view as? MetalPlayView)?
+                    .pixelBuffer != nil
+            else { return }
+            shadowFirstFrameSeen = true
+            settleShadowIfReady(layer: shadow)
+        }
+
+        /// 影子就绪落定：readyToPlay 与首帧证据都到
+        /// 齐才算——随即暂停冻住、保持静音，通知引
+        /// 擎记账；只执行一次
+        private func settleShadowIfReady(layer: KSPlayerLayer) {
+            guard !shadowSettled, shadowReadyToPlay,
+                  shadowFirstFrameSeen else { return }
+            shadowSettled = true
+            layer.player.pause()
+            layer.player.isMuted = true
+            engine?.noteShadowReady()
+        }
+
+        /// 影子打开失败：停层清账，只通知引擎释放影
+        /// 子——不走 reportFailure，不进正式失败/恢
+        /// 复链，正式播放分毫不受影响
+        private func failShadow() {
+            guard shadowLayer != nil else { return }
+            kernelReleaseShadow()
+            engine?.noteShadowSurfaceGone(reason: "预开失败")
         }
 
         func kernelSeek(to seconds: Double) {

@@ -440,6 +440,12 @@ func speedLabel(_ speed: Double) -> String {
 /// 播放设置子页：内容与 Flutter 设置页「播放」组一致。
 struct PlaybackSettingsView: View {
     @EnvironmentObject private var settings: SettingsStore
+    /// 日记上报令牌草稿（2.2.6 线 3）：真值只存 Keychain，
+    /// 本 State 仅作安全输入框的编辑缓冲，进页时从
+    /// Keychain 载入、改动即写回（不经 SettingsStore，
+    /// 不落设置 JSON 明文）
+    @State private var diaryTokenDraft = ""
+    @State private var diaryTokenLoaded = false
 
     private static let speeds: [Double] = [0.5, 0.75, 1.0, 1.1, 1.25, 1.5, 2.0, 3.0]
     private static let introOptions: [(Int, String)] = [
@@ -523,6 +529,37 @@ struct PlaybackSettingsView: View {
                 }
             }
             Toggle("自动画中画", isOn: $settings.autoPictureInPicture)
+            // 日记自动上报（2.2.6 线 3，用户全权授权）：
+            // 与后台播放同组——落失败页后自动把日记发到
+            // 私有仓库，Muse 侧直接读，用户不再截图。
+            // 默认关；令牌存 Keychain，此处只摆输入行
+            Toggle(isOn: $settings.diaryUploadEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("日记自动上报")
+                    Text("播放失败后自动把调试日记发到上报仓库，省去手动截图导出")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if settings.diaryUploadEnabled {
+                HStack {
+                    Text("上报仓库")
+                    TextField("owner/repo", text: $settings.diaryUploadRepo)
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                }
+                HStack {
+                    Text("上报令牌")
+                    SecureField("GitHub 令牌", text: $diaryTokenDraft)
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                }
+                Text("令牌只存本机钥匙串，只发日记原文，不带账号与设备信息；留空则不发送。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Section("手势与显示") {
                 Toggle("双击快进 / 快退", isOn: $settings.doubleTapSeek)
                 Toggle("滑动调节亮度 / 音量", isOn: $settings.swipeLevels)
@@ -569,5 +606,18 @@ struct PlaybackSettingsView: View {
         }
         .navigationTitle("播放")
         .navigationBarTitleDisplayMode(.inline)
+        // 令牌草稿与 Keychain 同步（2.2.6 线 3）：进页载
+        // 入一次，之后每次改动写回 Keychain（清空即删除）
+        .onAppear {
+            if !diaryTokenLoaded {
+                diaryTokenDraft = DiaryUploadKeychain.readToken()
+                diaryTokenLoaded = true
+            }
+        }
+        .onChange(of: diaryTokenDraft) { _, newValue in
+            if diaryTokenLoaded {
+                DiaryUploadKeychain.writeToken(newValue)
+            }
+        }
     }
 }

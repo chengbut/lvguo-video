@@ -125,6 +125,15 @@ final class SettingsStore: ObservableObject {
     /// 自动小窗可生效；关 = 退后台即暂停、回来保持暂停。
     /// 播放页与灵动岛侧消费此开关，本处只存偏好
     @Published var backgroundPlaybackEnabled: Bool { didSet { save() } }
+    /// 日记自动上报开关（2.2.6 线 3，用户全权授权）：
+    /// 默认关。开 + 令牌非空时，落失败页后防抖 30 秒
+    /// 把日记最近 500 行发到上报仓库的 issue；关或令
+    /// 牌为空完全静默。上报器在 DiaryUploader，本处
+    /// 只存偏好；令牌存 Keychain，绝不进本文件
+    @Published var diaryUploadEnabled: Bool { didSet { save() } }
+    /// 日记上报仓库（owner/repo 形式）：默认用户的
+    /// 私有日记仓，可改指其他仓库
+    @Published var diaryUploadRepo: String { didSet { save() } }
     @Published var boostSpeed: Double { didSet { save() } }
     /// 长按倍速开关（修复轮 20）：默认开；关掉后播放页
     /// 长按不再触发临时倍速（手势层以此开关守门，
@@ -217,6 +226,13 @@ final class SettingsStore: ObservableObject {
         // autoAdvance 等默认开偏好同一读法
         backgroundPlaybackEnabled = dict["backgroundPlaybackEnabled"] == nil
             ? true : JSON.dictBool(dict["backgroundPlaybackEnabled"])
+        // 日记自动上报（2.2.6 线 3）：开关默认关；仓库
+        // 缺失或空白时回落默认私有日记仓
+        diaryUploadEnabled = JSON.dictBool(dict["diaryUploadEnabled"])
+        let storedDiaryRepo = JSON.dictString(dict["diaryUploadRepo"])
+            .trimmingCharacters(in: .whitespaces)
+        diaryUploadRepo = storedDiaryRepo.isEmpty
+            ? "chengbut/lvguo-diary" : storedDiaryRepo
         let storedBoost = (dict["boostSpeed"] as? NSNumber)?.doubleValue ?? 2.0
         boostSpeed = storedBoost > 0 ? storedBoost : 2.0
         longPressBoostEnabled = dict["longPressBoostEnabled"] == nil
@@ -264,6 +280,8 @@ final class SettingsStore: ObservableObject {
             "showNetworkSpeed": showNetworkSpeed,
             "autoPictureInPicture": autoPictureInPicture,
             "backgroundPlaybackEnabled": backgroundPlaybackEnabled,
+            "diaryUploadEnabled": diaryUploadEnabled,
+            "diaryUploadRepo": diaryUploadRepo,
             "autoPipDefaultV2Applied": autoPipDefaultV2Applied,
             "boostSpeed": boostSpeed,
             "longPressBoostEnabled": longPressBoostEnabled,

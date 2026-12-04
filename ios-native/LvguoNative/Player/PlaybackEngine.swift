@@ -1880,6 +1880,16 @@ protocol SoftwareKernelControlling: AnyObject {
     func kernelViewStateDescription() -> String
     /// 强制重挂渲染视图（在播但未上屏时的一次自愈）
     func kernelRehost()
+    /// 切集影子预开（2.2.6 线 2）：为下一集在同一
+    /// 表面内预开一个待命层（静音、不可见、解出首
+    /// 帧后冻住）；其成败只经引擎的影子记账通道回
+    /// 告（noteShadowReady / noteShadowSurfaceGone），
+    /// 绝不走正式失败通道
+    func kernelPrepareShadow(request: PlaybackRequest)
+    /// 释放待命层（引擎侧主动释放时调用；表面自身
+    /// 拆除/目标变更时表面内部处理并经
+    /// noteShadowSurfaceGone 回告，不走这里）
+    func kernelReleaseShadow()
 }
 
 // MARK: - 播放引擎
@@ -2214,6 +2224,9 @@ final class PlaybackEngine: ObservableObject {
     func shutdown() {
         guard !didShutdown else { return }
         didShutdown = true
+        // 切集影子随引擎关停释放（2.2.6 线 2）：赶在
+        // 软件内核同步关停之前，待命层先拆
+        releaseEpisodeShadow(reason: "引擎关停")
         // 软件内核同步关停（优化轮 ⑥）：旧版 shutdown
         // 只停系统内核，软件内核全靠视图拆除来停——
         // 拆除被小窗延迟时旧实例继续出声、与新实例
@@ -2286,6 +2299,26 @@ final class PlaybackEngine: ObservableObject {
     func load(_ request: PlaybackRequest, autoplay: Bool = true, isSwitch: Bool = false) {
         loadGeneration += 1
         let generation = loadGeneration
+        // 切集影子存废（2.2.6 线 2）：切集装载的目
+        // 标既不是影子预开的那一集、也不是当前集本
+        // 身（同集恢复/换内核不误伤影子——此处
+        // currentRequest 还是装载前的当前集）时，影
+        // 子立即释放走原路；命中影子的装载由各内核
+        // 打开口消费。接管计量随每次装载复位，真接
+        // 管时由打开口重新置位
+        if isSwitch, shadowState != .none {
+            let targetKey = Self.episodeShadowKey(for: request)
+            let currentKey = currentRequest.map {
+                Self.episodeShadowKey(for: $0)
+            }
+            if targetKey != shadowIdentityKey,
+               targetKey != currentKey {
+                releaseEpisodeShadow(reason: "切集目标变更")
+            }
+        }
+        shadowTakeoverPending = false
+        shadowTakeoverConfirmed = false
+        shadowTakeoverStartedAt = nil
         // 上一轮的变体审计探针全部作废（云盘修复）：
         // 它们自持且不随播放切换自动停，恢复重开一轮
         // 就多挂一轮远端下载，与播放器抢带宽
@@ -2341,6 +2374,16 @@ final class PlaybackEngine: ObservableObject {
             // 新的一次用户播放：格式失败计数、定性与
             // 探针结果全部重置；恢复链内的重开保留
             chainStartedAt = Date()
+            // 恢复预算随新播放清零（2.2.6 线 5 修
+            // 1）：旧版 load 从不清这两个计数，预热
+            // 在后台把 6 次预算烧光后（预热失败走的
+            // 是同一台引擎的恢复链），用户真正点播
+            // 时首个失败直接撞 handleFailure 的耗尽
+            // 分支、同秒落失败页（2.2.5 真机彻查坐
+            // 实）。链内重开（inRecoveryChain）不经
+            // 此块，链内计数不受影响
+            recoveryAttempts = 0
+            recoveryRefreshes = 0
             // 恢复链轮换/计时状态随链重置（2.2.5 线 A）
             chainExcludedVariantURLs.removeAll()
             chainSuspendedTotal = 0
@@ -2560,6 +2603,347 @@ final class PlaybackEngine: ObservableObject {
             return
         }
         installAVPlayer(request, generation: generation)
+    }
+
+    // MARK: 切集影子预开（2.2.6 线 2）
+
+    /// 影子状态：无 / 预开中 / 首帧就绪可接管
+    private enum EpisodeShadowState {
+        case none
+        case preparing
+        case ready
+    }
+
+    private var shadowState: EpisodeShadowState = .none
+    private var shadowKernel: PlaybackKernel = .avplayer
+    /// 影子目标集的身份键（地址 + 播放列表文本）：
+    /// 切集装载按它判命中，不含起始位置（同一集续播
+    /// 点变化不该让影子作废，接管后由装载侧的起始
+    /// 位置逻辑定seek）
+    private var shadowIdentityKey = ""
+    private var shadowEpisodeNumber = 0
+    /// 软件内核影子：预开时已算好的路由结果（回环
+    /// 代理地址）与代理 token——接管时整体转交正式
+    /// 打开，不再重复注册；未接管释放时延迟注销
+    private var shadowRoutedRequest: PlaybackRequest?
+    private var shadowProxyToken: String?
+    /// 系统内核影子：独立的静音 AVPlayer 持有预开
+    /// 条目（暂停冻结、不上屏）；接管时条目整体移交
+    /// 主播放器（条目同一时刻只许属一个播放器，移交
+    /// 前先从影子播放器摘下）
+    private var shadowPlayer: AVPlayer?
+    private var shadowItem: AVPlayerItem?
+    private var shadowLoaderKey: String?
+    private var shadowUsedProxy = false
+    private var shadowItemObservation: NSKeyValueObservation?
+    /// 接管计量：装载侧消费影子时置 pending、表面真
+    /// 提升影子层（软件）时经 noteShadowAdopted 置
+    /// confirmed，两标记齐了才在就绪点落「切集影子
+    /// 接管」日记，等待从本次装载起点计
+    private var shadowTakeoverPending = false
+    private var shadowTakeoverConfirmed = false
+    private var shadowTakeoverStartedAt: Date?
+    private var shadowMemoryObserver: NSObjectProtocol?
+
+    private static func episodeShadowKey(
+        for request: PlaybackRequest
+    ) -> String {
+        (request.url?.absoluteString ?? "")
+            + "\n" + (request.playlistText ?? "")
+    }
+
+    /// 下一集影子预开入口（播放页在当前集就绪、既有
+    /// 预热——门控缓存 + 整集预下——之后调用）：只
+    /// 为下一集建待命打开，按选核预测开到首帧就绪
+    /// 即冻住。影子全程隔离：不写历史（无 onProgress
+    /// 接线）、不启小窗/灵动岛（表面侧不接桥）、打
+    /// 开失败只静默释放、绝不进正式恢复链；未就绪
+    /// 或未命中时切集走原路，不许比现状更慢
+    func prepareNextEpisodeShadow(
+        request: PlaybackRequest, episodeNumber: Int
+    ) {
+        let key = Self.episodeShadowKey(for: request)
+        if shadowState != .none {
+            if shadowIdentityKey == key { return }
+            releaseEpisodeShadow(reason: "换目标")
+        }
+        guard phase == .ready, !didShutdown else { return }
+        guard let kernel = predictedShadowKernel(for: request)
+        else { return }
+        shadowState = .preparing
+        shadowKernel = kernel
+        shadowIdentityKey = key
+        shadowEpisodeNumber = episodeNumber
+        armShadowMemoryWarningRelease()
+        switch kernel {
+        case .software:
+            guard activeKernel == .software,
+                  let control = softwareControl else {
+                resetShadowSlot()
+                return
+            }
+            let routed = routeShadowForSoftwareKernel(request)
+            shadowRoutedRequest = routed.request
+            shadowProxyToken = routed.token
+            control.kernelPrepareShadow(request: routed.request)
+        case .avplayer:
+            prepareSystemShadow(request: request)
+        }
+    }
+
+    /// 影子释放（引擎侧发起）：按内核拆掉待命打开并
+    /// 落一行日记；无影子时无操作。表面侧先行拆掉
+    /// 时走 noteShadowSurfaceGone，不经这里
+    func releaseEpisodeShadow(reason: String) {
+        guard shadowState != .none else { return }
+        switch shadowKernel {
+        case .software:
+            softwareControl?.kernelReleaseShadow()
+            if let token = shadowProxyToken {
+                // 延迟注销与正式打开同口径：等影子层
+                // 在途回环请求收尾，避免先撞 404
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 5
+                ) {
+                    LocalFileServer.shared
+                        .unregisterMediaProxy(token: token)
+                }
+            }
+        case .avplayer:
+            shadowItemObservation?.invalidate()
+            shadowItemObservation = nil
+            shadowPlayer?.pause()
+            shadowPlayer?.replaceCurrentItem(with: nil)
+            if let key = shadowLoaderKey {
+                resourceLoader.unregister(key)
+            }
+        }
+        DiaryStore.shared.add("切集影子释放：\(reason)")
+        resetShadowSlot()
+    }
+
+    /// 影子记账清空（不落日记、不通知表面）：释放与
+    /// 接管消费共用
+    private func resetShadowSlot() {
+        shadowState = .none
+        shadowIdentityKey = ""
+        shadowRoutedRequest = nil
+        shadowProxyToken = nil
+        shadowPlayer = nil
+        shadowItem = nil
+        shadowLoaderKey = nil
+        shadowUsedProxy = false
+        shadowItemObservation = nil
+        shadowTakeoverPending = false
+        shadowTakeoverConfirmed = false
+        shadowTakeoverStartedAt = nil
+        disarmShadowMemoryWarningRelease()
+    }
+
+    /// 软件内核首帧就绪回告（表面影子层专用通道）：
+    /// 只置就绪记账 + 落预开日记，不动 phase/进度
+    func noteShadowReady() {
+        guard shadowState == .preparing,
+              shadowKernel == .software else { return }
+        shadowState = .ready
+        DiaryStore.shared.add(
+            "切集影子预开：首帧就绪（第 \(shadowEpisodeNumber) 集）"
+        )
+    }
+
+    /// 影子表面已自行拆除回告（表面拆除/切集目标变
+    /// 更/影子打开失败，表面侧已停层）：引擎只清自
+    /// 己这侧的记账与代理 token，不再反向调表面
+    func noteShadowSurfaceGone(reason: String) {
+        guard shadowState != .none,
+              shadowKernel == .software else { return }
+        if let token = shadowProxyToken {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                LocalFileServer.shared
+                    .unregisterMediaProxy(token: token)
+            }
+        }
+        DiaryStore.shared.add("切集影子释放：\(reason)")
+        resetShadowSlot()
+    }
+
+    /// 影子接管确认（表面真提升影子层为主层时回
+    /// 告）：与装载侧的消费标记合上，接管日记才落
+    func noteShadowAdopted() {
+        if shadowTakeoverPending {
+            shadowTakeoverConfirmed = true
+        }
+    }
+
+    /// 接管落定（两内核的就绪点共用）：消费标记齐
+    /// 时落一行接管等待，等待从本次装载起点计
+    private func noteShadowTakeoverCompletedIfNeeded() {
+        guard shadowTakeoverPending,
+              shadowTakeoverConfirmed else { return }
+        shadowTakeoverPending = false
+        shadowTakeoverConfirmed = false
+        let waited = shadowTakeoverStartedAt.map {
+            Int(Date().timeIntervalSince($0) * 1000)
+        } ?? 0
+        shadowTakeoverStartedAt = nil
+        DiaryStore.shared.add(
+            "切集影子接管：切换即播（等待 \(waited) 毫秒）"
+        )
+    }
+
+    /// 影子选核预测：与 openWithRouting 同口径（偏
+    /// 好先行、密钥固定软件、来源记忆优先、默认系
+    /// 统），只算不落副作用；结构上定不了的组合返
+    /// 回 nil、不预开
+    private func predictedShadowKernel(
+        for request: PlaybackRequest
+    ) -> PlaybackKernel? {
+        let preference = KernelPreferenceStore.current
+        let hasKey = !request.decryptionKeyHex.isEmpty
+            && request.url != nil && !request.isLocal
+        let playlistOnly = request.url == nil
+            && !(request.playlistText ?? "").isEmpty
+        switch preference {
+        case .system:
+            return hasKey ? .software : .avplayer
+        case .software:
+            if playlistOnly { return .avplayer }
+            return request.url != nil ? .software : nil
+        case .auto:
+            break
+        }
+        if hasKey { return .software }
+        if let memory = KernelMemoryStore.shared
+            .kernel(for: request) {
+            if memory == .software {
+                return request.url != nil ? .software : .avplayer
+            }
+            return .avplayer
+        }
+        return .avplayer
+    }
+
+    /// 影子预开的软件内核路由：与 startSoftwareKernel
+    /// 同口径（远端直链走回环代理、本地/播放列表直
+    /// 开），但不写路由日记、不动引擎状态，只回路由
+    /// 后的请求与需托管的代理 token（密钥红线同主
+    /// 路：只随请求进内核选项，绝不进日记）
+    private func routeShadowForSoftwareKernel(
+        _ request: PlaybackRequest
+    ) -> (request: PlaybackRequest, token: String?) {
+        var routed = request
+        guard !request.isLocal, let url = request.url,
+              url.scheme == "http" || url.scheme == "https",
+              !url.path.lowercased().hasSuffix(".m3u8"),
+              let proxy = LocalFileServer.shared
+                .registerMediaProxy(
+                    url: url, headers: request.headers,
+                    sourceId: request.sourceId
+                )
+        else { return (request, nil) }
+        routed.url = proxy.url
+        routed.headers = [:]
+        return (routed, proxy.token)
+    }
+
+    /// 系统内核影子预开：独立静音 AVPlayer 持有条目
+    /// 异步装载到 readyToPlay（本仓系统内核的首帧证
+    /// 据口径与此一致）即冻住待命；条目失败只静默
+    /// 释放，不进 handleFailure
+    private func prepareSystemShadow(request: PlaybackRequest) {
+        guard let built = buildAsset(for: request) else {
+            resetShadowSlot()
+            return
+        }
+        let item = AVPlayerItem(asset: built.asset)
+        let player = AVPlayer()
+        player.isMuted = true
+        shadowPlayer = player
+        shadowItem = item
+        shadowLoaderKey = built.loaderKey
+        shadowUsedProxy = built.usedProxy
+        shadowItemObservation = item.observe(
+            \AVPlayerItem.status, options: [.new]
+        ) { [weak self] item, _ in
+            DispatchQueue.main.async {
+                guard let self,
+                      self.shadowState == .preparing,
+                      self.shadowKernel == .avplayer
+                else { return }
+                switch item.status {
+                case .readyToPlay:
+                    self.shadowState = .ready
+                    DiaryStore.shared.add(
+                        "切集影子预开：首帧就绪"
+                            + "（第 \(self.shadowEpisodeNumber) 集）"
+                    )
+                case .failed:
+                    self.releaseEpisodeShadow(reason: "预开失败")
+                default:
+                    break
+                }
+            }
+        }
+        player.replaceCurrentItem(with: item)
+    }
+
+    /// 内存警告即释放影子：待命打开是最该让路的内存
+    private func armShadowMemoryWarningRelease() {
+        guard shadowMemoryObserver == nil else { return }
+        shadowMemoryObserver = NotificationCenter.default
+            .addObserver(
+                forName: UIApplication
+                    .didReceiveMemoryWarningNotification,
+                object: nil, queue: .main
+            ) { [weak self] _ in
+                self?.releaseEpisodeShadow(reason: "内存警告")
+            }
+    }
+
+    private func disarmShadowMemoryWarningRelease() {
+        if let observer = shadowMemoryObserver {
+            NotificationCenter.default.removeObserver(observer)
+            shadowMemoryObserver = nil
+        }
+    }
+
+    /// 资产构建（正式打开与系统内核影子预开共用）：
+    /// 需要代理（带头 / 只有播放列表文本）时注册资
+    /// 源代理并回传登记 key 与「用了代理」标记，调
+    /// 用方各自记账；无地址可开时返回 nil
+    private func buildAsset(
+        for request: PlaybackRequest
+    ) -> (asset: AVURLAsset, loaderKey: String?, usedProxy: Bool)? {
+        let needsProxy = !request.headers.isEmpty
+            || request.playlistText != nil
+        if needsProxy, request.isPlayable {
+            let key = resourceLoader.register(
+                PlaybackResourceLoader.Entry(
+                    baseURL: request.url,
+                    headers: request.headers,
+                    playlistText: request.playlistText
+                ), sourceId: request.sourceId
+            )
+            let assetURL: URL
+            if let url = request.url {
+                assetURL = PlaybackResourceLoader.assetURL(
+                    key: key, original: url
+                )
+            } else {
+                assetURL = PlaybackResourceLoader.textAssetURL(
+                    key: key
+                )
+            }
+            let asset = AVURLAsset(url: assetURL)
+            asset.resourceLoader.setDelegate(
+                resourceLoader,
+                queue: DispatchQueue(label: "lvguo.playback.loader")
+            )
+            return (asset, key, true)
+        } else if let url = request.url {
+            return (AVURLAsset(url: url), nil, false)
+        }
+        return nil
     }
 
     // MARK: 变体审计与明文优先（修复轮 9）
@@ -3074,39 +3458,79 @@ final class PlaybackEngine: ObservableObject {
         activeKernel = .avplayer
         softwareRequest = nil
         triedAVPlayerThisChain = true
-        let asset: AVURLAsset
-        let needsProxy = !request.headers.isEmpty || request.playlistText != nil
-        if needsProxy, request.isPlayable {
-            currentLoadUsedProxy = true
-            let key = resourceLoader.register(PlaybackResourceLoader.Entry(
-                baseURL: request.url,
-                headers: request.headers,
-                playlistText: request.playlistText
-            ), sourceId: request.sourceId)
-            loaderKey = key
-            let assetURL: URL
-            if let url = request.url {
-                assetURL = PlaybackResourceLoader.assetURL(key: key, original: url)
-            } else {
-                assetURL = PlaybackResourceLoader.textAssetURL(key: key)
+        // 切集影子（2.2.6 线 2）：目标集与影子身份一
+        // 致时按影子实际内核分流——系统内核影子已就
+        // 绪就整条目接管；影子是软件内核的（路由改
+        // 判）释放走原路；切集途中门控改选了别的变
+        // 体（身份已变）同样释放
+        if shadowState != .none {
+            let key = Self.episodeShadowKey(for: request)
+            if key == shadowIdentityKey {
+                if shadowKernel == .software {
+                    releaseEpisodeShadow(reason: "内核路由变更")
+                } else if adoptSystemShadowIfMatching(
+                    request, generation: generation
+                ) {
+                    return
+                }
+            } else if shadowKernel == .avplayer, loadWasSwitch {
+                releaseEpisodeShadow(reason: "切集目标变更")
             }
-            asset = AVURLAsset(url: assetURL)
-            asset.resourceLoader.setDelegate(
-                resourceLoader, queue: DispatchQueue(label: "lvguo.playback.loader")
-            )
-        } else if let url = request.url {
-            asset = AVURLAsset(url: url)
-        } else {
+        }
+        guard let built = buildAsset(for: request) else {
             failNow(reason: "open_exception", raw: "没有可播放的地址")
             return
         }
+        if built.usedProxy {
+            currentLoadUsedProxy = true
+        }
+        loaderKey = built.loaderKey
+        installItem(asset: built.asset, generation: generation)
+    }
 
-        installItem(asset: asset, generation: generation)
+    /// 系统内核影子接管：影子条目已就绪时整条目移
+    /// 交主播放器（先从影子播放器摘下，再经正式条
+    /// 目安装口装上——观察/看门狗/起始位置都走正
+    /// 式口径）；资源代理登记 key 与代理标记随条目
+    /// 转交本装载记账。未就绪不接管（走原路现开，
+    /// 不许比现状更慢），影子留待装载就绪后由预开
+    /// 入口换目标或按释放条件收尾
+    private func adoptSystemShadowIfMatching(
+        _ request: PlaybackRequest, generation: Int
+    ) -> Bool {
+        guard shadowState == .ready,
+              let item = shadowItem,
+              let player = shadowPlayer else { return false }
+        shadowItemObservation?.invalidate()
+        player.replaceCurrentItem(with: nil)
+        if shadowUsedProxy {
+            currentLoadUsedProxy = true
+        }
+        loaderKey = shadowLoaderKey
+        resetShadowSlot()
+        // 接管日记只记真切集装载的接管（恢复重载/小
+        // 窗换直连同集命中影子时不冒名）
+        if loadWasSwitch {
+            shadowTakeoverPending = true
+            shadowTakeoverConfirmed = true
+            shadowTakeoverStartedAt = loadStartedAt
+        }
+        installItem(item, generation: generation)
+        return true
     }
 
     /// 建 AVPlayerItem 并装上状态观察（首载与直连兜底共用）
     private func installItem(asset: AVURLAsset, generation: Int) {
         let item = AVPlayerItem(asset: asset)
+        installItem(item, generation: generation)
+    }
+
+    /// 装条目并挂状态观察：新建条目与切集影子接管
+    /// 的已就绪条目（2.2.6 线 2）共用——接管条目装
+    /// 观察时已是 readyToPlay、KVO 只报变化不会再
+    /// 触发，就绪处理在观察装好后按当前状态补发一
+    /// 次（见函数尾）
+    private func installItem(_ item: AVPlayerItem, generation: Int) {
         // 推荐流前向缓冲目标（修复轮 23）：默认 0 是
         // 「由系统决定」，馈流里实测后半集容易饿缓冲
         // 卡顿——馈流条目显式给 5 秒前向缓冲目标（只
@@ -3122,45 +3546,7 @@ final class PlaybackEngine: ObservableObject {
                 guard let self, generation == self.loadGeneration else { return }
                 switch item.status {
                 case .readyToPlay:
-                    self.phase = .ready
-                    // 首帧证据（2.2.2 线 C）：系统内核以
-                    // 条目 readyToPlay 为首帧/上屏证据
-                    // （与播放页切集卡口径一致：帧随至）
-                    self.noteFirstFrameEvidence()
-                    // 恢复预算不在这里清零（云盘修复）：
-                    // 「打开成功」不等于「播得动」——地址
-                    // 能开却撑不住播放时（ready 后立刻
-                    // FailedToPlayToEnd），旧版在这里清零
-                    // 会让恢复阶梯每轮都从满预算重来、
-                    // 永远到不了失败页，黑屏无限循环。
-                    // 预算改到 recordChainSuccessIfNeeded
-                    // 里、位置真推进后才清
-                    self.refreshTracks(item)
-                    // 小窗切直连的就绪回调（修复轮 16）：
-                    // 手动点小窗触发的切换以本条目就绪为
-                    // 完成信号，消费一次后由播放页接着启动
-                    if let handler = self.pipDirectReadyHandler {
-                        self.pipDirectReadyHandler = nil
-                        handler()
-                    }
-                    // 自动画中画的静默切换（修复轮 16）：
-                    // 代理条目就绪后换直连条目，小窗才
-                    // 成为可能；已是直连条目时内部守门跳过
-                    self.maybeSwapToDirectAssetForPiP(
-                        generation: generation)
-                    if self.pendingStartPosition > 1 {
-                        let target = self.pendingStartPosition
-                        self.pendingStartPosition = 0
-                        self.player.seek(
-                            to: CMTime(seconds: target, preferredTimescale: 600),
-                            toleranceBefore: .zero,
-                            toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600)
-                        ) { _ in
-                            if self.intentToPlay { self.play() }
-                        }
-                    } else if self.intentToPlay {
-                        self.play()
-                    }
+                    self.handleReadyItem(item, generation: generation)
                 case .failed:
                     let raw = Self.rawErrorText(item)
                     self.logItemDiagnostics(
@@ -3244,6 +3630,68 @@ final class PlaybackEngine: ObservableObject {
         // 入口在此（直连兜底与小窗直连切换也经本函
         // 数，与 scheduleLoadTimeout 同点挂载）
         noteKernelOpenStarted(generation: generation)
+        // 影子接管补发（2.2.6 线 2）：接管的条目在装
+        // 观察前已 readyToPlay，KVO 不会再报——按当
+        // 前状态补一次就绪处理；新建条目此刻状态为
+        // unknown，不触发此分支，行为与旧版一致
+        if item.status == .readyToPlay {
+            DispatchQueue.main.async { [weak self] in
+                guard let self,
+                      generation == self.loadGeneration
+                else { return }
+                self.handleReadyItem(item, generation: generation)
+            }
+        }
+    }
+
+    /// 条目就绪处理（原 installItem 的 KVO
+    /// readyToPlay 分支，新建与影子接管共用）：置就
+    /// 绪、记首帧证据、刷轨道、消费小窗直连就绪回
+    /// 调、按起始位置 seek 或直接播放
+    private func handleReadyItem(
+        _ item: AVPlayerItem, generation: Int
+    ) {
+        phase = .ready
+        // 首帧证据（2.2.2 线 C）：系统内核以条目
+        // readyToPlay 为首帧/上屏证据（与播放页切集
+        // 卡口径一致：帧随至）
+        noteFirstFrameEvidence()
+        // 恢复预算不在这里清零（云盘修复）：「打开
+        // 成功」不等于「播得动」——地址能开却撑不住
+        // 播放时（ready 后立刻 FailedToPlayToEnd），
+        // 旧版在这里清零会让恢复阶梯每轮都从满预算
+        // 重来、永远到不了失败页，黑屏无限循环。预
+        // 算改到 recordChainSuccessIfNeeded 里、位置
+        // 真推进后才清
+        refreshTracks(item)
+        // 小窗切直连的就绪回调（修复轮 16）：手动点
+        // 小窗触发的切换以本条目就绪为完成信号，消费
+        // 一次后由播放页接着启动
+        if let handler = pipDirectReadyHandler {
+            pipDirectReadyHandler = nil
+            handler()
+        }
+        // 自动画中画的静默切换（修复轮 16）：代理条
+        // 目就绪后换直连条目，小窗才成为可能；已是直
+        // 连条目时内部守门跳过
+        maybeSwapToDirectAssetForPiP(generation: generation)
+        if pendingStartPosition > 1 {
+            let target = pendingStartPosition
+            pendingStartPosition = 0
+            player.seek(
+                to: CMTime(seconds: target, preferredTimescale: 600),
+                toleranceBefore: .zero,
+                toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600)
+            ) { _ in
+                if self.intentToPlay { self.play() }
+            }
+        } else if intentToPlay {
+            play()
+        }
+        // 切集影子接管落定（2.2.6 线 2）：接管装载
+        // 的就绪在此落接管等待日记（非接管装载无标
+        // 记、无操作）
+        noteShadowTakeoverCompletedIfNeeded()
     }
 
     /// 「媒体损坏 / 格式不受支持」类确定性失败判定：
@@ -3422,9 +3870,34 @@ final class PlaybackEngine: ObservableObject {
         // 本地文件与远端播放列表（.m3u8）不走代理：
         // 前者无需取流，后者 FFmpeg 要按列表里的地址
         // 自行拉分片、且它直连时凭据头是全局生效的
+        // 切集影子接管（2.2.6 线 2）：影子已按同一计
+        // 划预开就绪时，复用影子的路由结果与代理
+        // token（不再重复注册），表面在 update 里按
+        // 地址命中影子层直接提升；影子未就绪/未命中
+        // 走下面原路现开。目标同集但影子是系统内核
+        // 的（选核改判）在此释放
+        var shadowAdopted: (
+            request: PlaybackRequest, token: String?
+        )?
+        if shadowState != .none,
+           Self.episodeShadowKey(for: request)
+            == shadowIdentityKey {
+            if shadowKernel == .avplayer {
+                releaseEpisodeShadow(reason: "内核路由变更")
+            } else if shadowState == .ready,
+                      let routedShadow = shadowRoutedRequest {
+                shadowAdopted = (routedShadow, shadowProxyToken)
+                resetShadowSlot()
+                shadowTakeoverPending = true
+                shadowTakeoverStartedAt = loadStartedAt
+            }
+        }
         releaseSoftwareProxy()
         var routed = request
-        if !request.isLocal, let url = request.url,
+        if let adopted = shadowAdopted {
+            routed = adopted.request
+            softwareProxyToken = adopted.token
+        } else if !request.isLocal, let url = request.url,
            url.scheme == "http" || url.scheme == "https" {
             if url.path.lowercased().hasSuffix(".m3u8") {
                 DiaryStore.shared.add(
@@ -3459,17 +3932,65 @@ final class PlaybackEngine: ObservableObject {
         // 首帧看门狗（2.2.2 线 C）：8 秒无首帧证据
         // 进恢复链，先于下面 30 秒加载超时兜底
         noteKernelOpenStarted(generation: generation)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-            guard let self,
-                  generation == self.loadGeneration,
-                  self.activeKernel == .software,
-                  self.phase == .loading else { return }
-            self.softwareKernelFailed("软件内核加载超时（30 秒没有开始播放）")
-        }
+        scheduleSoftwareLoadFallback(generation: generation, deferrals: 0)
         // ready 之后的独立看门狗（修复轮 14，H7）：
         // 上面这只只管 loading 阶段；就绪后内核挂死、
         // 进度回调停摆由这只兜底
         armSoftwareStallWatchdog(generation: generation)
+    }
+
+    /// 软件内核加载兜底（30 秒无首帧进展的最后收
+    /// 口；2.2.6 线 5 修 3 与首帧看门狗存活延长对
+    /// 齐）：旧版是 startSoftwareKernel 里的一次性
+    /// 30 秒定时器，与看门狗的代理存活延长（2.2.5
+    /// 线 C）互不知情——真机实证：看门狗因代理在
+    /// 进字节一路延长、要到 32 秒才落锤，兜底却在
+    /// 30 秒抢先以「没有开始播放」误杀（字节明明
+    /// 在流），终局文案还误导排查。现在兜底开火前
+    /// 先查同一份 proxyLiveness（口径与看门狗延长
+    /// 判定一致：活跃、有字节、最近字节在 5 秒
+    /// 内）：仍在进字节就顺延 8 秒再判，最多顺延
+    /// 3 次（与看门狗延长上限一致），耗尽才落锤。
+    /// 只对经回环代理取流的软件内核生效——
+    /// softwareProxyToken 为空（直连/本地/播放列
+    /// 表）时不顺延、维持 30 秒原判。与看门狗互
+    /// 斥：谁先落锤都汇入 handleFailure，其
+    /// !recovering 入口守卫挡退避期内的二次进入；
+    /// 落 failNow 时看门狗任务被取消且 phase 置
+    /// .failed，恢复重开则经 load() 推进
+    /// loadGeneration——两边的代际/phase 守卫随即
+    /// 双双失效，不会重复落锤
+    private func scheduleSoftwareLoadFallback(
+        generation: Int, deferrals: Int
+    ) {
+        let delay: TimeInterval = deferrals == 0 ? 30 : 8
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + delay
+        ) { [weak self] in
+            guard let self,
+                  generation == self.loadGeneration,
+                  self.activeKernel == .software,
+                  self.phase == .loading else { return }
+            if deferrals < 3, let token = self.softwareProxyToken {
+                let liveness = LocalFileServer.shared
+                    .proxyLiveness(token: token)
+                if liveness.active, liveness.forwardedBytes > 0,
+                   let lastByteAt = liveness.lastByteAt,
+                   Date().timeIntervalSince(lastByteAt) <= 5 {
+                    DiaryStore.shared.add(
+                        "软件内核加载兜底：代理仍在进字节，顺延（第 \(deferrals + 1) 次）"
+                    )
+                    self.scheduleSoftwareLoadFallback(
+                        generation: generation,
+                        deferrals: deferrals + 1
+                    )
+                    return
+                }
+            }
+            self.softwareKernelFailed(
+                "软件内核加载超时（30 秒没有开始播放）"
+            )
+        }
     }
 
     /// 注销本次软件内核的回环代理注册：延迟 5 秒执行，
@@ -3708,6 +4229,10 @@ final class PlaybackEngine: ObservableObject {
         // 起播耗时汇总（2.2.2 线 C）：软件内核先
         // ready 后首帧时内部会等首帧证据再落行
         logStartupTimingIfNeeded()
+        // 切集影子接管落定（2.2.6 线 2）：接管装载
+        // 的就绪在此落接管等待日记（需装载侧消费标
+        // 记与表面提升确认两齐，非接管装载无操作）
+        noteShadowTakeoverCompletedIfNeeded()
     }
 
     func noteSoftwareBuffering(_ buffering: Bool) {
@@ -3857,6 +4382,17 @@ final class PlaybackEngine: ObservableObject {
         recoveryRefreshes = 0
         formatFailureRetries = 0
         chainFormatFatal = false
+        // 链起点随成功续命（2.2.6 线 5 修 2）：旧版
+        // chainStartedAt 只在新播放重置，长播放中
+        // 途出故障时链龄早已超过 75 秒、首个失败即
+        // 撞总时限零恢复机会。真播成功即视为新链：
+        // 起点推到此刻、挂起累计一并清零（与
+        // chainActiveElapsed 的「墙钟链龄 − 挂起
+        // 累计」口径对齐，清后已消耗时长归零）。
+        // 连续失败链没有成功介入，75 秒约束照旧
+        chainStartedAt = Date()
+        chainSuspendedTotal = 0
+        chainSuspendedSince = nil
         if KernelMemoryStore.shared.record(kernel, for: request) {
             DiaryStore.shared.add(
                 "路由：\(kernel.displayName)播成功，已记住（来源 \(KernelMemoryStore.displaySource(forKey: KernelMemoryStore.key(for: request)))）"

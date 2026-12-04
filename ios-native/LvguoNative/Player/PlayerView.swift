@@ -1226,6 +1226,10 @@ struct PlayerPage: View {
             if settings.keepScreenAwake {
                 UIApplication.shared.isIdleTimerDisabled = false
             }
+            // 切集影子随页释放（2.2.6 线 2）：小窗托
+            // 管路径下引擎不关停，影子也必须放——待命
+            // 打开不许跟着托管续命白占解码器
+            engine.releaseEpisodeShadow(reason: "退出播放页")
             if pipBridge.isActive {
                 PlaybackKeepAlive.shared.adopt(engine, bridge: pipBridge)
             }
@@ -2010,6 +2014,15 @@ struct PlayerPage: View {
                 if let nextRequest = session.cachedEpisode(index + 1) {
                     PlaybackEngine.warmVariantGate(for: nextRequest)
                     LocalFileServer.shared.warmProxyFull(for: nextRequest)
+                    // 下一集影子预开（2.2.6 线 2）：在
+                    // 门控缓存与整集预下之上再进一步——
+                    // 播放器本体提前开到首帧冻住，切集
+                    // 命中时直接接管；未就绪/未命中时切
+                    // 集走原路，不许更慢
+                    engine.prepareNextEpisodeShadow(
+                        request: nextRequest,
+                        episodeNumber: index + 2
+                    )
                 }
             }
             if canPrevious { await onPrefetch(session, index - 1) }

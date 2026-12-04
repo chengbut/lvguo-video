@@ -58,6 +58,10 @@ struct LvguoNativeApp: App {
         _libraryStore = StateObject(
             wrappedValue: LibraryStore(dataDirectory: dataDirectory)
         )
+        // 日记自动上报装配（2.2.6 线 3）：装 DiaryStore
+        // 落失败页钩子 + 启动补发未发送日记；开关/令牌
+        // 不满足时全程静默
+        DiaryUploader.bootstrap(settings: _settingsStore.wrappedValue)
     }
 
     var body: some Scene {
