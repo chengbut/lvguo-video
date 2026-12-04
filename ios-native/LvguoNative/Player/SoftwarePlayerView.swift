@@ -276,6 +276,14 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     private var possibleObservation: NSKeyValueObservation?
     private var startWatchdog: DispatchWorkItem?
     private var lastStartManual = false
+    /// 场景未激活挂起的启动请求（2.2.10，与系统内核
+    /// 桥同口径）：启动瞬间场景不在 ForegroundActive
+    /// 时不硬调（必被 AVKitErrorDomain -1001 拒绝），
+    /// 挂起等场景回激活后补启一次；再失败走既有降
+    /// 级（播放不暂停、后台音频续播）
+    private var sceneDeferredStartManual: Bool?
+    private var sceneActivationObserver: NSObjectProtocol?
+    private var sceneRetryInFlight = false
     /// 待启动登记（修复轮 17）：start 时控制器刚被重建
     /// （图层已换），新控制器 possible 尚未评估——先
     /// 登记，等 possible 翻真后经 KVO 回调补启，不再
@@ -514,6 +522,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     private func teardownController() {
         startWatchdog?.cancel()
         startWatchdog = nil
+        // 场景挂起补启一并作废（2.2.10）
+        clearSceneDeferredStart()
+        sceneRetryInFlight = false
         cancelAlignmentSnapshots()
         possibleObservation = nil
         controller?.delegate = nil
@@ -525,6 +536,41 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     func refreshAutoStart() {
         controller?.canStartPictureInPictureAutomaticallyFromInline
             = autoStartEnabled
+    }
+
+    /// 场景未激活挂起（2.2.10，与系统内核桥同口径、
+    /// 共用 PiPBridge 的场景判定）：登记本次启动请
+    /// 求，场景回 ForegroundActive 后自动补启一次；
+    /// 挂起与补启各落一行日记
+    private func deferStartUntilSceneActive(manual: Bool) {
+        sceneDeferredStartManual = manual
+        DiaryStore.shared.add(
+            "软件内核小窗启动挂起：场景未激活，待回前台激活后补启")
+        guard sceneActivationObserver == nil else { return }
+        sceneActivationObserver = NotificationCenter.default
+            .addObserver(
+                forName: UIScene.didActivateNotification,
+                object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self,
+                      let manual = self.sceneDeferredStartManual
+                else { return }
+                self.clearSceneDeferredStart()
+                self.sceneRetryInFlight = true
+                DiaryStore.shared.add(
+                    "软件内核小窗启动补启：场景已回前台激活，补启一次")
+                self.start(manual: manual)
+            }
+    }
+
+    /// 作废挂起登记（启动成功/停止/拆除时调用），
+    /// 防已过时的补启迟到触发
+    private func clearSceneDeferredStart() {
+        sceneDeferredStartManual = nil
+        if let observer = sceneActivationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            sceneActivationObserver = nil
+        }
     }
 
     func start() { start(manual: true) }
@@ -565,7 +611,10 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
                 DiaryStore.shared.add(
                     "软件内核小窗：重建后 6 秒 possible 仍未翻真"
                 )
-                if self.pendingStartManual {
+                // 场景挂起补启在途时不抢先 toast（2.2.10）：
+                // 补启成败未定，先弹「暂不可用」会误导
+                if self.pendingStartManual,
+                   self.sceneDeferredStartManual == nil {
                     self.onFailed?("小窗暂不可用")
                 }
             }
@@ -626,6 +675,22 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     private func startNow(manual: Bool) {
         guard let controller else { return }
         lastStartManual = manual
+        // 场景预检（2.2.10，与系统内核桥同口径）：
+        // 场景不在 ForegroundActive 时硬调必被 AVKit
+        // 以 -1001 拒绝——不调，挂起待回激活后补启
+        // 一次；补启时仍未激活则不再挂起，按既有降
+        // 级收尾（只记日记/手动才 toast，播放不暂停）
+        if !PiPBridge.sceneIsForegroundActive() {
+            if sceneRetryInFlight {
+                sceneRetryInFlight = false
+                DiaryStore.shared.add(
+                    "软件内核小窗补启时场景仍未激活，放弃本次启动（声音继续播）")
+                if manual { onFailed?("小窗暂不可用") }
+                return
+            }
+            deferStartUntilSceneActive(manual: manual)
+            return
+        }
         // 请求时刻音频会话复核（修复轮 21，条目 0(c)）：
         // category 不是 .playback 时系统同样不给
         // possible——此前只查过系统内核链，这里在每次
@@ -647,6 +712,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         // 启动时抢先弹「暂不可用」，让用户以为点了没反应
         let watchdog = DispatchWorkItem { [weak self] in
             guard let self, !self.isActive else { return }
+            self.sceneRetryInFlight = false
             DiaryStore.shared.add(
                 "软件内核小窗启动 2.5 秒无响应（possible=\(self.isPossible)）")
             if self.lastStartManual {
@@ -660,6 +726,8 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
 
     func stop() {
         DiaryStore.shared.add("软件内核小窗停止请求")
+        clearSceneDeferredStart()
+        sceneRetryInFlight = false
         controller?.stopPictureInPicture()
     }
 
@@ -738,6 +806,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     ) {
         startWatchdog?.cancel()
         cancelAlignmentSnapshots()
+        // 场景挂起补启已达成或已无意义，一并作废（2.2.10）
+        clearSceneDeferredStart()
+        sceneRetryInFlight = false
         // 待启动已达成，清掉登记与看门狗（修复轮 17）
         pendingWatchdog?.cancel()
         pendingWatchdog = nil
@@ -785,6 +856,17 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             "软件内核小窗启动失败（系统原话）："
                 + Self.describeErrorChain(error)
         )
+        // 场景未激活的 -1001（2.2.10）：预检与调用之
+        // 间场景刚离开 ForegroundActive 的竞态——不
+        // 算终局失败，挂起待回激活后补启一次；补启
+        // 再失败才走下方既有降级（手动才 toast，播
+        // 放不暂停）
+        if PiPBridge.isSceneActivationStartError(error),
+           !sceneRetryInFlight {
+            deferStartUntilSceneActive(manual: lastStartManual)
+            return
+        }
+        sceneRetryInFlight = false
         if lastStartManual {
             onFailed?("小窗启动失败，请重试")
         }

@@ -2005,6 +2005,12 @@ final class PlaybackEngine: ObservableObject {
     /// 的 formatFatal 分支置位，scheduleRecovery
     /// 的轮换调用点见标记则本轮跳过并消费
     private var chainSkipRotationOnce = false
+    /// 恢复链重取址档位已用次数（2.2.10）：轮换无变
+    /// 体可换且失败属 403/回环打开失败类时，经模块
+    /// 重新取址换新计划的专用额度（每链最多 2 次，
+    /// 见 reResolveForChain）；与 chainStartedAt 同
+    /// 生命周期，链重置时清零
+    private var chainReResolves = 0
     private var recovering = false
     /// 恢复/重试取址任务句柄（修复轮 14，H6）：旧版两个
     /// Task 不捕获代次、不可取消，醒来无条件 load 旧集
@@ -2448,6 +2454,7 @@ final class PlaybackEngine: ObservableObject {
             chainHTTP403Hosts.removeAll()
             chainLastRecoveryRotated = false
             chainSkipRotationOnce = false
+            chainReResolves = 0
             formatFailureRetries = 0
             chainFormatFatal = false
             probeVerdict = nil
@@ -3343,6 +3350,27 @@ final class PlaybackEngine: ObservableObject {
         }
         for group in byURL.values {
             guard let first = group.first, let url = first.url else { continue }
+            // 链内探针经济（2.2.10）：该主机在本链已
+            // 被实播 403 判死（chainHTTP403Hosts）时，
+            // 盒头探针必然再吃一遍 403、结论也只会是
+            // 未判定——跳过实探，按未判定经同一送达
+            // 口送回（审计行写明跳过原因，与 403 探
+            // 针的实际结论口径一致）。只认本链判死
+            // 集：新链 load 已清集，正常首开的探针
+            // 语义分毫不动；跳过结论不入静态结论缓
+            // 存（与「未判定不入缓存」的既有口径一
+            // 致）。代理对正常首开的重试语义不在此列
+            if let host = url.host,
+               chainHTTP403Hosts.contains(host) {
+                DispatchQueue.main.async {
+                    deliver(
+                        group,
+                        .unknown("链内同主机已 403，跳过重复探针"),
+                        nil
+                    )
+                }
+                continue
+            }
             if let cached = Self.cachedVariantVerdict(
                 for: url.absoluteString
             ) {
@@ -5345,10 +5373,14 @@ final class PlaybackEngine: ObservableObject {
     /// rotated：本轮是否真的改选了变体——供
     /// scheduleRecovery 记 chainLastRecoveryRotated
     /// 驱动「正在切换备用线路」文案（2.2.5 审查
-    /// 修复）
+    /// 修复）。返回值带 exhausted（2.2.10）：本轮是
+    /// 否真的走到了「无剩余变体可换」的终局（守卫
+    /// 未触发/所选不在审计表中不算）——供
+    /// scheduleRecovery 的重取址档位判触发，只认
+    /// 这一口径，不许调用方拿 rotated=false 代替
     private func applyRecoveryVariantRotation(
         to request: PlaybackRequest
-    ) -> (request: PlaybackRequest, rotated: Bool) {
+    ) -> (request: PlaybackRequest, rotated: Bool, exhausted: Bool) {
         // 触发口径（2.2.5 线 A 补充）：所选变体地址
         // 命中变体排除集，或所选变体所在主机已整
         // 台判死——后者覆盖模块重取址换了新签名地
@@ -5357,10 +5389,10 @@ final class PlaybackEngine: ObservableObject {
         guard let selectedURL = request.url,
               chainExcludedVariantURLs.contains(selectedURL.absoluteString)
                 || chainExcludedHosts.contains(selectedURL.host ?? "")
-        else { return (request, false) }
+        else { return (request, false, false) }
         let targets = Self.variantAuditTargets(for: request)
         guard let selected = targets.first(where: { $0.isSelected })
-        else { return (request, false) }
+        else { return (request, false, false) }
         let failedHost = selectedURL.host ?? ""
         let variantCandidates = targets.filter { target in
             guard target.variant != nil, let url = target.url
@@ -5370,7 +5402,7 @@ final class PlaybackEngine: ObservableObject {
         }
         guard !variantCandidates.isEmpty else {
             DiaryStore.shared.add("恢复链换变体：无剩余变体可换")
-            return (request, false)
+            return (request, false, true)
         }
         // 主机级排除（2.2.5 线 A 补充）：候选先剔除
         // 已判死的主机；剔完仍有可选才启用，全在
@@ -5393,7 +5425,7 @@ final class PlaybackEngine: ObservableObject {
             ($0.url?.host ?? "") != failedHost
         }) ?? ordered.first, let variant = pick.variant else {
             DiaryStore.shared.add("恢复链换变体：无剩余变体可换")
-            return (request, false)
+            return (request, false, true)
         }
         if hostExclusionApplied, let pickHost = pick.url?.host,
            pickHost != failedHost {
@@ -5413,7 +5445,7 @@ final class PlaybackEngine: ObservableObject {
                 "恢复链换变体：排除 #\(selected.number)（主机 \(failedHost)），改选 #\(pick.number)（主机 \(pick.url?.host ?? "")）"
             )
         }
-        return (request.withVariant(variant), true)
+        return (request.withVariant(variant), true, false)
     }
 
     /// 恢复阶梯的一次取址调度（普通失败与格式类确认
@@ -5492,6 +5524,26 @@ final class PlaybackEngine: ObservableObject {
                     )
                     fresh = rotation.request
                     self.chainLastRecoveryRotated = rotation.rotated
+                    // 重取址档位（2.2.10）：轮换已无变
+                    // 体可换时，旧行为把同一套计划原样
+                    // 重装——对 403 死主机就是整轮探针+
+                    // 打开全白烧（2.2.9 真机 #21：10 秒
+                    // 三轮同墙、黑屏 24 秒）。改走专用
+                    // 档位经模块重新取址换新计划；档位
+                    // 不适用/没拿到更好计划时返回 nil，
+                    // 照旧以手头计划收尾，语义不变
+                    if rotation.exhausted,
+                       let renewed = await self.reResolveForChain(
+                           reason: reason, raw: raw, failed: fresh,
+                           generation: generation,
+                           keepPosition: keepPosition
+                       ) {
+                        fresh = renewed
+                    }
+                    // 档位内可能已耗尽代次/装载被释放：
+                    // 与取址回来同一口径复核，过期不装
+                    guard generation == self.loadGeneration,
+                          !self.loadRetired else { return }
                 }
                 self.inRecoveryChain = true
                 self.load(fresh, autoplay: true, isSwitch: false)
@@ -5510,6 +5562,107 @@ final class PlaybackEngine: ObservableObject {
                 )
             }
         }
+    }
+
+    /// 恢复链重取址档位（2.2.10）：轮换走到「无剩余
+    /// 变体可换」且失败属 403/回环打开失败类时，
+    /// scheduleRecovery 在原样重装死计划之前调这里。
+    /// 定位：排在变体轮换之后、整链放弃之前——轮换
+    /// 只能在手头计划的变体表里挑，表里没路时唯一
+    /// 还没试的是问模块要一套全新计划（新签名地址
+    /// 大概率落到别的 CDN 节点，403 在本仓是按集/
+    /// 按签名掷骰子的 CDN 行为，宿主换路靠的就是
+    /// 新地址）。边界：每链最多 2 次（chainReResolves，
+    /// 链重置清零）；每次发起前复核代次、装载作废
+    /// 标记与 75 秒前台预算（chainActiveElapsed，与
+    /// handleFailure 总时限同口径），任一不过即停；
+    /// 取址沿用既有 20 秒硬超时；模块报错/超时、
+    /// 或新计划仍无路（所选仍是同一条死地址、或对
+    /// 新计划轮换仍无变体）时消耗额度继续取下一次，
+    /// 额度用完返回 nil，调用方以手头计划按既有语
+    /// 义收尾——不新设失败终局、不无限循环。
+    /// 取址序号传本档位自己的次数（1/2）：onRecover
+    /// 的既有阶梯口径里小序号恒走「重新取地址」而
+    /// 非「同计划换变体」，档位要的正是前者
+    private func reResolveForChain(
+        reason: String, raw: String, failed: PlaybackRequest,
+        generation: Int, keepPosition: Double
+    ) async -> PlaybackRequest? {
+        // 触发分类：403 用主机判死的严格口径（防字
+        // 节数文案误触发整档）；回环打开失败与
+        // handleFailure 的豁免判定同口径
+        let qualifies = Self.failureLooksLikeHTTP403Strict(raw)
+            || Self.isLoopbackOpenFailure(
+                openedURL: activeKernel == .software
+                    ? softwareRequest?.url : nil,
+                raw: raw,
+                probeUnsupported: probeVerdict?.support == .unsupported
+            )
+        guard qualifies, let recover = onRecover else { return nil }
+        let deadHost = failed.url?.host ?? ""
+        while chainReResolves < 2 {
+            guard generation == loadGeneration, !loadRetired
+            else { return nil }
+            guard chainActiveElapsed <= 75 else {
+                DiaryStore.shared.add(
+                    "恢复链重取址：75 秒预算已尽，不再重取址"
+                )
+                return nil
+            }
+            chainReResolves += 1
+            let ordinal = chainReResolves
+            DiaryStore.shared.add(
+                "恢复链重取址：第 \(ordinal) 次"
+                    + "（轮换无变体可换，经模块重新取址换新计划）"
+            )
+            recoveryResolveStartedAt = Date()
+            let fresh: PlaybackRequest? = await withTimeout(
+                seconds: 20
+            ) {
+                await recover(reason, ordinal)
+            }
+            guard generation == loadGeneration, !loadRetired
+            else { return nil }
+            guard var fresh else {
+                DiaryStore.shared.add(
+                    "恢复链重取址：第 \(ordinal) 次未取到新计划"
+                        + "（模块报错/超时），按既有语义收尾"
+                )
+                return nil
+            }
+            if keepPosition > 1 {
+                fresh.startPosition = keepPosition
+            }
+            let newHost = fresh.url?.host ?? ""
+            let sameAddress = fresh.url?.absoluteString
+                == failed.url?.absoluteString
+            DiaryStore.shared.add(
+                "恢复链重取址：第 \(ordinal) 次拿到新计划：主机 "
+                    + "\(deadHost) → \(newHost)"
+                    + "（\(newHost == deadHost ? "同主机" : "已换主机")），"
+                    + "所选地址\(sameAddress ? "与死地址相同" : "为新地址")"
+            )
+            // 模块原样回了同一条死地址：再开必然同
+            // 墙，本次作废、额度内再取一次
+            if sameAddress { continue }
+            // 对新计划再走一次轮换：新地址未失败过
+            // 时轮换不触发、原样返回；所选仍落在已
+            // 判死主机/已排除地址时改选其余变体
+            let rotation = applyRecoveryVariantRotation(to: fresh)
+            if rotation.rotated {
+                chainLastRecoveryRotated = true
+                return rotation.request
+            }
+            if rotation.exhausted {
+                // 新计划仍无路：额度内继续取下一次
+                continue
+            }
+            return fresh
+        }
+        DiaryStore.shared.add(
+            "恢复链重取址：2 次额度已用完，仍无可换路线，按既有语义收尾"
+        )
+        return nil
     }
 
     /// 恢复链是否仍在预算内活跃（2.2.7 修复 1）：

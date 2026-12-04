@@ -27,6 +27,14 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     private var possibleObservation: NSKeyValueObservation?
     private var startWatchdog: DispatchWorkItem?
     private var lastStartManual = false
+    /// 场景未激活挂起的启动请求（2.2.10）：启动瞬间
+    /// 场景不在 ForegroundActive 时不硬调系统启动
+    /// （必被 AVKitErrorDomain -1001 拒绝），挂起等
+    /// 场景回激活后补启一次；补启标记防二次挂起，
+    /// 再失败走既有降级（播放不暂停、后台音频续播）
+    private var sceneDeferredStartManual: Bool?
+    private var sceneActivationObserver: NSObjectProtocol?
+    private var sceneRetryInFlight = false
     /// 切后台自动进小窗（修复轮 12）：由播放页按「自动
     /// 画中画」设置同步。标准链路是控制器上的
     /// canStartPictureInPictureAutomaticallyFromInline——
@@ -74,6 +82,63 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
 
     func start() { start(manual: true) }
 
+    /// 场景是否前台激活：AVKit 只在场景
+    /// ForegroundActive 时接受 startPictureInPicture，
+    /// 其余时刻调用直接被拒（见 isSceneActivationStartError）
+    static func sceneIsForegroundActive() -> Bool {
+        UIApplication.shared.connectedScenes.contains {
+            $0.activationState == .foregroundActive
+        }
+    }
+
+    /// 是否为「场景未激活」这一种启动失败：
+    /// AVKitErrorDomain -1001，系统原话 reason 明示
+    /// 场景 activation state 非 ForegroundActive
+    /// （2.2.8 真机日记 #19 实证）。软件内核桥共用
+    /// 此判定，两条小窗路径同口径
+    static func isSceneActivationStartError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == "AVKitErrorDomain"
+            && nsError.code == -1001
+    }
+
+    /// 场景未激活挂起（2.2.10）：登记本次启动请求，
+    /// 场景回 ForegroundActive（UIScene.didActivate
+    /// 通知）后自动补启一次——《后台播放标准》「自
+    /// 动小窗出不来要重试一次」的场景版落点。挂起
+    /// 与补启各落一行日记
+    private func deferStartUntilSceneActive(manual: Bool) {
+        sceneDeferredStartManual = manual
+        DiaryStore.shared.add(
+            "系统内核小窗启动挂起：场景未激活，待回前台激活后补启")
+        guard sceneActivationObserver == nil else { return }
+        sceneActivationObserver = NotificationCenter.default
+            .addObserver(
+                forName: UIScene.didActivateNotification,
+                object: nil, queue: .main
+            ) { [weak self] _ in
+                guard let self,
+                      let manual = self.sceneDeferredStartManual
+                else { return }
+                self.clearSceneDeferredStart()
+                self.sceneRetryInFlight = true
+                DiaryStore.shared.add(
+                    "系统内核小窗启动补启：场景已回前台激活，补启一次")
+                self.start(manual: manual)
+            }
+    }
+
+    /// 作废挂起登记（启动成功/停止/拆除时调用）：
+    /// 注销场景观察，防已过时的补启在页面已退出
+    /// 后迟到触发
+    private func clearSceneDeferredStart() {
+        sceneDeferredStartManual = nil
+        if let observer = sceneActivationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            sceneActivationObserver = nil
+        }
+    }
+
     /// 启动小窗（修复轮 13，与软件内核桥同一口径）：
     /// possible 为 false 也照样调系统启动，成败由
     /// delegate 回调与 2.5 秒看门狗兜底；手动启动
@@ -84,6 +149,23 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
             if manual { onFailed?("小窗暂不可用") }
             return
         }
+        // 场景预检（2.2.10）：场景不在 ForegroundActive
+        // 时硬调必被 AVKit 以 -1001 拒绝——不调，挂起
+        // 待回激活后补启一次；补启时仍未激活则不再挂
+        // 起，按既有降级收尾（只记日记/手动才 toast，
+        // 播放不暂停）
+        if !Self.sceneIsForegroundActive() {
+            if sceneRetryInFlight {
+                sceneRetryInFlight = false
+                DiaryStore.shared.add(
+                    "系统内核小窗补启时场景仍未激活，放弃本次启动（声音继续播）")
+                if manual { onFailed?("小窗暂不可用") }
+                return
+            }
+            lastStartManual = manual
+            deferStartUntilSceneActive(manual: manual)
+            return
+        }
         lastStartManual = manual
         DiaryStore.shared.add(
             "系统内核小窗启动请求（manual=\(manual) possible=\(isPossible)）")
@@ -91,6 +173,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         startWatchdog?.cancel()
         let watchdog = DispatchWorkItem { [weak self] in
             guard let self, !self.isActive else { return }
+            self.sceneRetryInFlight = false
             DiaryStore.shared.add(
                 "系统内核小窗启动 2.5 秒无响应（possible=\(self.isPossible)）")
             if self.lastStartManual {
@@ -157,6 +240,8 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
 
     func stop() {
         DiaryStore.shared.add("系统内核小窗停止请求")
+        clearSceneDeferredStart()
+        sceneRetryInFlight = false
         controller?.stopPictureInPicture()
     }
 
@@ -169,6 +254,9 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         guard !isActive else { return }
         startWatchdog?.cancel()
         startWatchdog = nil
+        // 场景挂起补启一并作废（2.2.10）
+        clearSceneDeferredStart()
+        sceneRetryInFlight = false
         // 待补启动一并作废（修复轮 16）
         pendingWatchdog?.cancel()
         pendingWatchdog = nil
@@ -189,6 +277,9 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         _ controller: AVPictureInPictureController
     ) {
         startWatchdog?.cancel()
+        // 场景挂起补启已达成或已无意义，一并作废（2.2.10）
+        clearSceneDeferredStart()
+        sceneRetryInFlight = false
         // 待补启动已达成，清掉其看门狗（修复轮 16）
         pendingWatchdog?.cancel()
         pendingWatchdog = nil
@@ -216,6 +307,17 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
             "系统内核小窗启动失败：\(error.localizedDescription)"
                 + "（\(nsError.domain) \(nsError.code)）"
         )
+        // 场景未激活的 -1001（2.2.10）：预检与调用之
+        // 间场景刚离开 ForegroundActive 的竞态——不
+        // 算终局失败，挂起待回激活后补启一次；补启
+        // 再失败才走下方既有降级（手动才 toast，播
+        // 放不暂停）
+        if Self.isSceneActivationStartError(error),
+           !sceneRetryInFlight {
+            deferStartUntilSceneActive(manual: lastStartManual)
+            return
+        }
+        sceneRetryInFlight = false
         if lastStartManual {
             onFailed?("小窗启动失败，请重试")
         }
