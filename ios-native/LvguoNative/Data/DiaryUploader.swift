@@ -218,6 +218,12 @@ final class DiaryUploader {
     private var lastTriggerLogAt = Date.distantPast
     private var lastSkipSignature = ""
     private var lastSkipAt = Date.distantPast
+    /// 连接检测落行去重：同一检测结果连续重复时不
+    /// 重复落日记行（设置页编辑仓库字段时每次指纹
+    /// 变化都触发检测、同结果曾在一分钟内刷 17 行）；
+    /// 结果一变（含网络失败原因变化）照常落行。只
+    /// 影响落行，检测与持久记录本身不变
+    private var lastValidationDiaryState: DiaryConnectionState?
 
     private static let pendingKey = "diaryUploadPendingV1"
     /// 上次成功上报时的日记哈希：启动时比对当前日记，
@@ -647,7 +653,10 @@ final class DiaryUploader {
             ),
             forKey: Self.checkFingerprintKey
         )
-        DiaryStore.shared.add("日记自动上报：连接检测——\(state.label)")
+        if state != lastValidationDiaryState {
+            lastValidationDiaryState = state
+            DiaryStore.shared.add("日记自动上报：连接检测——\(state.label)")
+        }
         return state
     }
 

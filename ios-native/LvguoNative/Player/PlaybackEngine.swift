@@ -2017,6 +2017,18 @@ final class PlaybackEngine: ObservableObject {
 
     // 看门狗状态
     private var loadGeneration = 0
+    /// 软件内核会话代次（代次绑定修复）：当前活着的
+    /// 软件内核会话是为哪一装载代次打开的，由
+    /// startSoftwareKernel 按其 generation 入参写入；
+    /// load() 与 shutdown() 先置 -1（无活会话）。软
+    /// 件内核的失败/首帧/结束回调不带代次（来自
+    /// SoftwarePlayerView 的 coordinator），一律按本
+    /// 值认领：与 loadGeneration 不符 = 旧会话迟到回
+    /// 调，静默丢弃——旧版只查 activeKernel，旧表面
+    /// 延迟拆除期间的迟到失败能打断已取代它的新装
+    /// 载、甚至咨询旧恢复链的时钟落失败页（2.2.7
+    /// 真机：失败页落下时新装载明明在正常播放）
+    private var softwareSessionGeneration = -1
     private var loadStartedAt = Date()
     private var loadWasSwitch = false
     private var lastPosition: Double = 0
@@ -2236,6 +2248,7 @@ final class PlaybackEngine: ObservableObject {
             control.kernelStop()
             softwareControl = nil
         }
+        softwareSessionGeneration = -1
         recoveryTask?.cancel()
         recoveryTask = nil
         retryTask?.cancel()
@@ -2337,6 +2350,10 @@ final class PlaybackEngine: ObservableObject {
         firstFrameWatchdogTask?.cancel()
         firstFrameWatchdogTask = nil
         recovering = false
+        // 软件会话代次失效（代次绑定修复）：新装载打
+        // 开自己的软件会话前，旧会话的一切迟到回调
+        // （失败/首帧/结束）都按过期处理
+        softwareSessionGeneration = -1
         intentToPlay = autoplay
         currentRequest = request
         pendingStartPosition = request.startPosition
@@ -3633,12 +3650,14 @@ final class PlaybackEngine: ObservableObject {
                         self.handleFailure(
                             reason: "open_exception",
                             raw: "代理打开失败：\(self.proxyFailureRaw)；直连打开失败：\(raw)",
-                            formatFatal: formatFatal
+                            formatFatal: formatFatal,
+                            generation: generation
                         )
                     } else {
                         self.handleFailure(
                             reason: "open_exception", raw: raw,
-                            formatFatal: formatFatal
+                            formatFatal: formatFatal,
+                            generation: generation
                         )
                     }
                 default:
@@ -3651,7 +3670,7 @@ final class PlaybackEngine: ObservableObject {
                 self?.presentationSize = item.presentationSize
             }
         }
-        observeItemNotifications(item)
+        observeItemNotifications(item, generation: generation)
         player.replaceCurrentItem(with: item)
         scheduleLoadTimeout(generation: generation)
         // 首帧看门狗（2.2.2 线 C）：系统内核的打开
@@ -3908,6 +3927,9 @@ final class PlaybackEngine: ObservableObject {
     /// 30 秒没就绪按软件内核失败处理（看门狗）
     private func startSoftwareKernel(_ request: PlaybackRequest, generation: Int) {
         guard request.url != nil else { return }
+        // 软件会话代次落定（代次绑定修复）：此后协调
+        // 器回调按本代次认领，直到下一次 load 失效
+        softwareSessionGeneration = generation
         triedSoftwareThisChain = true
         activeKernel = .software
         softwarePresentationSize = .zero
@@ -4054,7 +4076,8 @@ final class PlaybackEngine: ObservableObject {
                 }
             }
             self.softwareKernelFailed(
-                "软件内核加载超时（30 秒没有开始播放）"
+                message: "软件内核加载超时（30 秒没有开始播放）",
+                error: nil, forcedKind: .network, generation: generation
             )
         }
     }
@@ -4178,7 +4201,10 @@ final class PlaybackEngine: ObservableObject {
     /// 卡死按网络类处理——重新取址是唯一可用的解法，
     /// 且受恢复预算约束不会无限重试
     func softwareKernelFailed(_ message: String) {
-        softwareKernelFailed(message: message, error: nil, forcedKind: .network)
+        softwareKernelFailed(
+            message: message, error: nil, forcedKind: .network,
+            generation: softwareSessionGeneration
+        )
     }
 
     /// 软件内核失败（coordinator 回调，带错误对象）：
@@ -4190,12 +4216,28 @@ final class PlaybackEngine: ObservableObject {
     /// 内核先换它）；双内核都败或预算耗尽才落失败
     /// 页，失败页呈现软件内核的真实错误原文
     func softwareKernelFailed(message: String, error: NSError?) {
-        softwareKernelFailed(message: message, error: error, forcedKind: nil)
+        softwareKernelFailed(
+            message: message, error: error, forcedKind: nil,
+            generation: softwareSessionGeneration
+        )
     }
 
     private func softwareKernelFailed(
-        message: String, error: NSError?, forcedKind: SoftwareFailureKind?
+        message: String, error: NSError?, forcedKind: SoftwareFailureKind?,
+        generation: Int
     ) {
+        // 代次绑定（代次绑定修复）：失败只许作用于它
+        // 所属的装载代次。协调器回调按软件会话代次认
+        // 领（见 softwareSessionGeneration），引擎内看
+        // 门狗按其武装时捕获的代次认领；代次已被新装
+        // 载取代的一律静默丢弃——不进恢复链、不触发
+        // 整段重载、更不许落失败页
+        guard generation == loadGeneration else {
+            DiaryStore.shared.add(
+                "软件内核失败（过期代次 \(generation)，当前 \(loadGeneration)）：已忽略"
+            )
+            return
+        }
         guard activeKernel == .software else { return }
         let kind = forcedKind
             ?? Self.classifySoftwareFailure(error: error, message: message)
@@ -4207,7 +4249,8 @@ final class PlaybackEngine: ObservableObject {
         switch kind {
         case .http, .network:
             handleFailure(
-                reason: "open_exception", raw: fullText, formatFatal: false
+                reason: "open_exception", raw: fullText, formatFatal: false,
+                generation: generation
             )
         case .format:
             // 强制软件档不换核（修复轮 18）：如实走
@@ -4217,7 +4260,8 @@ final class PlaybackEngine: ObservableObject {
                 swapToAVPlayerAfterSoftwareFailure()
             } else {
                 handleFailure(
-                    reason: "open_exception", raw: fullText, formatFatal: true
+                    reason: "open_exception", raw: fullText, formatFatal: true,
+                    generation: generation
                 )
             }
         case .other:
@@ -4227,7 +4271,7 @@ final class PlaybackEngine: ObservableObject {
             } else {
                 handleFailure(
                     reason: "open_exception", raw: fullText,
-                    formatFatal: chainFormatFatal
+                    formatFatal: chainFormatFatal, generation: generation
                 )
             }
         }
@@ -4260,7 +4304,11 @@ final class PlaybackEngine: ObservableObject {
     /// 软件内核首帧已渲染（coordinator 以渲染视图
     /// 拿到解码帧为准）：记一行视图状态作上屏证据
     func noteSoftwareFirstFrame() {
-        guard activeKernel == .software, !softwareFirstFrameSeen else { return }
+        // 会话代次守卫（代次绑定修复）：旧会话迟到的
+        // 首帧证据不许替新装载记证据/置就绪/撤看门狗
+        guard activeKernel == .software,
+              softwareSessionGeneration == loadGeneration,
+              !softwareFirstFrameSeen else { return }
         softwareFirstFrameSeen = true
         // 首帧证据（2.2.2 线 C）：先记证据再走下面
         // 的置就绪，起播汇总里首帧段才量得到
@@ -4329,14 +4377,20 @@ final class PlaybackEngine: ObservableObject {
     /// 软件内核播放结束：与系统内核同一套收尾
     /// （进度落盘 + 连播回调由播放页的接线处理）
     func noteSoftwareEnded() {
-        guard activeKernel == .software else { return }
+        // 会话代次守卫（代次绑定修复）：旧会话迟到的
+        // 结束回调不许替新装载触发连播或提前结束定性
+        guard activeKernel == .software,
+              softwareSessionGeneration == loadGeneration else { return }
         if duration > 0 {
             onProgress?(duration, duration)
         }
         let expected = currentRequest?.expectedDuration ?? 0
         if expected > 0, duration > 0, expected - currentTime > 30,
            phase != .failed {
-            handleFailure(reason: "early_completion", raw: lastRawError)
+            handleFailure(
+                reason: "early_completion", raw: lastRawError,
+                generation: softwareSessionGeneration
+            )
             return
         }
         onEnded?()
@@ -4603,7 +4657,10 @@ final class PlaybackEngine: ObservableObject {
             // 链或换内核，代次/内核随之变化，看门狗
             // 自然停摆
             self.lastProgressAt = Date()
-            self.softwareKernelFailed("软件内核画面长时间没有进度")
+            self.softwareKernelFailed(
+                message: "软件内核画面长时间没有进度",
+                error: nil, forcedKind: .network, generation: generation
+            )
         }
     }
 
@@ -4617,7 +4674,8 @@ final class PlaybackEngine: ObservableObject {
             self.timedOut = true
             self.handleFailure(
                 reason: self.loadWasSwitch ? "swap_no_start" : "open_exception",
-                raw: "加载超时（30 秒没有开始播放）"
+                raw: "加载超时（30 秒没有开始播放）",
+                generation: generation
             )
         }
     }
@@ -4647,19 +4705,89 @@ final class PlaybackEngine: ObservableObject {
     /// 就延长再等一轮（最多 3 次），不抢在代理自
     /// 愈（20–45 秒尺度）之前落锤；字节已停、无字
     /// 节、非代理流或系统内核维持原判
+    /// 解码风暴早退（代次绑定修复，缺陷 2）：等待
+    /// 改为 0.4 秒一拍轮询（8 秒总长与延长口径不
+    /// 变）。没有结构化解码错误信号可用（FFmpeg
+    /// 日志桥的折叠计数是 SoftwarePlayerView 内的
+    /// 私有状态、无查询接口；KSPlayer 委托在风暴
+    /// 期间不报失败），改用代理信号：软件内核经回
+    /// 环代理取流时，若数据持续涌入（采样间隔内
+    /// 字节显著增长、总量过 1MB）而解码零帧、可播
+    /// 缓冲恒为零——数据在被消耗却解不出任何帧，
+    /// 即流已损坏的解码错误风暴（2.2.7 真机：POC
+    /// 找不到参考帧类错误 0.4 秒折叠上百次，旧版
+    /// 仍白等满 8 秒）——提前结束本次尝试进恢复链
+    /// 换变体。开火下限 waited 满 4 秒且风暴形态持
+    /// 续采样满 1.6 秒才成立（2.2.8 审查修正）：健
+    /// 康慢起播在解封装探测期同样零缓冲零帧（真机
+    /// 云盘 MKV 首帧 4.9 秒、其间字节早过 1MB），
+    /// 下限过低会误杀健康起播、把好变体记进链内排
+    /// 除；4 秒仍比原 8 秒超时快一半。与延长口径的分工：缓冲有
+    /// 增长（流活着、只是慢）走延长；缓冲恒零 +
+    /// 字节狂涨才走早退。直连/本地/播放列表（无代
+    /// 理 token）无此信号，维持 8 秒原判
     private func armFirstFrameWatchdog(generation: Int) {
         firstFrameWatchdogTask?.cancel()
         firstFrameEvidenceSeen = false
         firstFrameWatchdogExtensions = 0
         firstFrameWatchdogTask = Task { [weak self] in
+            // 本轮（两次延长判定之间）已等时长与风暴
+            // 采样基线：延长一轮后双双清零重计
+            var waited: TimeInterval = 0
+            var stormSampleBytes: Int64 = -1
+            var stormSampleWaited: TimeInterval = 0
             while true {
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                try? await Task.sleep(nanoseconds: 400_000_000)
                 guard let self, !Task.isCancelled,
                       generation == self.loadGeneration,
                       !self.firstFrameEvidenceSeen else { return }
                 guard self.phase == .loading
                         || (self.activeKernel == .software
                             && self.phase == .ready) else { return }
+                waited += 0.4
+                // 解码风暴早退判定（见函数头注）：仅软
+                // 件内核 + 回环代理 + 缓冲恒零时成立
+                if self.activeKernel == .software,
+                   let token = self.softwareProxyToken,
+                   self.bufferedPosition == 0 {
+                    let liveness = LocalFileServer.shared
+                        .proxyLiveness(token: token)
+                    var flowing = false
+                    if liveness.active, liveness.forwardedBytes > 0,
+                       let lastByteAt = liveness.lastByteAt,
+                       Date().timeIntervalSince(lastByteAt) <= 1.5 {
+                        flowing = true
+                    }
+                    if flowing,
+                       liveness.forwardedBytes >= 512_000 {
+                        if stormSampleBytes < 0 {
+                            stormSampleBytes = liveness.forwardedBytes
+                            stormSampleWaited = waited
+                        } else if waited >= 4.0,
+                                  waited - stormSampleWaited >= 1.6,
+                                  liveness.forwardedBytes
+                                    >= stormSampleBytes + 256_000,
+                                  liveness.forwardedBytes >= 1_000_000 {
+                            DiaryStore.shared.add(
+                                "起播首帧看门狗：代理已流入 \(liveness.forwardedBytes) 字节仍零帧零缓冲，疑似解码错误风暴，提前结束本次尝试"
+                            )
+                            self.handleFailure(
+                                reason: self.loadWasSwitch
+                                    ? "swap_no_start" : "open_exception",
+                                raw: "起播首帧提前终止（数据流入但解码零帧零缓冲，疑似解码错误风暴）",
+                                generation: generation
+                            )
+                            return
+                        }
+                    } else {
+                        // 字节停涨/未成规模：基线作废，
+                        // 不拿陈旧采样误判后续慢开播
+                        stormSampleBytes = -1
+                    }
+                } else {
+                    stormSampleBytes = -1
+                }
+                guard waited >= 8 else { continue }
                 if self.activeKernel == .software,
                    let token = self.softwareProxyToken,
                    self.firstFrameWatchdogExtensions < 3 {
@@ -4672,6 +4800,8 @@ final class PlaybackEngine: ObservableObject {
                         DiaryStore.shared.add(
                             "起播首帧看门狗：代理仍在进字节（已送 \(liveness.forwardedBytes) 字节），延长等待（第 \(self.firstFrameWatchdogExtensions) 次）"
                         )
+                        waited = 0
+                        stormSampleBytes = -1
                         continue
                     }
                 }
@@ -4694,7 +4824,8 @@ final class PlaybackEngine: ObservableObject {
                     reason: self.loadWasSwitch ? "swap_no_start" : "open_exception",
                     raw: extensions > 0
                         ? "起播首帧超时（已延长 \(extensions) 次仍无首帧）"
-                        : "起播首帧超时（8 秒没有首帧）"
+                        : "起播首帧超时（8 秒没有首帧）",
+                    generation: generation
                 )
                 return
             }
@@ -4871,7 +5002,24 @@ final class PlaybackEngine: ObservableObject {
 
     // MARK: 恢复（对齐 Flutter PlaybackRecovery）
 
-    private func handleFailure(reason: String, raw: String, formatFatal: Bool = false) {
+    private func handleFailure(
+        reason: String, raw: String, formatFatal: Bool = false,
+        generation: Int? = nil
+    ) {
+        // 代次绑定（代次绑定修复）：带代次的失败只许
+        // 作用于同代次的装载。旧代次的看门狗/内核回调
+        // 迟到时在此静默收手——不咨询恢复链时钟（旧
+        // 链的 75 秒总时限曾把正在正常播放的新装载
+        // 打落失败页）、不触发整段重载、不写当前装载
+        // 的失败记账。不带代次的调用是引擎自身当前状
+        // 态路径（周期 tick 卡死判定等），按当前代次
+        // 处理、语义不变
+        if let generation, generation != loadGeneration {
+            DiaryStore.shared.add(
+                "恢复链：过期代次（\(generation)，当前 \(loadGeneration)）的失败已忽略"
+            )
+            return
+        }
         lastFailureReason = reason
         lastRawError = raw
         guard !recovering, phase != .failed else { return }
@@ -5255,12 +5403,16 @@ final class PlaybackEngine: ObservableObject {
             } else if self.chainFormatFatal {
                 self.failNow(reason: reason, raw: raw)
             } else if self.recoveryAttempts < 6 {
-                self.handleFailure(reason: reason, raw: raw)
+                self.handleFailure(
+                    reason: reason, raw: raw, generation: generation
+                )
             } else {
                 // 预算已满：回 handleFailure 走它的耗尽
                 // 分支（可能先换软件内核再试），而不是
                 // 在这里直接落失败页绕过换内核的机会
-                self.handleFailure(reason: reason, raw: raw)
+                self.handleFailure(
+                    reason: reason, raw: raw, generation: generation
+                )
             }
         }
     }
@@ -5601,7 +5753,12 @@ final class PlaybackEngine: ObservableObject {
 
     // MARK: 通知（结束 / 卡顿即时自愈 / 音频中断）
 
-    private func observeItemNotifications(_ item: AVPlayerItem) {
+    /// 条目通知观察（代次绑定修复）：观察者随条目注
+    /// 册、只在下一次 installItem 时才被替换——切到
+    /// 软件内核后旧条目的迟到通知（播完/播中失败）
+    /// 曾能打进新装载。处理器一律先验代次，过期静
+    /// 默丢弃
+    private func observeItemNotifications(_ item: AVPlayerItem, generation: Int) {
         notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
         notificationObservers.removeAll()
         let center = NotificationCenter.default
@@ -5609,7 +5766,7 @@ final class PlaybackEngine: ObservableObject {
         notificationObservers.append(center.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
         ) { [weak self] _ in
-            guard let self else { return }
+            guard let self, generation == self.loadGeneration else { return }
             if self.duration > 0 {
                 self.onProgress?(self.duration, self.duration)
             }
@@ -5617,7 +5774,10 @@ final class PlaybackEngine: ObservableObject {
             let expected = self.currentRequest?.expectedDuration ?? 0
             if expected > 0, self.duration > 0, expected - self.currentTime > 30,
                self.phase != .failed {
-                self.handleFailure(reason: "early_completion", raw: self.lastRawError)
+                self.handleFailure(
+                    reason: "early_completion", raw: self.lastRawError,
+                    generation: generation
+                )
                 return
             }
             self.onEnded?()
@@ -5626,7 +5786,7 @@ final class PlaybackEngine: ObservableObject {
         notificationObservers.append(center.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
         ) { [weak self] note in
-            guard let self else { return }
+            guard let self, generation == self.loadGeneration else { return }
             let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             let formatFatal = Self.isFormatFatalError(
                 error.map { $0 as NSError }
@@ -5637,7 +5797,8 @@ final class PlaybackEngine: ObservableObject {
             self.handleFailure(
                 reason: "open_exception",
                 raw: error?.localizedDescription ?? self.lastRawError,
-                formatFatal: formatFatal
+                formatFatal: formatFatal,
+                generation: generation
             )
         })
 

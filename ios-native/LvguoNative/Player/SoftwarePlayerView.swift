@@ -369,15 +369,24 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         let layerID = ObjectIdentifier(source.layer)
         let metalView = source.player.videoOutput as? MetalPlayView
         let frameState: String
+        // 去重键用的帧状态类别（2.2.8）：入队计数每拍必
+        // 变，若进整行比较，去重永远不命中、采样行以帧
+        // 率刷屏（真机 5 分钟 166 行挤掉真证据）；类别
+        // 只记四态，计数仍留在落行的正文里
+        let frameStateKind: String
         if source.tap.enqueuedCount > 0 {
             frameState = "帧带 CVPixelBuffer（自有层已入队"
                 + " \(source.tap.enqueuedCount) 帧）"
+            frameStateKind = "已入队"
         } else if let pixelBuffer = metalView?.pixelBuffer {
             frameState = pixelBuffer.cvPixelBuffer != nil
                 ? "帧带 CVPixelBuffer（自有层尚未入队）"
                 : "帧无 CVPixelBuffer（帧只走 Metal 直渲，自有层无帧）"
+            frameStateKind = pixelBuffer.cvPixelBuffer != nil
+                ? "尚未入队" : "无CVPixelBuffer"
         } else {
             frameState = "尚无解码帧"
+            frameStateKind = "尚无解码帧"
         }
         // 控制器绑层与本行层同行对照（修复轮 20）：下个
         // 回合一眼看出控制器绑的是不是正在出画面的层
@@ -416,8 +425,17 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             + " · possible \(isPossible) · \(frameState)"
             + " · \(boundText) · \(treeText)"
             + " · \(source.tap.healthSummary)"
-        guard line != lastHealthLine else { return }
-        lastHealthLine = line
+        // 去重按稳定键（2.2.8）：层身份/状态/格式/绑层/
+        // 树形/帧类别/速率任一变化才落行，计数与 PTS 的
+        // 每拍跳动不再触发；正文仍记完整行（含计数）
+        let stableKey = "\(layerID)|\(source.layer.status.rawValue)"
+            + "|\(source.layer.isReadyForDisplay)"
+            + "|\(source.tap.formatToken ?? "无")"
+            + "|\(isPossible)|\(frameStateKind)"
+            + "|\(boundText)|\(treeText)"
+            + "|\(source.tap.healthKey)"
+        guard stableKey != lastHealthLine else { return }
+        lastHealthLine = stableKey
         DiaryStore.shared.add("软件内核小窗采样层：\(line)")
     }
 
@@ -959,6 +977,16 @@ final class SoftwarePiPFrameTap {
             + " · 末 PTS \(ptsText) · 时间基 rate"
             + " \(String(format: "%.2f", timebaseRate))"
             + " · 像素格式 \(formatText)"
+    }
+
+    /// 健康行去重键（2.2.8）：入队/丢弃计数与末 PTS 每
+    /// 拍必变，不能进比较键；只留时间基速率与像素格式
+    /// 这类状态量，状态真变时采样行照常落
+    var healthKey: String {
+        let formatText = pixelFormatCode.isEmpty
+            ? "无" : pixelFormatCode
+        return "rate \(String(format: "%.2f", timebaseRate))"
+            + " · 格式 \(formatText)"
     }
 
     /// OSType 四字符码原文（如 420v / BGRA）：像素

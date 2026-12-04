@@ -1588,7 +1588,16 @@ private struct FeedCellView: View {
     /// （防个别流不出首帧信号时永盖）；失败态不计
     /// 等待、保持盖图（交接帧已在盖图层按 .failed
     /// 即时撤下、留本条封面作失败占位），轮询总长
-    /// 自行收手防泄漏。撤除记一行带耗时的日记
+    /// 自行收手防泄漏。撤除记一行带耗时的日记。
+    /// 2.2.7 后修：未装载态（.idle）同样不计等待——
+    /// 激活在取址后被闸门挂起 defer 时 engine.load
+    /// 根本没发、引擎停在 .idle，旧版照样把 4 秒预
+    /// 算耗光走超时兜底（真机三条连着 4.1 秒撤盖、
+    /// 全程零内核日记即此形态）；预算只许在装载真
+    /// 正在途（.loading/.ready）时消耗，轮询耗尽时
+    /// 仍未装载就不撤盖——闸门恢复后的重入激活会
+    /// 重新武装本等待（整段激活与续放分支各有一处
+    /// 武装点，coverLifted 仍为假、守门都放行）
     private func armFirstFrameWait() {
         guard started, !coverLifted else { return }
         coverWaitGeneration += 1
@@ -1601,7 +1610,7 @@ private struct FeedCellView: View {
                 guard generation == coverWaitGeneration,
                       !coverLifted else { return }
                 if firstFrameEvidence() { break }
-                if engine.phase == .failed {
+                if engine.phase == .failed || engine.phase == .idle {
                     try? await Task.sleep(
                         nanoseconds: 300_000_000
                     )
@@ -1615,7 +1624,8 @@ private struct FeedCellView: View {
             }
             guard generation == coverWaitGeneration,
                   !coverLifted,
-                  engine.phase != .failed else { return }
+                  engine.phase != .failed,
+                  engine.phase != .idle else { return }
             let hadEvidence = firstFrameEvidence()
             coverLifted = true
             let elapsed = coverShownAt.map {
