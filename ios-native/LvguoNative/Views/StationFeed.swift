@@ -1406,6 +1406,19 @@ private struct FeedCellView: View {
                 releaseShadow(reason: "条目离场")
             }
             engine.pause()
+            // 打开播放页时作废还在加载中的装载（2.2.11）：
+            // pause 只停内核，不停恢复链——#23 实证：
+            // 推荐流引擎在用户进播放页后链照跑，75 秒
+            // 后落失败页，而用户正在看另一集正常播放。
+            // 只限 phase == .loading（链可能活着、首帧
+            // 未到）：已在播的装载链已闲置，照旧只暂停、
+            // 回来即时续播，不改正常回路。影子已接时上
+            // 面 releaseShadow 已作废过（幂等，重复调
+            // 用直接返回）。滚动回收仍走下面 2 秒延迟
+            // 关停，回来整段重来
+            if showPlayer, engine.phase == .loading {
+                engine.retireCurrentLoad(reason: "打开播放页")
+            }
             guard !showPlayer else { return }
             pendingShutdown?.cancel()
             let engine = engine
@@ -1667,14 +1680,22 @@ private struct FeedCellView: View {
         if started {
             // 已有激活在途：它会把流程走完，不叠第二份
             if activating { return }
-            if engine.phase == .idle || engine.phase == .failed {
-                // 引擎已关停过、或上次装载落进失败态：
-                // 只 play() 是空转，整段重新激活（修复
-                // 轮 23：旧版对 .failed 只跳过 play 就
-                // 返回，条目永远停在失败画面没人重试）
+            if engine.phase == .idle || engine.phase == .failed
+                || engine.isCurrentLoadRetired {
+                // 引擎已关停过、上次装载落进失败态、或
+                // 装载已在打开播放页时作废（2.2.11）：
+                // 只 play() 是空转（作废的装载 resume
+                // 后失败会被静默丢掉），整段重新激活
+                // （修复轮 23：旧版对 .failed 只跳过
+                // play 就返回，条目永远停在失败画面没
+                // 人重试）
                 if engine.phase == .failed {
                     DiaryStore.shared.add(
                         "推荐流：《\(item.title)》引擎处于失败态，整段重新激活"
+                    )
+                } else if engine.isCurrentLoadRetired {
+                    DiaryStore.shared.add(
+                        "推荐流：《\(item.title)》装载已作废，整段重新激活"
                     )
                 }
                 started = false

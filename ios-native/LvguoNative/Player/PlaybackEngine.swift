@@ -2287,6 +2287,11 @@ final class PlaybackEngine: ObservableObject {
         DiaryStore.shared.add("播放引擎已关停（退出播放页）")
     }
 
+    /// 当前装载是否已被外部释放（2.2.11）：推荐流
+    /// 在播放页打开时作废本条装载、回来时据此整段
+    /// 重新激活，而不是 resume 一个已作废的装载
+    var isCurrentLoadRetired: Bool { loadRetired }
+
     /// 装载被外部释放（2.2.9）：推荐流影子释放等路
     /// 径丢弃当前装载时调用——这类终止既不走 load()
     /// （代次不变）也不走 shutdown()（引擎还要复
@@ -5131,6 +5136,21 @@ final class PlaybackEngine: ObservableObject {
             )
             return
         }
+        // 引擎已关停（2.2.11）：退出播放页后迟到的
+        // 内核失败（在途打开的 FFmpeg 报错、加载超
+        // 时、看门狗漏网）不许再进恢复链——#25/#27
+        // 实证：关停后 0.1 秒到的失败照旧排恢复、
+        // 6 秒后重装同一死计划，链在已退出的引擎
+        // 上复活、走到失败页。shutdown() 已取消在
+        // 途任务，但取消拦不住「关停后新到」的失败
+        // 回调，这里是唯一关口。正常装载从不关停，
+        // 当前代次失败语义不变
+        if didShutdown {
+            DiaryStore.shared.add(
+                "恢复链：引擎已关停，失败不再处理"
+            )
+            return
+        }
         lastFailureReason = reason
         lastRawError = raw
         guard !recovering, phase != .failed else { return }
@@ -5473,6 +5493,14 @@ final class PlaybackEngine: ObservableObject {
         let keepPosition = currentTime
         recoveryTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            // 取消显式复核（2.2.11）：failNow 与
+            // shutdown() 都 cancel 本任务，但 try? 把
+            // sleep 的 CancellationError 吞掉、任务会
+            // 照旧往下取址重装——#25 实证：失败页落
+            // 后 1.9 秒链又重装，走到第二个失败页。
+            // 睡眠醒来先查取消，取消即收手；代次守
+            // 卫不变
+            guard !Task.isCancelled else { return }
             guard let self, generation == self.loadGeneration else { return }
             let recover = self.onRecover
             // 重新取址也要有硬超时（优化轮 ⑮）：模块
@@ -5489,7 +5517,10 @@ final class PlaybackEngine: ObservableObject {
             } else {
                 fresh = nil
             }
-            guard generation == self.loadGeneration else { return }
+            guard generation == self.loadGeneration,
+                  !Task.isCancelled,
+                  self.phase != .failed,
+                  !self.didShutdown else { return }
             self.recovering = false
             // 装载已随释放作废（2.2.9）：退避/取址期
             // 间装载被释放时（retire 已取消本任务，但
@@ -5541,9 +5572,14 @@ final class PlaybackEngine: ObservableObject {
                         fresh = renewed
                     }
                     // 档位内可能已耗尽代次/装载被释放：
-                    // 与取址回来同一口径复核，过期不装
+                    // 与取址回来同一口径复核，过期不装。
+                    // 2.2.11：档位等待期间也可能已落失败
+                    // 页（看门狗/预算在另一路落锤）或引
+                    // 擎已关停——同样不许重装
                     guard generation == self.loadGeneration,
-                          !self.loadRetired else { return }
+                          !self.loadRetired,
+                          self.phase != .failed,
+                          !self.didShutdown else { return }
                 }
                 self.inRecoveryChain = true
                 self.load(fresh, autoplay: true, isSwitch: false)
@@ -5577,10 +5613,11 @@ final class PlaybackEngine: ObservableObject {
     /// 标记与 75 秒前台预算（chainActiveElapsed，与
     /// handleFailure 总时限同口径），任一不过即停；
     /// 取址沿用既有 20 秒硬超时；模块报错/超时、
-    /// 或新计划仍无路（所选仍是同一条死地址、或对
-    /// 新计划轮换仍无变体）时消耗额度继续取下一次，
-    /// 额度用完返回 nil，调用方以手头计划按既有语
-    /// 义收尾——不新设失败终局、不无限循环。
+    /// 或对新计划轮换仍无变体时消耗额度继续取下一
+    /// 次；所选与死地址相同时本轮停档、剩余额度留
+    /// 待下一轮（2.2.11：同轮内立即再取只会拿到同
+    /// 一地址）；额度用完返回 nil，调用方以手头计划
+    /// 按既有语义收尾——不新设失败终局、不无限循环。
     /// 取址序号传本档位自己的次数（1/2）：onRecover
     /// 的既有阶梯口径里小序号恒走「重新取地址」而
     /// 非「同计划换变体」，档位要的正是前者
@@ -5616,11 +5653,19 @@ final class PlaybackEngine: ObservableObject {
                     + "（轮换无变体可换，经模块重新取址换新计划）"
             )
             recoveryResolveStartedAt = Date()
+            // 取址耗时取证（2.2.11）：#27 两次重取址同
+            // 秒回包且地址完全相同——记耗时以便下轮
+            // 排查区分「模块侧缓存/确定性签名」（毫秒
+            // 级回包）与「真重新签名」（网络级耗时）
+            let resolveStarted = Date()
             let fresh: PlaybackRequest? = await withTimeout(
                 seconds: 20
             ) {
                 await recover(reason, ordinal)
             }
+            let resolveMs = Int(
+                Date().timeIntervalSince(resolveStarted) * 1000
+            )
             guard generation == loadGeneration, !loadRetired
             else { return nil }
             guard var fresh else {
@@ -5641,10 +5686,27 @@ final class PlaybackEngine: ObservableObject {
                     + "\(deadHost) → \(newHost)"
                     + "（\(newHost == deadHost ? "同主机" : "已换主机")），"
                     + "所选地址\(sameAddress ? "与死地址相同" : "为新地址")"
+                    + "（取址耗时 \(resolveMs) 毫秒）"
             )
-            // 模块原样回了同一条死地址：再开必然同
-            // 墙，本次作废、额度内再取一次
-            if sameAddress { continue }
+            // 模块原样回了同一条死地址：2.2.10 的
+            // 「本次作废、额度内再取」假定下一次取址
+            // 会不同——#27 实证不成立：同轮内连续两
+            // 次取址同秒回包、地址完全相同（模块侧
+            // 短窗内回同一签名地址，宿主侧三次取址
+            // 全同）。立即再取只是白烧额度，改成本
+            // 轮停档、额度留待下一轮：链的正常轮次
+            // 本就每轮重新取址一次，间隔由轮次退避
+            // +打开耗时自然拉开，模块轮换签名才有
+            // 机会落到新地址。档位触发分类、次数上
+            // 限、预算口径均不动
+            if sameAddress {
+                DiaryStore.shared.add(
+                    "恢复链重取址：第 \(ordinal) 次同地址，"
+                        + "模块本轮无新路，本次不再立即再取，"
+                        + "剩余额度留待下一轮"
+                )
+                return nil
+            }
             // 对新计划再走一次轮换：新地址未失败过
             // 时轮换不触发、原样返回；所选仍落在已
             // 判死主机/已排除地址时改选其余变体
@@ -5783,7 +5845,12 @@ final class PlaybackEngine: ObservableObject {
             let generation = loadGeneration
             retryTask = Task { [weak self] in
                 let fresh = await onRecover("manual_retry", 0)
-                guard let self, generation == self.loadGeneration else { return }
+                // 2.2.11：与恢复链同类口子——关停/取消
+                // 后取址回来不许重装（retryTask 的取消
+                // 同样只 cancel 任务，不拦取址回来后的
+                // load）
+                guard let self, generation == self.loadGeneration,
+                      !Task.isCancelled, !self.didShutdown else { return }
                 self.recovering = false
                 if var fresh {
                     fresh.startPosition = position
