@@ -558,6 +558,11 @@ final class FeedPlaybackGate: ObservableObject {
     /// 核条目采不到帧、不交接（保持封面打底）
     @Published var handoffFrame: UIImage?
     @Published var handoffSourceId: String?
+    /// 交接帧的捕获时刻（修复轮 37）：快照是异步的，
+    /// 快滑时旧条快照可能晚于新条快照到达——存入门
+    /// 时按捕获时刻比序，旧帧不许倒灌覆盖新帧。只作
+    /// 比序用、不驱动视图，故不 @Published
+    var handoffCapturedAt: Date = .distantPast
 }
 
 /// 站源推荐流：全屏条目上下滑动切换（分页吸附），
@@ -931,6 +936,15 @@ private struct FeedCellView: View {
     /// 预热任务句柄（修复轮 29）：激活时若预热在途，
     /// 先等它落地再决策，不再整段重启作废预热
     @State private var preheatTask: Task<Void, Never>?
+    /// 盖图撤除状态（修复轮 37）：过渡盖图（上一条
+    /// 末帧/本条封面）改绑首帧上屏证据撤除、不再绑
+    /// phase == .ready——ready 只说明条目可播，帧可
+    /// 能还没上屏，盖图先撤会闪黑、后撤又卡一下。
+    /// coverWaitGeneration 作废旧轮询，coverShownAt
+    /// 记盖图起始时刻供撤除日记算耗时
+    @State private var coverLifted = false
+    @State private var coverWaitGeneration = 0
+    @State private var coverShownAt: Date?
     /// 氛围填充采样帧（修复轮 36）：横屏内容在播时
     /// 每 4 秒经软件内核采样一帧当前画面，作上下留
     /// 边的模糊背景；无帧时氛围层用封面图兜底
@@ -1064,13 +1078,14 @@ private struct FeedCellView: View {
     var body: some View {
         ZStack {
             Color.black
-            // 打底画面：刚滑入且自身首帧未就绪时，先用
+            // 打底画面：刚滑入且自身首帧未上屏时，先用
             // 上一条的末帧定格（经闸门交接，修复轮 36）
             // 顶替——切换瞬间不再整屏跳回封面海报；没
             // 有交接帧（冷启动首条 / 系统内核条目采不
             // 到帧）时用封面打底：解析中/失败时就是占
-            // 位画面
-            if isActive, engine.phase != .ready,
+            // 位画面。撤除时机绑首帧证据（修复轮 37，
+            // 见 coverLifted），不再绑 phase == .ready
+            if isActive, !coverLifted,
                engine.phase != .failed,
                gate.handoffFrame != nil,
                gate.handoffSourceId != item.id {
@@ -1119,14 +1134,18 @@ private struct FeedCellView: View {
                 }
             }
             // 出画前占位（修复轮 23）：播放表面在首帧
-            // 前是纯黑，引擎未就绪（phase != .ready）
-            // 期间把占位盖在表面之上，出画后撤掉——
-            // 切换/首开不再先闪一段黑屏。失败态也保持
-            // 占位（phase == .failed 不等于 ready）。
+            // 前是纯黑，首帧上屏前把占位盖在表面之上，
+            // 出画后撤掉——切换/首开不再先闪一段黑屏。
+            // 失败态也保持占位（phase == .failed 时盖图
+            // 不撤，见 armFirstFrameWait）。撤除时机绑
+            // 首帧证据（修复轮 37）：旧版绑 phase ==
+            // .ready，ready 只说明条目可播、帧未必已上
+            // 屏，盖图在 ready 当刻撤除后还要等帧，形成
+            // 「封面在下一条开始时卡一下」
             // 占位取材（修复轮 36）：横屏用氛围层（与
             // 就绪后的留边填充一致、不跳变）；竖屏用
             // 上一条末帧定格顶替封面；都没有才用封面
-            if started, engine.phase != .ready {
+            if started, !coverLifted {
                 if isLandscapeContent {
                     ambientBackground
                 } else if isActive, engine.phase != .failed,
@@ -1241,7 +1260,25 @@ private struct FeedCellView: View {
         }
         .onChange(of: isNext) { _, next in
             // 刚成为下一条（修复轮 25）：开始引擎预热
-            if next { startPreheat() }
+            if next {
+                startPreheat()
+            } else if !isActive, preheating {
+                // 被快滑越过（修复轮 37）：还没轮到就已
+                // 不是下一条——在途预热继续装载只会和
+                // 落点条的取址/开流抢带宽与 CPU，当场
+                // 取消；代次自增让已在 await 中的预热在
+                // 下一个守门处收手、不落装载。正被激活
+                // 接管的预热（isActive 为真）不在此列，
+                // 那条路由 activateIfNeeded 等它落地
+                preheatTask?.cancel()
+                preheatTask = nil
+                preheating = false
+                activationGeneration += 1
+                DiaryStore.shared.add(
+                    "推荐流预热取消：《\(item.title)》已被滑过，"
+                        + "停预热省资源"
+                )
+            }
         }
         .onChange(of: isActive) { _, active in
             if active {
@@ -1261,6 +1298,19 @@ private struct FeedCellView: View {
                 // 渡打底
                 captureHandoffFrame()
                 engine.pause()
+                // 旧条资源释放（修复轮 37）：pause 即停
+                // 软件内核解码推进 / 系统内核的继续取
+                // 流缓冲（馈流前向缓冲只有 5 秒、填满
+                // 即停）。引擎对象与已装载内容保留——
+                // 滑回来要直接续放；shutdown 与
+                // kernelStop 都是终局拆除（引擎一次性
+                // 关停 / 表面即时拆解），滑走当刻用会
+                // 把滑回路径打成冷启动，故只留给
+                // onDisappear 的 2 秒兜底
+                DiaryStore.shared.add(
+                    "推荐流旧条释放：《\(item.title)》已暂停，"
+                        + "停取流与解码推进（引擎保留待滑回）"
+                )
             }
         }
         .onChange(of: gate.suspended) { _, suspended in
@@ -1401,11 +1451,16 @@ private struct FeedCellView: View {
 
     /// 末帧交接（修复轮 36）：本条在播且是软件内核
     /// 时，把当前帧定格存进闸门，滑入的新条在自身
-    /// 首帧就绪前拿它作过渡打底。系统内核没有公开
+    /// 首帧上屏前拿它作过渡打底。系统内核没有公开
     /// 快照 API（kernelSnapshot 只在软件内核控制协
     /// 议上），采不到就不交接、新条保持封面打底。
     /// 采样是异步任务、与随后的暂停并行：暂停不清
     /// 已渲染帧，采到的仍是最后画面
+    /// 晚到处理（修复轮 37）：快照晚到时若新条盖图
+    /// 还没撤（首帧未上屏），存入闸门即被它的盖图
+    /// 层实时取用、构成补交接；若快滑下已有更新的
+    /// 快照存入（捕获时刻更晚），旧帧不许倒灌覆
+    /// 盖，按捕获时刻比序丢弃
     private func captureHandoffFrame() {
         guard started, engine.phase == .ready,
               engine.activeKernel == .software,
@@ -1413,14 +1468,86 @@ private struct FeedCellView: View {
         else { return }
         let sourceId = item.id
         let title = item.title
+        let capturedAt = Date()
         Task {
             if let cgImage = await control.kernelSnapshot() {
+                guard capturedAt >= gate.handoffCapturedAt
+                else {
+                    DiaryStore.shared.add(
+                        "推荐流末帧交接：《\(title)》快照晚到"
+                            + "且已有更新交接帧，丢弃"
+                    )
+                    return
+                }
                 gate.handoffFrame = UIImage(cgImage: cgImage)
                 gate.handoffSourceId = sourceId
+                gate.handoffCapturedAt = capturedAt
                 DiaryStore.shared.add(
                     "推荐流末帧交接：《\(title)》末帧已存闸门作切条过渡"
                 )
             }
+        }
+    }
+
+    /// 首帧上屏证据（修复轮 37）：软件内核查渲染视
+    /// 图真拿到过解码帧（与播放页 dismissCardOn
+    /// FirstFrame 同一口径）；系统内核没有对 cell
+    /// 开放的图层句柄，取引擎已发布的「就绪 + 在
+    /// 播」组合——timeControlStatus 落到 playing 时
+    /// 帧已进渲染管线，是 cell 可见信号里最可靠的
+    private func firstFrameEvidence() -> Bool {
+        if engine.activeKernel == .software {
+            return engine.softwareControl?
+                .kernelHasRenderedFrame() ?? false
+        }
+        return engine.phase == .ready && engine.isPlaying
+    }
+
+    /// 等首帧证据撤盖图（修复轮 37，参照播放页
+    /// dismissCardOnFirstFrame）：150 毫秒一拍轮询，
+    /// 非失败态累计等满约 4 秒仍无证据就兜底撤除
+    /// （防个别流不出首帧信号时永盖）；失败态不计
+    /// 等待、保持盖图（交接帧已在盖图层按 .failed
+    /// 即时撤下、留本条封面作失败占位），轮询总长
+    /// 自行收手防泄漏。撤除记一行带耗时的日记
+    private func armFirstFrameWait() {
+        guard started, !coverLifted else { return }
+        coverWaitGeneration += 1
+        let generation = coverWaitGeneration
+        if coverShownAt == nil { coverShownAt = Date() }
+        let title = item.title
+        Task {
+            var waited: TimeInterval = 0
+            for _ in 0..<200 {
+                guard generation == coverWaitGeneration,
+                      !coverLifted else { return }
+                if firstFrameEvidence() { break }
+                if engine.phase == .failed {
+                    try? await Task.sleep(
+                        nanoseconds: 300_000_000
+                    )
+                    continue
+                }
+                try? await Task.sleep(
+                    nanoseconds: 150_000_000
+                )
+                waited += 0.15
+                if waited >= 4.0 { break }
+            }
+            guard generation == coverWaitGeneration,
+                  !coverLifted,
+                  engine.phase != .failed else { return }
+            let hadEvidence = firstFrameEvidence()
+            coverLifted = true
+            let elapsed = coverShownAt.map {
+                Int(Date().timeIntervalSince($0) * 1000)
+            } ?? 0
+            DiaryStore.shared.add(
+                "推荐流首帧撤盖：《\(title)》"
+                    + "（\(hadEvidence ? "首帧证据到手" : "超时兜底撤盖")，"
+                    + "盖图共 \(elapsed) 毫秒）"
+            )
+            coverShownAt = nil
         }
     }
 
@@ -1460,6 +1587,10 @@ private struct FeedCellView: View {
                 started = false
             } else {
                 syncFromHistory()
+                // 盖图未撤时补上首帧等待（修复轮 37）：
+                // 预热装载 / 挂起恢复走的都是这条续放
+                // 路，整段激活的武装点覆盖不到
+                if !coverLifted { armFirstFrameWait() }
                 engine.play()
                 return
             }
@@ -1471,6 +1602,11 @@ private struct FeedCellView: View {
         started = true
         failed = false
         resolving = true
+        // 盖图按本次装载重新武装（修复轮 37）：从这
+        // 一刻起计盖图耗时，等首帧证据撤除
+        coverLifted = false
+        coverShownAt = Date()
+        armFirstFrameWait()
         defer {
             if generation == activationGeneration {
                 resolving = false

@@ -1971,6 +1971,32 @@ final class PlaybackEngine: ObservableObject {
     private var lastProgressAt = Date()
     private var timedOut = false
 
+    /// 首帧看门狗（2.2.2 线 C）：内核打开后 8 秒没
+    /// 有首帧证据，按一次加载失败走 handleFailure
+    /// 恢复链——旧版只有 30 秒加载超时兜底，且软件
+    /// 内核自报 ready 后帧永不渲染的假播放（位置是
+    /// 墙钟推算、照走不误）任何看门狗都不触发，用户
+    /// 只能对着封面/转圈干等。代次守卫与取消口径同
+    /// recoveryTask；证据到达即取消
+    private var firstFrameWatchdogTask: Task<Void, Never>?
+    /// 本次内核打开的首帧证据已到（软件内核 = 首帧
+    /// 已渲染；系统内核 = 条目 readyToPlay，与播放页
+    /// 切集卡的既有口径一致）；每次打开由 arm 复位
+    private var firstFrameEvidenceSeen = false
+
+    // 起播阶段计时（2.2.2 线 C）：每次 load 重置，
+    // 落 ready 时汇总一行；取不到的阶段记 -。取址
+    // 段只有恢复链重取址量得到（发起时刻记在
+    // recoveryResolveStartedAt），门控段只有走变体
+    // 门控的 load 有，打开/首帧段以两个内核的打开
+    // 入口与首帧证据点为准
+    private var stageResolveDurationMs: Int?
+    private var stageGateDecidedAt: Date?
+    private var stageKernelOpenAt: Date?
+    private var stageFirstFrameAt: Date?
+    private var startupTimingLogged = false
+    private var recoveryResolveStartedAt: Date?
+
     // 画面调节与 A-B 循环
     private var eqBrightness = 0
     private var eqContrast = 0
@@ -2155,6 +2181,8 @@ final class PlaybackEngine: ObservableObject {
         recoveryTask = nil
         retryTask?.cancel()
         retryTask = nil
+        firstFrameWatchdogTask?.cancel()
+        firstFrameWatchdogTask = nil
         intentToPlay = false
         player.pause()
         itemStatusObservation?.invalidate()
@@ -2227,6 +2255,8 @@ final class PlaybackEngine: ObservableObject {
         recoveryTask = nil
         retryTask?.cancel()
         retryTask = nil
+        firstFrameWatchdogTask?.cancel()
+        firstFrameWatchdogTask = nil
         recovering = false
         intentToPlay = autoplay
         currentRequest = request
@@ -2242,6 +2272,24 @@ final class PlaybackEngine: ObservableObject {
         loadStartedAt = Date()
         loadWasSwitch = isSwitch
         timedOut = false
+        // 起播阶段计时重置（2.2.2 线 C）：取址段在
+        // 入口处结算——本 load 若由恢复链重取址而来
+        // （inRecoveryChain 在入口仍为真），耗时 = 取
+        // 址发起（scheduleRecovery 记录）到本 load 入
+        // 口；冷启动/切集的取址在引擎外完成，记 -
+        if inRecoveryChain, let resolveStarted = recoveryResolveStartedAt {
+            stageResolveDurationMs = Int(
+                loadStartedAt.timeIntervalSince(resolveStarted) * 1000
+            )
+        } else {
+            stageResolveDurationMs = nil
+        }
+        recoveryResolveStartedAt = nil
+        stageGateDecidedAt = nil
+        stageKernelOpenAt = nil
+        stageFirstFrameAt = nil
+        startupTimingLogged = false
+        firstFrameEvidenceSeen = false
         failureText = ""
         if !inRecoveryChain {
             // 新的一次用户播放：格式失败计数、定性与
@@ -2840,6 +2888,9 @@ final class PlaybackEngine: ObservableObject {
             guard let self, !decided,
                   generation == self.loadGeneration else { return }
             decided = true
+            // 门控决策点（2.2.2 线 C 起播计时）：快速
+            // 决策与等齐结论最终都经此收口
+            self.stageGateDecidedAt = Date()
             if allEncrypted {
                 self.allVariantsEncrypted = true
                 let count = targets.filter { Self.isHTTP($0.url) }.count
@@ -3018,6 +3069,10 @@ final class PlaybackEngine: ObservableObject {
                 switch item.status {
                 case .readyToPlay:
                     self.phase = .ready
+                    // 首帧证据（2.2.2 线 C）：系统内核以
+                    // 条目 readyToPlay 为首帧/上屏证据
+                    // （与播放页切集卡口径一致：帧随至）
+                    self.noteFirstFrameEvidence()
                     // 恢复预算不在这里清零（云盘修复）：
                     // 「打开成功」不等于「播得动」——地址
                     // 能开却撑不住播放时（ready 后立刻
@@ -3131,6 +3186,10 @@ final class PlaybackEngine: ObservableObject {
         observeItemNotifications(item)
         player.replaceCurrentItem(with: item)
         scheduleLoadTimeout(generation: generation)
+        // 首帧看门狗（2.2.2 线 C）：系统内核的打开
+        // 入口在此（直连兜底与小窗直连切换也经本函
+        // 数，与 scheduleLoadTimeout 同点挂载）
+        noteKernelOpenStarted(generation: generation)
     }
 
     /// 「媒体损坏 / 格式不受支持」类确定性失败判定：
@@ -3343,6 +3402,9 @@ final class PlaybackEngine: ObservableObject {
         }
         player.pause()
         player.replaceCurrentItem(with: nil)
+        // 首帧看门狗（2.2.2 线 C）：8 秒无首帧证据
+        // 进恢复链，先于下面 30 秒加载超时兜底
+        noteKernelOpenStarted(generation: generation)
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
             guard let self,
                   generation == self.loadGeneration,
@@ -3559,6 +3621,9 @@ final class PlaybackEngine: ObservableObject {
     func noteSoftwareFirstFrame() {
         guard activeKernel == .software, !softwareFirstFrameSeen else { return }
         softwareFirstFrameSeen = true
+        // 首帧证据（2.2.2 线 C）：先记证据再走下面
+        // 的置就绪，起播汇总里首帧段才量得到
+        noteFirstFrameEvidence()
         DiaryStore.shared.add(
             "软件内核首帧已渲染（视图状态：\(softwareControl?.kernelViewStateDescription() ?? "无视图")）"
         )
@@ -3586,6 +3651,9 @@ final class PlaybackEngine: ObservableObject {
         }
         phase = .ready
         isStalled = false
+        // 起播耗时汇总（2.2.2 线 C）：软件内核先
+        // ready 后首帧时内部会等首帧证据再落行
+        logStartupTimingIfNeeded()
     }
 
     func noteSoftwareBuffering(_ buffering: Bool) {
@@ -3888,6 +3956,90 @@ final class PlaybackEngine: ObservableObject {
         }
     }
 
+    /// 内核打开开始（2.2.2 线 C）：记打开阶段时间
+    /// 戳（同代次内换内核重开不覆盖首个打开点，打
+    /// 开→首帧段因此含换核耗时）并挂首帧看门狗。
+    /// 两个内核的打开入口都经这里：软件内核
+    /// startSoftwareKernel、系统内核 installItem
+    private func noteKernelOpenStarted(generation: Int) {
+        if stageKernelOpenAt == nil {
+            stageKernelOpenAt = Date()
+        }
+        armFirstFrameWatchdog(generation: generation)
+    }
+
+    /// 首帧看门狗（2.2.2 线 C）：打开后 8 秒没有
+    /// 首帧证据，按一次加载失败走 handleFailure 恢
+    /// 复链（换变体/重取址等既有规则，75 秒总截止
+    /// 仍在 handleFailure 里作上限，本狗只是把「挂
+    /// 死无失败回调」的情况变成一次普通失败）。开
+    /// 火面：仍在 .loading（两内核通用），或软件内
+    /// 核已自报 .ready 但帧永不渲染的假播放；系统
+    /// 内核落 .ready 即已记证据、先被证据守卫挡下
+    private func armFirstFrameWatchdog(generation: Int) {
+        firstFrameWatchdogTask?.cancel()
+        firstFrameEvidenceSeen = false
+        firstFrameWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard let self, !Task.isCancelled,
+                  generation == self.loadGeneration,
+                  !self.firstFrameEvidenceSeen else { return }
+            guard self.phase == .loading
+                    || (self.activeKernel == .software
+                        && self.phase == .ready) else { return }
+            DiaryStore.shared.add(
+                "起播首帧超时 8 秒（\(self.activeKernel.displayName)），进入恢复链"
+            )
+            self.handleFailure(
+                reason: self.loadWasSwitch ? "swap_no_start" : "open_exception",
+                raw: "起播首帧超时（8 秒没有首帧）"
+            )
+        }
+    }
+
+    /// 首帧证据到达（2.2.2 线 C）：记首帧阶段时间
+    /// 戳、撤首帧看门狗，并尝试落起播汇总（软件内
+    /// 核已先 ready 时汇总在此补落）。软件内核由
+    /// noteSoftwareFirstFrame 转发；系统内核在条目
+    /// readyToPlay 置 ready 的同一点记
+    private func noteFirstFrameEvidence() {
+        if stageFirstFrameAt == nil {
+            stageFirstFrameAt = Date()
+        }
+        firstFrameEvidenceSeen = true
+        firstFrameWatchdogTask?.cancel()
+        firstFrameWatchdogTask = nil
+        logStartupTimingIfNeeded()
+    }
+
+    /// 起播耗时汇总（2.2.2 线 C）：落 ready 时记一
+    /// 行，各段为相邻事件点之间的耗时；事件点缺失
+    /// 的段记 -。软件内核先 ready 后首帧时等首帧证
+    /// 据到齐再落行（帧永不到则由首帧看门狗接手，
+    /// 不落汇总）；切集与冷启动都记
+    private func logStartupTimingIfNeeded() {
+        guard !startupTimingLogged, phase == .ready else { return }
+        if activeKernel == .software, stageFirstFrameAt == nil {
+            return
+        }
+        startupTimingLogged = true
+        func segment(_ from: Date?, _ to: Date?) -> String {
+            guard let from, let to else { return "-" }
+            return "\(Int(to.timeIntervalSince(from) * 1000))ms"
+        }
+        let resolveText = stageResolveDurationMs.map { "\($0)ms" } ?? "-"
+        let gateText = segment(loadStartedAt, stageGateDecidedAt)
+        let openText = segment(
+            stageGateDecidedAt ?? loadStartedAt, stageKernelOpenAt
+        )
+        let frameText = segment(stageKernelOpenAt, stageFirstFrameAt)
+        DiaryStore.shared.add(
+            "起播耗时：取址 \(resolveText) · 门控 \(gateText)"
+                + " · 打开 \(openText) · 首帧 \(frameText)"
+                + "（\(currentRequest?.title ?? "")）"
+        )
+    }
+
     // MARK: 播放控制
 
     func play() {
@@ -4125,6 +4277,9 @@ final class PlaybackEngine: ObservableObject {
             // 远停在转圈；20 秒不回按取不到处理
             let fresh: PlaybackRequest?
             if let recover {
+                // 取址发起时刻（2.2.2 线 C）：拿到新
+                // 计划进 load 时据它结算「取址」段耗时
+                self.recoveryResolveStartedAt = Date()
                 fresh = await self.withTimeout(seconds: 20) {
                     await recover(reason, attempt)
                 }
@@ -4165,6 +4320,8 @@ final class PlaybackEngine: ObservableObject {
         // 转圈（无限转圈的另一半根源）
         recoveryTask?.cancel()
         recoveryTask = nil
+        firstFrameWatchdogTask?.cancel()
+        firstFrameWatchdogTask = nil
         recovering = false
         intentToPlay = false
         player.pause()

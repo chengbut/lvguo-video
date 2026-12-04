@@ -524,6 +524,10 @@ struct PlayerPage: View {
     /// 引擎 .loading）持续 30 秒不落定就强制落失败
     /// 页，不许无限转圈（真机卡「正在检查可用变体」）
     @State private var loadingWatchdog: Task<Void, Never>?
+    /// 回前台补续播的延迟复查（2.2.2 线 A）：回前台
+    /// 时小窗还没落定、恢复检查被小窗门跳过后，0.8
+    /// 秒后补查一次，防跳过一次就永远没人续播
+    @State private var deferredResumeCheck: Task<Void, Never>?
     @State private var switching = false
     /// 切集装载在途（2.2.1 线 B）：applySwitched 发
     /// 起 isSwitch 装载时置真、引擎落定（ready /
@@ -1212,6 +1216,7 @@ struct PlayerPage: View {
         .onDisappear {
             initialResolveTask?.cancel()
             loadingWatchdog?.cancel()
+            deferredResumeCheck?.cancel()
             // 灵动岛活动与锁屏正在播放随页收尾（修复
             // 轮 29）；切后台不走 onDisappear，活动
             // 在后台/锁屏期间照常存续
@@ -1237,6 +1242,9 @@ struct PlayerPage: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
+            // 新一轮场景变化先撤上一轮挂起的延迟复查
+            // （2.2.2 线 A），防多次进出前台叠加补查
+            deferredResumeCheck?.cancel()
             // 切后台自动小窗（修复轮 12）：主链路是两个
             // 桥上按设置同步的 canStartPictureInPicture
             // AutomaticallyFromInline（系统在转场中启动，
@@ -1265,6 +1273,23 @@ struct PlayerPage: View {
             // 引擎被系统停住或卸空就再也播不了
             if phase == .active {
                 recoverAfterBackground()
+            }
+        }
+        // 小窗落定补续播（2.2.2 线 A）：回前台那刻小
+        // 窗未落定、恢复被跳过时，桥的 isActive 翻假
+        // 就是落定信号——页面还在前台就立即补一次
+        // 轻量续播检查（与延迟复查共用同一判据，
+        // play() 幂等，两道都触发也无妨）
+        .onChange(of: softwarePipBridge.isActive) { _, active in
+            if !active, scenePhase == .active,
+               !pipBridge.isActive {
+                resumeCheckIfNeeded(source: "回前台补续播（小窗落定）")
+            }
+        }
+        .onChange(of: pipBridge.isActive) { _, active in
+            if !active, scenePhase == .active,
+               !softwarePipBridge.isActive {
+                resumeCheckIfNeeded(source: "回前台补续播（小窗落定）")
             }
         }
         .onChange(of: engine.phase) { _, phase in
@@ -1568,6 +1593,39 @@ struct PlayerPage: View {
         }
     }
 
+    /// 轻量补续播（2.2.2 线 A）：判据与回前台恢复的
+    /// 续播分支完全相同——引擎已就绪、播放意图还在、
+    /// 实际没在播就补一记 play()。只做续播不做重装
+    /// （重装仍只走 recoverAfterBackground 本体）；由
+    /// 回前台本体、延迟复查、小窗落定事件三路共用，
+    /// source 只用于日记区分来路
+    private func resumeCheckIfNeeded(source: String) {
+        if engine.phase == .ready, !engine.isPaused,
+           !engine.isPlaying {
+            DiaryStore.shared.add(
+                "\(source)：引擎被停住，按播放意图续播"
+            )
+            engine.play()
+        }
+    }
+
+    /// 延迟复查排程（2.2.2 线 A）：回前台时小窗还没
+    /// 落定就先挂一个 0.8 秒后的补查——到点时两个
+    /// 小窗都已落定且页面仍在前台才执行轻量续播；
+    /// 新一轮 scenePhase 变化/页面消失会取消（见
+    /// onChange(scenePhase) 与 onDisappear），防叠加
+    private func scheduleDeferredResumeCheck() {
+        deferredResumeCheck?.cancel()
+        deferredResumeCheck = Task {
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled else { return }
+            guard scenePhase == .active,
+                  !softwarePipBridge.isActive,
+                  !pipBridge.isActive else { return }
+            resumeCheckIfNeeded(source: "回前台补续播（延迟复查）")
+        }
+    }
+
     /// 回前台恢复（修复轮 29）：切后台/熄屏回来播不
     /// 了的修法——引擎已就绪但被系统停住（播放意图
     /// 还在、实际没在播）就续播；引擎被卸空（idle
@@ -1577,20 +1635,23 @@ struct PlayerPage: View {
         // 小窗进行中不碰引擎（2.2.1 线 B）：小窗/灵动
         // 岛回来时引擎正由小窗链路托管，前台恢复的
         // 续播/重装判断只会与小窗打架（2.2.0 真机：
-        // 回来卡顿播不了）——任一小窗激活直接跳过
+        // 回来卡顿播不了）——任一小窗激活直接跳过；
+        // 但跳过不能是终点（2.2.2 线 A）：小窗落定
+        // 后没有任何 scenePhase 变化会再触发本函数，
+        // 跳过时挂一次延迟复查、落定事件另有补查，
+        // 两路都汇到 resumeCheckIfNeeded
         if softwarePipBridge.isActive || pipBridge.isActive {
             DiaryStore.shared.add(
                 "播放页回前台：小窗进行中，跳过恢复检查"
             )
+            scheduleDeferredResumeCheck()
             return
         }
-        if engine.phase == .ready, !engine.isPaused,
-           !engine.isPlaying {
-            DiaryStore.shared.add(
-                "播放页回前台：引擎被停住，按播放意图续播"
-            )
-            engine.play()
-        } else if engine.phase == .idle,
+        // 续播分支已抽为共用函数（2.2.2 线 A）；其判
+        // 据与 .idle/.loading 两分支按 phase 互斥，
+        // 顺序调用与原 if/else-if 链行为等价
+        resumeCheckIfNeeded(source: "播放页回前台")
+        if engine.phase == .idle,
                   activeRequest.url != nil
                     || !activeRequest.variants.isEmpty {
             // 真卸空才重装，且必须带回离开时的位置
