@@ -2193,6 +2193,10 @@ final class PlaybackEngine: ObservableObject {
     /// 基线，给恢复留出重新推进的宽限
     private var softwarePipActive = false
     private var softwareNotPresentedLogged = false
+    /// 装载完成即时上屏复核已评标记（2.2.15）：每轮
+    /// 软件装载只评一次，与 softwareNotPresentedLogged
+    /// 同处（startSoftwareKernel）复位
+    private var softwareImmediatePresentationChecked = false
     private var softwareLastHeartbeatAt = Date.distantPast
     /// 回环媒体代理（修复轮 7）：软件内核本次打开用的
     /// 注册 token，换打开/换内核时延迟注销（等旧表面
@@ -4069,6 +4073,7 @@ final class PlaybackEngine: ObservableObject {
         softwareReadyAt = nil
         softwareFirstFrameSeen = false
         softwareNotPresentedLogged = false
+        softwareImmediatePresentationChecked = false
         softwareLastHeartbeatAt = Date.distantPast
         softwareBufferedLogged = false
         // 卡死判定基线从本次打开起算（修复轮 14，H7）：
@@ -4529,6 +4534,53 @@ final class PlaybackEngine: ObservableObject {
         // 的就绪在此落接管等待日记（需装载侧消费标
         // 记与表面提升确认两齐，非接管装载无操作）
         noteShadowTakeoverCompletedIfNeeded()
+        // 装载完成即时上屏复核（2.2.15）：ready 落
+        // 定即排一次复核，不等 5 秒未上屏看门狗
+        scheduleImmediatePresentationCheck()
+    }
+
+    /// 装载完成/接管落点即时上屏复核（2.2.15）：
+    /// 未上屏自愈旧版只在进度回调里等 ready 满 5
+    /// 秒才触发（handleSoftwareProgress 的呈现检
+    /// 查）——馈流接管/装载完成时表面已脱钩的
+    /// 话，用户要对着冻结帧等满 5 秒。现在在装载
+    /// 完成（noteSoftwareReady）与接管落点
+    ///（play）各排一次 0.8 秒后的即时复核：帧已
+    /// 解出（softwareFirstFrameSeen）但渲染视图
+    /// 不在屏上（脱钩）就当场走既有 kernelRehost
+    /// 重挂自愈，判定与动作和 5 秒看门狗同一口
+    /// 径，本方法只加触发点、不改自愈逻辑；看门
+    /// 狗仍在后面兜底（本复核不动它的标记）。
+    /// 每轮软件装载只评一次（标记随
+    /// startSoftwareKernel 复位）；影子装载
+    ///（intentToPlay 为假）不评、不消耗标记，留
+    /// 给接管后的 play 触发点
+    private func scheduleImmediatePresentationCheck() {
+        guard activeKernel == .software else { return }
+        let generation = loadGeneration
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.8
+        ) { [weak self] in
+            guard let self,
+                  generation == self.loadGeneration,
+                  self.activeKernel == .software,
+                  self.phase == .ready,
+                  !self.softwarePipActive,
+                  self.intentToPlay,
+                  !self.softwareImmediatePresentationChecked
+            else { return }
+            self.softwareImmediatePresentationChecked = true
+            guard self.softwareFirstFrameSeen,
+                  !(self.softwareControl?.kernelIsPresented()
+                    ?? false)
+            else { return }
+            DiaryStore.shared.add(
+                "软件内核装载完成即时复核：画面未上屏"
+                    + "（视图状态：\(self.softwareControl?.kernelViewStateDescription() ?? "无视图")），"
+                    + "当场重挂不等 5 秒看门狗"
+            )
+            self.softwareControl?.kernelRehost()
+        }
     }
 
     func noteSoftwareBuffering(_ buffering: Bool) {
@@ -5250,6 +5302,10 @@ final class PlaybackEngine: ObservableObject {
             softwareControl?.kernelPlay()
             softwareControl?.kernelSetRate(playbackRate)
             isPlaying = true
+            // 接管落点即时上屏复核（2.2.15）：接管/
+            // 续播的 play 是画面该上屏的时刻，排一
+            // 次复核（装载期已评过则自动跳过）
+            scheduleImmediatePresentationCheck()
             return
         }
         player.rate = playbackRate

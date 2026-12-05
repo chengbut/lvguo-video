@@ -337,29 +337,62 @@ enum StationPlaybackFactory {
 /// 17 规格）；失败不缓存，下次再试
 final class FeedDetailCache {
     private var storage: [String: (drama: DramaItem, chapters: [ChapterItem])] = [:]
+    /// 在途合并（2.2.15，A2）：同一 id 的并发 detail
+    /// 请求只发一次模块调用、共享结果——旧版无此合
+    /// 并，父级预取、影子预热、正式激活三路会在
+    /// storage 仍空时各发一次 detail，挤占模块运行
+    /// 时池（同模块上限 4 实例、每实例串行）互相拖
+    /// 慢。与 FeedResolveCache.awaitInFlight 同口径
+    private var inFlight:
+        [String: Task<(drama: DramaItem, chapters: [ChapterItem])?, Never>] = [:]
+
+    /// 已落地详情的同步窥视（2.2.15，A2）：影子预热
+    /// 只吃现成缓存时用——命中才返回，未落地返回
+    /// nil，不发起任何请求
+    func peek(
+        _ id: String
+    ) -> (drama: DramaItem, chapters: [ChapterItem])? {
+        storage[id]
+    }
 
     func detail(
         for item: DramaItem, provider: ModuleProvider
     ) async -> (drama: DramaItem, chapters: [ChapterItem])? {
         if let cached = storage[item.id] { return cached }
-        do {
-            let result = try await provider.detail(sourceId: item.sourceId)
-            let value = (
-                drama: StationPlaybackFactory.mergedDrama(
-                    detail: result.drama, fallback: item
-                ),
-                chapters: result.chapters
-            )
-            storage[item.id] = value
-            return value
-        } catch {
-            return nil
+        if let task = inFlight[item.id] {
+            return await task.value
         }
+        let task = Task {
+            () -> (drama: DramaItem, chapters: [ChapterItem])? in
+            // 先让出一拍：保证 inFlight 登记先于任务体
+            // 推进（与 FeedResolveCache.prefetch 同口径）
+            await Task.yield()
+            do {
+                let result = try await provider.detail(
+                    sourceId: item.sourceId
+                )
+                let value = (
+                    drama: StationPlaybackFactory.mergedDrama(
+                        detail: result.drama, fallback: item
+                    ),
+                    chapters: result.chapters
+                )
+                storage[item.id] = value
+                return value
+            } catch {
+                return nil
+            }
+        }
+        inFlight[item.id] = task
+        let value = await task.value
+        inFlight[item.id] = nil
+        return value
     }
 
     /// 预取下一条详情（不解析媒体）
     func prefetch(_ item: DramaItem, provider: ModuleProvider) {
-        guard storage[item.id] == nil else { return }
+        guard storage[item.id] == nil, inFlight[item.id] == nil
+        else { return }
         Task { _ = await detail(for: item, provider: provider) }
     }
 }
@@ -558,18 +591,670 @@ final class FeedResolveCache {
 /// 阶段 + 首页导航挂起），条目只观察这一个开关
 final class FeedPlaybackGate: ObservableObject {
     @Published var suspended = false
-    /// 切条末帧交接（修复轮 36）：滑走的条把自己最
-    /// 后一帧定格存进闸门，滑入的新条在自身首帧就
-    /// 绪前拿它作过渡打底——切换瞬间不再整屏跳回
-    /// 封面海报。仅软件内核有公开快照 API，系统内
-    /// 核条目采不到帧、不交接（保持封面打底）
-    @Published var handoffFrame: UIImage?
-    @Published var handoffSourceId: String?
-    /// 交接帧的捕获时刻（修复轮 37）：快照是异步的，
-    /// 快滑时旧条快照可能晚于新条快照到达——存入门
-    /// 时按捕获时刻比序，旧帧不许倒灌覆盖新帧。只作
-    /// 比序用、不驱动视图，故不 @Published
-    var handoffCapturedAt: Date = .distantPast
+    // 切条末帧交接（修复轮 36）已于 2.2.15 停用
+    // （线 B 取舍）：交接帧在推荐流内只服务跨剧切
+    // 换——新条在自身首帧前全屏盖着上一部剧的末
+    // 帧，激活以秒计时就成了「卡在旧条画面」（诊
+    // 断 Q3）。流内条目本就是不同剧，末帧无同剧连
+    // 播的观感收益，故流内不再交接、冷激活期显示
+    // 本条自己的封面；闸门上的 handoffFrame 等字段
+    // 与格子的 captureHandoffFrame 一并移除。播放
+    // 页切集的末帧/影子机制在 PlaybackEngine 内部
+    // （kernelPrepareShadow），与此无关、不受影响
+}
+
+/// 一次激活尝试的结果（修复轮 23 自格子拆出，
+/// 2.2.15 随 attemptActivation 迁入影子盒子后改
+/// 文件级）：loaded 已装载 / deferred 代次过期或
+/// 被挂起（不算失败）/ failed 详情或取址失败
+private enum FeedActivationOutcome {
+    case loaded
+    case deferred
+    case failed
+}
+
+/// 影子盒子的上下文（2.2.15，A1/A3）：盒子的方法
+/// （组装会话、取址、预热、释放）要用的协作对象
+/// 一次打包，由父级 StationFeedView 构建——父级与
+/// 格子看到的是同一批实例（环境对象在 App 层注
+/// 入、缓存与闸门都是父级的 @State/@StateObject）
+struct FeedShadowContext {
+    let provider: ModuleProvider
+    let detailCache: FeedDetailCache
+    let resolveCache: FeedResolveCache
+    let gate: FeedPlaybackGate
+    let historyStore: HistoryStore
+    let settings: SettingsStore
+}
+
+/// 影子盒子（2.2.15，A1 治本）：一条条目的引擎与
+/// 全部播放/影子状态从 FeedCellView 迁到这里，按
+/// 条目 id 由父级的登记表持有。格子视图只是渲染
+/// 与手势层——视图被 LazyVStack 回收/重建时盒子
+/// 纹丝不动，影子不再被 onDisappear 连根拔掉；
+/// 格子重现时按 id 收养回同一个盒子（引擎、已开
+/// 流、冻结的首帧全在）。真正释放只经父级调度：
+/// 被滑过且退出候选面、切源/换池、内存警告、打
+/// 开失败（releaseShadow 既有口径）
+final class FeedShadowBox: ObservableObject {
+    let item: DramaItem
+    let context: FeedShadowContext
+    let engine = PlaybackEngine()
+
+    /// 渲染层要读的状态（格子 body 订阅）
+    @Published var drama: DramaItem
+    @Published var chapters: [ChapterItem] = []
+    @Published var session: PlaybackSession?
+    @Published var started = false
+    @Published var resolving = false
+    @Published var failed = false
+
+    /// 激活代次（修复轮 18 自格子迁入）：每次整段
+    /// 激活自增，滑走也自增；在途的旧激活/预热在
+    /// 每个 await 后核对代次，过期无声收手
+    var activationGeneration = 0
+    var activating = false
+
+    /// 候选位（父级按 activeIndex 维护，A3）：成为
+    /// +1/+2 时置位、落点成当前条或退出候选面时清
+    /// 除；candidateOffset 记 1/2，供预热延迟分档
+    var isCandidate = false
+    var isActiveItem = false
+    var candidateOffset = 1
+
+    /// 预热/影子机器（修复轮 25 / 2.2.6 线 1、线 4
+    /// 自格子迁入，语义不变）：preheating/preheatTask
+    /// 是预热在途标记与句柄（接管时先等它落地）；
+    /// shadowEngaged = 影子身份成立、shadowReady =
+    /// 首帧已到并冻结、shadowGeneration 作废旧轮询；
+    /// shadowRetryTask/shadowRetryUsedForID 是打开失
+    /// 败后的一次退避重预开记账
+    var preheating = false
+    var preheatTask: Task<Void, Never>?
+    var shadowEngaged = false
+    var shadowReady = false
+    var shadowGeneration = 0
+    var shadowWaitTask: Task<Void, Never>?
+    var shadowRetryTask: Task<Void, Never>?
+    var shadowRetryUsedForID: String?
+
+    init(item: DramaItem, context: FeedShadowContext) {
+        self.item = item
+        self.context = context
+        self.drama = item
+    }
+
+    // MARK: 候选位变迁（父级调度调用）
+
+    /// 成为/保持候选位（A3）：新候选期清零影子重试
+    /// 计数（2.2.6 线 4 旧口径在格子 onAppear/
+    /// onChange 里做，现随候选权迁到父级）
+    func noteBecameCandidate(offset: Int) {
+        if !isCandidate { shadowRetryUsedForID = nil }
+        isCandidate = true
+        isActiveItem = false
+        candidateOffset = offset
+    }
+
+    /// 成为当前条：候选标记清除，影子身份不动——
+    /// 接管由格子的 activateIfNeeded 消费
+    func noteBecameActive() {
+        isActiveItem = true
+        isCandidate = false
+    }
+
+    /// 退到上一条位置（被滑过后留在保留窗内）：候
+    /// 选期结束——在途预热取消、已成影子按「已被
+    /// 滑过」释放（修复轮 37 + 2.2.6 线 1 旧口径，
+    /// 原在格子 onChange(of: isUpcoming) 落空分支）
+    func noteBecameNeighbor() {
+        if isCandidate {
+            cancelPreheatForSkip()
+            if shadowEngaged {
+                releaseShadow(reason: "已被滑过")
+            }
+        }
+        isCandidate = false
+        isActiveItem = false
+        cancelShadowRetry()
+        shadowRetryUsedForID = nil
+    }
+
+    /// 在途预热取消（修复轮 37）：还没轮到就已被
+    /// 滑过——继续装载只会和落点条抢带宽与 CPU，
+    /// 当场取消；代次自增让已在 await 中的预热在
+    /// 下一个守门处收手
+    func cancelPreheatForSkip() {
+        guard preheating else { return }
+        preheatTask?.cancel()
+        preheatTask = nil
+        preheating = false
+        activationGeneration += 1
+        DiaryStore.shared.add(
+            "推荐流预热取消：《\(item.title)》已被滑过，"
+                + "停预热省资源"
+        )
+    }
+
+    // MARK: 激活尝试（自格子迁入，语义逐项不变）
+
+    /// 一次完整的激活尝试（修复轮 23 从
+    /// activateIfNeeded 拆出，供自动重试循环复
+    /// 用）：拉详情 → 组装会话 → 取址（预解析缓存
+    /// 优先）→ 装载。deferred = 代次已过期或当前被
+    /// 挂起，不算失败、不消耗重试。2.2.15 起本函数
+    /// 只供正式激活；影子预热改走 loadShadowFrom
+    /// Caches（只吃已落地缓存，见 A2）
+    func attemptActivation(
+        generation: Int, autoplay: Bool
+    ) async -> FeedActivationOutcome {
+        let provider = context.provider
+        DiaryStore.shared.add("推荐流激活开始：《\(item.title)》拉详情")
+        guard let detail = await context.detailCache.detail(
+            for: item, provider: provider
+        ), !detail.chapters.isEmpty else {
+            DiaryStore.shared.add(
+                "推荐流激活失败：《\(item.title)》详情为空或拉取失败"
+            )
+            return .failed
+        }
+        guard generation == activationGeneration else { return .deferred }
+        drama = detail.drama
+        chapters = detail.chapters
+        let entry = context.historyStore.entry(forDramaId: drama.id)
+        let index = StationPlaybackFactory.resumeIndex(
+            chapters: chapters, entry: entry
+        )
+        let start = StationPlaybackFactory.resumeStart(
+            chapters: chapters, index: index, entry: entry
+        )
+        let newSession = StationPlaybackFactory.makeSession(
+            provider: provider, drama: drama, chapters: chapters,
+            startIndex: index, historyStore: context.historyStore,
+            settings: context.settings
+        )
+        session = newSession
+        wireEngine(session: newSession)
+        // 预解析复用（修复轮 23）：命中新鲜缓存（集号
+        // 一致）直接装载，省掉整段取址等待；有在途预
+        // 解析就等它落地（同一条任务，不重复取址）
+        var request = context.resolveCache.take(item: item, index: index)
+        if request == nil {
+            await context.resolveCache.awaitInFlight(id: item.id)
+            guard generation == activationGeneration
+            else { return .deferred }
+            request = context.resolveCache.take(item: item, index: index)
+        }
+        if let request {
+            DiaryStore.shared.add(
+                "推荐流激活：《\(drama.title)》命中预解析缓存，跳过取址"
+            )
+            // 取址期间被挂起（切标签/进后台）：不装载，
+            // 留 started + idle，闸门恢复时重入会整段重来
+            guard !context.gate.suspended else {
+                DiaryStore.shared.add(
+                    "推荐流激活：《\(drama.title)》已取址但当前被挂起，暂不装载"
+                )
+                return .deferred
+            }
+            engine.load(effectiveRequest(request), autoplay: autoplay)
+            return .loaded
+        }
+        DiaryStore.shared.add(
+            "推荐流激活：《\(drama.title)》详情到手（共 \(chapters.count) 集，播第 \(index + 1) 集），开始取址"
+        )
+        guard let resolved = await StationPlaybackFactory.resolveRequest(
+            provider: provider, drama: drama, chapters: chapters,
+            index: index, startPosition: start, session: newSession
+        ) else {
+            DiaryStore.shared.add(
+                "推荐流激活失败：《\(drama.title)》取址失败：\(newSession.lastError ?? "未知")"
+            )
+            return .failed
+        }
+        guard generation == activationGeneration else { return .deferred }
+        guard !context.gate.suspended else {
+            DiaryStore.shared.add(
+                "推荐流激活：《\(drama.title)》已取址但当前被挂起，暂不装载"
+            )
+            return .deferred
+        }
+        DiaryStore.shared.add(
+            "推荐流激活：《\(drama.title)》已取址，"
+                + (autoplay ? "装载引擎开始播放" : "装载引擎预热待命")
+        )
+        engine.load(effectiveRequest(resolved), autoplay: autoplay)
+        return .loaded
+    }
+
+    // MARK: 影子预热（2.2.15，A2/A3：父级调度、只吃缓存）
+
+    /// 影子候选位引擎预热（修复轮 25 的预热 + 2.2.6
+    /// 线 1 的影子身份，2.2.15 改由父级按
+    /// activeIndex 调度、不依赖格子视图是否实例
+    /// 化）：开流前先静音，装载走 autoplay: false，
+    /// 首帧一到即冻结待命；用户滑到时接管直接
+    /// play()，省掉取址+开流+等首帧的整段串行等
+    /// 待。延迟分档（A2(c)）：+1 位去掉旧版 0.35 秒
+    /// 固定延迟——当前条的起播窗口已由数据预取承
+    /// 担，+1 每晚 0.35 秒都在和用户的滑动赛跑；
+    /// +2 位保留 0.35 秒错峰，不与 +1 同时抢模块池
+    /// 与带宽（在途合并已消掉重复请求，这里只是错
+    /// 开装载时刻，不是节流）
+    func startPreheat() {
+        guard isCandidate, !isActiveItem, !started, !preheating,
+              !context.gate.suspended else { return }
+        preheating = true
+        // 影子身份（2.2.6 线 1）：开流前先把声音掐掉
+        //（系统内核直接静音它自己的 AVPlayer；软件
+        // 内核表面 attach 时读的正是这个值，与播放
+        // 页 startMuted 同口径），保证影子从第一帧
+        // 起就静音
+        shadowEngaged = true
+        shadowReady = false
+        shadowGeneration += 1
+        let generation = shadowGeneration
+        engine.player.isMuted = true
+        let delay: UInt64 = candidateOffset >= 2 ? 350_000_000 : 0
+        preheatTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.preheating = false
+                self.preheatTask = nil
+            }
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled,
+                  self.isCandidate, !self.isActiveItem,
+                  !self.started, !self.context.gate.suspended
+            else { return }
+            await self.loadShadowFromCaches(generation: generation)
+        }
+    }
+
+    /// 预热装载（2.2.15，A2(b) 砍链）：只吃已落地
+    /// 的详情/地址缓存——先确保父级预取在跑（详情
+    /// + 地址，重复发起被缓存的在途合并挡下），再
+    /// 等它们落地（只等在途、绝不自己现拉详情/现
+    /// 解析）；落地后关键路径只剩组装会话 + 装载 +
+    /// 等首帧。缓存最终没落地（预取失败/集号不
+    /// 合）就本轮不装载：记一行缓存未落地、不走
+    /// 「打开失败」释放口径（什么都没装载过），等
+    /// 下一轮父级调度（滑到下一条/闸门恢复）再试
+    private func loadShadowFromCaches(generation: Int) async {
+        let provider = context.provider
+        context.detailCache.prefetch(item, provider: provider)
+        context.resolveCache.prefetch(
+            item: item, provider: provider,
+            detailCache: context.detailCache,
+            entry: context.historyStore.entry(forDramaId: item.id)
+        )
+        guard let detail = await context.detailCache.detail(
+            for: item, provider: provider
+        ), !detail.chapters.isEmpty else {
+            noteShadowCacheMiss()
+            return
+        }
+        await context.resolveCache.awaitInFlight(id: item.id)
+        // 等待期间的变迁守门：被滑过（任务已取消/
+        // 影子代次已变）或闸门挂起——装载根本没发
+        // 出，按 releaseShadow 同口径清干净（与
+        // 2.2.14 .deferred 复位同理），闸门恢复/下
+        // 轮调度时 startPreheat 才能真正重跑
+        guard !Task.isCancelled,
+              shadowEngaged, generation == shadowGeneration,
+              isCandidate, !isActiveItem, !started else {
+            if shadowEngaged {
+                releaseShadow(
+                    reason: context.gate.suspended ? "挂起暂缓" : "代次过期"
+                )
+            }
+            return
+        }
+        guard !context.gate.suspended else {
+            releaseShadow(reason: "挂起暂缓")
+            return
+        }
+        drama = detail.drama
+        chapters = detail.chapters
+        let entry = context.historyStore.entry(forDramaId: drama.id)
+        let index = StationPlaybackFactory.resumeIndex(
+            chapters: chapters, entry: entry
+        )
+        let newSession = StationPlaybackFactory.makeSession(
+            provider: provider, drama: drama, chapters: chapters,
+            startIndex: index, historyStore: context.historyStore,
+            settings: context.settings
+        )
+        session = newSession
+        wireEngine(session: newSession)
+        guard let request = context.resolveCache.take(
+            item: item, index: index
+        ) else {
+            noteShadowCacheMiss()
+            return
+        }
+        DiaryStore.shared.add(
+            "推荐流预热：《\(item.title)》提前装载待命"
+        )
+        started = true
+        engine.load(effectiveRequest(request), autoplay: false)
+        if shadowEngaged {
+            watchShadowFirstFrame(generation: generation)
+        }
+    }
+
+    /// 预热缓存未落地收手（2.2.15，A2）：详情/地址
+    /// 预取没成功时影子本轮不起——摘影子身份但不
+    /// 作废装载（从未装载）、不消耗打开失败的退避
+    /// 重试额度，与「打开失败」严格区分
+    private func noteShadowCacheMiss() {
+        guard shadowEngaged else { return }
+        shadowEngaged = false
+        shadowReady = false
+        DiaryStore.shared.add(
+            "推荐流预热：《\(item.title)》详情/地址缓存未落地，"
+                + "本轮不装载（等下轮调度）"
+        )
+    }
+
+    /// 影子首帧证据（2.2.6 线 1）：软件内核查渲染视
+    /// 图真拿到过解码帧；系统内核在影子态恒为暂停、
+    /// 改取引擎自己的就绪口径（installItem 以
+    /// readyToPlay 为系统内核的首帧/上屏证据）
+    private func shadowFirstFrameEvidence() -> Bool {
+        if engine.activeKernel == .software {
+            return engine.softwareControl?
+                .kernelHasRenderedFrame() ?? false
+        }
+        return engine.phase == .ready
+    }
+
+    /// 等影子首帧（2.2.6 线 1）：150 毫秒一拍轮询，
+    /// 证据到手即冻结；打开失败（phase 落 .failed）
+    /// 当场释放；30 秒封顶——等不到就保持「影子未
+    /// 就绪」，滑到时由 activateIfNeeded 走既有路径
+    private func watchShadowFirstFrame(generation: Int) {
+        shadowWaitTask?.cancel()
+        shadowWaitTask = Task { [weak self] in
+            for _ in 0..<200 {
+                guard let self, self.shadowEngaged,
+                      generation == self.shadowGeneration,
+                      !Task.isCancelled else { return }
+                if self.engine.phase == .failed {
+                    self.releaseShadow(reason: "打开失败")
+                    return
+                }
+                if self.shadowFirstFrameEvidence() {
+                    self.freezeShadow()
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
+    }
+
+    /// 影子冻结（2.2.6 线 1）：首帧已在表面上，把播
+    /// 放停在这一帧冻住——系统内核本就因 intentToPlay
+    /// 为假停着，pause 只是对齐；软件内核 attach 时
+    /// 是自动播放的，这一 pause 是它真停下来的唯一
+    /// 一下，此后不再持续解码
+    private func freezeShadow() {
+        engine.pause()
+        engine.player.isMuted = true
+        engine.softwareControl?.kernelSetMuted(true)
+        shadowReady = true
+        DiaryStore.shared.add(
+            "推荐流影子预开：首帧就绪（《\(item.title)》）"
+        )
+    }
+
+    /// 影子释放（2.2.6 线 1）：摘身份、停轮询、引擎
+    /// 暂停后保留（shutdown 是一次性终局关停，待命
+    /// 条目之后还要被激活/再预开，不能用）；装载状
+    /// 态复位，下次激活整段重来。全部释放路径（滑
+    /// 过 / 离场 / 打开失败 / 内存警告）都经此一处
+    /// 落日记，不重复记账（身份已摘时直接返回）
+    func releaseShadow(reason: String) {
+        guard shadowEngaged else { return }
+        shadowEngaged = false
+        shadowReady = false
+        shadowGeneration += 1
+        shadowWaitTask?.cancel()
+        shadowWaitTask = nil
+        engine.pause()
+        // 装载作废（2.2.9）：释放只是 pause + 摘身
+        // 份，引擎的装载仍是其当前代次、phase 停在
+        // .loading——首帧看门狗不会自己停，8 秒后开
+        // 火走恢复链重装同一计划、再武装新看门狗，
+        // 8 秒一轮自持（2.2.8 真机三连）。在此把装
+        // 载正式作废（看门狗/恢复链随释放终止），下
+        // 次激活整段重来时 load() 自会复位作废标记
+        engine.retireCurrentLoad(reason: "推荐流影子释放：\(reason)")
+        started = false
+        session = nil
+        DiaryStore.shared.add(
+            "推荐流影子释放：\(reason)（《\(item.title)》）"
+        )
+        // 影子失败自愈（2.2.6 线 4）：打开失败且仍是
+        // 下一条时安排一次退避重预开；其余释放原因
+        // 一律作废待重试（与 scheduleShadowRetry 内
+        // 的到点守门互为兜底）
+        if reason == "打开失败" {
+            scheduleShadowRetry()
+        } else {
+            cancelShadowRetry()
+        }
+    }
+
+    /// 影子待重试作废（2.2.6 线 4）：接管 / 离场 /
+    /// 被滑过 / 内存警告共用——任务取消后其代次守
+    /// 门也随之失效，不会再碰任何状态
+    func cancelShadowRetry() {
+        shadowRetryTask?.cancel()
+        shadowRetryTask = nil
+    }
+
+    /// 影子重预开安排（2.2.6 线 4）：打开失败释放后
+    /// 本条仍是影子候选位才有意义——退避 2 秒后复
+    /// 用 startPreheat 的影子流程重走一遍。每条目
+    /// 每轮候选期最多一次：shadowRetryUsedForID 在
+    /// 安排时即占用；任务带影子代次守门，期间的接
+    /// 管 / 再预开 / 释放都会让它过期收手
+    private func scheduleShadowRetry() {
+        guard isCandidate, !isActiveItem, !context.gate.suspended
+        else { return }
+        guard shadowRetryUsedForID != item.id else { return }
+        shadowRetryUsedForID = item.id
+        shadowRetryTask?.cancel()
+        let generation = shadowGeneration
+        let title = item.title
+        shadowRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.shadowRetryTask = nil
+            guard generation == self.shadowGeneration,
+                  self.isCandidate, !self.isActiveItem,
+                  !self.started, !self.preheating,
+                  !self.shadowEngaged,
+                  !self.context.gate.suspended else { return }
+            DiaryStore.shared.add(
+                "推荐流影子重预开：打开失败后重试（《\(title)》）"
+            )
+            self.startPreheat()
+        }
+    }
+
+    /// 影子接管量化（2.2.6 线 1）：从成为当前条的时
+    /// 刻起、等首帧证据真到手才落行——量的就是用户
+    /// 眼睛能看到的「滑过去多久画面动起来」。证据
+    /// 2 秒内等不到就不落行（由首帧撤盖日记取证）。
+    /// 成为当前条的时刻由格子传入（becameActiveAt
+    /// 是格子的视图级记账，留在格子侧）
+    func logShadowTakeover(since: Date) {
+        let title = item.title
+        Task { [weak self] in
+            guard let self else { return }
+            for _ in 0..<40 {
+                if self.firstFrameEvidence() { break }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard self.firstFrameEvidence() else { return }
+            let waited = Int(Date().timeIntervalSince(since) * 1000)
+            DiaryStore.shared.add(
+                "推荐流影子接管：切换即播（等待 \(waited) 毫秒）"
+                    + "（《\(title)》）"
+            )
+        }
+    }
+
+    /// 首帧上屏证据（修复轮 37，自格子迁入供接管量
+    /// 化用）：软件内核查渲染视图真拿到过解码帧；
+    /// 系统内核取引擎「就绪 + 在播」组合
+    private func firstFrameEvidence() -> Bool {
+        if engine.activeKernel == .software {
+            return engine.softwareControl?
+                .kernelHasRenderedFrame() ?? false
+        }
+        return engine.phase == .ready && engine.isPlaying
+    }
+
+    /// 引擎接线（与全屏页同语义的最小集）：进度写
+    /// 历史（经会话）、播完/片尾自动连播下一集、失
+    /// 败恢复先重新取址。流内有声播放：不套全屏页
+    /// 的「默认静音」设置（推荐流规格为有声）。
+    /// 闭包一律 [weak self]：盒子持有引擎、引擎持
+    /// 有回调，强引用成环会让销毁的盒子永不释放
+    private func wireEngine(session: PlaybackSession) {
+        let settings = context.settings
+        engine.playbackRate = Float(settings.speed)
+        engine.outroThreshold = settings.autoAdvance
+            ? Double(settings.skipOutroSeconds) : 0
+        engine.onProgress = { [weak self] position, duration in
+            // 影子隔离（2.2.6 线 1）：待命期间的进度回
+            // 调不许落历史——接管后才算正式播放
+            guard let self, !self.shadowEngaged else { return }
+            session.onProgress?(session, position, duration)
+        }
+        engine.onEnded = { [weak self] in
+            // 影子隔离（2.2.6 线 1）：待命条目不许在影
+            // 子引擎里自己连播下一集
+            guard let self, settings.autoAdvance,
+                  !self.shadowEngaged else { return }
+            Task { [weak self] in
+                await self?.advanceEpisode(session: session)
+            }
+        }
+        engine.onOutroReached = { [weak self] in
+            guard let self, settings.autoAdvance,
+                  !self.shadowEngaged else { return }
+            Task { [weak self] in
+                await self?.advanceEpisode(session: session)
+            }
+        }
+        engine.onRecover = { _, _ in
+            await session.onRefresh?(session)
+        }
+    }
+
+    private func advanceEpisode(session: PlaybackSession) async {
+        guard let request = await session.onNext?(session)
+        else { return }
+        engine.load(request, autoplay: true, isSwitch: true)
+    }
+
+    /// 跳过片头（与全屏页 effectiveRequest 一致）
+    func effectiveRequest(_ base: PlaybackRequest) -> PlaybackRequest {
+        var result = base
+        let intro = Double(context.settings.skipIntroSeconds)
+        if intro > 0, result.startPosition < intro {
+            result.startPosition = intro
+        }
+        return result
+    }
+
+    /// 与历史对齐（全屏页播过之后）：集数变了走会
+    /// 话选集重开，集数没变只 seek 到历史进度
+    func syncFromHistory() {
+        guard let session,
+              let entry = context.historyStore.entry(
+                forDramaId: drama.id
+              )
+        else { return }
+        let historyIndex = StationPlaybackFactory.resumeIndex(
+            chapters: chapters, entry: entry
+        )
+        if historyIndex != session.index {
+            Task { [weak self] in
+                guard let self else { return }
+                if let request = await session.onSelectEpisode?(
+                    session, historyIndex
+                ) {
+                    self.engine.load(
+                        self.effectiveRequest(request),
+                        autoplay: true, isSwitch: true
+                    )
+                }
+            }
+        } else if !entry.finished,
+                  abs(entry.position - engine.currentTime) > 3 {
+            engine.seek(to: entry.position)
+        }
+    }
+
+    /// 盒子销毁（父级登记表调用）：在途预热/重试全
+    /// 部取消，影子身份按传入原因释放（作废装载），
+    /// 最后关停引擎——终局拆除只发生在这里（退出
+    /// 保留窗 / 切源换池），视图消失永远走不到这一步
+    func dispose(shadowReason: String) {
+        preheatTask?.cancel()
+        preheatTask = nil
+        preheating = false
+        cancelShadowRetry()
+        if shadowEngaged {
+            releaseShadow(reason: shadowReason)
+        }
+        engine.shutdown()
+    }
+}
+
+/// 影子登记表（2.2.15，A1/A3）：父级 StationFeedView
+/// 按条目 id 持有全部影子盒子。取盒子是 get-or-create
+/// （格子在 body 里按 id 取自己那只，盒子不存在才建）
+/// ——纯类内字典操作、不碰 SwiftUI 状态，body 求值期
+/// 调用也安全；盒子本身是 ObservableObject，格子经
+/// @ObservedObject 订阅其渲染状态
+final class FeedShadowRegistry {
+    private var boxes: [String: FeedShadowBox] = [:]
+
+    func box(
+        for item: DramaItem, context: FeedShadowContext
+    ) -> FeedShadowBox {
+        if let existing = boxes[item.id] { return existing }
+        let created = FeedShadowBox(item: item, context: context)
+        boxes[item.id] = created
+        return created
+    }
+
+    func existingBox(for id: String) -> FeedShadowBox? {
+        boxes[id]
+    }
+
+    var allBoxes: [FeedShadowBox] { Array(boxes.values) }
+
+    func dispose(_ box: FeedShadowBox, shadowReason: String) {
+        boxes[box.item.id] = nil
+        box.dispose(shadowReason: shadowReason)
+    }
+
+    func disposeAll(shadowReason: String) {
+        let all = allBoxes
+        boxes.removeAll()
+        for box in all {
+            box.dispose(shadowReason: shadowReason)
+        }
+    }
 }
 
 /// 站源推荐流：全屏条目上下滑动切换（分页吸附），
@@ -594,6 +1279,7 @@ struct StationFeedView: View {
 
     @EnvironmentObject private var tabSelection: TabSelectionStore
     @EnvironmentObject private var historyStore: HistoryStore
+    @EnvironmentObject private var settings: SettingsStore
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var items: [DramaItem] = []
@@ -609,6 +1295,26 @@ struct StationFeedView: View {
     @State private var detailCache = FeedDetailCache()
     @State private var resolveCache = FeedResolveCache()
     @StateObject private var gate = FeedPlaybackGate()
+    /// 影子登记表（2.2.15，A1/A3）：按条目 id 持有
+    /// 全部影子盒子（引擎与播放/影子状态的真正所有
+    /// 者）；候选调度（谁预热、谁释放）由本视图按
+    /// activeIndex 统一发令，见 syncShadowBoxes。登
+    /// 记表本身不发发布通知（盒子各自是
+    /// ObservableObject），故用 @State 持引用即可
+    @State private var shadowRegistry = FeedShadowRegistry()
+
+    /// 影子盒子上下文（2.2.15）：父级与格子看到的是
+    /// 同一批协作对象实例，打包一次供建盒子时注入
+    private var shadowContext: FeedShadowContext {
+        FeedShadowContext(
+            provider: provider,
+            detailCache: detailCache,
+            resolveCache: resolveCache,
+            gate: gate,
+            historyStore: historyStore,
+            settings: settings
+        )
+    }
 
     var body: some View {
         // 真全屏（修复轮 18）：流整体忽略安全区，条目
@@ -627,8 +1333,9 @@ struct StationFeedView: View {
                             isActive: item.id == activeId,
                             isNext: isNextItem(item),
                             isNextNext: isNextNextItem(item),
-                            detailCache: detailCache,
-                            resolveCache: resolveCache,
+                            box: shadowRegistry.box(
+                                for: item, context: shadowContext
+                            ),
                             gate: gate,
                             cellSize: proxy.size
                         )
@@ -678,6 +1385,10 @@ struct StationFeedView: View {
                     )
                 }
                 prefetchNextAndMaybeLoadMore()
+                // 影子调度首发（2.2.15，A3）：首条的紧邻
+                // 两条由父级直接发起预热，不等格子视图
+                // 实例化（+2 格子多半还没建）
+                syncShadowBoxes()
                 // 扩池（修复轮 29，用户定「拉推荐是宿
                 // 主的事」）：第一页池子太小、每次打开
                 // 就那几部来回——后台多拉两页并进池，
@@ -694,6 +1405,7 @@ struct StationFeedView: View {
         .onChange(of: activeId) { _, newId in
             if let newId { FeedSeenStore.markSeen(newId) }
             prefetchNextAndMaybeLoadMore()
+            syncShadowBoxes()
         }
         .onChange(of: initialItems) { _, newItems in
             handleFreshInitialItems(newItems)
@@ -701,6 +1413,29 @@ struct StationFeedView: View {
         .onChange(of: scenePhase) { _, _ in updateGate() }
         .onChange(of: tabSelection.selected) { _, _ in updateGate() }
         .onChange(of: navSuspended) { _, _ in updateGate() }
+        .onChange(of: gate.suspended) { _, suspended in
+            // 闸门恢复补调度（2.2.15，A3）：挂起期被挡
+            // 下或按「挂起暂缓」释放的影子，恢复时由
+            // 父级统一重跑预热（取代旧版格子内的补预
+            // 热钩子——影子已归父级持有，格子无此责）
+            if !suspended { syncShadowBoxes() }
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: UIApplication.didReceiveMemoryWarningNotification
+            )
+        ) { _ in
+            // 内存警告让位（2.2.6 线 1，自格子迁到父
+            // 级）：候选影子是最该让位的可再生资源
+            //（滑到时重新预开即可），先放它们；正式
+            // 播放条与已滑走的保留条不在此动
+            for box in shadowRegistry.allBoxes where box.isCandidate {
+                box.cancelShadowRetry()
+                if box.shadowEngaged {
+                    box.releaseShadow(reason: "内存警告")
+                }
+            }
+        }
     }
 
     /// 挂起条件汇总（修复轮 18）：导航推入子页 /
@@ -812,6 +1547,11 @@ struct StationFeedView: View {
         guard !items.isEmpty else { return }
         if boundCategoryId != categoryId {
             boundCategoryId = categoryId
+            // 切源换池（2.2.15，A1）：旧池的盒子全部
+            // 销毁（影子释放 + 引擎关停），新池从零建
+            // 盒子——盒子按 id 持有，跨池同 id 也不能
+            // 串用旧引擎
+            shadowRegistry.disposeAll(shadowReason: "切源换池")
             var seen = Set<String>()
             let deduped = newItems.filter {
                 seen.insert($0.id).inserted
@@ -832,6 +1572,7 @@ struct StationFeedView: View {
                 )
             }
             prefetchNextAndMaybeLoadMore()
+            syncShadowBoxes()
             Task { await widenPool() }
             return
         }
@@ -901,6 +1642,55 @@ struct StationFeedView: View {
                 + "未看 \(unseen.count) 条排在前面"
                 + "（紧邻 \(pinned.count) 条钉住不换）"
         )
+        // 重排后位置可能已变（钉住的紧邻两条不变，
+        // 其余尾部洗牌）：影子候选按新位置重新对齐
+        syncShadowBoxes()
+    }
+
+    /// 影子调度对齐（2.2.15，A1/A3）：按当前
+    /// activeIndex 把登记表与候选面重新对齐——保
+    /// 留窗 = 上一条（滑回保留）+ 当前条 + 紧邻两
+    /// 条；窗外盒子一律销毁（影子按「已被滑过」释
+    /// 放、引擎关停）；当前条只标身份（接管由格子
+    /// 的 activateIfNeeded 消费）；+1/+2 标候选并
+    /// 直接发起预热——不依赖它们的格子视图是否已
+    /// 被 LazyVStack 实例化（治 2.2.14「双影子退化
+    /// 成一条半」）；上一条若曾是候选，按候选期结
+    /// 束口径收尾。在 activeId 变化、闸门恢复、扩
+    /// 池重排、首屏建立时调用，重复调用幂等（预热
+    /// 自带 !started/!preheating 守门）
+    private func syncShadowBoxes() {
+        guard let index = activeIndex else { return }
+        var keepIds = Set<String>()
+        for offset in [-1, 0, 1, 2]
+        where items.indices.contains(index + offset) {
+            keepIds.insert(items[index + offset].id)
+        }
+        for box in shadowRegistry.allBoxes
+        where !keepIds.contains(box.item.id) {
+            shadowRegistry.dispose(box, shadowReason: "已被滑过")
+        }
+        if items.indices.contains(index),
+           let activeBox = shadowRegistry.existingBox(
+               for: items[index].id
+           ) {
+            activeBox.noteBecameActive()
+        }
+        for offset in [1, 2]
+        where items.indices.contains(index + offset) {
+            let ahead = items[index + offset]
+            let box = shadowRegistry.box(
+                for: ahead, context: shadowContext
+            )
+            box.noteBecameCandidate(offset: offset)
+            box.startPreheat()
+        }
+        if items.indices.contains(index - 1),
+           let prevBox = shadowRegistry.existingBox(
+               for: items[index - 1].id
+           ) {
+            prevBox.noteBecameNeighbor()
+        }
     }
 }
 
@@ -918,15 +1708,16 @@ private struct FeedCellView: View {
     /// 当前条的下下条（2.2.14，根因 3）：影子预开
     /// 覆盖面扩到 +2，与 +1 同口径预开到首帧冻住
     let isNextNext: Bool
-    /// 影子候选位（2.2.14，根因 3）：+1/+2 任一成
-    /// 立即是影子预开的覆盖面——预热的发起、守门、
-    /// 释放统一认它，不再只认 isNext。+2 滑成 +1
-    /// 时本值不变（同一次候选期），影子不重开不释
-    /// 放、继续待命；候选位丢失（被滑过/滑回）才
-    /// 走既有释放口径
-    private var isUpcoming: Bool { isNext || isNextNext }
-    let detailCache: FeedDetailCache
-    let resolveCache: FeedResolveCache
+    /// 影子盒子（2.2.15，A1）：引擎与全部播放/影子
+    /// 状态的持有者，父级按条目 id 分配——本格子只
+    /// 负责渲染与手势，视图被 LazyVStack 回收/重建
+    /// 时按 id 收养回同一只盒子（引擎、已开流、冻
+    /// 结的首帧都在）。候选位判定（isNext/isNext
+    /// Next）与预热调度已归父级，格子不再自发预热
+    @ObservedObject var box: FeedShadowBox
+    /// 盒子的引擎（body 订阅其发布状态用）：与盒子
+    /// 同生命周期，init 时从盒子取定
+    @ObservedObject var engine: PlaybackEngine
     @ObservedObject var gate: FeedPlaybackGate
     /// 条目实测尺寸（修复轮 20）：由外层 GeometryReader
     /// 传入，条目内封面 / 双内核表面 / 信息层一律按它
@@ -936,20 +1727,33 @@ private struct FeedCellView: View {
     /// 简介左右出界（2.0.3 图 1，与播放页轮 19 同源）
     let cellSize: CGSize
 
-    @EnvironmentObject private var historyStore: HistoryStore
-    @EnvironmentObject private var settings: SettingsStore
-
-    @StateObject private var engine = PlaybackEngine()
     @StateObject private var pipBridge = PiPBridge()
     @StateObject private var softwarePipBridge = SoftwarePiPBridge()
 
-    @State private var drama: DramaItem
-    @State private var chapters: [ChapterItem] = []
-    @State private var session: PlaybackSession?
-    @State private var started = false
-    @State private var activating = false
-    @State private var resolving = false
-    @State private var failed = false
+    // 盒子状态的转发访问（2.2.15，A1）：渲染与激活
+    // 逻辑仍按旧字段名读写，实际存储在盒子里——
+    // 格子视图销毁时这些状态随盒子存活，重现时读
+    // 到的仍是同一份。drama/chapters/session 格子
+    // 只读（写入都在盒子的 attemptActivation 里）
+    private var drama: DramaItem { box.drama }
+    private var chapters: [ChapterItem] { box.chapters }
+    private var session: PlaybackSession? { box.session }
+    private var started: Bool {
+        get { box.started }
+        set { box.started = newValue }
+    }
+    private var activating: Bool {
+        get { box.activating }
+        set { box.activating = newValue }
+    }
+    private var resolving: Bool {
+        get { box.resolving }
+        set { box.resolving = newValue }
+    }
+    private var failed: Bool {
+        get { box.failed }
+        set { box.failed = newValue }
+    }
     @State private var openingFull = false
     /// 画面区点按暂停/播放的中央闪现图标（修复轮 28）
     @State private var flashSymbol: String?
@@ -959,42 +1763,9 @@ private struct FeedCellView: View {
     /// 全屏延迟取址（修复轮 26）：openFullScreen 存、
     /// 播放页页内执行
     @State private var pendingFullResolve: (() async -> PlaybackRequest?)?
-    /// 激活代次（修复轮 18）：每次新激活自增，滑走
-    /// 也自增；在途的旧激活在每个 await 后核对代次，
-    /// 过期就无声收手、不许碰新激活的状态
-    @State private var activationGeneration = 0
-    /// 延迟关停（修复轮 18）：条目消失先只暂停，关停
-    /// 排到 2 秒后且可被重新出现取消——见 onDisappear
-    @State private var pendingShutdown: Task<Void, Never>?
-    /// 引擎预热进行中（修复轮 25）：下一条提前装载
-    /// 与正式激活共用 attemptActivation，靠本标记与
-    /// 激活代次防叠加
-    @State private var preheating = false
-    /// 预热任务句柄（修复轮 29）：激活时若预热在途，
-    /// 先等它落地再决策，不再整段重启作废预热
-    @State private var preheatTask: Task<Void, Never>?
-    /// 影子预开（2.2.6 线 1）：本条正以「下一条影子」
-    /// 身份待命——装载仍走预热路（autoplay: false），
-    /// 在它之上补齐预热缺的四件事：开流前先静音、首
-    /// 帧一到即冻结暂停、待命期间不写历史/不连播、
-    /// 接管与释放都落日记量化。shadowEngaged = 影子
-    /// 身份成立（预热已发起、未接管未释放）；
-    /// shadowReady = 首帧已到并冻结；shadowGeneration
-    /// 作废旧的首帧轮询；becameActiveAt 记成为当前
-    /// 条的时刻、供接管日记量切换等待
-    @State private var shadowEngaged = false
-    @State private var shadowReady = false
-    @State private var shadowGeneration = 0
-    @State private var shadowWaitTask: Task<Void, Never>?
-    /// 影子失败自愈（2.2.6 线 4）：打开失败释放后本
-    /// 条仍是下一条时，退避 2 秒重预开一次。
-    /// shadowRetryTask 是待重试任务句柄（接管 / 离场
-    /// / 被滑过 / 内存警告一律取消）；
-    /// shadowRetryUsedForID 记已用掉这次重试的条目
-    /// 身份——同一相邻期内只重试一次，条目身份变
-    /// 化或相邻期结束（不再是下一条）即清零
-    @State private var shadowRetryTask: Task<Void, Never>?
-    @State private var shadowRetryUsedForID: String?
+    /// 成为当前条的时刻（2.2.6 线 1）：影子接管日记
+    /// 据此算「滑过去多久画面动起来」——视图级记
+    /// 账，留在格子侧，接管时传给盒子的量化函数
     @State private var becameActiveAt: Date?
     /// 盖图撤除状态（修复轮 37）：过渡盖图（上一条
     /// 末帧/本条封面）改绑首帧上屏证据撤除、不再绑
@@ -1013,8 +1784,7 @@ private struct FeedCellView: View {
     init(
         item: DramaItem, provider: ModuleProvider,
         isActive: Bool, isNext: Bool, isNextNext: Bool,
-        detailCache: FeedDetailCache,
-        resolveCache: FeedResolveCache,
+        box: FeedShadowBox,
         gate: FeedPlaybackGate, cellSize: CGSize
     ) {
         self.item = item
@@ -1022,11 +1792,10 @@ private struct FeedCellView: View {
         self.isActive = isActive
         self.isNext = isNext
         self.isNextNext = isNextNext
-        self.detailCache = detailCache
-        self.resolveCache = resolveCache
+        _box = ObservedObject(wrappedValue: box)
+        _engine = ObservedObject(wrappedValue: box.engine)
         _gate = ObservedObject(wrappedValue: gate)
         self.cellSize = cellSize
-        _drama = State(initialValue: item)
     }
 
     /// 底部信息区避让高度（修复轮 19）：条目整屏出血，
@@ -1116,42 +1885,17 @@ private struct FeedCellView: View {
         .allowsHitTesting(false)
     }
 
-    /// 上一条末帧定格（修复轮 36）：经闸门交接来的
-    /// 上一条最后一帧，本条首帧就绪前作过渡打底；
-    /// 是否使用由调用点的条件把关（当前条、未就绪、
-    /// 交接帧存在且不是本条自己的），这里只管渲染
-    private var handoffCover: some View {
-        Group {
-            if let frame = gate.handoffFrame {
-                Image(uiImage: frame)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(
-                        width: cellSize.width,
-                        height: cellSize.height
-                    )
-                    .clipped()
-            }
-        }
-        .allowsHitTesting(false)
-    }
-
     var body: some View {
         ZStack {
             Color.black
-            // 打底画面：刚滑入且自身首帧未上屏时，先用
-            // 上一条的末帧定格（经闸门交接，修复轮 36）
-            // 顶替——切换瞬间不再整屏跳回封面海报；没
-            // 有交接帧（冷启动首条 / 系统内核条目采不
-            // 到帧）时用封面打底：解析中/失败时就是占
-            // 位画面。撤除时机绑首帧证据（修复轮 37，
-            // 见 coverLifted），不再绑 phase == .ready
-            if isActive, !coverLifted,
-               engine.phase != .failed,
-               gate.handoffFrame != nil,
-               gate.handoffSourceId != item.id {
-                handoffCover
-            } else if !item.coverURL.isEmpty {
+            // 打底画面：本条自己的封面——解析中/失败
+            // 时就是占位画面。2.2.15 前这里在首帧上屏
+            // 前优先用上一条的末帧定格顶替（修复轮 36
+            // 末帧交接），但推荐流内条目本就是不同
+            // 剧、激活以秒计时时整屏冻在错剧末帧上
+            //（用户报「滑到新条卡在旧条画面」，诊断
+            // Q3），故流内停用交接帧、只用本条封面
+            if !item.coverURL.isEmpty {
                 CoverImageView(
                     url: URL(string: item.coverURL), maxPixelSize: 720
                 )
@@ -1203,16 +1947,13 @@ private struct FeedCellView: View {
             // .ready，ready 只说明条目可播、帧未必已上
             // 屏，盖图在 ready 当刻撤除后还要等帧，形成
             // 「封面在下一条开始时卡一下」
-            // 占位取材（修复轮 36）：横屏用氛围层（与
-            // 就绪后的留边填充一致、不跳变）；竖屏用
-            // 上一条末帧定格顶替封面；都没有才用封面
+            // 占位取材：横屏用氛围层（与就绪后的留边
+            // 填充一致、不跳变）；竖屏用本条自己的封
+            // 面（2.2.15 起不再用上一条末帧交接，理由
+            // 见打底层注释）
             if started, !coverLifted {
                 if isLandscapeContent {
                     ambientBackground
-                } else if isActive, engine.phase != .failed,
-                          gate.handoffFrame != nil,
-                          gate.handoffSourceId != item.id {
-                    handoffCover
                 } else if !item.coverURL.isEmpty {
                     CoverImageView(
                         url: URL(string: item.coverURL),
@@ -1309,59 +2050,12 @@ private struct FeedCellView: View {
         .contentShape(Rectangle())
         .onTapGesture { handleSurfaceTap() }
         .onAppear {
-            // 重新出现先撤销待关停（修复轮 18）：布局
-            // 抖动造成的瞬时消失不许再把引擎关死
-            pendingShutdown?.cancel()
-            pendingShutdown = nil
+            // 2.2.15：影子预热改由父级按 activeIndex
+            // 调度（A3），格子出现不再自发预热；盒子
+            // 状态在父级登记表里，视图重建后读到的仍
+            // 是同一只盒子，待命影子直接收养回挂
             if isActive, !gate.suspended {
                 Task { await activateIfNeeded() }
-            }
-            // 建视图时就已是影子候选位（修复轮 25 /
-            // 2.2.14 根因 3：+1 或 +2）：直接预热
-            if isUpcoming {
-                // 新相邻期（2.2.6 线 4）：影子重试计数清零
-                shadowRetryUsedForID = nil
-                startPreheat()
-            }
-        }
-        .onChange(of: isUpcoming) { _, upcoming in
-            // 刚成为影子候选位（修复轮 25 / 2.2.14 根
-            // 因 3：+1 或 +2）：开始引擎预热
-            if upcoming {
-                // 新相邻期（2.2.6 线 4）：影子重试计数清零
-                shadowRetryUsedForID = nil
-                startPreheat()
-            } else if !isActive {
-                // 影子自愈取消（2.2.6 线 4）：相邻期结
-                // 束——待重试作废、重试计数清零（接管路
-                // 径 isActive 为真不在此列，由
-                // activateIfNeeded 开头取消）
-                cancelShadowRetry()
-                shadowRetryUsedForID = nil
-                if preheating {
-                    // 被快滑越过（修复轮 37）：还没轮到就已
-                    // 不是下一条——在途预热继续装载只会和
-                    // 落点条的取址/开流抢带宽与 CPU，当场
-                    // 取消；代次自增让已在 await 中的预热在
-                    // 下一个守门处收手、不落装载。正被激活
-                    // 接管的预热（isActive 为真）不在此列，
-                    // 那条路由 activateIfNeeded 等它落地
-                    preheatTask?.cancel()
-                    preheatTask = nil
-                    preheating = false
-                    activationGeneration += 1
-                    DiaryStore.shared.add(
-                        "推荐流预热取消：《\(item.title)》已被滑过，"
-                            + "停预热省资源"
-                    )
-                }
-                // 影子释放（2.2.6 线 1）：预热已落地成影
-                // 子的同样在此释放——待命引擎不许跟着
-                // 被跳过的条目继续占位（全场只许当前条
-                // + 紧邻两条影子存活，2.2.14 根因 3）
-                if shadowEngaged {
-                    releaseShadow(reason: "已被滑过")
-                }
             }
         }
         .onChange(of: isActive) { _, active in
@@ -1378,13 +2072,12 @@ private struct FeedCellView: View {
                 // 在 await 后自会收手，其 defer 也随之
                 // 失效——激活/解析标记在这里一并复位）；
                 // 引擎暂停保留，滑回来直接续放、不重新解析
-                activationGeneration += 1
+                box.activationGeneration += 1
                 activating = false
                 resolving = false
-                // 末帧交接（修复轮 36）：暂停前先把当
-                // 前帧定格存进闸门，给滑入的新条作过
-                // 渡打底
-                captureHandoffFrame()
+                // 末帧交接（修复轮 36）已于 2.2.15 停用
+                //（线 B）：滑走不再采末帧存闸门，新条
+                // 冷激活期只显示自己的封面
                 engine.pause()
                 // 旧条资源释放（修复轮 37）：pause 即停
                 // 软件内核解码推进 / 系统内核的继续取
@@ -1404,62 +2097,38 @@ private struct FeedCellView: View {
         .onChange(of: gate.suspended) { _, suspended in
             // 离开自动暂停（修复轮 18）：切标签页/推入
             // 子页/App 进后台由闸门汇总，当前条一律
-            // 暂停；回来且仍是当前条时恢复播放
+            // 暂停；回来且仍是当前条时恢复播放。影子
+            // 的补预热不在这里——闸门恢复时父级会统
+            // 一重跑 syncShadowBoxes（2.2.15，A3）
             if suspended {
                 if isActive { engine.pause() }
             } else if isActive {
                 Task { await activateIfNeeded() }
-            } else if isUpcoming {
-                // 补预热（修复轮 36）：成为影子候选位时
-                // 若正挂起，startPreheat 被挂起守门挡
-                // 下、之后无人再触发；闸门恢复时在这里
-                // 补上（2.2.14 根因 3：候选位含 +2）
-                startPreheat()
             }
         }
         .onDisappear {
-            // 修复轮 18（推荐流不播放的根因修复）：旧版
-            // 在这里无条件 engine.shutdown()——而它是一
-            // 次性关停（卸条目、失效全部观察、关停资源
-            // 代理）。首屏布局未稳时 LazyVStack 会回收/
-            // 重建条目视图，活动条目在详情+取址的数秒
-            // 等待里只要被回收一次，引擎就被永久关死；
-            // 条目以同一 identity 回来时 @State 保留
-            // （started/会话都在），重入分支只 play()
-            // 不 reload，最终稳定停在「有会话、不转圈、
-            // 不报错、只有封面」。现改：消失先只暂停，
-            // 关停排到 2 秒后、且重新出现/打开全屏盖
-            // 都能取消；真被回收的条目靠表面 dismantle
-            // 与引擎 deinit 收尾
-            // 影子释放（2.2.6 线 1）：条目离场（离开推
-            // 荐流 / 被片单移除 / 视图回收）先释放影子
-            // 身份，下面的暂停与延迟关停照旧兜底引擎本体
-            // 影子自愈取消（2.2.6 线 4）：待重试一并作废
-            cancelShadowRetry()
-            if shadowEngaged {
-                releaseShadow(reason: "条目离场")
-            }
-            engine.pause()
+            // 视图消失 ≠ 影子销毁（2.2.15，A1 治本）：
+            // 旧版在这里释放影子（「条目离场」）+ 暂
+            // 停 + 2 秒后关停引擎——而 LazyVStack 回
+            // 收/重建条目视图是常态，49 秒停留养成的
+            // 影子能在落点前 0.3 秒被视图回收当场销
+            // 毁（诊断 Q2 实证）。现在引擎与影子状态
+            // 归父级登记表按条目 id 持有：视图消失什
+            // 么都不拆——仍处候选位的影子休眠保留
+            //（引擎、已开流、冻结状态全在），格子重
+            // 现时按 id 收养回挂；真正释放只由父级在
+            // 退出候选面 / 切源换池 / 内存警告时发
+            // 令，引擎关停也只在盒子销毁时发生。本格
+            // 子的暂停由闸门挂起与滑走处理器负责，
+            // 消失本身不再碰引擎
             // 打开播放页时作废还在加载中的装载（2.2.11）：
             // pause 只停内核，不停恢复链——#23 实证：
             // 推荐流引擎在用户进播放页后链照跑，75 秒
             // 后落失败页，而用户正在看另一集正常播放。
             // 只限 phase == .loading（链可能活着、首帧
-            // 未到）：已在播的装载链已闲置，照旧只暂停、
-            // 回来即时续播，不改正常回路。影子已接时上
-            // 面 releaseShadow 已作废过（幂等，重复调
-            // 用直接返回）。滚动回收仍走下面 2 秒延迟
-            // 关停，回来整段重来
+            // 未到）：已在播的装载链已闲置，不在此动
             if showPlayer, engine.phase == .loading {
                 engine.retireCurrentLoad(reason: "打开播放页")
-            }
-            guard !showPlayer else { return }
-            pendingShutdown?.cancel()
-            let engine = engine
-            pendingShutdown = Task {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard !Task.isCancelled else { return }
-                engine.shutdown()
             }
         }
         .fullScreenCover(isPresented: $showPlayer) {
@@ -1482,30 +2151,9 @@ private struct FeedCellView: View {
             }
         }
         .onChange(of: showPlayer) { _, shown in
-            if shown {
-                // 全屏盖打开：待关停撤销（盖关回来还要续放）
-                pendingShutdown?.cancel()
-                pendingShutdown = nil
-            }
             // 从全屏返回：按历史对齐集数/进度后续放
             if !shown, isActive {
                 Task { await activateIfNeeded() }
-            }
-        }
-        .onReceive(
-            NotificationCenter.default.publisher(
-                for: UIApplication.didReceiveMemoryWarningNotification
-            )
-        ) { _ in
-            // 影子释放（2.2.6 线 1）：内存警告先放待命
-            // 的影子——它是最该让位的可再生资源（滑到
-            // 时重新预开即可），正式播放条与已滑走的
-            // 保留条都不在此动
-            // 影子自愈取消（2.2.6 线 4）：内存压力下待
-            // 重试同样让位，不等它到点再去抢资源
-            cancelShadowRetry()
-            if shadowEngaged {
-                releaseShadow(reason: "内存警告")
             }
         }
         .task(id: ambientSamplingActive) {
@@ -1571,46 +2219,6 @@ private struct FeedCellView: View {
             guard generation == flashGeneration else { return }
             withAnimation(.easeIn(duration: 0.25)) {
                 flashSymbol = nil
-            }
-        }
-    }
-
-    /// 末帧交接（修复轮 36）：本条在播且是软件内核
-    /// 时，把当前帧定格存进闸门，滑入的新条在自身
-    /// 首帧上屏前拿它作过渡打底。系统内核没有公开
-    /// 快照 API（kernelSnapshot 只在软件内核控制协
-    /// 议上），采不到就不交接、新条保持封面打底。
-    /// 采样是异步任务、与随后的暂停并行：暂停不清
-    /// 已渲染帧，采到的仍是最后画面
-    /// 晚到处理（修复轮 37）：快照晚到时若新条盖图
-    /// 还没撤（首帧未上屏），存入闸门即被它的盖图
-    /// 层实时取用、构成补交接；若快滑下已有更新的
-    /// 快照存入（捕获时刻更晚），旧帧不许倒灌覆
-    /// 盖，按捕获时刻比序丢弃
-    private func captureHandoffFrame() {
-        guard started, engine.phase == .ready,
-              engine.activeKernel == .software,
-              let control = engine.softwareControl
-        else { return }
-        let sourceId = item.id
-        let title = item.title
-        let capturedAt = Date()
-        Task {
-            if let cgImage = await control.kernelSnapshot() {
-                guard capturedAt >= gate.handoffCapturedAt
-                else {
-                    DiaryStore.shared.add(
-                        "推荐流末帧交接：《\(title)》快照晚到"
-                            + "且已有更新交接帧，丢弃"
-                    )
-                    return
-                }
-                gate.handoffFrame = UIImage(cgImage: cgImage)
-                gate.handoffSourceId = sourceId
-                gate.handoffCapturedAt = capturedAt
-                DiaryStore.shared.add(
-                    "推荐流末帧交接：《\(title)》末帧已存闸门作切条过渡"
-                )
             }
         }
     }
@@ -1699,17 +2307,18 @@ private struct FeedCellView: View {
         // 影子自愈取消（2.2.6 线 4）：正式激活开始 =
         // 接管，待重试作废——激活路径自己会处理失败
         // 态整段重来，不需要影子再补一发
-        cancelShadowRetry()
+        box.cancelShadowRetry()
         // 预热在途先等它落地（修复轮 29）：旧版在预热
         // 还在拉详情/取址时就整段重启、代次自增把在
         // 途预热作废、取址白做一遍——快滑时几乎每条
         // 都撞上，画面长时间停在封面。等预热跑完，
         // 下方按引擎实际状态决策：已装载待命的直接
         // play()，预热失败已复位 started 的照常整段
-        // 激活，不再有重复劳动
-        if let preheatTask {
+        // 激活，不再有重复劳动。2.2.15 起预热在盒子
+        // 里（父级调度），等待对象换成盒子的任务句柄
+        if let preheatTask = box.preheatTask {
             await preheatTask.value
-            self.preheatTask = nil
+            box.preheatTask = nil
         }
         if started {
             // 已有激活在途：它会把流程走完，不叠第二份
@@ -1740,18 +2349,18 @@ private struct FeedCellView: View {
                 // 取址/装载；影子首帧已就绪且集数没被历
                 // 史对齐改动时，再记一行带等待毫秒的接
                 // 管日记
-                let takingOverShadow = shadowEngaged
-                let shadowWasReady = shadowReady
+                let takingOverShadow = box.shadowEngaged
+                let shadowWasReady = box.shadowReady
                 if takingOverShadow {
-                    shadowEngaged = false
-                    shadowReady = false
-                    shadowWaitTask?.cancel()
-                    shadowWaitTask = nil
+                    box.shadowEngaged = false
+                    box.shadowReady = false
+                    box.shadowWaitTask?.cancel()
+                    box.shadowWaitTask = nil
                     engine.player.isMuted = false
                     engine.softwareControl?.kernelSetMuted(false)
                 }
                 let indexBeforeSync = session?.index
-                syncFromHistory()
+                box.syncFromHistory()
                 // 盖图未撤时补上首帧等待（修复轮 37）：
                 // 预热装载 / 挂起恢复走的都是这条续放
                 // 路，整段激活的武装点覆盖不到
@@ -1759,7 +2368,9 @@ private struct FeedCellView: View {
                 engine.play()
                 if takingOverShadow, shadowWasReady,
                    session?.index == indexBeforeSync {
-                    logShadowTakeover()
+                    box.logShadowTakeover(
+                        since: becameActiveAt ?? Date()
+                    )
                 }
                 return
             }
@@ -1771,16 +2382,16 @@ private struct FeedCellView: View {
         // 试）——摘掉影子标记并恢复声音，走既有正常
         // 路径，不记释放（影子从未真正待命，或已由失
         // 败分支记过账）
-        if shadowEngaged {
-            shadowEngaged = false
-            shadowReady = false
-            shadowWaitTask?.cancel()
-            shadowWaitTask = nil
+        if box.shadowEngaged {
+            box.shadowEngaged = false
+            box.shadowReady = false
+            box.shadowWaitTask?.cancel()
+            box.shadowWaitTask = nil
             engine.player.isMuted = false
             engine.softwareControl?.kernelSetMuted(false)
         }
-        activationGeneration += 1
-        let generation = activationGeneration
+        box.activationGeneration += 1
+        let generation = box.activationGeneration
         started = true
         failed = false
         resolving = true
@@ -1790,7 +2401,7 @@ private struct FeedCellView: View {
         coverShownAt = Date()
         armFirstFrameWait()
         defer {
-            if generation == activationGeneration {
+            if generation == box.activationGeneration {
                 resolving = false
                 activating = false
             }
@@ -1811,21 +2422,21 @@ private struct FeedCellView: View {
                 try? await Task.sleep(
                     nanoseconds: backoffs[attempt - 2]
                 )
-                guard generation == activationGeneration
+                guard generation == box.activationGeneration
                 else { return }
                 DiaryStore.shared.add(
                     "推荐流激活重试：《\(item.title)》"
                         + "第 \(attempt) 次尝试"
                 )
             }
-            let outcome = await attemptActivation(
+            let outcome = await box.attemptActivation(
                 generation: generation, autoplay: true
             )
             switch outcome {
             case .loaded, .deferred:
                 return
             case .failed:
-                guard generation == activationGeneration
+                guard generation == box.activationGeneration
                 else { return }
                 if attempt == maxAttempts {
                     DiaryStore.shared.add(
@@ -1839,404 +2450,10 @@ private struct FeedCellView: View {
         }
     }
 
-    private enum ActivationOutcome {
-        case loaded
-        case deferred
-        case failed
-    }
-
-    /// 一次完整的激活尝试（修复轮 23 从
-    /// activateIfNeeded 拆出，供自动重试循环复用）：
-    /// 拉详情 → 组装会话 → 取址（预解析缓存优先）→
-    /// 装载。deferred = 代次已过期或当前被挂起，不算
-    /// 失败、不消耗重试
-    private func attemptActivation(
-        generation: Int, autoplay: Bool
-    ) async -> ActivationOutcome {
-        DiaryStore.shared.add("推荐流激活开始：《\(item.title)》拉详情")
-        guard let detail = await detailCache.detail(
-            for: item, provider: provider
-        ), !detail.chapters.isEmpty else {
-            DiaryStore.shared.add(
-                "推荐流激活失败：《\(item.title)》详情为空或拉取失败"
-            )
-            return .failed
-        }
-        guard generation == activationGeneration else { return .deferred }
-        drama = detail.drama
-        chapters = detail.chapters
-        let entry = historyStore.entry(forDramaId: drama.id)
-        let index = StationPlaybackFactory.resumeIndex(
-            chapters: chapters, entry: entry
-        )
-        let start = StationPlaybackFactory.resumeStart(
-            chapters: chapters, index: index, entry: entry
-        )
-        let newSession = StationPlaybackFactory.makeSession(
-            provider: provider, drama: drama, chapters: chapters,
-            startIndex: index, historyStore: historyStore,
-            settings: settings
-        )
-        session = newSession
-        wireEngine(session: newSession)
-        // 预解析复用（修复轮 23）：命中新鲜缓存（集号
-        // 一致）直接装载，省掉整段取址等待；有在途预
-        // 解析就等它落地（同一条任务，不重复取址）
-        var request = resolveCache.take(item: item, index: index)
-        if request == nil {
-            await resolveCache.awaitInFlight(id: item.id)
-            guard generation == activationGeneration
-            else { return .deferred }
-            request = resolveCache.take(item: item, index: index)
-        }
-        if let request {
-            DiaryStore.shared.add(
-                "推荐流激活：《\(drama.title)》命中预解析缓存，跳过取址"
-            )
-            // 取址期间被挂起（切标签/进后台）：不装载，
-            // 留 started + idle，闸门恢复时重入会整段重来
-            guard !gate.suspended else {
-                DiaryStore.shared.add(
-                    "推荐流激活：《\(drama.title)》已取址但当前被挂起，暂不装载"
-                )
-                return .deferred
-            }
-            engine.load(effectiveRequest(request), autoplay: autoplay)
-            return .loaded
-        }
-        DiaryStore.shared.add(
-            "推荐流激活：《\(drama.title)》详情到手（共 \(chapters.count) 集，播第 \(index + 1) 集），开始取址"
-        )
-        guard let resolved = await StationPlaybackFactory.resolveRequest(
-            provider: provider, drama: drama, chapters: chapters,
-            index: index, startPosition: start, session: newSession
-        ) else {
-            DiaryStore.shared.add(
-                "推荐流激活失败：《\(drama.title)》取址失败：\(newSession.lastError ?? "未知")"
-            )
-            return .failed
-        }
-        guard generation == activationGeneration else { return .deferred }
-        guard !gate.suspended else {
-            DiaryStore.shared.add(
-                "推荐流激活：《\(drama.title)》已取址但当前被挂起，暂不装载"
-            )
-            return .deferred
-        }
-        DiaryStore.shared.add(
-            "推荐流激活：《\(drama.title)》已取址，"
-                + (autoplay ? "装载引擎开始播放" : "装载引擎预热待命")
-        )
-        engine.load(effectiveRequest(resolved), autoplay: autoplay)
-        return .loaded
-    }
-
-    /// 影子候选位引擎预热（修复轮 25 / 2.2.14 根因
-    /// 3：候选位 = 紧邻下一条 + 下下条）：成为候选位
-    /// 后延迟 0.35 秒（让当前条先起播、不抢它的带
-    /// 宽）走一遍完整装载但不发声播放——引擎把流
-    /// 打开、缓冲垫好、首帧解出待命；用户滑到时激活
-    /// 路径发现 started 已真、引擎不在 idle/failed，
-    /// 直接 play() 续上，省掉取址+开流+等首帧的整
-    /// 段串行等待（治「首页预览加载卡」）。失败静
-    /// 默：不亮失败 UI，激活时照常自动重试。代次不
-    /// 自增（借当前代次）：激活一旦开始（代次自
-    /// 增），在途预热在下一个守门处自动收手，不会
-    /// 双重装载
-    private func startPreheat() {
-        guard isUpcoming, !started, !preheating, !gate.suspended
-        else { return }
-        preheating = true
-        // 影子预开（2.2.6 线 1）：在轮 25 预热之上立影
-        // 子身份——开流前先把声音掐掉（系统内核直接静
-        // 音它自己的 AVPlayer；软件内核表面 attach 时
-        // 读的正是这个值，与播放页 startMuted 同口
-        // 径），保证影子从第一帧起就静音。首帧到手后
-        // 的冻结、待命期间的历史/连播隔离、接管量化
-        // 分别在 watchShadowFirstFrame / wireEngine /
-        // activateIfNeeded 落地
-        shadowEngaged = true
-        shadowReady = false
-        shadowGeneration += 1
-        let generation = shadowGeneration
-        engine.player.isMuted = true
-        preheatTask = Task {
-            defer {
-                preheating = false
-                preheatTask = nil
-            }
-            // 修复轮 26：预热延迟 1 秒 → 0.35 秒——
-            // 1 秒时快滑的用户每条都等不到预热落地、
-            // 全程冷启动（2.0.9 真机「首页切换不流
-            // 畅」）；0.35 秒仍给当前条留起播窗口
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            guard isUpcoming, !started, !gate.suspended else { return }
-            DiaryStore.shared.add(
-                "推荐流预热：《\(item.title)》提前装载待命"
-            )
-            started = true
-            let outcome = await attemptActivation(
-                generation: activationGeneration, autoplay: false
-            )
-            switch outcome {
-            case .loaded:
-                // 装载已发出：等首帧证据落地再冻结——
-                // 软件内核 attach 是自动播放的，不冻会
-                // 一路播下去（系统内核靠意图停着，冻
-                // 结动作对它只是对齐）
-                if shadowEngaged {
-                    watchShadowFirstFrame(generation: generation)
-                }
-            case .failed:
-                started = false
-                DiaryStore.shared.add(
-                    "推荐流预热：《\(item.title)》未成，留待激活时重试"
-                )
-                releaseShadow(reason: "打开失败")
-            case .deferred:
-                // 暂缓复位（2.2.14，根因 2①）：装载根
-                // 本没发出（取址后撞闸门挂起 / 代次过
-                // 期），旧版只 break——started 已置真、
-                // shadowEngaged 仍挂着，闸门恢复时补预
-                // 热钩子的 startPreheat 被 !started 守
-                // 门挡死，影子成僵尸、滑到只能整段冷激
-                // 活（冷启动三次全中此形态）。按
-                // releaseShadow 同口径清干净（摘身份、
-                // 复位 started/session、作废装载），闸
-                // 门恢复时 startPreheat 才能真正重跑
-                releaseShadow(
-                    reason: gate.suspended ? "挂起暂缓" : "代次过期"
-                )
-            }
-        }
-    }
-
-    /// 影子首帧证据（2.2.6 线 1）：软件内核查渲染视
-    /// 图真拿到过解码帧；系统内核在影子态恒为暂停、
-    /// firstFrameEvidence 的「在播」分量永远不成立，
-    /// 改取引擎自己的就绪口径（installItem 以
-    /// readyToPlay 为系统内核的首帧/上屏证据，同处
-    /// 注释口径一致）
-    private func shadowFirstFrameEvidence() -> Bool {
-        if engine.activeKernel == .software {
-            return engine.softwareControl?
-                .kernelHasRenderedFrame() ?? false
-        }
-        return engine.phase == .ready
-    }
-
-    /// 等影子首帧（2.2.6 线 1）：150 毫秒一拍轮询，
-    /// 证据到手即冻结；打开失败（phase 落 .failed）
-    /// 当场释放；30 秒封顶——等不到就保持「影子未就
-    /// 绪」，滑到时由 activateIfNeeded 走既有路径
-    /// （续播/整段激活），不比现状慢。轮询凭影子代
-    /// 次作废，释放/接管/新一轮预开都会让旧轮询收手
-    private func watchShadowFirstFrame(generation: Int) {
-        shadowWaitTask?.cancel()
-        shadowWaitTask = Task {
-            for _ in 0..<200 {
-                guard shadowEngaged,
-                      generation == shadowGeneration,
-                      !Task.isCancelled else { return }
-                if engine.phase == .failed {
-                    releaseShadow(reason: "打开失败")
-                    return
-                }
-                if shadowFirstFrameEvidence() {
-                    freezeShadow()
-                    return
-                }
-                try? await Task.sleep(nanoseconds: 150_000_000)
-            }
-        }
-    }
-
-    /// 影子冻结（2.2.6 线 1）：首帧已在表面上，把播
-    /// 放停在这一帧冻住——系统内核本就因 intentToPlay
-    /// 为假停着，pause 只是对齐；软件内核 attach 时
-    /// 是自动播放的，这一 pause 是它真停下来的唯一
-    /// 一下，此后不再持续解码。暂停附带的进度回调
-    /// 已在 wireEngine 处按影子身份隔离，不落历史
-    private func freezeShadow() {
-        engine.pause()
-        engine.player.isMuted = true
-        engine.softwareControl?.kernelSetMuted(true)
-        shadowReady = true
-        DiaryStore.shared.add(
-            "推荐流影子预开：首帧就绪（《\(item.title)》）"
-        )
-    }
-
-    /// 影子释放（2.2.6 线 1）：摘身份、停轮询、引擎
-    /// 暂停后保留（与滑走条目同口径——shutdown 是一
-    /// 次性终局关停，待命条目之后还要被激活/再预开，
-    /// 不能用）；装载状态复位，下次激活整段重来。
-    /// 全部释放路径（滑过 / 离场 / 打开失败 / 内存
-    /// 警告）都经此一处落日记，不重复记账（身份已
-    /// 摘时直接返回）
-    private func releaseShadow(reason: String) {
-        guard shadowEngaged else { return }
-        shadowEngaged = false
-        shadowReady = false
-        shadowGeneration += 1
-        shadowWaitTask?.cancel()
-        shadowWaitTask = nil
-        engine.pause()
-        // 装载作废（2.2.9）：释放只是 pause + 摘身
-        // 份，引擎的装载仍是其当前代次、phase 停在
-        // .loading——首帧看门狗不会自己停，8 秒后开
-        // 火走恢复链重装同一计划、再武装新看门狗，
-        // 8 秒一轮自持（2.2.8 真机三连）。在此把装
-        // 载正式作废（看门狗/恢复链随释放终止），下
-        // 次激活整段重来时 load() 自会复位作废标记
-        engine.retireCurrentLoad(reason: "推荐流影子释放：\(reason)")
-        started = false
-        session = nil
-        DiaryStore.shared.add(
-            "推荐流影子释放：\(reason)（《\(item.title)》）"
-        )
-        // 影子失败自愈（2.2.6 线 4）：打开失败且仍是
-        // 下一条时安排一次退避重预开；其余释放原因一
-        // 律作废待重试（与 scheduleShadowRetry 内的到
-        // 点守门互为兜底）
-        if reason == "打开失败" {
-            scheduleShadowRetry()
-        } else {
-            cancelShadowRetry()
-        }
-    }
-
-    /// 影子待重试作废（2.2.6 线 4）：接管 / 离场 /
-    /// 被滑过 / 内存警告共用——任务取消后其代次守
-    /// 门也随之失效，不会再碰任何状态
-    private func cancelShadowRetry() {
-        shadowRetryTask?.cancel()
-        shadowRetryTask = nil
-    }
-
-    /// 影子重预开安排（2.2.6 线 4）：打开失败释放后
-    /// 本条仍是影子候选位（2.2.14 根因 3：+1/+2）
-    /// 才有意义——退避 2 秒后复用
-    /// startPreheat 的影子流程重走一遍（状态机与日
-    /// 记都走线 1 既有口径，不另起一套）。每条目每
-    /// 轮相邻期最多一次：shadowRetryUsedForID 在安
-    /// 排时即占用，重试再失败时 releaseShadow 仍会
-    /// 走到这里、但计数已占用、不再续排；任务带影
-    /// 子代次守门，期间的接管 / 再预开 / 释放都会让
-    /// 它过期收手，到点时身份与状态再过一遍守门
-    private func scheduleShadowRetry() {
-        guard isUpcoming, !isActive, !gate.suspended else { return }
-        guard shadowRetryUsedForID != item.id else { return }
-        shadowRetryUsedForID = item.id
-        shadowRetryTask?.cancel()
-        let generation = shadowGeneration
-        let title = item.title
-        shadowRetryTask = Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled else { return }
-            shadowRetryTask = nil
-            guard generation == shadowGeneration,
-                  isUpcoming, !isActive, !started, !preheating,
-                  !shadowEngaged, !gate.suspended else { return }
-            DiaryStore.shared.add(
-                "推荐流影子重预开：打开失败后重试（《\(title)》）"
-            )
-            startPreheat()
-        }
-    }
-
-    /// 影子接管量化（2.2.6 线 1）：从成为当前条的时
-    /// 刻起、等首帧证据真到手才落行——量的就是用户
-    /// 眼睛能看到的「滑过去多久画面动起来」。证据 2
-    /// 秒内等不到就不落行：那已经不是切换即播、是
-    /// 普通慢开播，由首帧撤盖日记按原口径取证
-    private func logShadowTakeover() {
-        let since = becameActiveAt ?? Date()
-        let title = item.title
-        Task {
-            for _ in 0..<40 {
-                if firstFrameEvidence() { break }
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
-            guard firstFrameEvidence() else { return }
-            let waited = Int(Date().timeIntervalSince(since) * 1000)
-            DiaryStore.shared.add(
-                "推荐流影子接管：切换即播（等待 \(waited) 毫秒）"
-                    + "（《\(title)》）"
-            )
-        }
-    }
-
-    /// 引擎接线（与全屏页同语义的最小集）：进度写历史
-    /// （经会话）、播完/片尾自动连播下一集、失败恢复
-    /// 先重新取址。流内有声播放：不套全屏页的「默认
-    /// 静音」设置（推荐流规格为有声）
-    private func wireEngine(session: PlaybackSession) {
-        engine.playbackRate = Float(settings.speed)
-        engine.outroThreshold = settings.autoAdvance
-            ? Double(settings.skipOutroSeconds) : 0
-        engine.onProgress = { position, duration in
-            // 影子隔离（2.2.6 线 1）：待命期间的进度回
-            // 调（软件内核冻结前的一小段、冻结 pause 的
-            // 附带回调）不许落历史——接管后才算正式播放
-            guard !shadowEngaged else { return }
-            session.onProgress?(session, position, duration)
-        }
-        engine.onEnded = {
-            // 影子隔离（2.2.6 线 1）：待命条目播完/到片
-            // 尾不许在影子引擎里自己连播下一集
-            guard settings.autoAdvance, !shadowEngaged else { return }
-            Task { await advanceEpisode(session: session) }
-        }
-        engine.onOutroReached = {
-            guard settings.autoAdvance, !shadowEngaged else { return }
-            Task { await advanceEpisode(session: session) }
-        }
-        engine.onRecover = { _, _ in
-            await session.onRefresh?(session)
-        }
-    }
-
-    private func advanceEpisode(session: PlaybackSession) async {
-        guard let request = await session.onNext?(session) else { return }
-        engine.load(request, autoplay: true, isSwitch: true)
-    }
-
-    /// 跳过片头（与全屏页 effectiveRequest 一致）
-    private func effectiveRequest(_ base: PlaybackRequest) -> PlaybackRequest {
-        var result = base
-        let intro = Double(settings.skipIntroSeconds)
-        if intro > 0, result.startPosition < intro {
-            result.startPosition = intro
-        }
-        return result
-    }
-
-    /// 与历史对齐（全屏页播过之后）：集数变了走会话
-    /// 选集重开，集数没变只 seek 到历史进度
-    private func syncFromHistory() {
-        guard let session,
-              let entry = historyStore.entry(forDramaId: drama.id)
-        else { return }
-        let historyIndex = StationPlaybackFactory.resumeIndex(
-            chapters: chapters, entry: entry
-        )
-        if historyIndex != session.index {
-            Task {
-                if let request = await session.onSelectEpisode?(
-                    session, historyIndex
-                ) {
-                    engine.load(
-                        effectiveRequest(request),
-                        autoplay: true, isSwitch: true
-                    )
-                }
-            }
-        } else if !entry.finished,
-                  abs(entry.position - engine.currentTime) > 3 {
-            engine.seek(to: entry.position)
-        }
-    }
+    // 激活尝试 / 影子预热 / 影子释放 / 引擎接线 /
+    // 历史对齐等方法已于 2.2.15 迁入 FeedShadowBox
+    //（A1：状态与引擎归父级登记表按条目 id 持有），
+    // 本格子只剩渲染、手势、盖图与整段激活编排
 
     /// 点条目进全屏：会话共用同一个，进度与选集状态
     /// 无缝接续。延迟首播（修复轮 26）：旧版先在流内
