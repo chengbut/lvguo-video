@@ -745,7 +745,7 @@ final class FeedShadowBox: ObservableObject {
     /// 挂起，不算失败、不消耗重试。2.2.15 起本函数
     /// 只供正式激活；影子预热改走 loadShadowFrom
     /// Caches（只吃已落地缓存，见 A2）
-    func attemptActivation(
+    fileprivate func attemptActivation(
         generation: Int, autoplay: Bool
     ) async -> FeedActivationOutcome {
         let provider = context.provider
@@ -797,6 +797,14 @@ final class FeedShadowBox: ObservableObject {
                 )
                 return .deferred
             }
+            // 出声仲裁（2.2.16 补，格子侧）：正式激活
+            // 装载出声前先 claim——小窗（KeepAlive 托
+            // 管的播放页引擎）还在出声时，本条装载完
+            // 成出声即双声道；先把对方暂停，本条再装
+            // 载。预热不走本函数（走 loadShadowFrom
+            // Caches、autoplay 恒假），autoplay 为假
+            // 时同样不调，不误伤影子
+            if autoplay { engine.claimAudibleFocus() }
             engine.load(effectiveRequest(request), autoplay: autoplay)
             return .loaded
         }
@@ -823,6 +831,9 @@ final class FeedShadowBox: ObservableObject {
             "推荐流激活：《\(drama.title)》已取址，"
                 + (autoplay ? "装载引擎开始播放" : "装载引擎预热待命")
         )
+        // 出声仲裁（2.2.16 补，格子侧）：与缓存命中
+        // 支同口径，装载出声前先 claim（见上）
+        if autoplay { engine.claimAudibleFocus() }
         engine.load(effectiveRequest(resolved), autoplay: autoplay)
         return .loaded
     }
@@ -2304,6 +2315,34 @@ private struct FeedCellView: View {
     /// await 后无声收手，不碰新激活的状态；③ 每一环
     /// 落日记（旧版激活链零日记，失败无从取证）
     private func activateIfNeeded() async {
+        // 全屏盖守卫（2.2.16）：本条的全屏播放页还开
+        // 着时，条目引擎不许自行续播/激活。旧版所有
+        // 入口（闸门恢复、onAppear、成为当前条）都不
+        // 看盖子——回前台时闸门一恢复，本函数就在盖
+        // 子底下续播：先 syncFromHistory 对齐到与播放
+        // 页同一集同一进度，两个引擎叠播成双声道
+        //（诊断 §2.3）。播放页关闭回来的续播走
+        // onChange(of: showPlayer) 的 !shown 分支，那
+        // 时 showPlayer 已为假、不受本守卫影响；用户
+        // 在盖子底下点不到本条，手势重试入口同理不
+        // 受影响。守卫命中且引擎竟在出声时，先把它按
+        // 回暂停并留痕（打开盖子时 openFullScreen 已
+        // 暂停过，这里是兜底）
+        if showPlayer {
+            if engine.isPlaying {
+                engine.pause()
+                DiaryStore.shared.add(
+                    "推荐流：《\(item.title)》全屏播放页开着，"
+                        + "条目引擎保持暂停（防双声道）"
+                )
+            } else if started, engine.phase == .ready {
+                DiaryStore.shared.add(
+                    "推荐流：《\(item.title)》全屏播放页开着，"
+                        + "条目续播已拦截（防双声道）"
+                )
+            }
+            return
+        }
         // 影子自愈取消（2.2.6 线 4）：正式激活开始 =
         // 接管，待重试作废——激活路径自己会处理失败
         // 态整段重来，不需要影子再补一发
@@ -2365,6 +2404,16 @@ private struct FeedCellView: View {
                 // 预热装载 / 挂起恢复走的都是这条续放
                 // 路，整段激活的武装点覆盖不到
                 if !coverLifted { armFirstFrameWait() }
+                // 出声仲裁（2.2.16 补，格子侧）：续播/
+                // 影子接管出声前先 claim——本支正是全屏
+                // 盖关闭（!shown）回来续播的落点：小窗
+                // 还开着（KeepAlive 托管的播放页引擎还
+                // 在出声）时直接 play 就是双声道，先把
+                // 对方暂停。syncFromHistory 若切了集，
+                // 其异步装载（autoplay: true）落地出声
+                // 在本行之后，同一 claim 已先行暂停对
+                // 方，不另设点
+                engine.claimAudibleFocus()
                 engine.play()
                 if takingOverShadow, shadowWasReady,
                    session?.index == indexBeforeSync {

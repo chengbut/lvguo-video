@@ -35,6 +35,18 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     private var sceneDeferredStartManual: Bool?
     private var sceneActivationObserver: NSObjectProtocol?
     private var sceneRetryInFlight = false
+    /// 补启代次取样（2.2.16）：播放页注入，返回引擎
+    /// 的装载+恢复接管合成代次；登记挂起时记下当时
+    /// 值，补启触发时若已推进，说明期间引擎已被页
+    /// 内恢复接管，本次补启作废（与软件内核桥同口径）
+    var deferredGenerationProvider: (() -> Int)?
+    private var sceneDeferredGeneration: Int?
+    /// 页内表面宿主视图（2.2.16）：PlayerLayerView 在
+    /// make/update 时注入——补启触发时它已入窗 =
+    /// 用户正看着播放页（页内表面已呈上），此时把
+    /// 小窗拉起来只会让页面盖上黑底占位层（诊断
+    /// §3.1），补启作废
+    weak var hostView: UIView?
     /// 切后台自动进小窗（修复轮 12）：由播放页按「自动
     /// 画中画」设置同步。标准链路是控制器上的
     /// canStartPictureInPictureAutomaticallyFromInline——
@@ -109,6 +121,9 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     /// 与补启各落一行日记
     private func deferStartUntilSceneActive(manual: Bool) {
         sceneDeferredStartManual = manual
+        // 补启校验快照（2.2.16）：记下登记这一刻的引
+        // 擎代次，触发时对照（与软件内核桥同口径）
+        sceneDeferredGeneration = deferredGenerationProvider?()
         DiaryStore.shared.add(
             "系统内核小窗启动挂起：场景未激活，待回前台激活后补启")
         guard sceneActivationObserver == nil else { return }
@@ -121,6 +136,19 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
                       let manual = self.sceneDeferredStartManual
                 else { return }
                 self.clearSceneDeferredStart()
+                // 补启作废校验（2.2.16）：页面已回前台
+                // 且引擎已被页内恢复接管（恢复/装载代
+                // 次已推进，或宿主视图已入窗呈上）时，
+                // 本次补启是退后台周期的过期登记——作
+                // 废不启，不与页内恢复并发。合法补启
+                // （页面尚未接管、宿主未入窗）不受影
+                // 响，既有「重试一次」口径原样
+                if self.deferredStartIsStale {
+                    DiaryStore.shared.add(
+                        "系统内核小窗启动补启作废：页面已回前台"
+                            + "且引擎已被页内恢复接管，不与页内恢复并发")
+                    return
+                }
                 self.sceneRetryInFlight = true
                 DiaryStore.shared.add(
                     "系统内核小窗启动补启：场景已回前台激活，补启一次")
@@ -128,11 +156,25 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
             }
     }
 
+    /// 挂起补启是否已过期（2.2.16）：登记后引擎代次
+    /// 被页内恢复推进、或宿主视图已入窗呈上，任一
+    /// 成立即过期。代次取样未注入（旧接线）时只看
+    /// 宿主入窗一项
+    private var deferredStartIsStale: Bool {
+        if let provider = deferredGenerationProvider,
+           let atDefer = sceneDeferredGeneration,
+           provider() != atDefer {
+            return true
+        }
+        return hostView?.window != nil
+    }
+
     /// 作废挂起登记（启动成功/停止/拆除时调用）：
     /// 注销场景观察，防已过时的补启在页面已退出
     /// 后迟到触发
     private func clearSceneDeferredStart() {
         sceneDeferredStartManual = nil
+        sceneDeferredGeneration = nil
         if let observer = sceneActivationObserver {
             NotificationCenter.default.removeObserver(observer)
             sceneActivationObserver = nil
@@ -449,6 +491,9 @@ struct PlayerLayerView: UIViewRepresentable {
         view.videoSize = videoSize
         view.backgroundColor = backdropTransparent ? .clear : .black
         view.pipBridge = pipBridge
+        // 补启校验的宿主取样（2.2.16）：桥靠它判页
+        // 内表面是否已入窗呈上
+        pipBridge.hostView = view
         pipBridge.attach(to: view.playerLayer)
         return view
     }
@@ -459,6 +504,7 @@ struct PlayerLayerView: UIViewRepresentable {
             pipBridge.attach(to: view.playerLayer)
         }
         view.pipBridge = pipBridge
+        pipBridge.hostView = view
         view.fit = fit
         view.videoSize = videoSize
         view.backgroundColor = backdropTransparent ? .clear : .black
@@ -1591,6 +1637,24 @@ struct PlayerPage: View {
                 pipBridge?.pipDirectAssetReady()
             }
         }
+        // 补启作废校验注入（2.2.16）：两个桥共用引擎
+        // 的合成代次取样（装载/恢复接管任一推进即变
+        // 值）；软件桥另注入页内呈上取样（渲染视图已
+        // 入窗在屏 = 用户正看着播放页）；系统桥的呈上
+        // 取样走它自己的宿主视图入窗（PlayerLayerView
+        // 注入 hostView），不在这里
+        pipBridge.deferredGenerationProvider = { [weak engine] in
+            engine?.deferredStartGenerationToken ?? 0
+        }
+        softwarePipBridge.deferredGenerationProvider
+            = { [weak engine] in
+                engine?.deferredStartGenerationToken ?? 0
+            }
+        softwarePipBridge.deferredPresentedProvider
+            = { [weak engine] in
+                engine?.softwareControl?.kernelIsPresented()
+                    ?? false
+            }
         engine.pipAutoEnabled = settings.autoPictureInPicture
         engine.playbackRate = Float(settings.speed)
         engine.outroThreshold = settings.autoAdvance
@@ -1661,6 +1725,9 @@ struct PlayerPage: View {
                 switch outcome {
                 case .resolved(let resolved):
                     currentRequest = resolved
+                    // 出声仲裁（2.2.16）：起播出声前先
+                    // 让其他正在出声的引擎让位
+                    engine.claimAudibleFocus()
                     engine.load(effectiveRequest(resolved), autoplay: true)
                     loadDanmaku()
                 case .failed:
@@ -1675,6 +1742,9 @@ struct PlayerPage: View {
                 }
             }
         } else {
+            // 出声仲裁（2.2.16）：起播出声前先让其他
+            // 正在出声的引擎让位
+            engine.claimAudibleFocus()
             engine.load(effectiveRequest(request), autoplay: true)
             loadDanmaku()
         }
@@ -1764,6 +1834,34 @@ struct PlayerPage: View {
     private func resumeCheckIfNeeded(source: String) {
         if engine.phase == .ready, !engine.isPaused,
            !engine.isPlaying {
+            // 表面校验（2.2.16）：旧版续播判据只看引
+            // 擎状态、从不问画面在不在屏上——软件内
+            // 核 play() 又是乐观置位，表面脱钩时声音
+            // 续上了、画面永远不来（诊断 §3.2）。续
+            // 播判定通过后、play 之前先验表面：软件
+            // 内核未呈上就先重挂再续播。系统内核无
+            // 等价的呈上取样/重挂机制（其表面由
+            // AVPlayerLayer 与系统小窗恢复链管理），
+            // 本项只覆盖软件内核
+            if engine.activeKernel == .software,
+               !(engine.softwareControl?.kernelIsPresented()
+                 ?? false) {
+                DiaryStore.shared.add(
+                    "\(source)：续播前发现软件画面未上屏"
+                        + "（视图状态：\(engine.softwareControl?.kernelViewStateDescription() ?? "无视图")），"
+                        + "先重挂表面再续播"
+                )
+                engine.softwareControl?.kernelRehost()
+            }
+            // 出声仲裁（2.2.16）：本页引擎出声前先把
+            // 其他正在出声的引擎暂停（如推荐流条目
+            // 引擎在盖子底下自行续播的残局），保证同
+            // 一时刻只有一个引擎出声
+            engine.claimAudibleFocus()
+            // 恢复接管留痕（2.2.16）：代次推进后，两
+            // 桥还挂着的退后台补启登记即告过期，不
+            // 会再迟到启动小窗与本次恢复并发
+            engine.noteForegroundRecoveryTakeover()
             DiaryStore.shared.add(
                 "\(source)：引擎被停住，按播放意图续播"
             )
@@ -1829,6 +1927,11 @@ struct PlayerPage: View {
                 "播放页回前台：引擎已卸空，重装当前请求续播"
                     + "（起始位置 \(Int(reload.startPosition)) 秒）"
             )
+            // 出声仲裁（2.2.16）：重装出声前同样先让
+            // 其他正在出声的引擎让位；重装本身经
+            // load() 推进装载代次，挂起补启的代次校
+            // 验随之过期，不必另记接管代次
+            engine.claimAudibleFocus()
             engine.load(reload, autoplay: true)
         } else if engine.phase == .loading || initialResolving {
             armLoadingWatchdog()

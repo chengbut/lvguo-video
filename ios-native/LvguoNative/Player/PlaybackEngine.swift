@@ -1874,6 +1874,12 @@ protocol SoftwareKernelControlling: AnyObject {
     /// 首帧是否已真正渲染（渲染视图拿到过解码帧；
     /// 位置推进是墙钟推算、与渲染无关，不能单独作数）
     func kernelHasRenderedFrame() -> Bool
+    /// 小窗会话是否真的在跑（2.2.16）：问桥的实际状
+    /// 态（桥的 isActive / 控制器
+    /// isPictureInPictureActive），不看引擎侧的
+    /// softwarePipActive 旗——旗是回调写下的二手状
+    /// 态，didStop 丢失时会卡死为真
+    func kernelPiPActuallyActive() -> Bool
     /// 渲染视图是否已上屏（在 window 内、frame 非零、未隐藏）
     func kernelIsPresented() -> Bool
     /// 视图状态一句话（window/frame/hidden/父链），供日记取证
@@ -1902,6 +1908,52 @@ protocol SoftwareKernelControlling: AnyObject {
 final class PlaybackEngine: ObservableObject {
     let player = AVPlayer()
     let resourceLoader = PlaybackResourceLoader()
+
+    /// 出声仲裁登记表（2.2.16）：全场引擎的弱引用名
+    /// 册——init 时自登记，释放后弱引用自动失效、由
+    /// 仲裁/登记时顺手清掉。旧版各引擎各行其是、全
+    /// 场没有任何「同一时刻只许一个引擎出声」的约
+    /// 束：播放页引擎与推荐流条目引擎能在回前台时
+    /// 各自续播、同一集同进度叠成双声道。仲裁本体
+    /// 见 claimAudibleFocus（只暂停别人、从不代任何
+    /// 引擎续播，续播仍归各页自己的恢复路径）
+    private struct WeakEngineBox {
+        weak var engine: PlaybackEngine?
+    }
+    private static var audibleRegistry: [WeakEngineBox] = []
+
+    private static func registerForAudibleArbitration(
+        _ engine: PlaybackEngine
+    ) {
+        audibleRegistry.removeAll { $0.engine == nil }
+        audibleRegistry.append(WeakEngineBox(engine: engine))
+    }
+
+    /// 出声仲裁（2.2.16）：本引擎将要出声（播放页回
+    /// 前台恢复续播/重装、起播）前调用——把其他正
+    /// 在出声的引擎逐个暂停并落日记。判据 isPlaying
+    /// && intentToPlay：影子引擎装载时 intentToPlay
+    /// 恒假、冻结时已 pause，天然不在其列，不会被
+    /// 误伤；用户手动暂停的引擎 intentToPlay 为假、
+    /// 更不会被碰（仲裁只 pause、不 play，任何引擎
+    /// 的续播仍归它自己的页面恢复路径）。全程只是
+    /// 一次名册遍历，不加锁、不串行化热路径
+    func claimAudibleFocus() {
+        Self.audibleRegistry.removeAll { $0.engine == nil }
+        for box in Self.audibleRegistry {
+            guard let other = box.engine, other !== self
+            else { continue }
+            guard other.isPlaying, other.intentToPlay
+            else { continue }
+            other.pause()
+            DiaryStore.shared.add(
+                "出声仲裁：《\(currentRequest?.title ?? "未知内容")》"
+                    + "将出声，已暂停另一正在出声的引擎"
+                    + "《\(other.currentRequest?.title ?? "未知内容")》"
+                    + "（同一时刻只许一个引擎出声）"
+            )
+        }
+    }
 
     enum Phase: Equatable {
         case idle
@@ -2040,6 +2092,28 @@ final class PlaybackEngine: ObservableObject {
 
     // 看门狗状态
     private var loadGeneration = 0
+    /// 回前台恢复接管代次（2.2.16）：播放页每次回前
+    /// 台恢复真正接管本引擎（轻量续播 play / 卸空重
+    /// 装）时由页面经 noteForegroundRecoveryTakeover
+    /// 推进一次。小窗桥的挂起补启在登记时记下合成
+    /// 代次、触发时对照——代次已推进 = 引擎已被页
+    /// 内恢复接管，补启作废（见 deferredStart
+    /// GenerationToken 与两桥的补启校验）
+    private(set) var foregroundRecoveryGeneration = 0
+
+    /// 恢复接管留痕（2.2.16）：播放页的回前台恢复路
+    /// 径在真正续播/重装本引擎时调用，只推进代次、
+    /// 不做别的动作
+    func noteForegroundRecoveryTakeover() {
+        foregroundRecoveryGeneration += 1
+    }
+
+    /// 小窗挂起补启的代次取样（2.2.16）：装载代次与
+    /// 恢复接管代次合成一个整数，任一推进都让取样
+    /// 变值；两座小窗桥经播放页注入的 provider 读它
+    var deferredStartGenerationToken: Int {
+        loadGeneration * 100_000 + foregroundRecoveryGeneration
+    }
     /// 软件内核会话代次（代次绑定修复）：当前活着的
     /// 软件内核会话是为哪一装载代次打开的，由
     /// startSoftwareKernel 按其 generation 入参写入；
@@ -2192,6 +2266,23 @@ final class PlaybackEngine: ObservableObject {
     /// 小窗关闭时由 noteSoftwarePiPActivity 重置进度
     /// 基线，给恢复留出重新推进的宽限
     private var softwarePipActive = false
+    /// 小窗旗的真实阻塞判定（2.2.16）：softwarePip
+    /// Active 是桥经回调写下的旗，didStop 丢失/迟到
+    /// 时会卡死为真——旧版三处自愈守卫（装载完成即
+    /// 时复核、未上屏重挂、停滞看门狗）都直接吃这面
+    /// 旗，旗一卡死自愈全灭：声音照响、画面永黑、卡
+    /// 住也无人管。此后一律改问本判定：旗真且桥的
+    /// 真实小窗会话（桥 isActive / 控制器
+    /// isPictureInPictureActive）确实在跑才算阻塞；
+    /// 旗真而会话不在跑（旗卡死）不阻塞，自愈照常。
+    /// 控制面已注销（表面已拆）时同样不阻塞——自愈
+    /// 侧的 presented 检查对 nil 控制面本就按未上屏
+    /// 处理，重挂是空操作，不误伤
+    private var softwarePipActuallyBlocking: Bool {
+        guard softwarePipActive else { return false }
+        return softwareControl?.kernelPiPActuallyActive()
+            ?? false
+    }
     private var softwareNotPresentedLogged = false
     /// 装载完成即时上屏复核已评标记（2.2.15）：每轮
     /// 软件装载只评一次，与 softwareNotPresentedLogged
@@ -2228,6 +2319,9 @@ final class PlaybackEngine: ObservableObject {
     private var speedTick = 0
 
     init() {
+        // 出声仲裁自登记（2.2.16）：弱引用，引擎释
+        // 放后名册条目自动失效待清
+        Self.registerForAudibleArbitration(self)
         player.automaticallyWaitsToMinimizeStalling = true
         timeControlObservation = player.observe(\AVPlayer.timeControlStatus, options: [.new]) { [weak self] player, _ in
             DispatchQueue.main.async {
@@ -4565,7 +4659,7 @@ final class PlaybackEngine: ObservableObject {
                   generation == self.loadGeneration,
                   self.activeKernel == .software,
                   self.phase == .ready,
-                  !self.softwarePipActive,
+                  !self.softwarePipActuallyBlocking,
                   self.intentToPlay,
                   !self.softwareImmediatePresentationChecked
             else { return }
@@ -4685,7 +4779,7 @@ final class PlaybackEngine: ObservableObject {
         // 上屏条件（首帧已渲染 + 视图在 window 内且
         // frame 非零）→ 明确记「在播但画面未上屏」并
         // 触发一次重挂自愈，与「真失败」区分开
-        if phase == .ready, !softwarePipActive,
+        if phase == .ready, !softwarePipActuallyBlocking,
            !softwareNotPresentedLogged,
            let readyAt = softwareReadyAt,
            Date().timeIntervalSince(readyAt) > 5,
@@ -4719,7 +4813,8 @@ final class PlaybackEngine: ObservableObject {
         if let a = abA, let b = abB, time >= b {
             seek(to: a)
         }
-        if intentToPlay, phase == .ready, !softwarePipActive,
+        if intentToPlay, phase == .ready,
+           !softwarePipActuallyBlocking,
            !playbackEnded,
            Date().timeIntervalSince(lastProgressAt) > 10 {
             lastProgressAt = Date()
@@ -4996,7 +5091,8 @@ final class PlaybackEngine: ObservableObject {
                   self.activeKernel == .software else { return }
             self.armSoftwareStallWatchdog(generation: generation)
             guard self.intentToPlay, self.phase == .ready,
-                  !self.softwarePipActive, !self.playbackEnded,
+                  !self.softwarePipActuallyBlocking,
+                  !self.playbackEnded,
                   Date().timeIntervalSince(self.lastProgressAt) > 10
             else { return }
             // 先刷新计时防连环触发：失败处理会进恢复
@@ -5627,6 +5723,30 @@ final class PlaybackEngine: ObservableObject {
         chainSuspendedSince = nil
         let suspended = Date().timeIntervalSince(since)
         chainSuspendedTotal += suspended
+        // 停滞基线同步扣除后台时长（2.2.16）：卡顿/
+        // 停滞看门狗（软件内核进度回调内判定 + 独立
+        // 看门狗 + 系统内核 tick，三处同吃
+        // lastProgressAt）旧版不冻结这条基线——后台
+        // 停留超过 10 秒且期间位置没推进（挂起/小窗
+        // 没起/音频被系统停），回前台第一拍就以「位
+        // 置 10 秒没推进」误判停滞：软件侧可能定性
+        // 解码停滞同计划重建解码会话（画面再进一轮
+        // loading）、系统侧直接落 position_stalled
+        // 失败。把基线按挂起时长整体后移，等于停滞
+        // 计时只算前台活跃时长，与恢复链时钟同一口
+        // 径；后台期间位置真有推进时进度回调本就刷
+        // 新了基线（且会先把挂起段结算掉），后移量与
+        // 实际停滞严格对应，不给真卡顿发豁免
+        if suspended > 0 {
+            lastProgressAt = lastProgressAt
+                .addingTimeInterval(suspended)
+            if suspended >= 10 {
+                DiaryStore.shared.add(
+                    "停滞判定基线：已扣除后台挂起 \(Int(suspended.rounded())) 秒"
+                        + "（回前台不按后台时长误判卡顿）"
+                )
+            }
+        }
         if suspended >= 1, recovering || recoveryAttempts > 0 {
             DiaryStore.shared.add(
                 "恢复链计时：已扣除后台挂起 \(Int(suspended.rounded())) 秒"

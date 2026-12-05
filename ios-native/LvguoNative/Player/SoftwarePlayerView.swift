@@ -284,6 +284,17 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     private var sceneDeferredStartManual: Bool?
     private var sceneActivationObserver: NSObjectProtocol?
     private var sceneRetryInFlight = false
+    /// 补启代次取样（2.2.16）：播放页注入，返回引擎
+    /// 的装载+恢复接管合成代次；登记挂起时记下当时
+    /// 值，补启触发时若已推进，说明期间引擎已被页
+    /// 内恢复接管（续播/重装），本次补启作废
+    var deferredGenerationProvider: (() -> Int)?
+    private var sceneDeferredGeneration: Int?
+    /// 页内表面呈上取样（2.2.16）：播放页注入，查软
+    /// 件渲染视图是否已挂回页内层在屏上；在屏上 =
+    /// 用户正看着播放页，此时把小窗拉起来只会让页
+    /// 面盖上黑底占位层（诊断 §3.1），补启作废
+    var deferredPresentedProvider: (() -> Bool)?
     /// 待启动登记（修复轮 17）：start 时控制器刚被重建
     /// （图层已换），新控制器 possible 尚未评估——先
     /// 登记，等 possible 翻真后经 KVO 回调补启，不再
@@ -544,6 +555,12 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// 挂起与补启各落一行日记
     private func deferStartUntilSceneActive(manual: Bool) {
         sceneDeferredStartManual = manual
+        // 补启校验快照（2.2.16）：记下登记这一刻的引
+        // 擎代次，触发时对照——旧版无此校验，退后台
+        // 兜底 start 挂起的补启会在用户回前台的
+        // didActivate 那一刻迟到启动小窗，与页面的回
+        // 前台恢复并发抢同一引擎（诊断 §2.2 毒丸）
+        sceneDeferredGeneration = deferredGenerationProvider?()
         DiaryStore.shared.add(
             "软件内核小窗启动挂起：场景未激活，待回前台激活后补启")
         guard sceneActivationObserver == nil else { return }
@@ -556,6 +573,19 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
                       let manual = self.sceneDeferredStartManual
                 else { return }
                 self.clearSceneDeferredStart()
+                // 补启作废校验（2.2.16）：页面已回前台
+                // 且引擎已被页内恢复接管（恢复/装载代
+                // 次已推进，或页内表面已经呈上）时，本
+                // 次补启是退后台周期的过期登记——作废
+                // 不启，不与页内恢复并发。合法补启（页
+                // 面尚未接管、表面未呈上）不受影响，既
+                // 有「重试一次」口径原样
+                if self.deferredStartIsStale {
+                    DiaryStore.shared.add(
+                        "软件内核小窗启动补启作废：页面已回前台"
+                            + "且引擎已被页内恢复接管，不与页内恢复并发")
+                    return
+                }
                 self.sceneRetryInFlight = true
                 DiaryStore.shared.add(
                     "软件内核小窗启动补启：场景已回前台激活，补启一次")
@@ -563,14 +593,39 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             }
     }
 
+    /// 挂起补启是否已过期（2.2.16）：登记后引擎代次
+    /// 被页内恢复推进、或页内表面已经呈上，任一成
+    /// 立即过期。两个取样都未注入（旧接线）时按未过
+    /// 期处理，保持原行为
+    private var deferredStartIsStale: Bool {
+        if let provider = deferredGenerationProvider,
+           let atDefer = sceneDeferredGeneration,
+           provider() != atDefer {
+            return true
+        }
+        if deferredPresentedProvider?() == true {
+            return true
+        }
+        return false
+    }
+
     /// 作废挂起登记（启动成功/停止/拆除时调用），
     /// 防已过时的补启迟到触发
     private func clearSceneDeferredStart() {
         sceneDeferredStartManual = nil
+        sceneDeferredGeneration = nil
         if let observer = sceneActivationObserver {
             NotificationCenter.default.removeObserver(observer)
             sceneActivationObserver = nil
         }
+    }
+
+    /// 控制器真实活动状态（2.2.16）：AVKit 侧的地面
+    /// 真值，供引擎经控制面查「小窗会话是否真的在
+    /// 跑」（与桥自身 isActive 互为对照，见
+    /// Coordinator.kernelPiPActuallyActive）
+    var controllerIsActive: Bool {
+        controller?.isPictureInPictureActive ?? false
     }
 
     func start() { start(manual: true) }
@@ -2599,6 +2654,16 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 首帧是否已真正渲染：渲染视图拿到过解码帧
         func kernelHasRenderedFrame() -> Bool {
             (layer?.player.view as? MetalPlayView)?.pixelBuffer != nil
+        }
+
+        /// 小窗会话是否真的在跑（2.2.16）：桥的
+        /// isActive 与控制器的
+        /// isPictureInPictureActive 任一为真即算在
+        /// 跑——引擎的 softwarePipActive 旗卡死时靠
+        /// 它把未上屏/停滞自愈的旁路打开
+        func kernelPiPActuallyActive() -> Bool {
+            pipBridge?.isActive == true
+                || pipBridge?.controllerIsActive == true
         }
 
         /// 渲染视图是否已上屏：在 window 内、frame
