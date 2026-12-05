@@ -626,6 +626,7 @@ struct StationFeedView: View {
                             provider: provider,
                             isActive: item.id == activeId,
                             isNext: isNextItem(item),
+                            isNextNext: isNextNextItem(item),
                             detailCache: detailCache,
                             resolveCache: resolveCache,
                             gate: gate,
@@ -717,13 +718,23 @@ struct StationFeedView: View {
         return items.firstIndex { $0.id == activeId }
     }
 
-    /// 是否紧邻当前条的下一条（修复轮 25）：只有
-    /// 下一条参与引擎预热，预热面收窄到一条、不抢
-    /// 当前条的带宽
+    /// 是否紧邻当前条的下一条（修复轮 25）：引擎预
+    /// 热的近身位（+1）
     private func isNextItem(_ item: DramaItem) -> Bool {
         guard let index = activeIndex else { return false }
         return items.indices.contains(index + 1)
             && items[index + 1].id == item.id
+    }
+
+    /// 是否当前条的下下条（2.2.14，根因 3）：影子
+    /// 预开覆盖面从 +1 扩到 +2 的远位——快滑连跳时
+    /// 落点条多半是它，只做地址预解析时落地还要付
+    /// 整段门控 + 开流 + 首帧；与 +1 同口径预开到
+    /// 首帧冻住待命，落到哪条接管哪条
+    private func isNextNextItem(_ item: DramaItem) -> Bool {
+        guard let index = activeIndex else { return false }
+        return items.indices.contains(index + 2)
+            && items[index + 2].id == item.id
     }
 
     /// 冷启动新鲜序（修复轮 23）：未看过的打乱在前、
@@ -756,8 +767,9 @@ struct StationFeedView: View {
         // 名）常要 1~3 秒，用户看一条停不到 2 秒就
         // 滑走时，下一条的预取还没落地、落地即冷启
         // 动。现在下两条都提前拉详情 + 预解析地址，
-        // 给取址留出两条的观看时长；引擎预热仍只做
-        // 紧邻一条（不抢带宽，见 isNextItem）
+        // 给取址留出两条的观看时长；引擎预热（影子
+        // 预开）2.2.14 起同为 +1/+2 两条（根因 3，
+        // 见 isNextItem / isNextNextItem）
         for offset in [1, 2] {
             if items.indices.contains(index + offset) {
                 let ahead = items[index + offset]
@@ -867,19 +879,27 @@ struct StationFeedView: View {
     /// 重排未播尾部（修复轮 29）：当前条及之前不动，
     /// 之后的部分未看打乱在前、已看打乱在后——与冷
     /// 启动 freshOrder 同口径，扩池后每次打开的后续
-    /// 顺序仍是新的
+    /// 顺序仍是新的。2.2.14 根因 2②/根因 3 配套：
+    /// 紧邻两条（index+1、index+2）钉住不参与重排
+    /// ——它们正是影子预开的覆盖面，旧版整体洗牌把
+    /// 「下一条」换人、已在预热的影子同秒被释放
+    /// （日记 4/4 次冷启动成对出现），钉住后影子不
+    /// 被扩池重排杀掉
     private func reorderUpcoming() {
         guard let index = activeIndex,
               items.count > index + 1 else { return }
         let head = Array(items[...index])
-        let tail = Array(items[(index + 1)...])
+        let rest = Array(items[(index + 1)...])
+        let pinned = Array(rest.prefix(2))
+        let tail = Array(rest.dropFirst(pinned.count))
         let seen = FeedSeenStore.seenIDs()
         let unseen = tail.filter { !seen.contains($0.id) }.shuffled()
         let watched = tail.filter { seen.contains($0.id) }.shuffled()
-        items = head + unseen + watched
+        items = head + pinned + unseen + watched
         DiaryStore.shared.add(
             "推荐流扩池重排：共 \(items.count) 条，"
                 + "未看 \(unseen.count) 条排在前面"
+                + "（紧邻 \(pinned.count) 条钉住不换）"
         )
     }
 }
@@ -895,6 +915,16 @@ private struct FeedCellView: View {
     /// 紧邻当前条的下一条（修复轮 25）：为真时提前
     /// 装载引擎待命（预热），滑到即播
     let isNext: Bool
+    /// 当前条的下下条（2.2.14，根因 3）：影子预开
+    /// 覆盖面扩到 +2，与 +1 同口径预开到首帧冻住
+    let isNextNext: Bool
+    /// 影子候选位（2.2.14，根因 3）：+1/+2 任一成
+    /// 立即是影子预开的覆盖面——预热的发起、守门、
+    /// 释放统一认它，不再只认 isNext。+2 滑成 +1
+    /// 时本值不变（同一次候选期），影子不重开不释
+    /// 放、继续待命；候选位丢失（被滑过/滑回）才
+    /// 走既有释放口径
+    private var isUpcoming: Bool { isNext || isNextNext }
     let detailCache: FeedDetailCache
     let resolveCache: FeedResolveCache
     @ObservedObject var gate: FeedPlaybackGate
@@ -982,7 +1012,7 @@ private struct FeedCellView: View {
 
     init(
         item: DramaItem, provider: ModuleProvider,
-        isActive: Bool, isNext: Bool,
+        isActive: Bool, isNext: Bool, isNextNext: Bool,
         detailCache: FeedDetailCache,
         resolveCache: FeedResolveCache,
         gate: FeedPlaybackGate, cellSize: CGSize
@@ -991,6 +1021,7 @@ private struct FeedCellView: View {
         self.provider = provider
         self.isActive = isActive
         self.isNext = isNext
+        self.isNextNext = isNextNext
         self.detailCache = detailCache
         self.resolveCache = resolveCache
         _gate = ObservedObject(wrappedValue: gate)
@@ -1285,16 +1316,18 @@ private struct FeedCellView: View {
             if isActive, !gate.suspended {
                 Task { await activateIfNeeded() }
             }
-            // 建视图时就已是下一条（修复轮 25）：直接预热
-            if isNext {
+            // 建视图时就已是影子候选位（修复轮 25 /
+            // 2.2.14 根因 3：+1 或 +2）：直接预热
+            if isUpcoming {
                 // 新相邻期（2.2.6 线 4）：影子重试计数清零
                 shadowRetryUsedForID = nil
                 startPreheat()
             }
         }
-        .onChange(of: isNext) { _, next in
-            // 刚成为下一条（修复轮 25）：开始引擎预热
-            if next {
+        .onChange(of: isUpcoming) { _, upcoming in
+            // 刚成为影子候选位（修复轮 25 / 2.2.14 根
+            // 因 3：+1 或 +2）：开始引擎预热
+            if upcoming {
                 // 新相邻期（2.2.6 线 4）：影子重试计数清零
                 shadowRetryUsedForID = nil
                 startPreheat()
@@ -1325,7 +1358,7 @@ private struct FeedCellView: View {
                 // 影子释放（2.2.6 线 1）：预热已落地成影
                 // 子的同样在此释放——待命引擎不许跟着
                 // 被跳过的条目继续占位（全场只许当前条
-                // + 一个影子存活）
+                // + 紧邻两条影子存活，2.2.14 根因 3）
                 if shadowEngaged {
                     releaseShadow(reason: "已被滑过")
                 }
@@ -1376,10 +1409,11 @@ private struct FeedCellView: View {
                 if isActive { engine.pause() }
             } else if isActive {
                 Task { await activateIfNeeded() }
-            } else if isNext {
-                // 补预热（修复轮 36）：成为下一条时若正
-                // 挂起，startPreheat 被挂起守门挡下、之
-                // 后无人再触发；闸门恢复时在这里补上
+            } else if isUpcoming {
+                // 补预热（修复轮 36）：成为影子候选位时
+                // 若正挂起，startPreheat 被挂起守门挡
+                // 下、之后无人再触发；闸门恢复时在这里
+                // 补上（2.2.14 根因 3：候选位含 +2）
                 startPreheat()
             }
         }
@@ -1897,18 +1931,20 @@ private struct FeedCellView: View {
         return .loaded
     }
 
-    /// 下一条引擎预热（修复轮 25）：成为下一条后延
-    /// 迟 1 秒（让当前条先起播、不抢它的带宽）走一
-    /// 遍完整装载但不发声播放——引擎把流打开、缓冲
-    /// 垫好、首帧解出待命；用户滑到时激活路径发现
-    /// started 已真、引擎不在 idle/failed，直接
-    /// play() 续上，省掉取址+开流+等首帧的整段串行
-    /// 等待（治「首页预览加载卡」）。失败静默：不亮
-    /// 失败 UI，激活时照常自动重试。代次不自增（借
-    /// 当前代次）：激活一旦开始（代次自增），在途预
-    /// 热在下一个守门处自动收手，不会双重装载
+    /// 影子候选位引擎预热（修复轮 25 / 2.2.14 根因
+    /// 3：候选位 = 紧邻下一条 + 下下条）：成为候选位
+    /// 后延迟 0.35 秒（让当前条先起播、不抢它的带
+    /// 宽）走一遍完整装载但不发声播放——引擎把流
+    /// 打开、缓冲垫好、首帧解出待命；用户滑到时激活
+    /// 路径发现 started 已真、引擎不在 idle/failed，
+    /// 直接 play() 续上，省掉取址+开流+等首帧的整
+    /// 段串行等待（治「首页预览加载卡」）。失败静
+    /// 默：不亮失败 UI，激活时照常自动重试。代次不
+    /// 自增（借当前代次）：激活一旦开始（代次自
+    /// 增），在途预热在下一个守门处自动收手，不会
+    /// 双重装载
     private func startPreheat() {
-        guard isNext, !started, !preheating, !gate.suspended
+        guard isUpcoming, !started, !preheating, !gate.suspended
         else { return }
         preheating = true
         // 影子预开（2.2.6 线 1）：在轮 25 预热之上立影
@@ -1934,7 +1970,7 @@ private struct FeedCellView: View {
             // 全程冷启动（2.0.9 真机「首页切换不流
             // 畅」）；0.35 秒仍给当前条留起播窗口
             try? await Task.sleep(nanoseconds: 350_000_000)
-            guard isNext, !started, !gate.suspended else { return }
+            guard isUpcoming, !started, !gate.suspended else { return }
             DiaryStore.shared.add(
                 "推荐流预热：《\(item.title)》提前装载待命"
             )
@@ -1958,7 +1994,19 @@ private struct FeedCellView: View {
                 )
                 releaseShadow(reason: "打开失败")
             case .deferred:
-                break
+                // 暂缓复位（2.2.14，根因 2①）：装载根
+                // 本没发出（取址后撞闸门挂起 / 代次过
+                // 期），旧版只 break——started 已置真、
+                // shadowEngaged 仍挂着，闸门恢复时补预
+                // 热钩子的 startPreheat 被 !started 守
+                // 门挡死，影子成僵尸、滑到只能整段冷激
+                // 活（冷启动三次全中此形态）。按
+                // releaseShadow 同口径清干净（摘身份、
+                // 复位 started/session、作废装载），闸
+                // 门恢复时 startPreheat 才能真正重跑
+                releaseShadow(
+                    reason: gate.suspended ? "挂起暂缓" : "代次过期"
+                )
             }
         }
     }
@@ -2067,7 +2115,8 @@ private struct FeedCellView: View {
     }
 
     /// 影子重预开安排（2.2.6 线 4）：打开失败释放后
-    /// 本条仍是下一条才有意义——退避 2 秒后复用
+    /// 本条仍是影子候选位（2.2.14 根因 3：+1/+2）
+    /// 才有意义——退避 2 秒后复用
     /// startPreheat 的影子流程重走一遍（状态机与日
     /// 记都走线 1 既有口径，不另起一套）。每条目每
     /// 轮相邻期最多一次：shadowRetryUsedForID 在安
@@ -2076,7 +2125,7 @@ private struct FeedCellView: View {
     /// 子代次守门，期间的接管 / 再预开 / 释放都会让
     /// 它过期收手，到点时身份与状态再过一遍守门
     private func scheduleShadowRetry() {
-        guard isNext, !isActive, !gate.suspended else { return }
+        guard isUpcoming, !isActive, !gate.suspended else { return }
         guard shadowRetryUsedForID != item.id else { return }
         shadowRetryUsedForID = item.id
         shadowRetryTask?.cancel()
@@ -2087,7 +2136,7 @@ private struct FeedCellView: View {
             guard !Task.isCancelled else { return }
             shadowRetryTask = nil
             guard generation == shadowGeneration,
-                  isNext, !isActive, !started, !preheating,
+                  isUpcoming, !isActive, !started, !preheating,
                   !shadowEngaged, !gate.suspended else { return }
             DiaryStore.shared.add(
                 "推荐流影子重预开：打开失败后重试（《\(title)》）"

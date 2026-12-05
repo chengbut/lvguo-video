@@ -1,5 +1,12 @@
 import SwiftUI
 
+/// 混排取页的单成分结果（2.2.14）：并发拉多个成分
+/// 分类时逐个收成败，单个成分失败不拖垮整轮
+private enum MixedPageResult {
+    case success(DramaPage)
+    case failure(Error)
+}
+
 /// 首页：站源模式接当前模块的真实数据（分类 + 列表），
 /// 文件源模式列出已配置的文件源（与资源页同一份数据），
 /// 点开进浏览页 / HTTP 直链直接播（对齐 Flutter 版信息架构）。
@@ -33,6 +40,12 @@ struct HomeView: View {
     @State private var itemsModuleId = ""
     @State private var page = 1
     @State private var hasMore = false
+    /// 混排状态（2.2.14，用户定）：合成「推荐」分类
+    /// 选中时，各成分分类各自的下一页页码与 hasMore
+    /// 分开记——成分进度不一致（某成分失败跳过、页
+    /// 码落后）时不互相拖累；第一页混排分支每次重置
+    @State private var mixedNextPages: [String: Int] = [:]
+    @State private var mixedHasMore: [String: Bool] = [:]
     @State private var loading = false
     @State private var loadingMore = false
     @State private var errorText: String?
@@ -49,6 +62,12 @@ struct HomeView: View {
     /// 首页的 categories + 第一页 catalogPage 两路——
     /// 冷启动慢模块不再让首页长时间转圈
     private static let homeCallTimeout: TimeInterval = 20
+
+    /// 混排合成分类的固定 id（2.2.14）：不是模块的真
+    /// 实分类，只作首页内部的选中标记与推荐流池键；
+    /// 选中它时第一页/加载更多走混排分支，其余分类
+    /// 走原有单分类路径
+    private static let mixedCategoryId = "__mixed_recommend__"
 
     var body: some View {
         NavigationStack {
@@ -471,6 +490,30 @@ struct HomeView: View {
             hasMore = cached.hasMore
             restoredFromCache = true
             prefetchCovers()
+            // 缓存是否早于混排（2.2.14 补修）：缓存分
+            // 类表里还没有合成项 = 老版本存的，那时没
+            // 有「推荐」可选、默认选中就是第一个真实
+            // 分类；新版本存的缓存里用户选什么就是什
+            // 么，哪怕选的恰是第一个真实分类也不许替
+            // 他改回「推荐」
+            let cachePredatesMixed = !cached.categories.contains {
+                $0.id == Self.mixedCategoryId
+            }
+            applyMixedCategoryIfNeeded()
+            // 缓存选中迁移（2.2.14）：仅对老版本缓存——
+            // 默认选中就是第一个真实分类（旧默认行
+            // 为），升级后改选合成「推荐」；合成项不在
+            // 表里（混排未启用）或用户在缓存里选的是
+            // 别的分类时，尊重原选中不动
+            if cachePredatesMixed,
+               selectedCategory != Self.mixedCategoryId,
+               categories.contains(where: { $0.id == Self.mixedCategoryId }),
+               let firstReal = categories.first(
+                   where: { $0.id != Self.mixedCategoryId }
+               ),
+               selectedCategory == firstReal.id {
+                selectedCategory = Self.mixedCategoryId
+            }
         } else {
             categories = []
             items = []
@@ -495,6 +538,7 @@ struct HomeView: View {
             categories = try await provider.categories(
                 timeout: Self.homeCallTimeout
             )
+            applyMixedCategoryIfNeeded()
             selectedCategory = categories.first?.id ?? ""
             if !selectedCategory.isEmpty {
                 // loadFirstPage 自己管理 loading，这里先放下外层标记避免叠加
@@ -530,6 +574,7 @@ struct HomeView: View {
             )
             if !fresh.isEmpty {
                 categories = fresh
+                applyMixedCategoryIfNeeded()
             }
         } catch {
             if Self.isCancellation(error) {
@@ -570,12 +615,146 @@ struct HomeView: View {
         return list.filter { seen.insert($0.id).inserted }
     }
 
+    /// 混排成分识别（2.2.14）：分类名含「漫剧」/「真
+    /// 人」/「AI」（大小写不敏感）各算一个成分，同种
+    /// 只取分类表里先出现的一个；返回顺序 = 分类表
+    /// 出现顺序。合成项本身不算成分
+    private func mixedComponents() -> [CatalogCategory] {
+        var components: [CatalogCategory] = []
+        var seenKinds = Set<String>()
+        for category in categories
+        where category.id != Self.mixedCategoryId {
+            let kind: String?
+            if category.name.contains("漫剧") {
+                kind = "漫剧"
+            } else if category.name.contains("真人") {
+                kind = "真人"
+            } else if category.name.range(
+                of: "ai", options: .caseInsensitive
+            ) != nil {
+                kind = "AI"
+            } else {
+                kind = nil
+            }
+            guard let matchedKind = kind,
+                  !seenKinds.contains(matchedKind) else { continue }
+            seenKinds.insert(matchedKind)
+            components.append(category)
+        }
+        return components
+    }
+
+    /// 合成「推荐」分类维护（2.2.14）：成分 ≥2 个才启
+    /// 用混排——合成项插到分类表最前面；已在表里就
+    /// 不重复插（新版本缓存里已存）。成分不足时把残
+    /// 留的合成项摘掉（模块分类变了的兜底），当前选
+    /// 中正落在合成项上则回落第一个真实分类
+    private func applyMixedCategoryIfNeeded() {
+        let hasSynthetic = categories.contains {
+            $0.id == Self.mixedCategoryId
+        }
+        if mixedComponents().count >= 2 {
+            if !hasSynthetic {
+                categories.insert(
+                    CatalogCategory(
+                        id: Self.mixedCategoryId, name: "推荐"
+                    ),
+                    at: 0
+                )
+            }
+        } else if hasSynthetic {
+            categories.removeAll { $0.id == Self.mixedCategoryId }
+            if selectedCategory == Self.mixedCategoryId {
+                selectedCategory = categories.first?.id ?? ""
+            }
+        }
+    }
+
+    /// 多页条目 1:1:1 轮流交错合并（2.2.14 混排）：
+    /// 按入参顺序（= 成分顺序）轮着取条，某页先取空
+    /// 就跳过它、其余继续；去重由调用方过 deduped
+    private static func interleaved(
+        _ pages: [[DramaItem]]
+    ) -> [DramaItem] {
+        var merged: [DramaItem] = []
+        var index = 0
+        while true {
+            var appended = false
+            for pageItems in pages {
+                if index < pageItems.count {
+                    merged.append(pageItems[index])
+                    appended = true
+                }
+            }
+            if !appended { break }
+            index += 1
+        }
+        return merged
+    }
+
+    /// 混排并发取页（2.2.14）：给定的 (成分, 页码)
+    /// 一起并发拉，逐个收结果——单个成分失败不拖垮
+    /// 整轮，成败按成分顺序分开返回给调用方处理。
+    /// 取消口径：任一成分抛取消错误且当前任务已取
+    /// 消时，整体抛 CancellationError 给外层 catch，
+    /// 不把取消记成成分失败
+    private func fetchMixedPages(
+        provider: ModuleProvider,
+        requests: [(CatalogCategory, Int)],
+        timeout: TimeInterval?
+    ) async throws -> [(CatalogCategory, MixedPageResult)] {
+        let collected = await withTaskGroup(
+            of: (String, MixedPageResult).self
+        ) { group in
+            for request in requests {
+                group.addTask {
+                    do {
+                        let fetched = try await provider.catalogPage(
+                            page: request.1,
+                            category: request.0.id,
+                            timeout: timeout
+                        )
+                        return (request.0.id, .success(fetched))
+                    } catch {
+                        return (request.0.id, .failure(error))
+                    }
+                }
+            }
+            var results: [(String, MixedPageResult)] = []
+            for await result in group {
+                results.append(result)
+            }
+            return results
+        }
+        if Task.isCancelled {
+            for (_, result) in collected {
+                if case .failure(let error) = result,
+                   Self.isCancellation(error) {
+                    throw CancellationError()
+                }
+            }
+        }
+        return requests.compactMap { request in
+            guard let entry = collected.first(
+                where: { $0.0 == request.0.id }
+            ) else { return nil }
+            return (request.0, entry.1)
+        }
+    }
+
     @MainActor
     private func loadFirstPage(keepItemsOnFailure: Bool = false) async {
         guard let provider = store.currentProvider(), !selectedCategory.isEmpty else { return }
         loading = true
         errorText = nil
         defer { loading = false }
+        if selectedCategory == Self.mixedCategoryId {
+            await loadFirstMixedPage(
+                provider: provider,
+                keepItemsOnFailure: keepItemsOnFailure
+            )
+            return
+        }
         do {
             let result = try await provider.catalogPage(
                 page: 1, category: selectedCategory,
@@ -619,9 +798,98 @@ struct HomeView: View {
         }
     }
 
+    /// 首页第一页·混排分支（2.2.14）：各成分第 1 页
+    /// 并发拉、按成分顺序交错合并。成分失败跳过并记
+    /// 日记（页码不前进、下轮重试），其余照常出；全
+    /// 部失败才走与单分类第一页相同的失败口径（取
+    /// 消/保留缓存/报错清空）。入口先重置混排状态
+    @MainActor
+    private func loadFirstMixedPage(
+        provider: ModuleProvider, keepItemsOnFailure: Bool
+    ) async {
+        let components = mixedComponents()
+        mixedNextPages = [:]
+        mixedHasMore = [:]
+        for component in components {
+            mixedNextPages[component.id] = 1
+            mixedHasMore[component.id] = true
+        }
+        guard !components.isEmpty else {
+            hasMore = false
+            return
+        }
+        do {
+            let results = try await fetchMixedPages(
+                provider: provider,
+                requests: components.map { ($0, 1) },
+                timeout: Self.homeCallTimeout
+            )
+            var successPages: [[DramaItem]] = []
+            var firstWarning = ""
+            var firstError: Error?
+            for (category, result) in results {
+                switch result {
+                case .success(let fetched):
+                    successPages.append(fetched.items)
+                    mixedNextPages[category.id] = 2
+                    mixedHasMore[category.id] = fetched.hasMore
+                    if firstWarning.isEmpty {
+                        firstWarning = fetched.warning
+                    }
+                case .failure(let error):
+                    if firstError == nil { firstError = error }
+                    DiaryStore.shared.add(
+                        "混排：分类 \(category.name) 第一页失败，本轮跳过：\(error.localizedDescription)"
+                    )
+                }
+            }
+            if successPages.isEmpty {
+                // 全部成分失败：把第一个错误抛给下方
+                // catch，与单分类第一页同一失败口径
+                throw firstError ?? CancellationError()
+            }
+            let merged = Self.interleaved(successPages)
+            items = Self.deduped(merged)
+            itemsModuleId = provider.manifest.id
+            page = 1
+            hasMore = mixedHasMore.values.contains(true)
+            prefetchCovers()
+            HomeCatalogCache.save(
+                moduleId: provider.manifest.id,
+                payload: HomeCatalogCache.Payload(
+                    categories: categories,
+                    selectedCategory: selectedCategory,
+                    items: merged,
+                    hasMore: hasMore
+                )
+            )
+            if !firstWarning.isEmpty {
+                errorText = firstWarning
+            }
+        } catch {
+            if Self.isCancellation(error) {
+                DiaryStore.shared.add(
+                    "首页第一页刷新被取消（页面切换/新刷新取代），保留现有内容，不记失败"
+                )
+            } else if keepItemsOnFailure, !items.isEmpty {
+                DiaryStore.shared.add(
+                    "首页第一页刷新失败，保留缓存内容：\(error.localizedDescription)"
+                )
+            } else {
+                errorText = error.localizedDescription
+                items = []
+                hasMore = false
+            }
+        }
+    }
+
     @MainActor
     private func loadNextPage() async {
         guard let provider = store.currentProvider(), hasMore, !loadingMore else { return }
+        if selectedCategory == Self.mixedCategoryId {
+            await loadNextMixedPage(provider: provider)
+            return
+        }
         loadingMore = true
         defer { loadingMore = false }
         do {
@@ -633,6 +901,70 @@ struct HomeView: View {
             prefetchCovers()
         } catch {
             errorText = error.localizedDescription
+        }
+    }
+
+    /// 加载更多·混排分支（2.2.14）：仍有下一页的成
+    /// 分各拉其下一页（并发），交错合并后追加。成分
+    /// 失败跳过并记日记（页码不前进，下轮重试）；全
+    /// 部失败把错误写 errorText，与单分类加载更多同
+    /// 一口径；取消只记一行日记、不记失败
+    @MainActor
+    private func loadNextMixedPage(provider: ModuleProvider) async {
+        loadingMore = true
+        defer { loadingMore = false }
+        let pending = mixedComponents().filter {
+            mixedHasMore[$0.id] == true
+        }
+        guard !pending.isEmpty else {
+            hasMore = false
+            return
+        }
+        let requests: [(CatalogCategory, Int)] = pending.map {
+            ($0, mixedNextPages[$0.id] ?? 1)
+        }
+        let requestedPages = Dictionary(
+            uniqueKeysWithValues: requests.map { ($0.0.id, $0.1) }
+        )
+        do {
+            let results = try await fetchMixedPages(
+                provider: provider, requests: requests, timeout: nil
+            )
+            var successPages: [[DramaItem]] = []
+            var firstError: Error?
+            var highestPage = page
+            for (category, result) in results {
+                let requestedPage = requestedPages[category.id] ?? 1
+                switch result {
+                case .success(let fetched):
+                    successPages.append(fetched.items)
+                    mixedNextPages[category.id] = requestedPage + 1
+                    mixedHasMore[category.id] = fetched.hasMore
+                    highestPage = max(highestPage, requestedPage)
+                case .failure(let error):
+                    if firstError == nil { firstError = error }
+                    DiaryStore.shared.add(
+                        "混排：分类 \(category.name) 第 \(requestedPage) 页失败，本轮跳过：\(error.localizedDescription)"
+                    )
+                }
+            }
+            if successPages.isEmpty {
+                // 全部成分失败：抛给下方 catch 写
+                // errorText，与单分类加载更多同一口径
+                throw firstError ?? CancellationError()
+            }
+            items = Self.deduped(items + Self.interleaved(successPages))
+            page = highestPage
+            hasMore = mixedHasMore.values.contains(true)
+            prefetchCovers()
+        } catch {
+            if Self.isCancellation(error) {
+                DiaryStore.shared.add(
+                    "首页混排加载更多被取消（页面切换/新刷新取代），不记失败"
+                )
+            } else {
+                errorText = error.localizedDescription
+            }
         }
     }
 

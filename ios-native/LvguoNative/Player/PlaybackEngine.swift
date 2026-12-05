@@ -2022,6 +2022,12 @@ final class PlaybackEngine: ObservableObject {
     /// 话的次数（每链最多 2 次，见 handleSoftwareStall）；
     /// 与 chainStartedAt 同生命周期，链重置时清零
     private var decodeRebuildsThisChain = 0
+    /// 首帧超时次数（2.2.14，小修 B）：同一链内首
+    /// 帧看门狗落锤的累计次数，供看门狗在反复超时
+    /// 时改走解码重建（见 armFirstFrameWatchdog 落
+    /// 锤处）；与 decodeRebuildsThisChain 同生命周
+    /// 期，链重置时清零
+    private var firstFrameTimeoutsThisChain = 0
     private var recovering = false
     /// 恢复/重试取址任务句柄（修复轮 14，H6）：旧版两个
     /// Task 不捕获代次、不可取消，醒来无条件 load 旧集
@@ -2486,6 +2492,7 @@ final class PlaybackEngine: ObservableObject {
             chainReResolves = 0
             chainSameAddressWaits = 0
             decodeRebuildsThisChain = 0
+            firstFrameTimeoutsThisChain = 0
             formatFailureRetries = 0
             chainFormatFatal = false
             probeVerdict = nil
@@ -3447,7 +3454,9 @@ final class PlaybackEngine: ObservableObject {
     /// 排在明文优先之前（不改选，路由层固定软件内
     /// 核带钥打开）；所选无密钥、无明文时再改选自
     /// 带密钥的加密变体；「全部加密不可解」只在无
-    /// 任何变体带密钥时成立。
+    /// 任何变体带密钥时成立。2.2.14 根因 1：hasKey
+    /// 时不等所选探针结论——探针发出后立即按原计
+    /// 划打开，结论只落后台审计（见函数尾）
     private func runVariantGate(
         targets: [VariantAuditTarget], selected: VariantAuditTarget,
         request: PlaybackRequest, generation: Int
@@ -3594,6 +3603,28 @@ final class PlaybackEngine: ObservableObject {
                 evaluate(verdicts)
             }
         )
+        // 所选变体自带密钥先行打开（2.2.14，根因 1）：
+        // hasKey 时 evaluate 的每条结论分支都收敛到
+        // 同一决策——明文/未判定直接打开、加密也因
+        // 自带密钥按原计划打开（decide(nil, false)），
+        // 等探针纯属白等（推荐流冷起播实测门控长尾
+        // 2–3 秒、全在这道等待上，影子预开同样被它
+        // 拖住）。探针已在上面并发发出，这里立即决
+        // 策打开；探针照常跑完，审计日记与结论缓存
+        // 回写都在 probeAllVariants 的送达口内独立
+        // 完成、不受 decided 影响（与既有「先行打
+        // 开、其余审计转后台」同一口径）。其余依赖
+        // 探针结论的分支语义不变：403 定性走实播失
+        // 败记账（chainHTTP403Hosts），不经门控结
+        // 论；「全部加密不可解」在 evaluate 里本就
+        // 排在 hasKey 分支之后、hasKey 时永不成立；
+        // 明文/带钥改选只服务所选无密钥的情况
+        if selected.hasKey {
+            DiaryStore.shared.add(
+                "变体审计：所选变体 #\(selected.number) \(selected.label) 自带密钥，不等探针结论先行打开（其余审计转后台）"
+            )
+            decide(nil, false)
+        }
     }
 
     /// 系统内核打开：组装 AVURLAsset（带头走资源代理）
@@ -4160,6 +4191,22 @@ final class PlaybackEngine: ObservableObject {
                   generation == self.loadGeneration,
                   self.activeKernel == .software,
                   self.phase == .loading else { return }
+            // 用户暂停意图闸（2.2.14，小修 A）：用户
+            // 手动暂停时 intentToPlay 为假——暂停态下
+            // 心跳本就冻结、无帧无进度，下面的真实状
+            // 态核对必然不通过，30 秒一到照样误报
+            // 「加载超时」（#42 实证：17:46 手动暂停、
+            // 位置停在 12/111 仍落锤）。暂停时不开
+            // 火、本次兜底撤销；恢复播放后若装载真卡
+            // 死，装载期的首帧看门狗（8 秒口径）仍在
+            // 岗、不受本闸影响。真停滞（想播却没帧）
+            // 时 intentToPlay 为真，不经此闸、原样落锤
+            if !self.intentToPlay {
+                DiaryStore.shared.add(
+                    "软件内核加载兜底：30 秒超时撤销（用户已暂停）"
+                )
+                return
+            }
             // 真实状态核对（2.2.13，缺陷 3）：本兜底由
             // 每次 startSoftwareKernel 武装，同代次重开
             //（换核回退/小窗层恢复重开等）会再叠一只；
@@ -4809,6 +4856,35 @@ final class PlaybackEngine: ObservableObject {
         return (isDecode, evidence)
     }
 
+    /// 首帧超时（ready 之前）的解码面证据（2.2.14，
+    /// 小修 B）：ready 后的 softwareStallIsDecode
+    /// Stall 靠缓冲领先判解码停滞，ready 之前没有
+    /// 缓冲可量，改用三路既有信号——硬解错误计数
+    /// ≥20（与 ready 后同口径）、格式探针已判可支
+    /// 持（探针取流读文件成功、日记里的「探针
+    /// 206」一路）、回环代理仍在进字节（数据面活
+    /// 着、帧不出）。任一成立返回证据文案，都不成
+    /// 立返回 nil（按普通打开失败走恢复链）
+    private func firstFrameTimeoutDecodeEvidence() -> String? {
+        let decodeErrors = FFmpegDiaryLogHandler.shared.decodeErrorCount
+        if decodeErrors >= 20 {
+            return "硬解错误计数 \(decodeErrors)"
+        }
+        if probeVerdict?.support == .supported {
+            return "格式探针已判可支持（探针取流正常）"
+        }
+        if let token = softwareProxyToken {
+            let liveness = LocalFileServer.shared
+                .proxyLiveness(token: token)
+            if liveness.active, liveness.forwardedBytes > 0,
+               let lastByteAt = liveness.lastByteAt,
+               Date().timeIntervalSince(lastByteAt) <= 5 {
+                return "代理仍在进字节（已送 \(liveness.forwardedBytes) 字节）"
+            }
+        }
+        return nil
+    }
+
     /// 软件内核画面停滞的统一入口（2.2.13，缺陷 4）：
     /// 进度回调与独立看门狗两处停滞判定共用——先定
     /// 性再动手，不再一律按网络失败进链。解码停滞
@@ -5051,6 +5127,46 @@ final class PlaybackEngine: ObservableObject {
                         stormSampleBytes = -1
                         continue
                     }
+                }
+                // 首帧超时计数（2.2.14，小修 B）：同链
+                // 累计，供下面的解码重建定性用；随新链
+                // 在 load() 与 decodeRebuildsThisChain
+                // 同处重置
+                self.firstFrameTimeoutsThisChain += 1
+                // 解码重建补口（2.2.14，小修 B）：#43 实
+                // 证——同链 7 次首帧超时 + 换变体 5 次、
+                // 探针 206 正常、无 403，最终落失败页；
+                // 2.2.13 的解码重建只从 ready 后停滞触
+                // 发，流没到 ready 永远轮不到。同链首帧
+                // 超时反复（≥2 次）且证据指向解码面时，
+                // 不再回恢复链换变体/重解析，直接重建
+                // 解码会话（同计划同位置重开软件内核，
+                // 与 handleSoftwareStall 同一动作、共用
+                // decodeRebuildsThisChain 每链 ≤2 上
+                // 限）；链总时限 75 秒照旧把关，证据不
+                // 足或预算/次数耗尽仍走下面原落锤路径
+                if self.activeKernel == .software,
+                   self.firstFrameTimeoutsThisChain >= 2,
+                   self.decodeRebuildsThisChain < 2,
+                   self.chainActiveElapsed <= 75,
+                   let current = self.currentRequest,
+                   let evidence =
+                    self.firstFrameTimeoutDecodeEvidence() {
+                    self.decodeRebuildsThisChain += 1
+                    DiaryStore.shared.add(
+                        "起播首帧超时定性：同链第 \(self.firstFrameTimeoutsThisChain) 次首帧超时，"
+                            + "解码停滞（\(evidence)），重建解码会话"
+                            + "（第 \(self.decodeRebuildsThisChain) 次，同计划同位置重开，不换节点）"
+                    )
+                    var reopen = current
+                    if self.currentTime > 1 {
+                        reopen.startPosition = self.currentTime
+                    }
+                    self.lastProgressAt = Date()
+                    self.startSoftwareKernel(
+                        reopen, generation: self.loadGeneration
+                    )
+                    return
                 }
                 // 落锤口径（2.2.5 审查修复）：没延长过
                 // 时文案与旧版逐字一致；延长过则带上次
