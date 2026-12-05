@@ -594,11 +594,12 @@ struct PlayerPage: View {
         self.request = request
         self.session = session
         self.initialResolve = initialResolve
-        // 创建留痕（修复轮 33）：继续播放白屏二分定位——
-        // 「点播放·已请求打开」之后、「播放页打开」之前，
-        // 本行是中间站：有它 = 页面已建、卡在出现之前；
-        // 没它 = 卡在请求打开到建页之间
-        DiaryStore.shared.add("播放页已创建：《\(request.title)》")
+        // 创建留痕不在 init（2.2.12）：SwiftUI 父视
+        // 图每 5 秒重算 body（进度回写历史）都会重建
+        // 本结构体、重跑 init——#33 里 126 行全是重跑
+        // 的旧请求标题，页面本身并未重建（引擎
+        // @StateObject 存活、播放不间断）。留痕改到
+        // onAppear + 一次性标志，只在真正挂载时记一次
     }
 
     @EnvironmentObject private var settings: SettingsStore
@@ -621,6 +622,8 @@ struct PlayerPage: View {
     /// 首启已完成（优化轮 ㉕㉑）：同一页第二次 start
     /// 只同步设置，不重走取址/加载全链
     @State private var didStart = false
+    /// 创建留痕已记（2.2.12）：见 init 处注释
+    @State private var didLogPageCreated = false
     @State private var initialResolveTask: Task<Void, Never>?
     /// 加载看门狗（修复轮 29）：加载态（页内取址 /
     /// 引擎 .loading）持续 30 秒不落定就强制落失败
@@ -1314,7 +1317,20 @@ struct PlayerPage: View {
             }
             .presentationDetents([.medium, .large])
         }
-        .onAppear(perform: start)
+        .onAppear {
+            // 创建留痕（2.2.12，原在 init，见该处注释）：
+            // 只在真正挂载时记一次；标题取当前集（切集
+            // 后 currentRequest 已更新），打开时
+            // currentRequest 尚为空则用打开请求——创建
+            // 时刻它就是当前集。白屏二分定位仍成立：
+            // 有本行 = 页面已挂载，无本行 = 卡在建页到
+            // 出现之前（与 start() 的「播放页打开」成对）
+            if !didLogPageCreated {
+                didLogPageCreated = true
+                DiaryStore.shared.add("播放页已创建：《\(activeRequest.title)》")
+            }
+            start()
+        }
         .onDisappear {
             initialResolveTask?.cancel()
             loadingWatchdog?.cancel()
@@ -1932,6 +1948,19 @@ struct PlayerPage: View {
         previous: Bool, coverStyle: EpisodeCoverStyle = .animate
     ) async {
         guard let session, !switching else { return }
+        // 已到最后一集/第一集（2.2.12）：onNext/onPrevious
+        // 取不到时旧行为弹「下一集加载失败」——播完不是
+        // 失败。canNext/canPrevious 由会话按集数表维护，
+        // 播完前即已是最终态，直接按它分流，不走取址；
+        // 取址失败（canNext 为真但 onNext 回空）仍走旧路
+        if !previous, !session.canNext {
+            showToast("已经是最后一集")
+            return
+        }
+        if previous, !session.canPrevious {
+            showToast("已经是第一集")
+            return
+        }
         switching = true
         defer { switching = false }
         saveProgressNow()

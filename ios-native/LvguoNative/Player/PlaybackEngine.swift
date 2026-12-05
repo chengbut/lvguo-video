@@ -2157,6 +2157,12 @@ final class PlaybackEngine: ObservableObject {
     private var triedSoftwareThisChain = false
     private var triedAVPlayerThisChain = false
     private var chainSuccessRecorded = false
+    /// 已播完标记（2.2.12）：流到片尾是终局、位置
+    /// 不再推进是正常状态——置位后三处停滞判定
+    /// （进度回调内、独立看门狗、系统内核 tick）
+    /// 全部跳过，不许把播完判成卡死。load() 与
+    /// seek() 清零（重开/拖回后恢复判定）
+    private var playbackEnded = false
     private var lastProgressCallbackAt = Date.distantPast
     // 软件内核可观测（修复轮 6）：状态日志去重、就绪
     // 时刻、首帧证据、未上屏标记、心跳节流；每次软件
@@ -2472,6 +2478,9 @@ final class PlaybackEngine: ObservableObject {
             pipDirectReadyHandler = nil
         }
         inRecoveryChain = false
+        // 新装载一律清除已播完标记（2.2.12）：链内
+        // 重开也不许带着旧终局进新装载
+        playbackEnded = false
         if !recovering {
             loadingMessage = "正在准备播放"
         }
@@ -4452,7 +4461,8 @@ final class PlaybackEngine: ObservableObject {
         // 会话代次守卫（代次绑定修复）：旧会话迟到的
         // 结束回调不许替新装载触发连播或提前结束定性
         guard activeKernel == .software,
-              softwareSessionGeneration == loadGeneration else { return }
+              softwareSessionGeneration == loadGeneration,
+              !playbackEnded else { return }
         if duration > 0 {
             onProgress?(duration, duration)
         }
@@ -4465,6 +4475,10 @@ final class PlaybackEngine: ObservableObject {
             )
             return
         }
+        // 播完即终局（2.2.12）：位置不再推进是正常
+        // 状态，置位后停滞看门狗不再把它当卡死；重复
+        // 的结束回调由上方守卫去重，不许连播两次
+        playbackEnded = true
         onEnded?()
     }
 
@@ -4499,6 +4513,19 @@ final class PlaybackEngine: ObservableObject {
         if time > lastPosition + 0.25 {
             lastPosition = time
             lastProgressAt = Date()
+            // 链时钟随健康播放续命（2.2.12）：75 秒
+            // 预算计的是失败/恢复耗时，不是健康播放
+            // 时长——位置每推进一次就把链起点推到此
+            // 刻（2.2.6 线 5 修 2 只在首次成功推一
+            // 次，长集播完预算早已被健康播放耗尽：
+            // #33 首个失败即撞 75 秒零重试）。恢复
+            // 预算（次数）不随进度清零，仍只在首次成
+            // 功时清零，抖动流不会无限重试
+            if phase == .ready {
+                chainStartedAt = Date()
+                chainSuspendedTotal = 0
+                chainSuspendedSince = nil
+            }
         }
         recordChainSuccessIfNeeded(kernel: .software, position: time)
         // 呈现检查（修复轮 6）：已就绪 5 秒后仍未满足
@@ -4540,6 +4567,7 @@ final class PlaybackEngine: ObservableObject {
             seek(to: a)
         }
         if intentToPlay, phase == .ready, !softwarePipActive,
+           !playbackEnded,
            Date().timeIntervalSince(lastProgressAt) > 10 {
             lastProgressAt = Date()
             softwareKernelFailed("软件内核画面长时间没有进度")
@@ -4722,7 +4750,7 @@ final class PlaybackEngine: ObservableObject {
                   self.activeKernel == .software else { return }
             self.armSoftwareStallWatchdog(generation: generation)
             guard self.intentToPlay, self.phase == .ready,
-                  !self.softwarePipActive,
+                  !self.softwarePipActive, !self.playbackEnded,
                   Date().timeIntervalSince(self.lastProgressAt) > 10
             else { return }
             // 先刷新计时防连环触发：失败处理会进恢复
@@ -5021,6 +5049,9 @@ final class PlaybackEngine: ObservableObject {
     func seek(to seconds: Double) {
         let target = max(0, seconds)
         lastProgressAt = Date()
+        // 拖回进度即续播（2.2.12）：播完后拖回片头/
+        // 片中是重看，清除已播完标记、恢复停滞判定
+        playbackEnded = false
         if activeKernel == .software {
             requestSoftwareSeek(target)
             return
@@ -5897,9 +5928,17 @@ final class PlaybackEngine: ObservableObject {
         if position > lastPosition + 0.25 {
             lastPosition = position
             lastProgressAt = Date()
+            // 链时钟随健康播放续命（2.2.12）：与软件
+            // 内核同口径，75 秒预算只计失败/恢复耗时
+            if phase == .ready {
+                chainStartedAt = Date()
+                chainSuspendedTotal = 0
+                chainSuspendedSince = nil
+            }
         }
         recordChainSuccessIfNeeded(kernel: .avplayer, position: position)
         if intentToPlay, phase == .ready, !recovering,
+           !playbackEnded,
            Date().timeIntervalSince(lastProgressAt) > 10 {
             lastProgressAt = Date()
             handleFailure(reason: "position_stalled_20s", raw: lastRawError)
@@ -6095,6 +6134,9 @@ final class PlaybackEngine: ObservableObject {
                 )
                 return
             }
+            // 播完即终局（2.2.12）：与软件内核同口径，
+            // 位置不再推进是正常状态，停滞判定跳过
+            self.playbackEnded = true
             self.onEnded?()
         })
 
