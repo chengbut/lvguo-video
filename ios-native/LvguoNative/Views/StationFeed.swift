@@ -745,6 +745,7 @@ final class FeedShadowBox: ObservableObject {
     /// 挂起，不算失败、不消耗重试。2.2.15 起本函数
     /// 只供正式激活；影子预热改走 loadShadowFrom
     /// Caches（只吃已落地缓存，见 A2）
+    @MainActor
     fileprivate func attemptActivation(
         generation: Int, autoplay: Bool
     ) async -> FeedActivationOutcome {
@@ -893,6 +894,7 @@ final class FeedShadowBox: ObservableObject {
     /// 合）就本轮不装载：记一行缓存未落地、不走
     /// 「打开失败」释放口径（什么都没装载过），等
     /// 下一轮父级调度（滑到下一条/闸门恢复）再试
+    @MainActor
     private func loadShadowFromCaches(generation: Int) async {
         let provider = context.provider
         context.detailCache.prefetch(item, provider: provider)
@@ -1137,11 +1139,18 @@ final class FeedShadowBox: ObservableObject {
     /// 的「默认静音」设置（推荐流规格为有声）。
     /// 闭包一律 [weak self]：盒子持有引擎、引擎持
     /// 有回调，强引用成环会让销毁的盒子永不释放
+    @MainActor
     private func wireEngine(session: PlaybackSession) {
         let settings = context.settings
         engine.playbackRate = Float(settings.speed)
         engine.outroThreshold = settings.autoAdvance
             ? Double(settings.skipOutroSeconds) : 0
+        // 闭包快照（2.2.16 编译修复）：onEnded/
+        // onOutroReached 是非隔离闭包，不许在闭包内
+        // 读 @MainActor 的 settings——接线时先把开关
+        // 读成本地值（与 outroThreshold 同口径，接线
+        // 时刻为准），闭包只捕获这个 Bool
+        let autoAdvanceEnabled = settings.autoAdvance
         engine.onProgress = { [weak self] position, duration in
             // 影子隔离（2.2.6 线 1）：待命期间的进度回
             // 调不许落历史——接管后才算正式播放
@@ -1151,14 +1160,14 @@ final class FeedShadowBox: ObservableObject {
         engine.onEnded = { [weak self] in
             // 影子隔离（2.2.6 线 1）：待命条目不许在影
             // 子引擎里自己连播下一集
-            guard let self, settings.autoAdvance,
+            guard let self, autoAdvanceEnabled,
                   !self.shadowEngaged else { return }
             Task { [weak self] in
                 await self?.advanceEpisode(session: session)
             }
         }
         engine.onOutroReached = { [weak self] in
-            guard let self, settings.autoAdvance,
+            guard let self, autoAdvanceEnabled,
                   !self.shadowEngaged else { return }
             Task { [weak self] in
                 await self?.advanceEpisode(session: session)
@@ -1176,6 +1185,7 @@ final class FeedShadowBox: ObservableObject {
     }
 
     /// 跳过片头（与全屏页 effectiveRequest 一致）
+    @MainActor
     func effectiveRequest(_ base: PlaybackRequest) -> PlaybackRequest {
         var result = base
         let intro = Double(context.settings.skipIntroSeconds)
@@ -1187,6 +1197,7 @@ final class FeedShadowBox: ObservableObject {
 
     /// 与历史对齐（全屏页播过之后）：集数变了走会
     /// 话选集重开，集数没变只 seek 到历史进度
+    @MainActor
     func syncFromHistory() {
         guard let session,
               let entry = context.historyStore.entry(
