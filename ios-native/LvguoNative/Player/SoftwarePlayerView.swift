@@ -983,6 +983,11 @@ final class SoftwarePiPFrameTap {
     private var lastDuration: Double = 1.0 / 30.0
     private var firstEnqueueLogged = false
     private var failedFlushActive = false
+    /// flush 发起时刻与结果已留痕标记（2.2.13，缺陷
+    /// 6b）：flush 后恢复成败要有一行结果，见
+    /// recoverLayerIfFailed
+    private var failedFlushStartedAt: TimeInterval = 0
+    private var failedFlushOutcomeLogged = false
     private var lastLoggedRate: Double?
 
     func start() {
@@ -1122,10 +1127,23 @@ final class SoftwarePiPFrameTap {
         if sampleLayer.status == .failed {
             if !failedFlushActive {
                 failedFlushActive = true
+                failedFlushStartedAt = CACurrentMediaTime()
+                failedFlushOutcomeLogged = false
                 sampleLayer.flush()
                 timelineBroken = true
                 DiaryStore.shared.add(
                     "软件内核小窗自有层状态 failed，已 flush 尝试恢复"
+                )
+            } else if !failedFlushOutcomeLogged,
+                      CACurrentMediaTime() - failedFlushStartedAt > 10 {
+                // 结果留痕（2.2.13，缺陷 6b）：flush 后
+                // 层持续 failed 时旧版再无下文，日记里
+                // 只见「尝试恢复」不见成败（#34/#35 各
+                // 一次）——10 秒仍 failed 记一行未恢复，
+                // 与恢复成功行成对
+                failedFlushOutcomeLogged = true
+                DiaryStore.shared.add(
+                    "软件内核小窗自有层 flush 后 10 秒仍未恢复（状态持续 failed）"
                 )
             }
             return true
@@ -1134,8 +1152,30 @@ final class SoftwarePiPFrameTap {
            sampleLayer.status == .rendering {
             failedFlushActive = false
             DiaryStore.shared.add("软件内核小窗自有层已恢复渲染")
+        } else if failedFlushActive, !failedFlushOutcomeLogged {
+            // 结果留痕（2.2.13，缺陷 6b）：层离开
+            // failed 却没回到渲染（停在未知状态）时旧
+            // 版静默——补一行结果；恢复标记语义不变
+            //（仍以回到渲染为恢复完成并复位）
+            failedFlushOutcomeLogged = true
+            DiaryStore.shared.add(
+                "软件内核小窗自有层 flush 后未恢复渲染"
+                    + "（当前状态：\(Self.layerStatusText(sampleLayer.status))）"
+            )
         }
         return false
+    }
+
+    /// 采样层状态文案（2.2.13）：恢复结果日记用
+    private static func layerStatusText(
+        _ status: AVQueuedSampleBufferRenderingStatus
+    ) -> String {
+        switch status {
+        case .unknown: return "未知"
+        case .rendering: return "渲染中"
+        case .failed: return "失败"
+        @unknown default: return "其他（\(status.rawValue)）"
+        }
     }
 
     /// 候选速率与防抖起点（修复轮 24）：见
@@ -1459,7 +1499,21 @@ final class FFmpegDiaryLogHandler: LogHandler {
     private var foldCounts: [String: Int] = [:]
     /// 折叠键 → 首条的前缀与原文（汇总行引用）
     private var foldHeads: [String: (prefix: String, sample: String)] = [:]
+    /// 硬解会话失效类错误累计（本会话，2.2.13，缺陷
+    /// 4）：供引擎卡顿定性查询（decodeErrorCount）——
+    /// 此前折叠计数只是落盘节流的私有状态，引擎无从
+    /// 得知解码面正在发生什么（首帧看门狗注释里已注
+    /// 明此限制）
+    private var hardwareDecodeErrorCount = 0
     private static let infoLimit = 100
+
+    /// 硬解错误计数查询（2.2.13）：锁内读，引擎卡顿
+    /// 定性用（见 PlaybackEngine.handleSoftwareStall）
+    var decodeErrorCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return hardwareDecodeErrorCount
+    }
 
     private init() {}
 
@@ -1474,6 +1528,7 @@ final class FFmpegDiaryLogHandler: LogHandler {
         flushFoldsLocked()
         sessionActive = true
         infoForwarded = 0
+        hardwareDecodeErrorCount = 0
         writtenFoldKeys.removeAll()
         foldHeads.removeAll()
         lock.unlock()
@@ -1522,6 +1577,18 @@ final class FFmpegDiaryLogHandler: LogHandler {
             .replacingOccurrences(of: "\n", with: " ")
         if text.count > 300 {
             text = String(text.prefix(300)) + "…"
+        }
+        // 硬解错误计数（2.2.13，缺陷 4）：三类硬解会
+        // 话失效签名（-12903 invalid session /
+        // -17694 输出缓冲为空）在折叠前计数——被折叠
+        // 的重复行同样计入，风暴量级才真实
+        if isFFmpeg {
+            let decodeSignature = text.contains("Failed to decode frame")
+                || text.contains("hardware accelerator failed")
+                || text.contains("output image buffer is null")
+            if decodeSignature {
+                hardwareDecodeErrorCount += 1
+            }
         }
         // 同类折叠（修复轮 9）：数字归一化后同键的行
         // 只落首条，其余计数——NAL 类错误每条数字都

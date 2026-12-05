@@ -18,17 +18,35 @@ enum DiaryUploadKeychain {
         ]
     }
 
+    /// 最近一次读取的钥匙串状态码（2.2.13，缺陷 6a）：
+    /// 读不到令牌时区分「真没存」与「存了但当下读不
+    /// 到」（如锁屏后台被可访问级别挡下），跳过行据
+    /// 此记清原因，不再只有一句「令牌为空」
+    private(set) static var lastReadStatus: OSStatus = errSecSuccess
+
     static func readToken() -> String {
         var query = baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item)
-                == errSecSuccess,
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        lastReadStatus = status
+        guard status == errSecSuccess,
               let data = item as? Data,
               let text = String(data: data, encoding: .utf8) else {
             return ""
         }
+        // 存量迁移（2.2.13，缺陷 6a）：旧条目按默认
+        // WhenUnlocked 写入，设备锁屏时后台读取被系统
+        // 挡下（#36：后台上报跳过「令牌为空」、启动补
+        // 发却成功）。读成功时顺手把可访问级别更新为
+        // AfterFirstUnlock，存量令牌无需用户重粘即可
+        // 在锁屏后台读到；更新失败不影响本次读取结果
+        SecItemUpdate(
+            baseQuery as CFDictionary,
+            [kSecAttrAccessible as String:
+                kSecAttrAccessibleAfterFirstUnlock] as CFDictionary
+        )
         return text
     }
 
@@ -54,6 +72,14 @@ enum DiaryUploadKeychain {
         }
         var attributes = baseQuery
         attributes[kSecValueData as String] = data
+        // 可访问级别（2.2.13，缺陷 6a）：不设此属性时
+        // 系统默认 WhenUnlocked——设备锁屏后 App 在后
+        // 台被唤醒上报时读不到令牌（errSecInteraction
+        // NotAllowed），日记里只剩「跳过（令牌为空）」。
+        // 改 AfterFirstUnlock：首次解锁后（含锁屏后台）
+        // 可读，安全性与用途匹配（令牌仅日记仓写权限）
+        attributes[kSecAttrAccessible as String] =
+            kSecAttrAccessibleAfterFirstUnlock
         let status = SecItemAdd(attributes as CFDictionary, nil)
         return WriteResult(ok: status == errSecSuccess, status: status)
     }
@@ -405,7 +431,15 @@ final class DiaryUploader {
         }
         lastSkipSignature = signature
         lastSkipAt = now
-        DiaryStore.shared.add("日记自动上报：跳过（\(blockers.joined(separator: "、"))）")
+        var line = "日记自动上报：跳过（\(blockers.joined(separator: "、"))）"
+        // 令牌为空时记清钥匙串读取状态（2.2.13，缺陷
+        // 6a）：-25300 = 真没存；-25308 = 存了但当下读
+        // 不到（锁屏后台被可访问级别挡下）——两者处置
+        // 完全不同，旧版混成一句「令牌为空」无从排查
+        if blockers.contains("令牌为空") {
+            line += "（钥匙串最近读取状态 \(DiaryUploadKeychain.lastReadStatus)）"
+        }
+        DiaryStore.shared.add(line)
     }
 
     /// 上报仓库拆 owner/repo：形式不对视为不可发

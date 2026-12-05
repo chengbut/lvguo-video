@@ -2011,6 +2011,17 @@ final class PlaybackEngine: ObservableObject {
     /// 见 reResolveForChain）；与 chainStartedAt 同
     /// 生命周期，链重置时清零
     private var chainReResolves = 0
+    /// 死路等待次数（2.2.13，缺陷 1）：轮换无变体可
+    /// 换、重取址只回同一死地址时，scheduleRecovery
+    /// 不立即重装同计划、改为按预算摊等待等节点恢
+    /// 复；本计数只驱动等待节奏与日记序号，与
+    /// chainStartedAt 同生命周期，链重置时清零
+    private var chainSameAddressWaits = 0
+    /// 解码重建次数（2.2.13，缺陷 4）：卡顿定性为解
+    /// 码停滞时同计划同位置重开软件内核重建解码会
+    /// 话的次数（每链最多 2 次，见 handleSoftwareStall）；
+    /// 与 chainStartedAt 同生命周期，链重置时清零
+    private var decodeRebuildsThisChain = 0
     private var recovering = false
     /// 恢复/重试取址任务句柄（修复轮 14，H6）：旧版两个
     /// Task 不捕获代次、不可取消，醒来无条件 load 旧集
@@ -2253,6 +2264,13 @@ final class PlaybackEngine: ObservableObject {
     /// 兜底（三者同批销毁的窗口期正是 AVKit 脆弱组合）。
     /// 小窗进行中不调用（引擎由 PlaybackKeepAlive 托管）
     private var didShutdown = false
+    /// 播放页在场标记（2.2.13，缺陷 2）：播放页
+    /// onAppear 置真、onDisappear（notePlayerPageExited）
+    /// 置假；从未被播放页驱动的引擎（推荐流格子引擎
+    /// 等）恒为真、行为不变。failNow 据此拦「页面已
+    /// 退出后链在后台走完预算、把失败页落在一个没人
+    /// 看的引擎上」（#36）
+    private var playerPageAttached = true
 
     func shutdown() {
         guard !didShutdown else { return }
@@ -2466,6 +2484,8 @@ final class PlaybackEngine: ObservableObject {
             chainLastRecoveryRotated = false
             chainSkipRotationOnce = false
             chainReResolves = 0
+            chainSameAddressWaits = 0
+            decodeRebuildsThisChain = 0
             formatFailureRetries = 0
             chainFormatFatal = false
             probeVerdict = nil
@@ -4140,6 +4160,40 @@ final class PlaybackEngine: ObservableObject {
                   generation == self.loadGeneration,
                   self.activeKernel == .software,
                   self.phase == .loading else { return }
+            // 真实状态核对（2.2.13，缺陷 3）：本兜底由
+            // 每次 startSoftwareKernel 武装，同代次重开
+            //（换核回退/小窗层恢复重开等）会再叠一只；
+            // 重开把 phase 拉回 .loading 后，若就绪状态
+            // 回调没有再跃迁，phase 会一直停在 .loading
+            // 而帧与进度都在走——旧版到点只认 phase，
+            // 健康播放照样落锤（#35/#36 三次实证：位置
+            // 91/99 缓冲已满、心跳已上屏时报「30 秒没
+            // 有开始播放」）。开火前先核对装载的真实状
+            // 态：已有首帧证据、或位置已越过起点且近
+            // 期有进度推进的，说明装载实际已起播，本
+            // 次超时撤销；phase 仍停 .loading 的按首帧
+            // 置就绪口径对齐（与 noteSoftwareFirstFrame
+            // 同），真卡死由 ready 后的停滞看门狗接管
+            let hasFrameEvidence = self.softwareFirstFrameSeen
+                || self.firstFrameEvidenceSeen
+                || (self.softwareControl?.kernelHasRenderedFrame()
+                    ?? false)
+            if hasFrameEvidence {
+                DiaryStore.shared.add(
+                    "软件内核加载兜底：已有首帧证据，30 秒超时撤销（装载实际已起播）"
+                )
+                self.noteSoftwareReady()
+                return
+            }
+            if self.currentTime
+                > (self.currentRequest?.startPosition ?? 0) + 1,
+               Date().timeIntervalSince(self.lastProgressAt) <= 35 {
+                DiaryStore.shared.add(
+                    "软件内核加载兜底：位置已推进至 \(Int(self.currentTime)) 秒且近期有进度，30 秒超时撤销（装载实际已起播）"
+                )
+                self.noteSoftwareReady()
+                return
+            }
             if deferrals < 3, let token = self.softwareProxyToken {
                 let liveness = LocalFileServer.shared
                     .proxyLiveness(token: token)
@@ -4570,7 +4624,7 @@ final class PlaybackEngine: ObservableObject {
            !playbackEnded,
            Date().timeIntervalSince(lastProgressAt) > 10 {
             lastProgressAt = Date()
-            softwareKernelFailed("软件内核画面长时间没有进度")
+            handleSoftwareStall(generation: softwareSessionGeneration)
         }
     }
 
@@ -4734,6 +4788,70 @@ final class PlaybackEngine: ObservableObject {
         onSoftwarePiPActivity?(active)
     }
 
+    /// 软件内核卡顿定性（2.2.13，缺陷 4）：画面停滞
+    /// 时先分数据面与解码面。缓冲领先 ≥10 秒或已缓
+    /// 冲到片尾，说明取流没断、帧却不前进——是解码
+    /// 停滞（#35 实证：缓冲 146 已满、位置卡 72/146
+    /// 约 76 秒，却定性「网络类」失败、走换节点/重
+    /// 取址的网络手段，注定无效）；硬解错误计数
+    ///（FFmpeg 日志桥，-12903 会话失效 / -17694 输
+    /// 出为空一类）≥20 同向佐证。返回定性与证据文案
+    private func softwareStallIsDecodeStall() -> (Bool, String) {
+        let bufferedAhead = bufferedPosition - currentTime
+        let bufferFull = duration > 0
+            && bufferedPosition >= duration - 0.5
+        let decodeErrors = FFmpegDiaryLogHandler.shared.decodeErrorCount
+        let isDecode = bufferedAhead >= 10 || bufferFull
+            || decodeErrors >= 20
+        let evidence = "缓冲领先 \(Int(bufferedAhead)) 秒"
+            + (bufferFull ? "（已缓冲至片尾）" : "")
+            + " · 硬解错误计数 \(decodeErrors)"
+        return (isDecode, evidence)
+    }
+
+    /// 软件内核画面停滞的统一入口（2.2.13，缺陷 4）：
+    /// 进度回调与独立看门狗两处停滞判定共用——先定
+    /// 性再动手，不再一律按网络失败进链。解码停滞
+    /// 的恢复是重建解码会话（同计划同位置重开软件
+    /// 内核：新开一条 KSPlayer 会话，失效的硬解会
+    /// 话随旧会话拆除），不换节点、不重取址、不记
+    /// 变体排除；每链最多 2 次，仍不恢复才回既有
+    /// softwareKernelFailed 按网络口径进链收口（换
+    /// 变体可能换到能正常解码的编码）。非解码停滞
+    /// 沿旧路分毫不动；2.2.12 的 playbackEnded 守卫
+    /// 在两处调用点原样保留（播完不进本函数）
+    private func handleSoftwareStall(generation: Int) {
+        guard generation == loadGeneration,
+              activeKernel == .software else { return }
+        let (isDecode, evidence) = softwareStallIsDecodeStall()
+        if isDecode, decodeRebuildsThisChain < 2,
+           let current = currentRequest {
+            decodeRebuildsThisChain += 1
+            DiaryStore.shared.add(
+                "软件内核卡顿定性：解码停滞（\(evidence)），"
+                    + "重建解码会话（第 \(decodeRebuildsThisChain) 次，"
+                    + "同计划同位置重开，不换节点）"
+            )
+            var reopen = current
+            if currentTime > 1 {
+                reopen.startPosition = currentTime
+            }
+            lastProgressAt = Date()
+            startSoftwareKernel(reopen, generation: loadGeneration)
+            return
+        }
+        if isDecode {
+            DiaryStore.shared.add(
+                "软件内核卡顿定性：解码停滞（\(evidence)），"
+                    + "重建已达 2 次仍未恢复，回既有恢复链收口"
+            )
+        }
+        softwareKernelFailed(
+            message: "软件内核画面长时间没有进度",
+            error: nil, forcedKind: .network, generation: generation
+        )
+    }
+
     /// 软件内核独立看门狗（修复轮 14，H7）：每 5 秒
     /// 自查一轮，不依赖任何进度回调——旧版卡死判定
     /// 写在 noteSoftwareProgress 内部，内核挂死、回
@@ -4757,10 +4875,7 @@ final class PlaybackEngine: ObservableObject {
             // 链或换内核，代次/内核随之变化，看门狗
             // 自然停摆
             self.lastProgressAt = Date()
-            self.softwareKernelFailed(
-                message: "软件内核画面长时间没有进度",
-                error: nil, forcedKind: .network, generation: generation
-            )
+            self.handleSoftwareStall(generation: generation)
         }
     }
 
@@ -5569,6 +5684,10 @@ final class PlaybackEngine: ObservableObject {
                 if keepPosition > 1 {
                     fresh.startPosition = keepPosition
                 }
+                // 死路等待标记（2.2.13，缺陷 1）：轮换耗
+                // 尽且重取址档位没拿到新路线时置位，重装
+                // 前先等节点恢复（见下方等待块）
+                var deadEndWait = false
                 // 变体轮换（2.2.5 线 A）：新计划仍选
                 // 已失败变体时在此改选，随后 load 走
                 // 既有门控裁决。formatFatal 确认重试
@@ -5594,13 +5713,22 @@ final class PlaybackEngine: ObservableObject {
                     // 档位经模块重新取址换新计划；档位
                     // 不适用/没拿到更好计划时返回 nil，
                     // 照旧以手头计划收尾，语义不变
-                    if rotation.exhausted,
-                       let renewed = await self.reResolveForChain(
-                           reason: reason, raw: raw, failed: fresh,
-                           generation: generation,
-                           keepPosition: keepPosition
-                       ) {
-                        fresh = renewed
+                    var renewedPlan: PlaybackRequest?
+                    if rotation.exhausted {
+                        renewedPlan = await self.reResolveForChain(
+                            reason: reason, raw: raw, failed: fresh,
+                            generation: generation,
+                            keepPosition: keepPosition
+                        )
+                    }
+                    if let renewedPlan {
+                        fresh = renewedPlan
+                    } else if rotation.exhausted,
+                              self.chainReResolveQualifies(raw: raw) {
+                        // 档位没拿到新路线且失败属 403/回
+                        // 环打开类：手头计划是唯一路线，
+                        // 重装前走死路等待（见下方）
+                        deadEndWait = true
                     }
                     // 档位内可能已耗尽代次/装载被释放：
                     // 与取址回来同一口径复核，过期不装。
@@ -5611,6 +5739,57 @@ final class PlaybackEngine: ObservableObject {
                           !self.loadRetired,
                           self.phase != .failed,
                           !self.didShutdown else { return }
+                }
+                // 死路等待（2.2.13，缺陷 1）：轮换无变体
+                // 可换、重取址只回同一死地址（或额度已
+                // 尽）时，手头计划是唯一路线——立即重装
+                // 只会快速失败、白烧尝试次数：#38 实证
+                // 403 零退避下 6 次尝试 12 秒烧完落页，
+                // 而同一 v6 地址在 #25 里约 105 秒后能自
+                // 愈回 206（403 是按签名掷骰子的 CDN 行
+                // 为，死地址不等于永久死）。改为按剩余
+                // 预算与剩余次数摊一份等待（3–15 秒），
+                // 等节点恢复再装；等待后按取址回来同一
+                // 口径复核，预算在等待中耗尽的回
+                // handleFailure 走它的总时限分支正式落
+                // 页。75 秒总时限与 6 次尝试上限均不动：
+                // 等待只花预算内的时间，尝试计数照常
+                if deadEndWait {
+                    let remainingBudget = max(
+                        0, 75 - self.chainActiveElapsed
+                    )
+                    let remainingLoads = max(
+                        1, 6 - self.recoveryAttempts + 1
+                    )
+                    let waitSeconds = min(
+                        15, max(3, remainingBudget
+                            / Double(remainingLoads))
+                    )
+                    self.chainSameAddressWaits += 1
+                    DiaryStore.shared.add(
+                        "恢复链：无新路线可换，同地址等待节点恢复"
+                            + "（第 \(self.chainSameAddressWaits) 次，"
+                            + "等待 \(Int(waitSeconds.rounded())) 秒，"
+                            + "预算剩余约 \(Int(remainingBudget.rounded())) 秒）"
+                    )
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(
+                            waitSeconds * 1_000_000_000
+                        )
+                    )
+                    guard !Task.isCancelled,
+                          generation == self.loadGeneration,
+                          !self.loadRetired,
+                          self.phase != .failed,
+                          !self.didShutdown else { return }
+                    if self.chainActiveElapsed > 75 {
+                        self.recovering = false
+                        self.handleFailure(
+                            reason: reason, raw: raw,
+                            generation: generation
+                        )
+                        return
+                    }
                 }
                 self.inRecoveryChain = true
                 self.load(fresh, autoplay: true, isSwitch: false)
@@ -5629,6 +5808,21 @@ final class PlaybackEngine: ObservableObject {
                 )
             }
         }
+    }
+
+    /// 重取址档位的触发分类（2.2.10 立，2.2.13 抽出
+    /// 共用）：失败属 403 严格口径或回环打开失败类。
+    /// reResolveForChain 与 scheduleRecovery 的死路
+    /// 等待（缺陷 1）共用同一口径，保证「会走重取址
+    /// 档位的失败」与「会进死路等待的失败」是同一批
+    private func chainReResolveQualifies(raw: String) -> Bool {
+        Self.failureLooksLikeHTTP403Strict(raw)
+            || Self.isLoopbackOpenFailure(
+                openedURL: activeKernel == .software
+                    ? softwareRequest?.url : nil,
+                raw: raw,
+                probeUnsupported: probeVerdict?.support == .unsupported
+            )
     }
 
     /// 恢复链重取址档位（2.2.10）：轮换走到「无剩余
@@ -5656,17 +5850,12 @@ final class PlaybackEngine: ObservableObject {
         reason: String, raw: String, failed: PlaybackRequest,
         generation: Int, keepPosition: Double
     ) async -> PlaybackRequest? {
-        // 触发分类：403 用主机判死的严格口径（防字
-        // 节数文案误触发整档）；回环打开失败与
-        // handleFailure 的豁免判定同口径
-        let qualifies = Self.failureLooksLikeHTTP403Strict(raw)
-            || Self.isLoopbackOpenFailure(
-                openedURL: activeKernel == .software
-                    ? softwareRequest?.url : nil,
-                raw: raw,
-                probeUnsupported: probeVerdict?.support == .unsupported
-            )
-        guard qualifies, let recover = onRecover else { return nil }
+        // 触发分类（2.2.13 抽为共用 helper，口径不变）：
+        // 403 用主机判死的严格口径（防字节数文案误
+        // 触发整档）；回环打开失败与 handleFailure
+        // 的豁免判定同口径
+        guard chainReResolveQualifies(raw: raw),
+              let recover = onRecover else { return nil }
         let deadHost = failed.url?.host ?? ""
         while chainReResolves < 2 {
             guard generation == loadGeneration, !loadRetired
@@ -5789,6 +5978,31 @@ final class PlaybackEngine: ObservableObject {
     }
 
     private func failNow(reason: String, raw: String) {
+        // 落页前置守卫（2.2.13，缺陷 2）：播放页已退
+        // 出、且不在小窗续播、也不在播放中时，不许把
+        // 失败页落在一个没人看的引擎上——#36 实证：
+        // 用户在 loading 阶段退页后（该次关停未生效、
+        // 链被残留），恢复链在后台继续计时，75 秒到
+        // 点 failNow，失败页凭空出现。此时整链作废：
+        // 取消全部挂起任务、复位恢复标记、停播，记
+        // 一行收手。页面在场、软件小窗续播中、或系
+        // 统内核正在播放（小窗/后台音频续播）都不走
+        // 此守卫，《后台播放标准》的正当路径不变
+        if !playerPageAttached, !softwarePipActive, !isPlaying {
+            recoveryTask?.cancel()
+            recoveryTask = nil
+            retryTask?.cancel()
+            retryTask = nil
+            firstFrameWatchdogTask?.cancel()
+            firstFrameWatchdogTask = nil
+            recovering = false
+            intentToPlay = false
+            player.pause()
+            DiaryStore.shared.add(
+                "恢复链：播放页已退出且未在续播，整链作废，不落失败页"
+            )
+            return
+        }
         // 落失败页即终局（优化轮 ⑮）：取消未醒的恢
         // 复任务，防失败页出现后恢复链又把播放拉回
         // 转圈（无限转圈的另一半根源）
@@ -5848,6 +6062,7 @@ final class PlaybackEngine: ObservableObject {
     /// （修复轮 6：1.4 真机三集无成功无失败行，事后
     /// 无法判断是挂起还是用户提前退出）
     func notePlayerPageExited() {
+        playerPageAttached = false
         let phaseText: String
         switch phase {
         case .idle: phaseText = "idle"
@@ -5858,6 +6073,14 @@ final class PlaybackEngine: ObservableObject {
         DiaryStore.shared.add(
             "用户退出播放页（当时状态：\(activeKernel.displayName) · 阶段 \(phaseText) · 位置 \(Int(currentTime)) / 总长 \(Int(duration))）"
         )
+    }
+
+    /// 播放页出现（播放页 onAppear 调用，2.2.13）：
+    /// 与 notePlayerPageExited 成对，置回在场标记——
+    /// 小窗托管的引擎被重新带回页面时靠它恢复落页
+    /// 资格
+    func notePlayerPageEntered() {
+        playerPageAttached = true
     }
 
     /// 手动重试：清恢复预算，重新走取址（没有取址器时重开当前请求）

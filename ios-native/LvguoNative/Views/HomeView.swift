@@ -504,7 +504,11 @@ struct HomeView: View {
                 )
             }
         } catch {
-            if !restoredFromCache {
+            if Self.isCancellation(error) {
+                DiaryStore.shared.add(
+                    "首页刷新被取消（页面切换/新刷新取代），不记失败"
+                )
+            } else if !restoredFromCache {
                 errorText = error.localizedDescription
             } else {
                 DiaryStore.shared.add(
@@ -528,10 +532,33 @@ struct HomeView: View {
                 categories = fresh
             }
         } catch {
-            DiaryStore.shared.add(
-                "首页分类刷新失败，保留缓存分类：\(error.localizedDescription)"
-            )
+            if Self.isCancellation(error) {
+                DiaryStore.shared.add(
+                    "首页分类刷新被取消（页面切换/新刷新取代），保留缓存分类，不记失败"
+                )
+            } else {
+                DiaryStore.shared.add(
+                    "首页分类刷新失败，保留缓存分类：\(error.localizedDescription)"
+                )
+            }
         }
+    }
+
+    /// 取消口径（2.2.13，缺陷 5）：SwiftUI .task 随页
+    /// 面切换/新刷新被取消时，底层调用以
+    /// CancellationError（或归一前的 URLError.cancelled）
+    /// 抛出——旧版三处刷新 catch 一律记「刷新失败」，
+    /// 日记里累计 4 次假失败（#28–#30、#37）。命中取
+    /// 消只记一行取消行，不记失败、不清内容
+    private static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError || Task.isCancelled {
+            return true
+        }
+        if let urlError = error as? URLError,
+           urlError.code == .cancelled {
+            return true
+        }
+        return false
     }
 
     /// 条目按 id 去重（修复轮 31）：模块分页可能重叠
@@ -573,7 +600,13 @@ struct HomeView: View {
                 errorText = result.warning
             }
         } catch {
-            if keepItemsOnFailure, !items.isEmpty {
+            if Self.isCancellation(error) {
+                // 取消不是失败（2.2.13，缺陷 5）：被取
+                // 消的刷新不许清条目、不许记失败行
+                DiaryStore.shared.add(
+                    "首页第一页刷新被取消（页面切换/新刷新取代），保留现有内容，不记失败"
+                )
+            } else if keepItemsOnFailure, !items.isEmpty {
                 // 后台刷新失败：保留已显示的缓存内容
                 DiaryStore.shared.add(
                     "首页第一页刷新失败，保留缓存内容：\(error.localizedDescription)"

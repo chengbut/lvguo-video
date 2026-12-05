@@ -1329,6 +1329,10 @@ struct PlayerPage: View {
                 didLogPageCreated = true
                 DiaryStore.shared.add("播放页已创建：《\(activeRequest.title)》")
             }
+            // 页面在场标记（2.2.13，缺陷 2）：与
+            // onDisappear 的 notePlayerPageExited 成对，
+            // failNow 据此拦页面已退出后的后台落页
+            engine.notePlayerPageEntered()
             start()
         }
         .onDisappear {
