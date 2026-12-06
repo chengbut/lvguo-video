@@ -1762,19 +1762,19 @@ private struct FeedCellView: View {
     private var session: PlaybackSession? { box.session }
     private var started: Bool {
         get { box.started }
-        set { box.started = newValue }
+        nonmutating set { box.started = newValue }
     }
     private var activating: Bool {
         get { box.activating }
-        set { box.activating = newValue }
+        nonmutating set { box.activating = newValue }
     }
     private var resolving: Bool {
         get { box.resolving }
-        set { box.resolving = newValue }
+        nonmutating set { box.resolving = newValue }
     }
     private var failed: Bool {
         get { box.failed }
-        set { box.failed = newValue }
+        nonmutating set { box.failed = newValue }
     }
     @State private var openingFull = false
     /// 画面区点按暂停/播放的中央闪现图标（修复轮 28）
