@@ -2080,6 +2080,34 @@ final class PlaybackEngine: ObservableObject {
     /// 锤处）；与 decodeRebuildsThisChain 同生命周
     /// 期，链重置时清零
     private var firstFrameTimeoutsThisChain = 0
+    /// 链级解码停滞定性（2.2.17）：本链任一处（ready
+    /// 后停滞定性 / 首帧超时定性）判过「解码停滞」
+    /// 时把证据记在这里，终局呈现沿用解码类——旧
+    /// 版定性只活在重建那一行日记里，链后段改以加
+    /// 载超时收口时 softwareKernelFailed 与 failNow
+    /// 都按网络类出文案，日记与失败页双双改判
+    /// （#57 实证：定性解码停滞、落页却是「网络类
+    /// 加载超时」）。与 chainStartedAt 同生命周期：
+    /// 链重置与播成功时清零
+    private var chainDecodeStallEvidence: String?
+    /// 链级后台标记（2.2.17）：本链是否由后台装载
+    /// 发起（推荐流预热/影子链，autoplay 为假的装
+    /// 载起链）。链开始（load 且非链内重开）时按发
+    /// 起方式落定、链内重装不翻（恢复重装一律
+    /// autoplay 为真，不能按单次 load 的参数判）；
+    /// 前台接管（play()）时清除。failNow 据它分流：
+    /// 后台链终局只记日记+释放，不落失败页——旧
+    /// 版馈流盒子引擎的 failNow 守卫
+    /// （playerPageAttached）恒真（馈流侧从不置
+    /// 假），后台链与前台链同走落页口径（#43/
+    /// #52/#56 实证）
+    private var chainIsBackground = false
+    /// 链级 403 见证（2.2.17）：本链任一次失败带严
+    /// 格 403 口径时置位，供 failNow 落页文案区分
+    /// 「节点 403 拒绝」——终局那次失败的原始错误
+    /// 往往已换成内核笼统错误（如 KSPlayer code
+    /// 2），403 定性会丢（#54 实证）。链重置时清零
+    private var chainSawHTTP403 = false
     private var recovering = false
     /// 恢复/重试取址任务句柄（修复轮 14，H6）：旧版两个
     /// Task 不捕获代次、不可取消，醒来无条件 load 旧集
@@ -2591,6 +2619,11 @@ final class PlaybackEngine: ObservableObject {
             chainSameAddressWaits = 0
             decodeRebuildsThisChain = 0
             firstFrameTimeoutsThisChain = 0
+            chainDecodeStallEvidence = nil
+            chainSawHTTP403 = false
+            // 后台标记按本链发起方式落定（2.2.17）：
+            // autoplay 为假 = 后台预热/影子装载起链
+            chainIsBackground = !autoplay
             formatFailureRetries = 0
             chainFormatFatal = false
             probeVerdict = nil
@@ -4522,7 +4555,22 @@ final class PlaybackEngine: ObservableObject {
         guard activeKernel == .software else { return }
         let kind = forcedKind
             ?? Self.classifySoftwareFailure(error: error, message: message)
-        DiaryStore.shared.add("软件内核失败（\(kind.diaryText)）：\(message)")
+        // 定性沿用（2.2.17）：本链已判解码停滞时，
+        // 本次失败（多半是重建后新会话挂死引发的加
+        // 载超时）的日记定性行沿用解码类，不许被强
+        // 制的网络类改判——#57 实证：定性行是解码
+        // 停滞、失败行却是「软件内核失败（网络
+        // 类）：加载超时」，巡查被带偏。路由（下面
+        // 按 kind 进链）不变，只改呈现定性
+        if let decodeEvidence = chainDecodeStallEvidence {
+            DiaryStore.shared.add(
+                "软件内核失败（解码类）：本链已定性解码停滞"
+                    + "（\(decodeEvidence)），本次失败不改判"
+                    + "（本次原始定性 \(kind.diaryText)：\(message)）"
+            )
+        } else {
+            DiaryStore.shared.add("软件内核失败（\(kind.diaryText)）：\(message)")
+        }
         if let error {
             logSoftwareError(error)
         }
@@ -4850,6 +4898,7 @@ final class PlaybackEngine: ObservableObject {
         recoveryRefreshes = 0
         formatFailureRetries = 0
         chainFormatFatal = false
+        chainDecodeStallEvidence = nil
         // 链起点随成功续命（2.2.6 线 5 修 2）：旧版
         // chainStartedAt 只在新播放重置，长播放中
         // 途出故障时链龄早已超过 75 秒、首个失败即
@@ -5047,6 +5096,12 @@ final class PlaybackEngine: ObservableObject {
         guard generation == loadGeneration,
               activeKernel == .software else { return }
         let (isDecode, evidence) = softwareStallIsDecodeStall()
+        // 链级定性落账（2.2.17）：判过解码停滞就把
+        // 证据记到链上，终局呈现沿用解码类，不许后
+        // 来的加载超时改判网络类
+        if isDecode {
+            chainDecodeStallEvidence = evidence
+        }
         if isDecode, decodeRebuildsThisChain < 2,
            let current = currentRequest {
             decodeRebuildsThisChain += 1
@@ -5061,6 +5116,7 @@ final class PlaybackEngine: ObservableObject {
             }
             lastProgressAt = Date()
             startSoftwareKernel(reopen, generation: loadGeneration)
+            logDecodeRebuildRearmed()
             return
         }
         if isDecode {
@@ -5072,6 +5128,24 @@ final class PlaybackEngine: ObservableObject {
         softwareKernelFailed(
             message: "软件内核画面长时间没有进度",
             error: nil, forcedKind: .network, generation: generation
+        )
+    }
+
+    /// 解码重建衔接留痕（2.2.17）：重建走
+    /// startSoftwareKernel 同代次重开，新会话与全新
+    /// 装载同等待遇——首帧看门狗重新武装、30 秒加
+    /// 载兜底重新计时、停滞看门狗续跑，链内计数
+    /// （首帧超时/解码重建）不清零继续累计。旧版重
+    /// 建后这些衔接全是静默的：#57 重建后 105 秒无
+    /// 任何看门狗行，巡查无从判断是看门狗没武装、
+    /// 被证据误撤还是被挂起吞掉——重建落点固定记
+    /// 这一行，行在而后续无落锤行即可缩小范围
+    private func logDecodeRebuildRearmed() {
+        DiaryStore.shared.add(
+            "解码重建衔接：首帧看门狗已重新武装（8 秒墙钟口径）、"
+                + "加载兜底重新计时，链内计数保留"
+                + "（首帧超时 \(firstFrameTimeoutsThisChain) 次 · "
+                + "解码重建 \(decodeRebuildsThisChain)/2 次）"
         )
     }
 
@@ -5175,11 +5249,20 @@ final class PlaybackEngine: ObservableObject {
         firstFrameEvidenceSeen = false
         firstFrameWatchdogExtensions = 0
         firstFrameWatchdogTask = Task { [weak self] in
-            // 本轮（两次延长判定之间）已等时长与风暴
-            // 采样基线：延长一轮后双双清零重计
-            var waited: TimeInterval = 0
+            // 本轮（两次延长判定之间）计时起点与风暴
+            // 采样基线：延长一轮后双双重置重计。已等
+            // 时长按墙钟量（2.2.17）：旧版按轮询拍数
+            // 累加（每拍 +0.4 秒），App 挂起/任务冻结
+            // 期间拍数不走、墙钟照走——挂起一段回来，
+            // 看门狗账面才等了几秒，墙钟口径的 30 秒
+            // 加载兜底却已逾期先行落锤，首帧超时该走
+            // 的解码重建/换变体阶梯被抢在前面，整链
+            // 静默到加载超时收口（#57 实证）。改按
+            // Date 量真实已等时长：挂起回来第一拍即
+            // 按真实时长判定，不再补等一轮 8 秒
+            var waitStart = Date()
             var stormSampleBytes: Int64 = -1
-            var stormSampleWaited: TimeInterval = 0
+            var stormSampleStart: Date?
             while true {
                 try? await Task.sleep(nanoseconds: 400_000_000)
                 guard let self else { return }
@@ -5212,10 +5295,17 @@ final class PlaybackEngine: ObservableObject {
                 if self.activeKernel == .software,
                    self.softwareControl?.kernelHasRenderedFrame()
                     == true {
+                    // 收手留痕（2.2.17）：旧版此出口静
+                    // 默返回，事后无从分辨看门狗是被证
+                    // 据撤的还是根本没跑——落一行再收
+                    DiaryStore.shared.add(
+                        "起播首帧看门狗：采样层已有解码帧，"
+                            + "按首帧证据到达收手（状态回调未送达）"
+                    )
                     self.noteFirstFrameEvidence()
                     return
                 }
-                waited += 0.4
+                let waited = Date().timeIntervalSince(waitStart)
                 // 解码风暴早退判定（见函数头注）：仅软
                 // 件内核 + 回环代理 + 缓冲恒零时成立
                 if self.activeKernel == .software,
@@ -5231,11 +5321,13 @@ final class PlaybackEngine: ObservableObject {
                     }
                     if flowing,
                        liveness.forwardedBytes >= 512_000 {
-                        if stormSampleBytes < 0 {
+                        if stormSampleStart == nil {
                             stormSampleBytes = liveness.forwardedBytes
-                            stormSampleWaited = waited
+                            stormSampleStart = Date()
                         } else if waited >= 4.0,
-                                  waited - stormSampleWaited >= 1.6,
+                                  let sampleStart = stormSampleStart,
+                                  Date().timeIntervalSince(sampleStart)
+                                    >= 1.6,
                                   liveness.forwardedBytes
                                     >= stormSampleBytes + 256_000,
                                   liveness.forwardedBytes >= 1_000_000 {
@@ -5254,9 +5346,11 @@ final class PlaybackEngine: ObservableObject {
                         // 字节停涨/未成规模：基线作废，
                         // 不拿陈旧采样误判后续慢开播
                         stormSampleBytes = -1
+                        stormSampleStart = nil
                     }
                 } else {
                     stormSampleBytes = -1
+                    stormSampleStart = nil
                 }
                 guard waited >= 8 else { continue }
                 if self.activeKernel == .software,
@@ -5271,8 +5365,9 @@ final class PlaybackEngine: ObservableObject {
                         DiaryStore.shared.add(
                             "起播首帧看门狗：代理仍在进字节（已送 \(liveness.forwardedBytes) 字节），延长等待（第 \(self.firstFrameWatchdogExtensions) 次）"
                         )
-                        waited = 0
+                        waitStart = Date()
                         stormSampleBytes = -1
+                        stormSampleStart = nil
                         continue
                     }
                 }
@@ -5301,6 +5396,10 @@ final class PlaybackEngine: ObservableObject {
                    let evidence =
                     self.firstFrameTimeoutDecodeEvidence() {
                     self.decodeRebuildsThisChain += 1
+                    // 链级定性落账（2.2.17）：与
+                    // handleSoftwareStall 同口径，终局
+                    // 呈现沿用解码类
+                    self.chainDecodeStallEvidence = evidence
                     DiaryStore.shared.add(
                         "起播首帧超时定性：同链第 \(self.firstFrameTimeoutsThisChain) 次首帧超时，"
                             + "解码停滞（\(evidence)），重建解码会话"
@@ -5314,6 +5413,7 @@ final class PlaybackEngine: ObservableObject {
                     self.startSoftwareKernel(
                         reopen, generation: self.loadGeneration
                     )
+                    self.logDecodeRebuildRearmed()
                     return
                 }
                 // 落锤口径（2.2.5 审查修复）：没延长过
@@ -5390,6 +5490,11 @@ final class PlaybackEngine: ObservableObject {
 
     func play() {
         intentToPlay = true
+        // 后台链前台接管（2.2.17）：play() 是装载被
+        // 呈现给用户的落点（影子接管/续播/手势播放
+        // 都经此），链自此按前台链对待——之后终局
+        // 失败照常落失败页，不走后台链的静默收口
+        chainIsBackground = false
         // 恢复播放刷新卡死判定基线（修复轮 14，H7）：
         // 暂停期间位置本就不动，那段时间不算停滞，
         // 否则长暂停后一恢复就被看门狗误判卡死
@@ -5567,6 +5672,13 @@ final class PlaybackEngine: ObservableObject {
         }
         lastFailureReason = reason
         lastRawError = raw
+        // 链级 403 见证（2.2.17）：任一次失败带严格
+        // 403 口径即落账，供 failNow 落页文案区分
+        // 「节点 403 拒绝」（终局原始错误常已换成内
+        // 核笼统错误，403 定性会丢，见 #54）
+        if Self.failureLooksLikeHTTP403Strict(raw) {
+            chainSawHTTP403 = true
+        }
         guard !recovering, phase != .failed else { return }
         // 变体轮换记账（2.2.5 线 A）：本次打开在出首
         // 帧前失败（首帧看门狗/加载兜底/内核报错都
@@ -6050,13 +6162,36 @@ final class PlaybackEngine: ObservableObject {
                     let remainingBudget = max(
                         0, 75 - self.chainActiveElapsed
                     )
-                    let remainingLoads = max(
-                        1, 6 - self.recoveryAttempts + 1
-                    )
-                    let waitSeconds = min(
-                        15, max(3, remainingBudget
-                            / Double(remainingLoads))
-                    )
+                    // 等待节奏（2.2.17）：单变体死路改
+                    // 固定递增阶梯 10→15→20→25 秒——
+                    // 旧公式按「剩余预算 ÷ 剩余次数」
+                    // 摊、单轮封顶 15 秒，#54 实证两轮
+                    // 13/15 秒后尝试次数先耗尽、57 秒
+                    // 落页，75 秒预算没吃满（403 节点
+                    // 的恢复尺度是几十秒级，等得不够
+                    // 久等于白等）。阶梯总和 70 秒贴
+                    // 满预算：等待后照旧复核总时限、耗
+                    // 尽即落页，75 秒/6 次总上限不动。
+                    // 多变体链的死路收尾维持旧公式分毫
+                    // 不动（其节奏不在本轮范围）
+                    let waitSeconds: Double
+                    if (self.currentRequest?.variants.count ?? 0)
+                        <= 1 {
+                        let ladder: [Double] = [10, 15, 20, 25]
+                        let rung = ladder[min(
+                            self.chainSameAddressWaits,
+                            ladder.count - 1
+                        )]
+                        waitSeconds = min(rung, remainingBudget)
+                    } else {
+                        let remainingLoads = max(
+                            1, 6 - self.recoveryAttempts + 1
+                        )
+                        waitSeconds = min(
+                            15, max(3, remainingBudget
+                                / Double(remainingLoads))
+                        )
+                    }
                     self.chainSameAddressWaits += 1
                     DiaryStore.shared.add(
                         "恢复链：无新路线可换，同地址等待节点恢复"
@@ -6270,6 +6405,40 @@ final class PlaybackEngine: ObservableObject {
     }
 
     private func failNow(reason: String, raw: String) {
+        // 后台链分流（2.2.17）：本链是后台装载发起
+        //（推荐流预热/影子链）且未被前台接管时，终
+        // 局失败只记日记+释放自身，绝不落失败页——
+        // 旧版后台链与前台链同走本函数：置 .failed、
+        // 写 failureText、记「播放失败」行（还连带
+        // 触发失败自动上报），前台在播集全程正常却
+        // 被后台链的失败页盖住（#43/#52/#56 实
+        // 证）。与下方 2.2.13 页在场守卫分工不同：
+        // 那条防「页已退出」，本条防「链不是前台
+        // 链」。phase 仍置 .failed——盒子的影子看
+        // 门（watchShadowFirstFrame）正是以 .failed
+        // 为「打开失败」信号释放影子，口径不变；不
+        // 写 failureText、不记「播放失败」行（该行
+        // 是失败上报的触发键，见 Diary.swift 的落
+        // 页检出）。播放页引擎的装载一律前台发起、
+        // 其下一集预开不经 load()/failNow，本分流
+        // 碰不到它
+        if chainIsBackground {
+            recoveryTask?.cancel()
+            recoveryTask = nil
+            retryTask?.cancel()
+            retryTask = nil
+            firstFrameWatchdogTask?.cancel()
+            firstFrameWatchdogTask = nil
+            recovering = false
+            intentToPlay = false
+            player.pause()
+            phase = .failed
+            DiaryStore.shared.add(
+                "后台装载链终局失败：仅记日记并释放自身，"
+                    + "不呈现失败页（\(reason)：\(raw)）"
+            )
+            return
+        }
         // 落页前置守卫（2.2.13，缺陷 2）：播放页已退
         // 出、且不在小窗续播、也不在播放中时，不许把
         // 失败页落在一个没人看的引擎上——#36 实证：
@@ -6331,6 +6500,23 @@ final class PlaybackEngine: ObservableObject {
             // 容器已定性为系统播放器不支持：直接写明
             // 格式，不再用笼统的「视频打开失败」掩盖定性
             text = "该视频是 \(verdict.container) 格式，系统播放器不支持此格式。"
+        } else if chainDecodeStallEvidence != nil {
+            // 解码停滞定性沿用（2.2.17）：本链判过解
+            // 码停滞，终局文案就按解码类写——旧版终
+            // 局若由加载超时收口，文案只剩笼统的「视
+            // 频打开失败」加一句加载超时原始错误，解
+            // 码定性全丢（#57 实证）
+            text = "视频解码停滞（硬件解码会话失效），"
+                + "自动恢复未成功。可重试、换一集或选择其他清晰度。"
+        } else if chainSawHTTP403, !isLocal {
+            // 节点 403 拒绝（2.2.17）：本链见过严格
+            // 403 口径的失败，文案写明节点拒绝——旧
+            // 版终局原始错误常已换成内核笼统错误
+            // （如 KSPlayer code 2），用户与巡查都看
+            // 不出是节点在拒（#54 实证）
+            text = "视频打开失败：播放节点拒绝访问（403），"
+                + "已等待节点恢复并多次重试仍未成功。"
+                + "可稍后重试、换一集或选择其他清晰度。"
         } else if failureIsFormatFatal, reason == "open_exception", !isLocal {
             text = "视频打开失败（文件格式不受支持或文件头损坏），"
                 + "自动恢复未成功。重复获取地址不会改变结果，可换一集或选择其他清晰度。"
