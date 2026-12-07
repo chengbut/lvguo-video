@@ -17,6 +17,9 @@ struct LvguoNativeApp: App {
     @StateObject private var coverBlurState: CoverBlurState
     /// 刮削片库（修复轮 27）
     @StateObject private var libraryStore: LibraryStore
+    /// Telegram 直连（2.3.0 Phase 0+1）：资源页第 4
+    /// 个源，登录状态机 + Keychain 存 api 凭据
+    @StateObject private var telegramService: TelegramService
 
     init() {
         // 播放 / 画中画依赖 .playback 音频会话，尽早配置
@@ -60,6 +63,7 @@ struct LvguoNativeApp: App {
         _libraryStore = StateObject(
             wrappedValue: LibraryStore(dataDirectory: dataDirectory)
         )
+        _telegramService = StateObject(wrappedValue: TelegramService.shared)
         // 日记自动上报装配（2.2.6 线 3）：装 DiaryStore
         // 落失败页钩子 + 启动补发未发送日记；开关/令牌
         // 不满足时全程静默
@@ -80,6 +84,10 @@ struct LvguoNativeApp: App {
                 .environmentObject(danmakuPreferencesStore)
                 .environmentObject(coverBlurState)
                 .environmentObject(libraryStore)
+                .environmentObject(telegramService)
+                // Telegram 直连（2.3.0 Phase 0+1）：已登
+                // 录过的会话由 TDLib 自己恢复，App 只唤醒
+                .task { telegramService.startIfConfigured() }
                 // 日记上报回前台补检（2.2.7）：回到前台
                 // 时有待发标记立即补发，不等下次冷启动
                 .onChange(of: scenePhase) { _, newPhase in
