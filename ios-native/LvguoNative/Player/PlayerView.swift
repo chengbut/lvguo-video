@@ -12,6 +12,10 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     var controller: AVPictureInPictureController?
     @Published var isPossible = false
     @Published var isActive = false
+    /// 点小窗窗口回 App 标记（2.3.0，症状 2，与软件
+    /// 内核桥同口径）：restore 代理先于 didStop 到达，
+    /// 托管方凭此区分「回 App」与「点 X 关闭」
+    var restoreRequested = false
     var onStopped: (() -> Void)?
     /// 手动启动失败/无响应时回调页面 toast（修复轮 13，
     /// 与软件内核桥对齐）；后台自动兜底的失败不回调
@@ -186,6 +190,9 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     /// delegate 回调与 2.5 秒看门狗兜底；手动启动
     /// 失败/无响应才经 onFailed 给页面 toast
     func start(manual: Bool) {
+        // 新会话复位回 App 标记（2.3.0，症状 2）：上一
+        // 次点窗回 App 的标记只属于上一只小窗
+        restoreRequested = false
         guard let controller else {
             DiaryStore.shared.add("系统内核小窗启动请求但控制器未就绪")
             if manual { onFailed?("小窗暂不可用") }
@@ -284,6 +291,15 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         DiaryStore.shared.add("系统内核小窗停止请求")
         clearSceneDeferredStart()
         sceneRetryInFlight = false
+        // isActive 同步复位（2.3.0，症状 1 H2，与软件
+        // 内核桥同口径）：不等 didStop 回来兜底。启动
+        // 看门狗一并取消，否则复位后它会把已停的启动
+        // 误判为「2.5 秒无响应」弹 toast
+        if isActive {
+            isActive = false
+        }
+        startWatchdog?.cancel()
+        startWatchdog = nil
         controller?.stopPictureInPicture()
     }
 
@@ -339,6 +355,24 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         onStopped?()
     }
 
+    /// 点小窗窗口回 App（2.3.0，症状 2）：此前系统内
+    /// 核桥根本没有实现本代理，点窗回 App 全靠默认行
+    /// 为。记下标记供托管方区分「回 App」与「点 X 关
+    /// 闭」：回 App 时保持播放意图交前台接管，不静默
+    /// 暂停。播放页仍在时恢复走既有的 scenePhase/小
+    /// 窗落定触发点（已补 .failed 分支与延迟复查重试），
+    /// 这里不另起恢复、不抢跑
+    func pictureInPictureController(
+        _ controller: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
+            completionHandler: @escaping (Bool) -> Void
+    ) {
+        restoreRequested = true
+        DiaryStore.shared.add(
+            "系统内核小窗请求恢复界面（点小窗窗口回 App）")
+        completionHandler(true)
+    }
+
     func pictureInPictureController(
         _ controller: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
@@ -376,8 +410,25 @@ final class PlaybackKeepAlive {
     private var softwareBridge: SoftwarePiPBridge?
 
     func adopt(_ engine: PlaybackEngine, bridge: PiPBridge) {
+        handoverWatch?.cancel()
         self.engine = engine
-        bridge.onStopped = { [weak self, weak engine] in
+        bridge.onStopped = { [weak self, weak engine, weak bridge] in
+            // 点窗回 App（2.3.0，症状 2）：restore 代理已
+            // 记下标记——用户要点回 App 里继续看，不静默
+            // 暂停。保持播放意图交前台接管（推荐流/播放
+            // 页出声仲裁会暂停本引擎），看守随后释放；
+            // 点 X 关闭走下面原路暂停释放
+            if bridge?.restoreRequested == true {
+                bridge?.restoreRequested = false
+                DiaryStore.shared.add(
+                    "小窗回 App：系统小窗已关闭，保持播放意图交前台接管（未暂停）"
+                )
+                self?.watchRestoreHandover(
+                    engine: engine, bridge: bridge,
+                    software: false, elapsed: 0
+                )
+                return
+            }
             engine?.pause()
             self?.engine = nil
         }
@@ -388,14 +439,74 @@ final class PlaybackKeepAlive {
     /// 已在小窗激活时自动延迟）；小窗关闭后暂停引擎
     /// 并执行延迟拆除，再释放托管。
     func adoptSoftware(_ engine: PlaybackEngine, bridge: SoftwarePiPBridge) {
+        handoverWatch?.cancel()
         softwareEngine = engine
         softwareBridge = bridge
         bridge.onStopped = { [weak self, weak engine, weak bridge] in
+            // 点窗回 App（2.3.0，症状 2）：与系统桥同口
+            // 径——保持播放意图交前台接管，延迟拆除随看
+            // 守释放时再执行（不立即拆：拆了层就没声了）
+            if bridge?.restoreRequested == true {
+                bridge?.restoreRequested = false
+                DiaryStore.shared.add(
+                    "小窗回 App：软件小窗已关闭，保持播放意图交前台接管（未暂停）"
+                )
+                self?.watchRestoreHandover(
+                    engine: engine, bridge: bridge,
+                    software: true, elapsed: 0
+                )
+                return
+            }
             engine?.pause()
             bridge?.runDeferredTeardown()
             self?.softwareEngine = nil
             self?.softwareBridge = nil
         }
+    }
+
+    /// 小窗回 App 交接看守（2.3.0，症状 2）：点窗回 App
+    /// 时托管引擎保持播放、交前台接管——看守 5 秒一拍：
+    /// 接管方（推荐流/播放页）出声仲裁暂停本引擎即释
+    /// 放；60 秒无人接管则安全停播释放，防无界面会话
+    /// 无限续播。点 X 关闭不走这里（onStopped 直接
+    /// 暂停释放）
+    private var handoverWatch: DispatchWorkItem?
+    private func watchRestoreHandover(
+        engine: PlaybackEngine?, bridge: AnyObject?,
+        software: Bool, elapsed: Int
+    ) {
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let stillHeld = software
+                ? self.softwareEngine === engine
+                : self.engine === engine
+            guard stillHeld, let engine else { return }
+            if !engine.isPlaying || elapsed + 5 >= 60 {
+                if engine.isPlaying {
+                    DiaryStore.shared.add(
+                        "小窗回 App 交接：60 秒无人接管，安全停播释放")
+                    engine.pause()
+                } else {
+                    DiaryStore.shared.add(
+                        "小窗回 App 交接：已被前台接管，释放托管")
+                }
+                if software {
+                    (bridge as? SoftwarePiPBridge)?
+                        .runDeferredTeardown()
+                    self.softwareEngine = nil
+                    self.softwareBridge = nil
+                } else {
+                    self.engine = nil
+                }
+                return
+            }
+            self.watchRestoreHandover(
+                engine: engine, bridge: bridge,
+                software: software, elapsed: elapsed + 5
+            )
+        }
+        handoverWatch = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
     }
 }
 
@@ -679,6 +790,10 @@ struct PlayerPage: View {
     /// 时小窗还没落定、恢复检查被小窗门跳过后，0.8
     /// 秒后补查一次，防跳过一次就永远没人续播
     @State private var deferredResumeCheck: Task<Void, Never>?
+    /// 回前台失败重装节流（2.3.0，症状 1）：.failed
+    /// 重装两次之间至少隔 5 秒，防重装又快败、延迟复
+    /// 查几拍内连着重装烧预算
+    @State private var lastFailedReloadAt: Date?
     @State private var switching = false
     /// 切集装载在途（2.2.1 线 B）：applySwitched 发
     /// 起 isSwitch 装载时置真、引擎落定（ready /
@@ -778,6 +893,16 @@ struct PlayerPage: View {
     private var slideSpan: CGFloat {
         if windowSize.height > 0 { return windowSize.height }
         return UIScreen.main.bounds.height
+    }
+
+    /// 小窗三值取证（2.3.0，未证实清单 1）：两桥旗 +
+    /// 控制器真值同行——恢复守门落空时一眼看出是桥旗
+    /// 卡死（旗真而控制器假）还是小窗真在跑
+    private var pipGateTrace: String {
+        "软件桥 isActive=\(softwarePipBridge.isActive)"
+            + "（控制器 \(softwarePipBridge.controllerIsActive)）"
+            + " · 系统桥 isActive=\(pipBridge.isActive)"
+            + "（控制器 \(pipBridge.controller?.isPictureInPictureActive ?? false)）"
     }
 
     private var activeRequest: PlaybackRequest { currentRequest ?? request }
@@ -1467,6 +1592,22 @@ struct PlayerPage: View {
                 recoverAfterBackground()
             }
         }
+        // 点灵动岛/锁屏横幅回播放（2.3.0，症状 6）：岛
+        // 带 widgetURL lvguo://now-playing，点岛即回到
+        // 本播放页（页仍在呈现时本修饰符接住；页已退
+        // 出时岛早已收掉，点岛只回 App、由推荐流闸门
+        // 接管）。只记点岛行 + 挂延迟复查作续播兜底，
+        // 不在这里直接重装——scenePhase 回前台恢复已
+        // 跑过一遍，直接重装会与它重复 load
+        .onOpenURL { url in
+            guard url.scheme == "lvguo",
+                  url.host == "now-playing" else { return }
+            DiaryStore.shared.add(
+                "点岛回播：回到播放页《\(activeRequest.title)》"
+                    + "（引擎 \(engine.phase) · 位置 \(Int(engine.currentTime)) 秒）"
+            )
+            scheduleDeferredResumeCheck()
+        }
         // 小窗落定补续播（2.2.2 线 A）：回前台那刻小
         // 窗未落定、恢复被跳过时，桥的 isActive 翻假
         // 就是落定信号——页面还在前台就立即补一次
@@ -1538,7 +1679,19 @@ struct PlayerPage: View {
         // （修复轮 15）：旧版每次翻转都 cancel + 新建
         // 5 秒计时，卡顿恢复等引擎侧翻转会把隐藏时点
         // 反复推后或提前；现隐藏时点只由统一判据决定
-        .onChange(of: engine.isPlaying) { _, _ in noteControlsInteraction() }
+        .onChange(of: engine.isPlaying) { _, _ in
+            noteControlsInteraction()
+            // 岛暂停同步（2.3.0，症状 4 H4）：播放态翻
+            // 转立即同步岛——currentTime 冻住（停滞/
+            // 失败）时岛不再冻在旧态。管理器内有同秒
+            // 去重与播放态变化放行，不刷屏
+            activityManager.update(
+                isPlaying: engine.isPlaying,
+                elapsed: engine.currentTime,
+                duration: engine.duration,
+                episodeLabel: activityEpisodeLabel
+            )
+        }
         // 灵动岛 / 锁屏进度同步（修复轮 29）：秒数变
         // 化才实质刷新（管理器内有同秒去重），集数
         // 与播放态随同带上
@@ -1571,7 +1724,7 @@ struct PlayerPage: View {
     /// 集 集」。这里统一拆解重拼：已带「第…集」包
     /// 裹的取其中数字与「集」后后缀、只留一对；纯
     /// 数字包一对；其余文本（文件名等）原样返回
-    private func episodeDisplayText(_ raw: String) -> String {
+    private static func episodeDisplayText(_ raw: String) -> String {
         let text = raw.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return text }
         if text.hasPrefix("第") {
@@ -1601,9 +1754,18 @@ struct PlayerPage: View {
     /// 灵动岛 / 锁屏用的当前集标签（修复轮 29）：
     /// 无会话（文件播放等）时为空
     private var activityEpisodeLabel: String {
+        Self.episodeLabelText(for: session)
+    }
+
+    /// 集数标签现取（2.3.0，症状 6 H3）：按当前会话
+    /// index 现算，供小窗关闭重建岛时用——不用 start()
+    /// 捕获的旧标签
+    private static func episodeLabelText(
+        for session: PlaybackSession?
+    ) -> String {
         guard let session else { return "" }
         if session.episodeLabels.indices.contains(session.index) {
-            return episodeDisplayText(
+            return Self.episodeDisplayText(
                 session.episodeLabels[session.index]
             )
         }
@@ -1641,6 +1803,26 @@ struct PlayerPage: View {
         }
         pipBridge.onFailed = { message in
             showToast(message)
+        }
+        // 终局失败关小窗/清岛（2.3.0，症状 4 H1）：引擎
+        // 侧 failNow 即停桥——页面挂起时失败变化不经过
+        // 页面 .onChange(phase)，只靠 B3 会留僵尸小窗。
+        // 只抓桥与活动管理器（StateObject 本体），不抓
+        // 页面结构，不成环
+        engine.onTerminalFailure = {
+            [softwarePipBridge, pipBridge, activityManager] in
+            if softwarePipBridge.isActive || pipBridge.isActive {
+                DiaryStore.shared.add(
+                    "终局失败关小窗：引擎侧失败即停桥"
+                )
+            }
+            if softwarePipBridge.isActive {
+                softwarePipBridge.stop()
+            }
+            if pipBridge.isActive {
+                pipBridge.stop()
+            }
+            activityManager.markPaused()
         }
         // 小窗换直连准备钩子（修复轮 16）：桥在手动启动
         // 不可用时请引擎把代理条目换成直连条目，就绪后
@@ -1695,16 +1877,19 @@ struct PlayerPage: View {
         // （CI #88 报错点）。闭包只用到活动管理器与
         // 会话/请求/集数标签，显式抓值即可；活动管理
         // 器对引擎是弱引用，不成环
-        let episodeLabel = activityEpisodeLabel
         engine.onSoftwarePiPActivity = {
             [activityManager, session, request] active in
             if active {
                 activityManager.end()
                 DiaryStore.shared.add("小窗期间灵动岛活动已关闭")
             } else {
+                // 集数标签现取（2.3.0，症状 6 H3）：旧版
+                // 用 start() 时捕获的标签，切集/失败后岛
+                // 仍显示旧集。会话是 class，index 是现值，
+                // 按当前 index 现算
                 activityManager.begin(
                     title: session?.displayTitle ?? request.title,
-                    episodeLabel: episodeLabel
+                    episodeLabel: Self.episodeLabelText(for: session)
                 )
                 DiaryStore.shared.add("小窗关闭：灵动岛活动已恢复")
             }
@@ -1889,16 +2074,64 @@ struct PlayerPage: View {
     /// 被更新一次前台事件排的新复查取代时取消（本
     /// 函数开头先撤旧的），scenePhase 变化本身不再
     /// 无条件取消，防竞态下复查被误撤
-    private func scheduleDeferredResumeCheck() {
+    /// 有限重试（2.3.0，症状 2 H2）：旧版复查只有一
+    /// 次机会——到点时 scenePhase 不是 .active、或小
+    /// 窗还没落定，复查即永久丢失（立即检查见
+    /// isPlaying=true 跳过、随后 didStop 暂停，之后
+    /// 再无触发点）。守门落空时落三值取证行并最多再
+    /// 挂 3 次（共 4 次、约 3.2 秒），仍不通过就放弃
+    /// 并留行
+    private func scheduleDeferredResumeCheck(attempt: Int = 0) {
         deferredResumeCheck?.cancel()
         deferredResumeCheck = Task {
             try? await Task.sleep(nanoseconds: 800_000_000)
             guard !Task.isCancelled else { return }
             guard scenePhase == .active,
                   !softwarePipBridge.isActive,
-                  !pipBridge.isActive else { return }
+                  !pipBridge.isActive else {
+                DiaryStore.shared.add(
+                    "回前台延迟复查守门落空（第 \(attempt + 1) 次）："
+                        + "scenePhase=\(scenePhase) · \(pipGateTrace)"
+                )
+                if attempt < 3 {
+                    scheduleDeferredResumeCheck(attempt: attempt + 1)
+                } else {
+                    DiaryStore.shared.add(
+                        "回前台延迟复查：4 次均未通过守门，放弃")
+                }
+                return
+            }
             resumeCheckIfNeeded(source: "回前台补续播（延迟复查）")
+            reloadFailedEngineIfNeeded(
+                source: "回前台补续播（延迟复查）")
         }
+    }
+
+    /// 失败态整段重装（2.3.0，症状 1 H1）：回前台时引
+    /// 擎已落 .failed（后台链走满 75 秒终局），只
+    /// play() 是空转——按当前位置整段重装，与推荐流
+    /// activateIfNeeded 的 .failed 分支同口径（整段重
+    /// 新激活）。load() 自带新链预算清零；两次重装至
+    /// 少隔 5 秒，防重装又快败、复查几拍内连着重装
+    private func reloadFailedEngineIfNeeded(source: String) {
+        guard engine.phase == .failed else { return }
+        if let last = lastFailedReloadAt,
+           Date().timeIntervalSince(last) < 5 {
+            return
+        }
+        lastFailedReloadAt = Date()
+        var reload = effectiveRequest(activeRequest)
+        if engine.currentTime > 5,
+           engine.currentTime > reload.startPosition {
+            reload.startPosition = engine.currentTime
+        }
+        DiaryStore.shared.add(
+            "\(source)：引擎处于失败态，整段重装续播"
+                + "（起始位置 \(Int(reload.startPosition)) 秒）"
+        )
+        engine.claimAudibleFocus()
+        engine.noteForegroundRecoveryTakeover()
+        engine.load(reload, autoplay: true)
     }
 
     /// 回前台恢复（修复轮 29）：切后台/熄屏回来播不
@@ -1918,6 +2151,7 @@ struct PlayerPage: View {
         if softwarePipBridge.isActive || pipBridge.isActive {
             DiaryStore.shared.add(
                 "播放页回前台：小窗进行中，跳过恢复检查"
+                    + "（\(pipGateTrace)）"
             )
             scheduleDeferredResumeCheck()
             return
@@ -1926,7 +2160,14 @@ struct PlayerPage: View {
         // 据与 .idle/.loading 两分支按 phase 互斥，
         // 顺序调用与原 if/else-if 链行为等价
         resumeCheckIfNeeded(source: "播放页回前台")
-        if engine.phase == .idle,
+        if engine.phase == .failed {
+            // 失败态整段重装（2.3.0，症状 1 H1）：后台
+            // 死链回来无人重装是本轮头号缺口——恢复链
+            // 无 .failed 分支，回来只剩失败页。按当前
+            // 位置整段重装（与推荐流 .failed 分支同口
+            // 径），不要只续播
+            reloadFailedEngineIfNeeded(source: "播放页回前台")
+        } else if engine.phase == .idle,
                   activeRequest.url != nil
                     || !activeRequest.variants.isEmpty {
             // 真卸空才重装，且必须带回离开时的位置
@@ -3424,7 +3665,7 @@ struct PlayerPage: View {
         guard let session,
               session.episodeLabels.indices.contains(session.index)
         else { return nil }
-        return episodeDisplayText(
+        return Self.episodeDisplayText(
             session.episodeLabels[session.index]
         )
     }

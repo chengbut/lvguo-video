@@ -256,6 +256,12 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     AVPictureInPictureControllerDelegate {
     @Published var isPossible = false
     @Published var isActive = false
+    /// 点小窗窗口回 App 标记（2.3.0，症状 2）：系统在
+    /// 停止小窗前先调 restore 代理，用户点窗口回 App
+    /// 与点 X 关闭走同一条 didStop——托管方凭此区分：
+    /// 回 App 时保持播放意图交前台接管，关闭时暂停释
+    /// 放。start() 时复位、托管方消费后复位
+    var restoreRequested = false
     var onStopped: (() -> Void)?
     /// 小窗活动状态变化（优化轮 ⑦）：coordinator 借
     /// 它通知引擎暂停/恢复卡死判定并重置恢复基线
@@ -566,6 +572,17 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     private func teardownController() {
         startWatchdog?.cancel()
         startWatchdog = nil
+        // isActive 同步复位（2.3.0，症状 1 H2）：控制器
+        // 被拆时旧控制器的 didStop 再也发不出来，桥旗
+        // 永久卡 true——回前台恢复、延迟复查、三路自愈、
+        // 画面占位同时被堵死且无日记。控制器已死，会话
+        // 已不存在，旗必须随控制器一起复位
+        if isActive {
+            DiaryStore.shared.add(
+                "软件内核小窗：控制器拆除时 isActive 仍为真，同步复位（防 didStop 丢失卡死）"
+            )
+            isActive = false
+        }
         // 场景挂起补启一并作废（2.2.10）
         clearSceneDeferredStart()
         sceneRetryInFlight = false
@@ -671,6 +688,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// KVO 翻真后补启（复用系统桥的 pending 模式），
     /// 6 秒仍未翻真按手动失败给 toast、不静默
     func start(manual: Bool) {
+        // 新会话复位回 App 标记（2.3.0，症状 2）：上一
+        // 次点窗回 App 的标记只属于上一只小窗
+        restoreRequested = false
         let controllerBefore = controller
         refreshController()
         guard let controller else {
@@ -816,6 +836,16 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         DiaryStore.shared.add("软件内核小窗停止请求")
         clearSceneDeferredStart()
         sceneRetryInFlight = false
+        // isActive 同步复位（2.3.0，症状 1 H2）：停就是
+        // 停，不等 didStop 回来兜底——控制器被重建或桥
+        // 被释放时 didStop 可能永远不来，旗卡死后恢复
+        // 链全堵。启动看门狗一并取消，否则复位后它会
+        // 把已停的启动误判为「2.5 秒无响应」弹 toast
+        if isActive {
+            isActive = false
+        }
+        startWatchdog?.cancel()
+        startWatchdog = nil
         // 待启动/自动重试一并取消（2.2.21，B3）：
         // 停就是停——已登记的待启动若在一条已失败
         // 的流上补启，会给死流再开一只小窗
@@ -998,8 +1028,16 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     ) {
         // 落盘（修复轮 23）：此前此回调静默应允，系统
         // 有没有来要过恢复界面在日记里无迹可寻
+        // 2.3.0（症状 2）：点小窗窗口回 App 的唯一信号——
+        // 系统先调本代理、随后才停小窗（didStop）。记下
+        // 标记供托管方区分「回 App」与「点 X 关闭」：回
+        // App 时保持播放意图交前台接管，不静默暂停。
+        // 播放页仍在时恢复走既有的 scenePhase/小窗落定
+        // 触发点（已补 .failed 分支与延迟复查重试），这
+        // 里不另起恢复、不抢跑
+        restoreRequested = true
         DiaryStore.shared.add(
-            "软件内核小窗请求恢复界面（播放页仍在，直接应允）")
+            "软件内核小窗请求恢复界面（点小窗窗口回 App）")
         // 播放页仍以 fullScreenCover 呈现着，直接恢复即可
         completionHandler(true)
     }
@@ -2085,14 +2123,20 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 }
             }
             guard let url = request.url else { return }
-            // 单实例纪律（优化轮 ⑥）：登记在册的旧会话
-            // 若已成孤儿（延迟拆除中 / 引擎已释放 / 控
-            // 制权已易主），先同步关停再建新层；仍在正
-            // 常服务的旧会话（推荐流相邻条目）不动
+            // 单实例纪律（优化轮 ⑥ + 2.3.0 症状 3）：登记
+            // 在册的旧会话若已成孤儿（延迟拆除中 / 引擎
+            // 已释放 / 控制权已易主），先同步关停再建新
+            // 层；同引擎旧会话也一样——点小窗回 App 时
+            // SwiftUI 可能先建新表面、后拆旧表面，新
+            // attach 那一刻旧 coordinator 仍是「正常服
+            // 务」，旧守门放过就两层并存、双画面双音频
+            // （#76：0.2 秒内两个采样层先后启动）。不同
+            // 引擎的旧会话（推荐流相邻条目）仍不动
             if let previous = Self.liveCoordinator, previous !== self,
                !previous.tornDown,
                previous.deferredTeardown || previous.engine == nil
-                || previous.engine?.softwareControl !== previous {
+                || previous.engine?.softwareControl !== previous
+                || previous.engine === engine {
                 previous.forceStopForReplacement()
             }
             Self.liveCoordinator = self
@@ -2376,6 +2420,12 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             pipTap?.stop()
             pipTap = nil
             if let engine, engine.softwareControl === self {
+                // 控制权交出时 isPlaying 同步清（2.3.0，
+                // 症状 1 H3）：本 coordinator 仍是引擎的
+                // 控制面时才清——新会话已接管（控制面已
+                // 易主）时不动，防旧拆除清掉新会话的播
+                // 放态
+                engine.noteSoftwareInvalid()
                 engine.softwareControl = nil
             }
             guard let layerToStop = layer else { return }
@@ -2462,6 +2512,11 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             case .playedToTheEnd:
                 engine?.noteSoftwareEnded()
             case .error:
+                // isPlaying 同步清（2.3.0，症状 1 H3）：
+                // .error 只报失败不回写 isPlaying，进度
+                // 回调一停它就冻在 true，堵死回前台补续
+                // 播的 !isPlaying 判据
+                engine?.noteSoftwareInvalid()
                 scheduleGenericErrorReport()
             default:
                 break
@@ -2812,14 +2867,15 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             (layer?.player.view as? MetalPlayView)?.pixelBuffer != nil
         }
 
-        /// 小窗会话是否真的在跑（2.2.16）：桥的
-        /// isActive 与控制器的
-        /// isPictureInPictureActive 任一为真即算在
-        /// 跑——引擎的 softwarePipActive 旗卡死时靠
-        /// 它把未上屏/停滞自愈的旁路打开
+        /// 小窗会话是否真的在跑（2.2.16 立、2.3.0 改口
+        /// 径）：只认控制器的 isPictureInPictureActive
+        /// 地面真值。旧版是桥旗与控制器真值的或运算，
+        /// 桥旗卡死（didStop 丢失）时单单独判阻塞，与
+        /// 2.2.16「旗卡死不阻塞」的口径不一致——卡死
+        /// 的旗会同时堵死回前台恢复、延迟复查、三路自
+        /// 愈与画面占位。桥旗只作参考，不再单独判阻塞
         func kernelPiPActuallyActive() -> Bool {
-            pipBridge?.isActive == true
-                || pipBridge?.controllerIsActive == true
+            pipBridge?.controllerIsActive == true
         }
 
         /// 渲染视图是否已上屏：在 window 内、frame

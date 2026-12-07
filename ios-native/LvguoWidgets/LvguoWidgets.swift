@@ -62,14 +62,22 @@ struct PlaybackLiveActivity: Widget {
                     }
                 }
             } compactLeading: {
-                Image(systemName: "play.circle.fill")
+                Image(systemName: context.state.isPlaying
+                    ? "play.circle.fill" : "pause.circle.fill")
             } compactTrailing: {
                 Text(context.state.episodeLabel)
                     .font(.caption2.weight(.semibold))
                     .frame(maxWidth: 48)
             } minimal: {
-                Image(systemName: "play.circle.fill")
+                Image(systemName: context.state.isPlaying
+                    ? "play.circle.fill" : "pause.circle.fill")
             }
         }
+        // 点岛/锁屏横幅回播放（2.3.0，症状 6）：此前岛
+        // 是纯展示，无 widgetURL、点岛只把 App 带到前
+        // 台。现点岛/点横幅走 lvguo://now-playing，App
+        // 内播放页 onOpenURL 接住、回到播放页并补续播
+        // （scheme 在主 App Info.plist 注册）
+        .widgetURL(URL(string: "lvguo://now-playing"))
     }
 }

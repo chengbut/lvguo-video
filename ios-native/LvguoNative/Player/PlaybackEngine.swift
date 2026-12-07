@@ -1999,6 +1999,11 @@ final class PlaybackEngine: ObservableObject {
     var onEnded: (() -> Void)?
     /// 到达片尾阈值回调（skipOutroSeconds > 0 时）：提前切下一集
     var onOutroReached: (() -> Void)?
+    /// 终局失败通知（2.3.0，症状 4 H1）：failNow 落定
+    /// 时调用——播放页据此关小窗/把灵动岛置暂停态。
+    /// 旧版只靠页面 .onChange(phase)，页面挂起时失败
+    /// 变化不经过 onChange，僵尸小窗留存
+    var onTerminalFailure: (() -> Void)?
     /// 恢复取址：(症状, 第几次尝试) → 新的播放请求；nil 表示无路可走
     var onRecover: ((String, Int) async -> PlaybackRequest?)?
 
@@ -4760,6 +4765,15 @@ final class PlaybackEngine: ObservableObject {
         isPlaying = false
     }
 
+    /// 软件内核失效时清 isPlaying（2.3.0，症状 1 H3）：
+    /// .error/拆除入口只报失败不回写 isPlaying，进度回
+    /// 调一停 isPlaying 就冻在最后一次的值，堵死回前
+    /// 台补续播的 !isPlaying 判据
+    func noteSoftwareInvalid() {
+        guard activeKernel == .software else { return }
+        isPlaying = false
+    }
+
     /// 软件内核画面自然尺寸（修复轮 11）：coordinator
     /// 在 readyToPlay 时发布，供播放页算弹幕锚定矩形；
     /// 换内容时由 startSoftwareKernel 的状态重置归零
@@ -5586,6 +5600,14 @@ final class PlaybackEngine: ObservableObject {
         // 否则长暂停后一恢复就被看门狗误判卡死
         lastProgressAt = Date()
         if activeKernel == .software {
+            // 失败态空转（2.3.0，症状 1 H3）：死会话的
+            // kernelPlay 无操作，却把 isPlaying 置 true，
+            // 堵死回前台补续播的 !isPlaying 判据——失败态
+            // 不碰内核、isPlaying 如实落假
+            guard phase != .failed else {
+                isPlaying = false
+                return
+            }
             softwareControl?.kernelPlay()
             softwareControl?.kernelSetRate(playbackRate)
             isPlaying = true
@@ -5841,6 +5863,30 @@ final class PlaybackEngine: ObservableObject {
         // 2.2.5 线 A：时限改按前台活跃时长计
         // （chainActiveElapsed，退后台挂起段扣除），
         // 不再按墙钟一回来就判死
+        // 软解兜底收口补问（2.3.0，症状 5 H2）：75 秒收口
+        // 原本不经过兜底评估——重建 #2 与收口同秒落地时
+        // 兜底永无机会（#76/#81：重建 2/2 用满后本窗无软
+        // 解兜底行）。收口前先问一次：重建已满 2 次、链
+        // 已定性解码停滞、软解未试过时，改软解重开并把
+        // 总时限顺延 20 秒（链时钟前移 20 秒），而不是
+        // 直接终局；链内只兜一次（chainForceSoftwareDecode
+        // 置位后本支不再命中）
+        if chainActiveElapsed > 75,
+           activeKernel == .software,
+           decodeRebuildsThisChain >= 2,
+           !chainForceSoftwareDecode,
+           chainDecodeStallEvidence != nil,
+           let current = currentRequest {
+            chainStartedAt = chainStartedAt.addingTimeInterval(20)
+            DiaryStore.shared.add(
+                "恢复链 75 秒收口前补问软解兜底：重建已用满、"
+                    + "定性解码停滞，改软解重开并顺延预算 20 秒"
+            )
+            escalateToSoftwareDecode(
+                reason: "75 秒收口前补问", current: current
+            )
+            return
+        }
         if chainActiveElapsed > 75 {
             DiaryStore.shared.add(
                 "恢复链已达总时限 75 秒，停止重试"
@@ -6505,7 +6551,25 @@ final class PlaybackEngine: ObservableObject {
         failNow(reason: "open_exception", raw: message)
     }
 
+    /// 终局停播双路停（2.3.0，症状 1 H1）：旧版 failNow
+    /// 只停 AVPlayer（player.pause()），软件内核的死会
+    /// 话不停、isPlaying 也冻住——回前台恢复链与出声
+    /// 仲裁都失真。软件内核走 kernelPause（只停播不拆
+    /// 层：kernelStop 会把 layer 置空且 tornDown 永不
+    /// 复位，重试的 layer.set 再也进不来，表面永久黑
+    /// 屏），isPlaying 如实落假
+    private func stopKernelsForTerminalFailure() {
+        player.pause()
+        if activeKernel == .software {
+            softwareControl?.kernelPause()
+            isPlaying = false
+        }
+    }
+
     private func failNow(reason: String, raw: String) {
+        // 终局失败通知（2.3.0，症状 4 H1）：页面侧据此
+        // 关小窗/把灵动岛置暂停态——与页面是否在前台无关
+        onTerminalFailure?()
         // 后台链分流（2.2.17）：本链是后台装载发起
         //（推荐流预热/影子链）且未被前台接管时，终
         // 局失败只记日记+释放自身，绝不落失败页——
@@ -6532,7 +6596,7 @@ final class PlaybackEngine: ObservableObject {
             firstFrameWatchdogTask = nil
             recovering = false
             intentToPlay = false
-            player.pause()
+            stopKernelsForTerminalFailure()
             phase = .failed
             DiaryStore.shared.add(
                 "后台装载链终局失败：仅记日记并释放自身，"
@@ -6559,7 +6623,7 @@ final class PlaybackEngine: ObservableObject {
             firstFrameWatchdogTask = nil
             recovering = false
             intentToPlay = false
-            player.pause()
+            stopKernelsForTerminalFailure()
             DiaryStore.shared.add(
                 "恢复链：播放页已退出且未在续播，整链作废，不呈现失败页"
             )
@@ -6574,7 +6638,7 @@ final class PlaybackEngine: ObservableObject {
         firstFrameWatchdogTask = nil
         recovering = false
         intentToPlay = false
-        player.pause()
+        stopKernelsForTerminalFailure()
         phase = .failed
         if let item = player.currentItem, item.error == nil {
             // 超时/卡死类失败没有 item.error，补记错误日志事件，

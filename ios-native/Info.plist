@@ -10,5 +10,16 @@
 	<true/>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>lvguo</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>lvguo</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

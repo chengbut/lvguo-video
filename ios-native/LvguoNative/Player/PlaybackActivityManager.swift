@@ -33,7 +33,13 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
             Task { await stale.end(nil, dismissalPolicy: .immediate) }
         }
         guard ActivityAuthorizationInfo().areActivitiesEnabled
-        else { return }
+        else {
+            // 埋点（2.3.0，未证实清单 3）：系统关了实时
+            // 活动时岛无从出现，留行以便与「岛消失」区分
+            DiaryStore.shared.add(
+                "灵动岛活动未开始：系统实时活动未开启")
+            return
+        }
         let attributes = PlaybackActivityAttributes(
             dramaTitle: title
         )
@@ -41,10 +47,21 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
             isPlaying: true, episodeLabel: episodeLabel,
             progress: 0
         )
-        activity = try? Activity.request(
-            attributes: attributes,
-            content: ActivityContent(state: state, staleDate: nil)
-        )
+        // 埋点（2.3.0，未证实清单 3）：begin 成败落行——
+        // 后台先 end 旧活动再请求新活动，请求失败时旧
+        // 岛已灭、新岛未生（症状 5 H3），无行则无从取证
+        do {
+            activity = try Activity.request(
+                attributes: attributes,
+                content: ActivityContent(state: state, staleDate: nil)
+            )
+            DiaryStore.shared.add(
+                "灵动岛活动已开始：《\(title)》\(episodeLabel)")
+        } catch {
+            activity = nil
+            DiaryStore.shared.add(
+                "灵动岛活动开始失败：\(error.localizedDescription)")
+        }
     }
 
     /// 状态同步（播放页在秒数/集数/播放态变化时调
@@ -67,6 +84,23 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
             isPlaying: isPlaying, elapsed: elapsed,
             duration: duration
         )
+        // 埋点（2.3.0，未证实清单 3）：只记播放态/集数
+        // 变化的更新（每秒进度 tick 不记，防刷屏）；无
+        // 进行中活动时更新无处可去也留一行
+        if playingChanged || episodeChanged {
+            if activity == nil {
+                DiaryStore.shared.add(
+                    "灵动岛更新跳过：无进行中活动"
+                        + "（播放态 \(isPlaying ? "播放" : "暂停")"
+                        + " · \(episodeLabel)）"
+                )
+            } else {
+                DiaryStore.shared.add(
+                    "灵动岛更新：播放态 \(isPlaying ? "播放" : "暂停")"
+                        + " · \(episodeLabel)"
+                )
+            }
+        }
         guard let activity else { return }
         let progress = duration > 0
             ? min(max(elapsed / duration, 0), 1) : 0
@@ -81,9 +115,27 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
         }
     }
 
+    /// 终局失败/停播同步（2.3.0，症状 4 H4、症状 5 H1）：
+    /// 失败或终局停播时岛必须立即变暂停态，不能等下一
+    /// 秒 currentTime 变化才刷新（currentTime 冻住即岛
+    /// 冻住）。无进行中活动时不做任何事（页已退出、
+    /// 活动已收，不把锁屏正在播放信息再写回来）
+    func markPaused() {
+        guard let engine, activity != nil else { return }
+        update(
+            isPlaying: false, elapsed: engine.currentTime,
+            duration: engine.duration,
+            episodeLabel: episodeLabel
+        )
+    }
+
     /// 播放页退出：收活动、清正在播放、摘远程命令
     func end() {
         if let activity {
+            // 埋点（2.3.0，未证实清单 3）：end 成败与去
+            // 向落行——岛「消失」还是「冻住」靠它区分
+            DiaryStore.shared.add(
+                "灵动岛活动已结束：《\(title)》\(episodeLabel)")
             let state = activity.content.state
             Task {
                 await activity.end(
