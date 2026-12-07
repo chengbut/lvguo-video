@@ -1016,7 +1016,15 @@ final class FeedShadowBox: ObservableObject {
     private func watchShadowFirstFrame(generation: Int) {
         shadowWaitTask?.cancel()
         shadowWaitTask = Task { [weak self] in
-            for _ in 0..<200 {
+            // 无表面轮询不计上限（2.3.3，问题 1）：软件
+            // 内核离屏时表面不存在，首帧证据恒假；按
+            // 拍数封顶会让表面晚出现时轮询已耗尽、影
+            // 子开播后无人冻结。系统内核证据只看
+            // phase，不涉表面，照常计数。轮询随影子
+            // 释放终止（shadowEngaged/代次守门），不
+            // 会无限空转
+            var polls = 0
+            while polls < 200 {
                 guard let self, self.shadowEngaged,
                       generation == self.shadowGeneration,
                       !Task.isCancelled else { return }
@@ -1027,6 +1035,10 @@ final class FeedShadowBox: ObservableObject {
                 if self.shadowFirstFrameEvidence() {
                     self.freezeShadow()
                     return
+                }
+                if self.engine.activeKernel != .software
+                    || self.engine.softwareControl != nil {
+                    polls += 1
                 }
                 try? await Task.sleep(nanoseconds: 150_000_000)
             }
@@ -1971,6 +1983,12 @@ private struct FeedCellView: View {
                         muted: engine.player.isMuted,
                         pipBridge: softwarePipBridge
                     )
+                    // 表面重建代次（2.3.3，问题 2）：容器
+                    // 脱离 window 时引擎递增代次，强制
+                    // SwiftUI 拆除并重建整个表面（新
+                    // coordinator、新容器、新 attach），
+                    // 容器内重挂修不好的脱钩只能这样修
+                    .id(engine.softwareSurfaceEpoch)
                     // 表面按条目尺寸钉死（修复轮 20）：这是
                     // 条目协商宽膨胀的源头——不钉死时条目被
                     // 撑到 ≈540 宽，信息层跟着出界

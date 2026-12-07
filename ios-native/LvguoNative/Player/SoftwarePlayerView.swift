@@ -2190,6 +2190,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 留 0.5 秒等带真错误的 finish，超时才报笼统文案
         private var pendingErrorWork: DispatchWorkItem?
         private var windowAttachLogged = false
+        /// 容器离窗取证节流（2.3.3，问题 2）：离窗
+        /// 回调每次进出窗都可能触发，同一 coordinator
+        /// 10 秒内只记一行，防日记刷爆
+        private var lastDetachedLogAt = Date.distantPast
         /// 暂停指令来源标记（修复轮 7）：引擎经
         /// kernelPause 下达的暂停置位，内核状态回调
         /// 报 paused 时消费——区分「App 指令暂停」与
@@ -2283,6 +2287,12 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                     )
                 }
             }
+            // 离窗回调（2.3.3，问题 2）：容器脱离 window
+            // 时请 coordinator 甄别并处理，见
+            // noteContainerDetached
+            container.onWindowDetached = { [weak self] in
+                self?.noteContainerDetached()
+            }
             guard let url = request.url else { return }
             // 单实例纪律（优化轮 ⑥ + 2.3.0 症状 3）：登记
             // 在册的旧会话若已成孤儿（延迟拆除中 / 引擎
@@ -2373,6 +2383,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             layer.player.isMuted = muted
             layer.player.playbackRate = engine.playbackRate
             engine.softwareControl = self
+            // 解码表面已挂上（2.3.3，问题 1）：影子预开
+            // 离屏时看门狗悬停不计超时，表面出现后计
+            // 时从此刻重算（重武装看门狗 + 30 秒兜底）
+            engine.noteSoftwareSurfaceAttached()
             attachPiPController()
         }
 
@@ -3067,10 +3081,67 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 强制重挂渲染视图（在播但未上屏时的一次自愈）
         func kernelRehost() {
             guard let view = layer?.player.view else { return }
+            // 容器已脱离 window 时容器内重挂必然无效
+            //（2.3.3，问题 2，#97 实证：重挂后仍 window
+            // 无）——改请引擎做 SwiftUI 表面强制重建
+            //（新 coordinator、新容器、新 attach），不
+            // 再原地空挂
+            if container?.window == nil {
+                DiaryStore.shared.add(
+                    "软件视图重挂跳过：容器已离窗（window nil），改请表面强制重建（\(kernelViewStateDescription())）"
+                )
+                engine?.requestSoftwareSurfaceRebuild(reason: "容器离窗重挂无效")
+                return
+            }
             container?.host(view, force: true)
             DiaryStore.shared.add(
                 "软件视图重挂自愈（\(kernelViewStateDescription())）"
             )
+        }
+
+        /// 完整父链（取证用，2.3.3，问题 2）：
+        /// kernelViewStateDescription 只截 6 层，脱钩
+        /// 点在 PlatformContainer 之上时看不见；这里
+        /// 沿 superview 走到顶（上限 12 层，含 UIWindow）
+        private func fullParentChainDescription() -> String {
+            guard let view = layer?.player.view else { return "渲染视图不存在" }
+            var chain: [String] = []
+            var node: UIView? = view
+            while let current = node, chain.count < 12 {
+                chain.append(String(describing: type(of: current)))
+                node = current.superview
+            }
+            let windowText = view.window != nil ? "有" : "无"
+            return "window \(windowText) · 全父链 \(chain.joined(separator: " ← "))"
+        }
+
+        /// 容器离窗处理（2.3.3，问题 2）：didMoveToWindow
+        /// 的离窗分支回调到此。离窗本身在滑走/退后台
+        /// 时是正常的，只在「本 coordinator 仍是引擎
+        /// 控制面、引擎意图仍在播、阶段已就绪、非小
+        /// 窗进行中、未拆除」时记一行并请引擎强制重
+        /// 建表面；其余情形静默（防滑走/拆表面时刷
+        /// 日记与误重建）。注意：进度回调随暂停停摆，
+        /// 5 秒看门狗检不出这种脱钩，离窗回调是唯一
+        /// 的活信号，必须在此直接请重建、不只记账
+        func noteContainerDetached() {
+            guard !tornDown, !deferredTeardown,
+                  let engine,
+                  engine.softwareControl === self,
+                  engine.phase == .ready,
+                  !engine.isPaused,
+                  !kernelPiPActuallyActive()
+            else { return }
+            if Date().timeIntervalSince(lastDetachedLogAt) < 10 {
+                engine.requestSoftwareSurfaceRebuild(reason: "容器离窗")
+                return
+            }
+            lastDetachedLogAt = Date()
+            DiaryStore.shared.add(
+                "软件容器离窗：\(fullParentChainDescription())"
+                    + " · phase=ready · 在播意图 · 位置 \(Int(engine.currentTime)) 秒"
+            )
+            engine.requestSoftwareSurfaceRebuild(reason: "容器离窗")
         }
     }
 }
@@ -3083,6 +3154,10 @@ final class SoftwarePlayerContainerView: UIView {
     private weak var hostedView: UIView?
     /// 容器入窗回调（coordinator 注册）：入窗时复核挂载
     var onWindowAttached: (() -> Void)?
+    /// 容器离窗回调（coordinator 注册，2.3.3，问题 2）：
+    /// 离窗时甄别是否病态脱钩（见 coordinator 的
+    /// noteContainerDetached），只在意图在播时处理
+    var onWindowDetached: (() -> Void)?
 
     func host(_ view: UIView?, force: Bool = false) {
         if !force, hostedView === view, view?.superview === self {
@@ -3106,6 +3181,11 @@ final class SoftwarePlayerContainerView: UIView {
         super.didMoveToWindow()
         if window != nil {
             onWindowAttached?()
+        } else {
+            // 离窗分支（2.3.3，问题 2）：旧版只处理入
+            // 窗，脱钩期无人补挂；现回调 coordinator
+            // 甄别（滑走/退后台的正常离窗静默处理）
+            onWindowDetached?()
         }
     }
 }

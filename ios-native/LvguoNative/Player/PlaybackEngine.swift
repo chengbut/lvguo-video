@@ -2191,6 +2191,10 @@ final class PlaybackEngine: ObservableObject {
     /// 经回环代理取流且代理还在进字节时，每到点延长
     /// 一轮 8 秒，最多 3 次；每次打开由 arm 归零
     private var firstFrameWatchdogExtensions = 0
+    /// 无解码表面悬停已记账（2.3.3，问题 1）：每装载
+    /// 每轮悬停只落一行，防影子久置离屏时 8 秒一行
+    /// 刷日记；load() 复位，表面挂上时复位
+    private var noSurfaceSuspensionLogged = false
     /// 当前装载已被外部释放（2.2.9）：推荐流影子/
     /// 预热装载被释放时，终止既不走 load()（代次不
     /// 变）也不走 shutdown()（引擎还要复用），旧版
@@ -2331,6 +2335,20 @@ final class PlaybackEngine: ObservableObject {
     /// 软件装载只评一次，与 softwareNotPresentedLogged
     /// 同处（startSoftwareKernel）复位
     private var softwareImmediatePresentationChecked = false
+    /// 软件表面重建代次（2.3.3，问题 2）：容器脱离
+    /// window 时容器内重挂必然无效，须让 SwiftUI
+    /// 拆除并重建整个表面；格子侧 SoftwarePlayerSurface
+    /// 加 .id(softwareSurfaceEpoch)，代次一变即强制
+    /// makeUIView 重建（新 coordinator、新容器、新
+    /// attach）
+    @Published private(set) var softwareSurfaceEpoch = 0
+    /// 本装载已强制重建表面次数（2.3.3，问题 2）：
+    /// 防 0.8 秒复核与 5 秒看门狗连锁重建，每装载
+    /// 最多 1 次，load() 复位
+    private var softwareSurfaceRebuildsThisLoad = 0
+    /// 上次强制重建表面时刻（2.3.3，问题 2）：与
+    /// 次数上限互为兜底，两次重建至少间隔 3 秒
+    private var lastSoftwareSurfaceRebuildAt = Date.distantPast
     private var softwareLastHeartbeatAt = Date.distantPast
     /// 回环媒体代理（修复轮 7）：软件内核本次打开用的
     /// 注册 token，换打开/换内核时延迟注销（等旧表面
@@ -2497,14 +2515,45 @@ final class PlaybackEngine: ObservableObject {
     /// 还看会话是否真的激活过
     private(set) static var lastAudioSessionActivationNote: String?
 
-    static func configureAudioSession() {
+    /// 音频会话是否已激活成功（2.3.3，问题 3）：init
+    /// 只配 category、不激活；激活推迟到前台/起播，
+    /// 失败时由 .active 回调补调
+    private(set) static var audioSessionActivated = false
+    /// 前台补激活已退避重试次数（2.3.3，问题 3）：成
+    /// 功清零，失败最多再退 2 次（1s/2s）
+    private static var audioSessionActivationRetries = 0
+
+    /// 只配 category（2.3.3，问题 3）：启动时 App
+    /// 尚未进入前台，后台态调 setActive(true) 会被系
+    /// 统拒绝（#97：19:11:26 启动瞬间激活失败，随
+    /// 后两次冷启动）。init 只调它，激活另走
+    /// activateAudioSession()
+    static func configureAudioSessionCategory() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .moviePlayback)
+        } catch {
+            DiaryStore.shared.add(
+                "音频会话配置失败：setCategory(.playback"
+                    + "/.moviePlayback)：\(error.localizedDescription)"
+            )
+            print("[Playback] audio session category error: \(error)")
+        }
+    }
+
+    /// 只激活（2.3.3，问题 3）：返回是否成功；失败
+    /// 记 NSError code/domain + pid + 前后台状态，
+    /// 便于定性是后台拒绝、被抢占还是会话未释放
+    @discardableResult
+    static func activateAudioSession() -> Bool {
         let session = AVAudioSession.sharedInstance()
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         let stamp = formatter.string(from: Date())
         do {
-            try session.setCategory(.playback, mode: .moviePlayback)
             try session.setActive(true)
+            audioSessionActivated = true
+            audioSessionActivationRetries = 0
             lastAudioSessionActivationNote =
                 "\(stamp) setCategory(.playback/.moviePlayback)"
                 + " + setActive(true) 成功"
@@ -2513,15 +2562,51 @@ final class PlaybackEngine: ObservableObject {
                     + "/.moviePlayback) + setActive(true) 成功"
                     + "（\(stamp)）"
             )
+            return true
         } catch {
+            audioSessionActivated = false
+            let nsError = error as NSError
+            let stateText: String
+            switch UIApplication.shared.applicationState {
+            case .active: stateText = "active"
+            case .inactive: stateText = "inactive"
+            case .background: stateText = "background"
+            @unknown default: stateText = "unknown"
+            }
             lastAudioSessionActivationNote =
                 "\(stamp) 激活失败：\(error.localizedDescription)"
             DiaryStore.shared.add(
                 "音频会话激活失败：\(error.localizedDescription)"
-                    + "（\(stamp)）"
+                    + "（code=\(nsError.code) domain=\(nsError.domain)"
+                    + " state=\(stateText)"
+                    + " pid=\(ProcessInfo.processInfo.processIdentifier)"
+                    + " \(stamp)）"
             )
             print("[Playback] audio session error: \(error)")
+            return false
         }
+    }
+
+    /// 前台补激活（2.3.3，问题 3）：scene 回 .active
+    /// 后补调一次；仍失败则 1s/2s 退避最多 2 次，且
+    /// 仅当前台态才重试，退后台不空转。init 里不循
+    /// 环重试（后台态必败且拖慢启动）
+    static func retryAudioSessionActivationIfNeeded() {
+        guard !audioSessionActivated else { return }
+        guard UIApplication.shared.applicationState == .active else { return }
+        if activateAudioSession() { return }
+        guard audioSessionActivationRetries < 2 else { return }
+        audioSessionActivationRetries += 1
+        let delay: TimeInterval =
+            audioSessionActivationRetries == 1 ? 1 : 2
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            retryAudioSessionActivationIfNeeded()
+        }
+    }
+
+    static func configureAudioSession() {
+        configureAudioSessionCategory()
+        activateAudioSession()
     }
 
     // MARK: 加载
@@ -2634,6 +2719,8 @@ final class PlaybackEngine: ObservableObject {
             chainSameAddressWaits = 0
             decodeRebuildsThisChain = 0
             firstFrameTimeoutsThisChain = 0
+            noSurfaceSuspensionLogged = false
+            softwareSurfaceRebuildsThisLoad = 0
             chainDecodeStallEvidence = nil
             chainSawHTTP403 = false
             chainForceSoftwareDecode = false
@@ -4364,6 +4451,20 @@ final class PlaybackEngine: ObservableObject {
                 )
                 return
             }
+            // 无解码表面悬停（2.3.3，问题 1）：与首帧
+            // 看门狗同理；无表面时不落「30 秒没有开始
+            // 播放」。重武装一只新的 30 秒兜底继续等
+            // 表面；链龄超 75 秒不悬停，落到下面原落
+            // 锤路径
+            if self.softwareControl == nil,
+               self.chainActiveElapsed <= 75 {
+                self.logNoSurfaceSuspensionOnce()
+                self.scheduleSoftwareLoadFallback(
+                    generation: generation,
+                    deferrals: 0
+                )
+                return
+            }
             // 真实状态核对（2.2.13，缺陷 3）：本兜底由
             // 每次 startSoftwareKernel 武装，同代次重开
             //（换核回退/小窗层恢复重开等）会再叠一只；
@@ -4704,6 +4805,79 @@ final class PlaybackEngine: ObservableObject {
         // 装载完成即时上屏复核（2.2.15）：ready 落
         // 定即排一次复核，不等 5 秒未上屏看门狗
         scheduleImmediatePresentationCheck()
+    }
+
+    /// 解码表面已挂上（2.3.3，问题 1）：表面出现即
+    /// 重武装首帧看门狗 + 30 秒加载兜底——影子预开
+    /// 离屏时看门狗悬停不计超时，表面出现后计时从
+    /// 此刻重算。由 Coordinator.attach 在
+    /// engine.softwareControl = self 后调；主链表面
+    /// 在 load 后数百毫秒内即挂上，重武装只把 8 秒
+    /// 窗口起点从装载挪到表面出现，行为不变
+    /// 呈现复核标记随每次表面挂上复位（2.3.3，问题
+    /// 2）：格子重建/滑回重挂都是新表面，未上屏复
+    /// 核须能再评一次，不被上一轮的已评标记堵死
+    func noteSoftwareSurfaceAttached() {
+        softwareNotPresentedLogged = false
+        softwareImmediatePresentationChecked = false
+        guard activeKernel == .software, phase == .loading,
+              !firstFrameEvidenceSeen else { return }
+        noSurfaceSuspensionLogged = false
+        armFirstFrameWatchdog(generation: loadGeneration)
+        scheduleSoftwareLoadFallback(
+            generation: loadGeneration, deferrals: 0
+        )
+    }
+
+    /// SwiftUI 表面强制重建（2.3.3，问题 2）：容器
+    /// 脱离 window 时容器内重挂（kernelRehost）必然
+    /// 无效（#97 实证：重挂后仍 window 无），须让
+    /// SwiftUI 拆除并重建整个表面（新 coordinator、
+    /// 新容器、新 attach）。只在控制面存在但未上屏、
+    /// 意图仍在播、非小窗阻塞时触发；每装载最多 1
+    /// 次且间隔 3 秒，防复核与看门狗连锁重建。
+    /// 重建前把续播位置写进表面请求（新层经
+    /// startPlayTime 从该位置起播），并复位呈现复
+    /// 核标记与首帧证据，令新层生命周期从头计时
+    func requestSoftwareSurfaceRebuild(reason: String) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.requestSoftwareSurfaceRebuild(reason: reason)
+            }
+            return
+        }
+        guard activeKernel == .software,
+              !softwarePipActuallyBlocking,
+              !isPaused,
+              phase == .ready || phase == .loading,
+              softwareSurfaceRebuildsThisLoad < 1,
+              Date().timeIntervalSince(lastSoftwareSurfaceRebuildAt) >= 3
+        else { return }
+        guard softwareControl?.kernelIsPresented() == false else { return }
+        softwareSurfaceRebuildsThisLoad += 1
+        lastSoftwareSurfaceRebuildAt = Date()
+        if var req = softwareRequest, currentTime > 1 {
+            req.startPosition = currentTime
+            softwareRequest = req
+        }
+        softwareNotPresentedLogged = false
+        softwareImmediatePresentationChecked = false
+        softwareReadyAt = nil
+        softwareFirstFrameSeen = false
+        DiaryStore.shared.add(
+            "软件表面强制重建（\(reason)，位置 \(Int(currentTime)) 秒续播）"
+        )
+        softwareSurfaceEpoch += 1
+    }
+
+    /// 无表面悬停记账（2.3.3，问题 1）：每装载每轮
+    /// 悬停只落一行，防影子久置离屏时 8 秒一行刷日记
+    private func logNoSurfaceSuspensionOnce() {
+        guard !noSurfaceSuspensionLogged else { return }
+        noSurfaceSuspensionLogged = true
+        DiaryStore.shared.add(
+            "无解码表面，悬停等待表面挂上（影子预开离屏格子未实例化），不计超时、不判解码停滞"
+        )
     }
 
     /// 装载完成/接管落点即时上屏复核（2.2.15）：
@@ -5433,6 +5607,26 @@ final class PlaybackEngine: ObservableObject {
                     stormSampleStart = nil
                 }
                 guard waited >= 8 else { continue }
+                // 无解码表面悬停（2.3.3，问题 1）：#97
+                // 实证——推荐流影子预开时 LazyVStack 离
+                // 屏格子不实例化，SoftwarePlayerSurface
+                // 从不创建，attach 不执行，softwareControl
+                // 恒为 nil；引擎却对着不存在的解码器走
+                // 重建/软解/失败全链。无表面时不计超时、
+                // 不判解码停滞、不重建、不换软解、不落失
+                // 败，只重武装看门狗；表面出现时 attach
+                // 调 noteSoftwareSurfaceAttached() 重新
+                // 计时。链龄超 75 秒不悬停，落到下面原
+                // 路径收口（防无表面永久空转）
+                if self.activeKernel == .software,
+                   self.softwareControl == nil,
+                   self.chainActiveElapsed <= 75 {
+                    self.logNoSurfaceSuspensionOnce()
+                    waitStart = Date()
+                    stormSampleBytes = -1
+                    stormSampleStart = nil
+                    continue
+                }
                 if self.activeKernel == .software,
                    let token = self.softwareProxyToken,
                    self.firstFrameWatchdogExtensions < 3 {
@@ -7052,6 +7246,13 @@ final class PlaybackEngine: ObservableObject {
             case .ended:
                 let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                 let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+                // 中断结束续播前先激活（2.3.3，问题 3 顺带）：
+                // 中断方可能已使会话失活，不先激活续播
+                // 可能无声；只在中断前在播时补调，失败
+                // 也不拦续播（activate 内部已记日记）
+                if self.wasPlayingBeforeInterruption {
+                    Self.activateAudioSession()
+                }
                 if self.wasPlayingBeforeInterruption, options.contains(.shouldResume) {
                     DiaryStore.shared.add("音频中断结束：系统建议续播，恢复播放")
                     self.play()

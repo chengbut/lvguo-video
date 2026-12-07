@@ -23,7 +23,11 @@ struct LvguoNativeApp: App {
         // 下次启动时系统把上次闪退的崩溃诊断送回来，随日记上报
         CrashDiagnosticsReporter.shared.start()
         // 播放 / 画中画依赖 .playback 音频会话，尽早配置
-        PlaybackEngine.configureAudioSession()
+        // category（2.3.3，问题 3）：只配 category 不激活——
+        // 启动时 App 尚未进入前台，后台态 setActive(true)
+        // 会被系统拒绝（#97）；激活推迟到 scene 回 .active
+        // 后补调（见 body 的 .active 回调）与起播前
+        PlaybackEngine.configureAudioSessionCategory()
         // 旧 Flutter 版数据迁移已移除（修复轮 32，用户
         // 定）：当年同包名覆盖安装时把旧版的模块/历史/
         // 设置/文件源搬进原生存储，数据早已搬完、旧版也
@@ -90,6 +94,10 @@ struct LvguoNativeApp: App {
                         Task { @MainActor in
                             DiaryUploader.shared.noteForegroundActive()
                         }
+                        // 音频会话前台补激活（2.3.3，问题 3）：
+                        // init 只配了 category，激活在此补调；
+                        // 已激活或仍在后台时内部直接返回
+                        PlaybackEngine.retryAudioSessionActivationIfNeeded()
                     }
                 }
         }
