@@ -113,7 +113,7 @@ struct LibrarySectionView: View {
             }
         }
         .sheet(isPresented: $showSettings) {
-            LibrarySettingsView()
+            LibrarySettingsView(source: source)
         }
         .onAppear {
             // 进场暖缓存（2.3.1）：封面宽高比从缓存图量，
@@ -642,8 +642,10 @@ struct RebindShowView: View {
 /// 申请说明；Bangumi 免 Key 无需设置
 struct LibrarySettingsView: View {
     @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var library: LibraryStore
     @Environment(\.dismiss) private var dismiss
     @State private var keyText: String = ""
+    let source: FileSource
 
     var body: some View {
         NavigationStack {
@@ -682,6 +684,42 @@ struct LibrarySettingsView: View {
                     Text("TMDB API Key（自加，可多个）")
                 } footer: {
                     Text("在 themoviedb.org 注册后到「设置 → API」免费申请（v3 版 Key）。自加的 Key 按顺序尝试、只存在这台设备上；不填则只走 Bangumi 等其余源。列表只显示后 4 位。")
+                }
+                Section {
+                    let folders = library.watchedFolders(forSource: source.id)
+                    if folders.isEmpty {
+                        Text("还没加文件夹。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(folders, id: \.self) { folder in
+                        HStack {
+                            Image(systemName: "folder")
+                                .foregroundStyle(.secondary)
+                            Text(folder["folderName"] ?? "")
+                                .lineLimit(1)
+                            Spacer()
+                            Button {
+                                library.removeWatched(
+                                    sourceId: source.id,
+                                    folderRef: folder["folderRef"] ?? ""
+                                )
+                            } label: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    NavigationLink {
+                        FileSourceOpenView(source: source)
+                    } label: {
+                        Label("添加文件夹", systemImage: "folder.badge.plus")
+                    }
+                } header: {
+                    Text("可刮削的文件夹")
+                } footer: {
+                    Text("只刮这里列出的文件夹。移出后不再自动回查新文件，已入库的剧目不受影响。添加后在文件夹里长按选「刮削此文件夹」。")
                 }
                 Section {
                     Text("Bangumi（动漫补源）免 Key、免设置，刮削时自动使用。TMDB 连接不通时也会自动转 Bangumi，不会卡住。")

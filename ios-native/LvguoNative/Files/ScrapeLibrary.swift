@@ -192,9 +192,8 @@ var phase: String = "排队中"
 /// 最近一次刮削的结果一句话（片库头部展示）
 @Published var lastScrapeNote: String?
 
-private var scrapeQueue: [ScrapeJob] = []
 private var scrapeWorker: Task<Void, Never>?
-private var watchedFolders: [[String: String]] = []
+@Published private(set) var watchedFolders: [[String: String]] = []
 private var continuousChecked = false
 
 private static func scrapeKey(
@@ -313,6 +312,28 @@ watchedFolders.append([
 "folderName": folderName,
 ])
 AppData.writeJSON(watchedFolders, to: watchedFile)
+}
+}
+
+/// 当前源的可刮削文件夹（2.3.4）：设置页列表读它
+func watchedFolders(forSource sourceId: String) -> [[String: String]] {
+watchedFolders.filter { $0["sourceId"] == sourceId }
+}
+
+/// 从持续刮削名单移除（2.3.4）：只停后续回查，
+/// 已入库的剧目不动、不删数据
+func removeWatched(sourceId: String, folderRef: String) {
+let removedName = watchedFolders.first {
+$0["sourceId"] == sourceId && $0["folderRef"] == folderRef
+}.flatMap { $0["folderName"] }
+watchedFolders.removeAll {
+$0["sourceId"] == sourceId && $0["folderRef"] == folderRef
+}
+AppData.writeJSON(watchedFolders, to: watchedFile)
+if let removedName {
+DiaryStore.shared.add(
+"刮削名单移除：「\(removedName)」不再自动回查"
+)
 }
 }
 
