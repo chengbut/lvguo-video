@@ -72,5 +72,6 @@
 ## CI 记录
 
 - 第一推 commit `f85060d4`，run 47854775585：job 排队 15 分钟未获 macos-26 runner、零步骤即被取消（conclusion: cancelled），未编译，非代码问题；工作流 `concurrency.cancel-in-progress: false`，无新推送顶掉它；GitHub MCP 无 rerun 工具。补推重触发（SeriesSeason.swift 仅加注释行，无行为改动）。
-- 补推 commit `d37d49c9`（重触发，SeriesSeason.swift 注释行 + 报告 CI 记录），其 run 状态在选季直通与胶囊追加期间未及复核；本次推送（选季直通 + 胶囊常显）为最新 commit，以最新 run 为准。
-- 本次推送 commit 待填，run 待填。
+- 补推 commit `d37d49c9`（重触发，SeriesSeason.swift 注释行 + 报告 CI 记录），run 47859924696：completed failure，Build (unsigned) 步失败，报错同下（SoftwarePlayerView.swift:2331:16，`if let engine` 绑非空形参）。
+- 最终推 commit `77b38c1e`（选季直通 + 胶囊常显），run 47861500916：completed failure（16:10:13–16:16:23），Build (unsigned) 步失败，IPA 未出。报错原文（check-run annotations，job 146778205162）：`ios-native/LvguoNative/Player/SoftwarePlayerView.swift:2331:16: error: initializer for conditional binding must have Optional type, not 'PlaybackEngine'`。根因：控件工人 Q1 新增的 EQ 同步块写在 Coordinator.attach 内，`if let engine`，但 attach 的 `engine` 是非空形参（`engine: PlaybackEngine`，`self.engine = engine` 在前），不是 Coordinator 的弱可选 `engine`；其余 `if let engine` 均在无形参遮蔽的方法里、绑弱可选，无问题。注：匿名 API 下 job 日志被 403（须仓库管理员权限），报错取自 check-run annotations 端点（公开可读）；GitHub MCP 工具目录无取 workflow 日志的工具。
+- 修复推（本次）：`SoftwarePlayerView.swift` attach 内 `if let engine { … }` 改为直接取形参（`let eq = engine.currentEQ`，四行赋值不变），另补一行注释说明不可再解包；其余文件不动。两遍复核：改后 attach 体内再无 `if let engine`（其余 5 处均在 attach 体外、绑弱可选）；损坏签名干净（`guard!`、`)??`、`,!` 零命中，`[a-z0-9]!` 仅旧有 1842 行 `as!`）；括号平衡。本次推送 commit 待填，run 待填。

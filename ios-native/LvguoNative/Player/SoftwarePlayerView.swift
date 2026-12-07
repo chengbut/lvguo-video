@@ -2327,13 +2327,13 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             // 刚建的选项按缓存 EQ 决定解码方式与滤镜
             // 串，见 applyEQToOptions。先从引擎同步一
             // 次——用户在系统内核下拖过滑杆、再切软件
-            // 内核时协调器缓存还是冷的
-            if let engine {
-                let eq = engine.currentEQ
-                eqBrightness = eq.brightness
-                eqContrast = eq.contrast
-                eqSaturation = eq.saturation
-            }
+            // 内核时协调器缓存还是冷的。注意：attach
+            // 的 engine 形参本身就是非空引擎（self.engine
+            // 在上面刚赋过值），不可再 if let 解包
+            let eq = engine.currentEQ
+            eqBrightness = eq.brightness
+            eqContrast = eq.contrast
+            eqSaturation = eq.saturation
             let layerOptions = SoftwarePlayerSurface.makeOptions(for: request)
             applyEQToOptions(layerOptions)
             let layer = KSPlayerLayer(
