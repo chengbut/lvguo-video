@@ -353,10 +353,165 @@ struct MediaPlan {
         return variant
     }
 
+    /// officialTiers 条目：防御性解析结果（只在 MediaPlan 内使用）
+    private struct OfficialTierEntry {
+        var quality: Int = 0
+        var hasAddress = false
+        var dict: [String: Any]?
+    }
+
+    /// 画质数字提取：数字直接取；字符串取 "1920x1080" 里 × 后
+    /// 的高度，或 "1080P" 的前导数字；<100 视为无法识别
+    /// （如 "4K" 只剩 4，不当画质用）。
+    private static func tierQualityValue(_ value: Any?) -> Int {
+        let number: Int
+        if let n = value as? NSNumber {
+            number = n.intValue
+        } else if let text = value as? String {
+            number = tierQualityFromText(text)
+        } else {
+            return 0
+        }
+        return number >= 100 ? number : 0
+    }
+
+    private static func tierQualityFromText(_ text: String) -> Int {
+        let lower = text.trimmingCharacters(in: .whitespaces).lowercased()
+        if let xIndex = lower.firstIndex(of: "x") ?? lower.firstIndex(of: "×") {
+            let after = String(lower[lower.index(after: xIndex)...])
+            if let height = Int(String(after.prefix(while: { $0.isNumber }))) {
+                return height
+            }
+        }
+        return Int(String(lower.prefix(while: { $0.isNumber }))) ?? 0
+    }
+
+    /// officialTiers 条目解析（防御性）：顶层数组（字典或字符
+    /// 串条目）、{items/tiers/list: [...]}、逗号分隔字符串
+    /// 都接受；其余形状返回空数组（不并入、只记日记）。
+    private static func officialTierEntries(from value: Any?) -> [OfficialTierEntry] {
+        var raw: [Any] = []
+        switch value {
+        case let array as [Any]:
+            raw = array
+        case let dict as [String: Any]:
+            for key in ["items", "tiers", "list"] {
+                if let array = dict[key] as? [Any] { raw = array; break }
+            }
+        case let text as String:
+            raw = text.split(separator: ",").map { String($0) }
+        default:
+            break
+        }
+        return raw.map { entry in
+            if let dict = entry as? [String: Any] {
+                var quality = 0
+                for key in ["quality", "resolution", "qualityLabel", "label", "height", "definition"] {
+                    quality = tierQualityValue(dict[key])
+                    if quality > 0 { break }
+                }
+                var address = ""
+                for key in ["url", "address", "src", "playUrl", "mediaUrl", "videoUrl"] {
+                    address = JSON.dictString(dict[key])
+                    if !address.isEmpty { break }
+                }
+                var playlist = ""
+                if address.isEmpty {
+                    for key in ["playlist", "playlistText", "m3u8"] {
+                        playlist = JSON.dictString(dict[key])
+                        if !playlist.isEmpty { break }
+                    }
+                }
+                return OfficialTierEntry(
+                    quality: quality,
+                    hasAddress: !address.isEmpty || !playlist.isEmpty,
+                    dict: dict
+                )
+            }
+            if let text = entry as? String {
+                return OfficialTierEntry(quality: tierQualityValue(text), hasAddress: false, dict: nil)
+            }
+            if let number = entry as? NSNumber {
+                return OfficialTierEntry(quality: tierQualityValue(number), hasAddress: false, dict: nil)
+            }
+            return OfficialTierEntry()
+        }
+    }
+
+    /// officialTiers 合并：只并入「画质可识别且带可播地址、
+    /// 且 variants 里还没有同画质」的条目；其余条目只由
+    /// 日记摘要记录，不并入。合并发生在选流之前，补上的
+    /// 1080P 会按「画质最高且可播」被选为当前变体。
+    private static func mergeOfficialTiers(into plan: inout MediaPlan, from media: [String: Any]) {
+        let entries = officialTierEntries(from: media["officialTiers"])
+        guard !entries.isEmpty else { return }
+        var knownQualities = Set(plan.variants.map(\.quality))
+        for entry in entries {
+            guard entry.quality > 0, entry.hasAddress,
+                  !knownQualities.contains(entry.quality),
+                  var dict = entry.dict
+            else { continue }
+            // 地址/画质归一化到 variant(from:) 认的键
+            if JSON.dictString(dict["url"]).isEmpty {
+                for key in ["address", "src", "playUrl", "mediaUrl", "videoUrl"] {
+                    let value = JSON.dictString(dict[key])
+                    if !value.isEmpty { dict["url"] = value; break }
+                }
+            }
+            if JSON.dictString(dict["playlist"]).isEmpty {
+                for key in ["playlistText", "m3u8"] {
+                    let value = JSON.dictString(dict[key])
+                    if !value.isEmpty { dict["playlist"] = value; break }
+                }
+            }
+            dict["quality"] = entry.quality
+            // 时长回落到外层：官方档位条目常不带 durationMs，
+            // 缺了它、被选为当前变体后计划总时长会变 0
+            //（两处 requestFromPlan 都用它算 expectedDuration）
+            if JSON.dictInt64(dict["durationMs"]) == 0 {
+                dict["durationMs"] = JSON.dictInt64(media["durationMs"])
+            }
+            let variant = variant(from: dict, fallback: media)
+            guard variant.isPlayable else { continue }
+            plan.variants.append(variant)
+            knownQualities.insert(entry.quality)
+        }
+    }
+
+    /// officialTiers 紧凑摘要（只读不合并）：「官方档位×N
+    /// [1080P·有地址, 720P·无地址] · 可补 [1080P]」；无
+    /// officialTiers 字段或解析不出条目时返回 nil。
+    /// 供 ModuleProvider 的计划字段审计记进日记，证明第 5 档
+    /// 是不是从官方表补来的。
+    static func officialTierSummary(from media: [String: Any]) -> String? {
+        guard media["officialTiers"] != nil else { return nil }
+        let entries = officialTierEntries(from: media["officialTiers"])
+        guard !entries.isEmpty else { return nil }
+        let parts = entries.map { entry in
+            let label = entry.quality > 0 ? "\(entry.quality)P" : "?"
+            return "\(label)·\(entry.hasAddress ? "有地址" : "无地址")"
+        }
+        let existing = Set((media["variants"] as? [[String: Any]] ?? [])
+            .map { JSON.dictInt($0["quality"]) })
+        let mergeable = entries
+            .filter { $0.quality > 0 && $0.hasAddress && !existing.contains($0.quality) }
+            .map { "\($0.quality)P" }
+        var text = "官方档位×\(entries.count) [\(parts.joined(separator: ", "))]"
+        if !mergeable.isEmpty {
+            text += " · 可补 [\(mergeable.joined(separator: ", "))]"
+        }
+        return text
+    }
+
     static func parse(_ media: [String: Any]) -> MediaPlan {
         var plan = MediaPlan()
         let rawVariants = media["variants"] as? [[String: Any]] ?? []
         plan.variants = rawVariants.map { variant(from: $0, fallback: media) }
+        // officialTiers 补档：模块对每集都给 5 档时，第 2、4 集
+        // 的 variants 只有 4 条（最高 720P）；官方档位表里若有
+        // 带地址的 1080P，在此补进 variants（防御性解析，
+        // 形状未见过时不并入、只记日记）
+        mergeOfficialTiers(into: &plan, from: media)
         plan.qualities = plan.variants.map(\.quality).sorted(by: >)
         // 选画质最高且可播的变体（对齐原逻辑：先看带 URL 的，
         // 其次带播放列表文本的）；变体都不可用时回落到外层字段

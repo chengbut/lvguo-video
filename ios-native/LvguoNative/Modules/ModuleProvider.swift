@@ -152,6 +152,24 @@ struct ModuleProvider {
                 "计划字段审计：含计划自带密钥字段 [\(presentKnown.joined(separator: ", "))]（值不记录，随所选变体使用）"
             )
         }
+        // 官方档位表（2.3.0 清晰度补档）：宿主此前从不读
+        // officialTiers；第 2、4 集 variants 只有 4 条时，
+        // 官方表里带地址的 1080P 已由 MediaPlan.parse 补进
+        // variants。此处只记摘要与计数（不记地址值），供下份
+        // 日记证明第 5 档是不是从官方表补来的
+        if let summary = MediaPlan.officialTierSummary(from: media) {
+            var line = "计划字段审计：\(summary)"
+            var counts: [String] = []
+            for key in ["officialTierCount", "officialAddressCount", "officialVariantCount"] {
+                if media[key] != nil {
+                    counts.append("\(key)=\(JSON.dictInt(media[key]))")
+                }
+            }
+            if !counts.isEmpty {
+                line += " · " + counts.joined(separator: " · ")
+            }
+            DiaryStore.shared.add(line)
+        }
         // 其余疑似解密相关字段名：子串匹配（key/kid/drm/
         // pssh/license/decrypt/cenc/widevine/fairplay），
         // 命中只说明「有这个名字」，不取其值
