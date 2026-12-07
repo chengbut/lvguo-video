@@ -24,6 +24,10 @@ struct MineView: View {
     /// 用户口径「登录了就抓取」）：唤起登录时若模块声
     /// 明了 historySyncEntry 就登记，网页页一关就同步
     @State private var syncAfterLoginId: String?
+    /// 已登录模块的账号资料（2.2.20）：顶部登录区显
+    /// 示的头像 + 账号名；多个模块时取第一个已登录
+    /// 的，都没登录时为 nil
+    @State private var loggedInProfile: ModuleAccountProfile?
 
     var body: some View {
         NavigationStack {
@@ -134,6 +138,11 @@ struct MineView: View {
             } message: {
                 Text(loginNotice?.text ?? "")
             }
+            // 进页刷新顶部账号资料（2.2.20）：已登录
+            // 就显示模块给的头像 + 账号名
+            .onAppear {
+                Task { await refreshLoginProfile() }
+            }
         }
     }
 
@@ -211,12 +220,31 @@ struct MineView: View {
         if !loginModules.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 14) {
-                    Image(systemName: "person.circle")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24)
+                    if let avatarURL = loggedInProfile?.avatarURL {
+                        // 已登录且模块给了头像（2.2.20）：圆
+                        // 形头像；拉取失败时回退通用图标
+                        AsyncImage(url: avatarURL) { phase in
+                            switch phase {
+                            case .success(let image):
+                                image
+                                    .resizable()
+                                    .scaledToFill()
+                            default:
+                                Image(systemName: "person.circle")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(width: 24, height: 24)
+                        .clipShape(Circle())
+                    } else {
+                        Image(systemName: "person.circle")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24)
+                    }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("模块登录")
+                        Text(loggedInProfile?.displayName ?? "模块登录")
                             .font(.body.weight(.medium))
                         Text("登录模块账号、同步观看历史")
                             .font(.subheadline)
@@ -344,6 +372,23 @@ struct MineView: View {
         )
     }
 
+    /// 刷新顶部账号资料（2.2.20）：逐个读登录模块
+    /// 的 status，取第一个已登录的；都不登录或都查
+    /// 不到时清掉，顶部回落通用图标 +「模块登录」
+    private func refreshLoginProfile() async {
+        for module in loginModules {
+            guard let provider = moduleStore.provider(for: module.id)
+            else { continue }
+            guard let profile = await provider.accountProfile()
+            else { continue }
+            if profile.loggedIn {
+                loggedInProfile = profile
+                return
+            }
+        }
+        loggedInProfile = nil
+    }
+
     /// 登录页关闭后（修复轮 39）：先让模块经会话桥
     /// 取回登录会话（pullSession），再自动同步一次
     /// 历史到本机
@@ -356,6 +401,9 @@ struct MineView: View {
             if let provider = moduleStore.provider(for: module.id) {
                 _ = await provider.pullSession()
             }
+            // 关页后刷新顶部资料（2.2.20）：刚登上的
+            // 账号头像 + 名字立即显示出来
+            await refreshLoginProfile()
             await invokeSyncHistory(module)
         }
     }
@@ -376,9 +424,9 @@ struct MineView: View {
             let parsed = ModuleHistorySync.entries(
                 from: payload, moduleId: module.id
             )
-            let merged = historyStore.mergeSynced(parsed)
+            let (merged, favorites) = historyStore.mergeSynced(parsed)
             DiaryStore.shared.add(
-                "历史同步：模块 \(module.id) 返回 \(parsed.count) 条、并入 \(merged) 条"
+                "历史同步：模块 \(module.id) 返回 \(parsed.count) 条、并入 \(merged) 条（其中收藏 \(favorites) 条）"
             )
             loginNotice = LoginNotice(
                 text: merged > 0

@@ -376,6 +376,10 @@ struct StationHistoryEntry: Identifiable {
     /// 收藏标记（修复轮 27）：随条目落盘；进度回写
     /// （HistoryStore.record）必须保留，不许覆盖掉
     var favorite: Bool = false
+    /// 同步来的收藏标记是否由模块明确给出（2.2.20）：
+    /// 瞬态标记，不进 toJSON/fromJSON、不落盘——合
+    /// 并时模块给了才以模块为准，没给保留本机旧标记
+    var favoriteFromModule: Bool = false
 
     var id: String { dramaId }
     var finished: Bool { duration > 1 && position >= duration - 1 }
@@ -462,7 +466,9 @@ struct StationHistoryEntry: Identifiable {
 /// episodeIndex 按集号（第 N 集，1 基）解读、
 /// episodeLabel 给了优先；positionSeconds/position、
 /// durationSeconds/duration、coverURL/cover 各取其
-/// 一。单条解析不出只跳过该条，不整批失败
+/// 一；收藏认 favorite（兼认 isFavorite，favorite
+/// 优先），带了就记瞬态标记 favoriteFromModule（2.2.20）。
+/// 单条解析不出只跳过该条，不整批失败
 enum ModuleHistorySync {
     static func entries(
         from payload: Any?, moduleId: String
@@ -510,6 +516,18 @@ enum ModuleHistorySync {
             entry.duration = doubleValue(
                 dict["durationSeconds"] ?? dict["duration"]
             )
+            // 收藏标记（2.2.20）：认 favorite，兼认
+            // isFavorite，favorite 优先；字段缺失或
+            // null 都算“模块没给”，合并时以本机为准
+            var favoriteValue = dict["favorite"]
+            if favoriteValue == nil || favoriteValue is NSNull {
+                favoriteValue = dict["isFavorite"]
+            }
+            if let favoriteValue,
+               !(favoriteValue is NSNull) {
+                entry.favorite = JSON.dictBool(favoriteValue)
+                entry.favoriteFromModule = true
+            }
             entry.updatedAt = Date()
             result.append(entry)
         }
@@ -558,32 +576,39 @@ final class HistoryStore: ObservableObject {
 
     /// 模块历史同步合并（修复轮 35）：把模块经 account
     /// 通道返回的历史条目并入本地——同 dramaId 以同步
-    /// 条目为准（收藏标记从旧条目继承），本地独有的条
-    /// 目不动、不删；合并后按更新时间倒序、总量仍受
-    /// limit 约束，一次落盘。同步条目允许零进度（账号
-    /// 侧只有剧目级记录时仍是有效历史），故不走
-    /// record() 的进度门槛；返回实际并入条数
+    /// 条目为准，本地独有的条目不动、不删；合并后按
+    /// 更新时间倒序、总量仍受 limit 约束，一次落盘。
+    /// 同步条目允许零进度（账号侧只有剧目级记录时仍
+    /// 是有效历史），故不走 record() 的进度门槛。
+    /// 收藏合并（2.2.20）：模块明确给了 favorite 才
+    /// 以模块为准（true 置收藏，false 取消）；没给
+    /// 时保留本机旧条目的收藏标记。返回（并入条数，
+    /// 其中模块明确标收藏的条数）
     @discardableResult
-    func mergeSynced(_ synced: [StationHistoryEntry]) -> Int {
+    func mergeSynced(_ synced: [StationHistoryEntry]) -> (merged: Int, favorites: Int) {
         var merged = 0
+        var favoriteCount = 0
         var next = entries
         for var entry in synced {
             guard !entry.dramaId.isEmpty, !entry.title.isEmpty
             else { continue }
             entry.normalizeSourceId()
             if let old = next.first(where: { $0.dramaId == entry.dramaId }),
-               old.favorite {
-                entry.favorite = true
+               !entry.favoriteFromModule {
+                entry.favorite = old.favorite
+            }
+            if entry.favoriteFromModule && entry.favorite {
+                favoriteCount += 1
             }
             next.removeAll { $0.dramaId == entry.dramaId }
             next.append(entry)
             merged += 1
         }
-        guard merged > 0 else { return 0 }
+        guard merged > 0 else { return (0, 0) }
         next.sort { $0.updatedAt > $1.updatedAt }
         entries = Array(next.prefix(Self.limit))
         save()
-        return merged
+        return (merged, favoriteCount)
     }
 
     /// 收藏开关（修复轮 27）：条目不存在时无操作（收

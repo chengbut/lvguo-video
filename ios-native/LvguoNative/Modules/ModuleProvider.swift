@@ -1,5 +1,17 @@
 import Foundation
 
+/// 模块账号资料（2.2.20）：accountEntry("status")
+/// 的 data 里取回的展示用资料——已登录与否、账号
+/// 名、头像地址。只进界面显示，不进日记、不落盘
+struct ModuleAccountProfile {
+    var loggedIn: Bool = false
+    var name: String = ""
+    var avatarURL: URL?
+
+    /// 顶部标题位用的名字：没给名字时回落通用标题
+    var displayName: String { name.isEmpty ? "模块登录" : name }
+}
+
 /// 模块导出函数的类型化封装（对应 Go provider 的 App 侧入口）：
 /// categories / catalogPage / search / detail / resolveMedia / account。
 /// 每个方法都走运行时池的 call（JSON 约定），结果按 Go models 的宽容解析。
@@ -311,6 +323,34 @@ struct ModuleProvider {
         guard loggedIn else { return "未登录" }
         let name = (data["name"] as? String) ?? ""
         return name.isEmpty ? "已登录" : "已登录（\(name)）"
+    }
+
+    /// 模块账号资料（2.2.20）：经单入口查 status，
+    /// 取回（已登录、账号名、头像地址）给「我的」页
+    /// 顶部展示；沿用 accountStatusSummary 的解包方
+    /// 式（{ok,data} 信封或直接字典），只认 `avatar`
+    /// 字段。名字和头像地址绝不进日记，只记已登录与
+    /// 否与有无头像两个布尔；查不到返回 nil
+    func accountProfile() async -> ModuleAccountProfile? {
+        guard let raw = await accountEntry(action: "status") else {
+            return nil
+        }
+        guard let dict = raw as? [String: Any] else { return nil }
+        if let ok = dict["ok"] as? Bool, !ok { return nil }
+        let data = (dict["data"] as? [String: Any]) ?? dict
+        var profile = ModuleAccountProfile()
+        profile.loggedIn = (data["loggedIn"] as? Bool) ?? false
+        profile.name = JSON.dictString(data["name"])
+        let avatarText = JSON.dictString(data["avatar"])
+        if let url = URL(string: avatarText),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "https" || scheme == "http" {
+            profile.avatarURL = url
+        }
+        DiaryStore.shared.add(
+            "账号资料读取：模块 \(manifest.id)（\(profile.loggedIn ? "已登录" : "未登录")，有头像：\(profile.avatarURL == nil ? "否" : "是")）"
+        )
+        return profile
     }
 
     /// 模块是否声明弹幕能力（manifest capabilities 含 danmaku，
