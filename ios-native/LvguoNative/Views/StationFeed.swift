@@ -335,6 +335,20 @@ enum StationPlaybackFactory {
 /// 后的剧目 + 集数列表）。当前条激活时取详情定续播
 /// 集，下一条只预取详情进这里、不解析媒体（修复轮
 /// 17 规格）；失败不缓存，下次再试
+///
+/// 隔离口径（2.2.19，启动闪退根因）：本类必须是
+/// @MainActor——旧版是普通类，detail() 等 async
+/// 方法无隔离：@MainActor 调用方 await 它时方法体
+/// 跳到全局并发池执行，同一时刻多条 detail/prefetch
+/// 任务（首条激活 + 影子预热 +1/+2 + 地址预解析）
+/// 在不同池线程上无锁读写 storage/inFlight，与主
+/// 线程 take()/peek() 的同步读交错，字典在 rehash
+/// 中途被读到损坏表项即 EXC_BAD_ACCESS（崩溃日志
+/// LvguoNative-2026-12-07-112708.ips，启动后 0.34
+/// 秒，主线程）。@MainActor 后全部访问串行在主线
+/// 程，竞态按构造消除；await 模块调用时挂起不占
+/// 主线程，不卡 UI
+@MainActor
 final class FeedDetailCache {
     private var storage: [String: (drama: DramaItem, chapters: [ChapterItem])] = [:]
     /// 在途合并（2.2.15，A2）：同一 id 的并发 detail
@@ -444,6 +458,17 @@ enum FeedSeenStore {
 /// 且解析时间在 5 分钟内（签名地址时效未知，超时
 /// 不复用、宁可重新解析）；在途任务可被激活直接
 /// await，同一条任务不重复取址
+///
+/// 隔离口径（2.2.19，启动闪退根因）：与
+/// FeedDetailCache 同理，必须是 @MainActor——旧版
+/// 普通类的 async 方法（awaitInFlight、resolve）
+/// 在全局并发池执行，读 inFlight 时与主线程的
+/// prefetch 任务体写 storage/inFlight 交错，无锁
+/// 读写同一张 Swift 字典即可能读到损坏表项而崩
+/// （崩溃日志 LvguoNative-2026-12-07-112708.ips，
+/// 启动后 0.34 秒，主线程）。@MainActor 后全部
+/// 访问串行在主线程，竞态按构造消除
+@MainActor
 final class FeedResolveCache {
     private struct Entry {
         var request: PlaybackRequest
