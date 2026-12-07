@@ -99,6 +99,12 @@ final class SoftwarePiPPlaybackDelegateProxy:
     /// 系统会直接判不可用）
     private var timeRangeLogged = false
     private var pausedLogged = false
+    /// 最近一次见到的有限总长（2.2.21，B2）：内核
+    /// 在重开/失败窗口里会报无限时长，点播流绝不
+    /// 能把无限原样递给系统（系统见无限即判直播）
+    /// ——记下最近的有限总长作替答；从未见过有限
+    /// 值时才回无限（真直播或从未装载）
+    private var lastFiniteDuration: TimeInterval?
 
     private func noteQueryIfNeeded() {
         guard !queryLogged else { return }
@@ -134,33 +140,61 @@ final class SoftwarePiPPlaybackDelegateProxy:
         _ pictureInPictureController: AVPictureInPictureController
     ) -> CMTimeRange {
         noteQueryIfNeeded()
+        // 2.2.21（B2）：无限区间只留给真直播/从未
+        // 装载——点播流已知总长时绝不回无限，否则
+        // 系统把小窗当直播流（#76/#77：失败页后小
+        // 窗挂「直播」角标、中央变停止钮）。内核在
+        // 重开换址窗口与终局失败后都会报无限时长，
+        // 先取内核总长、再取最近总长，都没有才回无限
         guard let player else {
+            if let cached = lastFiniteDuration, cached > 0 {
+                return CMTimeRange(
+                    start: .zero,
+                    duration: CMTime(
+                        seconds: cached, preferredTimescale: 600
+                    )
+                )
+            }
             return CMTimeRange(
                 start: .negativeInfinity, duration: .positiveInfinity)
         }
         let forwarded = player
             .pictureInPictureControllerTimeRangeForPlayback(
                 pictureInPictureController)
-        // 答案兜底（修复轮 21）：内核给的时长无效/为零
-        // 而内核总长已知时，系统会把这只控制器判为不
-        // 可用——桥以总长替答并落盘；时长为无限（直播
-        // 形）或正常正值时原样转发，只落首条答案取证
         let duration = forwarded.duration
-        let usable = duration.isValid
-            && (duration.isIndefinite || duration.seconds > 0)
-        if !usable, player.duration > 0 {
+        // 有限正值（且有限大——正无限不是有限）：
+        // 原样转发并记为最近总长
+        if duration.isValid, !duration.isIndefinite,
+           duration.seconds.isFinite, duration.seconds > 0 {
+            lastFiniteDuration = duration.seconds
+            if !timeRangeLogged {
+                timeRangeLogged = true
+                DiaryStore.shared.add(
+                    "小窗回放查询：timeRange 起点"
+                        + "\(Self.timeText(forwarded.start)) 时长"
+                        + "\(Self.timeText(duration))（内核原样）"
+                )
+            }
+            return forwarded
+        }
+        // 无效/零/无限：先取内核总长，再取最近总
+        // 长；都没有才回无限（真直播或从未装载）
+        let fallback = player.duration > 0
+            ? player.duration : lastFiniteDuration
+        if let fallback, fallback > 0 {
+            lastFiniteDuration = fallback
             if !timeRangeLogged {
                 timeRangeLogged = true
                 DiaryStore.shared.add(
                     "小窗回放查询：内核 timeRange 时长"
                         + "\(Self.timeText(duration)) 不可用，"
-                        + "桥以总长 \(Int(player.duration)) 秒替答"
+                        + "桥以总长 \(Int(fallback)) 秒替答"
                 )
             }
             return CMTimeRange(
                 start: .zero,
                 duration: CMTime(
-                    seconds: player.duration,
+                    seconds: fallback,
                     preferredTimescale: 600
                 )
             )
@@ -168,9 +202,8 @@ final class SoftwarePiPPlaybackDelegateProxy:
         if !timeRangeLogged {
             timeRangeLogged = true
             DiaryStore.shared.add(
-                "小窗回放查询：timeRange 起点"
-                    + "\(Self.timeText(forwarded.start)) 时长"
-                    + "\(Self.timeText(duration))（内核原样）"
+                "小窗回放查询：内核 timeRange 时长"
+                    + "\(Self.timeText(duration)) 不可用且无已知总长，仍回无限区间"
             )
         }
         return forwarded
@@ -783,6 +816,14 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         DiaryStore.shared.add("软件内核小窗停止请求")
         clearSceneDeferredStart()
         sceneRetryInFlight = false
+        // 待启动/自动重试一并取消（2.2.21，B3）：
+        // 停就是停——已登记的待启动若在一条已失败
+        // 的流上补启，会给死流再开一只小窗
+        pendingStart = false
+        pendingWatchdog?.cancel()
+        pendingWatchdog = nil
+        autoStartRetryWork?.cancel()
+        autoStartRetryWork = nil
         controller?.stopPictureInPicture()
     }
 

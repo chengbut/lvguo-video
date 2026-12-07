@@ -68,7 +68,7 @@ struct LvguoNativeApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(initialTab: appearanceStore.launchOnFavorites ? 2 : 0)
                 .environmentObject(moduleStore)
                 .environmentObject(fileStore)
                 .environmentObject(historyStore)

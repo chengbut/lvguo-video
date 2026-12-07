@@ -11,6 +11,11 @@ import SwiftUI
 /// （无「全部来源」档，选哪个源只显示哪个源）；每个条目
 /// 封面带「继续播放」按钮，点按直接续播进播放页。
 /// 文件侧保持记录列表 + 按定位符重新取址续播。
+/// 2.2.21（用户定）：本页与收藏页签共用同一结构——
+/// 锁定模式（lockedFavoritesOnly）只显示收藏、不分
+/// 来源、没有开关；历史页签恒显示全部（修复轮 27
+/// 的「只显示收藏」开关已删，用户定「历史签页还在
+/// 全部显示」）。
 struct HistoryView: View {
     @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var appearance: AppearanceStore
@@ -30,16 +35,24 @@ struct HistoryView: View {
     @State private var showPlayer = false
     @State private var query = ""
     @State private var sourceFilter = ""
-    /// 只显示收藏（修复轮 27，用户定）：历史页默认
-    /// 只显示收藏，提供开关关掉看全部；开关不持久
-    /// 化，每次进历史页都回到默认（只看收藏）
-    @State private var favoritesOnly = true
+    /// 收藏锁定模式（2.2.21）：true = 收藏页签，只显
+    /// 示收藏；false = 历史页签，显示全部。默认 false，
+    /// 历史页签与「我的」里的观看记录入口都不用传参
+    let lockedFavoritesOnly: Bool
+
+    init(lockedFavoritesOnly: Bool = false) {
+        self.lockedFavoritesOnly = lockedFavoritesOnly
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                GlassSegmentedControl(selection: $sourceKind)
-                    .padding(.top, 8)
+                // 收藏锁定模式不分来源：文件记录没有收
+                // 藏标记，分段切过去就不再是「只显示收藏」
+                if !lockedFavoritesOnly {
+                    GlassSegmentedControl(selection: $sourceKind)
+                        .padding(.top, 8)
+                }
                 if let notice {
                     Text(notice)
                         .font(.footnote)
@@ -53,7 +66,7 @@ struct HistoryView: View {
                     fileList
                 }
             }
-            .navigationTitle("历史")
+            .navigationTitle(lockedFavoritesOnly ? "收藏" : "历史")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -146,8 +159,9 @@ struct HistoryView: View {
         if !selectedSource.isEmpty, entry.source != selectedSource {
             return false
         }
-        // 收藏过滤（修复轮 27）：与按源分开叠加生效
-        if favoritesOnly, !entry.favorite {
+        // 收藏过滤（2.2.21）：锁定模式只显示收藏，
+        // 与按源分开叠加生效；历史模式不过滤，显示全部
+        if lockedFavoritesOnly, !entry.favorite {
             return false
         }
         let keyword = query.trimmingCharacters(in: .whitespaces).lowercased()
@@ -160,7 +174,6 @@ struct HistoryView: View {
     private var stationContent: some View {
         VStack(spacing: 12) {
             searchField
-            favoritesToggle
             if sourceOptions.count > 1 {
                 sourceChips
             }
@@ -168,7 +181,6 @@ struct HistoryView: View {
         }
         // 筛选切换补过渡动画（修复轮 15，F3）
         .animation(.easeInOut(duration: 0.2), value: sourceFilter)
-        .animation(.easeInOut(duration: 0.2), value: favoritesOnly)
         // 选中源消失回落（修复轮 20，条目 1；轮 26 改
         // 落点）：当前筛选源被卸载后 sourceOptions 不
         // 再包含它，清掉选择、由 selectedSource 落到
@@ -207,25 +219,6 @@ struct HistoryView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
-        .padding(.horizontal)
-    }
-
-    /// 只显示收藏开关行（修复轮 27）：与搜索框同款
-    /// 玻璃行，星标 + 文案 + 开关；默认开
-    private var favoritesToggle: some View {
-        HStack(spacing: 8) {
-            Image(systemName: favoritesOnly ? "star.fill" : "star")
-                .foregroundStyle(favoritesOnly
-                    ? appearance.themeColor.seed : .secondary)
-            Text("只显示收藏")
-                .font(.subheadline)
-            Spacer()
-            Toggle("", isOn: $favoritesOnly)
-                .labelsHidden()
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
         .padding(.horizontal)
     }
@@ -289,11 +282,11 @@ struct HistoryView: View {
                 description: Text("从站源看过的剧会出现在这里。")
             )
         } else if visible.isEmpty {
-            if favoritesOnly {
+            if lockedFavoritesOnly {
                 ContentUnavailableView(
                     "暂无收藏",
                     systemImage: "star",
-                    description: Text("这个来源还没有收藏的剧。在详情页点星标收藏，或关掉「只显示收藏」看全部历史。")
+                    description: Text("这个来源还没有收藏的剧。在详情页点星标收藏。")
                 )
             } else {
                 ContentUnavailableView(

@@ -5938,6 +5938,21 @@ final class PlaybackEngine: ObservableObject {
         if suspended > 0 {
             lastProgressAt = lastProgressAt
                 .addingTimeInterval(suspended)
+            // 起播计时同步扣除后台时长（2.2.21，B1）：
+            // 起播耗时各段是墙钟差，链时钟/停滞基线
+            // 早已只算前台活跃时长——#76 的 537819ms
+            // 首帧就是内核打开后横跨后台挂起、首帧在
+            // 回前台后才渲染，墙钟段把挂起时间全算成
+            // 起播耗时；回前台时把各阶段点与停滞基线
+            // 同一口径后移，未落行的汇总此后只量前台时长
+            if !startupTimingLogged {
+                loadStartedAt = loadStartedAt
+                    .addingTimeInterval(suspended)
+                stageGateDecidedAt = stageGateDecidedAt?
+                    .addingTimeInterval(suspended)
+                stageKernelOpenAt = stageKernelOpenAt?
+                    .addingTimeInterval(suspended)
+            }
             if suspended >= 10 {
                 DiaryStore.shared.add(
                     "停滞判定基线：已扣除后台挂起 \(Int(suspended.rounded())) 秒"

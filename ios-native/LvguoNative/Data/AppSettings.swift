@@ -223,6 +223,10 @@ final class AppearanceStore: ObservableObject {
     @Published var blurCoversButton: Bool { didSet { save() } }
     @Published var blurCoversLaunch: String { didSet { save() } }
     @Published var blurAllCovers: Bool { didSet { save() } }
+    /// 打开应用时显示收藏页（2.2.21，用户定）：开
+    /// = 启动进收藏页签（2 号位），关 = 进首页；
+    /// 只在启动时读一次，运行中改开关下次启动生效
+    @Published var launchOnFavorites: Bool { didSet { save() } }
 
     private let file: URL
     private var loading = true
@@ -268,6 +272,7 @@ final class AppearanceStore: ObservableObject {
         }
         blurAllCovers = source["blurAllCovers"] == nil
             ? true : JSON.dictBool(source["blurAllCovers"])
+        launchOnFavorites = JSON.dictBool(source["launchOnFavorites"])
         loading = false
         if AppData.readJSONDictionary(file) == nil, dict != nil {
             save()
@@ -298,6 +303,7 @@ final class AppearanceStore: ObservableObject {
             "blurCoversButton": blurCoversButton,
             "blurCoversLaunch": blurCoversLaunch,
             "blurAllCovers": blurAllCovers,
+            "launchOnFavorites": launchOnFavorites,
         ], to: file)
     }
 }

@@ -528,10 +528,39 @@ enum ModuleHistorySync {
                 entry.favorite = JSON.dictBool(favoriteValue)
                 entry.favoriteFromModule = true
             }
-            entry.updatedAt = Date()
+            // 观看时间（2.2.21，C1）：模块给 updatedAt
+            //（ISO 8601）或 timestamp（秒级 epoch）时
+            // 用它；都没给时继续用同步时刻兜底——旧
+            // 行为是全部打上同步时刻，历史顺序全乱
+            entry.updatedAt = Self.syncedDate(item: dict) ?? Date()
             result.append(entry)
         }
         return result
+    }
+
+    /// 同步条目时间（2.2.21，C1）：优先 updatedAt
+    ///（ISO 8601 字符串），其次 timestamp（秒级
+    /// epoch，数值或数字字符串；JS Date.now() 式
+    /// 毫秒值除以 1000——阈值 40 亿秒约 2096 年）；
+    /// 非法/缺失时回 nil，调用方用同步时刻兜底
+    private static func syncedDate(
+        item: [String: Any]
+    ) -> Date? {
+        if let date = AppData.parseISODate(item["updatedAt"]) {
+            return date
+        }
+        if let seconds = (item["timestamp"] as? NSNumber)?.doubleValue {
+            let normalized = seconds > 4_000_000_000
+                ? seconds / 1_000 : seconds
+            return Date(timeIntervalSince1970: normalized)
+        }
+        if let text = item["timestamp"] as? String,
+           let seconds = TimeInterval(text) {
+            let normalized = seconds > 4_000_000_000
+                ? seconds / 1_000 : seconds
+            return Date(timeIntervalSince1970: normalized)
+        }
+        return nil
     }
 
     private static func doubleValue(_ value: Any?) -> Double {

@@ -240,6 +240,12 @@ struct AppearanceSettingsView: View {
                 )
                 SettingsRowDivider()
                 SwitchSettingsRow(
+                    title: "打开应用时显示收藏页",
+                    subtitle: "打开后进应用直接显示收藏页，关闭则显示首页",
+                    isOn: $appearance.launchOnFavorites
+                )
+                SettingsRowDivider()
+                SwitchSettingsRow(
                     title: "在主页显示模糊封面按钮",
                     subtitle: "首页站源按钮左边显示眼睛按钮，点一下模糊封面，再点恢复",
                     isOn: $appearance.blurCoversButton

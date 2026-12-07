@@ -1499,6 +1499,19 @@ struct PlayerPage: View {
                 prefetchNeighborEpisodes()
             } else if phase == .failed {
                 clearEpisodeCard()
+                // 终局失败关小窗（2.2.21，B3）：链已走
+                // 完预算落失败页，流已死——活动中的小
+                // 窗再留着就是一只黑屏僵尸（#76/#77：
+                // 失败页 13:50:13.2 后小窗仍挂着，无帧
+                // + 无限区间 → 黑屏 +「直播」角标 + 停
+                // 止钮）；待启动/延迟补启由 stop() 一
+                // 并取消，死流不许再开小窗
+                if softwarePipBridge.isActive {
+                    DiaryStore.shared.add(
+                        "终局失败关小窗：失败页已落，停止活动中的软件小窗"
+                    )
+                    softwarePipBridge.stop()
+                }
             }
             // 加载看门狗（修复轮 29）：进加载态开始计
             // 时，落定（ready/failed）或回 idle 即撤

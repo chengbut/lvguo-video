@@ -26,6 +26,11 @@ struct ResourcesView: View {
     /// 最近一次打开登录页的模块 id（修复轮 39，关页
     /// 后经会话桥取回会话用）
     @State private var lastLoginModuleId: String?
+    /// 全屏呈现时的关页回调（2.2.21）：「我的」里经
+    /// fullScreenCover 打开时给，底栏页签打开时为
+    /// nil——本页自带 NavigationStack，关页按钮挂在
+    /// 它自己的导航栏上
+    var onDismiss: (() -> Void)? = nil
 
     var body: some View {
         NavigationStack {
@@ -156,6 +161,15 @@ struct ResourcesView: View {
             }
             .navigationTitle("资源")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                // 全屏呈现时的关页按钮（2.2.21）：只在
+                // onDismiss 给了时出现，底栏打开时没有
+                if let onDismiss {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成", action: onDismiss)
+                    }
+                }
+            }
             .sheet(isPresented: $showAddFileSource) {
                 FileSourceTypePickerView()
             }

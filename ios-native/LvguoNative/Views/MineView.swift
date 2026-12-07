@@ -28,12 +28,27 @@ struct MineView: View {
     /// 示的头像 + 账号名；多个模块时取第一个已登录
     /// 的，都没登录时为 nil
     @State private var loggedInProfile: ModuleAccountProfile?
+    /// 资源页全屏呈现（2.2.21）：资源页自带
+    /// NavigationStack，不能走 entry 的 NavigationLink
+    /// 嵌套进「我的」的栈（内栈会吞掉返回按钮）——
+    /// 改走 fullScreenCover，关页按钮见 ResourcesView
+    @State private var showResources = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 12) {
                     moduleLoginSection
+                    // 资源入口（2.2.21，用户定）：底栏资源
+                    // 页签已改成收藏，资源页搬进「我的」、
+                    // 放在「外观」上面
+                    buttonEntry(
+                        icon: "square.stack.3d.up.fill",
+                        title: "资源",
+                        subtitle: "站源模块与文件源管理"
+                    ) {
+                        showResources = true
+                    }
                     entry(
                         icon: "paintpalette",
                         title: "外观",
@@ -127,6 +142,11 @@ struct MineView: View {
                         }
                 }
             }
+            // 资源页全屏呈现（2.2.21）：见 showResources
+            // 的注释——不用 NavigationLink 嵌套进栈
+            .fullScreenCover(isPresented: $showResources) {
+                ResourcesView(onDismiss: { showResources = false })
+            }
             .alert(
                 "模块登录",
                 isPresented: Binding(
@@ -155,6 +175,39 @@ struct MineView: View {
             .joined(separator: " · ")
     }
 
+    /// 入口行共用外观（2.2.21）：entry（跳转）与
+    /// buttonEntry（动作，如全屏打开资源页）同一套
+    /// 玻璃行，只差外层是 NavigationLink 还是 Button
+    private func entryLabel(
+        icon: String, title: String, subtitle: String
+    ) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: icon)
+                .font(.title3)
+                .foregroundStyle(.secondary)
+                .frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Image(systemName: "chevron.right")
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 72)
+        .glassEffect(
+            .regular.interactive(),
+            in: RoundedRectangle(cornerRadius: 20)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 20))
+    }
+
     private func entry<Destination: View>(
         icon: String, title: String, subtitle: String,
         @ViewBuilder destination: () -> Destination
@@ -162,31 +215,18 @@ struct MineView: View {
         NavigationLink {
             destination()
         } label: {
-            HStack(spacing: 14) {
-                Image(systemName: icon)
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(.primary)
-                    Text(subtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 16)
-            .frame(height: 72)
-            .glassEffect(
-                .regular.interactive(),
-                in: RoundedRectangle(cornerRadius: 20)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 20))
+            entryLabel(icon: icon, title: title, subtitle: subtitle)
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 动作型入口行（2.2.21）：不跳转，只执行动作
+    private func buttonEntry(
+        icon: String, title: String, subtitle: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            entryLabel(icon: icon, title: title, subtitle: subtitle)
         }
         .buttonStyle(.plain)
     }
