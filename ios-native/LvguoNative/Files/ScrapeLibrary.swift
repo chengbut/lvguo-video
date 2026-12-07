@@ -7,8 +7,9 @@ import Foundation
 // Bangumi 补动漫双源匹配封面与剧集信息 → 入库供
 // 首页文件源页呈海报墙（爆米花式）。匹配可手动纠
 // 错改绑（见 LibraryViews 的重新匹配）。TMDB 需
-// 用户自填免费 API Key（SettingsStore.tmdbApiKey），
-// 没填或不通时自动只走 Bangumi，不卡死刮削。
+// 用户自填免费 API Key（片库设置里可加多个，按顺序
+// 尝试，见 SettingsStore.tmdbApiKeys），没填或不通时
+// 自动只走 Bangumi，不卡死刮削。
 
 /// 片库里的一集：元数据标题 + 绑定的云盘文件定位符
 struct ScrapedEpisode: Identifiable, Equatable {
@@ -177,7 +178,7 @@ let id = UUID()
 var source: FileSource
 var folderRef: String?
 var folderName: String
-var tmdbKey: String
+var tmdbKeys: [String]
 /// 手动重刮（优化轮 ⑭）：为真时已匹配条目也重新
 /// 匹配，不走锁定沿用；自动/持续刮削恒为假
 var force: Bool = false
@@ -210,7 +211,7 @@ sourceId + "|" + (folderRef ?? "")
 @discardableResult
 func enqueueScrape(
 source: FileSource, folderRef: String?,
-folderName: String, tmdbKey: String,
+folderName: String, tmdbKeys: [String],
 force: Bool = false
 ) -> Bool {
 let key = Self.scrapeKey(
@@ -246,7 +247,7 @@ folderName: folderName
 )
 scrapeQueue.append(ScrapeJob(
 source: source, folderRef: folderRef,
-folderName: folderName, tmdbKey: tmdbKey,
+folderName: folderName, tmdbKeys: tmdbKeys,
 force: force
 ))
 queuedScrapeCount = scrapeQueue.count
@@ -265,7 +266,7 @@ self.activeScrapeJob = job
 let jobId = job.id
 let outcome = await ScrapeEngine.run(
 source: job.source, folderRef: job.folderRef,
-folderName: job.folderName, tmdbKey: job.tmdbKey,
+folderName: job.folderName, tmdbKeys: job.tmdbKeys,
 force: job.force, library: self
 ) { [weak self] phase in
 self?.updateScrapePhase(jobId: jobId, phase: phase)
@@ -321,7 +322,7 @@ AppData.writeJSON(watchedFolders, to: watchedFile)
 /// 幂等）；源离线/读取失败静默跳过，不打扰用户。
 /// iOS 杀进程后无法常驻，靠下次打开自动接上
 func kickContinuousScrape(
-sources: [FileSource], tmdbKey: String
+sources: [FileSource], tmdbKeys: [String]
 ) {
 guard !continuousChecked else { return }
 continuousChecked = true
@@ -359,7 +360,7 @@ if files.contains(where: {
 enqueueScrape(
 source: source,
 folderRef: folderRef.isEmpty ? nil : folderRef,
-folderName: folderName, tmdbKey: tmdbKey
+folderName: folderName, tmdbKeys: tmdbKeys
 )
 }
 }
@@ -695,20 +696,28 @@ enum MetadataService {
     /// Bangumi、豆瓣、猫眼、Bilibili；改绑列表与
     /// 自动匹配共用
     static func searchAll(
-        title: String, tmdbKey: String
+        title: String, tmdbKeys: [String]
     ) async -> (candidates: [MetaCandidate], tmdbFailed: Bool) {
         // 五源并发（修复轮 34 刮削优化）：原先逐源串行，
         // 一部剧最坏要等五轮网络往返；并发查、合并顺序
         // 不变（TMDB → Bangumi → 豆瓣 → 猫眼 →
         // Bilibili），挑条逻辑不受影响
         func tmdbPart() async -> (list: [MetaCandidate], failed: Bool) {
-            guard !tmdbKey.isEmpty else { return ([], false) }
-            do {
-                let list = try await tmdbSearch(title: title, key: tmdbKey)
-                return (list, false)
-            } catch {
-                return ([], true)
+            // 多 Key 槽（2.3.2）：按顺序逐个试 Key，只
+            // 有请求报错才换下一个；请求成功（哪怕 0 命
+            // 中）即有效，不烧下一个 Key；全部 Key 都
+            // 失败才算失败；列表为空时与原来一致（不查、
+            // 不算失败）
+            let keys = tmdbKeys.filter { !$0.isEmpty }
+            for key in keys {
+                do {
+                    let list = try await tmdbSearch(title: title, key: key)
+                    return (list, false)
+                } catch {
+                    continue
+                }
             }
+            return ([], !keys.isEmpty)
         }
         async let tmdbResult = tmdbPart()
         async let bangumiResult = (try? await bangumiSearch(title: title)) ?? []
@@ -753,18 +762,28 @@ enum MetadataService {
 
     /// 拉某候选的集标题表：[季: [集: 标题]]
     static func episodeTitles(
-        candidate: MetaCandidate, seasons: [Int], tmdbKey: String
+        candidate: MetaCandidate, seasons: [Int], tmdbKeys: [String]
     ) async -> [Int: [Int: String]] {
         if candidate.source == "tmdb" {
             guard candidate.kind == "tv" else { return [:] }
             var result: [Int: [Int: String]] = [:]
             for season in seasons {
-                guard let url = URL(string:
-                    "https://api.themoviedb.org/3/tv/\(candidate.externalId)"
-                    + "/season/\(season)?api_key=\(tmdbKey)&language=zh-CN"
-                ) else { continue }
-                guard let json = try? await ScrapeHTTP.getJSON(url)
-                else { continue }
+                // 多 Key 槽（2.3.2）：按顺序逐个试 Key，
+                // 请求成功即用（哪怕 0 集），只有报错
+                // 才换下一个；全失败则跳过该季
+                var json: [String: Any]?
+                for key in tmdbKeys where !key.isEmpty {
+                    guard let url = URL(string:
+                        "https://api.themoviedb.org/3/tv/\(candidate.externalId)"
+                        + "/season/\(season)?api_key=\(key)&language=zh-CN"
+                    ) else { continue }
+                    if let fetched = try? await ScrapeHTTP.getJSON(url),
+                       (fetched["success"] as? Bool) != false {
+                        json = fetched
+                        break
+                    }
+                }
+                guard let json else { continue }
                 var titles: [Int: String] = [:]
                 for row in (json["episodes"] as? [Any] ?? []) {
                     guard let dict = row as? [String: Any] else { continue }
@@ -819,6 +838,14 @@ enum MetadataService {
             + "&language=zh-CN&query=\(query)"
         ) else { return [] }
         let json = try await ScrapeHTTP.getJSON(url)
+        // TMDB 报错体（2.3.2）：无效 Key 等返回 401 +
+        // {"success": false, ...}，getJSON 本身不抛错
+        // （URLSession 不因 HTTP 状态抛错），这里显式
+        // 判错抛出去，调用点才能换下一个 Key；空结果
+        // 没有 success 字段，不受影响
+        if (json["success"] as? Bool) == false {
+            throw URLError(.badServerResponse)
+        }
         var candidates: [MetaCandidate] = []
         for row in (json["results"] as? [Any] ?? []) {
             guard let dict = row as? [String: Any] else { continue }
@@ -1086,7 +1113,7 @@ enum ScrapeEngine {
     @MainActor
     static func run(
         source: FileSource, folderRef: String?, folderName: String,
-        tmdbKey: String, force: Bool = false, library: LibraryStore,
+        tmdbKeys: [String], force: Bool = false, library: LibraryStore,
         progress: @escaping (String) -> Void
     ) async -> ScrapeOutcome {
         var outcome = ScrapeOutcome()
@@ -1108,7 +1135,7 @@ enum ScrapeEngine {
             outcome.notes.append("这个文件夹里没有找到视频文件。")
             return outcome
         }
-        if tmdbKey.isEmpty {
+        if tmdbKeys.isEmpty {
             outcome.notes.append("未填 TMDB Key，本次只用 Bangumi 匹配（真人剧/电影可能匹配不到，可在片库设置里填 Key 后重刮）。")
         }
 
@@ -1246,7 +1273,7 @@ enum ScrapeEngine {
             progress("正在匹配《\(group.queryTitle)》…")
             // 双源匹配 + 集标题
             let search = await MetadataService.searchAll(
-                title: group.queryTitle, tmdbKey: tmdbKey
+                title: group.queryTitle, tmdbKeys: tmdbKeys
             )
             if search.tmdbFailed, !tmdbFailedNoted {
                 tmdbFailedNoted = true
@@ -1276,7 +1303,7 @@ enum ScrapeEngine {
                         "刮削换词重试：《\(group.queryTitle)》改用「\(variant)」"
                     )
                     let retry = await MetadataService.searchAll(
-                        title: variant, tmdbKey: tmdbKey
+                        title: variant, tmdbKeys: tmdbKeys
                     )
                     if let hit = MetadataService.pick(
                         from: retry.candidates, queryTitle: variant
@@ -1289,7 +1316,7 @@ enum ScrapeEngine {
             if let candidate {
                 let titles = await MetadataService.episodeTitles(
                     candidate: candidate, seasons: show.seasons,
-                    tmdbKey: tmdbKey
+                    tmdbKeys: tmdbKeys
                 )
                 apply(candidate: candidate, titles: titles, to: &show)
                 outcome.matchedCount += 1

@@ -159,10 +159,24 @@ final class SettingsStore: ObservableObject {
             }
         }
     }
-    /// TMDB API Key（修复轮 27，刮削片库用）：用户在
-    /// 「片库设置」里自填（themoviedb.org 免费申请）；
-    /// 空 = 刮削只走 Bangumi。只存本机设置文件，不外传
-    @Published var tmdbApiKey: String { didSet { save() } }
+    /// TMDB API Key 列表（2.3.2 多 Key 槽，刮削片库用）：
+    /// 用户在「片库设置」里自填多个（themoviedb.org 免费
+    /// 申请的 v3 Key），按顺序尝试；空 = 刮削只走
+    /// Bangumi。只存本机设置文件，不外传
+    @Published var tmdbApiKeys: [String] { didSet { save() } }
+
+    /// 刮削用的 Key 列表（2.3.2）：仅用户自加的 Key，
+    /// 按添加顺序、去重去空；无内置兜底
+    var effectiveTmdbKeys: [String] {
+        var seen: [String] = []
+        for key in tmdbApiKeys {
+            let trimmed = key.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty, !seen.contains(trimmed) {
+                seen.append(trimmed)
+            }
+        }
+        return seen
+    }
     /// 首页跟随的源类（修复轮 29 追加，用户定）：资源页
     /// 里不管文件源还是模块源点「设为当前」，最后设的
     /// 那类赢——首页跟随它呈现。"module" / "file"
@@ -246,7 +260,19 @@ final class SettingsStore: ObservableObject {
         let storedKernel = JSON.dictString(dict["kernelPreference"])
         kernelPreference = KernelPreference(rawValue: storedKernel) != nil
             ? storedKernel : KernelPreference.auto.rawValue
-        tmdbApiKey = JSON.dictString(dict["tmdbApiKey"])
+        // 多 Key 槽（2.3.2）：读用户 Key 列表；旧单 Key
+        // 非空则作为第一个并入、然后丢弃旧字段（下次
+        // save() 起旧键不再落盘）
+        var storedKeys = (dict["tmdbApiKeys"] as? [Any] ?? [])
+            .compactMap { $0 as? String }
+        let legacyKey = JSON.dictString(dict["tmdbApiKey"])
+            .trimmingCharacters(in: .whitespaces)
+        if !legacyKey.isEmpty, !storedKeys.contains(legacyKey) {
+            storedKeys.insert(legacyKey, at: 0)
+        }
+        tmdbApiKeys = storedKeys
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
         homeFollowKind = JSON.dictString(dict["homeFollowKind"]) == "file"
             ? "file" : "module"
         moduleHomeModes = dict["moduleHomeModes"] as? [String: String] ?? [:]
@@ -289,7 +315,7 @@ final class SettingsStore: ObservableObject {
             "boostZoneWidth": boostZoneWidth,
             "videoFit": videoFit,
             "kernelPreference": kernelPreference,
-            "tmdbApiKey": tmdbApiKey,
+            "tmdbApiKeys": tmdbApiKeys,
             "homeFollowKind": homeFollowKind,
             "moduleHomeModes": moduleHomeModes,
             "fileHomeModes": fileHomeModes,

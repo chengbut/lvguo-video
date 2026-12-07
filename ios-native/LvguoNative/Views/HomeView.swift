@@ -135,7 +135,7 @@ struct HomeView: View {
                 // 查一轮，细节见 LibraryStore）
                 library.kickContinuousScrape(
                     sources: fileStore.sources,
-                    tmdbKey: settings.tmdbApiKey
+                    tmdbKeys: settings.effectiveTmdbKeys
                 )
             }
             // 紧凑自定义头（修复轮 15，UI-1）：系统大标题栏

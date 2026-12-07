@@ -250,7 +250,7 @@ struct LibraryShowView: View {
                                 folderRef: show.folderRef.isEmpty
                                     ? nil : show.folderRef,
                                 folderName: show.folderName,
-                                tmdbKey: settings.tmdbApiKey,
+                                tmdbKeys: settings.effectiveTmdbKeys,
                                 force: true
                             ) {
                                 infoNote = "已开始后台重刮「\(show.folderName)」"
@@ -544,7 +544,7 @@ struct RebindShowView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
                 .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
-                if settings.tmdbApiKey.isEmpty {
+                if settings.effectiveTmdbKeys.isEmpty {
                     Text("未填 TMDB Key，当前走豆瓣/猫眼/Bangumi/Bilibili 匹配；填 Key 后 TMDB 优先。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -615,7 +615,7 @@ struct RebindShowView: View {
         searching = true
         defer { searching = false }
         let result = await MetadataService.searchAll(
-            title: query, tmdbKey: settings.tmdbApiKey
+            title: query, tmdbKeys: settings.effectiveTmdbKeys
         )
         candidates = result.candidates
         searched = true
@@ -627,7 +627,7 @@ struct RebindShowView: View {
         var updated = show
         let titles = await MetadataService.episodeTitles(
             candidate: candidate, seasons: show.seasons,
-            tmdbKey: settings.tmdbApiKey
+            tmdbKeys: settings.effectiveTmdbKeys
         )
         ScrapeEngine.apply(candidate: candidate, titles: titles, to: &updated)
         updated.updatedAt = Date()
@@ -649,13 +649,39 @@ struct LibrarySettingsView: View {
         NavigationStack {
             Form {
                 Section {
-                    SecureField("TMDB API Key", text: $keyText)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    if settings.tmdbApiKeys.isEmpty {
+                        Text("还没加 Key。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(settings.tmdbApiKeys, id: \.self) { key in
+                        HStack {
+                            Text(maskedKey(key))
+                            Spacer()
+                            Button {
+                                settings.tmdbApiKeys.removeAll { $0 == key }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(.red)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        SecureField("粘贴 TMDB API Key（v3）", text: $keyText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("添加") { addKey() }
+                            .disabled(
+                                keyText.trimmingCharacters(
+                                    in: .whitespaces
+                                ).isEmpty
+                            )
+                    }
                 } header: {
-                    Text("TMDB（主信息源）")
+                    Text("TMDB API Key（自加，可多个）")
                 } footer: {
-                    Text("在 themoviedb.org 注册后到「设置 → API」免费申请（v3 版 Key）。填了刮削走 TMDB 主匹配 + Bangumi 补动漫；不填只走 Bangumi。Key 只存在这台设备上。")
+                    Text("在 themoviedb.org 注册后到「设置 → API」免费申请（v3 版 Key）。自加的 Key 按顺序尝试、只存在这台设备上；不填则只走 Bangumi 等其余源。列表只显示后 4 位。")
                 }
                 Section {
                     Text("Bangumi（动漫补源）免 Key、免设置，刮削时自动使用。TMDB 连接不通时也会自动转 Bangumi，不会卡住。")
@@ -669,17 +695,27 @@ struct LibrarySettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("保存") {
-                        settings.tmdbApiKey =
-                            keyText.trimmingCharacters(in: .whitespaces)
-                        dismiss()
-                    }
+                    Button("完成") { dismiss() }
                 }
                 ToolbarItem(placement: .topBarLeading) {
                     Button("取消") { dismiss() }
                 }
             }
-            .onAppear { keyText = settings.tmdbApiKey }
         }
+    }
+
+    /// Key 掩码（2.3.2）：只显示后 4 位，短 Key 只显示掩码
+    private func maskedKey(_ key: String) -> String {
+        key.count > 4 ? "••••" + key.suffix(4) : "••••"
+    }
+
+    /// 添加 Key（2.3.2）：去空去重，即加即存
+    private func addKey() {
+        let key = keyText.trimmingCharacters(in: .whitespaces)
+        guard !key.isEmpty else { return }
+        if !settings.tmdbApiKeys.contains(key) {
+            settings.tmdbApiKeys.append(key)
+        }
+        keyText = ""
     }
 }

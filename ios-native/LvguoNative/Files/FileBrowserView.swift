@@ -144,7 +144,7 @@ struct FileBrowserView: View {
     private func startScrape(ref: String?, name: String) {
         if library.enqueueScrape(
             source: source, folderRef: ref,
-            folderName: name, tmdbKey: settings.tmdbApiKey
+            folderName: name, tmdbKeys: settings.effectiveTmdbKeys
         ) {
             notice = "已开始后台刮削「\(name)」，完成后自动进片库"
         } else {
