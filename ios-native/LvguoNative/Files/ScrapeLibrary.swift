@@ -192,6 +192,7 @@ var phase: String = "排队中"
 /// 最近一次刮削的结果一句话（片库头部展示）
 @Published var lastScrapeNote: String?
 
+private var scrapeQueue: [ScrapeJob] = []
 private var scrapeWorker: Task<Void, Never>?
 @Published private(set) var watchedFolders: [[String: String]] = []
 private var continuousChecked = false

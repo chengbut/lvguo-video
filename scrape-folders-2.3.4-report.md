@@ -43,3 +43,14 @@
   `lineLimit(1)`；空名单显示“还没加文件夹。”。
 - 一处复查发现并已修：`removeWatched` 里字典下标可选链会产生
   双重 Optional，日记行会印出 `Optional(...)`，已改用 `flatMap` 展平。
+
+## CI 失败与修复（第一推 ac71c562 失败）
+
+- run 47831159291 失败，报错原文：
+  `ScrapeLibrary.swift:261:13: error: value of type 'LibraryStore' has no member 'scrapeQueue'`
+  及 230/247/252 行 `cannot find 'scrapeQueue' in scope`。
+- 原因：我改 `watchedFolders` 那行时替换块多含了上一行，
+  把 `private var scrapeQueue: [ScrapeJob] = []` 一并删掉了。
+- 修复：补回该行，并用 2.3.3 原文全量 diff 核对：本轮改动
+  只剩上述三处（@Published、两个新方法、设置页一节 + 调用点），
+  其余零差异。重新推送。
