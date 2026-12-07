@@ -1,0 +1,173 @@
+import Foundation
+import MetricKit
+
+/// 崩溃取证（2.3.0 闪退修复）：系统原生 MetricKit 订阅者，不引第三方崩溃 SDK。
+/// 闪退是进程死亡，进程内写的日记留不下崩溃栈——MetricKit 在下次启动时把上次
+/// 崩溃的诊断（MXCrashDiagnostic）送回来，随日记一起上报，下次再闪就能拿到栈、
+/// 不用再靠「首帧后几秒重启」间接推断。订阅点在 LvguoNativeApp.init，越早越好。
+/// 只记崩溃诊断：信号、异常类型/异常码、终止原因、内存区域信息、归因线程前 10 帧
+/// （二进制名 + 段内偏移，可凭 dSYM 符号化）；不含任何用户隐私（无账号、设备标识、
+/// 播放内容、地址原文——栈帧只记二进制名与偏移，不记绝对地址）。
+/// 去重：同一条崩溃摘要只记一次（pastDiagnosticPayloads 每次启动都会再给一遍）。
+/// 送达时机：iOS 15+ 起诊断在下次启动时送达（此前按日聚合）；MetricKit 只收用户
+/// 已同意共享分析数据的设备上的诊断，关了共享就收不到——收不到不代表没闪退。
+final class CrashDiagnosticsReporter: NSObject, MXMetricManagerSubscriber {
+    static let shared = CrashDiagnosticsReporter()
+
+    /// 已记过的崩溃摘要键（UserDefaults 持久化，最多留 20 条）
+    private static let loggedKeysDefaultsKey =
+        "lvguo.crashDiagnostics.loggedKeys"
+    private static let loggedKeysLimit = 20
+    /// 归因线程帧数上限（日记环只有 500 行，栈不能整段倒进来）
+    private static let maxFrames = 10
+    /// 栈行截断（与本仓其他日记行的 300 字口径一致）
+    private static let maxLineLength = 300
+
+    private override init() { super.init() }
+
+    /// 订阅（LvguoNativeApp.init 里调用）：订阅后系统把待发的诊断送过来，
+    /// 并补读订阅前已送达的旧诊断（pastDiagnosticPayloads）——本版之前
+    /// 闪过的崩溃同样能补记，不丢
+    func start() {
+        MXMetricManager.shared.add(self)
+        didReceive(MXMetricManager.shared.pastDiagnosticPayloads)
+    }
+
+    // MARK: - MXMetricManagerSubscriber
+
+    /// 性能指标不在本轮收集范围（只要崩溃诊断），空实现占位——
+    /// 协议要求两个 didReceive 都实现
+    func didReceive(_ payloads: [MXMetricPayload]) {}
+
+    /// 诊断送达（系统在后台队列回调；DiaryStore.add 已收口到主线程，可直接调）
+    func didReceive(_ payloads: [MXDiagnosticPayload]) {
+        for payload in payloads {
+            guard let crashes = payload.crashDiagnostics else { continue }
+            for crash in crashes {
+                logCrash(crash, payloadEnd: payload.timeStampEnd)
+            }
+        }
+    }
+
+    // MARK: - 崩溃摘要
+
+    private func logCrash(_ crash: MXCrashDiagnostic, payloadEnd: Date) {
+        let signal = Self.signalText(crash.signal)
+        let exceptionType = Self.exceptionTypeText(crash.exceptionType)
+        let exceptionCode = crash.exceptionCode?.stringValue ?? "无"
+        let termination = crash.terminationReason ?? "无"
+        let frames = Self.attributedThreadFrames(crash.callStackTree)
+        let summary = "崩溃取证（MetricKit）：信号 \(signal)"
+            + " · 异常类型 \(exceptionType) · 异常码 \(exceptionCode)"
+            + " · 终止原因 \(termination)"
+            + " · 帧 \(frames)"
+        guard !alreadyLogged(summary) else { return }
+        markLogged(summary)
+        DiaryStore.shared.add(summary)
+        if let region = crash.virtualMemoryRegionInfo, !region.isEmpty {
+            DiaryStore.shared.add("崩溃取证：内存区域 \(region)")
+        }
+        DiaryStore.shared.add(
+            "崩溃取证：诊断窗口结束 \(Self.dateText(payloadEnd))（崩溃发生在该窗口内）"
+        )
+    }
+
+    /// 归因线程的帧（callStackTree JSON 解析，防御式取值）：
+    /// 优先 threadAttributed=true 的那条栈，否则取第一条；沿每层首个 subFrames
+    /// 下钻（崩溃栈是线性链），取前 maxFrames 帧，格式「二进制名+段内偏移」
+    private static func attributedThreadFrames(_ tree: MXCallStackTree) -> String {
+        let data = tree.jsonRepresentation()
+        guard let json = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any],
+              let stacks = json["callStacks"] as? [[String: Any]],
+              !stacks.isEmpty else {
+            return "无（栈解析失败）"
+        }
+        let stack = stacks.first(where: {
+            ($0["threadAttributed"] as? Bool) == true
+        }) ?? stacks[0]
+        var frames: [String] = []
+        var currentLevel = stack["callStackRootFrames"] as? [[String: Any]]
+        while let level = currentLevel, !level.isEmpty,
+              frames.count < maxFrames {
+            guard let frame = level.first else { break }
+            frames.append(frameText(frame))
+            currentLevel = frame["subFrames"] as? [[String: Any]]
+        }
+        guard !frames.isEmpty else { return "无" }
+        var line = frames.joined(separator: " ← ")
+        if line.count > maxLineLength {
+            line = String(line.prefix(maxLineLength)) + "…"
+        }
+        return line
+    }
+
+    private static func frameText(_ frame: [String: Any]) -> String {
+        let binary = (frame["binaryName"] as? String) ?? "?"
+        if let offset = frame["offsetIntoBinaryTextSegment"] as? NSNumber {
+            return "\(binary)+0x\(String(offset.uint64Value, radix: 16))"
+        }
+        if let address = frame["address"] as? NSNumber {
+            return "\(binary)@0x\(String(address.uint64Value, radix: 16))"
+        }
+        return binary
+    }
+
+    /// 信号数字 → 常见信号名（signal.h；未列出的只记数字）
+    private static func signalText(_ signal: NSNumber?) -> String {
+        guard let value = signal?.intValue else { return "无" }
+        switch value {
+        case 4: return "SIGILL(4)"
+        case 5: return "SIGTRAP(5)"
+        case 6: return "SIGABRT(6)"
+        case 8: return "SIGFPE(8)"
+        case 10: return "SIGBUS(10)"
+        case 11: return "SIGSEGV(11)"
+        default: return "\(value)"
+        }
+    }
+
+    /// Mach 异常类型数字 → 常见异常名（mach/exception_types.h；未列出的只记数字）
+    private static func exceptionTypeText(_ type: NSNumber?) -> String {
+        guard let value = type?.intValue else { return "无" }
+        switch value {
+        case 1: return "EXC_BAD_ACCESS(1)"
+        case 2: return "EXC_BAD_INSTRUCTION(2)"
+        case 3: return "EXC_ARITHMETIC(3)"
+        case 5: return "EXC_SOFTWARE(5)"
+        case 6: return "EXC_BREAKPOINT(6)"
+        case 10: return "EXC_CRASH(10)"
+        case 11: return "EXC_RESOURCE(11)"
+        case 12: return "EXC_GUARD(12)"
+        default: return "\(value)"
+        }
+    }
+
+    private static func dateText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter.string(from: date)
+    }
+
+    // MARK: - 去重
+
+    private func alreadyLogged(_ summary: String) -> Bool {
+        loggedKeys().contains(summary)
+    }
+
+    private func markLogged(_ summary: String) {
+        var keys = loggedKeys()
+        if !keys.contains(summary) {
+            keys.append(summary)
+        }
+        while keys.count > Self.loggedKeysLimit {
+            keys.removeFirst()
+        }
+        UserDefaults.standard.set(keys, forKey: Self.loggedKeysDefaultsKey)
+    }
+
+    private func loggedKeys() -> [String] {
+        UserDefaults.standard.stringArray(
+            forKey: Self.loggedKeysDefaultsKey) ?? []
+    }
+}

@@ -22,6 +22,9 @@ struct LvguoNativeApp: App {
     @StateObject private var telegramService: TelegramService
 
     init() {
+        // 崩溃取证（2.3.0 闪退修复）：MetricKit 订阅越早越好——
+        // 下次启动时系统把上次闪退的崩溃诊断送回来，随日记上报
+        CrashDiagnosticsReporter.shared.start()
         // 播放 / 画中画依赖 .playback 音频会话，尽早配置
         PlaybackEngine.configureAudioSession()
         // 旧 Flutter 版数据迁移已移除（修复轮 32，用户

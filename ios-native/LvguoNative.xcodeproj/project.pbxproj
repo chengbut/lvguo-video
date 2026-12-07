@@ -407,7 +407,7 @@
 			repositoryURL = "https://github.com/Swiftgram/TDLibKit.git";
 			requirement = {
 				kind = exactVersion;
-				version = 1.5.2-tdlib-1.8.71;
+				version = 1.5.2-tdlib-1.8.71-96f502d3;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

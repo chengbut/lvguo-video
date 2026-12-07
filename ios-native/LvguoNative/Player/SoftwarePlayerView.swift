@@ -313,6 +313,20 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     private var controller: AVPictureInPictureController?
     private let playbackProxy = SoftwarePiPPlaybackDelegateProxy()
     private var possibleObservation: NSKeyValueObservation?
+    /// 退休的旧控制器（2.3.0 闪退修复 H1/H2）：建新控制器时旧控制器不立即释放，
+    /// 连同它的 KVO 观察一起进池，等新控制器 possible 评估有进展或兜底计时到时
+    /// 再释放。系统对旧控制器的 possible 评估回调可能仍在途，立即释放会让回调
+    /// 落到已释放的控制器上——6 次闪退全是这个组合（格式变化 → 重建控制器 →
+    /// 1.3–10.5 秒后进程死亡）
+    private struct RetiredPiPController {
+        let controller: AVPictureInPictureController
+        let observation: NSKeyValueObservation?
+    }
+    private var retiredControllers: [RetiredPiPController] = []
+    /// 退休池兜底释放计时（2.3.0 闪退修复）：每次有旧控制器进池就重约 15 秒——
+    /// 新控制器评估迟迟无进展时池子不无限滞留；计时按最新一次进池起算，单只
+    /// 控制器滞留不超过 15 秒（6 次闪退的延迟上限是 10.5 秒，留有余量）
+    private var retireReleaseWork: DispatchWorkItem?
     private var startWatchdog: DispatchWorkItem?
     private var lastStartManual = false
     /// 场景未激活挂起的启动请求（2.2.10，与系统内核
@@ -384,15 +398,32 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
                === source.layer {
             // 同层不等于不用重建（修复轮 20）：控制器建成
             // 时层还没有格式描述的话，possible 可能永不
-            // 翻真——格式描述后来出现、或尺寸变了（中途
-            // 换分辨率），都要按现有层重建一只新控制器
+            // 翻真——格式描述后来出现时要按现有层重建一只新控制器
             if builtFormatToken != formatToken, !isActive {
-                DiaryStore.shared.add(
-                    "软件内核小窗：绑定层格式描述变化"
-                        + "（建时 \(builtFormatToken ?? "无")"
-                        + " → 现 \(formatToken ?? "无")），重建控制器"
-                )
-                buildController(source: source)
+                if builtFormatToken == nil {
+                    // 控制器建在层尚无格式描述时（修复轮 20）：
+                    // possible 可能终生不翻真，按新格式重建——旧控制器
+                    // 先进退休池，等新控制器评估完成再释放（2.3.0 闪退修复）
+                    DiaryStore.shared.add(
+                        "软件内核小窗：绑定层格式描述变化"
+                            + "（建时无 → 现 \(formatToken ?? "无")），"
+                            + "重建控制器（旧控制器进退休池）"
+                    )
+                    buildController(source: source)
+                } else {
+                    // 层已有格式描述、只是尺寸变了（2.2.22 第 2/4 集闪退
+                    // 的组合）：复用旧控制器，不拆不建——AVKit 会随新格式帧
+                    // 自行重估 possible；立即拆旧控制器正是闪退根因
+                    // （H1/H2）。跨集格式变化另有旁路兜底（新格式帧到时旧层
+                    // 直接丢弃重建），正常不到这里
+                    DiaryStore.shared.add(
+                        "软件内核小窗：绑定层格式描述变化"
+                            + "（建时 \(builtFormatToken ?? "无")"
+                            + " → 现 \(formatToken ?? "无")），"
+                            + "复用旧控制器不重建（2.3.0 闪退修复）"
+                    )
+                    builtFormatToken = formatToken
+                }
             }
             return
         }
@@ -501,6 +532,10 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         source: (layer: AVSampleBufferDisplayLayer, player: KSMEPlayer,
                  tap: SoftwarePiPFrameTap)
     ) {
+        // 拆建入口主线程断言（2.3.0 闪退修复）：拆建只许主线程——
+        // 调用方全是主线程上下文（入窗回调/@MainActor 内核回调/
+        // SwiftUI 更新/start），断言是防后人从非主线程调进来
+        dispatchPrecondition(condition: .onQueue(.main))
         teardownController()
         builtFormatToken = source.tap.formatToken
         formatWaitLogged = false
@@ -521,6 +556,11 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         ) { [weak self, weak layer = source.layer] controller, _ in
             DispatchQueue.main.async {
                 guard let self else { return }
+                // 退休控制器的观察回调（2.3.0 闪退修复 H2）：
+                // 旧控制器仍在退休池里时，它的 possible 变化不再写桥状态——
+                // 桥只认当前控制器；旧观察的回调到这里即丢弃，不碰
+                // isPossible、不触发待启动补启
+                guard controller === self.controller else { return }
                 let value = controller.isPictureInPicturePossible
                 guard value != self.isPossible else { return }
                 self.isPossible = value
@@ -529,6 +569,10 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
                         + "（层 \(layer.map { "\(ObjectIdentifier($0))" } ?? "无")"
                         + " 图层状态 \(layer?.status.rawValue ?? -1)）"
                 )
+                // 新控制器 possible 评估有进展（2.3.0 闪退修复）：
+                // 系统已开始评估新控制器，旧控制器的评估当已结束——
+                // 退休池此刻释放（另有 15 秒兜底计时）
+                self.releaseRetiredControllers(reason: "新控制器 possible 评估已变化")
                 // 控制器重建后登记的待启动（修复轮 17）：
                 // possible 翻真即补启，只消费一次
                 if value { self.startPendingIfNeeded() }
@@ -570,6 +614,8 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     }
 
     private func teardownController() {
+        // 拆建入口主线程断言（2.3.0 闪退修复，与 buildController 同口径）
+        dispatchPrecondition(condition: .onQueue(.main))
         startWatchdog?.cancel()
         startWatchdog = nil
         // isActive 同步复位（2.3.0，症状 1 H2）：控制器
@@ -587,10 +633,59 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         clearSceneDeferredStart()
         sceneRetryInFlight = false
         cancelAlignmentSnapshots()
-        possibleObservation = nil
-        controller?.delegate = nil
+        // 旧控制器进退休池、不立即释放（2.3.0 闪退修复 H1/H2）：
+        // 系统对旧控制器的 possible 评估回调可能仍在途，立即释放会让
+        // 回调落到已释放的控制器上（6 次闪退全是这个组合）。
+        // 旧 KVO 观察一并进池、不立即失效——失效与在途通知交错时同样
+        // 会访问已释放的观察对象；其回调凭控制器身份识别后丢弃（见
+        // buildController 的 KVO 回调守门）。释放时机：新控制器
+        // possible 评估有进展（KVO 翻值）或 15 秒兜底到时
+        if let oldController = controller {
+            retiredControllers.append(
+                RetiredPiPController(
+                    controller: oldController,
+                    observation: possibleObservation
+                )
+            )
+            scheduleRetiredControllersRelease()
+        }
         controller = nil
+        // 观察槽只摘引用、不失效——旧观察对象已在退休池里续命，
+        // 置空只是把槽让给新控制器；失效发生在释放退休池时
+        possibleObservation = nil
         builtFormatToken = nil
+    }
+
+    /// 退休池兜底释放计时（2.3.0 闪退修复）：每次有旧控制器进池就重约 15 秒——
+    /// 新控制器评估迟迟无进展时池子不无限滞留；计时按最新一次进池起算，单只
+    /// 控制器滞留不超过 15 秒（6 次闪退的延迟上限是 10.5 秒，留有余量）
+    private func scheduleRetiredControllersRelease() {
+        retireReleaseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.releaseRetiredControllers(reason: "15 秒兜底到时")
+        }
+        retireReleaseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
+    }
+
+    /// 释放退休池里的旧控制器（2.3.0 闪退修复）：新控制器 possible 评估有进展、
+    /// 15 秒兜底到时调用。释放时才置 delegate=nil、失效 KVO 观察——此刻系统
+    /// 对旧控制器的评估早已结束，回调不会再落到已释放对象上。
+    /// 注意：isActive 不在这里复位——退休的控制器重建时从未 active（重建守门
+    /// !isActive），桥旗只属于当前控制器；isActive 复位仍只在 teardownController 里
+    private func releaseRetiredControllers(reason: String) {
+        guard !retiredControllers.isEmpty else { return }
+        retireReleaseWork?.cancel()
+        retireReleaseWork = nil
+        let count = retiredControllers.count
+        for retired in retiredControllers {
+            retired.controller.delegate = nil
+        }
+        // 观察随池子清空一并失效（NSKeyValueObservation 析构即失效）
+        retiredControllers.removeAll()
+        DiaryStore.shared.add(
+            "软件内核小窗：已释放 \(count) 只退休控制器（\(reason)）"
+        )
     }
 
     /// 把自动启动标志以本 App 设置为准刷到当前控制器
@@ -924,12 +1019,16 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     func pictureInPictureControllerWillStartPictureInPicture(
         _ controller: AVPictureInPictureController
     ) {
+        // 退休控制器的回调（2.3.0 闪退修复）：旧控制器仍在退休池里时，
+        // 它的 delegate 回调不再写桥状态——桥只认当前控制器
+        guard controller === self.controller else { return }
         DiaryStore.shared.add("软件内核小窗即将开始")
     }
 
     func pictureInPictureControllerDidStartPictureInPicture(
         _ controller: AVPictureInPictureController
     ) {
+        guard controller === self.controller else { return }
         startWatchdog?.cancel()
         cancelAlignmentSnapshots()
         // 场景挂起补启已达成或已无意义，一并作废（2.2.10）
@@ -950,6 +1049,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     func pictureInPictureControllerWillStopPictureInPicture(
         _ controller: AVPictureInPictureController
     ) {
+        // 退休控制器的回调（2.3.0 闪退修复）：同 willStart 守门——
+        // 旧控制器的 willStop 绝不能置恢复沉降窗口
+        guard controller === self.controller else { return }
         // 恢复沉降（修复轮 35）：接下来 0.6 秒是界面恢
         // 复的抖动期，refreshController 只更新代理引
         // 用、不重建控制器（见 restoreSettleUntil）
@@ -960,6 +1062,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     func pictureInPictureControllerDidStopPictureInPicture(
         _ controller: AVPictureInPictureController
     ) {
+        // 退休控制器的回调（2.3.0 闪退修复）：同 willStart 守门——
+        // 旧控制器的 didStop 绝不能清新控制器的 isActive
+        guard controller === self.controller else { return }
         startWatchdog?.cancel()
         cancelAlignmentSnapshots()
         isActive = false
@@ -972,6 +1077,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         _ controller: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
     ) {
+        // 退休控制器的回调（2.3.0 闪退修复）：同 willStart 守门——
+        // 旧控制器的失败绝不能给新会话弹 toast
+        guard controller === self.controller else { return }
         startWatchdog?.cancel()
         cancelAlignmentSnapshots()
         // 系统拒绝的原话（修复轮 23）：domain/code/
@@ -1035,6 +1143,13 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         // 播放页仍在时恢复走既有的 scenePhase/小窗落定
         // 触发点（已补 .failed 分支与延迟复查重试），这
         // 里不另起恢复、不抢跑
+        // 退休控制器的回调（2.3.0 闪退修复）：旧控制器
+        // 的恢复请求不置标记、不恢复界面——completionHandler
+        // 仍须调用（回 false），否则系统侧恢复流程悬住
+        guard controller === self.controller else {
+            completionHandler(false)
+            return
+        }
         restoreRequested = true
         DiaryStore.shared.add(
             "软件内核小窗请求恢复界面（点小窗窗口回 App）")
@@ -1088,7 +1203,10 @@ final class SoftwarePiPFrameTap {
     private(set) var enqueuedCount = 0
     private(set) var droppedCount = 0
 
-    private let hostView = SoftwarePiPSampleView()
+    /// 承载自有层的宿主视图（2.3.0 闪退兜底：var——
+    /// 新格式帧到时旧层直接丢弃、按新格式建一只新层，
+    /// 宿主视图随之换新；旧版是 let，层身份终生不变）
+    private var hostView = SoftwarePiPSampleView()
     private var linkProxy: SoftwarePiPTapLinkProxy?
     private var displayLink: CADisplayLink?
     private var started = false
@@ -1186,6 +1304,37 @@ final class SoftwarePiPFrameTap {
         lastFramePointer = nil
         sampleLayer.flush()
         DiaryStore.shared.add("软件内核小窗自有层时间线重置（换集）")
+    }
+
+    /// 自有层丢弃重建（2.3.0 闪退兜底，见 enqueueFrame）：
+    /// 新格式帧到时旧层直接丢弃、按新格式建一只新层。旧宿主视图
+    /// 随即脱挂；新宿主视图下一拍 tick 重新挂进渲染视图（insertedHostView
+    /// 已清）；新层沿用同一时间基与 videoGravity；格式状态全清，
+    /// 下一帧按新层首帧重建格式描述。桥按层身份变化重建控制器，
+    /// 不再走「同层格式变化 → 重建」那条闪退路径。旧层对象本身由桥
+    /// 的当前控制器（内容源）继续持有，直至控制器进退休池释放
+    private func rebuildSampleLayer(
+        previousFormatToken: String?, newFormatToken: String
+    ) {
+        hostView.removeFromSuperview()
+        let newHostView = SoftwarePiPSampleView()
+        hostView = newHostView
+        insertedHostView = nil
+        newHostView.sampleLayer.controlTimebase = timebase
+        newHostView.sampleLayer.videoGravity = .resizeAspect
+        formatDescription = nil
+        formatKey = ""
+        formatToken = nil
+        pixelFormatCode = ""
+        timelineBroken = true
+        anchored = false
+        lastPTS = -1
+        lastFramePointer = nil
+        DiaryStore.shared.add(
+            "软件内核小窗自有层已丢弃重建（层建成格式 "
+                + "\(previousFormatToken ?? "无") → 新帧格式 "
+                + "\(newFormatToken)，旧层丢弃、按新格式建新层）"
+        )
     }
 
     /// 时间基当前时刻（修复轮 23 对齐快照取证）：
@@ -1552,6 +1701,18 @@ final class SoftwarePiPFrameTap {
             pixelBuffer)
         let key = "\(width)x\(height)/\(pixelFormat)"
         if key != formatKey {
+            if formatDescription != nil {
+                // 新一集的帧尺寸与层建成时的格式不同（2.3.0 闪退兜底）：
+                // 丢弃旧自有层、按新格式建一只新层——而不是复用旧层 +
+                // 让桥重建控制器（复用旧层中途换格式 + 控制器重建正是
+                // 2.2.22 第 2/4 集闪退的组合）。旧层随宿主视图一并移除；
+                // 新层挂同一宿主、沿用同一时间基；桥见层身份变了才重建
+                // 控制器（新层首帧即带格式描述，重建后不再触发格式变化）
+                rebuildSampleLayer(
+                    previousFormatToken: formatToken,
+                    newFormatToken: "\(width)x\(height)"
+                )
+            }
             var created: CMVideoFormatDescription?
             let status =
                 CMVideoFormatDescriptionCreateForImageBuffer(
