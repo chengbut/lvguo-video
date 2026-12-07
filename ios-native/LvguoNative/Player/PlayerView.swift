@@ -3859,7 +3859,10 @@ struct PlayerPage: View {
                 .fill(.white.opacity(0.25))
                 .frame(width: 1, height: 24)
                 .padding(.horizontal, 4)
-            if activeRequest.variants.count > 1 {
+            // 清晰度常显（2.3.5）：单变体也显示当前画
+            // 质；旧版 variants.count > 1 才显示，多数
+            // 单变体视频控制栏上根本看不到画质调节
+            if !activeRequest.variants.isEmpty {
                 Menu {
                     // 同画质多线路（优化轮 ⑳）：与设置
                     // 面板共用展示项——线路标注 + 本体
@@ -3881,6 +3884,12 @@ struct PlayerPage: View {
                                 Text(option.title)
                             }
                         }
+                    }
+                    // 单变体注明仅此一档（2.3.5）
+                    if qualityDisplayOptions(for: activeRequest).count == 1 {
+                        Text("仅此一档")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
                 } label: {
                     Text(qualityLabel)
@@ -4224,7 +4233,10 @@ struct PlaybackSettingsSheet: View {
                         }
                     }
                 }
-                if qualityOptions.count > 1 {
+                // 清晰度常显（2.3.5）：单变体也显示当前画
+                // 质；旧版 qualityOptions.count > 1 才显
+                // 示，多数单变体视频面板里没有清晰度区
+                if !qualityOptions.isEmpty {
                     Section("清晰度") {
                         chipGrid {
                             ForEach(qualityOptions) { option in
@@ -4235,6 +4247,12 @@ struct PlaybackSettingsSheet: View {
                                     onQuality(option.variant)
                                 }
                             }
+                        }
+                        // 单变体注明仅此一档（2.3.5）
+                        if qualityOptions.count == 1 {
+                            Text("仅此一档")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }

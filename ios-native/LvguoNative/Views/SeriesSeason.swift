@@ -92,6 +92,28 @@ struct SeriesSeason {
         return nil
     }
 
+    /// 裸季标记取季号（选季约定，2.3.5）：remark 这类
+    /// 只有标记本身的文本（「第1季」「S1」「Season 3」）
+    /// 没有系列名，parse 因 base 为空返回 nil；这里只
+    /// 取季号，供 seasons() 的 remark/title 用。三种
+    /// 写法都认，都没有返回 nil
+    static func seasonNumber(from text: String) -> Int? {
+        if let span = chineseMarkerSpan(text) { return span.season }
+        if let span = sMarkerSpan(text) { return span.season }
+        if let range = text.range(
+            of: #"(?i)season\s*(\d{1,3})"#,
+            options: .regularExpression
+        ) {
+            let numberText = text[range].lowercased()
+                .replacingOccurrences(of: "season", with: "")
+                .trimmingCharacters(in: .whitespaces)
+            if let season = Int(numberText), season >= 1 {
+                return season
+            }
+        }
+        return nil
+    }
+
     /// 中文季标记的落点（修复轮 34）：逐个候选「第」扫
     /// 描，每个只看其后 5 字内的「季/部」，数字段先去
     /// 空格再解析（阿拉伯/中文数字都认），第一个解析

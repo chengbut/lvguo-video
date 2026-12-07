@@ -320,6 +320,82 @@ struct DramaDetailView: View {
         Task { await loadDetail() }
     }
 
+    /// seasons() 结果建菜单（选季约定，2.3.5）：每项用扁
+    /// 平字段直建条目（完整 drama 为底，扁平 id/sourceId/
+    /// title/cover/totalEpisode 覆盖），季号/标签从
+    /// remark/title 解析；同季多条时首条赢、与当前条目
+    /// 同 id 的那条可替换；当前季不在列表里时补当前条
+    /// 目兜底。返回按季号排好的全部可用季（调用方数够
+    /// 两季才显示）
+    private func buildSeasons(
+        from items: [[String: Any]]
+    ) -> [(season: Int, label: String, entry: DramaItem)] {
+        var found: [Int: (season: Int, label: String, entry: DramaItem)] = [:]
+        for item in items {
+            guard let (season, label, entry) = seasonEntry(from: item)
+            else { continue }
+            if found[season] == nil || entry.id == activeItem.id {
+                found[season] = (season, label, entry)
+            }
+        }
+        // 当前季兜底：模块列表没含当前季时补当前条目，
+        // 菜单里当前季才能对号高亮
+        if let parsed = SeriesSeason.parse(activeItem.title),
+           found[parsed.season] == nil {
+            found[parsed.season] = (
+                parsed.season, parsed.label, activeItem
+            )
+        }
+        return found.values.sorted { $0.season < $1.season }
+    }
+
+    /// 单条 seasons() 结果 → 菜单项：季号/标签从 remark/
+    /// title 解析（remark 只有标记本身时用 seasonNumber），
+    /// 条目用扁平字段覆盖完整 drama；id 与 sourceId 都拿
+    /// 不到时丢弃（切季要靠 sourceId 拉详情）
+    private func seasonEntry(
+        from item: [String: Any]
+    ) -> (season: Int, label: String, entry: DramaItem)? {
+        let title = JSON.dictString(item["title"])
+        let remark = JSON.dictString(item["remark"])
+        let season: Int
+        let label: String
+        if let parsed = SeriesSeason.parse(title) {
+            season = parsed.season
+            label = parsed.label
+        } else if let number = SeriesSeason.seasonNumber(from: remark) {
+            season = number
+            label = "第 \(number) 季"
+        } else if let number = SeriesSeason.seasonNumber(from: title) {
+            season = number
+            label = "第 \(number) 季"
+        } else {
+            return nil
+        }
+        var merged = (item["drama"] as? [String: Any]) ?? [:]
+        for key in ["id", "dramaId", "sourceId", "title", "cover", "totalEpisode"] {
+            if let value = item[key], !(value is NSNull) {
+                merged[key] = value
+            }
+        }
+        var entry = DramaItem.parse(merged, fallbackSource: provider.manifest.id)
+        // dramaId 是「模块id:源内id」复合键：sourceId 为空
+        // 时从它拆源内 id；id 为空时直接用 dramaId
+        let dramaId = JSON.dictString(item["dramaId"])
+        if entry.sourceId.isEmpty, !dramaId.isEmpty {
+            if let cut = dramaId.lastIndex(of: ":") {
+                let tail = String(dramaId[dramaId.index(after: cut)...])
+                if !tail.isEmpty { entry.sourceId = tail }
+            }
+        }
+        if entry.id.isEmpty, !dramaId.isEmpty { entry.id = dramaId }
+        guard !entry.sourceId.isEmpty else { return nil }
+        if entry.id.isEmpty {
+            entry.id = "\(entry.source):\(entry.sourceId)"
+        }
+        return (season, label, entry)
+    }
+
     /// 同系列各季查找（修复轮 30；轮 31 改多路）：当
     /// 前标题能解析出季标记才查。命中判定 = 系列名
     /// 一致，或系列头一致（各季副标题常不同，只靠全
@@ -330,6 +406,32 @@ struct DramaDetailView: View {
     /// 果（含扫描数与命中数）记日记，下次不出选季行
     /// 时凭日记就能定位卡在哪一环
     private func lookupSeasons() async {
+        // 选季约定（2.3.5）：优先调模块 seasons()，扁
+        // 平字段直建菜单；不可用/报错/返回空时回退下
+        // 述标题搜索。空数组本身不是错误（短剧多数无
+        // 系列剧），回退后仍不足两季才不显示选季行
+        if provider.manifest.capabilities.contains("seasons") {
+            let fetched = await provider.fetchSeasons(
+                sourceId: activeItem.sourceId
+            )
+            if let items = fetched {
+                let built = buildSeasons(from: items)
+                if built.count >= 2 {
+                    seasons = built
+                    DiaryStore.shared.add(
+                        "选季：模块 seasons() 取回 \(items.count) 项，建菜单 \(built.count) 季"
+                    )
+                    return
+                }
+                DiaryStore.shared.add(
+                    "选季：模块 seasons() 取回 \(items.count) 项、可用 \(built.count) 季，回退标题搜索"
+                )
+            } else {
+                DiaryStore.shared.add(
+                    "选季：模块 seasons() 调用失败，回退标题搜索"
+                )
+            }
+        }
         // 开头留痕（修复轮 32）：2.1.1 真机「选季还是
         // 没有」且日记里找不到查找行——旧版只在查完
         // 才记一条，解析不过/没跑到就无痕；现一进门

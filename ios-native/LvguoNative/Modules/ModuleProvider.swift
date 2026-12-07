@@ -74,6 +74,37 @@ struct ModuleProvider {
         return (drama, chapters)
     }
 
+    /// seasons(sourceId) → 季列表（选季约定，2.3.5）：
+    /// 每项保留完整 drama 并补扁平字段 id/dramaId/
+    /// sourceId/title/cover/remark/totalEpisode。返回
+    /// nil = 模块未声明能力、调用失败或形状不对（调
+    /// 用方回退标题搜索）；返回空数组 = 模块说无季
+    /// （调用方同样回退，空数组本身不是错误）。信封
+    /// {ok,data}、data.items 或直接数组都认
+    func fetchSeasons(sourceId: String) async -> [[String: Any]]? {
+        guard manifest.capabilities.contains("seasons") else { return nil }
+        let raw: Any?
+        do {
+            raw = try await pool.call("seasons", arguments: [sourceId])
+        } catch {
+            return nil
+        }
+        guard let raw else { return [] }
+        var payload: Any = raw
+        if let dict = raw as? [String: Any] {
+            if let ok = dict["ok"] as? Bool, !ok { return nil }
+            payload = dict["data"] ?? dict
+        }
+        if let dataDict = payload as? [String: Any],
+           let items = dataDict["items"] as? [Any] {
+            return items.compactMap { $0 as? [String: Any] }
+        }
+        if let list = payload as? [Any] {
+            return list.compactMap { $0 as? [String: Any] }
+        }
+        return nil
+    }
+
     /// 播放/弹幕共用的 task 结构（Go Task）：
     /// dramaId / dramaTitle / chapter / index / total
     static func mediaTask(

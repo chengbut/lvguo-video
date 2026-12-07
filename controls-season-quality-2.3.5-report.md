@@ -12,6 +12,15 @@
 - 验证：本机无 Swift 工具链，Python 模拟 19 个标题全过（修仙五百年 S1/S2 互认、全球死考第七季、Season 3、第X季/第X部不回归；US1/S123/S0/裸数字/无标记全拒）。`ScrapeLibrary.swift:1314/1319` 也调 searchQuery/headQuery 做刮削换词重试，S 标题同向受益。
 - 注意：S1E2 的 E2 留在系列名里，searchQuery 会带出「某某剧 E2」，全标题原样那路查询可兜底；若真机发现 E2 干扰搜索，再议是否连 E\d+ 一起剥。
 
+## 1b. 选季直通模块 seasons()（模块侧 ⑤ 回复后追加）
+
+约定见 `module-profile-spec.md` 末尾「选季约定」一节。模块提供 `seasons()`，每项保留完整 `drama` 并补扁平字段 id/dramaId/sourceId/title/cover/remark/totalEpisode。
+
+- `Modules/ModuleProvider.swift`：新增 `fetchSeasons(sourceId:)`，调 `pool.call("seasons", [sourceId])`；先认模块 manifest 是否声明 `seasons` 能力，未声明返回 nil；信封 `{ok,data}`、`data.items` 或直接数组都认；`ok:false`/形状不对返回 nil；返回 null 视为空数组。空数组本身不是错误。
+- `Views/SeriesSeason.swift`：新增 `seasonNumber(from:)`，只取季号（remark 这类只有标记本身的文本，`parse` 因 base 为空返回 nil；中文标记、S 标记、Season N 三种都认）。
+- `Views/DramaDetailView.swift`（`lookupSeasons`）：先调 `seasons()`，扁平字段直建菜单（`buildSeasons`/`seasonEntry`：完整 drama 为底，扁平字段覆盖；季号/标签从 remark/title 解析；同季首条赢、与当前条目同 id 的可替换；当前季不在列表里时补当前条目兜底）；≥2 季即显示并 return。不可用/报错/返回空/可用不足两季时回退标题搜索（S1/S2 已认），回退后仍不足两季才不显示选季行。日记分三种：取回 N 项建菜单 N 季 / 取回 N 项可用 M 季回退 / 调用失败回退；空数组不记错误日记。
+- 注意：模块只实现 `seasons()` 但不在 manifest capabilities 里声明时，宿主不会调它——模块须声明 `seasons` 能力。
+
 ## 2. 画质差（宿主侧无问题，模块侧缺地址）
 
 核查结论：宿主侧没问题，未改任何文件。
@@ -36,21 +45,32 @@
 
 边界（需真机验收）：EQ 中途拖动（已开流硬解流上从 0 拖到非零）要到下次开流才生效，未中途重开流（有意取舍）；图片字幕（PGS/DVDSub）解码能否自行启动未经核实，文本字幕是已核实路径。
 
+## 4. 画质胶囊常显（用户追加，并入 2.3.5）
+
+背景：清晰度菜单/胶囊只在变体数 > 1 时才显示；多数视频只有一个变体（模块不给 1080P 地址），控制栏上根本看不到画质调节，用户以为没有。
+
+- `Player/PlayerView.swift` 两处门控同改：横屏工具栏清晰度 Menu（`activeRequest.variants.count > 1` → `!activeRequest.variants.isEmpty`）、设置面板「清晰度」Section（`qualityOptions.count > 1` → `!qualityOptions.isEmpty`）。单变体时显示当前画质（`qualityLabel` 已有单变体口径），点开菜单只列当前这一档并加一行「仅此一档」；多变体行为不变。未改选流逻辑，未动 `qualityDisplayOptions` 分组规则。无变体时仍不显示（空菜单无意义）。
+
 ## 检查
 
-- 协调员复核：选季 parse/sMarkerSpan 全文读过（失败分支正确推进 searchFrom，无死循环）；控件新增标识逐个 grep 到定义；`pipPossibleNow`、`contentMode(for:)` 全仓零残留引用；损坏签名扫描干净（`guard!`、`)??`、`,!` 零命中；`[a-z0-9]!` 仅旧有 `video!`/`url!`/`as!` 各处，非本次新增）；六文件括号平衡。
-- 各工人按 swift_pre_push_check 做静态扫；本机无 Xcode/swift、无真机，第一道真编译是 CI，需真机验收：选季行出现与切换、EQ 拖动即时变、字幕/音轨面板出现与切换、8 档比例逐档、锁屏 3 倍速显示。
+- 协调员复核：选季 parse/sMarkerSpan 全文读过（失败分支正确推进 searchFrom，无死循环）；控件新增标识逐个 grep 到定义；`pipPossibleNow`、`contentMode(for:)` 全仓零残留引用；损坏签名扫描干净（`guard!`、`)??`、`,!` 零命中；`[a-z0-9]!` 仅旧有 `video!`/`url!`/`as!` 各处，非本次新增）；七文件括号平衡。
+- 选季直通第二遍复核：`lookupSeasons` 前置分支、`buildSeasons`/`seasonEntry`、`fetchSeasons`、`seasonNumber` 全文读过；新标识 `seasonNumber`/`fetchSeasons`/`buildSeasons`/`seasonEntry` 各仅 1 处定义、引用均有定义；旧门控 `variants.count > 1` / `qualityOptions.count > 1` 全仓仅剩注释提及。
+- 各工人按 swift_pre_push_check 做静态扫；本机无 Xcode/swift、无真机，第一道真编译是 CI，需真机验收：选季行出现与切换（模块 seasons() 与搜索回退两路）、EQ 拖动即时变、字幕/音轨面板出现与切换、8 档比例逐档、锁屏 3 倍速显示、单变体画质常显与「仅此一档」。
 
-## CI 记录
-
-- 第一推 commit `f85060d4`，run 47854775585：job 排队 15 分钟未获 macos-26 runner、零步骤即被取消（conclusion: cancelled），未编译，非代码问题；工作流 `concurrency.cancel-in-progress: false`，无新推送顶掉它；GitHub MCP 无 rerun 工具。补推重触发（SeriesSeason.swift 仅加注释行，无行为改动）。
-- 补推 commit 待填，run 待填。
+## 改动文件
 
 - `ios-native/LvguoNative/Views/SeriesSeason.swift`
 - `ios-native/LvguoNative/Views/DramaDetailView.swift`
+- `ios-native/LvguoNative/Modules/ModuleProvider.swift`
 - `ios-native/LvguoNative/Player/PlayerView.swift`
 - `ios-native/LvguoNative/Player/SoftwarePlayerView.swift`
 - `ios-native/LvguoNative/Player/PlaybackEngine.swift`
 - `ios-native/LvguoNative/Player/PlaybackActivityManager.swift`
 - `ios-native/LvguoNative.xcodeproj/project.pbxproj`（2.3.5/build 63）
 - 本报告
+
+## CI 记录
+
+- 第一推 commit `f85060d4`，run 47854775585：job 排队 15 分钟未获 macos-26 runner、零步骤即被取消（conclusion: cancelled），未编译，非代码问题；工作流 `concurrency.cancel-in-progress: false`，无新推送顶掉它；GitHub MCP 无 rerun 工具。补推重触发（SeriesSeason.swift 仅加注释行，无行为改动）。
+- 补推 commit `d37d49c9`（重触发，SeriesSeason.swift 注释行 + 报告 CI 记录），其 run 状态在选季直通与胶囊追加期间未及复核；本次推送（选季直通 + 胶囊常显）为最新 commit，以最新 run 为准。
+- 本次推送 commit 待填，run 待填。
