@@ -38,6 +38,12 @@ struct PlaybackLiveActivity: Widget {
                 .frame(width: 64)
             }
             .padding(16)
+            // 点横幅回播放（2.3.0，症状 6）：widgetURL
+            // 是 View 修饰符，挂在横幅根视图上；点横幅
+            // 走 lvguo://now-playing，App 内播放页
+            // onOpenURL 接住、回到播放页并补续播
+            // （scheme 在主 App Info.plist 注册）
+            .widgetURL(URL(string: "lvguo://now-playing"))
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
@@ -72,12 +78,10 @@ struct PlaybackLiveActivity: Widget {
                 Image(systemName: context.state.isPlaying
                     ? "play.circle.fill" : "pause.circle.fill")
             }
+            // 点岛回播放（2.3.0，症状 6）：同上，挂在
+            // 灵动岛根视图上。此前岛是纯展示、点岛只把
+            // App 带到前台。
+            .widgetURL(URL(string: "lvguo://now-playing"))
         }
-        // 点岛/锁屏横幅回播放（2.3.0，症状 6）：此前岛
-        // 是纯展示，无 widgetURL、点岛只把 App 带到前
-        // 台。现点岛/点横幅走 lvguo://now-playing，App
-        // 内播放页 onOpenURL 接住、回到播放页并补续播
-        // （scheme 在主 App Info.plist 注册）
-        .widgetURL(URL(string: "lvguo://now-playing"))
     }
 }
