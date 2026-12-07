@@ -116,6 +116,22 @@ struct SeriesSeason {
         return nil
     }
 
+    /// 无标记标题是否就是系列本身（即第一季，2.3.6）：
+    /// 归一化后的标题与系列名一致才认。第一季常只写
+    /// 剧名不标「第一季」，第二季起才标「第二季/S2」；
+    /// 只靠标题一致认亲，不猜裸数字，避免误合不相干
+    /// 的剧。系列名（base）本身已是归一化形式。
+    static func isFirstSeasonTitle(_ title: String, base: String) -> Bool {
+        let normalized = normalizeBase(title)
+        return !normalized.isEmpty && normalized == base
+    }
+
+    /// 无标记的第一季（2.3.6）：剧名本身就是系列名，
+    /// 季号固定 1。供选季查找在当前条目无标记时用。
+    static func firstSeason(base: String) -> SeriesSeason {
+        SeriesSeason(base: base, season: 1, label: "第 1 季")
+    }
+
     /// 中文季标记的落点（修复轮 34）：逐个候选「第」扫
     /// 描，每个只看其后 5 字内的「季/部」，数字段先去
     /// 空格再解析（阿拉伯/中文数字都认），第一个解析
@@ -237,6 +253,20 @@ struct SeriesSeason {
         guard let cut = base.firstIndex(where: { separators.contains($0) })
         else { return nil }
         let head = String(base[base.startIndex..<cut])
+            .trimmingCharacters(in: .whitespaces)
+        return head.isEmpty ? nil : head
+    }
+
+    /// 系列头（2.3.6）：查询词里第一个强分隔符之前的
+    /// 部分。无标记标题走 searchQuery 拿不到查询词，
+    /// 用这版直接从查询词里切头，供选季查找兜底。
+    static func headPart(of query: String) -> String? {
+        let separators: Set<Character> = [
+            "：", ":", "·", "-", "—", "_", "、", "•", "/",
+        ]
+        guard let cut = query.firstIndex(where: { separators.contains($0) })
+        else { return nil }
+        let head = String(query[query.startIndex..<cut])
             .trimmingCharacters(in: .whitespaces)
         return head.isEmpty ? nil : head
     }

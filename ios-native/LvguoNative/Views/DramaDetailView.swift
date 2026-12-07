@@ -58,6 +58,17 @@ struct DramaDetailView: View {
     /// 本页当前条目（切季后为所选季的条目）
     private var activeItem: DramaItem { currentItem ?? item }
 
+    /// 本系列的归一化系列名（选季第一季兜底，2.3.6）：
+    /// 当前条目有季标记时用解析出的 base；无标记时
+    /// 当前标题本身就是系列名。空则无兜底。
+    private var seriesBase: String? {
+        if let parsed = SeriesSeason.parse(activeItem.title) {
+            return parsed.base
+        }
+        let base = SeriesSeason.normalizeBase(activeItem.title)
+        return base.isEmpty ? nil : base
+    }
+
     /// 头部展示的剧目：detail() 的结果优先，但封面/标题/总集数/
     /// 简介在 detail 里为空时回落到列表页传进来的 item——
     /// Flutter 版头部一直用传入的剧目、只从 detail 取选集；
@@ -340,11 +351,16 @@ struct DramaDetailView: View {
         }
         // 当前季兜底：模块列表没含当前季时补当前条目，
         // 菜单里当前季才能对号高亮
-        if let parsed = SeriesSeason.parse(activeItem.title),
-           found[parsed.season] == nil {
-            found[parsed.season] = (
-                parsed.season, parsed.label, activeItem
-            )
+        if let parsed = SeriesSeason.parse(activeItem.title) {
+            if found[parsed.season] == nil {
+                found[parsed.season] = (
+                    parsed.season, parsed.label, activeItem
+                )
+            }
+        } else if seriesBase != nil, found[1] == nil {
+            // 当前条目无季标记：剧名即系列名，它本身
+            // 就是第一季（2.3.6），补进菜单
+            found[1] = (1, "第 1 季", activeItem)
         }
         return found.values.sorted { $0.season < $1.season }
     }
@@ -369,6 +385,12 @@ struct DramaDetailView: View {
         } else if let number = SeriesSeason.seasonNumber(from: title) {
             season = number
             label = "第 \(number) 季"
+        } else if let base = seriesBase,
+                  SeriesSeason.isFirstSeasonTitle(title, base: base) {
+            // 无标记但剧名就是系列名：这就是第一季
+            // （第一季常只写剧名，第二季起才标号）
+            season = 1
+            label = "第 1 季"
         } else {
             return nil
         }
@@ -432,23 +454,43 @@ struct DramaDetailView: View {
                 )
             }
         }
-        // 开头留痕（修复轮 32）：2.1.1 真机「选季还是
-        // 没有」且日记里找不到查找行——旧版只在查完
-        // 才记一条，解析不过/没跑到就无痕；现一进门
-        // 先记解析结果，跑没跑、卡哪一环都有据
-        let parsedOpt = SeriesSeason.parse(activeItem.title)
-        DiaryStore.shared.add(
-            "选季查找开始：《\(activeItem.title)》"
-                + (parsedOpt.map { "解析为第 \($0.season) 季" }
-                    ?? "标题无季标记，不查")
-        )
-        guard let parsed = parsedOpt else { return }
-        // 解析成功但查询词为空（标题只剩标记本身，如
-        // 只有「S1」）时也留痕，别静默 return（修复轮 35）
-        guard let baseQuery = SeriesSeason.searchQuery(for: activeItem.title)
-        else {
+        // 当前季（修复 2.3.6）：有标记按标记；无标记时
+        // 当前条目本身就是第一季（剧名即系列名），用
+        // 它当查询词找其他季——以前无标记直接 return，
+        // 查找根本不启动，第一季永不出现。
+        // 开头留痕（修复轮 32）：跑没跑、卡哪一环都有据
+        let parsed: SeriesSeason
+        let baseQuery: String
+        if let p = SeriesSeason.parse(activeItem.title) {
+            parsed = p
+            // 解析成功但查询词为空（标题只剩标记本身，
+            // 如只有「S1」）时也留痕，别静默 return
+            // （修复轮 35）
+            guard let q = SeriesSeason.searchQuery(for: activeItem.title)
+            else {
+                DiaryStore.shared.add(
+                    "选季查找：解析为第 \(p.season) 季但查询词为空，不查"
+                )
+                return
+            }
+            baseQuery = q
             DiaryStore.shared.add(
-                "选季查找：解析为第 \(parsed.season) 季但查询词为空，不查"
+                "选季查找开始：《\(activeItem.title)》解析为第 \(p.season) 季"
+            )
+        } else if let base = seriesBase {
+            parsed = SeriesSeason.firstSeason(base: base)
+            let q = activeItem.title.trimmingCharacters(in: .whitespaces)
+            guard !q.isEmpty else {
+                DiaryStore.shared.add("选季查找：标题为空，不查")
+                return
+            }
+            baseQuery = q
+            DiaryStore.shared.add(
+                "选季查找开始：《\(activeItem.title)》无季标记，按第一季查"
+            )
+        } else {
+            DiaryStore.shared.add(
+                "选季查找开始：《\(activeItem.title)》标题无季标记，不查"
             )
             return
         }
@@ -463,7 +505,8 @@ struct DramaDetailView: View {
         if fullTitle != baseQuery {
             queries.append((fullTitle, 2))
         }
-        if let head = SeriesSeason.headQuery(for: activeItem.title),
+        if let head = SeriesSeason.headQuery(for: activeItem.title)
+            ?? SeriesSeason.headPart(of: baseQuery),
            head != baseQuery {
             queries.append((head, 4))
         }
@@ -478,17 +521,35 @@ struct DramaDetailView: View {
                     )
                     scanned += result.items.count
                     for candidate in result.items {
-                        guard let hit = SeriesSeason.parse(candidate.title)
-                        else { continue }
-                        let sameSeries = hit.base == parsed.base
+                        // 季号/标签/系列名（修复 2.3.6）：有标记
+                        // 按标记；无标记但归一化标题与系列名
+                        // 一致时算第一季——以前 parse 不出就
+                        // continue，第一季永不出现。
+                        let hitSeason: Int
+                        let hitLabel: String
+                        let hitBase: String
+                        if let hit = SeriesSeason.parse(candidate.title) {
+                            hitSeason = hit.season
+                            hitLabel = hit.label
+                            hitBase = hit.base
+                        } else if SeriesSeason.isFirstSeasonTitle(
+                            candidate.title, base: parsed.base
+                        ) {
+                            hitSeason = 1
+                            hitLabel = "第 1 季"
+                            hitBase = parsed.base
+                        } else {
+                            continue
+                        }
+                        let sameSeries = hitBase == parsed.base
                             || SeriesSeason.sameHead(
                                 candidate.title, activeItem.title
                             )
                         guard sameSeries else { continue }
-                        if let existing = found[hit.season] {
+                        if let existing = found[hitSeason] {
                             if candidate.id == activeItem.id {
-                                found[hit.season] = (
-                                    hit.season, hit.label, candidate
+                                found[hitSeason] = (
+                                    hitSeason, hitLabel, candidate
                                 )
                             } else if existing.entry.id != activeItem.id,
                                       candidate.sourceId
@@ -496,8 +557,8 @@ struct DramaDetailView: View {
                                 continue
                             }
                         } else {
-                            found[hit.season] = (
-                                hit.season, hit.label, candidate
+                            found[hitSeason] = (
+                                hitSeason, hitLabel, candidate
                             )
                         }
                     }
