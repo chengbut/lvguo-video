@@ -45,6 +45,10 @@ struct PlaybackRequest {
     /// 流转，绝不进日记/失败页）：有值时加密流固定
     /// 走软件内核并经 FFmpeg decryption_key 传入
     var decryptionKeyHex: String = ""
+    /// 软解兜底标记（2.2.18）：链内解码停滞重建耗尽后改
+    /// FFmpeg 软解重开。withVariant 按值复制保留本标记，
+    /// 故恢复链换变体也不丢；makeOptions 据它关硬件解码
+    var forceSoftwareDecode = false
     /// 推荐流来源标记（修复轮 23）：馈流与播放页共用
     /// 同一套引擎/选项工厂，缓冲定参只按此标记分流
     /// （软件内核起播阈值/缓冲上限、系统内核前向缓冲
@@ -2108,6 +2112,12 @@ final class PlaybackEngine: ObservableObject {
     /// 往往已换成内核笼统错误（如 KSPlayer code
     /// 2），403 定性会丢（#54 实证）。链重置时清零
     private var chainSawHTTP403 = false
+    /// 链级软解兜底标记（2.2.18）：本链解码停滞重建已
+    /// 用满上限仍无首帧时置位，此后本链一切软件内核
+    /// 打开（重建、恢复重载、影子接管）都改 FFmpeg
+    /// 软解——同解码器同配置再试是 #63 证伪的路。
+    /// 链重置与播成功时清零
+    private var chainForceSoftwareDecode = false
     private var recovering = false
     /// 恢复/重试取址任务句柄（修复轮 14，H6）：旧版两个
     /// Task 不捕获代次、不可取消，醒来无条件 load 旧集
@@ -2621,6 +2631,7 @@ final class PlaybackEngine: ObservableObject {
             firstFrameTimeoutsThisChain = 0
             chainDecodeStallEvidence = nil
             chainSawHTTP403 = false
+            chainForceSoftwareDecode = false
             // 后台标记按本链发起方式落定（2.2.17）：
             // autoplay 为假 = 后台预热/影子装载起链
             chainIsBackground = !autoplay
@@ -4269,6 +4280,15 @@ final class PlaybackEngine: ObservableObject {
                 DiaryStore.shared.add("软件内核回环代理不可用，回退直链打开")
             }
         }
+        // 解码停滞软解兜底（2.2.18）：链内已决定改软解
+        // 后，本链后续一切软件内核打开都沿用软解——
+        // 影子接管会把 routed 换成影子请求、代理分支
+        // 会改 routed 的地址与头，故本句必须落在接管/
+        // 代理分支之后、softwareRequest 赋值之前；
+        // makeOptions 据 routed 的标记关硬件解码
+        if chainForceSoftwareDecode {
+            routed.forceSoftwareDecode = true
+        }
         softwareRequest = routed
         // 密钥使用只记存在性（修复轮 10 红线）：值经
         // makeOptions 进 FFmpeg 选项字典，不经过这里
@@ -4899,6 +4919,7 @@ final class PlaybackEngine: ObservableObject {
         formatFailureRetries = 0
         chainFormatFatal = false
         chainDecodeStallEvidence = nil
+        chainForceSoftwareDecode = false
         // 链起点随成功续命（2.2.6 线 5 修 2）：旧版
         // chainStartedAt 只在新播放重置，长播放中
         // 途出故障时链龄早已超过 75 秒、首个失败即
@@ -5120,6 +5141,17 @@ final class PlaybackEngine: ObservableObject {
             return
         }
         if isDecode {
+            // 软解兜底（2.2.18）：重建已达上限但软解还
+            // 没试过时，先改软解重开，不直接回恢复链；
+            // 链龄超 75 秒不兜（总时限即将收口，再开也
+            // 来不及出首帧），直接走下面原路
+            if !chainForceSoftwareDecode, chainActiveElapsed <= 75,
+               let current = currentRequest {
+                escalateToSoftwareDecode(
+                    reason: "解码停滞分类", current: current
+                )
+                return
+            }
             DiaryStore.shared.add(
                 "软件内核卡顿定性：解码停滞（\(evidence)），"
                     + "重建已达 2 次仍未恢复，回既有恢复链收口"
@@ -5147,6 +5179,40 @@ final class PlaybackEngine: ObservableObject {
                 + "（首帧超时 \(firstFrameTimeoutsThisChain) 次 · "
                 + "解码重建 \(decodeRebuildsThisChain)/2 次）"
         )
+    }
+
+    /// 解码停滞软解兜底（2.2.18，#63）：重建上限用满
+    /// 仍无首帧时调用。重建只换一个变量（全新 KSPlayer
+    /// 会话），同编码同解码器同配置——#63 两条链各 2
+    /// 次重建 + 6 次变体轮换 0 首帧，证明这条路对本
+    /// 族停滞已证伪；变体轮换也救不了（同编码、不同
+    /// CDN 而已，探针 206 正常、无 403、地址没问题）。
+    /// 最后一次换变量：同一变体、同一位置，关硬件解
+    /// 码改 FFmpeg 软解重开。VT 硬解对非标准流直接拒
+    /// 解，软解容忍度高，是本族唯一尚未试过的变量。
+    /// 链内只兜一次；软解也停滞则落回原路
+    /// （softwareKernelFailed → 恢复链 → failNow）。
+    /// 看门狗衔接与重建同口径：首帧看门狗重新武装、
+    /// 加载兜底重新计时（startSoftwareKernel 内），
+    /// 链内计数保留
+    private func escalateToSoftwareDecode(
+        reason: String, current: PlaybackRequest
+    ) {
+        guard !chainForceSoftwareDecode else { return }
+        chainForceSoftwareDecode = true
+        DiaryStore.shared.add(
+            "解码停滞软解兜底：重建上限已用满仍无首帧，改 FFmpeg 软解"
+                + "重开同一变体（\(reason)；链内首帧超时 "
+                + "\(firstFrameTimeoutsThisChain) 次 · 解码重建 "
+                + "\(decodeRebuildsThisChain)/2 次）"
+        )
+        var reopen = current
+        if currentTime > 1 {
+            reopen.startPosition = currentTime
+        }
+        lastProgressAt = Date()
+        startSoftwareKernel(reopen, generation: loadGeneration)
+        logDecodeRebuildRearmed()
     }
 
     /// 软件内核独立看门狗（修复轮 14，H7）：每 5 秒
@@ -5414,6 +5480,26 @@ final class PlaybackEngine: ObservableObject {
                         reopen, generation: self.loadGeneration
                     )
                     self.logDecodeRebuildRearmed()
+                    return
+                }
+                // 软解兜底（2.2.18）：重建上限已用满、证据仍
+                // 指解码面时，不再回恢复链换变体——同解码
+                // 器同配置再试是 #63 证伪的路。改软解重开
+                // 同一变体（链内只兜一次）；链龄超 75 秒
+                // 不兜，直接落到下面原落锤路径
+                if self.activeKernel == .software,
+                   self.firstFrameTimeoutsThisChain >= 2,
+                   self.decodeRebuildsThisChain >= 2,
+                   !self.chainForceSoftwareDecode,
+                   self.chainActiveElapsed <= 75,
+                   let current = self.currentRequest,
+                   let evidence =
+                    self.firstFrameTimeoutDecodeEvidence() {
+                    self.chainDecodeStallEvidence = evidence
+                    self.escalateToSoftwareDecode(
+                        reason: "首帧超时定性解码停滞",
+                        current: current
+                    )
                     return
                 }
                 // 落锤口径（2.2.5 审查修复）：没延长过
@@ -5757,7 +5843,7 @@ final class PlaybackEngine: ObservableObject {
         // 不再按墙钟一回来就判死
         if chainActiveElapsed > 75 {
             DiaryStore.shared.add(
-                "恢复链已达总时限 75 秒，停止重试落失败页"
+                "恢复链已达总时限 75 秒，停止重试"
             )
             failNow(reason: reason, raw: raw)
             return
@@ -6397,7 +6483,7 @@ final class PlaybackEngine: ObservableObject {
         // （本判据为假）照旧落页
         guard !recoveryChainActiveWithinBudget else {
             DiaryStore.shared.add(
-                "落失败页请求被拦：恢复链进行中，续等恢复链结论"
+                "失败页请求被拦：恢复链进行中，续等恢复链结论"
             )
             return
         }
@@ -6460,7 +6546,7 @@ final class PlaybackEngine: ObservableObject {
             intentToPlay = false
             player.pause()
             DiaryStore.shared.add(
-                "恢复链：播放页已退出且未在续播，整链作废，不落失败页"
+                "恢复链：播放页已退出且未在续播，整链作废，不呈现失败页"
             )
             return
         }

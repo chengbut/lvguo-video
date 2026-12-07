@@ -27,10 +27,14 @@ final class DiaryStore: ObservableObject {
     static let limit = 500
 
     /// 落失败页钩子（2.2.6 线 3，日记自动上报）：上报器
-    /// 启动时装上。所有「落失败页」都会先经本类写下带
-    /// 标记的日记行（引擎的「播放失败：…」与播放页的
-    /// 「…落失败页」），append 检出标记即回调——上报器
-    /// 与播放引擎/播放页零耦合，那两处无需感知上报存在
+    /// 启动时装上。失败页真正呈现时引擎必写一行带
+    /// 「播放失败：」的日记（failNow 终局，见
+    /// PlaybackEngine:6621，全仓唯一写入点），append
+    /// 检出该标记即回调——上报器与播放引擎/播放页零
+    /// 耦合，那两处无需感知上报存在。2.2.18 收紧：
+    /// 旧口径另含「落失败页」子串，作废/终局/被拦等
+    /// 未呈现失败页的行（如「整链作废，不呈现失败页」）
+    /// 也会误触（#63 实证）——现只认「播放失败：」
     static var failurePageHook: (() -> Void)?
 
     private var fileHandle: FileHandle?
@@ -88,12 +92,14 @@ final class DiaryStore: ObservableObject {
         if let data = (entry + "\n").data(using: .utf8) {
             try? fileHandle?.write(contentsOf: data)
         }
-        // 落失败页检出（2.2.6 线 3）：命中标记即通知上
-        // 报器（防抖与开关判断在上报器内）。上报器自记
-        // 的两行（「日记自动上报…」）不含标记、且在此
-        // 显式排除，防自触发递归
+        // 落失败页检出（2.2.6 线 3，2.2.18 收紧）：只认
+        // 真正呈现失败页的标记「播放失败：」（failNow
+        // 终局唯一写入点）。旧口径另含「落失败页」子
+        // 串，作废/终局/被拦行也会误触（#63 实证）。
+        // 上报器自记的两行（「日记自动上报…」）不含标
+        // 记、且在此显式排除，防自触发递归
         if !entry.contains("日记自动上报"),
-           entry.contains("播放失败：") || entry.contains("落失败页") {
+           entry.contains("播放失败：") {
             Self.failurePageHook?()
         }
         // 文件侧也要守上限：内存环到上限后每 100 次

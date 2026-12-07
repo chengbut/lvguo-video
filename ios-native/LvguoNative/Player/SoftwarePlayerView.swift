@@ -1043,11 +1043,26 @@ final class SoftwarePiPFrameTap {
     /// recoverLayerIfFailed
     private var failedFlushStartedAt: TimeInterval = 0
     private var failedFlushOutcomeLogged = false
+    /// 软重建已用标记（2.2.18）：同一次失败事件内只
+    /// 软重建一次，再失败即终局停用，不无限重建
+    private var failedFlushRebuildDone = false
+    /// 层终局停用标记（2.2.18）：梯子走完仍未恢复渲
+    /// 染时置位，tick 静默放行、不再往死层里入队；
+    /// 层自行回到 rendering 时清除并记一行恢复
+    private var pipLayerDead = false
     private var lastLoggedRate: Double?
 
     func start() {
         guard !started else { return }
         started = true
+        // 失败自愈状态随旁路重起复位（2.2.18）：旧版
+        // start 不清 failedFlush*，上一次的失败事件
+        // 状态会漏进新会话
+        failedFlushActive = false
+        failedFlushOutcomeLogged = false
+        failedFlushRebuildDone = false
+        pipLayerDead = false
+        failedFlushStartedAt = 0
         var created: CMTimebase?
         _ = CMTimebaseCreateWithSourceClock(
             allocator: kCFAllocatorDefault,
@@ -1176,49 +1191,140 @@ final class SoftwarePiPFrameTap {
         enqueueFrame(pixelBuffer, player: source.player)
     }
 
-    /// 层 failed 自愈（老桥逻辑移交，修复轮 22）：
-    /// 同一层只冲一次，恢复渲染后复位并落日记
+    /// 层 failed 自愈（老桥逻辑移交，修复轮 22；2.2.18
+    /// 改梯子）：同一层只冲一次、10 秒后无下文是旧版
+    /// 的病根——flush 失败是第 5 次了（#44/#51/#52/
+    /// #57/#64），#64 的 21:03 事件后窗内再无小窗行、
+    /// 恢复结果无结论。新梯子（同一次失败事件内）：
+    /// ① 层 failed → flush 一次，10 秒观察；
+    /// ② 仍 failed → 软重建渲染管线（再 flush 一次＋
+    /// 换新时间基＋清格式描述，下一帧重建）＋时间线
+    /// 重锚，再观察 10 秒；
+    /// ③ 仍未回到 rendering → 落一条终局结论行并停
+    /// 用帧旁路（不再每拍往死层里入队，也不刷屏）；
+    /// 层日后自行回到 rendering 时仍会记一行恢复、
+    /// 清除停用标记。未知态同理：flush 后层离开
+    /// failed 却停在未知态时继续进帧观察，满 10 秒
+    /// 同样走软重建梯子。层对象本身不换（桥按层身
+    /// 份绑定控制器，活动中小窗换层控制器跟不上），
+    /// 每一步只记一行结论
     private func recoverLayerIfFailed() -> Bool {
-        if sampleLayer.status == .failed {
+        let status = sampleLayer.status
+        // 终局停用后：层仍未渲染则静默放行（不再尝
+        // 试、不刷屏）；层自行回到 rendering 说明
+        // 底层已恢复，记一行并复位
+        if pipLayerDead {
+            if status == .rendering {
+                pipLayerDead = false
+                failedFlushActive = false
+                failedFlushOutcomeLogged = false
+                failedFlushRebuildDone = false
+                failedFlushStartedAt = 0
+                DiaryStore.shared.add(
+                    "软件内核小窗自有层已恢复渲染（停用后自行恢复）"
+                )
+                return false
+            }
+            return true
+        }
+        if status == .failed {
             if !failedFlushActive {
                 failedFlushActive = true
                 failedFlushStartedAt = CACurrentMediaTime()
                 failedFlushOutcomeLogged = false
+                failedFlushRebuildDone = false
                 sampleLayer.flush()
                 timelineBroken = true
                 DiaryStore.shared.add(
                     "软件内核小窗自有层状态 failed，已 flush 尝试恢复"
                 )
-            } else if !failedFlushOutcomeLogged,
-                      CACurrentMediaTime() - failedFlushStartedAt > 10 {
-                // 结果留痕（2.2.13，缺陷 6b）：flush 后
-                // 层持续 failed 时旧版再无下文，日记里
-                // 只见「尝试恢复」不见成败（#34/#35 各
-                // 一次）——10 秒仍 failed 记一行未恢复，
-                // 与恢复成功行成对
-                failedFlushOutcomeLogged = true
-                DiaryStore.shared.add(
-                    "软件内核小窗自有层 flush 后 10 秒仍未恢复（状态持续 failed）"
-                )
+            } else if CACurrentMediaTime() - failedFlushStartedAt > 10 {
+                if !failedFlushRebuildDone {
+                    failedFlushRebuildDone = true
+                    failedFlushStartedAt = CACurrentMediaTime()
+                    rebuildRenderPipeline()
+                    DiaryStore.shared.add(
+                        "软件内核小窗自有层 flush 后 10 秒仍未恢复，"
+                            + "重建渲染管线（新时间基＋格式描述重建）再次尝试恢复"
+                    )
+                } else {
+                    pipLayerDead = true
+                    DiaryStore.shared.add(
+                        "软件内核小窗自有层重建后 10 秒仍未恢复"
+                            + "（状态持续 failed），帧旁路已停用"
+                    )
+                }
             }
             return true
         }
-        if failedFlushActive,
-           sampleLayer.status == .rendering {
+        if failedFlushActive, status == .rendering {
             failedFlushActive = false
+            failedFlushOutcomeLogged = false
+            failedFlushRebuildDone = false
+            failedFlushStartedAt = 0
             DiaryStore.shared.add("软件内核小窗自有层已恢复渲染")
-        } else if failedFlushActive, !failedFlushOutcomeLogged {
-            // 结果留痕（2.2.13，缺陷 6b）：层离开
-            // failed 却没回到渲染（停在未知状态）时旧
-            // 版静默——补一行结果；恢复标记语义不变
-            //（仍以回到渲染为恢复完成并复位）
-            failedFlushOutcomeLogged = true
-            DiaryStore.shared.add(
-                "软件内核小窗自有层 flush 后未恢复渲染"
-                    + "（当前状态：\(Self.layerStatusText(sampleLayer.status))）"
-            )
+            return false
+        }
+        if failedFlushActive {
+            // 层离开 failed 却没回到渲染（停在未知态）：
+            // 2.2.13 只补了一行结果就撒手，#64 正是这
+            // 个形状。本轮把它当作「未恢复」继续观察：
+            // 未知态满 10 秒同样走软重建梯子，帧继续进
+            // （未知层靠新帧才可能回到渲染，停喂反而
+            // 断了恢复路）；重建后又 10 秒仍未渲染则
+            // 终局停用并落结论行
+            if !failedFlushOutcomeLogged {
+                failedFlushOutcomeLogged = true
+                failedFlushStartedAt = CACurrentMediaTime()
+                DiaryStore.shared.add(
+                    "软件内核小窗自有层 flush 后未恢复渲染"
+                        + "（当前状态：\(Self.layerStatusText(status))）"
+                )
+            } else if CACurrentMediaTime() - failedFlushStartedAt > 10 {
+                if !failedFlushRebuildDone {
+                    failedFlushRebuildDone = true
+                    failedFlushStartedAt = CACurrentMediaTime()
+                    rebuildRenderPipeline()
+                    DiaryStore.shared.add(
+                        "软件内核小窗自有层 10 秒仍未恢复渲染"
+                            + "（当前状态：\(Self.layerStatusText(status))），"
+                            + "重建渲染管线（新时间基＋格式描述重建）再次尝试恢复"
+                    )
+                } else {
+                    pipLayerDead = true
+                    DiaryStore.shared.add(
+                        "软件内核小窗自有层重建后 10 秒仍未恢复渲染"
+                            + "（当前状态：\(Self.layerStatusText(status))），帧旁路已停用"
+                    )
+                    return true
+                }
+            }
         }
         return false
+    }
+
+    /// 渲染管线软重建（2.2.18）：不换层对象——桥绑的
+    /// 是同一个 AVSampleBufferDisplayLayer（控制器按
+    /// 层身份绑定，活动中小窗换层控制器跟不上），只
+    /// 重置层内状态：再 flush 一次、换新时间基、清格
+    /// 式描述（下一帧重建）、时间线重锚。下一次 tick
+    /// 按新管线重新进帧
+    private func rebuildRenderPipeline() {
+        sampleLayer.flush()
+        var created: CMTimebase?
+        _ = CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &created
+        )
+        timebase = created
+        sampleLayer.controlTimebase = created
+        formatDescription = nil
+        formatKey = ""
+        timelineBroken = true
+        anchored = false
+        lastPTS = -1
+        lastFramePointer = nil
     }
 
     /// 采样层状态文案（2.2.13）：恢复结果日记用
@@ -1770,6 +1876,15 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         // 全局默认一旦被改动这条通路会静默关闭；这里在
         // 每请求的选项上显式置 .plane 钉死
         options.display = .plane
+        // 软解兜底（2.2.18）：链内解码停滞重建耗尽后改
+        // FFmpeg 软解。KSPlayer KSOptions.hardwareDecode
+        // 是每实例可写属性（KSPlayer 2.3.4 源码核实：
+        // AVFFmpegExtension 里 hardwareDecode 为真才挂
+        // VideoToolbox 硬解上下文，为假走纯软解）；只关
+        // 本次打开的实例，不动全局默认
+        if request.forceSoftwareDecode {
+            options.hardwareDecode = false
+        }
         // 缓冲定参（修复轮 23 起、轮 25/26 收口，
         // KSPlayer 2.3.4 KSOptions 源码核实默认值：
         // 起播阈值 preferredForwardBufferDuration
