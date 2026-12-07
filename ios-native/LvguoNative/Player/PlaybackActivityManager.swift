@@ -158,8 +158,12 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: episodeLabel,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
+            // 速率如实写引擎当前倍速（2.3.5，Q6）：旧版
+            // 写死 isPlaying ? 1.0 : 0.0，3 倍速时锁屏
+            // 显示的速率/进度推算与实际不符；engine 为
+            // 空时回退 1.0（begin 阶段引擎恒已 attach）
             MPNowPlayingInfoPropertyPlaybackRate:
-                isPlaying ? 1.0 : 0.0,
+                isPlaying ? Double(engine?.playbackRate ?? 1.0) : 0.0,
             MPNowPlayingInfoPropertyIsLiveStream: false,
         ]
         if duration > 0 {

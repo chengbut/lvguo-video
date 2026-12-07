@@ -2091,17 +2091,6 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         coordinator.teardown()
     }
 
-    /// 画面比例 → 内核 contentMode 的近似映射：
-    /// KSPlayer 的渲染视图只支持这三种缩放，4:3 / 16:9
-    /// 等固定比例盒子没有对应实现，按等比适配处理
-    static func contentMode(for fit: VideoFitMode) -> UIView.ContentMode {
-        switch fit {
-        case .crop: return .scaleAspectFill
-        case .stretch: return .scaleToFill
-        default: return .scaleAspectFit
-        }
-    }
-
     private static func makeOptions(for request: PlaybackRequest) -> KSOptions {
         let options = KSOptions()
         // 帧供给通路显式钉死（修复轮 17）：软件小窗的
@@ -2189,6 +2178,23 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 先置 state 再发 finish）：先到的 .error 不抢报，
         /// 留 0.5 秒等带真错误的 finish，超时才报笼统文案
         private var pendingErrorWork: DispatchWorkItem?
+        /// 轨道延迟重报（2.3.5，Q2/Q3）：内嵌字幕轨可
+        /// 能晚于 readyToPlay 才出现（KSPlayer 自家 UI
+        /// 同样在就绪 1 秒后再取一次），就绪时排一次
+        /// 延迟重报补漏；换集/拆除时取消
+        private var trackReportWork: DispatchWorkItem?
+        /// EQ 缓存（2.3.5，Q1）：kernelSetVideoEQ 下
+        /// 发的值，换选项（换集重开 / 影子预开 / 影子
+        /// 接管）时重打——makeOptions 每请求新建
+        /// KSOptions，滤镜串不随层走
+        private var eqBrightness = 0
+        private var eqContrast = 0
+        private var eqSaturation = 0
+        /// 当前字幕浮层内容（2.3.5，Q2）：进度回调约
+        /// 10 次/秒轮询，只在文本/图变化时才动视图，
+        /// 不每 tick 重设
+        private var lastSubtitleText: String?
+        private var lastSubtitleImage: UIImage?
         private var windowAttachLogged = false
         /// 容器离窗取证节流（2.3.3，问题 2）：离窗
         /// 回调每次进出窗都可能触发，同一 coordinator
@@ -2317,9 +2323,22 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             // 失败统一回引擎走双内核路由
             KSOptions.firstPlayerType = KSMEPlayer.self
             KSOptions.secondPlayerType = nil
+            // 开流前 EQ 落选项（2.3.5，Q1）：makeOptions
+            // 刚建的选项按缓存 EQ 决定解码方式与滤镜
+            // 串，见 applyEQToOptions。先从引擎同步一
+            // 次——用户在系统内核下拖过滑杆、再切软件
+            // 内核时协调器缓存还是冷的
+            if let engine {
+                let eq = engine.currentEQ
+                eqBrightness = eq.brightness
+                eqContrast = eq.contrast
+                eqSaturation = eq.saturation
+            }
+            let layerOptions = SoftwarePlayerSurface.makeOptions(for: request)
+            applyEQToOptions(layerOptions)
             let layer = KSPlayerLayer(
                 url: url, isAutoPlay: true,
-                options: SoftwarePlayerSurface.makeOptions(for: request),
+                options: layerOptions,
                 delegate: self
             )
             self.layer = layer
@@ -2379,7 +2398,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             // 色不透明只会把背景挡成黑。无模糊背景时
             // 页面底仍是黑，观感不变
             layer.player.view?.backgroundColor = .clear
-            layer.player.contentMode = SoftwarePlayerSurface.contentMode(for: fit)
+            // 画面比例落容器帧（2.3.5，Q4）：渲染视图
+            // 不再靠三档 contentMode 近似，帧由容器按
+            // 系统侧同一公式算，视图内拉伸填满
+            applyFit(fit)
             layer.player.isMuted = muted
             layer.player.playbackRate = engine.playbackRate
             engine.softwareControl = self
@@ -2430,7 +2452,7 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
 
         func update(request: PlaybackRequest, fit: VideoFitMode) {
             guard let layer else { return }
-            layer.player.contentMode = SoftwarePlayerSurface.contentMode(for: fit)
+            applyFit(fit)
             if let url = request.url, url != currentURL {
                 // 切集影子接管（2.2.6 线 2）：新地址正
                 // 是影子预开的那一集且已首帧就绪——提
@@ -2452,10 +2474,12 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 resetSelfPauseHeal()
                 lastProgressTime = 0
                 pendingErrorWork?.cancel()
-                layer.set(
-                    url: url,
-                    options: SoftwarePlayerSurface.makeOptions(for: request)
-                )
+                trackReportWork?.cancel()
+                // 换集重开用新选项（2.3.5，Q1）：同
+                // attach，缓存 EQ 在开流前落选项
+                let setOptions = SoftwarePlayerSurface.makeOptions(for: request)
+                applyEQToOptions(setOptions)
+                layer.set(url: url, options: setOptions)
                 // 换集：自有层时间线作废待重锚（修复轮 22）
                 pipTap?.resetTimeline()
                 container?.host(layer.player.view)
@@ -2494,8 +2518,11 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 view.isUserInteractionEnabled = true
                 container.host(view)
             }
-            shadow.player.contentMode =
-                SoftwarePlayerSurface.contentMode(for: fit)
+            // 影子转正：比例落容器帧（2.3.5，Q4），EQ
+            // 随层走——预开时已按缓存落选项，这里只补
+            // 一次 live 滤镜串，防预开后用户又拖过滑杆
+            applyFit(fit)
+            applyCachedEQ(to: shadow)
             shadow.player.isMuted = engine?.player.isMuted ?? false
             if let engine {
                 shadow.player.playbackRate = engine.playbackRate
@@ -2583,6 +2610,7 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             }
             FFmpegDiaryLogHandler.shared.endSession()
             pendingErrorWork?.cancel()
+            trackReportWork?.cancel()
             finished = true
             // 小窗桥的小窗源随会话结束摘除（修复轮 12
             // 设立、轮 13 沿用）：桥可能被 PlaybackKeepAlive
@@ -2662,6 +2690,22 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             switch state {
             case .readyToPlay:
                 reportTrackInfoIfNeeded(layer: layer)
+                // 轨道延迟重报（2.3.5，Q2/Q3）：内嵌字
+                // 幕轨可能晚于 readyToPlay 才出现（KSPlayer
+                // 自家 UI 同样在就绪 1 秒后再取一次），
+                // 1 秒后按当前层再报一次；层已换/已拆
+                // 时丢弃
+                trackReportWork?.cancel()
+                let trackWork = DispatchWorkItem { [weak self] in
+                    guard let self, self.layer === layer,
+                          !self.tornDown, !self.deferredTeardown
+                    else { return }
+                    self.reportTracksToEngine(layer: layer)
+                }
+                trackReportWork = trackWork
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 1.0, execute: trackWork
+                )
                 attachPiPController()
                 engine?.noteSoftwareReady()
             case .buffering:
@@ -2724,6 +2768,9 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 playing: layer.player.isPlaying
             )
             lastProgressTime = currentTime
+            // 内嵌字幕浮层（2.3.5，Q2）：与 KSPlayer 自
+            // 家 UI 同一节拍轮询当前启用字幕轨
+            updateSubtitleOverlay(currentTime: currentTime)
             // 自愈生效判定（2.2.4 线 A）：进度越过自愈锚
             // 点 0.25 秒说明播放真推进了，计数清零
             if let anchor = selfPauseHealAnchor,
@@ -2802,6 +2849,14 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             // 画面自然尺寸发布给引擎（修复轮 11）：播放页
             // 据此算软件内核的画面矩形锚定弹幕层
             engine?.noteSoftwarePresentationSize(player.naturalSize)
+            // 容器帧同步（2.3.5，Q4）：naturalSize 就绪
+            // 才是真尺寸，容器按它重算画面帧
+            if player.naturalSize.width > 0, player.naturalSize.height > 0 {
+                container?.videoSize = player.naturalSize
+            }
+            // 轨道回填（2.3.5，Q2/Q3）：与日记同一
+            // 个枚举点，面板 Section 据此出现
+            reportTracksToEngine(layer: layer)
             var parts: [String] = []
             let videos = player.tracks(mediaType: .video)
             if videos.isEmpty {
@@ -2893,10 +2948,13 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             kernelReleaseShadow()
             KSOptions.firstPlayerType = KSMEPlayer.self
             KSOptions.secondPlayerType = nil
+            // 影子预开同主层（2.3.5，Q1）：缓存 EQ 在
+            // 开流前落选项，影子首帧即带 EQ
+            let shadowOptions = SoftwarePlayerSurface.makeOptions(for: request)
+            applyEQToOptions(shadowOptions)
             let shadow = KSPlayerLayer(
                 url: url, isAutoPlay: true,
-                options: SoftwarePlayerSurface
-                    .makeOptions(for: request),
+                options: shadowOptions,
                 delegate: self
             )
             shadow.player.isMuted = true
@@ -3033,6 +3091,195 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             layer?.player.isMuted = muted
         }
 
+        /// 画面调节（2.3.5，Q1）：KSPlayer 滤镜面。
+        /// MEFilter 每帧拿同一份 KSOptions 调
+        /// filter(options:)——滤镜串变了就地重建滤
+        /// 镜图、不重开流（KSPlayer 2.3.4 源码核实：
+        /// MEPlayer/Filter.swift，`self.filters !=
+        /// filters` 时 setup）。参数口径与系统侧
+        /// CIColorControls 同源：亮度 /200、对比度与
+        /// 饱和度 1 + /100。只替换串里已有的 eq= 项，
+        /// 旋转视频 KSPlayer 追加的 transpose/hflip
+        /// 等不动。注意：滤镜只在 FFmpeg 软解帧上
+        /// 生效；开流时 EQ 非零已由 applyEQToOptions
+        /// 关硬解（见该方法注释），live 改值不碰解
+        /// 码方式
+        func kernelSetVideoEQ(brightness: Int, contrast: Int, saturation: Int) {
+            eqBrightness = brightness
+            eqContrast = contrast
+            eqSaturation = saturation
+            applyCachedEQ(to: layer)
+        }
+
+        /// 开流前 EQ 落选项（2.3.5，Q1）：KSPlayer 自
+        /// 家的旋转/隔行代码就是这么干的——要挂滤镜
+        /// 先关硬解（MEPlayerItem.swift:364、KSOptions
+        /// .swift:314：挂 transpose/yadif 前都把
+        /// hardwareDecode 置 false），因为滤镜图只
+        /// 接软解帧，硬解帧会建图失败静默直通、滑杆
+        /// 又变假按钮。本 App 默认 asynchronousDecom
+        /// pression 为 false，视频恒走 FFmpegDecode，
+        /// 但 hardwareDecode 为真时解码器出 VideoTool
+        /// box 硬件帧；EQ 非零时开流即关硬解，EQ 回
+        /// 零的流保持软解到下次开流（不中途重开）
+        private func applyEQToOptions(_ options: KSOptions) {
+            let eq = currentEQValues()
+            if eq.brightness == 0, eq.contrast == 0, eq.saturation == 0 {
+                return
+            }
+            options.hardwareDecode = false
+            options.videoFilters = [eqFilterString(eq)]
+        }
+
+        /// 缓存 EQ 的三值口径（协调器内读；引擎侧
+        /// 同源值见 PlaybackEngine.currentEQ）
+        private func currentEQValues() -> (
+            brightness: Int, contrast: Int, saturation: Int
+        ) {
+            (eqBrightness, eqContrast, eqSaturation)
+        }
+
+        /// EQ 滤镜串：FFmpeg eq 滤镜，亮度 -1…1、对比
+        /// 度与饱和度为乘子（默认 1），与系统侧
+        /// CIColorControls 的 /200、1 + /100 同口径
+        private func eqFilterString(
+            _ eq: (brightness: Int, contrast: Int, saturation: Int)
+        ) -> String {
+            "eq=brightness=\(String(format: "%.3f", Double(eq.brightness) / 200.0))"
+                + ":contrast=\(String(format: "%.3f", 1.0 + Double(eq.contrast) / 100.0))"
+                + ":saturation=\(String(format: "%.3f", 1.0 + Double(eq.saturation) / 100.0))"
+        }
+
+        /// 把缓存 EQ 打到某层的选项上（live 改值与影
+        /// 子接管用）：只动 eq= 项，其余滤镜（旋转等）
+        /// 原样保留；全零即摘掉 eq= 项
+        private func applyCachedEQ(to targetLayer: KSPlayerLayer?) {
+            guard let targetLayer else { return }
+            let eq = currentEQValues()
+            var filters = targetLayer.options.videoFilters.filter {
+                !$0.hasPrefix("eq=")
+            }
+            if eq.brightness != 0 || eq.contrast != 0 || eq.saturation != 0 {
+                filters.append(eqFilterString(eq))
+            }
+            targetLayer.options.videoFilters = filters
+        }
+
+        /// 画面比例落容器（2.3.5，Q4）：容器按系统侧
+        /// PlayerContainerView.frame 同一公式算帧，
+        /// 渲染视图在框内拉伸填满（等价系统侧
+        /// videoGravity .resize）。videoSize 取内核
+        /// naturalSize，未知时容器回退整屏
+        private func applyFit(_ fit: VideoFitMode) {
+            container?.fit = fit
+            // 尺寸未知回退整屏：naturalSize 未就绪时不
+            // 吃引擎里上集残留的旧尺寸（reportTrackInfo
+            // IfNeeded 就绪后会写真尺寸）
+            if let natural = layer?.player.naturalSize,
+               natural.width > 0, natural.height > 0 {
+                container?.videoSize = natural
+            } else {
+                container?.videoSize = .zero
+            }
+            layer?.player.contentMode = .scaleToFill
+        }
+
+        /// 轨道切换（2.3.5，Q2/Q3）：面板按 ks- id 点
+        /// 选。player.select(track:) 内按 mediaType 独
+        /// 占 isEnabled；文本字幕只置位不 seek（KSPlayer
+        /// 2.3.4 源码：MEPlayerItem.select 对文本字幕
+        /// 直接 return false、不 seek，靠 isEnabled 生
+        /// 效），音轨切完 seek 回原位。选完立即重报
+        /// 轨，面板对勾当场跟上
+        func kernelSelectTrack(id: String) {
+            guard let player = layer?.player else { return }
+            if id == "ks-sub-off" {
+                player.tracks(mediaType: .subtitle).forEach {
+                    $0.isEnabled = false
+                }
+                updateSubtitleOverlay(currentTime: engine?.currentTime ?? 0)
+            } else if id.hasPrefix("ks-sub-"),
+                      let trackID = Int32(id.dropFirst("ks-sub-".count)),
+                      let track = player.tracks(mediaType: .subtitle)
+                        .first(where: { $0.trackID == trackID }) {
+                player.select(track: track)
+            } else if id.hasPrefix("ks-audio-"),
+                      let trackID = Int32(id.dropFirst("ks-audio-".count)),
+                      let track = player.tracks(mediaType: .audio)
+                        .first(where: { $0.trackID == trackID }) {
+                player.select(track: track)
+            } else {
+                return
+            }
+            if let layer {
+                reportTracksToEngine(layer: layer)
+            }
+        }
+
+        /// 轨道回填（2.3.5，Q2/Q3）：把 player.tracks
+        /// 枚举到的音轨/字幕轨推给引擎（面板 Section
+        /// 的出现条件就靠它）。字幕首行恒为「关闭」，
+        /// 无轨启用时选中；标题取 KSPlayer 的 name
+        /// （元数据 title / 语言码 / 编解码名），空
+        /// 时退回「音轨 N」「字幕 N」
+        private func reportTracksToEngine(layer: KSPlayerLayer) {
+            guard let engine, !tornDown, !deferredTeardown else { return }
+            let player = layer.player
+            let audio = player.tracks(mediaType: .audio).enumerated().map {
+                index, track in
+                PlaybackEngine.TrackOption(
+                    id: "ks-audio-\(track.trackID)",
+                    title: trackDisplayTitle(
+                        track, fallback: "音轨 \(index + 1)"
+                    ),
+                    selected: track.isEnabled
+                )
+            }
+            let subtitles = player.tracks(mediaType: .subtitle)
+            var subtitle: [PlaybackEngine.TrackOption] = [
+                PlaybackEngine.TrackOption(
+                    id: "ks-sub-off", title: "关闭",
+                    selected: subtitles.allSatisfy { !$0.isEnabled }
+                )
+            ]
+            subtitle += subtitles.enumerated().map { index, track in
+                PlaybackEngine.TrackOption(
+                    id: "ks-sub-\(track.trackID)",
+                    title: trackDisplayTitle(
+                        track, fallback: "字幕 \(index + 1)"
+                    ),
+                    selected: track.isEnabled
+                )
+            }
+            engine.noteSoftwareTracks(audio: audio, subtitle: subtitle)
+        }
+
+        private func trackDisplayTitle(
+            _ track: MediaPlayerTrack, fallback: String
+        ) -> String {
+            track.name.isEmpty ? fallback : track.name
+        }
+
+        /// 内嵌字幕浮层轮询（2.3.5，Q2）：裸 KSPlayerLayer
+        /// 不带字幕渲染（渲染是 KSPlayer 自家 VideoPlayerView
+        /// 的活：每进度回调取 selectedSubtitleInfo.search
+        /// (for:) 贴文本/图），本 App 用同一口径自贴——
+        /// 进度回调约 10 次/秒，取当前启用轨在此时刻的
+        /// 字幕段，文本或图有变才动浮层
+        private func updateSubtitleOverlay(currentTime: TimeInterval) {
+            guard let player = layer?.player else { return }
+            let part = player.subtitleDataSouce?.infos
+                .first { $0.isEnabled }?
+                .search(for: currentTime).first
+            let text = part?.text?.string
+            let image = part?.image
+            guard text != lastSubtitleText || image !== lastSubtitleImage
+            else { return }
+            lastSubtitleText = text
+            lastSubtitleImage = image
+            container?.setSubtitle(text: part?.text, image: image)
+        }
+
         func kernelSnapshot() async -> CGImage? {
             await layer?.player.thumbnailImageAtCurrentTime()
         }
@@ -3146,18 +3393,65 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
     }
 }
 
-/// 承载内核渲染视图的容器：以约束把渲染视图钉满
-/// （旧版 frame + autoresizing 在容器首帧 bounds 为
-/// 零时挂入、后续布局不保证跟随，是上屏链的薄弱点）。
-/// 内核内部换渲染视图时 host 换挂新视图。
+/// 承载内核渲染视图的容器（2.3.5，Q4）：画面比例
+/// 不再靠内核 contentMode 三档近似——容器按系统侧
+/// PlayerContainerView.frame 同一公式（fit + 视频
+/// 自然尺寸）算帧，渲染视图框内拉伸填满，8 档与系
+/// 统侧逐项一致。帧在 layoutSubviews 里每布局一遍
+/// 重算（容器首帧 bounds 为零时挂入、后续布局变化
+/// 照常跟随）；另贴一层内嵌字幕浮层（Q2，见
+/// setSubtitle），不吃手势、只显示。
 final class SoftwarePlayerContainerView: UIView {
     private weak var hostedView: UIView?
+    /// 当前画面比例（coordinator 经 applyFit 写）
+    var fit: VideoFitMode = .auto {
+        didSet { setNeedsLayout() }
+    }
+    /// 视频自然尺寸（coordinator 在 naturalSize 就
+    /// 绪时写）；未知时 frame 回退整屏
+    var videoSize: CGSize = .zero {
+        didSet { setNeedsLayout() }
+    }
     /// 容器入窗回调（coordinator 注册）：入窗时复核挂载
     var onWindowAttached: (() -> Void)?
     /// 容器离窗回调（coordinator 注册，2.3.3，问题 2）：
     /// 离窗时甄别是否病态脱钩（见 coordinator 的
     /// noteContainerDetached），只在意图在播时处理
     var onWindowDetached: (() -> Void)?
+
+    /// 内嵌字幕文本浮层（2.3.5，Q2）：KSPlayer 自家
+    /// UI 同款位置——画面底部居中；纯展示不吃手势
+    private let subtitleLabel: UILabel = {
+        let label = UILabel()
+        label.numberOfLines = 0
+        label.textAlignment = .center
+        label.font = .systemFont(ofSize: 17, weight: .semibold)
+        label.textColor = .white
+        label.shadowColor = .black
+        label.shadowOffset = CGSize(width: 0, height: 1)
+        label.isUserInteractionEnabled = false
+        label.isHidden = true
+        return label
+    }()
+
+    /// 内嵌图片字幕浮层（PGS/DVDSub 等）：与文本浮
+    /// 层同一锚点，二者同一时刻只现其一
+    private let subtitleImageView: UIImageView = {
+        let view = UIImageView()
+        view.contentMode = .scaleAspectFit
+        view.isUserInteractionEnabled = false
+        view.isHidden = true
+        return view
+    }()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        addSubview(subtitleLabel)
+        addSubview(subtitleImageView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
 
     func host(_ view: UIView?, force: Bool = false) {
         if !force, hostedView === view, view?.superview === self {
@@ -3167,14 +3461,79 @@ final class SoftwarePlayerContainerView: UIView {
         hostedView = view
         guard let view else { return }
         view.removeFromSuperview()
-        view.translatesAutoresizingMaskIntoConstraints = false
+        // 帧托管：不钉约束，帧由 layoutSubviews 按
+        // fit + videoSize 算；字幕浮层随后置顶
+        view.translatesAutoresizingMaskIntoConstraints = true
+        view.autoresizingMask = []
         addSubview(view)
-        NSLayoutConstraint.activate([
-            view.topAnchor.constraint(equalTo: topAnchor),
-            view.leadingAnchor.constraint(equalTo: leadingAnchor),
-            view.bottomAnchor.constraint(equalTo: bottomAnchor),
-            view.trailingAnchor.constraint(equalTo: trailingAnchor),
-        ])
+        sendSubviewToBack(view)
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if let hostedView {
+            hostedView.frame = PlayerContainerView.frame(
+                fit: fit, videoSize: videoSize, box: bounds
+            )
+        }
+        layoutSubtitleOverlay()
+        bringSubviewToFront(subtitleLabel)
+        bringSubviewToFront(subtitleImageView)
+    }
+
+    /// 字幕浮层布局：锚在画面（渲染视图帧）底部，
+    /// 不是容器底部——竖屏播横屏视频时上下黑边不
+    /// 贴字幕；文本与图同一锚点，只现其一
+    private func layoutSubtitleOverlay() {
+        let pictureRect = hostedView?.frame ?? bounds
+        guard pictureRect.width > 0, pictureRect.height > 0 else { return }
+        let maxWidth = min(pictureRect.width - 32, bounds.width - 32)
+        guard maxWidth > 0 else { return }
+        if !subtitleLabel.isHidden {
+            let size = subtitleLabel.sizeThatFits(
+                CGSize(width: maxWidth, height: .greatestFiniteMagnitude)
+            )
+            subtitleLabel.frame = CGRect(
+                x: pictureRect.midX - size.width / 2,
+                y: pictureRect.maxY - size.height - 12,
+                width: size.width, height: size.height
+            )
+        }
+        if !subtitleImageView.isHidden, let image = subtitleImageView.image {
+            let maxHeight = pictureRect.height * 0.3
+            let scale = min(
+                maxWidth / image.size.width,
+                maxHeight / image.size.height, 1
+            )
+            let size = CGSize(
+                width: image.size.width * scale,
+                height: image.size.height * scale
+            )
+            subtitleImageView.frame = CGRect(
+                x: pictureRect.midX - size.width / 2,
+                y: pictureRect.maxY - size.height - 12,
+                width: size.width, height: size.height
+            )
+        }
+    }
+
+    /// 字幕内容更新（coordinator 轮询后调）：文本与
+    /// 图只现其一；都空即隐藏
+    func setSubtitle(text: NSAttributedString?, image: UIImage?) {
+        if let image {
+            subtitleImageView.image = image
+            subtitleImageView.isHidden = false
+            subtitleLabel.isHidden = true
+        } else if let text, !text.string.isEmpty {
+            subtitleLabel.attributedText = text
+            subtitleLabel.isHidden = false
+            subtitleImageView.isHidden = true
+        } else {
+            subtitleLabel.isHidden = true
+            subtitleImageView.isHidden = true
+        }
+        setNeedsLayout()
     }
 
     override func didMoveToWindow() {

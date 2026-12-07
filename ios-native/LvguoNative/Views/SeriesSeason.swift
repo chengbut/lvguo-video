@@ -4,7 +4,8 @@ import Foundation
 /// 条目返回（《xxx 第一季》《xxx 第七季》各是一部剧），
 /// 宿主按标题里的季标记把同系列各季认出来，在详情页
 /// 里合成一个选季入口。只认明确标记（第X季 / 第X部 /
-/// Season N），不猜裸数字后缀，避免把不相干的剧误合并。
+/// Season N / S1·S2），不猜裸数字后缀，避免把不相干
+/// 的剧误合并。
 struct SeriesSeason {
     /// 系列名（去掉季标记后的标题，比较用已归一化）
     let base: String
@@ -72,6 +73,20 @@ struct SeriesSeason {
                 }
             }
         }
+        // 模式三：S1 / S2（修复轮 35）：模块数据大量用
+        // S 季标记（如《修仙五百年》S1/S2），旧版只认
+        // 中文标记与 Season N，系统性漏查
+        if let span = sMarkerSpan(title) {
+            var base = title
+            base.removeSubrange(span.range)
+            let baseNormalized = normalizeBase(base)
+            if !baseNormalized.isEmpty {
+                return SeriesSeason(
+                    base: baseNormalized, season: span.season,
+                    label: span.label
+                )
+            }
+        }
         return nil
     }
 
@@ -136,6 +151,53 @@ struct SeriesSeason {
         )
     }
 
+    /// S 季标记的落点（修复轮 35）：逐个候选 S/s 扫描，
+    /// S 后直接跟 1–2 位阿拉伯数字（S1、s2、S01 都认，
+    /// S01 即第 1 季）。S 前一位须不是拉丁字母或数字
+    /// （开头可；中文、空白、分隔符、标点、闭括号都
+    /// 可）——S 前粘着拉丁字母成词的不认（如「US1」）；
+    /// 数字须是完整的一串，3 位以上不认（如 S123）；
+    /// 数字后须是结尾或非数字，「S1E2」认作第 1 季
+    /// （E 是非数字，标记只取 S1 一段，E2 留在系列名里）
+    private static func sMarkerSpan(
+        _ title: String
+    ) -> (range: Range<String.Index>, season: Int, label: String)? {
+        var searchFrom = title.startIndex
+        while searchFrom < title.endIndex {
+            guard let sIndex = title[searchFrom...].firstIndex(where: {
+                $0 == "S" || $0 == "s"
+            }) else { return nil }
+            let afterS = title.index(after: sIndex)
+            // S 前一位：开头可；拉丁字母/数字粘着不可
+            let beforeOK: Bool
+            if sIndex == title.startIndex {
+                beforeOK = true
+            } else {
+                let prev = title[title.index(before: sIndex)]
+                beforeOK = !(prev.isASCII && prev.isLetter)
+                    && !(prev.isASCII && prev.isNumber)
+            }
+            // 读 S 后的数字串（只认 ASCII 数字）
+            var cursor = afterS
+            var digits = ""
+            while cursor < title.endIndex,
+                  title[cursor].isASCII, title[cursor].isNumber {
+                digits.append(title[cursor])
+                cursor = title.index(after: cursor)
+            }
+            if beforeOK, (1...2).contains(digits.count),
+               let season = Int(digits), season >= 1 {
+                return (
+                    range: sIndex..<cursor,
+                    season: season,
+                    label: "第 \(season) 季"
+                )
+            }
+            searchFrom = afterS
+        }
+        return nil
+    }
+
     /// 系列头查询词（修复轮 31）：系列名里第一个强分
     /// 隔符之前的部分（如《全球死考：刚下刑场…》→
     /// 「全球死考」）。同一系列各季副标题常完全不同，
@@ -183,6 +245,17 @@ struct SeriesSeason {
             var base = title
             base.removeSubrange(range)
             let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        // 模式三：S1 / S2（修复轮 35）：与 parse 同步，
+        // 否则 parse 认出季、searchQuery 却给不出查询词，
+        // lookupSeasons 的 guard 直接 return，全链白跑
+        if let span = sMarkerSpan(title) {
+            var base = title
+            base.removeSubrange(span.range)
+            let trimmed = base.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            )
             return trimmed.isEmpty ? nil : trimmed
         }
         return nil

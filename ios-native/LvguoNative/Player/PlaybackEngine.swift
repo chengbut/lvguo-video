@@ -1874,6 +1874,15 @@ protocol SoftwareKernelControlling: AnyObject {
     func kernelSeek(to seconds: Double)
     func kernelSetRate(_ rate: Float)
     func kernelSetMuted(_ muted: Bool)
+    /// 画面调节（2.3.5，Q1）：把引擎存的 EQ 值下
+    /// 发给软件渲染层。实现侧走 KSPlayer 滤镜面
+    /// （videoFilters 的 eq 串，逐帧懒重建滤镜图、
+    /// 不重开流）；开流时若 EQ 非零须同步关硬解，
+    /// 见 SoftwarePlayerView 的 applyEQToOptions
+    func kernelSetVideoEQ(brightness: Int, contrast: Int, saturation: Int)
+    /// 轨道切换（2.3.5，Q2/Q3）：面板按 id 点选音轨/
+    /// 字幕轨，id 带 ks- 前缀（见 noteSoftwareTracks）
+    func kernelSelectTrack(id: String)
     func kernelSnapshot() async -> CGImage?
     /// 首帧是否已真正渲染（渲染视图拿到过解码帧；
     /// 位置推进是墙钟推算、与渲染无关，不能单独作数）
@@ -2222,6 +2231,12 @@ final class PlaybackEngine: ObservableObject {
     private var eqBrightness = 0
     private var eqContrast = 0
     private var eqSaturation = 0
+    /// 当前 EQ 三值只读口径（2.3.5，Q1）：软件表面
+    /// 开流前读它决定是否关硬解（滤镜只在软解帧上
+    /// 生效），协调器缓存与此同源
+    var currentEQ: (brightness: Int, contrast: Int, saturation: Int) {
+        (eqBrightness, eqContrast, eqSaturation)
+    }
     @Published private(set) var abA: Double?
     @Published private(set) var abB: Double?
 
@@ -4388,6 +4403,12 @@ final class PlaybackEngine: ObservableObject {
             DiaryStore.shared.add("计划自带密钥：有，已使用（随软件内核打开传入）")
         }
         phase = .loading
+        // 轨道残留清零（2.3.5，Q2/Q3）：AV→软件切核
+        // 时旧的 audioOptions/subtitleOptions 若不
+        // 清，面板在新轨回填前会短暂显示上一条流的
+        // 轨；协调器就绪后经 noteSoftwareTracks 重填
+        audioOptions = []
+        subtitleOptions = []
         if !recovering {
             loadingMessage = "正在用软件内核打开"
         }
@@ -4818,6 +4839,15 @@ final class PlaybackEngine: ObservableObject {
     /// 2）：格子重建/滑回重挂都是新表面，未上屏复
     /// 核须能再评一次，不被上一轮的已评标记堵死
     func noteSoftwareSurfaceAttached() {
+        // 画面调节恢复（2.3.5，Q1）：新表面开流前把
+        // 引擎存的 EQ 值推给协调器缓存——用户在系统
+        // 内核下拖过滑杆、再切软件内核时也生效；值
+        // 为零即清滤镜。放守门之前：表面重建时
+        // phase 已是 ready，守门会拦住推送
+        softwareControl?.kernelSetVideoEQ(
+            brightness: eqBrightness, contrast: eqContrast,
+            saturation: eqSaturation
+        )
         softwareNotPresentedLogged = false
         softwareImmediatePresentationChecked = false
         guard activeKernel == .software, phase == .loading,
@@ -4956,6 +4986,18 @@ final class PlaybackEngine: ObservableObject {
         if size.width > 0, size.height > 0, size != softwarePresentationSize {
             softwarePresentationSize = size
         }
+    }
+
+    /// 软件内核轨道回填（2.3.5，Q2/Q3）：协调器在
+    /// 轨道信息就绪时把 KSPlayer 枚举到的音轨/字幕
+    /// 轨推过来，面板据此出「音轨」「字幕」Section。
+    /// id 带 ks- 前缀（ks-audio-<trackID> /
+    /// ks-sub-<trackID> / ks-sub-off），防与系统内核
+    /// 的 audio-N/sub-N 撞号；select 时按前缀分发
+    func noteSoftwareTracks(audio: [TrackOption], subtitle: [TrackOption]) {
+        guard activeKernel == .software else { return }
+        audioOptions = audio
+        subtitleOptions = subtitle
     }
 
     /// 软件内核播放结束：与系统内核同一套收尾
@@ -7063,6 +7105,13 @@ final class PlaybackEngine: ObservableObject {
     }
 
     func selectAudioTrack(id: String) {
+        // 软件内核（2.3.5，Q3）：id 带 ks- 前缀，分发
+        // 给协调器走 player.select(track:)；AVPlayer
+        // 的 audio-N 解析见下，ks- id 绝不能落进去
+        if activeKernel == .software {
+            softwareControl?.kernelSelectTrack(id: id)
+            return
+        }
         guard let item = player.currentItem,
               let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible),
               let index = Int(id.dropFirst("audio-".count)),
@@ -7072,6 +7121,12 @@ final class PlaybackEngine: ObservableObject {
     }
 
     func selectSubtitle(id: String) {
+        // 软件内核（2.3.5，Q2）：同 selectAudioTrack，
+        // ks-sub-off 由协调器关全部字幕轨
+        if activeKernel == .software {
+            softwareControl?.kernelSelectTrack(id: id)
+            return
+        }
         guard let item = player.currentItem,
               let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) else { return }
         if id == "sub-off" {
@@ -7089,6 +7144,16 @@ final class PlaybackEngine: ObservableObject {
         eqBrightness = brightness
         eqContrast = contrast
         eqSaturation = saturation
+        // 软件内核（2.3.5，Q1）：旧版只对 AVPlayerItem
+        // 挂合成，软件下 currentItem 恒 nil、值存了永
+        // 不应用；现分发给协调器走 KSPlayer 滤镜面
+        if activeKernel == .software {
+            softwareControl?.kernelSetVideoEQ(
+                brightness: brightness, contrast: contrast,
+                saturation: saturation
+            )
+            return
+        }
         if let item = player.currentItem {
             applyVideoEQ(to: item)
         }

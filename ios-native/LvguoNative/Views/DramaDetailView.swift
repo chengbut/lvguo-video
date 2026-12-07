@@ -340,9 +340,16 @@ struct DramaDetailView: View {
                 + (parsedOpt.map { "解析为第 \($0.season) 季" }
                     ?? "标题无季标记，不查")
         )
-        guard let parsed = parsedOpt,
-              let baseQuery = SeriesSeason.searchQuery(for: activeItem.title)
-        else { return }
+        guard let parsed = parsedOpt else { return }
+        // 解析成功但查询词为空（标题只剩标记本身，如
+        // 只有「S1」）时也留痕，别静默 return（修复轮 35）
+        guard let baseQuery = SeriesSeason.searchQuery(for: activeItem.title)
+        else {
+            DiaryStore.shared.add(
+                "选季查找：解析为第 \(parsed.season) 季但查询词为空，不查"
+            )
+            return
+        }
         var found: [Int: (season: Int, label: String, entry: DramaItem)] = [:]
         found[parsed.season] = (parsed.season, parsed.label, activeItem)
         var queries: [(query: String, maxPage: Int)] = [(baseQuery, 2)]
@@ -407,6 +414,13 @@ struct DramaDetailView: View {
         let sorted = found.values.sorted { $0.season < $1.season }
         if sorted.count >= 2 {
             seasons = sorted
+        } else {
+            // 不足两季不显示选季行：单独留痕，下次不出
+            // 选季行时一眼就能分清是「没查到」还是「只
+            // 有一季」（修复轮 35；扫/命中数见上一条）
+            DiaryStore.shared.add(
+                "选季不足两季（命中 \(sorted.count) 季），不显示选季行"
+            )
         }
     }
 

@@ -919,39 +919,22 @@ struct PlayerPage: View {
 
     /// 当前画面实际渲染矩形（修复轮 11，弹幕锚定用）：
     /// 系统内核与 PlayerLayerView 内部完全同式；软件
-    /// 内核的 MetalPlayView 以 contentMode 撑满全屏，
-    /// 矩形按 contentMode 对 naturalSize 的等比规则算
-    /// （crop/fill 时矩形可超出屏幕，position 居中裁切
-    /// 与渲染一致）。任一尺寸未知时回退整屏
+    /// 内核（2.3.5，Q4）：容器按同一公式算帧，渲染视
+    /// 图框内拉伸填满，矩形即容器帧（crop 时矩形可超
+    /// 出屏幕，position 居中裁切与渲染一致）。任一尺
+    /// 寸未知时回退整屏
     private func videoRect(in size: CGSize) -> CGRect {
         let box = CGRect(origin: .zero, size: size)
         if engine.activeKernel == .software {
-            let natural = engine.softwarePresentationSize
-            guard natural.width > 0, natural.height > 0 else { return box }
-            switch SoftwarePlayerSurface.contentMode(for: fit) {
-            case .scaleAspectFill:
-                let scale = max(size.width / natural.width, size.height / natural.height)
-                let rectSize = CGSize(
-                    width: natural.width * scale, height: natural.height * scale
-                )
-                return CGRect(
-                    x: box.midX - rectSize.width / 2,
-                    y: box.midY - rectSize.height / 2,
-                    width: rectSize.width, height: rectSize.height
-                )
-            case .scaleToFill:
-                return box
-            default:
-                let scale = min(size.width / natural.width, size.height / natural.height)
-                let rectSize = CGSize(
-                    width: natural.width * scale, height: natural.height * scale
-                )
-                return CGRect(
-                    x: box.midX - rectSize.width / 2,
-                    y: box.midY - rectSize.height / 2,
-                    width: rectSize.width, height: rectSize.height
-                )
-            }
+            // 软件内核（2.3.5，Q4）：画面帧即容器按
+            // PlayerContainerView.frame 算的那只矩形
+            // （fit + naturalSize，8 档逐项真算），弹
+            // 幕锚定与之同一公式；旧版按 contentMode
+            // 三档近似算，4:3/16:9 等档锚点与实际画面
+            // 错位
+            return PlayerContainerView.frame(
+                fit: fit, videoSize: engine.softwarePresentationSize, box: box
+            )
         }
         return PlayerContainerView.frame(
             fit: fit, videoSize: engine.presentationSize, box: box
@@ -993,13 +976,6 @@ struct PlayerPage: View {
     }
 
     // MARK: 小窗（双内核分发，修复轮 11）
-
-    /// 小窗入口是否可用：按当前活动内核看各自的桥
-    private var pipPossibleNow: Bool {
-        engine.activeKernel == .software
-            ? softwarePipBridge.isPossible
-            : pipBridge.isPossible
-    }
 
     private func startPiP() {
         // 小窗全链埋点起点（修复轮 18）：点按钮时的
@@ -1395,12 +1371,12 @@ struct PlayerPage: View {
                 // 锚定（修复轮 11）：旧版弹幕层铺满全屏，竖屏
                 // letterbox 时弹幕飘进上下黑边（真机截图里压
                 // 到标题栏上方）。对齐 Flutter danmaku_overlay
-                // ——弹幕盒子就是视频画面矩形：系统内核按
-                // PlayerContainerView.frame 同一公式（fit +
-                // presentationSize）算，软件内核按其
-                // contentMode + naturalSize 算（scaleAspectFit/
-                // Fill 等比、scaleToFill 全屏）。尺寸未知时
-                // 回退全屏（与旧行为一致，不丢弹幕）
+                // ——弹幕盒子就是视频画面矩形：系统内核与
+                // 软件内核都按 PlayerContainerView.frame
+                // 同一公式（fit + 自然尺寸）算（2.3.5，
+                // Q4：软件侧不再按 contentMode 三档近
+                // 似）。尺寸未知时回退全屏（与旧行为一
+                // 致，不丢弹幕）
                 danmakuLayer
             }
             .offset(y: episodeSlideOffset)
@@ -1456,7 +1432,6 @@ struct PlayerPage: View {
                 eqSaturation: $eqSaturation,
                 sleepLabel: sleepSectionLabel,
                 sleepSelection: sleepSelection,
-                pipPossible: pipPossibleNow,
                 onSpeed: { speed in
                     engine.playbackRate = Float(speed)
                     settings.speed = speed
@@ -1554,11 +1529,13 @@ struct PlayerPage: View {
             // 重复 start 是无操作。PiP 不可用/未开启时
             // 什么都不做：播放不暂停，后台靠音频模式
             // 续声（与旧版降级一致）
-            // 修复轮 13：兜底不再以 pipPossibleNow 为
-            // 门槛——该值在软件内核链路上不可靠（见
+            // 修复轮 13：兜底不以小窗 possible 为门槛
+            // ——该值在软件内核链路上不可靠（见
             // SoftwarePiPBridge 类头注释），作门槛等于
             // 永远不试；改走桥的静默启动（manual=false，
-            // 失败只记日记、不弹 toast）
+            // 失败只记日记、不弹 toast）。2.3.5 Q5：
+            // possible 既不可靠，按钮也不再拿它做半透
+            // 明，成败统一由点击后的桥 toast 反馈
             // 恢复链计时接线（2.2.5 线 A）：退后台冻
             // 结恢复链的 75 秒时限、回前台结算扣除；
             // 只喂引擎记账，不动本处既有分支与延迟
@@ -3555,10 +3532,12 @@ struct PlayerPage: View {
                             && !engine.networkSpeedText.isEmpty ? 4 : 10
                     )
                 }
-                // 小窗按钮常显（修复轮 13）：possible 在软件
-                // 内核链路上不可靠，作显隐条件会出现「控件
-                // 没有」且无任何反馈；常显 + 未就绪时半透明，
-                // 点击由桥给出成败反馈（见 SoftwarePiPBridge）
+                // 小窗按钮常显常亮（修复轮 13 常显、2.3.5
+                // Q5 去半透明）：possible 在软件内核链
+                // 路上不可靠，半透明既不等于不可用、亮
+                // 着也不等于可用，纯属说谎；常亮 + 点击
+                // 由桥给成败 toast（见 SoftwarePiPBridge
+                // onFailed）
                 Button {
                     startPiP()
                 } label: {
@@ -3567,7 +3546,6 @@ struct PlayerPage: View {
                         .frame(width: 38, height: 44)
                         .contentShape(Rectangle())
                 }
-                .opacity(pipPossibleNow ? 1 : 0.45)
                 Button {
                     showSettings = true
                     showControls()
@@ -3968,8 +3946,9 @@ struct PlayerPage: View {
                     .frame(width: 40, height: 48)
             }
             sleepMenu
-            // 小窗按钮常显（修复轮 13，同顶栏）；
-            // 命中域宽度放大到 44（修复轮 17）
+            // 小窗按钮常显常亮（修复轮 13，同顶栏；
+            // 2.3.5 Q5 去半透明）；命中域宽度放大到
+            // 44（修复轮 17）
             Button {
                 startPiP()
             } label: {
@@ -3977,7 +3956,6 @@ struct PlayerPage: View {
                     .frame(width: 44, height: 48)
                     .contentShape(Rectangle())
             }
-            .opacity(pipPossibleNow ? 1 : 0.45)
         }
         .foregroundStyle(.white)
         .buttonStyle(PlayerPressButtonStyle())
@@ -4216,7 +4194,6 @@ struct PlaybackSettingsSheet: View {
     @Binding var eqSaturation: Int
     let sleepLabel: String
     let sleepSelection: String
-    let pipPossible: Bool
     let onSpeed: (Double) -> Void
     let onQuality: (PlaybackVariant) -> Void
     let onFit: (VideoFitMode) -> Void
@@ -4356,8 +4333,9 @@ struct PlaybackSettingsSheet: View {
                     }
                 }
                 Section {
-                    // 常显可点（修复轮 13，同播放页按钮）：
-                    // 不再以 pipPossible 禁用，成败由桥反馈
+                    // 常显可点（修复轮 13，同播放页按钮；
+                    // 2.3.5 Q5：possible 不可靠，不作任何
+                    // 禁用/半透明条件），成败由桥反馈
                     Button {
                         dismiss()
                         onPiP()
