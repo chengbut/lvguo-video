@@ -2907,8 +2907,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         }
 
         /// 自愈计数清零：进度越过锚点、首帧到达、换内容
-        /// 三处调用（与 firstFrameReported 同重置口径）
-        private func resetSelfPauseHeal() {
+        /// 三处调用（与 firstFrameReported 同重置口径）；
+        /// 另由引擎在回前台时调一次（2.3.7，R2，协议
+        /// 方法），给新前台会话 fresh 的 3 次额度
+        func resetSelfPauseHeal() {
             selfPauseHealCount = 0
             selfPauseHealAnchor = nil
             selfPauseHealGaveUp = false
