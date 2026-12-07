@@ -1897,6 +1897,10 @@ protocol SoftwareKernelControlling: AnyObject {
     func kernelIsPresented() -> Bool
     /// 视图状态一句话（window/frame/hidden/父链），供日记取证
     func kernelViewStateDescription() -> String
+    /// 自暂停自愈计数清零（2.3.7，R2）：回前台时
+    /// 引擎调一次，给新前台会话 fresh 的 3 次额度——
+    /// 后台反复欠载耗尽后不再永久放弃
+    func resetSelfPauseHeal()
     /// 强制重挂渲染视图（在播但未上屏时的一次自愈）
     func kernelRehost()
     /// 切集影子预开（2.2.6 线 2）：为下一集在同一
@@ -2534,8 +2538,9 @@ final class PlaybackEngine: ObservableObject {
     /// 只配 category、不激活；激活推迟到前台/起播，
     /// 失败时由 .active 回调补调
     private(set) static var audioSessionActivated = false
-    /// 前台补激活已退避重试次数（2.3.3，问题 3）：成
-    /// 功清零，失败最多再退 2 次（1s/2s）
+    /// 前台补激活已退避重试次数（2.3.3，问题 3；2.3.7
+    /// 放宽到 3 次，R4）：成功清零，失败最多再退 3 次
+    /// （1s/2s/4s）
     private static var audioSessionActivationRetries = 0
 
     /// 只配 category（2.3.3，问题 3）：启动时 App
@@ -2602,18 +2607,22 @@ final class PlaybackEngine: ObservableObject {
         }
     }
 
-    /// 前台补激活（2.3.3，问题 3）：scene 回 .active
-    /// 后补调一次；仍失败则 1s/2s 退避最多 2 次，且
-    /// 仅当前台态才重试，退后台不空转。init 里不循
-    /// 环重试（后台态必败且拖慢启动）
+    /// 前台补激活（2.3.3，问题 3；2.3.7 放宽，R4）：
+    /// scene 回 .active 后补调一次；仍失败则 1s/2s/4s
+    /// 退避最多 3 次，且仅当前台态才重试，退后台不
+    /// 空转。init 里不循环重试（后台态必败且拖慢启动）
     static func retryAudioSessionActivationIfNeeded() {
         guard !audioSessionActivated else { return }
         guard UIApplication.shared.applicationState == .active else { return }
         if activateAudioSession() { return }
-        guard audioSessionActivationRetries < 2 else { return }
+        guard audioSessionActivationRetries < 3 else { return }
         audioSessionActivationRetries += 1
-        let delay: TimeInterval =
-            audioSessionActivationRetries == 1 ? 1 : 2
+        let delay: TimeInterval
+        switch audioSessionActivationRetries {
+        case 1: delay = 1
+        case 2: delay = 2
+        default: delay = 4
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             retryAudioSessionActivationIfNeeded()
         }
@@ -2622,6 +2631,60 @@ final class PlaybackEngine: ObservableObject {
     static func configureAudioSession() {
         configureAudioSessionCategory()
         activateAudioSession()
+    }
+
+    /// 播放后台恢复租约（2.3.7，R1）：音频在退后台
+    /// 后断掉时系统会挂起 App，恢复链（看门狗/重建/
+    /// 自愈）全是主队列任务、挂起时不执行——租约给
+    /// 恢复留约 30 秒执行窗口。仿 DiaryBackgroundLease
+    /// 的锁防重复 end；幂等开始（已有未结束租约时不
+    /// 重复建）。只在有播放意图时开始；回前台/链终局/
+    /// 用户暂停/到期时结束
+    private final class PlaybackBackgroundLease {
+        private let lock = NSLock()
+        private var identifier: UIBackgroundTaskIdentifier = .invalid
+        private var ended = false
+
+        func start(named name: String) {
+            lock.lock()
+            let canStart = !ended && identifier == .invalid
+            lock.unlock()
+            guard canStart else { return }
+            let id = UIApplication.shared.beginBackgroundTask(
+                withName: name
+            ) { [weak self] in
+                guard let self else { return }
+                DiaryStore.shared.add(
+                    "后台播放恢复租约到期：后台时间被收回"
+                )
+                self.finish()
+            }
+            lock.lock()
+            if ended {
+                lock.unlock()
+                if id != .invalid {
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+                return
+            }
+            identifier = id
+            lock.unlock()
+        }
+
+        func finish() {
+            lock.lock()
+            if ended {
+                lock.unlock()
+                return
+            }
+            ended = true
+            let target = identifier
+            identifier = .invalid
+            lock.unlock()
+            if target != .invalid {
+                UIApplication.shared.endBackgroundTask(target)
+            }
+        }
     }
 
     // MARK: 加载
@@ -5346,6 +5409,13 @@ final class PlaybackEngine: ObservableObject {
     private func handleSoftwareStall(generation: Int) {
         guard generation == loadGeneration,
               activeKernel == .software else { return }
+        // 后台恢复租约（2.3.7，R1）：后台检出停滞
+        // 时开始——退后台后一段时间才出现的停滞，
+        // 退后台那一刻的租约可能已到期，重开一个
+        if UIApplication.shared.applicationState != .active,
+           intentToPlay {
+            beginPlaybackBackgroundLeaseIfNeeded()
+        }
         let (isDecode, evidence) = softwareStallIsDecodeStall()
         // 链级定性落账（2.2.17）：判过解码停滞就把
         // 证据记到链上，终局呈现沿用解码类，不许后
@@ -5858,6 +5928,9 @@ final class PlaybackEngine: ObservableObject {
 
     func pause() {
         intentToPlay = false
+        // 用户暂停即结束租约（2.3.7，R1）：无播放
+        // 意图，后台恢复不必再留时间
+        endPlaybackBackgroundLease()
         if activeKernel == .software {
             softwareControl?.kernelPause()
             isPlaying = false
@@ -5987,6 +6060,13 @@ final class PlaybackEngine: ObservableObject {
             )
             return
         }
+        // 后台恢复租约（2.3.7，R1）：后台进恢复链
+        // 时开始——首帧超时/加载超时类失败不走
+        // handleSoftwareStall，此处是唯一入口
+        if UIApplication.shared.applicationState != .active,
+           intentToPlay {
+            beginPlaybackBackgroundLeaseIfNeeded()
+        }
         // 装载已随释放作废（2.2.9）：已释放装载的迟
         // 到失败（看门狗漏网/内核回调/周期卡死判定）
         // 不许再进恢复链——链的「无剩余变体→重装同
@@ -6099,24 +6179,33 @@ final class PlaybackEngine: ObservableObject {
         // 2.2.5 线 A：时限改按前台活跃时长计
         // （chainActiveElapsed，退后台挂起段扣除），
         // 不再按墙钟一回来就判死
-        // 软解兜底收口补问（2.3.0，症状 5 H2）：75 秒收口
-        // 原本不经过兜底评估——重建 #2 与收口同秒落地时
-        // 兜底永无机会（#76/#81：重建 2/2 用满后本窗无软
-        // 解兜底行）。收口前先问一次：重建已满 2 次、链
-        // 已定性解码停滞、软解未试过时，改软解重开并把
-        // 总时限顺延 20 秒（链时钟前移 20 秒），而不是
-        // 直接终局；链内只兜一次（chainForceSoftwareDecode
-        // 置位后本支不再命中）
+        // 软解兜底收口补问（2.3.0，症状 5 H2；2.3.7
+        // 放宽，R3）：75 秒收口原本不经过兜底评估——
+        // 重建 #2 与收口同秒落地时兜底永无机会（#76/
+        // #81：重建 2/2 用满后本窗无软解兜底行）。收口
+        // 前先问一次：软解未试过、且链已卡死（解码停
+        // 滞重建已用满，或首帧超时 ≥2 次）时，改软解
+        // 重开并把总时限顺延 20 秒（链时钟前移 20 秒），
+        // 而不是直接终局；链内只兜一次
+        // （chainForceSoftwareDecode 置位后本支不再命
+        // 中）。2.3.7 放宽的理由：#101 影子链首帧超时
+        // 撞 75 秒终局时全程无兜底行——首帧超时不一
+        // 定能定性为解码停滞（证据不指向解码面），旧
+        // 门槛把它挡在门外；收口已是最后一搏，软解重
+        // 开一次的代价远小于直接终局
         if chainActiveElapsed > 75,
            activeKernel == .software,
-           decodeRebuildsThisChain >= 2,
            !chainForceSoftwareDecode,
-           chainDecodeStallEvidence != nil,
-           let current = currentRequest {
+           let current = currentRequest,
+           (chainDecodeStallEvidence != nil
+            && decodeRebuildsThisChain >= 2)
+           || firstFrameTimeoutsThisChain >= 2 {
             chainStartedAt = chainStartedAt.addingTimeInterval(20)
             DiaryStore.shared.add(
-                "恢复链 75 秒收口前补问软解兜底：重建已用满、"
-                    + "定性解码停滞，改软解重开并顺延预算 20 秒"
+                "恢复链 75 秒收口前补问软解兜底：链已卡死（"
+                    + "解码停滞重建 \(decodeRebuildsThisChain)/2"
+                    + " · 首帧超时 \(firstFrameTimeoutsThisChain) 次）"
+                    + "，改软解重开并顺延预算 20 秒"
             )
             escalateToSoftwareDecode(
                 reason: "75 秒收口前补问", current: current
@@ -6188,17 +6277,52 @@ final class PlaybackEngine: ObservableObject {
         }
     }
 
+    /// 播放后台恢复租约实例（2.3.7，R1）：退后台
+    /// 有播放意图时开始，回前台/链终局/用户暂停时
+    /// 结束；后台检出恢复时也开始（覆盖退后台后
+    /// 一段时间才出现的停滞）
+    private var playbackBackgroundLease: PlaybackBackgroundLease?
+
+    /// 开始播放后台恢复租约（2.3.7，R1）：幂等
+    private func beginPlaybackBackgroundLeaseIfNeeded() {
+        if playbackBackgroundLease == nil {
+            playbackBackgroundLease = PlaybackBackgroundLease()
+        }
+        playbackBackgroundLease?.start(
+            named: "lvguo-playback-recovery"
+        )
+    }
+
+    /// 结束播放后台恢复租约（2.3.7，R1）：幂等
+    private func endPlaybackBackgroundLease() {
+        playbackBackgroundLease?.finish()
+        playbackBackgroundLease = nil
+    }
+
     /// app 退后台（2.2.5 线 A）：恢复链计时进入挂
     /// 起段；重复进入不叠加（以首个时刻为准）
     func noteAppBackgrounded() {
         if chainSuspendedSince == nil {
             chainSuspendedSince = Date()
         }
+        // 后台恢复租约（2.3.7，R1）：有播放意图时
+        // 开始——音频在退后台瞬间/之后短暂断掉时，
+        // 系统会挂起 App，恢复链跑不起来；租约给
+        // 恢复留约 30 秒执行窗口。用户已暂停时不开始
+        if intentToPlay {
+            beginPlaybackBackgroundLeaseIfNeeded()
+        }
     }
 
     /// app 回前台（2.2.5 线 A）：结算刚结束的挂起
     /// 段并入累计；链还在恢复中时记一行扣除留痕
     func noteAppForegrounded() {
+        // 回前台即结束租约（2.3.7，R1）与重置自暂
+        // 停自愈额度（2.3.7，R2）：放守卫之前——
+        // 挂起段为空时本函数提前返回，租约与自愈
+        // 额度仍须复位
+        endPlaybackBackgroundLease()
+        softwareControl?.resetSelfPauseHeal()
         guard let since = chainSuspendedSince else { return }
         chainSuspendedSince = nil
         let suspended = Date().timeIntervalSince(since)
@@ -6803,6 +6927,9 @@ final class PlaybackEngine: ObservableObject {
     }
 
     private func failNow(reason: String, raw: String) {
+        // 链终局即结束租约（2.3.7，R1）：不再恢复，
+        // 后台时间不必再留
+        endPlaybackBackgroundLease()
         // 终局失败通知（2.3.0，症状 4 H1）：页面侧据此
         // 关小窗/把灵动岛置暂停态——与页面是否在前台无关
         onTerminalFailure?()
