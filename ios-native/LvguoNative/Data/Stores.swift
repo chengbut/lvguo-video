@@ -405,6 +405,28 @@ struct StationHistoryEntry: Identifiable {
         ]
     }
 
+    /// 回推给模块的条目字典（2.2.22 B1）：字段名与拉取
+    /// 格式同名（见 ModuleHistorySync.entries 的解析口
+    /// 径），模块可用同一套解析认领；episodeIndex 按拉
+    /// 取口径给 1 基集号；dramaId 与 sourceId 同时给，
+    /// 模块按自己方便的认（dramaId 是 "模块id:源内id"
+    /// 复合键，sourceId 是源内 id）
+    func toSyncJSON() -> [String: Any] {
+        [
+            "title": title,
+            "dramaId": dramaId,
+            "sourceId": resolvedSourceId,
+            "coverURL": coverURL,
+            "totalEpisodes": totalEpisodes,
+            "episodeLabel": episodeLabel,
+            "episodeIndex": episodeNumber,
+            "positionSeconds": position,
+            "durationSeconds": duration,
+            "updatedAt": AppData.isoString(updatedAt),
+            "favorite": favorite,
+        ]
+    }
+
     static func fromJSON(_ dict: [String: Any]) -> StationHistoryEntry? {
         var entry = StationHistoryEntry()
         entry.dramaId = JSON.dictString(dict["dramaId"])
@@ -603,6 +625,25 @@ final class HistoryStore: ObservableObject {
         save()
     }
 
+    /// 截断口径（2.2.22 A1/A2）：总量超上限时，
+    /// `protected` 里的条目（本地独有 / 新收藏）优先
+    /// 保留，其余按 updatedAt 倒序取满；protected 本
+    /// 身超上限时只留最新的上限条。旧版先全量排序再
+    /// prefix(limit)，模块一次返回 491 条就把本地独
+    /// 有历史全挤掉（2.2.20 同步丢数据根因）。
+    private static func capped(
+        _ entries: [StationHistoryEntry],
+        protectedIds: Set<String>
+    ) -> [StationHistoryEntry] {
+        let sorted = entries.sorted { $0.updatedAt > $1.updatedAt }
+        guard sorted.count > limit else { return sorted }
+        let keptProtected = sorted.filter { protectedIds.contains($0.dramaId) }
+        let rest = sorted.filter { !protectedIds.contains($0.dramaId) }
+        let kept = Array(keptProtected.prefix(limit))
+        let keptRest = Array(rest.prefix(max(limit - kept.count, 0)))
+        return (kept + keptRest).sorted { $0.updatedAt > $1.updatedAt }
+    }
+
     /// 模块历史同步合并（修复轮 35）：把模块经 account
     /// 通道返回的历史条目并入本地——同 dramaId 以同步
     /// 条目为准，本地独有的条目不动、不删；合并后按
@@ -618,6 +659,7 @@ final class HistoryStore: ObservableObject {
         var merged = 0
         var favoriteCount = 0
         var next = entries
+        var mergedIds = Set<String>()
         for var entry in synced {
             guard !entry.dramaId.isEmpty, !entry.title.isEmpty
             else { continue }
@@ -631,11 +673,32 @@ final class HistoryStore: ObservableObject {
             }
             next.removeAll { $0.dramaId == entry.dramaId }
             next.append(entry)
+            mergedIds.insert(entry.dramaId)
             merged += 1
         }
         guard merged > 0 else { return (0, 0) }
-        next.sort { $0.updatedAt > $1.updatedAt }
-        entries = Array(next.prefix(Self.limit))
+        // 截断修复（2.2.22 A1）：本地独有条目（本次
+        // 同步 payload 里没有的 dramaId）永不被截断；
+        // 300 上限只截同步进来的条目。截断发生时前后
+        // 各落一行日记，让日记能验证保留/截掉数。
+        let localOnlyCount = next.filter { !mergedIds.contains($0.dramaId) }.count
+        let syncedCount = next.count - localOnlyCount
+        if next.count > Self.limit {
+            DiaryStore.shared.add(
+                "历史合并截断前：本地独有 \(localOnlyCount) 条、同步条目 \(syncedCount) 条，共计 \(next.count) 条（上限 \(Self.limit)）"
+            )
+        }
+        let protectedIds = Set(
+            next.map { $0.dramaId }.filter { !mergedIds.contains($0) }
+        )
+        entries = Self.capped(next, protectedIds: protectedIds)
+        if next.count > Self.limit {
+            let keptLocal = entries.filter { !mergedIds.contains($0.dramaId) }.count
+            let keptSynced = entries.count - keptLocal
+            DiaryStore.shared.add(
+                "历史合并截断后：保留本地独有 \(keptLocal) 条、保留同步条目 \(keptSynced) 条（上限 \(Self.limit)，截掉 \(next.count - entries.count) 条）"
+            )
+        }
         save()
         return (merged, favoriteCount)
     }
@@ -646,6 +709,10 @@ final class HistoryStore: ObservableObject {
         guard let index = entries.firstIndex(where: { $0.dramaId == dramaId })
         else { return }
         entries[index].favorite = favorite
+        // 收藏/取消收藏是写操作（2.2.22 C1）：时间戳
+        // 更新为现在，否则双向合并时新旧判错（旧时间
+        // 的收藏改动会被模块的旧条目盖掉）
+        entries[index].updatedAt = Date()
         save()
     }
 
@@ -659,8 +726,10 @@ final class HistoryStore: ObservableObject {
         }
         var entry = entry
         entry.favorite = true
+        // 新收藏的条目受保护（2.2.22 A2）：截断只挤
+        // 掉最旧的非保护条目，不许把新收藏本身挤掉
         entries.insert(entry, at: 0)
-        entries = Array(entries.prefix(Self.limit))
+        entries = Self.capped(entries, protectedIds: [entry.dramaId])
         save()
     }
 

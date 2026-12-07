@@ -468,6 +468,20 @@ struct MineView: View {
             DiaryStore.shared.add(
                 "历史同步：模块 \(module.id) 返回 \(parsed.count) 条、并入 \(merged) 条（其中收藏 \(favorites) 条）"
             )
+            // 回推（2.2.22 B2，双向同步的宿主侧）：拉完
+            // 把合并后的本地全量推给模块；推失败只记日
+            // 记，不改拉取结果与提示文案。拉取本身失败
+            // 时走下面的 catch，不推
+            let pushItems = historyStore.entries.map { $0.toSyncJSON() }
+            if let accepted = await provider.pushHistory(items: pushItems) {
+                DiaryStore.shared.add(
+                    "历史回推：向模块 \(module.id) 推送 \(pushItems.count) 条（接受 \(accepted) 条）"
+                )
+            } else {
+                DiaryStore.shared.add(
+                    "历史回推失败：模块 \(module.id)（未实现或返回异常），拉取结果不受影响"
+                )
+            }
             loginNotice = LoginNotice(
                 text: merged > 0
                     ? "已同步 \(merged) 条历史记录。"

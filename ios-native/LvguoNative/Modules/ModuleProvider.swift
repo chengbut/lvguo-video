@@ -309,6 +309,32 @@ struct ModuleProvider {
         return data
     }
 
+    /// 历史回推（2.2.22，双向同步的宿主侧）：把合并后
+    /// 的本地全量经 accountEntry("pushHistory", {items})
+    /// 推给模块；模块未实现/返回错误/未知能力时返回 nil，
+    /// 不抛错。推送失败绝不能影响拉取结果（调用方只记
+    /// 日记）。返回模块接受的条数（data.accepted），缺
+    /// 该字段也按未实现处理。解包沿用 accountProfile
+    /// 的方式（{ok,data} 信封或直接字典）
+    func pushHistory(items: [[String: Any]]) async -> Int? {
+        let raw: Any?
+        do {
+            raw = try await pool.call(
+                "accountEntry",
+                arguments: ["pushHistory", ["items": items]]
+            )
+        } catch {
+            return nil
+        }
+        guard let dict = raw as? [String: Any] else { return nil }
+        if let ok = dict["ok"] as? Bool, !ok { return nil }
+        let data = (dict["data"] as? [String: Any]) ?? dict
+        guard data["accepted"] != nil,
+              !(data["accepted"] is NSNull)
+        else { return nil }
+        return Int(JSON.dictInt(data["accepted"]))
+    }
+
     /// 账号状态摘要（修复轮 37）：经单入口查 status，
     /// 只回「已登录（账号名）/ 未登录」一句给界面展示；
     /// 查不到返回 nil。账号名只进界面提示，不进日记
@@ -341,14 +367,33 @@ struct ModuleProvider {
         var profile = ModuleAccountProfile()
         profile.loggedIn = (data["loggedIn"] as? Bool) ?? false
         profile.name = JSON.dictString(data["name"])
-        let avatarText = JSON.dictString(data["avatar"])
+        // 头像字段别名兜底（2.2.22）：标准字段是 avatar；
+        // 模块没给 avatar 时按顺序另认 avatarUrl、
+        // avatar_url、headImg、headimgurl，取第一个非
+        // 空字符串。加载逻辑不变（仍是 AsyncImage 直拉，
+        // 仍要求 http/https 直链）。日记只记用了哪个
+        // 字段名，不记头像地址（名字和头像地址绝不进
+        // 日记的规矩不变）
+        let avatarFields = [
+            "avatar", "avatarUrl", "avatar_url", "headImg", "headimgurl",
+        ]
+        var avatarField = ""
+        var avatarText = ""
+        for field in avatarFields {
+            let text = JSON.dictString(data[field])
+            if !text.isEmpty {
+                avatarField = field
+                avatarText = text
+                break
+            }
+        }
         if let url = URL(string: avatarText),
            let scheme = url.scheme?.lowercased(),
            scheme == "https" || scheme == "http" {
             profile.avatarURL = url
         }
         DiaryStore.shared.add(
-            "账号资料读取：模块 \(manifest.id)（\(profile.loggedIn ? "已登录" : "未登录")，有头像：\(profile.avatarURL == nil ? "否" : "是")）"
+            "账号资料读取：模块 \(manifest.id)（\(profile.loggedIn ? "已登录" : "未登录")，有头像：\(profile.avatarURL == nil ? "否" : "是")\(avatarField.isEmpty ? "" : "（字段：\(avatarField)）")）"
         )
         return profile
     }
