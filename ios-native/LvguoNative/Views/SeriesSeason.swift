@@ -6,6 +6,8 @@ import Foundation
 /// 里合成一个选季入口。只认明确标记（第X季 / 第X部 /
 /// Season N / S1·S2），不猜裸数字后缀，避免把不相干
 /// 的剧误合并。
+/// （2.3.5 补推：上一轮 CI job 排队 15 分钟未获 macos-26
+/// runner 即被取消，未编译；本行仅为重触发 CI，无行为改动）
 struct SeriesSeason {
     /// 系列名（去掉季标记后的标题，比较用已归一化）
     let base: String

@@ -41,7 +41,10 @@
 - 协调员复核：选季 parse/sMarkerSpan 全文读过（失败分支正确推进 searchFrom，无死循环）；控件新增标识逐个 grep 到定义；`pipPossibleNow`、`contentMode(for:)` 全仓零残留引用；损坏签名扫描干净（`guard!`、`)??`、`,!` 零命中；`[a-z0-9]!` 仅旧有 `video!`/`url!`/`as!` 各处，非本次新增）；六文件括号平衡。
 - 各工人按 swift_pre_push_check 做静态扫；本机无 Xcode/swift、无真机，第一道真编译是 CI，需真机验收：选季行出现与切换、EQ 拖动即时变、字幕/音轨面板出现与切换、8 档比例逐档、锁屏 3 倍速显示。
 
-## 改动文件
+## CI 记录
+
+- 第一推 commit `f85060d4`，run 47854775585：job 排队 15 分钟未获 macos-26 runner、零步骤即被取消（conclusion: cancelled），未编译，非代码问题；工作流 `concurrency.cancel-in-progress: false`，无新推送顶掉它；GitHub MCP 无 rerun 工具。补推重触发（SeriesSeason.swift 仅加注释行，无行为改动）。
+- 补推 commit 待填，run 待填。
 
 - `ios-native/LvguoNative/Views/SeriesSeason.swift`
 - `ios-native/LvguoNative/Views/DramaDetailView.swift`
