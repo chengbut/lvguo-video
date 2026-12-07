@@ -8,6 +8,8 @@ import Foundation
 /// 的剧误合并。
 /// （2.3.5 补推：上一轮 CI job 排队 15 分钟未获 macos-26
 /// runner 即被取消，未编译；本行仅为重触发 CI，无行为改动）
+/// （2.3.5 再补推：run 47866516879 同样排队 15 分 01 秒未获
+/// macos-26 runner 被取消，未编译；本行仅为重触发 CI，无行为改动）
 struct SeriesSeason {
     /// 系列名（去掉季标记后的标题，比较用已归一化）
     let base: String
