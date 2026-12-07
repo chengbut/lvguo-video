@@ -42,7 +42,6 @@
 
 /* Begin PBXBuildFile section */
 		AA00000000000000000000C3 /* KSPlayer in Frameworks */ = {isa = PBXBuildFile; productRef = AA00000000000000000000C2 /* KSPlayer */; };
-		AA00000000000000000000C6 /* TDLibKit in Frameworks */ = {isa = PBXBuildFile; productRef = AA00000000000000000000C5 /* TDLibKit */; };
 		BB00000000000000000000D5 /* PlaybackActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB00000000000000000000D4 /* PlaybackActivityAttributes.swift */; };
 		BB00000000000000000000D6 /* LvguoWidgets.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = BB00000000000000000000D1 /* LvguoWidgets.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
@@ -77,7 +76,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA00000000000000000000C3 /* KSPlayer in Frameworks */,
-				AA00000000000000000000C6 /* TDLibKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -133,7 +131,6 @@
 			name = LvguoNative;
 			packageProductDependencies = (
 				AA00000000000000000000C2 /* KSPlayer */,
-				AA00000000000000000000C5 /* TDLibKit */,
 			);
 			productName = LvguoNative;
 			productReference = AA00000000000000000000A1 /* LvguoNative.app */;
@@ -195,7 +192,6 @@
 			mainGroup = AA00000000000000000000A4;
 			packageReferences = (
 				AA00000000000000000000C1 /* XCRemoteSwiftPackageReference "KSPlayer" */,
-				AA00000000000000000000C4 /* XCRemoteSwiftPackageReference "TDLibKit" */,
 			);
 			productRefGroup = AA00000000000000000000A5 /* Products */;
 			projectDirPath = "";
@@ -402,14 +398,6 @@
 				version = 2.3.4;
 			};
 		};
-		AA00000000000000000000C4 /* XCRemoteSwiftPackageReference "TDLibKit" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/Swiftgram/TDLibKit.git";
-			requirement = {
-				kind = exactVersion;
-				version = 1.5.2-tdlib-1.8.71-96f502d3;
-			};
-		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -417,11 +405,6 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AA00000000000000000000C1 /* XCRemoteSwiftPackageReference "KSPlayer" */;
 			productName = KSPlayer;
-		};
-		AA00000000000000000000C5 /* TDLibKit */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = AA00000000000000000000C4 /* XCRemoteSwiftPackageReference "TDLibKit" */;
-			productName = TDLibKit;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
