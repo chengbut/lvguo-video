@@ -743,6 +743,15 @@ final class HistoryStore: ObservableObject {
         save()
     }
 
+    /// 按源清空（2.3.1）：只删该模块的条目，其他源
+    /// 的不动；空 id 不操作。历史页跟随当前源后清
+    /// 空菜单只清当前源，绝不能继续调全清
+    func clear(source: String) {
+        guard !source.isEmpty else { return }
+        entries.removeAll { $0.source == source }
+        save()
+    }
+
     private func save() {
         AppData.writeJSON(entries.map { $0.toJSON() }, to: file)
     }

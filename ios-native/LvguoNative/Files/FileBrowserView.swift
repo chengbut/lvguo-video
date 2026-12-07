@@ -200,7 +200,45 @@ struct FileBrowserView: View {
                     .buttonStyle(.plain)
                 }
             }
+            // 收藏入口（2.3.1 记录级收藏）：长按视频行
+            // 收藏/取消收藏；无记录时先写一条零进度记录
+            // （副作用是该文件同时进历史显示「未开始」，
+            // 与站源 favoriteEntry 建条行为一致）
+            .contextMenu {
+                if entry.isVideo {
+                    Button {
+                        toggleFavorite(entry)
+                    } label: {
+                        Label(
+                            isFavorite(entry) ? "取消收藏" : "收藏",
+                            systemImage: isFavorite(entry)
+                                ? "star.slash" : "star"
+                        )
+                    }
+                }
+            }
         }
+    }
+
+    /// 该文件的收藏状态（2.3.1）：无记录即未收藏
+    private func isFavorite(_ entry: FileEntry) -> Bool {
+        fileStore.progressFor(client.progressKey(entry))?.favorite ?? false
+    }
+
+    /// 收藏开关（2.3.1）：无记录时先写一条零进度
+    /// 记录再置标记；取消时只改标记、不删记录
+    private func toggleFavorite(_ entry: FileEntry) {
+        let key = client.progressKey(entry)
+        if fileStore.progressFor(key) == nil {
+            fileStore.saveProgress(
+                key,
+                position: 0, duration: 0,
+                title: entry.name,
+                sourceName: source.name, sourceId: source.id,
+                ref: entry.href
+            )
+        }
+        fileStore.setFavorite(key: key, favorite: !isFavorite(entry))
     }
 
     private func entryLabel(_ entry: FileEntry, progress: FileProgress?) -> some View {

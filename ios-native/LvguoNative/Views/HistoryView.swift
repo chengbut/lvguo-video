@@ -23,7 +23,12 @@ struct HistoryView: View {
     @EnvironmentObject private var fileStore: FileSourceStore
     @EnvironmentObject private var settings: SettingsStore
 
-    @State private var sourceKind: SourceKind = .station
+    /// 跟随的源类（2.3.1）：删掉本站的分段切换，
+    /// 跟首页同款口径走资源页「设为当前」的统一当前
+    /// （最后设的那类赢）；锁定模式（收藏页）同样走它
+    private var sourceKind: SourceKind {
+        settings.homeFollowKind == "file" ? .file : .station
+    }
     @State private var notice: String?
     @State private var resumingId: String?
     @State private var playRequest: PlaybackRequest?
@@ -34,7 +39,6 @@ struct HistoryView: View {
     @State private var resumingStationId: String?
     @State private var showPlayer = false
     @State private var query = ""
-    @State private var sourceFilter = ""
     /// 收藏锁定模式（2.2.21）：true = 收藏页签，只显
     /// 示收藏；false = 历史页签，显示全部。默认 false，
     /// 历史页签与「我的」里的观看记录入口都不用传参
@@ -47,12 +51,6 @@ struct HistoryView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                // 收藏锁定模式不分来源：文件记录没有收
-                // 藏标记，分段切过去就不再是「只显示收藏」
-                if !lockedFavoritesOnly {
-                    GlassSegmentedControl(selection: $sourceKind)
-                        .padding(.top, 8)
-                }
                 if let notice {
                     Text(notice)
                         .font(.footnote)
@@ -71,13 +69,21 @@ struct HistoryView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        if sourceKind == .station {
-                            Button("清空站源历史", role: .destructive) {
-                                historyStore.clear()
+                        // 清空只清当前源（2.3.1）：站源调按源
+                        // 清、文件调按源清，绝不能走全清（会
+                        // 误删其他源的历史）；锁定模式下语义
+                        // 是取消收藏、不是删记录
+                        if lockedFavoritesOnly {
+                            Button("清空当前源收藏", role: .destructive) {
+                                clearCurrentFavorites()
+                            }
+                        } else if sourceKind == .station {
+                            Button("清空当前源历史", role: .destructive) {
+                                historyStore.clear(source: moduleStore.currentSourceId)
                             }
                         } else {
-                            Button("清空文件记录", role: .destructive) {
-                                fileStore.clearProgress()
+                            Button("清空当前文件源记录", role: .destructive) {
+                                fileStore.clearProgress(sourceId: currentFileSourceId)
                             }
                         }
                     } label: {
@@ -123,40 +129,30 @@ struct HistoryView: View {
         return .earlier
     }
 
-    /// 筛选来源只列当前实际存在的来源（修复轮 20，
-    /// 条目 1）：旧版按历史记录里出现过的源生成 chip，
-    /// 模块已卸载的源也照样挂在行里（用户 21:17 定
-    /// 「源不存在了就不显示」）。现按已装模块过滤；
-    /// 选中的源消失时落到第一个现存源（轮 26 起按
-    /// 源分开显示、无「全部来源」，见 selectedSource）
-    private var sourceOptions: [String] {
-        let installed = Set(moduleStore.modules.map(\.id))
-        var seen: [String] = []
-        for entry in historyStore.entries
-        where !seen.contains(entry.source)
-            && installed.contains(entry.source) {
-            seen.append(entry.source)
-        }
-        return seen
-    }
-
     private func sourceName(_ sourceId: String) -> String {
         moduleStore.modules.first { $0.id == sourceId }?.name ?? sourceId
     }
 
-    /// 当前显示的源（修复轮 26，用户定）：历史页按源
-    /// 分开显示、不再混排——没有「全部来源」这一档，
-    /// 选哪个源只显示哪个源；未选或所选源已消失时
-    /// 落到第一个现存源
-    private var selectedSource: String {
-        if sourceOptions.contains(sourceFilter) {
-            return sourceFilter
-        }
-        return sourceOptions.first ?? ""
+    /// 当前站源名（2.3.1）：跟随当前模块；没有可用
+    /// 模块时落到「站源」，不留空名
+    private var currentStationName: String {
+        moduleStore.currentModule?.name ?? "站源"
     }
 
+    /// 当前文件源 id（2.3.1）：currentSourceId 为空
+    /// 时按 currentSource 的回落口径取第一个现存源
+    private var currentFileSourceId: String {
+        fileStore.currentSourceId.isEmpty
+            ? (fileStore.currentSource?.id ?? "")
+            : fileStore.currentSourceId
+    }
+
+    /// 按当前源过滤（2.3.1）：站源只显示当前模块的
+    /// 条目；没有当前模块时不过滤（全部显示，点进
+    /// 去按条目提示模块不在）
     private func matches(_ entry: StationHistoryEntry) -> Bool {
-        if !selectedSource.isEmpty, entry.source != selectedSource {
+        if !moduleStore.currentSourceId.isEmpty,
+           entry.source != moduleStore.currentSourceId {
             return false
         }
         // 收藏过滤（2.2.21）：锁定模式只显示收藏，
@@ -170,25 +166,31 @@ struct HistoryView: View {
             || sourceName(entry.source).lowercased().contains(keyword)
     }
 
+    /// 清空当前源收藏（2.3.1）：只取消收藏标记，不删
+    /// 记录——站源逐条调 setFavorite，文件逐条调
+    /// fileStore.setFavorite；绝不能走全清
+    private func clearCurrentFavorites() {
+        if sourceKind == .station {
+            for entry in historyStore.entries
+            where entry.source == moduleStore.currentSourceId
+                && entry.favorite {
+                historyStore.setFavorite(dramaId: entry.dramaId, favorite: false)
+            }
+        } else {
+            guard !currentFileSourceId.isEmpty else { return }
+            for record in fileStore.records
+            where record.progress.favorite
+                && record.progress.sourceId == currentFileSourceId {
+                fileStore.setFavorite(key: record.key, favorite: false)
+            }
+        }
+    }
+
     @ViewBuilder
     private var stationContent: some View {
         VStack(spacing: 12) {
             searchField
-            if sourceOptions.count > 1 {
-                sourceChips
-            }
             stationGrid
-        }
-        // 筛选切换补过渡动画（修复轮 15，F3）
-        .animation(.easeInOut(duration: 0.2), value: sourceFilter)
-        // 选中源消失回落（修复轮 20，条目 1；轮 26 改
-        // 落点）：当前筛选源被卸载后 sourceOptions 不
-        // 再包含它，清掉选择、由 selectedSource 落到
-        // 第一个现存源，不留一个筛不出任何东西的死筛选
-        .onChange(of: sourceOptions) { _, options in
-            if !sourceFilter.isEmpty, !options.contains(sourceFilter) {
-                sourceFilter = ""
-            }
         }
         .onAppear {
             // 历史封面预取（修复轮 15，F4）
@@ -223,76 +225,27 @@ struct HistoryView: View {
         .padding(.horizontal)
     }
 
-    /// 源 chip 的锚定 id（修复轮 20，条目 2）
-    private static func sourceChipID(_ source: String) -> String {
-        "history-src-\(source)"
-    }
-
-    private var sourceChips: some View {
-        // 左缘裁切修复（修复轮 20，条目 2）：真机图量得
-        // chip 行整体左移 ≈43pt——首 chip 被切掉半字，
-        // 而同页搜索框、网格左缘都在 16pt 正常，偏移
-        // 只发生在横向 ScrollView 内部（内容初始偏
-        // 移）。修法：横向边距改走 contentMargins（滚
-        // 动内容口径），并用 ScrollViewReader 在出现
-        // 时把首 chip 锚定左缘，初始偏移确定性归零。
-        // 轮 26 起没有「全部来源」chip，锚定第一个源
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(sourceOptions, id: \.self) { sourceId in
-                        sourceChip(title: sourceName(sourceId), value: sourceId)
-                            .id(Self.sourceChipID(sourceId))
-                    }
-                }
-            }
-            .contentMargins(.horizontal, 16, for: .scrollContent)
-            .onAppear {
-                if let first = sourceOptions.first {
-                    proxy.scrollTo(Self.sourceChipID(first), anchor: .leading)
-                }
-            }
-        }
-    }
-
-    private func sourceChip(title: String, value: String) -> some View {
-        let selected = selectedSource == value
-        return Button {
-            sourceFilter = value
-        } label: {
-            Text(title)
-                .font(.subheadline.weight(selected ? .semibold : .regular))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-        }
-        .buttonStyle(.plain)
-        .glassEffect(
-            selected ? .regular.tint(.white.opacity(0.35)) : .regular,
-            in: Capsule()
-        )
-    }
-
     @ViewBuilder
     private var stationGrid: some View {
         let visible = historyStore.entries.filter(matches)
-        if historyStore.entries.isEmpty {
-            ContentUnavailableView(
-                "暂无观看记录",
-                systemImage: "clock.arrow.circlepath",
-                description: Text("从站源看过的剧会出现在这里。")
-            )
-        } else if visible.isEmpty {
+        if visible.isEmpty {
             if lockedFavoritesOnly {
                 ContentUnavailableView(
                     "暂无收藏",
                     systemImage: "star",
-                    description: Text("这个来源还没有收藏的剧。在详情页点星标收藏。")
+                    description: Text("「\(currentStationName)」还没有收藏的剧。在详情页点星标收藏。")
+                )
+            } else if historyStore.entries.filter({ $0.source == moduleStore.currentSourceId }).isEmpty {
+                ContentUnavailableView(
+                    "「\(currentStationName)」还没有观看记录",
+                    systemImage: "clock.arrow.circlepath",
+                    description: Text("从「\(currentStationName)」看过的剧会出现在这里。")
                 )
             } else {
                 ContentUnavailableView(
                     "没有匹配的观看记录",
                     systemImage: "magnifyingglass",
-                    description: Text("换个关键词或来源试试。")
+                    description: Text("换个关键词试试。")
                 )
             }
         } else {
@@ -347,6 +300,8 @@ struct HistoryView: View {
                 .padding(.horizontal)
                 .padding(.bottom, 16)
             }
+            // 切源回顶（2.3.1）：源一切换即重建滚动容器、回到顶部
+            .id("history-station-\(moduleStore.currentSourceId)")
         }
     }
 
@@ -435,21 +390,47 @@ struct HistoryView: View {
 
     // MARK: - 文件
 
+    /// 当前文件源的播放记录（2.3.1）：只取当前源的，
+    /// 锁定模式再只取已收藏的
+    private var visibleFileRecords: [FileHistoryRecord] {
+        guard !currentFileSourceId.isEmpty else { return [] }
+        return fileStore.records.filter {
+            $0.progress.sourceId == currentFileSourceId
+                && (!lockedFavoritesOnly || $0.progress.favorite)
+        }
+    }
+
     @ViewBuilder
     private var fileList: some View {
-        if fileStore.records.isEmpty {
+        if fileStore.currentSource == nil {
             ContentUnavailableView(
-                "暂无文件记录",
-                systemImage: "clock",
-                description: Text("播过的文件会记在这里，点开就能接着播。")
+                "还没有文件源",
+                systemImage: "folder.badge.plus",
+                description: Text("去「资源」页添加文件源。")
             )
+        } else if visibleFileRecords.isEmpty {
+            if lockedFavoritesOnly {
+                ContentUnavailableView(
+                    "这个文件源还没有收藏",
+                    systemImage: "star",
+                    description: Text("在文件浏览里长按文件收藏，或在历史里左滑收藏。")
+                )
+            } else {
+                ContentUnavailableView(
+                    "这个文件源还没有播放记录",
+                    systemImage: "clock",
+                    description: Text("播过的文件会记在这里，点开就能接着播。")
+                )
+            }
         } else {
             List {
-                ForEach(fileStore.records) { record in
+                ForEach(visibleFileRecords) { record in
                     fileRow(record)
                 }
             }
             .listStyle(.plain)
+            // 切源回顶（2.3.1）：源一切换即重建列表、回到顶部
+            .id("history-file-\(fileStore.currentSourceId)")
         }
     }
 
@@ -492,6 +473,16 @@ struct HistoryView: View {
             Button("删除", role: .destructive) {
                 fileStore.removeProgress(record.key)
             }
+        }
+        .swipeActions(edge: .leading) {
+            // 收藏开关（2.3.1 记录级收藏）：锁定模式下
+            // 取消收藏即该行消失（过滤条件不再满足）
+            Button(record.progress.favorite ? "取消收藏" : "收藏") {
+                fileStore.setFavorite(
+                    key: record.key, favorite: !record.progress.favorite
+                )
+            }
+            .tint(appearance.themeColor.seed)
         }
     }
 

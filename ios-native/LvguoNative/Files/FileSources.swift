@@ -125,7 +125,9 @@ struct FileSource: Identifiable, Equatable {
     }
 }
 
-/// 文件播放进度：字段与 Dart FileProgress.toJson 完全一致。
+/// 文件播放进度：字段与 Dart FileProgress.toJson 一致，
+/// 另加原生侧收藏标记 favorite（2.3.1 记录级收藏，
+/// Dart 侧没有；旧数据读入为 false，无需迁移）。
 struct FileProgress {
     var position: Double = 0
     var duration: Double = 0
@@ -135,6 +137,7 @@ struct FileProgress {
     var sourceId: String = ""
     var url: String = ""
     var ref: String = ""
+    var favorite: Bool = false
 
     var finished: Bool { duration > 1 && position >= duration - 1 }
 
@@ -143,7 +146,7 @@ struct FileProgress {
             "position": position, "duration": duration,
             "updatedAt": AppData.isoString(updatedAt),
             "title": title, "sourceName": sourceName, "sourceId": sourceId,
-            "url": url, "ref": ref,
+            "url": url, "ref": ref, "favorite": favorite,
         ]
     }
 
@@ -157,6 +160,7 @@ struct FileProgress {
         progress.sourceId = JSON.dictString(dict["sourceId"])
         progress.url = JSON.dictString(dict["url"])
         progress.ref = JSON.dictString(dict["ref"])
+        progress.favorite = JSON.dictBool(dict["favorite"])
         return progress
     }
 }
@@ -271,11 +275,30 @@ final class FileSourceStore: ObservableObject {
         record.sourceId = sourceId ?? previous?.sourceId ?? ""
         record.url = url ?? previous?.url ?? ""
         record.ref = ref ?? previous?.ref ?? ""
+        // 收藏继承（2.3.1）：进度回写不许把收藏抹掉
+        record.favorite = previous?.favorite ?? false
         progress[key] = record
         if progress.count > Self.progressLimit {
-            let sorted = progress.sorted { $0.value.updatedAt > $1.value.updatedAt }
+            // 收藏保护（2.3.1）：淘汰时先保收藏记录，
+            // 再按最近播放排——与站源 capped 同款
+            let sorted = progress.sorted {
+                if $0.value.favorite != $1.value.favorite {
+                    return $0.value.favorite
+                }
+                return $0.value.updatedAt > $1.value.updatedAt
+            }
             progress = Dictionary(uniqueKeysWithValues: sorted.prefix(Self.progressLimit).map { ($0.key, $0.value) })
         }
+        saveProgressMap()
+    }
+
+    /// 收藏开关（2.3.1 记录级收藏）：无记录时无操作；
+    /// 改标记后 updatedAt 刷现在（与站源 setFavorite 同款）
+    func setFavorite(key: String, favorite: Bool) {
+        guard var record = progress[key] else { return }
+        record.favorite = favorite
+        record.updatedAt = Date()
+        progress[key] = record
         saveProgressMap()
     }
 
@@ -287,6 +310,15 @@ final class FileSourceStore: ObservableObject {
     func clearProgress() {
         guard !progress.isEmpty else { return }
         progress = [:]
+        saveProgressMap()
+    }
+
+    /// 按源清空播放记录（2.3.1）：只删该源的记录，
+    /// 其他源不动；空 id 不操作。历史页跟随当前源后
+    /// 清空菜单只清当前源，绝不能继续调全清
+    func clearProgress(sourceId: String) {
+        guard !sourceId.isEmpty else { return }
+        progress = progress.filter { $0.value.sourceId != sourceId }
         saveProgressMap()
     }
 

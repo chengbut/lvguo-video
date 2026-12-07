@@ -7,6 +7,17 @@ private enum MixedPageResult {
     case failure(Error)
 }
 
+/// 源类（2.3.1）：分段控件随历史页切换删除，枚举保留
+/// 给首页跟随逻辑用——首页与历史页、收藏页都按它走
+/// 资源页「设为当前」的统一当前
+enum SourceKind: String, CaseIterable, Identifiable {
+    case station = "站源"
+    case file = "文件源"
+
+    var id: String { rawValue }
+    var title: String { rawValue }
+}
+
 /// 首页：站源模式接当前模块的真实数据（分类 + 列表），
 /// 文件源模式列出已配置的文件源（与资源页同一份数据），
 /// 点开进浏览页 / HTTP 直链直接播（对齐 Flutter 版信息架构）。

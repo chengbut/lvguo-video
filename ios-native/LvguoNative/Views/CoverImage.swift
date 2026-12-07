@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 封面模糊修饰器，对齐 Flutter CoverBlurScope.blurs：
 /// 模糊按钮开启 && (本页是探索面 || 模糊所有界面) &&
@@ -62,5 +63,63 @@ struct CoverFrame: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
+    }
+}
+
+/// 可变宽高比封面框（2.3.1 瀑布流）：封面按真实比例
+/// 撑高，不定死 2:3；宽高比从缓存图量得（image.size），
+/// 未载入前按 2:3 占位，钳制在 2:3～16:9 之间，无封面
+/// 固定 2:3。只供片库瀑布流用；CoverFrame 不动（站源、
+/// 历史、搜索三处共用，仍要 2:3 定死防串格）。
+/// 量比与 CoverImageView 共用同一份缓存图（在途请求
+/// 合并，不会重复下载）；量到比之前先复位 2:3，格子
+/// 复用时不留旧图的比例。
+struct VariableCoverFrame: View {
+    let coverURL: String
+    var cornerRadius: CGFloat = 10
+
+    @State private var aspectRatio: CGFloat = 2.0 / 3.0
+
+    var body: some View {
+        Color.clear
+            .aspectRatio(aspectRatio, contentMode: .fit)
+            .overlay {
+                ZStack {
+                    RoundedRectangle(cornerRadius: cornerRadius)
+                        .fill(.quaternary)
+                    if coverURL.isEmpty {
+                        Image(systemName: "play.rectangle.on.rectangle")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        CoverImageView(url: URL(string: coverURL))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
+            .task(id: coverURL) { await measure() }
+    }
+
+    @MainActor
+    private func measure() async {
+        aspectRatio = 2.0 / 3.0
+        guard let url = URL(string: coverURL), !coverURL.isEmpty else { return }
+        if let cached = CoverImageCache.shared.image(for: url) {
+            apply(cached)
+            return
+        }
+        if let loaded = await CoverImageCache.shared.load(
+            url: url, maxPixelSize: 512
+        ), !Task.isCancelled {
+            apply(loaded)
+        }
+    }
+
+    private func apply(_ image: UIImage) {
+        guard image.size.height > 0 else { return }
+        let ratio = image.size.width / image.size.height
+        aspectRatio = min(max(ratio, 2.0 / 3.0), 16.0 / 9.0)
     }
 }

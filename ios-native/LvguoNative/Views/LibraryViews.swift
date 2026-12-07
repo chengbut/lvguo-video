@@ -83,35 +83,71 @@ struct LibrarySectionView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
-                spacing: 14
-            ) {
-                ForEach(shows) { show in
-                    NavigationLink {
-                        LibraryShowView(showId: show.id)
-                    } label: {
-                        LibraryPosterCell(show: show)
+            // 瀑布流（2.3.1）：两列，列间距 12、行间距
+            // 14，按下标奇偶一次分列定死——不按载入后
+            // 的高度动态重分列，条目不会在左右列跳动。
+            // 外层已是首页 ScrollView，不再嵌套滚动容器
+            HStack(alignment: .top, spacing: 12) {
+                LazyVStack(spacing: 14) {
+                    ForEach(leftShows) { show in
+                        NavigationLink {
+                            LibraryShowView(showId: show.id)
+                        } label: {
+                            LibraryPosterCell(show: show)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
+                .frame(maxWidth: .infinity)
+                LazyVStack(spacing: 14) {
+                    ForEach(rightShows) { show in
+                        NavigationLink {
+                            LibraryShowView(showId: show.id)
+                        } label: {
+                            LibraryPosterCell(show: show)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .frame(maxWidth: .infinity)
             }
         }
         .sheet(isPresented: $showSettings) {
             LibrarySettingsView()
         }
+        .onAppear {
+            // 进场暖缓存（2.3.1）：封面宽高比从缓存图量，
+            // 先预取一遍，未载入的格子少跳动
+            CoverImageCache.prefetch(
+                urls: shows.compactMap { URL(string: $0.coverURL) }
+            )
+        }
+    }
+
+    /// 左列：下标偶数的剧目（瀑布流分列一次定死）
+    private var leftShows: [ScrapedShow] {
+        shows.enumerated()
+            .filter { $0.offset.isMultiple(of: 2) }
+            .map(\.element)
+    }
+
+    /// 右列：下标奇数的剧目
+    private var rightShows: [ScrapedShow] {
+        shows.enumerated()
+            .filter { !$0.offset.isMultiple(of: 2) }
+            .map(\.element)
     }
 }
 
-/// 海报格：固定封面 + 剧名 + 集数（未匹配的带标记）
+/// 海报格：可变高度封面 + 剧名 + 集数（未匹配的带标记）
+/// 封面走 VariableCoverFrame（2.3.1 瀑布流）：按真实
+/// 比例撑高，不再用定死 2:3 的 CoverFrame
 private struct LibraryPosterCell: View {
     let show: ScrapedShow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            // 同首页格（修复轮 31 改 CoverFrame）：2:3
-            // 定死 + 图层强制裁切，防横版封面串格
-            CoverFrame(coverURL: show.coverURL, cornerRadius: 10)
+            VariableCoverFrame(coverURL: show.coverURL, cornerRadius: 10)
             Text(show.title)
                 .font(.subheadline.weight(.medium))
                 .lineLimit(1)
