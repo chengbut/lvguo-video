@@ -2145,6 +2145,15 @@ final class PlaybackEngine: ObservableObject {
     /// 软解——同解码器同配置再试是 #63 证伪的路。
     /// 链重置与播成功时清零
     private var chainForceSoftwareDecode = false
+    /// 恢复链总步数（#108）：解码重建、软解兜底与
+    /// scheduleRecovery 取址重装共用一个计数——旧
+    /// 版只有取址重装计 recoveryAttempts（上限
+    /// 6），重建/软解不计数，两类交替时链能走十余
+    /// 步、首帧超时 6 次仍不落失败页（#108 实证：
+    /// 后台挂起扣除后 75 秒活跃时限也迟迟不到）。
+    /// handleFailure 据它封顶整链步数；链重置与播
+    /// 成功时清零
+    private var chainRecoverySteps = 0
     private var recovering = false
     /// 恢复/重试取址任务句柄（修复轮 14，H6）：旧版两个
     /// Task 不捕获代次、不可取消，醒来无条件 load 旧集
@@ -2205,6 +2214,18 @@ final class PlaybackEngine: ObservableObject {
     /// 只能对着封面/转圈干等。代次守卫与取消口径同
     /// recoveryTask；证据到达即取消
     private var firstFrameWatchdogTask: Task<Void, Never>?
+    /// 硬解错误爆发监测（#108）：软件内核打开期间
+    /// 0.4 秒一拍读 FFmpeg 日志桥的硬解错误计数，
+    /// 爆发（增量 ≥20，与卡顿定性同口径）且 1 秒
+    /// 确认窗内进度未恢复/错误仍在涨时，提前进
+    /// handleSoftwareStall 走重建/软解阶梯——旧版
+    /// 计数只在停滞看门狗（5 秒一拍、位置 10 秒没
+    /// 推进）落锤时被动读，#108 退后台硬解会话失
+    /// 效（-12903）+ POC 级联 122 次，11 秒后才定
+    /// 性。每次 startSoftwareKernel 重新武装（计数
+    /// 基线随 beginSession 归零），load/shutdown/
+    /// retire 当场取消
+    private var hardwareDecodeBurstTask: Task<Void, Never>?
     /// 本次内核打开的首帧证据已到（软件内核 = 首帧
     /// 已渲染；系统内核 = 条目 readyToPlay，与播放页
     /// 切集卡的既有口径一致）；每次打开由 arm 复位
@@ -2487,6 +2508,8 @@ final class PlaybackEngine: ObservableObject {
         retryTask = nil
         firstFrameWatchdogTask?.cancel()
         firstFrameWatchdogTask = nil
+        hardwareDecodeBurstTask?.cancel()
+        hardwareDecodeBurstTask = nil
         intentToPlay = false
         player.pause()
         itemStatusObservation?.invalidate()
@@ -2526,6 +2549,8 @@ final class PlaybackEngine: ObservableObject {
         loadRetired = true
         firstFrameWatchdogTask?.cancel()
         firstFrameWatchdogTask = nil
+        hardwareDecodeBurstTask?.cancel()
+        hardwareDecodeBurstTask = nil
         recoveryTask?.cancel()
         recoveryTask = nil
         retryTask?.cancel()
@@ -2739,6 +2764,8 @@ final class PlaybackEngine: ObservableObject {
         retryTask = nil
         firstFrameWatchdogTask?.cancel()
         firstFrameWatchdogTask = nil
+        hardwareDecodeBurstTask?.cancel()
+        hardwareDecodeBurstTask = nil
         recovering = false
         // 软件会话代次失效（代次绑定修复）：新装载打
         // 开自己的软件会话前，旧会话的一切迟到回调
@@ -2811,6 +2838,7 @@ final class PlaybackEngine: ObservableObject {
             chainDecodeStallEvidence = nil
             chainSawHTTP403 = false
             chainForceSoftwareDecode = false
+            chainRecoverySteps = 0
             // 后台标记按本链发起方式落定（2.2.17）：
             // autoplay 为假 = 后台预热/影子装载起链
             chainIsBackground = !autoplay
@@ -4472,6 +4500,14 @@ final class PlaybackEngine: ObservableObject {
         if chainForceSoftwareDecode {
             routed.forceSoftwareDecode = true
         }
+        // 软解生效留痕（#108）：旧版标记注入无日记，
+        // 恢复链换变体后是否仍走软解无从核对——每次
+        // 打开落一行，巡查可直接确认标记跨变体保留
+        if routed.forceSoftwareDecode {
+            DiaryStore.shared.add(
+                "软件内核打开：软解标记生效（关硬件解码，FFmpeg 软解）"
+            )
+        }
         softwareRequest = routed
         // 密钥使用只记存在性（修复轮 10 红线）：值经
         // makeOptions 进 FFmpeg 选项字典，不经过这里
@@ -4498,6 +4534,9 @@ final class PlaybackEngine: ObservableObject {
         // 上面这只只管 loading 阶段；就绪后内核挂死、
         // 进度回调停摆由这只兜底
         armSoftwareStallWatchdog(generation: generation)
+        // 硬解错误爆发监测（#108）：爆发即提前进解码
+        // 阶梯，不等停滞看门狗 10 秒无进度才定性
+        armHardwareDecodeBurstMonitor(generation: generation)
     }
 
     /// 软件内核加载兜底（30 秒无首帧进展的最后收
@@ -5226,6 +5265,7 @@ final class PlaybackEngine: ObservableObject {
         chainFormatFatal = false
         chainDecodeStallEvidence = nil
         chainForceSoftwareDecode = false
+        chainRecoverySteps = 0
         // 链起点随成功续命（2.2.6 线 5 修 2）：旧版
         // chainStartedAt 只在新播放重置，长播放中
         // 途出故障时链龄早已超过 75 秒、首个失败即
@@ -5439,6 +5479,7 @@ final class PlaybackEngine: ObservableObject {
         if isDecode, decodeRebuildsThisChain < 2,
            let current = currentRequest {
             decodeRebuildsThisChain += 1
+            chainRecoverySteps += 1
             DiaryStore.shared.add(
                 "软件内核卡顿定性：解码停滞（\(evidence)），"
                     + "重建解码会话（第 \(decodeRebuildsThisChain) 次，"
@@ -5513,6 +5554,12 @@ final class PlaybackEngine: ObservableObject {
     ) {
         guard !chainForceSoftwareDecode else { return }
         chainForceSoftwareDecode = true
+        chainRecoverySteps += 1
+        // 标记同时盖到当前请求（#108）：链标记只活
+        // 在引擎状态里，currentRequest 本身不带——
+        // withVariant 复制、手动重试重开当前请求等
+        // 路径都靠请求自带标记才不丢软解
+        currentRequest?.forceSoftwareDecode = true
         DiaryStore.shared.add(
             "解码停滞软解兜底：重建上限已用满仍无首帧，改 FFmpeg 软解"
                 + "重开同一变体（\(reason)；链内首帧超时 "
@@ -5526,6 +5573,103 @@ final class PlaybackEngine: ObservableObject {
         lastProgressAt = Date()
         startSoftwareKernel(reopen, generation: loadGeneration)
         logDecodeRebuildRearmed()
+    }
+
+    /// 硬解错误爆发监测（#108）：0.4 秒一拍读日志
+    /// 桥硬解错误计数（-12903 会话失效 / -17694 输
+    /// 出为空 / hardware accelerator failed 三类签
+    /// 名，beginSession 时归零，基线在武装当刻同步
+    /// 捕获）。增量 ≥20（与 softwareStallIsDecode
+    /// Stall 定性同口径）进入 1 秒确认窗：窗内进度
+    /// 恢复且错误不再涨 = 瞬时抖动，基线前移不误
+    /// 杀；进度冻结、或位置靠墙钟/音频在走但错误
+    /// 仍在涨 = 硬解会话已死，提前进
+    /// handleSoftwareStall 走既有阶梯（重建 ≤2 →
+    /// 软解兜底 → 落页），不等停滞看门狗凑满 10
+    /// 秒无进度（#108 爆发后 11 秒才定性）。守卫：
+    /// 无播放意图（影子/预热/用户暂停）不触发且基
+    /// 线随计数前移（暂停期错误不攒到恢复时误
+    /// 杀，会话真失效会在恢复后重新爆发）；小窗真
+    /// 在播时不抢（与停滞看门狗同口径，基线不前
+    /// 移，小窗关闭后仍可检出）；已切软解的会话无
+    /// 硬解可爆发，直接收手。计数是日志桥全局量
+    /// （多引擎共用，定性既有口径），靠播放意图守
+    /// 卫把触发面收在正在播的那台引擎
+    private func armHardwareDecodeBurstMonitor(generation: Int) {
+        hardwareDecodeBurstTask?.cancel()
+        let baselineAtArm = FFmpegDiaryLogHandler.shared
+            .decodeErrorCount
+        hardwareDecodeBurstTask = Task { [weak self] in
+            var baseline = baselineAtArm
+            var candidateAt: Date?
+            var candidateCount = 0
+            var candidatePosition = 0.0
+            var candidateProgressAt = Date.distantPast
+            while true {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                guard let self, !Task.isCancelled,
+                      generation == self.loadGeneration,
+                      self.activeKernel == .software,
+                      !self.loadRetired, !self.didShutdown,
+                      self.phase != .failed,
+                      !self.playbackEnded
+                else { return }
+                if self.chainForceSoftwareDecode { return }
+                let count = FFmpegDiaryLogHandler.shared
+                    .decodeErrorCount
+                if count < baseline {
+                    // 新会话 beginSession 已把计数归零
+                    // （本监测未及重新武装）：基线跟随
+                    baseline = count
+                    candidateAt = nil
+                    continue
+                }
+                guard self.intentToPlay, !self.recovering,
+                      self.phase == .ready
+                        || self.phase == .loading,
+                      !self.softwarePipActuallyBlocking
+                else {
+                    if !self.intentToPlay {
+                        baseline = count
+                    }
+                    candidateAt = nil
+                    continue
+                }
+                if candidateAt == nil {
+                    guard count - baseline >= 20 else {
+                        continue
+                    }
+                    candidateAt = Date()
+                    candidateCount = count
+                    candidatePosition = self.currentTime
+                    candidateProgressAt = self.lastProgressAt
+                    continue
+                }
+                guard let since = candidateAt,
+                      Date().timeIntervalSince(since) >= 1.0
+                else { continue }
+                let progressed = self.currentTime
+                    > candidatePosition + 0.25
+                    || self.lastProgressAt > candidateProgressAt
+                if progressed, count <= candidateCount {
+                    // 瞬时爆发已自愈：进度在走、错误停
+                    // 涨，基线前移，本轮不触发
+                    baseline = count
+                    candidateAt = nil
+                    continue
+                }
+                DiaryStore.shared.add(
+                    "硬解错误爆发：计数 \(count)（增量 "
+                        + "\(count - baseline)），确认窗内"
+                        + (progressed
+                            ? "错误仍在涨" : "进度未恢复")
+                        + "，提前进解码阶梯，不等停滞看门狗"
+                )
+                self.lastProgressAt = Date()
+                self.handleSoftwareStall(generation: generation)
+                return
+            }
+        }
     }
 
     /// 软件内核独立看门狗（修复轮 14，H7）：每 5 秒
@@ -5795,6 +5939,7 @@ final class PlaybackEngine: ObservableObject {
                    let evidence =
                     self.firstFrameTimeoutDecodeEvidence() {
                     self.decodeRebuildsThisChain += 1
+                    self.chainRecoverySteps += 1
                     // 链级定性落账（2.2.17）：与
                     // handleSoftwareStall 同口径，终局
                     // 呈现沿用解码类
@@ -6192,6 +6337,58 @@ final class PlaybackEngine: ObservableObject {
             scheduleRecovery(reason: reason, raw: raw, attempt: recoveryAttempts)
             return
         }
+        // 解码定性阶梯拦截（#108）：本链已定性解码停
+        // 滞时，后续失败（首帧超时/加载兜底/内核报
+        // 错）不再进变体轮换——各变体同编码同解码
+        // 器，换画质档/同主机节点救不了硬解会话失效
+        // （#108 定性后仍轮换同主机 #5→#1→#2→#3→
+        // #4，首帧超时 6 次无失败页）。阶梯在此收
+        // 口：重建未满先重建、软解未试先软解、都试
+        // 过直接落失败页。例外：403 严格口径与回环
+        // 打开失败是数据面证据，照旧进轮换/重取址，
+        // 不被旧解码定性钉死
+        if activeKernel == .software,
+           let decodeEvidence = chainDecodeStallEvidence,
+           !loopbackOpenFailure,
+           !Self.failureLooksLikeHTTP403Strict(raw),
+           let current = currentRequest {
+            if decodeRebuildsThisChain < 2 {
+                decodeRebuildsThisChain += 1
+                chainRecoverySteps += 1
+                DiaryStore.shared.add(
+                    "恢复链解码阶梯：已定性解码停滞"
+                        + "（\(decodeEvidence)），不轮换同编码变体，"
+                        + "重建解码会话（第 \(decodeRebuildsThisChain) 次，"
+                        + "同计划同位置重开）"
+                )
+                var reopen = current
+                if currentTime > 1 {
+                    reopen.startPosition = currentTime
+                }
+                lastProgressAt = Date()
+                startSoftwareKernel(reopen, generation: loadGeneration)
+                logDecodeRebuildRearmed()
+                return
+            }
+            if !chainForceSoftwareDecode {
+                // 与 75 秒收口补问同口径：已超总时限
+                // 时软解最后一搏顺延 20 秒预算
+                if chainActiveElapsed > 75 {
+                    chainStartedAt = chainStartedAt
+                        .addingTimeInterval(20)
+                }
+                escalateToSoftwareDecode(
+                    reason: "解码定性后恢复拦截", current: current
+                )
+                return
+            }
+            DiaryStore.shared.add(
+                "恢复链解码阶梯：重建与软解均已试过仍失败"
+                    + "（\(decodeEvidence)），不轮换同编码变体，落失败页"
+            )
+            failNow(reason: reason, raw: raw)
+            return
+        }
         // 恢复链总时限（优化轮 ⑮）：单次用户播放从
         // 发起到落失败页最多 75 秒——旧版阶梯 6 次尝
         // 试叠加每次最长 30 秒加载超时与无超时的重新
@@ -6235,6 +6432,35 @@ final class PlaybackEngine: ObservableObject {
         if chainActiveElapsed > 75 {
             DiaryStore.shared.add(
                 "恢复链已达总时限 75 秒，停止重试"
+            )
+            failNow(reason: reason, raw: raw)
+            return
+        }
+        // 恢复链总步数封顶（#108）：75 秒按前台活跃
+        // 时长计，后台挂起扣除后链龄迟迟不到限；重
+        // 建/软解又不计 recoveryAttempts——两类手
+        // 段交替时整链无总上限（#108 首帧超时 6 次、
+        // 轮换 4 个变体仍不落页，用户手动退出）。步
+        // 数（重建+软解+取址重装）封顶 8：到顶先补
+        // 问一次软解（未试过且链已卡死时），否则落
+        // 失败页，不再无限转圈
+        if chainRecoverySteps >= 8 {
+            if activeKernel == .software,
+               !chainForceSoftwareDecode,
+               let current = currentRequest,
+               chainDecodeStallEvidence != nil
+                || firstFrameTimeoutsThisChain >= 2 {
+                DiaryStore.shared.add(
+                    "恢复链步数已达上限 8 步，收口前补问软解兜底"
+                )
+                escalateToSoftwareDecode(
+                    reason: "恢复链步数上限收口前补问",
+                    current: current
+                )
+                return
+            }
+            DiaryStore.shared.add(
+                "恢复链已达总步数上限 8 步，停止重试，落失败页"
             )
             failNow(reason: reason, raw: raw)
             return
@@ -6497,8 +6723,24 @@ final class PlaybackEngine: ObservableObject {
             return !target.isSelected
                 && !chainExcludedVariantURLs.contains(url.absoluteString)
         }
-        guard !variantCandidates.isEmpty else {
-            DiaryStore.shared.add("恢复链换变体：无剩余变体可换")
+        // 解码定性后不轮换同主机变体（#108）：同主
+        // 机各画质档同编码同解码器，硬解会话失效时
+        // 换档注定重演（#108 同主机连换 4 档全灭）。
+        // 只保留异主机候选（节点/编码可能不同）；
+        // 无异主机可换即报耗尽，由 handleFailure 的
+        // 解码阶梯拦截收口落页，不在此原样重装
+        let decodeClassified = chainDecodeStallEvidence != nil
+        let poolCandidates = decodeClassified
+            ? variantCandidates.filter {
+                ($0.url?.host ?? "") != failedHost
+            }
+            : variantCandidates
+        guard !poolCandidates.isEmpty else {
+            DiaryStore.shared.add(
+                decodeClassified
+                    ? "恢复链换变体：已定性解码停滞，不轮换同主机同编码变体，无异主机变体可换"
+                    : "恢复链换变体：无剩余变体可换"
+            )
             return (request, false, true)
         }
         // 主机级排除（2.2.5 线 A 补充）：候选先剔除
@@ -6506,13 +6748,13 @@ final class PlaybackEngine: ObservableObject {
         // 死主机上时退回变体级轮换（仅单主机可用
         // 不启用主机排除，避免无路可走）
         let excludedHosts = chainExcludedHosts
-        let liveHostCandidates = variantCandidates.filter {
+        let liveHostCandidates = poolCandidates.filter {
             !excludedHosts.contains($0.url?.host ?? "")
         }
         let hostExclusionApplied = excludedHosts.contains(failedHost)
             && !liveHostCandidates.isEmpty
         let pool = liveHostCandidates.isEmpty
-            ? variantCandidates : liveHostCandidates
+            ? poolCandidates : liveHostCandidates
         let ordered = pool.sorted { a, b in
             let qa = a.variant?.quality ?? 0
             let qb = b.variant?.quality ?? 0
@@ -6542,7 +6784,18 @@ final class PlaybackEngine: ObservableObject {
                 "恢复链换变体：排除 #\(selected.number)（主机 \(failedHost)），改选 #\(pick.number)（主机 \(pick.url?.host ?? "")）"
             )
         }
-        return (request.withVariant(variant), true, false)
+        var rotatedRequest = request.withVariant(variant)
+        // 软解标记跨变体保留（#108）：fresh 计划自带
+        // 标记恒假，withVariant 复制的也是假——链已
+        // 切软解时盖到改选请求上，不靠打开口二次注
+        // 入才成立
+        if chainForceSoftwareDecode {
+            rotatedRequest.forceSoftwareDecode = true
+            DiaryStore.shared.add(
+                "恢复链换变体：软解标记跨变体保留（改选变体仍走软解）"
+            )
+        }
+        return (rotatedRequest, true, false)
     }
 
     /// 恢复阶梯的一次取址调度（普通失败与格式类确认
@@ -6551,6 +6804,7 @@ final class PlaybackEngine: ObservableObject {
     /// 时普通失败继续阶梯、格式类直接报错。
     private func scheduleRecovery(reason: String, raw: String, attempt: Int) {
         recovering = true
+        chainRecoverySteps += 1
         // 代次校验（修复轮 14，H6）：任务捕获当前
         // loadGeneration，退避醒来与取址回来后各校验
         // 一次——代次已变（用户切了集、新 load 已复位
@@ -6744,6 +6998,13 @@ final class PlaybackEngine: ObservableObject {
                         )
                         return
                     }
+                }
+                // 软解标记跨重取址保留（#108）：模块回
+                // 的 fresh 计划标记恒假，链已切软解时
+                // 装载前盖上（轮换/重取址/原样重装三
+                // 路共用此落点）
+                if self.chainForceSoftwareDecode {
+                    fresh.forceSoftwareDecode = true
                 }
                 self.inRecoveryChain = true
                 self.load(fresh, autoplay: true, isSwitch: false)

@@ -66,8 +66,19 @@ final class KernelMemoryStore: ObservableObject {
     static let shared = KernelMemoryStore()
 
     /// 记忆键 → 内核（rawValue）。键形如 "src:<模块id>"
-    /// 或 "host:<主机名>"
+    /// 或 "host:<主机名>"。仅作主线程展示镜像（诊断页
+    /// 观察它）；真源是 lock 保护的 storage——record 可
+    /// 能从引擎的非主线程回调进来，直接改 @Published
+    /// 会在后台发 UI 更新（批次 D 线程安全）
     @Published private(set) var entries: [String: String] = [:]
+    private var storage: [String: String] = [:]
+    private let lock = NSLock()
+    private var publishGeneration = 0
+
+    /// 记忆条数上限（批次 D 缓存上限）：host 键随 CDN
+    /// 主机名增长无上限时，文件与诊断页列表都会一直
+    /// 膨胀；超限先淘汰 host 键、再淘汰 src 键
+    private static let maxEntries = 256
 
     private var fileURL: URL {
         AppData.directory.appendingPathComponent("kernel-memory.json")
@@ -75,7 +86,56 @@ final class KernelMemoryStore: ObservableObject {
 
     private init() {
         if let dict = AppData.readJSONDictionary(fileURL) {
-            entries = dict.compactMapValues { $0 as? String }
+            // 只收合法内核值与合理长度的键，旧文件里
+            // 的脏数据不进内存（批次 D）
+            storage = dict.compactMapValues { $0 as? String }
+                .filter {
+                    $0.key.count <= 256
+                        && PlaybackKernel(rawValue: $0.value) != nil
+                }
+            Self.trim(&storage, keeping: nil)
+            entries = storage
+        }
+    }
+
+    /// 超限淘汰：host 键优先（CDN 主机名最易膨胀）、
+    /// 同类按字典序确定性淘汰；keeping 指向刚记的键，
+    /// 永不淘汰它。调用方须已持 lock（init 除外）
+    private static func trim(
+        _ dict: inout [String: String], keeping: String?
+    ) {
+        guard dict.count > maxEntries else { return }
+        let victims = dict.keys
+            .filter { $0 != keeping }
+            .sorted {
+                let aHost = $0.hasPrefix("host:")
+                let bHost = $1.hasPrefix("host:")
+                if aHost != bHost { return aHost }
+                return $0 < $1
+            }
+        for key in victims.prefix(dict.count - maxEntries) {
+            dict[key] = nil
+        }
+    }
+
+    /// 把 storage 快照发到展示镜像：已在主线程直接赋，
+    /// 否则投递主队列，避免后台发 @Published 更新
+    private func publish(
+        _ snapshot: [String: String], generation: Int
+    ) {
+        // 代次校验：后台投递的旧快照不能盖掉更新的
+        // 一次 record/clear 已发出的镜像
+        let apply = { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let current = self.publishGeneration == generation
+            self.lock.unlock()
+            if current { self.entries = snapshot }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
         }
     }
 
@@ -100,7 +160,11 @@ final class KernelMemoryStore: ObservableObject {
 
     func kernel(for request: PlaybackRequest) -> PlaybackKernel? {
         let key = Self.key(for: request)
-        guard !key.isEmpty, let raw = entries[key] else { return nil }
+        guard !key.isEmpty else { return nil }
+        lock.lock()
+        let raw = storage[key]
+        lock.unlock()
+        guard let raw else { return nil }
         return PlaybackKernel(rawValue: raw)
     }
 
@@ -109,21 +173,39 @@ final class KernelMemoryStore: ObservableObject {
     @discardableResult
     func record(_ kernel: PlaybackKernel, for request: PlaybackRequest) -> Bool {
         let key = Self.key(for: request)
-        guard !key.isEmpty else { return false }
-        guard entries[key] != kernel.rawValue else { return false }
-        entries[key] = kernel.rawValue
-        AppData.writeJSON(entries, to: fileURL)
+        guard !key.isEmpty, key.count <= 256 else { return false }
+        lock.lock()
+        guard storage[key] != kernel.rawValue else {
+            lock.unlock()
+            return false
+        }
+        storage[key] = kernel.rawValue
+        Self.trim(&storage, keeping: key)
+        publishGeneration += 1
+        let generation = publishGeneration
+        let snapshot = storage
+        lock.unlock()
+        AppData.writeJSON(snapshot, to: fileURL)
+        publish(snapshot, generation: generation)
         return true
     }
 
     func clearAll() {
-        entries = [:]
-        AppData.writeJSON(entries, to: fileURL)
+        lock.lock()
+        storage = [:]
+        publishGeneration += 1
+        let generation = publishGeneration
+        lock.unlock()
+        AppData.writeJSON([String: String](), to: fileURL)
+        publish([:], generation: generation)
     }
 
     /// 诊断页展示行（按来源名排序）
     var displayEntries: [(key: String, source: String, kernel: PlaybackKernel)] {
-        entries
+        lock.lock()
+        let snapshot = storage
+        lock.unlock()
+        return snapshot
             .compactMap { key, raw in
                 PlaybackKernel(rawValue: raw).map {
                     (key: key, source: Self.displaySource(forKey: key), kernel: $0)

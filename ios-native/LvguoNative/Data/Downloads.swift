@@ -86,7 +86,8 @@ struct DownloadJob: Identifiable {
     static func fromJSON(_ dict: [String: Any]) -> DownloadJob? {
         var job = DownloadJob(id: JSON.dictString(dict["id"]))
         guard !job.id.isEmpty else { return nil }
-        job.kind = JSON.dictString(dict["kind"]).isEmpty ? "station" : JSON.dictString(dict["kind"])
+        let kind = JSON.dictString(dict["kind"])
+        job.kind = kind.isEmpty ? "station" : kind
         job.title = JSON.dictString(dict["title"])
         job.subtitle = JSON.dictString(dict["subtitle"])
         job.fileName = JSON.dictString(dict["fileName"])
@@ -594,14 +595,34 @@ final class DownloadManager: ObservableObject {
     }
 
     func pauseAll() {
+        // 批量操作只落盘一次（批次 D 去冗余）：旧版
+        // 每个任务各 update+save 一遍全表
+        var changed = false
         for job in jobs where job.state == "queued" || job.state == "downloading" {
-            pause(job)
+            if job.state == "queued" {
+                update(job.id, persist: false) { $0.state = "paused" }
+            } else {
+                pauseRequested.insert(job.id)
+                sessionDelegate.cancelTask(jobId: job.id)
+                runTasks[job.id]?.cancel()
+            }
+            changed = true
         }
+        if changed { save() }
     }
 
     func resumeAll() {
+        var changed = false
         for job in jobs where job.state == "paused" || job.state == "failed" {
-            resume(job)
+            update(job.id, persist: false) { target in
+                target.state = "queued"
+                target.error = ""
+            }
+            changed = true
+        }
+        if changed {
+            save()
+            pump()
         }
     }
 
@@ -631,8 +652,16 @@ final class DownloadManager: ObservableObject {
         sessionDelegate.cancelTask(jobId: job.id)
         pauseRequested.remove(job.id)
         runTasks[job.id]?.cancel()
+        // 先取目录再摘除任务：jobDirectory 靠 jobs 里
+        // 的 sourceGroup 拼路径，摘除后会拼错位置
+        let directory = jobDirectory(job.id)
         jobs.removeAll { $0.id == job.id }
-        try? FileManager.default.removeItem(at: jobDirectory(job.id))
+        // 删目录挪出主线程（批次 D）：已下载整集可能
+        // 上 GB/上千分片，同步删会卡界面；任务已从
+        // 列表摘除，后台删完即可
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: directory)
+        }
         save()
         // 正在下的被删时，run 收尾会清 runningIds 并推进队列
     }
@@ -738,12 +767,16 @@ final class DownloadManager: ObservableObject {
             let size = (try? FileManager.default.attributesOfItem(
                 atPath: output.path
             ))?[.size] as? Int64 ?? 0
-            for name in (try? FileManager.default.contentsOfDirectory(
-                atPath: directory.path
-            )) ?? [] where name != outputName {
-                try? FileManager.default.removeItem(
-                    at: directory.appendingPathComponent(name)
-                )
+            // 分片清理挪出主线程（批次 D）：上千分片
+            // 同步逐个删会卡界面，合并产物已就绪
+            Task.detached(priority: .utility) {
+                for name in (try? FileManager.default
+                    .contentsOfDirectory(atPath: directory.path)) ?? []
+                where name != outputName {
+                    try? FileManager.default.removeItem(
+                        at: directory.appendingPathComponent(name)
+                    )
+                }
             }
             update(jobId) { target in
                 target.fileName = outputName
@@ -812,15 +845,26 @@ final class DownloadManager: ObservableObject {
         let destination = directory.appendingPathComponent(
             current.fileName.isEmpty ? "video" : current.fileName
         )
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            sessionDelegate.register(
-                jobId: job.id,
-                destination: destination,
-                continuation: continuation
-            )
-            let task = session.downloadTask(with: request)
-            sessionDelegate.attach(task: task, jobId: job.id)
-            task.resume()
+        // 响应 Task 取消（批次 D 并发取消）：旧版只靠
+        // pause/delete 主动 cancelTask，其它取消路径
+        // 会让 continuation 一直挂着
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<Void, Error>) in
+                sessionDelegate.register(
+                    jobId: job.id,
+                    destination: destination,
+                    continuation: continuation
+                )
+                let task = session.downloadTask(with: request)
+                sessionDelegate.attach(task: task, jobId: job.id)
+                if Task.isCancelled {
+                    task.cancel()
+                }
+                task.resume()
+            }
+        } onCancel: { [sessionDelegate] in
+            sessionDelegate.cancelTask(jobId: job.id)
         }
     }
 
@@ -893,6 +937,11 @@ final class DownloadManager: ObservableObject {
         guard segmentIndex > 0 else {
             throw FileSourceFailure("播放列表里没有分片")
         }
+        // 分片数上限（批次 D）：正常整集远不及此，
+        // 防畸形播放列表让下载无限跑下去
+        guard segmentIndex <= 20000 else {
+            throw FileSourceFailure("播放列表分片过多")
+        }
         // 断点续传：已完整落盘的分片先计数（分片都是原子写，
         // 存在且非空即完整），循环里直接跳过
         func existingSize(_ fileName: String) -> Int64 {
@@ -924,18 +973,19 @@ final class DownloadManager: ObservableObject {
             if existingSize(fileName) > 0 {
                 continue
             }
-            let (data, http) = try await fetchData(
-                Self.request(url, headers: headers), moduleId: job.moduleId
-            )
-            guard (200...299).contains(http.statusCode) else {
-                throw FileSourceFailure("分片下载失败（HTTP \(http.statusCode)）")
-            }
-            // 原子写：临时文件写完再改名，半截分片不算已完成
+            // 分片直接落盘不进内存（批次 D）：旧版
+            // fetchData 整片读进 Data 再在主线程写盘，
+            // 大分片既占内存又卡界面；download(for:)
+            // 流式写临时文件，取消也随 Task 传播。
+            // 落位仍走 .part 改名，半截分片不算已完成
             let temp = directory.appendingPathComponent(fileName + ".part")
-            try data.write(to: temp)
+            let written = try await downloadSegment(
+                Self.request(url, headers: headers),
+                moduleId: job.moduleId, to: temp
+            )
             try? FileManager.default.removeItem(at: destination)
             try FileManager.default.moveItem(at: temp, to: destination)
-            totalBytes += Int64(data.count)
+            totalBytes += written
             if fileName != initFileName {
                 done += 1
             }
@@ -966,6 +1016,16 @@ final class DownloadManager: ObservableObject {
     private func dataSession(moduleId: String) -> URLSession {
         let key = "\(ProxySettings.generation)|\(moduleId)"
         if let existing = dataSessions[key] { return existing }
+        // 旧代理代次的会话淘汰（批次 D 缓存上限）：
+        // 旧版按 generation|module 无上限累积会话；
+        // finishTasksAndInvalidate 让在跑请求收尾后
+        // 自行释放，不打断正在下的分片
+        let prefix = "\(ProxySettings.generation)|"
+        for (oldKey, oldSession) in dataSessions
+        where !oldKey.hasPrefix(prefix) {
+            oldSession.finishTasksAndInvalidate()
+            dataSessions[oldKey] = nil
+        }
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
         ProxySettings.configure(
@@ -979,28 +1039,61 @@ final class DownloadManager: ObservableObject {
         return created
     }
 
-    private func fetchData(
-        _ request: URLRequest, moduleId: String
-    ) async throws -> (Data, HTTPURLResponse) {
+    /// 分片流式落盘（批次 D）：返回写入字节数；
+    /// 临时文件由调用方改名落位，失败时清理
+    private func downloadSegment(
+        _ request: URLRequest, moduleId: String, to temp: URL
+    ) async throws -> Int64 {
         var request = request
         request.allowsCellularAccess = !DownloadPolicy.wifiOnlyDownloads
-        let (data, response) = try await dataSession(moduleId: moduleId)
-            .data(for: request)
+        let (location, response) = try await dataSession(
+            moduleId: moduleId
+        ).download(for: request)
         guard let http = response as? HTTPURLResponse else {
+            try? FileManager.default.removeItem(at: location)
             throw FileSourceFailure("服务器响应异常")
         }
-        return (data, http)
+        guard (200...299).contains(http.statusCode) else {
+            try? FileManager.default.removeItem(at: location)
+            throw FileSourceFailure(
+                "分片下载失败（HTTP \(http.statusCode)）"
+            )
+        }
+        try? FileManager.default.removeItem(at: temp)
+        try FileManager.default.moveItem(at: location, to: temp)
+        let size = (try? FileManager.default.attributesOfItem(
+            atPath: temp.path
+        ))?[.size] as? Int64 ?? 0
+        return size
     }
 
     private func fetchText(
         _ url: URL, headers: [String: String], moduleId: String = ""
     ) async throws -> String {
-        let (data, http) = try await fetchData(
-            Self.request(url, headers: headers), moduleId: moduleId
-        )
+        // 播放列表大小上限（批次 D）：先流式落临时
+        // 文件、查大小再读入，超大响应不整份进内存
+        // （与模块侧 playlist 上限同为 4MB）
+        var request = Self.request(url, headers: headers)
+        request.allowsCellularAccess = !DownloadPolicy.wifiOnlyDownloads
+        let (location, response) = try await dataSession(
+            moduleId: moduleId
+        ).download(for: request)
+        defer { try? FileManager.default.removeItem(at: location) }
+        guard let http = response as? HTTPURLResponse else {
+            throw FileSourceFailure("服务器响应异常")
+        }
         guard (200...299).contains(http.statusCode) else {
             throw FileSourceFailure("播放列表拉取失败（HTTP \(http.statusCode)）")
         }
+        let size = (try? FileManager.default.attributesOfItem(
+            atPath: location.path
+        ))?[.size] as? Int ?? 0
+        guard size <= 4 << 20 else {
+            throw FileSourceFailure("播放列表过大")
+        }
+        let data = try await Task.detached(priority: .userInitiated) {
+            try Data(contentsOf: location)
+        }.value
         guard let text = String(data: data, encoding: .utf8) else {
             throw FileSourceFailure("播放列表不是文本")
         }
@@ -1097,6 +1190,11 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
     private var pending: [Int: Pending] = [:]       // taskIdentifier → Pending
     private var jobByTask: [Int: String] = [:]
     private var taskByJob: [String: Int] = [:]
+    /// 进度转发节流（批次 D）：didWriteData 高频
+    /// 回调旧版每次都投递主线程改 @Published jobs，
+    /// 下载页整表重绘被打满；每任务最多 4 次/秒，
+    /// 完成态由 run 收尾统一落定不靠进度
+    private var lastProgressAt: [String: Date] = [:]
     private weak var manager: DownloadManager?
 
     init(manager: DownloadManager) {
@@ -1160,6 +1258,7 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
         if let jobId {
             taskByJob.removeValue(forKey: jobId)
             tasks.removeValue(forKey: jobId)
+            lastProgressAt[jobId] = nil
         }
         lock.unlock()
         guard let entry else { return }
@@ -1190,8 +1289,18 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
     ) {
         lock.lock()
         let jobId = jobByTask[downloadTask.taskIdentifier]
+        var shouldForward = false
+        if let jobId {
+            let now = Date()
+            if now.timeIntervalSince(
+                lastProgressAt[jobId] ?? .distantPast
+            ) >= 0.25 {
+                lastProgressAt[jobId] = now
+                shouldForward = true
+            }
+        }
         lock.unlock()
-        guard let jobId, let manager else { return }
+        guard shouldForward, let jobId, let manager else { return }
         Task { @MainActor in
             manager.downloadProgress(
                 jobId: jobId,
@@ -1211,6 +1320,7 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
         if let jobId {
             taskByJob.removeValue(forKey: jobId)
             tasks.removeValue(forKey: jobId)
+            lastProgressAt[jobId] = nil
         }
         lock.unlock()
         entry?.continuation.resume(throwing: error)

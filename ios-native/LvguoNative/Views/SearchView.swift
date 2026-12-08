@@ -46,6 +46,24 @@ struct SearchView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
                 } else if let provider = store.currentProvider() {
+                    if let errorText {
+                        // 状态一致（批次 B）：已有结果时
+                        // 加载更多失败也要看得见、能重试，
+                        // 不再只在空结果时才显示错误
+                        HStack(spacing: 8) {
+                            Text(errorText)
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
+                            Spacer()
+                            Button("重试") {
+                                Task { await loadMore() }
+                            }
+                            .font(.footnote.weight(.medium))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                    }
                     LazyVGrid(
                         columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
                         spacing: 14
@@ -72,9 +90,12 @@ struct SearchView: View {
                                     .font(.subheadline)
                             }
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .glassEffect(.regular, in: Capsule())
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(
+                            Color.primary.opacity(0.06), in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                        .disabled(loadingMore)
                     }
                 }
             }
@@ -113,6 +134,8 @@ struct SearchView: View {
                         AppData.writeJSON([String](), to: recentsFile)
                     }
                     .font(.caption)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 FlowChips(items: recents) { text in
                     query = text
@@ -175,8 +198,11 @@ struct SearchView: View {
             items.append(contentsOf: result.items)
             page = next
             hasMore = result.hasMore
+            errorText = result.warning.isEmpty ? nil : result.warning
+            // 只预取新一页（批次 B）：旧页封面已预取过，
+            // 不再每翻一页把全部结果重拉一遍
             CoverImageCache.prefetch(
-                urls: items.compactMap { URL(string: $0.coverURL) }
+                urls: result.items.compactMap { URL(string: $0.coverURL) }
             )
         } catch {
             errorText = error.localizedDescription
@@ -200,8 +226,11 @@ private struct FlowChips: View {
                     .font(.footnote)
                     .lineLimit(1)
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .glassEffect(.regular, in: Capsule())
+                    .frame(minHeight: 44)
+                    .background(
+                        Color.primary.opacity(0.06), in: Capsule()
+                    )
+                    .contentShape(Capsule())
             }
         }
     }

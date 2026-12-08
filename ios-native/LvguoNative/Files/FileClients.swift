@@ -48,6 +48,10 @@ enum FileNetwork {
             config, effective: ProxySettings.effective(forModule: nil)
         )
         let created = URLSession(configuration: config)
+        // 旧会话优雅退役（批次 C）：原先只换引用不失效，
+        // 旧连接池一直挂着；finishTasksAndInvalidate 让
+        // 在飞请求跑完后释放
+        cachedSession?.finishTasksAndInvalidate()
         cachedSession = created
         cachedGeneration = generation
         return created
@@ -181,16 +185,33 @@ struct WebDavClient {
         return Self.parsePropfind(body, target: target)
     }
 
+    // 解析用正则缓存（批次 C）：原先每条目每字段现编译，
+    // 大目录一次列举即数百次编译。模式集固定，静态复用
+    private static let namespaceRegex = try? NSRegularExpression(
+        pattern: "<(/?)[A-Za-z0-9]+:"
+    )
+    private static let blockRegex = try? NSRegularExpression(
+        pattern: "<response>(.*?)</response>",
+        options: [.dotMatchesLineSeparators]
+    )
+    private static let fieldRegexes: [String: NSRegularExpression] =
+        Dictionary(uniqueKeysWithValues: [
+            "href", "displayname", "getcontenttype", "getcontentlength",
+        ].compactMap { tag in
+            (try? NSRegularExpression(
+                pattern: "<\(tag)>([^<]*)</\(tag)>"
+            )).map { (tag, $0) }
+        })
+
     /// 解析 multistatus 响应（对齐 Dart parsePropfind）
     static func parsePropfind(_ xml: String, target: URL) -> [FileEntry] {
-        let plain = xml.replacingOccurrences(
-            of: "<(/?)[A-Za-z0-9]+:", with: "<$1",
-            options: .regularExpression
-        )
+        let plain = namespaceRegex?.stringByReplacingMatches(
+            in: xml,
+            range: NSRange(xml.startIndex..., in: xml),
+            withTemplate: "<$1"
+        ) ?? xml
         func field(_ block: String, _ tag: String) -> String {
-            guard let regex = try? NSRegularExpression(
-                pattern: "<\(tag)>([^<]*)</\(tag)>"
-            ) else { return "" }
+            guard let regex = fieldRegexes[tag] else { return "" }
             let range = NSRange(block.startIndex..., in: block)
             guard let match = regex.firstMatch(in: block, range: range),
                   let valueRange = Range(match.range(at: 1), in: block) else {
@@ -207,9 +228,7 @@ struct WebDavClient {
         }
         let selfPath = normalize(target.path)
         var entries: [FileEntry] = []
-        guard let blockRegex = try? NSRegularExpression(
-            pattern: "<response>(.*?)</response>", options: [.dotMatchesLineSeparators]
-        ) else { return [] }
+        guard let blockRegex else { return [] }
         let fullRange = NSRange(plain.startIndex..., in: plain)
         for match in blockRegex.matches(in: plain, range: fullRange) {
             guard let blockRange = Range(match.range(at: 1), in: plain) else { continue }
@@ -231,11 +250,12 @@ struct WebDavClient {
                 }
                 path = dir + path
             }
-            if normalize(path) == selfPath { continue }
+            let normalizedPath = normalize(path)
+            if normalizedPath == selfPath { continue }
             let isDirectory = block.contains("<collection")
             var name = field(block, "displayname")
             if name.isEmpty {
-                name = normalize(path).split(separator: "/").last.map(String.init) ?? ""
+                name = normalizedPath.split(separator: "/").last.map(String.init) ?? ""
             } else {
                 name = name.removingPercentEncoding ?? name
             }
@@ -247,10 +267,17 @@ struct WebDavClient {
                 size: Int64(field(block, "getcontentlength")) ?? 0
             ))
         }
-        entries.sort {
-            if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
-            return $0.name.lowercased() < $1.name.lowercased()
-        }
+        // 排序键预计算（批次 C）：原先每次比较都 lowercased
+        // 两边，大目录 O(n log n) 次字符串分配
+        entries = entries
+            .map { (entry: $0, key: $0.name.lowercased()) }
+            .sorted {
+                if $0.entry.isDirectory != $1.entry.isDirectory {
+                    return $0.entry.isDirectory
+                }
+                return $0.key < $1.key
+            }
+            .map { $0.entry }
         return entries
     }
 }

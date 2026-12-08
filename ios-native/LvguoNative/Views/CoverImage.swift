@@ -31,6 +31,28 @@ extension View {
     }
 }
 
+/// 封面框内层（CoverFrame / VariableCoverFrame 共用，
+/// 原两处逐字重复）：底色 + 占位图标 / 封面图定界裁切
+private struct CoverFrameContent: View {
+    let coverURL: String
+    let cornerRadius: CGFloat
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .fill(.quaternary)
+            if coverURL.isEmpty {
+                Image(systemName: "play.rectangle.on.rectangle")
+                    .foregroundStyle(.secondary)
+            } else {
+                CoverImageView(url: URL(string: coverURL))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+            }
+        }
+    }
+}
+
 /// 网格封面框（修复轮 31）：2:3 定死、图层强制裁切
 /// 在框内——横版封面再宽也只能待在自己格子里。
 /// 教训（2.1.0 真机）：旧写法 RoundedRectangle +
@@ -48,18 +70,9 @@ struct CoverFrame: View {
         Color.clear
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
             .overlay {
-                ZStack {
-                    RoundedRectangle(cornerRadius: cornerRadius)
-                        .fill(.quaternary)
-                    if coverURL.isEmpty {
-                        Image(systemName: "play.rectangle.on.rectangle")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        CoverImageView(url: URL(string: coverURL))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .clipped()
-                    }
-                }
+                CoverFrameContent(
+                    coverURL: coverURL, cornerRadius: cornerRadius
+                )
             }
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
@@ -84,18 +97,9 @@ struct VariableCoverFrame: View {
         Color.clear
             .aspectRatio(aspectRatio, contentMode: .fit)
             .overlay {
-                ZStack {
-                    RoundedRectangle(cornerRadius: cornerRadius)
-                        .fill(.quaternary)
-                    if coverURL.isEmpty {
-                        Image(systemName: "play.rectangle.on.rectangle")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        CoverImageView(url: URL(string: coverURL))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .clipped()
-                    }
-                }
+                CoverFrameContent(
+                    coverURL: coverURL, cornerRadius: cornerRadius
+                )
             }
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
@@ -104,12 +108,19 @@ struct VariableCoverFrame: View {
 
     @MainActor
     private func measure() async {
-        aspectRatio = 2.0 / 3.0
-        guard let url = URL(string: coverURL), !coverURL.isEmpty else { return }
+        guard let url = URL(string: coverURL), !coverURL.isEmpty else {
+            aspectRatio = 2.0 / 3.0
+            return
+        }
+        // 缓存命中直接量比、不先复位 2:3：旧版无条件
+        // 复位再恢复，瀑布流格子每次重现都先塌回 2:3
+        // 再撑开，整列跟着跳；未命中才复位占位（防
+        // 复用时留旧图比例）
         if let cached = CoverImageCache.shared.image(for: url) {
             apply(cached)
             return
         }
+        aspectRatio = 2.0 / 3.0
         if let loaded = await CoverImageCache.shared.load(
             url: url, maxPixelSize: 512
         ), !Task.isCancelled {

@@ -21,7 +21,11 @@ final class CoverImageCache {
     /// 次请求——旧版每个格子各拉一遍，整页封面互相
     /// 抢带宽（2.0.9 真机历史页整页灰格的一环）
     private let lock = NSLock()
-    private var inFlight: [NSURL: Task<UIImage?, Never>] = [:]
+    /// 值带创建者令牌：只有创建者能清自己的登记。
+    /// 旧版每个等待者醒来都无条件清表——先醒者清掉
+    /// 后新登记的请求会被后醒者误删，同一封面随即
+    /// 重复下载（滚动快滑时整页封面互相抢带宽）
+    private var inFlight: [NSURL: (token: UUID, task: Task<UIImage?, Never>)] = [:]
 
     private init() {
         cache.countLimit = 300
@@ -67,42 +71,73 @@ final class CoverImageCache {
         lock.lock()
         if let existing = inFlight[key] {
             lock.unlock()
-            return await existing.value
+            return await existing.task.value
         }
+        let token = UUID()
         let task = Task.detached(priority: priority) {
-            () -> UIImage? in
+            [self] () -> UIImage? in
+            let image: UIImage?
             if let data = Self.diskData(for: url) {
-                return Self.downsampledImage(
+                image = Self.downsampledImage(
                     data: data, maxPixelSize: maxPixelSize
                 )
+            } else if let (data, _) = try? await URLSession.shared.data(from: url) {
+                Self.storeDiskData(data, for: url)
+                image = Self.downsampledImage(
+                    data: data, maxPixelSize: maxPixelSize
+                )
+            } else {
+                image = nil
             }
-            guard let (data, _) = try? await URLSession.shared.data(from: url)
-            else { return nil }
-            Self.storeDiskData(data, for: url)
-            return Self.downsampledImage(
-                data: data, maxPixelSize: maxPixelSize
-            )
+            // 回填内存缓存在任务内完成：等待者醒来前
+            // 缓存已就绪，后续同 URL 请求直接命中，
+            // 不再依赖某个等待者醒来后补写
+            if let image {
+                store(image, for: url)
+            }
+            return image
         }
-        inFlight[key] = task
+        inFlight[key] = (token, task)
         lock.unlock()
         let loaded = await task.value
         lock.lock()
-        inFlight[key] = nil
-        lock.unlock()
-        if let loaded {
-            store(loaded, for: url)
+        if inFlight[key]?.token == token {
+            inFlight[key] = nil
         }
+        lock.unlock()
         return loaded
     }
 
     /// 预取（修复轮 15，F4）：可见区外的封面先入缓存，
     /// 快滑时不再白格等网络
     static func prefetch(urls: [URL]) {
-        for url in urls where shared.image(for: url) == nil {
-            Task.detached(priority: .background) {
-                _ = await shared.load(
-                    url: url, maxPixelSize: 512, priority: .background
+        // 去重 + 只取未缓存的；并发封顶 12 路分批推进。
+        // 旧版每条 URL 起一个 detached 任务，整页/多页
+        // 条目一次预取就是上百个任务同时抢连接与解码，
+        // 反而拖慢正在看的封面（带宽不设限，但并发无
+        // 上限只会互相排队）；12 路已足够把管线填满
+        var seen = Set<URL>()
+        let pending = urls.filter {
+            seen.insert($0).inserted && shared.image(for: $0) == nil
+        }
+        guard !pending.isEmpty else { return }
+        Task.detached(priority: .background) {
+            var index = 0
+            while index < pending.count {
+                let batch = Array(
+                    pending[index..<min(index + 12, pending.count)]
                 )
+                await withTaskGroup(of: Void.self) { group in
+                    for url in batch {
+                        group.addTask {
+                            _ = await shared.load(
+                                url: url, maxPixelSize: 512,
+                                priority: .background
+                            )
+                        }
+                    }
+                }
+                index += batch.count
             }
         }
     }
@@ -136,17 +171,31 @@ final class CoverImageCache {
     private static func diskData(for url: URL) -> Data? {
         let file = diskFileURL(for: url)
         guard let data = try? Data(contentsOf: file) else { return nil }
-        // 命中刷新修改时间，淘汰按最久未用排序
-        try? FileManager.default.setAttributes(
-            [.modificationDate: Date()], ofItemAtPath: file.path
-        )
+        // 命中刷新修改时间，淘汰按最久未用排序——但
+        // 只在距上次刷新超过一天时才写元数据：旧版每
+        // 次命中都 setAttributes，整页封面滚动命中即
+        // 整页文件元数据写，纯浪费 IO；一天粒度对
+        // 200MB 上限的淘汰排序已经足够
+        let modified = (try? file.resourceValues(
+            forKeys: [.contentModificationDateKey]
+        ))?.contentModificationDate
+        if modified == nil
+            || Date().timeIntervalSince(modified ?? .distantPast) > 86_400 {
+            try? FileManager.default.setAttributes(
+                [.modificationDate: Date()], ofItemAtPath: file.path
+            )
+        }
         return data
     }
 
     private static func storeDiskData(_ data: Data, for url: URL) {
-        try? FileManager.default.createDirectory(
-            at: diskDirectory, withIntermediateDirectories: true
-        )
+        // 目录已存在时不再走 createDirectory（每次落盘
+        // 都付一遍建目录的系统调用）
+        if !FileManager.default.fileExists(atPath: diskDirectory.path) {
+            try? FileManager.default.createDirectory(
+                at: diskDirectory, withIntermediateDirectories: true
+            )
+        }
         try? data.write(to: diskFileURL(for: url), options: .atomic)
     }
 
@@ -233,12 +282,20 @@ struct CoverImageView: View {
 
     @MainActor
     private func load() async {
-        guard let url else { return }
+        guard let url else {
+            image = nil
+            fadedIn = false
+            return
+        }
         if let cached = CoverImageCache.shared.image(for: url) {
             image = cached
             fadedIn = true
             return
         }
+        // 格子复用到新 URL 时先撤旧图：旧版不复位，
+        // 新封面载入前（或载入失败时）一直顶着上一
+        // 条的封面，快滑时串图、失败时错图常驻
+        image = nil
         fadedIn = false
         let loaded = await CoverImageCache.shared.load(
             url: url, maxPixelSize: maxPixelSize

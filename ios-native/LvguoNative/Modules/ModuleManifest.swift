@@ -52,6 +52,12 @@ struct ModuleManifest: Equatable {
     )
 
     static func parse(_ data: Data) throws -> ModuleManifest {
+        // 清单大小上限与安装侧 manifestLimit 同口径
+        // （批次 D）：reload 直读磁盘文件时也不把超大
+        // 文件整份读进 JSON 解析
+        guard data.count <= 64 << 10 else {
+            throw ModuleValidationError(message: "manifest.json 过大")
+        }
         let object: Any
         do {
             object = try JSONSerialization.jsonObject(with: data)
@@ -72,8 +78,15 @@ struct ModuleManifest: Equatable {
         manifest.description = JSON.dictString(dict["description"])
         manifest.runtime = JSON.dictString(dict["runtime"])
         manifest.api = JSON.dictInt(dict["api"])
-        manifest.hosts = JSON.dictStringArray(dict["hosts"])
-        manifest.capabilities = JSON.dictStringArray(dict["capabilities"])
+        // 数组条数上限（批次 D 缓存/解析上限）：清单
+        // 本身已限 64KB，这里再防单字段塞满条目拖慢
+        // allowsHost 逐条匹配
+        manifest.hosts = Array(
+            JSON.dictStringArray(dict["hosts"]).prefix(256)
+        )
+        manifest.capabilities = Array(
+            JSON.dictStringArray(dict["capabilities"]).prefix(64)
+        )
         if let adult = dict["adult"] as? Bool {
             manifest.adult = adult
         }
@@ -82,7 +95,9 @@ struct ModuleManifest: Equatable {
         // 取值、删字段不影响模块 JSON 解析
         manifest.group = JSON.dictString(dict["group"])
         manifest.entryName = JSON.dictString(dict["entryName"])
-        manifest.mediaAuthPaths = JSON.dictStringArray(dict["mediaAuthPaths"])
+        manifest.mediaAuthPaths = Array(
+            JSON.dictStringArray(dict["mediaAuthPaths"]).prefix(256)
+        )
         manifest.loginEntry = JSON.dictString(dict["loginEntry"])
         manifest.historySyncEntry = JSON.dictString(dict["historySyncEntry"])
         try manifest.validate()

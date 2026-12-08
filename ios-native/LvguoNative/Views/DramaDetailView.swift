@@ -54,6 +54,10 @@ struct DramaDetailView: View {
     /// 时为空，选季行不出现
     @State private var seasons: [(season: Int, label: String, entry: DramaItem)] = []
     @State private var seasonLookupDone = false
+    /// 详情请求代次：切季连点时旧季 detail 后到不许
+    /// 覆盖新季选集（旧版无守门，慢响应回来页面顶着
+    /// 新季标题播旧季集数）
+    @State private var detailGeneration = 0
 
     /// 本页当前条目（切季后为所选季的条目）
     private var activeItem: DramaItem { currentItem ?? item }
@@ -93,27 +97,32 @@ struct DramaDetailView: View {
     }
 
     private func toggleFavorite() {
-        if let entry = historyEntry {
+        let drama = displayDrama
+        if let entry = historyStore.entry(forDramaId: drama.id) {
             historyStore.setFavorite(
                 dramaId: entry.dramaId, favorite: !entry.favorite
             )
         } else {
             var entry = StationHistoryEntry()
-            entry.dramaId = displayDrama.id
+            entry.dramaId = drama.id
             entry.source = provider.manifest.id
-            entry.sourceId = displayDrama.sourceId
-            entry.title = displayDrama.title
-            entry.coverURL = displayDrama.coverURL
-            entry.totalEpisodes = displayDrama.totalEpisodes
+            entry.sourceId = drama.sourceId
+            entry.title = drama.title
+            entry.coverURL = drama.coverURL
+            entry.totalEpisodes = drama.totalEpisodes
             entry.normalizeSourceId()
             historyStore.favoriteEntry(entry)
         }
     }
 
     var body: some View {
-        ScrollView {
+        // displayDrama 只算一次往下传：旧版 header 内
+        // 每处引用都重算合并、navigationTitle 再算一
+        // 遍，body 每次重算付十来次结构体合并
+        let drama = displayDrama
+        return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                header
+                header(drama: drama)
                 if seasons.count >= 2 {
                     seasonPicker
                 }
@@ -133,7 +142,7 @@ struct DramaDetailView: View {
             }
             .padding()
         }
-        .navigationTitle(displayDrama.title)
+        .navigationTitle(drama.title)
         .navigationBarTitleDisplayMode(.inline)
         // 全屏 push（对齐 Flutter：详情页在壳外全屏呈现）：
         // 隐藏底部 tab bar，否则详情页底部胶囊会与 tab bar
@@ -222,7 +231,7 @@ struct DramaDetailView: View {
         return summary
     }
 
-    private var header: some View {
+    private func header(drama displayDrama: DramaItem) -> some View {
         HStack(alignment: .top, spacing: 14) {
             ZStack {
                 RoundedRectangle(cornerRadius: 14)
@@ -288,7 +297,8 @@ struct DramaDetailView: View {
             Text("选季")
                 .font(.subheadline.weight(.semibold))
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                // 季数多时懒加载横排，只建可见胶囊
+                LazyHStack(spacing: 8) {
                     ForEach(seasons, id: \.season) { entry in
                         Button {
                             switchSeason(entry)
@@ -508,9 +518,14 @@ struct DramaDetailView: View {
         }
         if let head = SeriesSeason.headQuery(for: activeItem.title)
             ?? SeriesSeason.headPart(of: baseQuery),
-           head != baseQuery {
+           head != baseQuery, head != fullTitle {
             queries.append((head, 4))
         }
+        // 当前条系列头只算一次：旧版逐候选 sameHead
+        // 把两侧标题的解析+切头全重跑一遍，扫几百条
+        // 候选就是几百次重复解析
+        let activeHead = SeriesSeason.headQuery(for: activeItem.title)
+            .map { SeriesSeason.normalizeBase($0) }
         var scanned = 0
         for plan in queries {
           for attempt in 0..<3 {
@@ -543,10 +558,14 @@ struct DramaDetailView: View {
                         } else {
                             continue
                         }
-                        let sameSeries = hitBase == parsed.base
-                            || SeriesSeason.sameHead(
-                                candidate.title, activeItem.title
-                            )
+                        let sameHead = (activeHead.map { $0.count >= 2 }
+                            ?? false)
+                            && SeriesSeason.headQuery(
+                                for: candidate.title
+                            ).map {
+                                SeriesSeason.normalizeBase($0)
+                            } == activeHead
+                        let sameSeries = hitBase == parsed.base || sameHead
                         guard sameSeries else { continue }
                         if let existing = found[hitSeason] {
                             if candidate.id == activeItem.id {
@@ -618,7 +637,11 @@ struct DramaDetailView: View {
     }
 
     private var bottomCapsuleContent: some View {
-        HStack(spacing: 10) {
+        // 续播下标与标题只算一次：旧版按钮动作、标题
+        // 各算一遍 resumeIndex（历史查找 + 选集扫描）
+        let resume = resumeIndex
+        let playTitle = mainPlayTitle(resumeIndex: resume)
+        return HStack(spacing: 10) {
             Button {
                 downloadMode.toggle()
                 message = downloadMode ? "下载模式：点一集就下载这一集" : nil
@@ -635,12 +658,12 @@ struct DramaDetailView: View {
             .glassEffect(.regular, in: Capsule())
 
             Button {
-                guard let index = resumeIndex else { return }
+                guard let index = resume else { return }
                 play(chapter: chapters[index], index: index)
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "play.fill")
-                    Text(mainPlayTitle)
+                    Text(playTitle)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                 }
@@ -659,7 +682,7 @@ struct DramaDetailView: View {
         .padding(.vertical, 8)
     }
 
-    private var mainPlayTitle: String {
+    private func mainPlayTitle(resumeIndex: Int?) -> String {
         guard let index = resumeIndex else { return "播放" }
         let label = chapters[index].episodeLabel
         guard let entry = historyEntry else {
@@ -695,7 +718,7 @@ struct DramaDetailView: View {
                 .font(.subheadline.weight(.semibold))
             if groupCount > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    LazyHStack(spacing: 8) {
                         ForEach(0..<groupCount, id: \.self) { group in
                             Button {
                                 selectedGroup = group
@@ -766,10 +789,17 @@ struct DramaDetailView: View {
     // MARK: - 数据
 
     private func loadDetail() async {
+        detailGeneration += 1
+        let generation = detailGeneration
+        let target = activeItem
         loading = true
-        defer { loading = false }
+        defer {
+            if generation == detailGeneration { loading = false }
+        }
         do {
-            let result = try await provider.detail(sourceId: activeItem.sourceId)
+            let result = try await provider.detail(sourceId: target.sourceId)
+            // 已切到别的季：旧季详情丢弃，不覆盖新季
+            guard generation == detailGeneration else { return }
             drama = result.drama
             chapters = result.chapters
             // 默认停在续播集所在的那一组（Flutter 同）
@@ -777,6 +807,7 @@ struct DramaDetailView: View {
                 selectedGroup = index / Self.groupSize
             }
         } catch {
+            guard generation == detailGeneration else { return }
             errorText = error.localizedDescription
         }
         // 入口预热（2.2.3）：首集一确定就后台取址

@@ -329,6 +329,15 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     private var retireReleaseWork: DispatchWorkItem?
     private var startWatchdog: DispatchWorkItem?
     private var lastStartManual = false
+    /// 桥自己发出的启动请求在途：willStart 到达时
+    /// 无在途请求 = 系统自动小窗（canStart…Inline）
+    /// 自行启动，lastStartManual 是上一次手动尝试
+    /// 的残值，不能拿它判本次失败要不要 toast
+    private var startRequestInFlight = false
+    /// 自动启动失败重试额度（《后台播放标准》：出
+    /// 不来重试一次、再不行降级声音）：每次新的自
+    /// 动/手动启动重置，重试本身不重置防无限循环
+    private var autoStartRetryUsed = false
     /// 场景未激活挂起的启动请求（2.2.10，与系统内核
     /// 桥同口径）：启动瞬间场景不在 ForegroundActive
     /// 时不硬调（必被 AVKitErrorDomain -1001 拒绝），
@@ -618,6 +627,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         dispatchPrecondition(condition: .onQueue(.main))
         startWatchdog?.cancel()
         startWatchdog = nil
+        startRequestInFlight = false
         // isActive 同步复位（2.3.0，症状 1 H2）：控制器
         // 被拆时旧控制器的 didStop 再也发不出来，桥旗
         // 永久卡 true——回前台恢复、延迟复查、三路自愈、
@@ -641,6 +651,12 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         // buildController 的 KVO 回调守门）。释放时机：新控制器
         // possible 评估有进展（KVO 翻值）或 15 秒兜底到时
         if let oldController = controller {
+            // 退休前先摘自动启动：旧控制器在池里最长
+            // 滞留 15 秒，标志还开着的话退后台时系统
+            // 可能拿旧层那只自动进小窗，与新控制器抢
+            oldController
+                .canStartPictureInPictureAutomaticallyFromInline
+                = false
             retiredControllers.append(
                 RetiredPiPController(
                     controller: oldController,
@@ -783,9 +799,16 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// KVO 翻真后补启（复用系统桥的 pending 模式），
     /// 6 秒仍未翻真按手动失败给 toast、不静默
     func start(manual: Bool) {
+        start(manual: manual, isAutoRetry: false)
+    }
+
+    private func start(manual: Bool, isAutoRetry: Bool) {
         // 新会话复位回 App 标记（2.3.0，症状 2）：上一
         // 次点窗回 App 的标记只属于上一只小窗
         restoreRequested = false
+        if !isAutoRetry {
+            autoStartRetryUsed = false
+        }
         let controllerBefore = controller
         refreshController()
         guard let controller else {
@@ -845,7 +868,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// 立即 toast，让用户自己再点）
     private var autoStartRetryWork: DispatchWorkItem?
     private func scheduleAutoStartRetry() {
-        guard autoStartRetryWork == nil else { return }
+        guard autoStartRetryWork == nil, !autoStartRetryUsed
+        else { return }
+        autoStartRetryUsed = true
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.autoStartRetryWork = nil
@@ -853,7 +878,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             DiaryStore.shared.add(
                 "软件内核小窗自动启动重试一次（回桌面时首启未就绪）"
             )
-            self.start(manual: false)
+            self.start(manual: false, isAutoRetry: true)
         }
         autoStartRetryWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
@@ -906,6 +931,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
                 + " 最近一次 setActive："
                 + "\(PlaybackEngine.lastAudioSessionActivationNote ?? "无记录")"
         )
+        startRequestInFlight = true
         controller.startPictureInPicture()
         beginAlignmentSnapshots()
         startWatchdog?.cancel()
@@ -916,10 +942,15 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         let watchdog = DispatchWorkItem { [weak self] in
             guard let self, !self.isActive else { return }
             self.sceneRetryInFlight = false
+            self.startRequestInFlight = false
             DiaryStore.shared.add(
                 "软件内核小窗启动 2.5 秒无响应（possible=\(self.isPossible)）")
             if self.lastStartManual {
                 self.onFailed?("小窗暂不可用")
+            } else {
+                // 自动启动无响应同样只重试一次，再不
+                // 行就降级声音继续播（不暂停、不 toast）
+                self.scheduleAutoStartRetry()
             }
         }
         startWatchdog = watchdog
@@ -949,6 +980,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         pendingWatchdog = nil
         autoStartRetryWork?.cancel()
         autoStartRetryWork = nil
+        startRequestInFlight = false
         controller?.stopPictureInPicture()
     }
 
@@ -1022,6 +1054,17 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         // 退休控制器的回调（2.3.0 闪退修复）：旧控制器仍在退休池里时，
         // 它的 delegate 回调不再写桥状态——桥只认当前控制器
         guard controller === self.controller else { return }
+        // 无桥发出的在途请求 = 系统自动小窗自行启
+        // 动：清掉上一次手动尝试的残值，失败时不
+        // 误弹手动 toast、走自动重试/降级
+        if !startRequestInFlight {
+            lastStartManual = false
+        }
+        startRequestInFlight = false
+        // 已真启动：挂着的自动重试作废，防关窗后
+        // 迟到触发把小窗重新拉起来
+        autoStartRetryWork?.cancel()
+        autoStartRetryWork = nil
         DiaryStore.shared.add("软件内核小窗即将开始")
     }
 
@@ -1038,6 +1081,8 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         pendingWatchdog?.cancel()
         pendingWatchdog = nil
         pendingStart = false
+        startRequestInFlight = false
+        autoStartRetryUsed = false
         isActive = true
         onActivityChanged?(true)
         DiaryStore.shared.add("软件内核小窗已开始")
@@ -1082,6 +1127,12 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         guard controller === self.controller else { return }
         startWatchdog?.cancel()
         cancelAlignmentSnapshots()
+        // 无在途请求 = 系统自动小窗的失败（或看门狗
+        // 已先报过）：不拿上一次手动残值弹 toast
+        if !startRequestInFlight {
+            lastStartManual = false
+        }
+        startRequestInFlight = false
         // 系统拒绝的原话（修复轮 23）：domain/code/
         // 描述之外把 underlying error 链逐层原文记
         // 下——顶层描述常是笼统的「操作无法完成」，
@@ -1103,6 +1154,10 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         sceneRetryInFlight = false
         if lastStartManual {
             onFailed?("小窗启动失败，请重试")
+        } else {
+            // 自动启动失败重试一次，再不行降级声音
+            // 继续播（播放不暂停、不 toast）
+            scheduleAutoStartRetry()
         }
     }
 
@@ -1407,9 +1462,14 @@ final class SoftwarePiPFrameTap {
            hostBounds.width > 0, hostBounds.height > 0 {
             let scale = min(hostBounds.width / natural.width,
                             hostBounds.height / natural.height)
+            // 原点带上 bounds.origin：子视图 frame 在
+            // 宿主 bounds 坐标系里，bounds 原点非零时
+            // 只算居中偏移会把采样层整体错位一截
             let rect = CGRect(
-                x: (hostBounds.width - natural.width * scale) / 2,
-                y: (hostBounds.height - natural.height * scale) / 2,
+                x: hostBounds.minX
+                    + (hostBounds.width - natural.width * scale) / 2,
+                y: hostBounds.minY
+                    + (hostBounds.height - natural.height * scale) / 2,
                 width: natural.width * scale,
                 height: natural.height * scale
             )

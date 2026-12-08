@@ -73,7 +73,7 @@ Self.double(source["danmakuSpeed"], fallback: 1), 0.5...2.0
 let storedMerge = JSON.dictString(source["danmakuMerge"])
 merge = Self.merges.contains { $0.0 == storedMerge}
 ? storedMerge: "ten"
-words = JSON.dictStringArray(source["danmakuWords"])
+words = Array(JSON.dictStringArray(source["danmakuWords"]).prefix(60))
 loading = false
 if AppData.readJSONDictionary(file) == nil, dict != nil {
 save()
@@ -133,6 +133,9 @@ opacity: Double((value >> 24) & 0xFF) / 255
 
 /// 屏蔽词匹配用的归一化，对齐 Flutter normalizedSearchText：
 /// 全角转半角、转小写、去掉空白与常见标点。
+private let danmakuPunctuation: Set<UnicodeScalar> =
+    Set("，。！？、：；·「」『』（）《》“”‘’.,!?:;-_/()[]{}".unicodeScalars)
+
 func normalizedDanmakuText(_ text: String) -> String {
 var result = ""
 for scalar in text.unicodeScalars {
@@ -146,8 +149,9 @@ result.unicodeScalars.append(converted)
 }
 let stripped = result.lowercased().unicodeScalars.filter { scalar in
 if scalar.properties.isWhitespace { return false}
-return !"，。！？、：；·「」『』（）《》“”‘’.,!?:;-_/()[]{}".unicodeScalars
-.contains(scalar)
+// 标点集静态缓存（批次 D）：旧版每个字符都重扫
+// 一遍标点串，整集过滤时是无谓的重复工作
+return !danmakuPunctuation.contains(scalar)
 }
 return String(String.UnicodeScalarView(stripped))
 }
@@ -177,16 +181,24 @@ var total: Int64 = 0
 final class DanmakuController: ObservableObject {
 @Published private(set) var items: [DanmakuItem] = []
 @Published private(set) var loaded = false
+/// items 内容代次（批次 D）：渲染层轨道缓存以此
+/// 判断失效，不必每帧对全集求哈希
+@Published private(set) var version = 0
 private var rawItems: [DanmakuItem] = []
 
 private var loadTask: Task<Void, Never>?
+private var processTask: Task<Void, Never>?
+/// 整集弹幕总量上限（批次 D 缓存上限）
+private static let maxItems = 20000
 
 func load(
 provider: ModuleProvider, task: [String: Any],
 preferences: DanmakuPreferencesStore
 ) {
 loadTask?.cancel()
+processTask?.cancel()
 items = []
+version += 1
 loaded = false
 loadTask = Task { [weak self] in
 guard let self else { return}
@@ -203,21 +215,35 @@ series: ids.series, video: ids.video,
 startMS: startMS, durationMS: 10 * 60 * 1000
 ) else { break}
 collected.append(contentsOf: page.items)
+if collected.count >= Self.maxItems {
+    collected = Array(collected.prefix(Self.maxItems))
+    break
+}
 if page.nextMS <= startMS || page.items.isEmpty { break}
 startMS = page.nextMS
 if page.total > 0 && collected.count >= page.total { break}
 }
+if Task.isCancelled { return }
+let words = preferences.words
+let mergeSeconds = preferences.mergeSeconds
+// 过滤/合并挪出主线程（批次 D 主线程阻塞）：整集
+// 逐条归一化+排序在主线程做会卡起播画面
+let processed = await Task.detached(priority: .userInitiated) {
+    Self.process(collected, words: words, mergeSeconds: mergeSeconds)
+}.value
+if Task.isCancelled { return }
 self.rawItems = collected
-self.items = Self.process(
-collected, preferences: preferences
-)
+self.items = processed
+self.version += 1
 self.loaded = true
 }
 }
 
 func reset() {
 loadTask?.cancel()
+processTask?.cancel()
 items = []
+version += 1
 rawItems = []
 loaded = false
 }
@@ -225,15 +251,28 @@ loaded = false
 /// 屏蔽词/合并窗口改动后按新偏好重跑过滤与合并（不重新取数据）
 func reprocess(preferences: DanmakuPreferencesStore) {
 guard loaded else { return}
-items = Self.process(rawItems, preferences: preferences)
+// 后台重跑且可取消（批次 D）：屏蔽词/合并窗口
+// 连续改动时旧一轮结果直接丢弃，不回写覆盖
+processTask?.cancel()
+let raw = rawItems
+let words = preferences.words
+let mergeSeconds = preferences.mergeSeconds
+processTask = Task { [weak self] in
+    let processed = await Task.detached(priority: .userInitiated) {
+        Self.process(raw, words: words, mergeSeconds: mergeSeconds)
+    }.value
+    guard let self, !Task.isCancelled else { return }
+    self.items = processed
+    self.version += 1
+}
 }
 
 /// 屏蔽词过滤（归一化后包含匹配）+ 时间窗内同文合并计数，
 /// 与 Flutter _mergeItems 的口径一致。
-static func process(
-_ source: [DanmakuItem], preferences: DanmakuPreferencesStore
+nonisolated static func process(
+_ source: [DanmakuItem], words: [String], mergeSeconds: Int
 ) -> [DanmakuItem] {
-let blocked = preferences.words
+let blocked = words
 .map(normalizedDanmakuText)
 .filter {!$0.isEmpty}
 let kept = source
@@ -243,7 +282,7 @@ let text = normalizedDanmakuText(item.text)
 return !blocked.contains { text.contains($0) }
 }
 .sorted { $0.timeMS < $1.timeMS}
-let window = preferences.mergeSeconds * 1000
+let window = mergeSeconds * 1000
 guard window > 0 else { return kept}
 var merged: [DanmakuItem] = []
 var slots: [String: Int] = [:]
@@ -277,18 +316,29 @@ struct DanmakuOverlay: View {
 @State private var baseStamp = Date()
 @State private var basePlaying = false
 @State private var baseRate: Double = 1
+/// 轨道分配缓存（批次 D 主线程阻塞）：旧版
+/// visibleItems 每帧（30fps）从第一条弹幕扫到
+/// 当前位置重算轨道，整集上万条时主线程持续
+/// 被占。轨道分配与当前时间无关，只取决于条目
+/// 集/轨道数/宽度/字号/速度，算一次缓存复用；
+/// 每帧只二分定位可见窗口
+@State private var laneCache: [Int] = []
+@State private var laneCacheKey = ""
 
 private static let baseTravel: Double = 9 // 秒（速度 1x 时划过全屏）
 
 var body: some View {
 GeometryReader { proxy in
+let key = laneKey(size: proxy.size)
+Group {
 if preferences.enabled,!controller.items.isEmpty {
 TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
 ZStack(alignment:.topLeading) {
 ForEach(
 visibleItems(
 at: displayTime(now: context.date),
-size: proxy.size
+size: proxy.size,
+lanes: laneCacheKey == key ? laneCache : nil
 ),
 id: \.index
 ) { entry in
@@ -297,6 +347,28 @@ danmakuText(entry.item)
 }
 }
 }
+}
+}
+.task(id: key) {
+    let items = controller.items
+    guard !items.isEmpty else {
+        laneCache = []
+        laneCacheKey = key
+        return
+    }
+    let count = laneCount(size: proxy.size)
+    let width = proxy.size.width
+    let scale = preferences.scale
+    let speed = preferences.speed
+    let lanes = await Task.detached(priority: .userInitiated) {
+        Self.computeLanes(
+            items: items, laneCount: count,
+            width: width, scale: scale, speed: speed
+        )
+    }.value
+    guard !Task.isCancelled else { return }
+    laneCache = lanes
+    laneCacheKey = key
 }
 }
 .allowsHitTesting(false)
@@ -362,42 +434,108 @@ var x: Double
 var y: Double
 }
 
+private func laneCount(size: CGSize) -> Int {
+    let laneHeight = 16 * preferences.scale + 10
+    return max(
+        1, Int(size.height * preferences.coverageFraction / laneHeight)
+    )
+}
+
+private func laneKey(size: CGSize) -> String {
+    "\(controller.version)|\(laneCount(size: size))"
+        + "|\(Int(size.width))|\(preferences.scale)"
+        + "|\(preferences.speed)|\(preferences.coverage)"
+}
+
+/// 全集轨道分配（与旧版逐帧算法完全一致，只是
+/// 算一次缓存）：按出生顺序贪心放进「上一条已
+/// 离开安全间隔」的轨道
+nonisolated private static func computeLanes(
+    items: [DanmakuItem], laneCount: Int,
+    width: Double, scale: Double, speed: Double
+) -> [Int] {
+    let travel = baseTravel / speed
+    var laneFreeAt: [Double] = Array(
+        repeating: -Double.greatestFiniteMagnitude, count: laneCount
+    )
+    var lanes: [Int] = []
+    lanes.reserveCapacity(items.count)
+    for item in items {
+        let textWidth = Double(item.displayText.count)
+            * 16 * scale * 0.98 + 8
+        var lane = -1
+        for candidate in 0..<laneCount
+        where Double(item.timeMS) >= laneFreeAt[candidate] {
+            lane = candidate
+            break
+        }
+        if lane < 0 {
+            lane = (item.id.hashValue % laneCount + laneCount) % laneCount
+        }
+        let spacing = (textWidth / (width + textWidth)) * travel
+        laneFreeAt[lane] = Double(item.timeMS) + (spacing + 0.4) * 1000
+        lanes.append(lane)
+    }
+    return lanes
+}
+
 private func visibleItems(
-at time: Double, size: CGSize
+at time: Double, size: CGSize, lanes: [Int]?
 ) -> [VisibleEntry] {
 let travel = Self.baseTravel / preferences.speed
 let nowMS = time * 1000
 let laneHeight = 16 * preferences.scale + 10
-let laneCount = max(
-1, Int(size.height * preferences.coverageFraction / laneHeight)
-)
-// 轨道分配：按出生顺序贪心放进「上一条已离开安全间隔」的轨道
+let count = laneCount(size: size)
+let items = controller.items
+// 条目按 timeMS 排序（process 保证）：二分定位
+// 可见窗口起点，只扫窗口内条目（批次 D）
+var low = 0
+var high = items.count
+let windowStart = nowMS - travel * 1000
+while low < high {
+    let mid = (low + high) / 2
+    if Double(items[mid].timeMS) < windowStart {
+        low = mid + 1
+    } else {
+        high = mid
+    }
+}
+// 缓存未就绪（首帧/刚旋转）时窗口内临时贪心
+// 分配，缓存算好后下一帧切回全集口径
 var laneFreeAt: [Double] = Array(
-repeating: -Double.greatestFiniteMagnitude, count: laneCount
+    repeating: -Double.greatestFiniteMagnitude, count: count
 )
 var entries: [VisibleEntry] = []
-for (index, item) in controller.items.enumerated() {
-let age = (nowMS - Double(item.timeMS)) / 1000
-let born = age >= -travel - 1 && age <= travel
-let textWidth = Double(item.displayText.count)
-* 16 * preferences.scale * 0.98 + 8
-// 先推进轨道占用（与是否可见无关，保证分配稳定）
-var lane = -1
-for candidate in 0..<laneCount
-where Double(item.timeMS) >= laneFreeAt[candidate] {
-lane = candidate
-break
-}
-if lane < 0 { lane = (item.id.hashValue % laneCount + laneCount) % laneCount}
-let spacing = (textWidth / (size.width + textWidth)) * travel
-laneFreeAt[lane] = Double(item.timeMS) + (spacing + 0.4) * 1000
-guard born, age >= 0 else { continue}
-let progress = age / travel
-let x = size.width + textWidth / 2
-- progress * (size.width + textWidth)
-let y = laneHeight * (Double(lane) + 0.5)
-entries.append(VisibleEntry(index: index, item: item, x: x, y: y))
-if entries.count >= 80 { break}
+for index in low..<items.count {
+    let item = items[index]
+    if Double(item.timeMS) > nowMS { break }
+    let age = (nowMS - Double(item.timeMS)) / 1000
+    let textWidth = Double(item.displayText.count)
+        * 16 * preferences.scale * 0.98 + 8
+    let lane: Int
+    if let lanes, index < lanes.count {
+        lane = min(max(lanes[index], 0), count - 1)
+    } else {
+        var picked = -1
+        for candidate in 0..<count
+        where Double(item.timeMS) >= laneFreeAt[candidate] {
+            picked = candidate
+            break
+        }
+        if picked < 0 {
+            picked = (item.id.hashValue % count + count) % count
+        }
+        let spacing = (textWidth / (size.width + textWidth)) * travel
+        laneFreeAt[picked] =
+            Double(item.timeMS) + (spacing + 0.4) * 1000
+        lane = picked
+    }
+    let progress = age / travel
+    let x = size.width + textWidth / 2
+        - progress * (size.width + textWidth)
+    let y = laneHeight * (Double(lane) + 0.5)
+    entries.append(VisibleEntry(index: index, item: item, x: x, y: y))
+    if entries.count >= 80 { break }
 }
 return entries
 }

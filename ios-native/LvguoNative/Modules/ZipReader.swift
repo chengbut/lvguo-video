@@ -83,7 +83,10 @@ struct ZipArchive {
             let commentLength = u16(bytes, cursor + 32)
             var localOffset = u32(bytes, cursor + 42)
             let nameStart = cursor + 46
-            guard nameStart + nameLength <= bytes.count else {
+            // 名称/扩展/注释三段都须落在包内（批次 D）：
+            // 旧版只查名称，畸形包的扩展字段可越界读崩
+            guard nameStart + nameLength + extraLength + commentLength
+                    <= bytes.count else {
                 throw ZipError.message("安装包不是有效的 zip 文件")
             }
             let nameBytes = Array(bytes[nameStart..<nameStart + nameLength])
@@ -102,14 +105,29 @@ struct ZipArchive {
                 if fieldId == 0x0001 {
                     var valueCursor = extraCursor + 4
                     func take64() -> Int {
+                        // 越界或高位非零（>4GB）一律按
+                        // 无效值处理，由下方范围校验拒绝，
+                        // 不越界读、不溢出成负数（批次 D）
                         defer { valueCursor += 8 }
-                        return u32(bytes, valueCursor) | u32(bytes, valueCursor + 4) << 32
+                        guard valueCursor + 8 <= extraEnd,
+                              u32(bytes, valueCursor + 4) == 0 else {
+                            return Int.max
+                        }
+                        return u32(bytes, valueCursor)
                     }
                     if uncompressed == 0xFFFF_FFFF { uncompressed = take64() }
                     if compressed == 0xFFFF_FFFF { compressed = take64() }
                     if localOffset == 0xFFFF_FFFF { localOffset = take64() }
                 }
                 extraCursor += 4 + fieldSize
+            }
+            // 声明大小范围校验（批次 D）：压缩大小与
+            // 本地头偏移不可能超过包体本身，解压大小
+            // 给 256MB 绝对上限（调用方还有更严的限）
+            guard compressed <= bytes.count,
+                  localOffset <= bytes.count,
+                  uncompressed <= 256 << 20 else {
+                throw ZipError.message("安装包不是有效的 zip 文件")
             }
             // 本地头：跳过签名+固定字段+文件名+扩展字段得到数据起点
             guard localOffset + 30 <= bytes.count,

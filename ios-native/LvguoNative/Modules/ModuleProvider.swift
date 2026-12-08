@@ -66,7 +66,10 @@ struct ModuleProvider {
             object["drama"] as? [String: Any] ?? [:],
             fallbackSource: manifest.id
         )
-        let chapters = (object["chapters"] as? [Any] ?? []).enumerated().compactMap {
+        // 章节条数上限（批次 D）：长剧集数远不及此，
+        // 超限截断防详情页渲染与内存被超大数组拖垮
+        let chapters = (object["chapters"] as? [Any] ?? [])
+            .prefix(10000).enumerated().compactMap {
             index, raw -> ChapterItem? in
             guard let dict = raw as? [String: Any] else { return nil }
             return ChapterItem.parse(dict, index: index)
@@ -97,10 +100,10 @@ struct ModuleProvider {
         }
         if let dataDict = payload as? [String: Any],
            let items = dataDict["items"] as? [Any] {
-            return items.compactMap { $0 as? [String: Any] }
+            return items.prefix(256).compactMap { $0 as? [String: Any] }
         }
         if let list = payload as? [Any] {
-            return list.compactMap { $0 as? [String: Any] }
+            return list.prefix(256).compactMap { $0 as? [String: Any] }
         }
         return nil
     }
@@ -481,9 +484,14 @@ struct ModuleProvider {
             throw ModuleError.bridge("模块弹幕格式无效")
         }
         var page = DanmakuPage()
-        page.items = (dict["items"] as? [Any] ?? []).compactMap { raw in
+        // 单页弹幕条数与单条长度上限（批次 D）：
+        // 控制器另有整集总量上限，这里先截单页
+        page.items = (dict["items"] as? [Any] ?? [])
+            .prefix(20000).compactMap { raw in
             guard let entry = raw as? [String: Any] else { return nil }
-            let text = JSON.dictString(entry["text"])
+            let text = String(
+                JSON.dictString(entry["text"]).prefix(500)
+            )
             guard !text.isEmpty else { return nil }
             var item = DanmakuItem(
                 id: JSON.dictString(entry["id"]),

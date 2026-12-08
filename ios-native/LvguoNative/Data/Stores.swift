@@ -19,6 +19,9 @@ enum AppData {
     }
 
     static func readJSON(_ url: URL) -> Any? {
+        // 读前先把该文件挂起的后台写入刷完（批次 C）：
+        // writeJSON 已改后台合并落盘，不刷就可能读到旧版
+        flushPendingWrites(for: url)
         if let data = try? Data(contentsOf: url),
            let value = try? JSONSerialization.jsonObject(with: data) {
             return value
@@ -37,11 +40,71 @@ enum AppData {
         readJSON(url) as? [String: Any]
     }
 
+    // 后台合并落盘（批次 C）：原先每次 save 都在调用方
+    // 线程（多为 @MainActor 的 Store）同步做 JSON 序列化
+    // + .bak 拷贝 + 原子写，播放进度/历史/刮削逐部入库
+    // 时反复卡主线程。现改为串行后台队列执行，同一文件
+    // 在写期间的新请求只保留最新一份（合并），顺序与
+    // 最终内容与同步版一致；readJSON / 备份导出恢复前
+    // 会先 flush，保证读到的不是旧版。调用方传入的须是
+    // 新建的值类型字典/数组（全仓调用点皆然），入队后
+    // 不得再改动
+    private static let writeQueue = DispatchQueue(
+        label: "lvguo.appdata.write", qos: .utility
+    )
+    private static let writeLock = NSLock()
+    private static var pendingWrites: [String: (object: Any, url: URL)] = [:]
+    private static var writeInFlight: Set<String> = []
+
     static func writeJSON(_ object: Any, to url: URL) {
+        let key = url.path
+        writeLock.lock()
+        pendingWrites[key] = (object, url)
+        if !writeInFlight.contains(key) {
+            writeInFlight.insert(key)
+            // 锁内入队（批次 C）：保证 flush 看到 inFlight
+            // 时 drain 必已排在队列里，不会被 barrier 抢先
+            writeQueue.async { drainWrites(for: key) }
+        }
+        writeLock.unlock()
+    }
+
+    private static func drainWrites(for key: String) {
+        while true {
+            writeLock.lock()
+            let next = pendingWrites.removeValue(forKey: key)
+            if next == nil { writeInFlight.remove(key) }
+            writeLock.unlock()
+            guard let next else { return }
+            performWrite(next.object, to: next.url)
+        }
+    }
+
+    /// 等某文件（或全部，url 为 nil）挂起的后台写入落盘。
+    /// 不得在 writeQueue 上调用（会自等死锁）；全仓调用点
+    /// 都在主线程/普通线程
+    static func flushPendingWrites(for url: URL? = nil) {
+        writeLock.lock()
+        let busy = url.map { writeInFlight.contains($0.path) }
+            ?? !writeInFlight.isEmpty
+        writeLock.unlock()
+        guard busy else { return }
+        // 串行队列 barrier：排在所有已入队写入之后执行，
+        // 返回即全部落盘（含 drain 里续写的合并份——续写
+        // 在同一 drain 任务内完成，不新入队）
+        writeQueue.sync {}
+    }
+
+    private static func performWrite(_ object: Any, to url: URL) {
         guard let data = try? JSONSerialization.data(
             withJSONObject: object, options: [.sortedKeys]
         ) else { return }
         let fileManager = FileManager.default
+        // 内容没变就不写（批次 C）：省掉 .bak 拷贝与原子
+        // 写，也避免无谓刷新 .bak 把上一版好数据冲掉
+        if let existing = try? Data(contentsOf: url), existing == data {
+            return
+        }
         try? fileManager.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true
         )
@@ -70,6 +133,23 @@ enum AppData {
         return formatter
     }()
 
+    private static let plainISOFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    private static let localFormatterLock = NSLock()
+    private static let localFormatters: [DateFormatter] = [
+        "yyyy-MM-dd'T'HH:mm:ss.SSS", "yyyy-MM-dd'T'HH:mm:ss",
+        "yyyy-MM-dd HH:mm:ss.SSS", "yyyy-MM-dd HH:mm:ss",
+    ].map { format in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = format
+        return formatter
+    }
+
     static func isoString(_ date: Date) -> String {
         isoFormatter.string(from: date)
     }
@@ -78,18 +158,15 @@ enum AppData {
     static func parseISODate(_ value: Any?) -> Date? {
         guard let text = value as? String, !text.isEmpty else { return nil }
         if let date = isoFormatter.date(from: text) { return date }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        if let date = plain.date(from: text) { return date }
+        if let date = plainISOFormatter.date(from: text) { return date }
         // Dart 常见形态：2026-11-27T08:00:00.000（无时区，按本地时间理解）
-        let local = DateFormatter()
-        local.locale = Locale(identifier: "en_US_POSIX")
-        for format in [
-            "yyyy-MM-dd'T'HH:mm:ss.SSS", "yyyy-MM-dd'T'HH:mm:ss",
-            "yyyy-MM-dd HH:mm:ss.SSS", "yyyy-MM-dd HH:mm:ss",
-        ] {
-            local.dateFormat = format
-            if let date = local.date(from: text) { return date }
+        // 格式化器缓存复用（批次 C）：历史/片库整表解析时
+        // 原先每条新建两个格式化器；DateFormatter 非线程
+        // 安全，缓存实例的读用锁串行
+        localFormatterLock.lock()
+        defer { localFormatterLock.unlock() }
+        for formatter in localFormatters {
+            if let date = formatter.date(from: text) { return date }
         }
         return nil
     }
@@ -168,14 +245,15 @@ final class SettingsStore: ObservableObject {
     /// 刮削用的 Key 列表（2.3.2）：仅用户自加的 Key，
     /// 按添加顺序、去重去空；无内置兜底
     var effectiveTmdbKeys: [String] {
-        var seen: [String] = []
+        var seen: Set<String> = []
+        var result: [String] = []
         for key in tmdbApiKeys {
             let trimmed = key.trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty, !seen.contains(trimmed) {
-                seen.append(trimmed)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                result.append(trimmed)
             }
         }
-        return seen
+        return result
     }
     /// 首页跟随的源类（修复轮 29 追加，用户定）：资源页
     /// 里不管文件源还是模块源点「设为当前」，最后设的
@@ -684,24 +762,38 @@ final class HistoryStore: ObservableObject {
     func mergeSynced(_ synced: [StationHistoryEntry]) -> (merged: Int, favorites: Int) {
         var merged = 0
         var favoriteCount = 0
-        var next = entries
-        var mergedIds = Set<String>()
+        // 线性合并（批次 C）：原先每条同步记录都对 next
+        // 做 first + removeAll 全表扫描，491 条同步即
+        // O(n²) 且在主线程。现先按 dramaId 建索引、同步
+        // 条目同 id 只留最后一条（与原 removeAll+append
+        // 的「后到赢」一致），再拼 本地独有 + 同步 两段；
+        // 最终顺序由 capped 按 updatedAt 倒序决定
+        let oldById = Dictionary(
+            entries.map { ($0.dramaId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var syncedById: [String: StationHistoryEntry] = [:]
+        var syncedOrder: [String] = []
         for var entry in synced {
             guard !entry.dramaId.isEmpty, !entry.title.isEmpty
             else { continue }
             entry.normalizeSourceId()
-            if let old = next.first(where: { $0.dramaId == entry.dramaId }),
+            if let old = oldById[entry.dramaId],
                !entry.favoriteFromModule {
                 entry.favorite = old.favorite
             }
             if entry.favoriteFromModule && entry.favorite {
                 favoriteCount += 1
             }
-            next.removeAll { $0.dramaId == entry.dramaId }
-            next.append(entry)
-            mergedIds.insert(entry.dramaId)
+            if syncedById[entry.dramaId] == nil {
+                syncedOrder.append(entry.dramaId)
+            }
+            syncedById[entry.dramaId] = entry
             merged += 1
         }
+        let mergedIds = Set(syncedOrder)
+        var next = entries.filter { !mergedIds.contains($0.dramaId) }
+        next += syncedOrder.compactMap { syncedById[$0] }
         guard merged > 0 else { return (0, 0) }
         // 截断修复（2.2.22 A1）：本地独有条目（本次
         // 同步 payload 里没有的 dramaId）永不被截断；
@@ -715,7 +807,7 @@ final class HistoryStore: ObservableObject {
             )
         }
         let protectedIds = Set(
-            next.map { $0.dramaId }.filter { !mergedIds.contains($0) }
+            next.lazy.map { $0.dramaId }.filter { !mergedIds.contains($0) }
         )
         entries = Self.capped(next, protectedIds: protectedIds)
         if next.count > Self.limit {

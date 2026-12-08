@@ -87,6 +87,9 @@ final class ModuleHostBridge {
     }
 
     func appendLog(_ message: String) {
+        // 单条日志长度上限（批次 D）：条数已限 200，
+        // 但模块可写超长单条把内存与日记撑爆
+        let message = String(message.prefix(2000))
         shared.lock.lock()
         shared.logs.append(message)
         if shared.logs.count > 200 {
@@ -102,6 +105,10 @@ final class ModuleHostBridge {
 
     private enum FetchOutcome {
         case success(Data, HTTPURLResponse)
+        /// 响应体超过调用方上限，流式接收中途已取消
+        /// （批次 D：旧版整包读进内存后才比对上限，
+        /// 超大响应先占满内存）
+        case oversized
         /// 失败文案 + NSURLErrorDomain 错误码（非 URL 错误为 nil），
         /// 错误码既用于 UI 透出定位，也用于判断能否换变体重试。
         case failure(String, Int?)
@@ -126,6 +133,10 @@ final class ModuleHostBridge {
     }
 
     private var variantSessions: [String: URLSession] = [:]
+    /// 会话的 RedirectGate 实例（批次 D 流式接收要
+    /// 向它登记任务；URLSession 强持有 delegate，
+    /// 这里再留一份引用取用，代理变更时一并丢弃）
+    private var sessionGates: [String: RedirectGate] = [:]
     private let variantSessionLock = NSLock()
 
     /// 代理接入（资源设置）：本模块的有效代理（单独设置优先）
@@ -142,39 +153,49 @@ final class ModuleHostBridge {
         guard generation != proxyGenerationSeen else { return }
         proxyGenerationSeen = generation
         variantSessions.removeAll()
+        sessionGates.removeAll()
         followSessionStorage = nil
         sameOriginSessionStorage = nil
     }
 
-    private func baseSession(sameOriginOnly: Bool) -> URLSession {
+    private func baseSession(
+        sameOriginOnly: Bool
+    ) -> (URLSession, RedirectGate) {
         refreshProxyIfNeeded()
+        let gateKey = "base-\(sameOriginOnly)"
         variantSessionLock.lock()
         defer { variantSessionLock.unlock() }
-        if sameOriginOnly, let existing = sameOriginSessionStorage {
-            return existing
+        if sameOriginOnly, let existing = sameOriginSessionStorage,
+           let gate = sessionGates[gateKey] {
+            return (existing, gate)
         }
-        if !sameOriginOnly, let existing = followSessionStorage {
-            return existing
+        if !sameOriginOnly, let existing = followSessionStorage,
+           let gate = sessionGates[gateKey] {
+            return (existing, gate)
         }
         let configuration = URLSessionConfiguration.default
         ProxySettings.configure(
             configuration,
             effective: ProxySettings.effective(forModule: manifest.id)
         )
+        let gate = RedirectGate(sameOriginOnly: sameOriginOnly)
         let created = URLSession(
             configuration: configuration,
-            delegate: RedirectGate(sameOriginOnly: sameOriginOnly),
+            delegate: gate,
             delegateQueue: nil
         )
+        sessionGates[gateKey] = gate
         if sameOriginOnly {
             sameOriginSessionStorage = created
         } else {
             followSessionStorage = created
         }
-        return created
+        return (created, gate)
     }
 
-    private func session(for variant: TransportVariant, sameOriginOnly: Bool) -> URLSession {
+    private func session(
+        for variant: TransportVariant, sameOriginOnly: Bool
+    ) -> (URLSession, RedirectGate) {
         switch variant {
         case .standard:
             return baseSession(sameOriginOnly: sameOriginOnly)
@@ -183,7 +204,10 @@ final class ModuleHostBridge {
             let key = "\(variant.rawValue)-\(sameOriginOnly)"
             variantSessionLock.lock()
             defer { variantSessionLock.unlock() }
-            if let existing = variantSessions[key] { return existing }
+            if let existing = variantSessions[key],
+               let gate = sessionGates[key] {
+                return (existing, gate)
+            }
             let configuration = URLSessionConfiguration.ephemeral
             ProxySettings.configure(
                 configuration,
@@ -193,13 +217,15 @@ final class ModuleHostBridge {
                 configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
                 configuration.tlsMaximumSupportedProtocolVersion = .TLSv12
             }
+            let gate = RedirectGate(sameOriginOnly: sameOriginOnly)
             let created = URLSession(
                 configuration: configuration,
-                delegate: RedirectGate(sameOriginOnly: sameOriginOnly),
+                delegate: gate,
                 delegateQueue: nil
             )
             variantSessions[key] = created
-            return created
+            sessionGates[key] = gate
+            return (created, gate)
         }
     }
 
@@ -226,11 +252,104 @@ final class ModuleHostBridge {
     /// - false（模块没声明时的 Go 默认）：只跟同源跳转，跨源跳转
     ///   把 3xx 响应本身交回模块（Go 是直接报「重定向地址异常」，
     ///   这里交回响应让模块能读 Location 自己处理，是更宽容的近似）。
-    private final class RedirectGate: NSObject, URLSessionTaskDelegate {
+    private final class RedirectGate: NSObject,
+        URLSessionDataDelegate {
         let sameOriginOnly: Bool
 
         init(sameOriginOnly: Bool) {
             self.sameOriginOnly = sameOriginOnly
+        }
+
+        // 流式接收登记（批次 D）：performOnce 的任务
+        // 在此累计响应体，超过 maxBytes 立即取消并以
+        // .oversized 收尾，不再整包缓冲。同一会话可
+        // 并发多个任务，按 taskIdentifier 分开登记，
+        // finish 只兑现一次
+        private struct PendingFetch {
+            var data = Data()
+            var response: HTTPURLResponse?
+            var maxBytes: Int
+            var finish: (FetchOutcome) -> Void
+        }
+        private var pendingFetches: [Int: PendingFetch] = [:]
+        private let pendingLock = NSLock()
+
+        func registerFetch(
+            task: URLSessionDataTask, maxBytes: Int,
+            finish: @escaping (FetchOutcome) -> Void
+        ) {
+            pendingLock.lock()
+            pendingFetches[task.taskIdentifier] = PendingFetch(
+                maxBytes: maxBytes, finish: finish
+            )
+            pendingLock.unlock()
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            pendingLock.lock()
+            if var pending = pendingFetches[dataTask.taskIdentifier] {
+                pending.response = response as? HTTPURLResponse
+                pendingFetches[dataTask.taskIdentifier] = pending
+            }
+            pendingLock.unlock()
+            completionHandler(.allow)
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask,
+            didReceive data: Data
+        ) {
+            pendingLock.lock()
+            guard var pending = pendingFetches[dataTask.taskIdentifier]
+            else {
+                pendingLock.unlock()
+                return
+            }
+            pending.data.append(data)
+            let over = pending.data.count > pending.maxBytes
+            if over {
+                pendingFetches[dataTask.taskIdentifier] = nil
+            } else {
+                pendingFetches[dataTask.taskIdentifier] = pending
+            }
+            pendingLock.unlock()
+            if over {
+                dataTask.cancel()
+                pending.finish(.oversized)
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            didCompleteWithError error: Error?
+        ) {
+            pendingLock.lock()
+            let pending = pendingFetches.removeValue(
+                forKey: task.taskIdentifier
+            )
+            pendingLock.unlock()
+            guard let pending else { return }
+            if let error {
+                let nsError = error as NSError
+                if nsError.domain == NSURLErrorDomain {
+                    pending.finish(.failure(
+                        "\(error.localizedDescription)（\(nsError.code)）",
+                        nsError.code
+                    ))
+                } else {
+                    pending.finish(
+                        .failure(error.localizedDescription, nil)
+                    )
+                }
+            } else if let http = pending.response {
+                pending.finish(.success(pending.data, http))
+            } else {
+                pending.finish(.failure("响应无效", nil))
+            }
         }
 
         func urlSession(
@@ -264,28 +383,20 @@ final class ModuleHostBridge {
     /// 请求自身的 timeoutInterval 已由调用方按剩余预算设好。
     private func performOnce(
         _ request: URLRequest, variant: TransportVariant,
-        followRedirects: Bool, wait: TimeInterval
+        followRedirects: Bool, wait: TimeInterval,
+        maxBytes: Int
     ) -> FetchOutcome {
         let semaphore = DispatchSemaphore(value: 0)
         var outcome: FetchOutcome = .failure("请求未完成", nil)
-        let session = session(for: variant, sameOriginOnly: !followRedirects)
-        let task = session.dataTask(with: request) { data, response, error in
-            if let error {
-                let nsError = error as NSError
-                if nsError.domain == NSURLErrorDomain {
-                    // 错误码随文案透出（如 -1200），下一张真机
-                    // 截图即可定位失败类别，不再只有一句本地化描述
-                    outcome = .failure(
-                        "\(error.localizedDescription)（\(nsError.code)）", nsError.code
-                    )
-                } else {
-                    outcome = .failure(error.localizedDescription, nil)
-                }
-            } else if let http = response as? HTTPURLResponse {
-                outcome = .success(data ?? Data(), http)
-            } else {
-                outcome = .failure("响应无效", nil)
-            }
+        let (session, gate) = session(
+            for: variant, sameOriginOnly: !followRedirects
+        )
+        let task = session.dataTask(with: request)
+        // 先登记再 resume（批次 D 流式上限）：响应体
+        // 累计超过 maxBytes 在接收中途就取消，不整包
+        // 缓冲；错误码随文案透出的口径在 gate 里保持
+        gate.registerFetch(task: task, maxBytes: maxBytes) { result in
+            outcome = result
             semaphore.signal()
         }
         task.resume()
@@ -300,7 +411,8 @@ final class ModuleHostBridge {
     /// 共用。总时长仍受 timeout + 10 秒约束（与旧实现一致），
     /// 每次尝试按剩余预算收紧单次超时；成功变体按主机记住。
     private func perform(
-        _ request: URLRequest, timeout: TimeInterval, followRedirects: Bool = true
+        _ request: URLRequest, timeout: TimeInterval,
+        followRedirects: Bool = true, maxBytes: Int = 8 << 20
     ) -> FetchOutcome {
         let host = request.url?.host?.lowercased() ?? ""
         let method = (request.httpMethod ?? "GET").uppercased()
@@ -324,9 +436,13 @@ final class ModuleHostBridge {
             attempt.timeoutInterval = max(1, min(timeout, remaining))
             let outcome = performOnce(
                 attempt, variant: variant,
-                followRedirects: followRedirects, wait: remaining
+                followRedirects: followRedirects, wait: remaining,
+                maxBytes: maxBytes
             )
             switch outcome {
+            case .oversized:
+                // 超限与传输变体无关，换变体只会再超一遍
+                return outcome
             case .success:
                 if variant.rawValue != preferred {
                     shared.lock.lock()
@@ -389,7 +505,10 @@ final class ModuleHostBridge {
         let timeoutMs = JSON.dictInt(payload["timeoutMs"])
         request.timeoutInterval = timeoutMs > 0 ? Double(timeoutMs) / 1000.0 : 30
         let limitValue = JSON.dictInt(payload["limit"])
-        let limit = limitValue > 0 ? limitValue : 4 << 20
+        // 上限钳制（批次 D）：模块给的 limit 不设防时
+        // 可大到让流式累计失去意义，64MB 为绝对上限
+        let limit = limitValue > 0
+            ? min(limitValue, 64 << 20) : 4 << 20
         let binary = JSON.dictBool(payload["binary"])
         let anyStatus = JSON.dictBool(payload["anyStatus"])
         let followRedirects = JSON.dictBool(payload["followRedirects"])
@@ -397,8 +516,14 @@ final class ModuleHostBridge {
             .map { JSON.dictInt($0) }
 
         switch perform(
-            request, timeout: request.timeoutInterval, followRedirects: followRedirects
+            request, timeout: request.timeoutInterval,
+            followRedirects: followRedirects, maxBytes: limit
         ) {
+        case .oversized:
+            return envelope([
+                "error": "\(manifest.name)返回的数据过大或读取失败",
+                "oversized": true,
+            ])
         case .failure(let message, _):
             return envelope(["error": "\(manifest.name)连接失败：\(message)"])
         case .success(let data, let response):
@@ -499,6 +624,12 @@ final class ModuleHostBridge {
         shared.ticketCounter += 1
         let ticket = shared.ticketCounter
         shared.issuedTickets.insert(ticket)
+        // 未消费票据上限（批次 D）：只发不用时集合
+        // 无上限增长；票号单调递增，淘汰最旧的一批
+        if shared.issuedTickets.count > 1024 {
+            shared.issuedTickets = shared.issuedTickets
+                .filter { $0 > ticket - 1024 }
+        }
         shared.lock.unlock()
         return envelope(["ticket": ticket])
     }
@@ -536,7 +667,9 @@ final class ModuleHostBridge {
         let noCache = JSON.dictBool(payload["noCache"])
         let body = JSON.dictString(payload["body"])
         var candidates = [urlString]
-        for mirror in payload["mirrors"] as? [Any] ?? [] {
+        // 镜像候选上限（批次 D）：候选逐个串行尝试，
+        // 不设防时模块可让一次调用拖到超时上限之外
+        for mirror in (payload["mirrors"] as? [Any] ?? []).prefix(8) {
             let mirrorString = JSON.dictString(mirror)
             if let mirrorURL = URL(string: mirrorString),
                let mirrorHost = mirrorURL.host,
@@ -575,6 +708,9 @@ final class ModuleHostBridge {
                 }
                 var abandonCandidate = false
                 switch perform(request, timeout: timeout) {
+                case .oversized:
+                    lastError = "站源返回的数据过大"
+                    abandonCandidate = true
                 case .failure(let message, _):
                     lastError = message
                 case .success(let data, let response):
@@ -637,7 +773,9 @@ final class ModuleHostBridge {
         if !referer.isEmpty {
             request.setValue(referer, forHTTPHeaderField: "Referer")
         }
-        switch perform(request, timeout: 30) {
+        switch perform(request, timeout: 30, maxBytes: 4 << 20) {
+        case .oversized:
+            return envelope(["error": "播放列表过大或读取失败"])
         case .failure(let message, _):
             return envelope(["error": message])
         case .success(let data, let response):
@@ -713,7 +851,9 @@ final class ModuleHostBridge {
         if !effectiveReferer.isEmpty {
             request.setValue(effectiveReferer, forHTTPHeaderField: "Referer")
         }
-        switch perform(request, timeout: 30) {
+        switch perform(request, timeout: 30, maxBytes: 4 << 20) {
+        case .oversized:
+            return ("", "", "播放列表过大或读取失败")
         case .failure(let message, _):
             return ("", "", message)
         case .success(let data, let response):
@@ -834,7 +974,12 @@ final class ModuleHostBridge {
         // 对齐 Go LoadState：状态文件不存在返回空串、不报错
         //（模块首次运行先读后写是常态，报错会把整条链路打断）
         let file = stateFileURL(name)
-        guard let data = try? Data(contentsOf: file) else {
+        // 状态文件大小上限（批次 D）：先查大小，
+        // 超大文件不整份读入（与 saveState 同口径）
+        let size = (try? FileManager.default
+            .attributesOfItem(atPath: file.path))?[.size] as? Int ?? 0
+        guard size <= 16 << 20,
+              let data = try? Data(contentsOf: file) else {
             return envelope(["value": ""])
         }
         return envelope(["value": String(decoding: data, as: UTF8.self)])
@@ -846,6 +991,9 @@ final class ModuleHostBridge {
         if value.isEmpty {
             try? FileManager.default.removeItem(at: stateFileURL(name))
             return ""
+        }
+        guard value.utf8.count <= 16 << 20 else {
+            return "状态保存失败"
         }
         do {
             try Data(value.utf8).write(to: stateFileURL(name))
@@ -880,6 +1028,31 @@ final class ModuleHostBridge {
         }
         let expires = ttlMs > 0 ? Date().addingTimeInterval(ttlMs / 1000.0) : nil
         shared.cache[key] = (value: value, expires: expires)
+        // 缓存上限（批次 D）：条数与总字节双限，旧版
+        // 无上限，模块反复 cacheSet 大值可撑爆内存。
+        // 超限先清过期条目，再按字典序确定性淘汰
+        // （不淘汰刚写入的键）；正常模块用量远不及此
+        let maxEntries = 512
+        let maxBytes = 16 << 20
+        var totalBytes = shared.cache.values
+            .reduce(0) { $0 + $1.value.utf8.count }
+        guard shared.cache.count > maxEntries
+                || totalBytes > maxBytes else { return }
+        let now = Date()
+        for (cacheKey, entry) in shared.cache
+        where cacheKey != key
+            && entry.expires.map({ $0 < now }) == true {
+            totalBytes -= entry.value.utf8.count
+            shared.cache[cacheKey] = nil
+        }
+        for cacheKey in shared.cache.keys.sorted()
+        where cacheKey != key
+            && (shared.cache.count > maxEntries
+                || totalBytes > maxBytes) {
+            if let entry = shared.cache.removeValue(forKey: cacheKey) {
+                totalBytes -= entry.value.utf8.count
+            }
+        }
     }
 
     // MARK: - host 加密/摘要（入参出参均为 base64）
@@ -2172,6 +2345,20 @@ final class ModuleRuntimePool {
         /// win 早于 install 到达时（如 Task 已取消）先存
         /// 结果，install 后立即兑现，避免无人 resume
         private var pendingResult: Result<Any?, Error>?
+        /// 竞速决出后取消超时定时任务（批次 D）：旧版
+        /// 每次调用都留一个睡满 60 秒的 detached 任务
+        private var onClaim: (() -> Void)?
+
+        func setOnClaim(_ action: @escaping () -> Void) {
+            gateLock.lock()
+            if claimed {
+                gateLock.unlock()
+                action()
+                return
+            }
+            onClaim = action
+            gateLock.unlock()
+        }
 
         func install(_ continuation: CheckedContinuation<Any?, Error>) {
             gateLock.lock()
@@ -2192,13 +2379,17 @@ final class ModuleRuntimePool {
                 return
             }
             claimed = true
+            let claimAction = onClaim
+            onClaim = nil
             guard let continuation else {
                 pendingResult = result
                 gateLock.unlock()
+                claimAction?()
                 return
             }
             self.continuation = nil
             gateLock.unlock()
+            claimAction?()
             deliver(result, to: continuation)
         }
 
@@ -2230,12 +2421,15 @@ final class ModuleRuntimePool {
                         gate.win(.failure(error))
                     }
                 }
-                Task.detached {
+                let timer = Task.detached {
                     try? await Task.sleep(
                         nanoseconds: UInt64(seconds * 1_000_000_000)
                     )
-                    gate.win(.failure(ModuleCallRaceError.timeout))
+                    if !Task.isCancelled {
+                        gate.win(.failure(ModuleCallRaceError.timeout))
+                    }
                 }
+                gate.setOnClaim { timer.cancel() }
             }
         } onCancel: {
             gate.win(.failure(ModuleCallRaceError.cancelled))
@@ -2253,10 +2447,23 @@ final class ModuleRuntimePool {
                 created += 1
                 lock.unlock()
                 do {
-                    return try ModuleRuntime(
-                        manifest: manifest, code: code,
-                        stateDirectory: stateDirectory, shared: shared
-                    )
+                    // 实例创建挪出调用线程（批次 D 主线程
+                    // 阻塞）：建实例要 evaluate 整份模块
+                    // 代码（上限 4MB），调用方常在主线程
+                    // 发起，旧版首调会卡界面
+                    let manifest = self.manifest
+                    let code = self.code
+                    let stateDirectory = self.stateDirectory
+                    let shared = self.shared
+                    return try await Task.detached(
+                        priority: .userInitiated
+                    ) {
+                        try ModuleRuntime(
+                            manifest: manifest, code: code,
+                            stateDirectory: stateDirectory,
+                            shared: shared
+                        )
+                    }.value
                 } catch {
                     lock.lock()
                     created -= 1

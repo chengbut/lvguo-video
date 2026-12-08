@@ -23,14 +23,26 @@ final class CrashDiagnosticsReporter: NSObject, MXMetricManagerSubscriber {
     /// 栈行截断（与本仓其他日记行的 300 字口径一致）
     private static let maxLineLength = 300
 
+    /// 解析队列：start() 在 App.init（主线程）调用，
+    /// pastDiagnosticPayloads 的栈 JSON 解析不能堵启动；
+    /// 系统回调也在此队列串行处理，去重表只在此触碰
+    private let queue = DispatchQueue(
+        label: "com.lvguo.video.crash-diagnostics", qos: .userInitiated
+    )
+    private var started = false
+
     private override init() { super.init() }
 
     /// 订阅（LvguoNativeApp.init 里调用）：订阅后系统把待发的诊断送过来，
     /// 并补读订阅前已送达的旧诊断（pastDiagnosticPayloads）——本版之前
     /// 闪过的崩溃同样能补记，不丢
     func start() {
-        MXMetricManager.shared.add(self)
-        didReceive(MXMetricManager.shared.pastDiagnosticPayloads)
+        queue.async { [self] in
+            guard !started else { return }
+            started = true
+            MXMetricManager.shared.add(self)
+            process(MXMetricManager.shared.pastDiagnosticPayloads)
+        }
     }
 
     // MARK: - MXMetricManagerSubscriber
@@ -39,37 +51,72 @@ final class CrashDiagnosticsReporter: NSObject, MXMetricManagerSubscriber {
     /// 协议要求两个 didReceive 都实现
     func didReceive(_ payloads: [MXMetricPayload]) {}
 
-    /// 诊断送达（系统在后台队列回调；DiaryStore.add 已收口到主线程，可直接调）
+    /// 诊断送达（系统在后台队列回调）：转投解析队列
+    /// 与 start 的补读串行，去重表无竞态
     func didReceive(_ payloads: [MXDiagnosticPayload]) {
+        queue.async { [self] in process(payloads) }
+    }
+
+    /// 只在解析队列调用。去重表整批只读一次、至多写
+    /// 一次（旧版每条崩溃都读+写一遍 UserDefaults）
+    private func process(_ payloads: [MXDiagnosticPayload]) {
+        var keys = loggedKeys()
+        var changed = false
         for payload in payloads {
             guard let crashes = payload.crashDiagnostics else { continue }
             for crash in crashes {
-                logCrash(crash, payloadEnd: payload.timeStampEnd)
+                if logCrash(crash, payloadEnd: payload.timeStampEnd,
+                            keys: &keys) {
+                    changed = true
+                }
             }
+        }
+        if changed {
+            UserDefaults.standard.set(
+                keys, forKey: Self.loggedKeysDefaultsKey
+            )
         }
     }
 
     // MARK: - 崩溃摘要
 
-    private func logCrash(_ crash: MXCrashDiagnostic, payloadEnd: Date) {
+    /// 返回是否新记了一条（调用方据此决定是否落盘去重表）
+    private func logCrash(
+        _ crash: MXCrashDiagnostic, payloadEnd: Date,
+        keys: inout [String]
+    ) -> Bool {
         let signal = Self.signalText(crash.signal)
         let exceptionType = Self.exceptionTypeText(crash.exceptionType)
         let exceptionCode = crash.exceptionCode?.stringValue ?? "无"
-        let termination = crash.terminationReason ?? "无"
+        // 终止原因/内存区域原文可能很长：与栈行同口径
+        // 截断，别让一条崩溃占掉日记环好几行预算
+        let termination = Self.truncated(
+            crash.terminationReason ?? "无", limit: 200
+        )
         let frames = Self.attributedThreadFrames(crash.callStackTree)
         let summary = "崩溃取证（MetricKit）：信号 \(signal)"
             + " · 异常类型 \(exceptionType) · 异常码 \(exceptionCode)"
             + " · 终止原因 \(termination)"
             + " · 帧 \(frames)"
-        guard !alreadyLogged(summary) else { return }
-        markLogged(summary)
+        guard !keys.contains(summary) else { return false }
+        keys.append(summary)
+        while keys.count > Self.loggedKeysLimit {
+            keys.removeFirst()
+        }
         DiaryStore.shared.add(summary)
         if let region = crash.virtualMemoryRegionInfo, !region.isEmpty {
-            DiaryStore.shared.add("崩溃取证：内存区域 \(region)")
+            DiaryStore.shared.add(
+                "崩溃取证：内存区域 \(Self.truncated(region, limit: Self.maxLineLength))"
+            )
         }
         DiaryStore.shared.add(
             "崩溃取证：诊断窗口结束 \(Self.dateText(payloadEnd))（崩溃发生在该窗口内）"
         )
+        return true
+    }
+
+    private static func truncated(_ text: String, limit: Int) -> String {
+        text.count > limit ? String(text.prefix(limit)) + "…" : text
     }
 
     /// 归因线程的帧（callStackTree JSON 解析，防御式取值）：
@@ -95,11 +142,7 @@ final class CrashDiagnosticsReporter: NSObject, MXMetricManagerSubscriber {
             currentLevel = frame["subFrames"] as? [[String: Any]]
         }
         guard !frames.isEmpty else { return "无" }
-        var line = frames.joined(separator: " ← ")
-        if line.count > maxLineLength {
-            line = String(line.prefix(maxLineLength)) + "…"
-        }
-        return line
+        return truncated(frames.joined(separator: " ← "), limit: maxLineLength)
     }
 
     private static func frameText(_ frame: [String: Any]) -> String {
@@ -107,9 +150,8 @@ final class CrashDiagnosticsReporter: NSObject, MXMetricManagerSubscriber {
         if let offset = frame["offsetIntoBinaryTextSegment"] as? NSNumber {
             return "\(binary)+0x\(String(offset.uint64Value, radix: 16))"
         }
-        if let address = frame["address"] as? NSNumber {
-            return "\(binary)@0x\(String(address.uint64Value, radix: 16))"
-        }
+        // 无偏移时只记二进制名：旧版回退记绝对地址，
+        // 与文件头「不记绝对地址」的口径自相矛盾
         return binary
     }
 
@@ -150,21 +192,6 @@ final class CrashDiagnosticsReporter: NSObject, MXMetricManagerSubscriber {
     }
 
     // MARK: - 去重
-
-    private func alreadyLogged(_ summary: String) -> Bool {
-        loggedKeys().contains(summary)
-    }
-
-    private func markLogged(_ summary: String) {
-        var keys = loggedKeys()
-        if !keys.contains(summary) {
-            keys.append(summary)
-        }
-        while keys.count > Self.loggedKeysLimit {
-            keys.removeFirst()
-        }
-        UserDefaults.standard.set(keys, forKey: Self.loggedKeysDefaultsKey)
-    }
 
     private func loggedKeys() -> [String] {
         UserDefaults.standard.stringArray(

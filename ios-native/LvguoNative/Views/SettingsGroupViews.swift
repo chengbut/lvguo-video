@@ -3,9 +3,10 @@ import UniformTypeIdentifiers
 
 // MARK: - 玻璃设置页通用件
 
-/// 设置分组页外壳：液态玻璃分组卡 + 主题种子色微渐变底，
-/// 与 Flutter 版 GroupCard 的观感对位（用户定：能用原生
-/// 液态玻璃的地方要用）。功能、条目、布局结构与原版一致。
+/// 设置分组页外壳：分组卡 + 主题种子色微渐变底，
+/// 与 Flutter 版 GroupCard 的观感对位。批次 B 起
+/// 内容层不用液态玻璃（玻璃只留浮层：底栏/工具栏/
+/// 系统 sheet），卡片走次级底色 + 细描边。
 struct SettingsGroupPage<Content: View>: View {
     let title: String
     @EnvironmentObject private var appearance: AppearanceStore
@@ -13,7 +14,7 @@ struct SettingsGroupPage<Content: View>: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            LazyVStack(alignment: .leading, spacing: 12) {
                 content()
             }
             .padding(16)
@@ -33,7 +34,11 @@ struct SettingsGroupPage<Content: View>: View {
     }
 }
 
-/// 玻璃分组卡（对齐 Flutter GroupCard / LiquidGlass）
+/// 设置分组卡（对齐 Flutter GroupCard 的形态）。
+/// 批次 B：内容层卡片不用液态玻璃（玻璃只留浮层，
+/// 且卡内菜单胶囊原先是玻璃叠玻璃）——半透明次级
+/// 底 + 细描边压在主题渐变上，观感保留、层级分明。
+/// 类型名保留旧名，避免无谓改名波及全部调用点
 struct GlassSettingsCard<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
@@ -43,7 +48,14 @@ struct GlassSettingsCard<Content: View>: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 4)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20))
+        .background(
+            Color.primary.opacity(0.05),
+            in: RoundedRectangle(cornerRadius: 20)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+        )
     }
 }
 
@@ -75,6 +87,7 @@ struct SwitchSettingsRow: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+        .frame(minHeight: 44)
         .opacity(disabled ? 0.45 : 1)
         .disabled(disabled)
     }
@@ -116,13 +129,18 @@ struct MenuSettingsRow: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .glassEffect(.regular.interactive(), in: Capsule())
+                .frame(minHeight: 44)
+                // 卡内胶囊不用玻璃（批次 B，防玻璃叠玻璃）
+                .background(
+                    Color.primary.opacity(0.06), in: Capsule()
+                )
+                .contentShape(Capsule())
             }
             .disabled(disabled)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, 4)
+        .frame(minHeight: 44)
         .opacity(disabled ? 0.45 : 1)
     }
 
@@ -167,6 +185,7 @@ struct ValueSettingsRow: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -377,6 +396,8 @@ struct DanmakuSettingsView: View {
 // MARK: - 下载
 
 struct DownloadSettingsView: View {
+    private static let concurrencyOptions: [(String, String)] =
+        (1...6).map { ("\($0)", "\($0)") }
     @EnvironmentObject private var downloadPreferences:
         DownloadPreferencesStore
     @EnvironmentObject private var resourceSettings: ResourceSettingsStore
@@ -407,7 +428,7 @@ struct DownloadSettingsView: View {
             GlassSettingsCard {
                 MenuSettingsRow(
                     title: "同时下载数量",
-                    options: (1...6).map { ("\($0)", "\($0)") },
+                    options: Self.concurrencyOptions,
                     selection: Binding(
                         get: { String(resourceSettings.downloadConcurrency) },
                         set: {
@@ -859,7 +880,9 @@ struct ProxySettingsView: View {
     ]
 
     var body: some View {
-        SettingsGroupPage(title: "代理") {
+        // 一次过滤（批次 B）：旧版 body 里 filter 两遍
+        let usableModules = moduleStore.modules.filter(\.isUsable)
+        return SettingsGroupPage(title: "代理") {
             if resourceSettings.proxyMode == "manual",
                !resourceSettings.proxyUrl.isEmpty,
                ProxySettings.dictionary(from: resourceSettings.proxyUrl)
@@ -903,16 +926,13 @@ struct ProxySettingsView: View {
                     )
                 }
             }
-            if !moduleStore.modules.filter(\.isUsable).isEmpty {
+            if !usableModules.isEmpty {
                 SettingsNote(
                     text: "站源单独设置后，该站源的请求、播放与下载优先使用这里的方式"
                 )
                 GlassSettingsCard {
                     ForEach(
-                        Array(
-                            moduleStore.modules.filter(\.isUsable)
-                                .enumerated()
-                        ),
+                        Array(usableModules.enumerated()),
                         id: \.element.id
                     ) { index, module in
                         if index > 0 { SettingsRowDivider() }
@@ -1058,7 +1078,13 @@ struct DiagnosticsView: View {
     }
 
     var body: some View {
-        SettingsGroupPage(title: "诊断") {
+        // 一次算清（批次 B）：displayEntries 是排序计算
+        // 属性、jobs 过滤旧版都在 body 里反复跑
+        let kernelEntries = kernelMemory.displayEntries
+        let activeJobs = downloadManager.jobs.filter {
+            $0.state == "downloading" || $0.state == "converting"
+        }.count
+        return SettingsGroupPage(title: "诊断") {
             GlassSettingsCard {
                 ValueSettingsRow(
                     title: "绿果视频（原生版）", value: versionText
@@ -1075,7 +1101,7 @@ struct DiagnosticsView: View {
                 ValueSettingsRow(
                     title: "下载任务",
                     value: "共 \(downloadManager.jobs.count) 个 · 进行中 "
-                        + "\(downloadManager.jobs.filter { $0.state == "downloading" || $0.state == "converting" }.count) 个"
+                        + "\(activeJobs) 个"
                 )
             }
             GlassSettingsCard {
@@ -1089,17 +1115,19 @@ struct DiagnosticsView: View {
                                 kernelMemory.clearAll()
                             }
                             .font(.subheadline)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                     }
                     Text("每个来源上次播成功用的内核，下次播放优先用它；播不起来会自动换另一个并更新记忆")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    if kernelMemory.displayEntries.isEmpty {
+                    if kernelEntries.isEmpty {
                         Text("暂无记录")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(kernelMemory.displayEntries, id: \.key) { entry in
+                        ForEach(kernelEntries, id: \.key) { entry in
                             HStack {
                                 Text(entry.source)
                                     .font(.subheadline)
@@ -1133,6 +1161,7 @@ struct DiagnosticsView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
+                    .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1159,6 +1188,7 @@ struct DiagnosticsView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
+                        .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -1226,7 +1256,9 @@ struct PlaybackDiaryView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 3) {
+                // 日记条目可达数千行（批次 B）：懒加载，
+                // 不再一次把全部 Text 建出来
+                LazyVStack(alignment: .leading, spacing: 3) {
                     Text(AppVersion.display)
                         .font(.system(.footnote, design: .monospaced))
                         .foregroundStyle(.secondary)

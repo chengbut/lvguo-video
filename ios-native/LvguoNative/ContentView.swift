@@ -8,7 +8,10 @@ import UIKit
 final class TabSelectionStore: ObservableObject {
     @Published var selected: Int
     static let home = 0
+    static let history = 1
     static let favorites = 2
+    static let downloads = 3
+    static let mine = 4
 
     /// 初始页签由 App 在启动时按「打开应用时显示
     /// 收藏页」开关传入（2.2.21）：StateObject 在
@@ -40,13 +43,13 @@ struct ContentView: View {
         TabView(selection: $tabSelection.selected) {
             HomeView()
                 .tabItem { Label("首页", systemImage: "house.fill") }
-                .tag(0)
+                .tag(TabSelectionStore.home)
             if appearance.historyTab {
                 HistoryView()
                     .tabItem {
                         Label("历史", systemImage: "clock.arrow.circlepath")
                     }
-                    .tag(1)
+                    .tag(TabSelectionStore.history)
             }
             // 收藏页签（2.2.21，用户定）：底栏 2 号位
             // 原资源页签改放收藏（HistoryView 锁定模
@@ -54,13 +57,13 @@ struct ContentView: View {
             //（见 MineView 的资源入口行）
             HistoryView(lockedFavoritesOnly: true)
                 .tabItem { Label("收藏", systemImage: "star.fill") }
-                .tag(2)
+                .tag(TabSelectionStore.favorites)
             DownloadsView()
                 .tabItem { Label("下载", systemImage: "arrow.down.circle.fill") }
-                .tag(3)
+                .tag(TabSelectionStore.downloads)
             MineView()
                 .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
-                .tag(4)
+                .tag(TabSelectionStore.mine)
         }
         .environmentObject(tabSelection)
         .tint(
@@ -74,6 +77,13 @@ struct ContentView: View {
         }
         .onChange(of: appearance.themeMode) { _, _ in
             applyWindowBackground()
+        }
+        // 状态一致：正停在历史页签时关掉历史页签，
+        // selection 不能指向已不存在的 tag（会留空白页）
+        .onChange(of: appearance.historyTab) { _, shown in
+            if !shown, tabSelection.selected == TabSelectionStore.history {
+                tabSelection.selected = TabSelectionStore.home
+            }
         }
     }
 

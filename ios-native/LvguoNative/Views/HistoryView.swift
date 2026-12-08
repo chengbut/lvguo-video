@@ -88,7 +88,10 @@ struct HistoryView: View {
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
+                    .accessibilityLabel("更多操作")
                 }
             }
             .fullScreenCover(isPresented: $showPlayer) {
@@ -120,13 +123,27 @@ struct HistoryView: View {
         case earlier = "更早"
     }
 
-    private func period(of date: Date) -> Period {
+    /// 一次分桶（批次 B）：今天/昨天边界只算一次，
+    /// 不再每条记录重建 Calendar 与 startOfDay，
+    /// 也不再按时段把 visible 反复 filter 三遍
+    private func grouped(
+        _ visible: [StationHistoryEntry]
+    ) -> [(period: Period, rows: [StationHistoryEntry])] {
         let calendar = Calendar.current
         let startToday = calendar.startOfDay(for: Date())
-        if date >= startToday { return .today }
-        if let startYesterday = calendar.date(byAdding: .day, value: -1, to: startToday),
-           date >= startYesterday { return .yesterday }
-        return .earlier
+        let startYesterday = calendar.date(
+            byAdding: .day, value: -1, to: startToday
+        ) ?? startToday
+        var buckets: [Period: [StationHistoryEntry]] = [:]
+        for entry in visible {
+            let period: Period = entry.updatedAt >= startToday
+                ? .today
+                : (entry.updatedAt >= startYesterday ? .yesterday : .earlier)
+            buckets[period, default: []].append(entry)
+        }
+        return Period.allCases.compactMap { period in
+            buckets[period].map { (period: period, rows: $0) }
+        }
     }
 
     private func sourceName(_ sourceId: String) -> String {
@@ -150,7 +167,9 @@ struct HistoryView: View {
     /// 按当前源过滤（2.3.1）：站源只显示当前模块的
     /// 条目；没有当前模块时不过滤（全部显示，点进
     /// 去按条目提示模块不在）
-    private func matches(_ entry: StationHistoryEntry) -> Bool {
+    private func matches(
+        _ entry: StationHistoryEntry, keyword: String
+    ) -> Bool {
         if !moduleStore.currentSourceId.isEmpty,
            entry.source != moduleStore.currentSourceId {
             return false
@@ -160,7 +179,6 @@ struct HistoryView: View {
         if lockedFavoritesOnly, !entry.favorite {
             return false
         }
-        let keyword = query.trimmingCharacters(in: .whitespaces).lowercased()
         if keyword.isEmpty { return true }
         return entry.title.lowercased().contains(keyword)
             || sourceName(entry.source).lowercased().contains(keyword)
@@ -193,11 +211,15 @@ struct HistoryView: View {
             stationGrid
         }
         .onAppear {
-            // 历史封面预取（修复轮 15，F4）
+            // 历史封面预取（修复轮 15，F4；批次 B 收窄）：
+            // 只预取当前源（锁定模式再只取收藏）的封面，
+            // 不再把其他源的封面也全量拉一遍
             CoverImageCache.prefetch(
-                urls: historyStore.entries.compactMap {
-                    URL(string: $0.coverURL)
-                }
+                urls: historyStore.entries.lazy.filter {
+                    (moduleStore.currentSourceId.isEmpty
+                        || $0.source == moduleStore.currentSourceId)
+                        && (!lockedFavoritesOnly || $0.favorite)
+                }.compactMap { URL(string: $0.coverURL) }
             )
         }
     }
@@ -215,19 +237,36 @@ struct HistoryView: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .frame(minHeight: 44)
+        // 内容层搜索框不用液态玻璃（玻璃只留浮层）：
+        // 次级底色 + 细描边，观感仍是原生搜索框
+        .background(
+            Color.primary.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 12)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
         .padding(.horizontal)
     }
 
     @ViewBuilder
     private var stationGrid: some View {
-        let visible = historyStore.entries.filter(matches)
+        let keyword = query
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        let visible = historyStore.entries.filter {
+            matches($0, keyword: keyword)
+        }
         if visible.isEmpty {
             if lockedFavoritesOnly {
                 ContentUnavailableView(
@@ -235,7 +274,9 @@ struct HistoryView: View {
                     systemImage: "star",
                     description: Text("「\(currentStationName)」还没有收藏的剧。在详情页点星标收藏。")
                 )
-            } else if historyStore.entries.filter({ $0.source == moduleStore.currentSourceId }).isEmpty {
+            } else if !historyStore.entries.contains(
+                where: { $0.source == moduleStore.currentSourceId }
+            ) {
                 ContentUnavailableView(
                     "「\(currentStationName)」还没有观看记录",
                     systemImage: "clock.arrow.circlepath",
@@ -250,11 +291,9 @@ struct HistoryView: View {
             }
         } else {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    ForEach(Period.allCases, id: \.rawValue) { period in
-                        let rows = visible.filter { self.period(of: $0.updatedAt) == period }
-                        if !rows.isEmpty {
-                            VStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    ForEach(grouped(visible), id: \.period.rawValue) { period, rows in
+                        VStack(alignment: .leading, spacing: 10) {
                                 Text(period.rawValue)
                                     .font(.headline)
                                 LazyVGrid(
@@ -294,7 +333,6 @@ struct HistoryView: View {
                                     }
                                 }
                             }
-                        }
                     }
                 }
                 .padding(.horizontal)
@@ -394,14 +432,24 @@ struct HistoryView: View {
     /// 锁定模式再只取已收藏的
     private var visibleFileRecords: [FileHistoryRecord] {
         guard !currentFileSourceId.isEmpty else { return [] }
-        return fileStore.records.filter {
-            $0.progress.sourceId == currentFileSourceId
-                && (!lockedFavoritesOnly || $0.progress.favorite)
+        let keyword = query
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return fileStore.records.filter { record in
+            let progress = record.progress
+            guard progress.sourceId == currentFileSourceId,
+                  !lockedFavoritesOnly || progress.favorite
+            else { return false }
+            if keyword.isEmpty { return true }
+            return progress.title.lowercased().contains(keyword)
+                || progress.sourceName.lowercased().contains(keyword)
         }
     }
 
     @ViewBuilder
     private var fileList: some View {
+        // 文件侧补搜索（批次 B 完善）：与站源侧同一
+        // 搜索框、同一 query，记录多了也能找
+        searchField
         if fileStore.currentSource == nil {
             ContentUnavailableView(
                 "还没有文件源",
@@ -409,7 +457,13 @@ struct HistoryView: View {
                 description: Text("去「资源」页添加文件源。")
             )
         } else if visibleFileRecords.isEmpty {
-            if lockedFavoritesOnly {
+            if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+                ContentUnavailableView(
+                    "没有匹配的记录",
+                    systemImage: "magnifyingglass",
+                    description: Text("换个关键词试试。")
+                )
+            } else if lockedFavoritesOnly {
                 ContentUnavailableView(
                     "这个文件源还没有收藏",
                     systemImage: "star",
@@ -466,6 +520,7 @@ struct HistoryView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -658,9 +713,13 @@ private struct HistoryPosterCell: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(.black.opacity(0.55), in: Capsule())
+                        // 命中区补到 44（胶囊视觉不变，
+                        // 透明边距吃点按），防误触进详情
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .padding(5)
+                    .padding(2)
                 }
             }
             Text(entry.title)
@@ -675,9 +734,11 @@ private struct HistoryPosterCell: View {
                 .font(.caption2.weight(.medium))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                // 来源标签改原生玻璃（修复轮 15，G3）：与
-                // 首页分类 chip 同口径，不再纯色填充模拟
-                .glassEffect(.regular.tint(.white.opacity(0.35)), in: Capsule())
+                // 来源标签是内容层小标签，不用液态玻璃
+                // （批次 B：玻璃只留浮层），次级底色即可
+                .background(
+                    Color.primary.opacity(0.08), in: Capsule()
+                )
                 .foregroundStyle(.primary)
                 .lineLimit(1)
         }

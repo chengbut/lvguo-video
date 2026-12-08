@@ -16,6 +16,16 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
     private var title = ""
     private var episodeLabel = ""
     private var lastReportedSecond = -1
+    /// 本页会话是否仍在（begin 置真、end 置假）：
+    /// end 后迟到的进度/播放态 update 不许把锁屏
+    /// 正在播放信息再写回来（播完/退页岛须消失）
+    private var sessionActive = false
+    /// 最近一次已上报的播放态/总长（去重判据）：
+    /// 不拿 activity.content.state 比——Activity
+    /// 更新是异步的，同秒内暂停→播放时它还是旧值，
+    /// 第二次翻转会被同秒去重吞掉、岛冻在暂停态
+    private var lastReportedIsPlaying: Bool?
+    private var lastReportedDuration: Double?
 
     func attach(engine: PlaybackEngine) {
         self.engine = engine
@@ -23,6 +33,15 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
 
     /// 播放页开始播放：起活动 + 正在播放 + 远程命令
     func begin(title: String, episodeLabel: String) {
+        sessionActive = true
+        // 活动已被用户划掉/系统结束时手里的引用还
+        // 在，但它已是死活动：复用它 update 永远落
+        // 空、岛再也不回来——先摘掉走新建
+        if let activity,
+           activity.activityState == .ended
+            || activity.activityState == .dismissed {
+            self.activity = nil
+        }
         // 同剧已有活动只更新不重建：后台重建 Live
         // Activity 可能被系统拒绝，先 end 再 begin 会
         // 把岛弄丢（小窗关闭/回前台恢复路径）
@@ -41,6 +60,8 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
         self.title = title
         self.episodeLabel = episodeLabel
         lastReportedSecond = -1
+        lastReportedIsPlaying = true
+        lastReportedDuration = 0
         wireRemoteCommands()
         updateNowPlaying(isPlaying: true, elapsed: 0, duration: 0)
         // 上一页残留的活动先收掉，避免叠两条
@@ -85,15 +106,21 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
         isPlaying: Bool, elapsed: Double, duration: Double,
         episodeLabel: String
     ) {
+        guard sessionActive else { return }
         let second = Int(elapsed)
         let episodeChanged = episodeLabel != self.episodeLabel
-        let playingChanged = activity.map {
-            $0.content.state.isPlaying != isPlaying
-        } ?? false
-        guard episodeChanged || playingChanged
+        let playingChanged = lastReportedIsPlaying != isPlaying
+        // 总长后到（装载完成才知）也要放行：同秒内
+        // 总长从 0 变实值被吞的话，锁屏无总长、岛
+        // 进度为 0，要等下一秒才自愈
+        let durationChanged = duration.isFinite
+            && lastReportedDuration != duration
+        guard episodeChanged || playingChanged || durationChanged
                 || second != lastReportedSecond
         else { return }
         lastReportedSecond = second
+        lastReportedIsPlaying = isPlaying
+        lastReportedDuration = duration
         self.episodeLabel = episodeLabel
         updateNowPlaying(
             isPlaying: isPlaying, elapsed: elapsed,
@@ -133,10 +160,13 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
     /// 终局失败/停播同步（2.3.0，症状 4 H4、症状 5 H1）：
     /// 失败或终局停播时岛必须立即变暂停态，不能等下一
     /// 秒 currentTime 变化才刷新（currentTime 冻住即岛
-    /// 冻住）。无进行中活动时不做任何事（页已退出、
+    /// 冻住）。会话已结束时不做任何事（页已退出、
     /// 活动已收，不把锁屏正在播放信息再写回来）
     func markPaused() {
-        guard let engine, activity != nil else { return }
+        // 判据是会话在不在、不是活动在不在：系统关
+        // 了实时活动时 activity 为空，但锁屏正在播
+        // 放仍在写，终局失败同样要把它置暂停
+        guard let engine, sessionActive else { return }
         update(
             isPlaying: false, elapsed: engine.currentTime,
             duration: engine.duration,
@@ -146,6 +176,11 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
 
     /// 播放页退出：收活动、清正在播放、摘远程命令
     func end() {
+        // 先关会话门：end 后迟到的 update/markPaused
+        // 一律落空，不把已收掉的岛/锁屏信息写回来
+        sessionActive = false
+        lastReportedIsPlaying = nil
+        lastReportedDuration = nil
         if let activity {
             // 埋点（2.3.0，未证实清单 3）：end 成败与去
             // 向落行——岛「消失」还是「冻住」靠它区分

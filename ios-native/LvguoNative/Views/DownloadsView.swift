@@ -28,16 +28,22 @@ struct DownloadsView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        // 分组只算一次（批次 D 去冗余）：旧版 body
+        // 里 active/completed 被反复 filter（页签
+        // 计数、列表、工具栏各一遍），进度高频刷新
+        // 时整页重算被放大
+        let active = activeJobs
+        let completed = completedJobs
+        let visible = tab == 0 ? active : completed
+        return NavigationStack {
             VStack(spacing: 0) {
                 Picker("下载分类", selection: $tab) {
-                    Text("下载中 \(activeJobs.count)").tag(0)
-                    Text("已下载 \(completedJobs.count)").tag(1)
+                    Text("下载中 \(active.count)").tag(0)
+                    Text("已下载 \(completed.count)").tag(1)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal)
                 .padding(.vertical, 8)
-                let visible = tab == 0 ? activeJobs : completedJobs
                 if visible.isEmpty {
                     ContentUnavailableView(
                         tab == 0 ? "暂无下载中的任务" : "暂无已下载",
@@ -65,10 +71,10 @@ struct DownloadsView: View {
             .navigationTitle("下载")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if activeJobs.contains(where: { $0.state == "queued" || $0.state == "downloading" }) {
+                if active.contains(where: { $0.state == "queued" || $0.state == "downloading" }) {
                     Button("全部暂停") { downloads.pauseAll() }
                 }
-                if activeJobs.contains(where: { $0.state == "paused" || $0.state == "failed" }) {
+                if active.contains(where: { $0.state == "paused" || $0.state == "failed" }) {
                     Button("全部继续") { downloads.resumeAll() }
                 }
             }
@@ -110,7 +116,9 @@ struct DownloadsView: View {
                     .lineLimit(2)
                 if job.state == "downloading" || job.state == "queued"
                     || job.state == "paused" || job.state == "converting" {
-                    ProgressView(value: job.progress)
+                    ProgressView(
+                        value: min(max(job.progress, 0), 1)
+                    )
                         // 修复轮 27：进度条改跟随主题色
                         .tint(appearance.themeColor.seed)
                 }
@@ -127,6 +135,7 @@ struct DownloadsView: View {
                         .foregroundStyle(appearance.themeColor.seed)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("播放 \(job.title)")
             case "downloading", "queued":
                 Button {
                     downloads.pause(job)
@@ -135,6 +144,7 @@ struct DownloadsView: View {
                         .font(.title2)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("暂停 \(job.title)")
             case "paused":
                 Button {
                     downloads.resume(job)
@@ -143,6 +153,7 @@ struct DownloadsView: View {
                         .font(.title2)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("继续下载 \(job.title)")
             case "failed":
                 Button {
                     downloads.retry(job)
@@ -151,6 +162,7 @@ struct DownloadsView: View {
                         .font(.title2)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("重试下载 \(job.title)")
             default:
                 EmptyView()
             }

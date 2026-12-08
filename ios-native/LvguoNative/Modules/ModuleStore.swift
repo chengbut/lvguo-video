@@ -69,20 +69,28 @@ final class ModuleStore: ObservableObject {
             var module = InstalledModule(directoryName: entry.lastPathComponent)
             let manifestURL = entry.appendingPathComponent("manifest.json")
             let codeURL = entry.appendingPathComponent("main.js")
-            if let data = try? Data(contentsOf: manifestURL),
-               let manifest = try? ModuleManifest.parse(data) {
-                if manifest.id != entry.lastPathComponent {
-                    module.loadError = "模块文件夹名应与标识 \(manifest.id) 一致"
-                } else if !FileManager.default.fileExists(atPath: codeURL.path) {
-                    module.loadError = "模块缺少 main.js"
-                } else {
-                    module.manifest = manifest
-                }
+            // 清单只读只解析一次（批次 D 去冗余）：旧版
+            // 解析失败时把文件重读重解析一遍只为取错误
+            // 文案；且先查文件大小，超大清单不整份读入
+            let manifestSize = (try? FileManager.default
+                .attributesOfItem(atPath: manifestURL.path))?[.size]
+                as? Int ?? 0
+            if manifestSize > Self.manifestLimit {
+                module.loadError = "manifest.json 过大"
             } else if let data = try? Data(contentsOf: manifestURL) {
-                // 解析失败时把校验错误带出来给用户看
                 do {
-                    _ = try ModuleManifest.parse(data)
+                    let manifest = try ModuleManifest.parse(data)
+                    if manifest.id != entry.lastPathComponent {
+                        module.loadError =
+                            "模块文件夹名应与标识 \(manifest.id) 一致"
+                    } else if !FileManager.default
+                        .fileExists(atPath: codeURL.path) {
+                        module.loadError = "模块缺少 main.js"
+                    } else {
+                        module.manifest = manifest
+                    }
                 } catch {
+                    // 解析失败时把校验错误带出来给用户看
                     module.loadError = "\(error)"
                 }
             } else {
@@ -160,14 +168,48 @@ final class ModuleStore: ObservableObject {
         let data = try await PackageDownloader.download(
             request: request, limit: Self.packageLimit
         )
-        return try installPackage(data: data)
+        // 解压+写盘挪出主线程（批次 D 主线程阻塞）：
+        // 本类 @MainActor，旧版 installPackage 在主线
+        // 程同步解压（main.js 上限 4MB）并写盘，安装
+        // 时界面会卡一拍；重活在 detached 里做，收尾
+        // （清池+reload）回主线程
+        let modulesDirectory = self.modulesDirectory
+        let manifest = try await Task.detached(priority: .userInitiated) {
+            try Self.preparePackage(
+                data: data, modulesDirectory: modulesDirectory
+            )
+        }.value
+        finishInstall(manifest)
+        return manifest
+    }
+
+    /// 安装收尾（主线程）：清该模块的运行时池与提供者
+    /// 缓存、刷新列表，下次取用按新代码重建
+    private func finishInstall(_ manifest: ModuleManifest) {
+        pools[manifest.id] = nil
+        providers[manifest.id] = nil
+        runtimeErrors[manifest.id] = nil
+        reload()
     }
 
     /// 安装一个 zip 包：包根目录或唯一一层文件夹里放 manifest.json + main.js
     /// （与 Go modulePackageFiles 一致）。
     @discardableResult
     func installPackage(data: Data) throws -> ModuleManifest {
-        guard data.count <= Self.packageLimit else {
+        let manifest = try Self.preparePackage(
+            data: data, modulesDirectory: modulesDirectory
+        )
+        finishInstall(manifest)
+        return manifest
+    }
+
+    /// 安装包校验+解压+落盘（批次 D）：不碰任何
+    /// @MainActor 状态，可在后台线程跑；installFromURL
+    /// 走 detached，文件导入的同步入口保持原签名
+    nonisolated private static func preparePackage(
+        data: Data, modulesDirectory: URL
+    ) throws -> ModuleManifest {
+        guard data.count <= packageLimit else {
             throw ModuleValidationError(message: "安装包超过 8 MB")
         }
         let archive = try ZipArchive(data: data)
@@ -197,19 +239,17 @@ final class ModuleStore: ObservableObject {
             }
             return data
         }
-        let manifestData = try entryData("manifest.json", limit: Self.manifestLimit)
+        let manifestData = try entryData(
+            "manifest.json", limit: manifestLimit
+        )
         let manifest = try ModuleManifest.parse(manifestData)
-        let codeData = try entryData("main.js", limit: Self.entryLimit)
+        let codeData = try entryData("main.js", limit: entryLimit)
         let directory = modulesDirectory.appendingPathComponent(manifest.id)
         try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true
         )
         try manifestData.write(to: directory.appendingPathComponent("manifest.json"))
         try codeData.write(to: directory.appendingPathComponent("main.js"))
-        pools[manifest.id] = nil
-        providers[manifest.id] = nil
-        runtimeErrors[manifest.id] = nil
-        reload()
         return manifest
     }
 
@@ -294,10 +334,18 @@ private final class PackageDownloader: NSObject, URLSessionDataDelegate {
         request: URLRequest, limit: Int
     ) async throws -> Data {
         let downloader = PackageDownloader()
-        return try await withCheckedThrowingContinuation { continuation in
-            downloader.start(
-                request: request, limit: limit, continuation: continuation
-            )
+        // 响应调用方取消（批次 D 并发取消）：旧版取消
+        // 后仍要等下载自己结束才返回，界面取消了安装
+        // 后台还在跑；取消即终止会话并抛 CancellationError
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                downloader.start(
+                    request: request, limit: limit,
+                    continuation: continuation
+                )
+            }
+        } onCancel: {
+            downloader.finish(with: .failure(CancellationError()))
         }
     }
 

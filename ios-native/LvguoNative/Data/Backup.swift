@@ -52,10 +52,11 @@ struct ZipWriter {
         count += 1
     }
 
-    func finish() -> Data {
-        var result = body
-        let centralOffset = UInt32(result.count)
-        result.append(central)
+    mutating func finish() -> Data {
+        // 直接在 body 上收尾（批次 C：原先 var result = body
+        // 后 append 触发整包拷贝，备份多大就多占一份内存）
+        let centralOffset = UInt32(body.count)
+        body.append(central)
         var end = Data()
         end.appendUInt32(0x0605_4b50)
         end.appendUInt16(0)
@@ -65,8 +66,8 @@ struct ZipWriter {
         end.appendUInt32(UInt32(central.count))
         end.appendUInt32(centralOffset)
         end.appendUInt16(0)
-        result.append(end)
-        return result
+        body.append(end)
+        return body
     }
 
     private static func dosDateTime(_ date: Date) -> (UInt16, UInt16) {
@@ -135,6 +136,8 @@ enum BackupService {
 
     /// 导出到临时目录，返回 zip 文件 URL（供系统分享）。
     static func exportArchive(dataDirectory: URL) throws -> URL {
+        // 先刷完后台合并写入（批次 C），保证备份里是最新版
+        AppData.flushPendingWrites()
         var writer = ZipWriter()
         let manifest: [String: Any] = [
             "app": "lvguo-native",
@@ -197,23 +200,34 @@ enum BackupService {
            JSON.dictString(manifest["app"]) == "lvguo-native" else {
             throw BackupError.message("这不是绿果视频（原生版）的备份文件")
         }
+        // 先刷完挂起写入再恢复（批次 C）：否则后台合并
+        // 写入可能在恢复后落盘、把恢复的数据盖回去
+        AppData.flushPendingWrites()
         let fileManager = FileManager.default
-        var restored = 0
+        let rootPath = dataDirectory.standardizedFileURL.path
+        // 两阶段恢复（批次 C 错误恢复）：先把全部条目
+        // 校验路径并解出，任一条目损坏在动任何文件之前
+        // 就抛错，不再恢复一半留半新半旧的数据
+        var staged: [(destination: URL, contents: Data)] = []
         for entry in archive.entries {
             let name = entry.name
             if name == manifestName { continue }
+            if name.hasPrefix("downloads/") { continue }
             // 防目录穿越：名字必须留在数据目录内
             let destination = dataDirectory.appendingPathComponent(name)
-            let rootPath = dataDirectory.standardizedFileURL.path
             guard destination.standardizedFileURL.path
                 .hasPrefix(rootPath + "/") else { continue }
-            if name.hasPrefix("downloads/") { continue }
-            let contents = try archive.extract(entry)
+            staged.append((destination, try archive.extract(entry)))
+        }
+        var restored = 0
+        for item in staged {
             try fileManager.createDirectory(
-                at: destination.deletingLastPathComponent(),
+                at: item.destination.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try contents.write(to: destination, options: [.atomic])
+            try item.contents.write(
+                to: item.destination, options: [.atomic]
+            )
             restored += 1
         }
         guard restored > 0 else {

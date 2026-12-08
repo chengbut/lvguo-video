@@ -189,6 +189,9 @@ enum CryptoUtils {
         guard count >= 0, count <= 1024 else {
             throw CryptoError.message("随机字节数无效")
         }
+        // count 为 0 时空 Data 的 baseAddress 可能为
+        // nil，下面的强解包会崩（批次 D）
+        guard count > 0 else { return Data() }
         var data = Data(count: count)
         let result = data.withUnsafeMutableBytes { pointer in
             SecRandomCopyBytes(kSecRandomDefault, count, pointer.baseAddress!)

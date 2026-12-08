@@ -59,6 +59,10 @@ struct HomeView: View {
     @State private var mixedHasMore: [String: Bool] = [:]
     @State private var loading = false
     @State private var loadingMore = false
+    /// 第一页请求代次：连点分类/切源时旧请求后到不
+    /// 许覆盖新分类条目（旧版无守门，慢响应回来会把
+    /// 已切走的分类内容顶回首页、与选中分类对不上）
+    @State private var firstPageGeneration = 0
     @State private var errorText: String?
     /// 站源视图模式（修复轮 17）：默认推荐流，网格为
     /// 原有实现；切换状态不持久化
@@ -81,13 +85,17 @@ struct HomeView: View {
     private static let mixedCategoryId = "__mixed_recommend__"
 
     var body: some View {
-        NavigationStack {
+        // 当前 provider 只取一次：currentProvider() 要
+        // 扫模块表，旧版 body 里 showsFeed 分支与网格
+        // 分支各取一遍、每次重算都付
+        let provider = store.currentProvider()
+        return NavigationStack {
             Group {
                 // 推荐流真全屏沉浸（修复轮 18）：流独占
                 // 整屏（含安全区），页头三件套改悬浮胶囊
                 // 组叠在画面顶部、不占布局高度；切回网格
                 // /文件源时恢复原来的页头在流内布局
-                if showsFeed, let provider = store.currentProvider() {
+                if showsFeed, let provider {
                     ZStack(alignment: .top) {
                         StationFeedView(
                             provider: provider,
@@ -116,7 +124,7 @@ struct HomeView: View {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
                                 if sourceKind == .station {
-                                    stationContent
+                                    stationContent(provider: provider)
                                 } else {
                                     fileContent
                                 }
@@ -318,7 +326,7 @@ struct HomeView: View {
     // MARK: - 站源模式
 
     @ViewBuilder
-    private var stationContent: some View {
+    private func stationContent(provider: ModuleProvider?) -> some View {
         if store.currentModule == nil {
             // 空状态统一到 ContentUnavailableView（修复轮 15，UI-2）
             ContentUnavailableView(
@@ -331,7 +339,8 @@ struct HomeView: View {
         } else {
             if !categories.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    // 分类多时懒加载横排，只建可见胶囊
+                    LazyHStack(spacing: 8) {
                         ForEach(categories) { category in
                             Button {
                                 guard selectedCategory != category.id else { return }
@@ -383,12 +392,17 @@ struct HomeView: View {
                 )
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
-            } else if let provider = store.currentProvider() {
+            } else if let provider {
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
                     spacing: 14
                 ) {
-                    ForEach(items) { item in
+                    // 带下标枚举：分页提前量判定直接用下标，
+                    // 旧版每格出现都 firstIndex 全表扫描，
+                    // 多页条目下是 O(n²)
+                    ForEach(
+                        Array(items.enumerated()), id: \.element.id
+                    ) { index, item in
                         NavigationLink {
                             DramaDetailView(provider: provider, item: item)
                         } label: {
@@ -402,7 +416,6 @@ struct HomeView: View {
                         // 滚到底再点「加载更多」
                         .onAppear {
                             if hasMore, !loadingMore,
-                               let index = items.firstIndex(where: { $0.id == item.id }),
                                index >= items.count - 6 {
                                 Task { await loadNextPage() }
                             }
@@ -623,7 +636,13 @@ struct HomeView: View {
     /// 追加都过一遍，只留第一条
     private static func deduped(_ list: [DramaItem]) -> [DramaItem] {
         var seen = Set<String>()
-        return list.filter { seen.insert($0.id).inserted }
+        seen.reserveCapacity(list.count)
+        var result: [DramaItem] = []
+        result.reserveCapacity(list.count)
+        for item in list where seen.insert(item.id).inserted {
+            result.append(item)
+        }
+        return result
     }
 
     /// 混排成分识别（2.2.14）：分类名含「漫剧」/「真
@@ -688,6 +707,7 @@ struct HomeView: View {
         _ pages: [[DramaItem]]
     ) -> [DramaItem] {
         var merged: [DramaItem] = []
+        merged.reserveCapacity(pages.reduce(0) { $0 + $1.count })
         var index = 0
         while true {
             var appended = false
@@ -745,32 +765,41 @@ struct HomeView: View {
                 }
             }
         }
+        let byId = Dictionary(
+            collected.map { ($0.0, $0.1) },
+            uniquingKeysWith: { first, _ in first }
+        )
         return requests.compactMap { request in
-            guard let entry = collected.first(
-                where: { $0.0 == request.0.id }
-            ) else { return nil }
-            return (request.0, entry.1)
+            guard let result = byId[request.0.id] else { return nil }
+            return (request.0, result)
         }
     }
 
     @MainActor
     private func loadFirstPage(keepItemsOnFailure: Bool = false) async {
         guard let provider = store.currentProvider(), !selectedCategory.isEmpty else { return }
+        firstPageGeneration += 1
+        let generation = firstPageGeneration
+        let category = selectedCategory
         loading = true
         errorText = nil
-        defer { loading = false }
-        if selectedCategory == Self.mixedCategoryId {
+        defer { if generation == firstPageGeneration { loading = false } }
+        if category == Self.mixedCategoryId {
             await loadFirstMixedPage(
                 provider: provider,
-                keepItemsOnFailure: keepItemsOnFailure
+                keepItemsOnFailure: keepItemsOnFailure,
+                generation: generation
             )
             return
         }
         do {
             let result = try await provider.catalogPage(
-                page: 1, category: selectedCategory,
+                page: 1, category: category,
                 timeout: Self.homeCallTimeout
             )
+            // 已被更新的第一页请求取代：旧响应直接丢弃，
+            // 不覆盖新分类条目/选中态
+            guard generation == firstPageGeneration else { return }
             items = Self.deduped(result.items)
             itemsModuleId = provider.manifest.id
             page = 1
@@ -790,6 +819,7 @@ struct HomeView: View {
                 errorText = result.warning
             }
         } catch {
+            guard generation == firstPageGeneration else { return }
             if Self.isCancellation(error) {
                 // 取消不是失败（2.2.13，缺陷 5）：被取
                 // 消的刷新不许清条目、不许记失败行
@@ -816,7 +846,8 @@ struct HomeView: View {
     /// 消/保留缓存/报错清空）。入口先重置混排状态
     @MainActor
     private func loadFirstMixedPage(
-        provider: ModuleProvider, keepItemsOnFailure: Bool
+        provider: ModuleProvider, keepItemsOnFailure: Bool,
+        generation: Int
     ) async {
         let components = mixedComponents()
         mixedNextPages = [:]
@@ -835,6 +866,7 @@ struct HomeView: View {
                 requests: components.map { ($0, 1) },
                 timeout: Self.homeCallTimeout
             )
+            guard generation == firstPageGeneration else { return }
             var successPages: [[DramaItem]] = []
             var firstWarning = ""
             var firstError: Error?
@@ -878,6 +910,7 @@ struct HomeView: View {
                 errorText = firstWarning
             }
         } catch {
+            guard generation == firstPageGeneration else { return }
             if Self.isCancellation(error) {
                 DiaryStore.shared.add(
                     "首页第一页刷新被取消（页面切换/新刷新取代），保留现有内容，不记失败"
@@ -903,9 +936,13 @@ struct HomeView: View {
         }
         loadingMore = true
         defer { loadingMore = false }
+        let category = selectedCategory
         do {
             let next = page + 1
-            let result = try await provider.catalogPage(page: next, category: selectedCategory)
+            let result = try await provider.catalogPage(page: next, category: category)
+            // 加载更多期间切了分类：旧页不许拼进新分类
+            guard selectedCategory == category,
+                  itemsModuleId == provider.manifest.id else { return }
             items = Self.deduped(items + result.items)
             page = next
             hasMore = result.hasMore
@@ -989,7 +1026,7 @@ struct HomeView: View {
 }
 
 /// 列表格子：封面 + 标题 + 集数（封面为空时用玻璃占位）
-private struct DramaCell: View {
+private struct DramaCell: View, Equatable {
     let item: DramaItem
     var moduleId: String = ""
 

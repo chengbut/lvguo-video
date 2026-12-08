@@ -143,27 +143,47 @@ shows.filter { $0.sourceId == sourceId}
 /// 部剧」按同源 + 同文件夹 + 同检索名（归一化）认
 /// （优化轮 ⑬）——旧版按同夹一刀切，同夹的其他剧
 /// 会被连带删掉，一夹多剧永远只剩最后刮的一部
-func upsert(_ show: ScrapedShow) {
+/// 归一化检索名缓存（批次 C）：upsert 每部都要对全库
+/// 逐部 normalize，刮一夹多部即 O(n²) 次字符串清洗且
+/// 在主线程；按 id 缓存、queryTitle 变了自动失效
+private var normalizedQueryCache: [String: (query: String, normalized: String)] = [:]
+
+private func normalizedQueryTitle(of show: ScrapedShow) -> String {
+if let cached = normalizedQueryCache[show.id],
+   cached.query == show.queryTitle {
+return cached.normalized
+}
+let normalized = ScrapeNameParser.normalize(show.queryTitle)
+normalizedQueryCache[show.id] = (show.queryTitle, normalized)
+return normalized
+}
+
+/// persist 为假时只更新内存并发布（海报墙照常逐部刷
+/// 新），落盘由调用方批量收口（flushSave）——刮削一
+/// 夹多部时原先每部都全库序列化落盘（批次 C）
+func upsert(_ show: ScrapedShow, persist: Bool = true) {
 let identity = ScrapeNameParser.normalize(show.queryTitle)
 var next = shows.filter {
 if $0.id == show.id { return false }
 let sameWork = $0.sourceId == show.sourceId
 && $0.folderRef == show.folderRef
 && !identity.isEmpty
-&& ScrapeNameParser.normalize($0.queryTitle) == identity
+&& normalizedQueryTitle(of: $0) == identity
 return !sameWork
 }
-if let index = next.firstIndex(where: { $0.id == show.id}) {
-next[index] = show
-} else {
 next.append(show)
-}
 shows = next.sorted { $0.title < $1.title}
-save()
+if persist { save() }
 }
 
-func removeShow(id: String) {
+func removeShow(id: String, persist: Bool = true) {
 shows.removeAll { $0.id == id}
+normalizedQueryCache.removeValue(forKey: id)
+if persist { save() }
+}
+
+/// 批量入库收口：把 persist:false 的改动一次落盘
+func flushSave() {
 save()
 }
 
@@ -194,6 +214,26 @@ var phase: String = "排队中"
 
 private var scrapeQueue: [ScrapeJob] = []
 private var scrapeWorker: Task<Void, Never>?
+/// 刮削代次（批次 C 取消功能）：取消时递增，旧 worker
+/// 收尾时凭代次不符不再回写状态、不误伤取消后新入队
+/// 的任务
+private var scrapeGeneration = 0
+
+/// 取消全部刮削（批次 C 补齐）：清排队、取消正在刮
+/// 的（引擎在文件夹列举/分组/匹配各检查点停下，已入
+/// 库的保留并落盘）；无任务时无操作。持续名单不动，
+/// 下次打开仍会回查
+func cancelAllScrapes() {
+guard scrapeWorker != nil || !scrapeQueue.isEmpty else { return }
+scrapeGeneration += 1
+scrapeQueue = []
+queuedScrapeCount = 0
+activeScrapeJob = nil
+scrapeWorker?.cancel()
+scrapeWorker = nil
+lastScrapeNote = "刮削已取消"
+DiaryStore.shared.add("刮削取消：用户取消全部刮削任务")
+}
 @Published private(set) var watchedFolders: [[String: String]] = []
 private var continuousChecked = false
 
@@ -257,9 +297,11 @@ return true
 
 private func startScrapeWorkerIfNeeded() {
 guard scrapeWorker == nil else { return }
+let generation = scrapeGeneration
 scrapeWorker = Task { [weak self] in
 guard let self else { return }
-while !self.scrapeQueue.isEmpty {
+while generation == self.scrapeGeneration,
+      !self.scrapeQueue.isEmpty {
 let job = self.scrapeQueue.removeFirst()
 self.queuedScrapeCount = self.scrapeQueue.count
 self.activeScrapeJob = job
@@ -271,6 +313,7 @@ force: job.force, library: self
 ) { [weak self] phase in
 self?.updateScrapePhase(jobId: jobId, phase: phase)
 }
+guard generation == self.scrapeGeneration else { return }
 DiaryStore.shared.add(
 "刮削完成：「\(job.folderName)」"
 + "\(outcome.showCount) 部剧 / "
@@ -291,7 +334,9 @@ self.lastScrapeNote =
 }
 self.activeScrapeJob = nil
 }
+if generation == self.scrapeGeneration {
 self.scrapeWorker = nil
+}
 }
 }
 
@@ -358,6 +403,7 @@ DiaryStore.shared.add(
 guard !watched.isEmpty else { return }
 Task {
 for entry in watched {
+if Task.isCancelled { return }
 guard let sourceId = entry["sourceId"],
       let folderRef = entry["folderRef"],
       let folderName = entry["folderName"],
@@ -402,7 +448,7 @@ var season: Int = 1
 var episode: Int = 0
 }
 
-private static let noiseTokens: [String] = [
+private static let noiseTokens: Set<String> = [
 "2160p", "1080p", "720p", "480p", "4k", "8k", "uhd", "fhd", "hd",
 "x264", "x265", "h264", "h265", "hevc", "avc", "av1",
 "aac", "ac3", "dts", "flac", "mp3", "opus",
@@ -611,10 +657,27 @@ groups.indices.contains(index) ? groups[index] : ""
 }
 }
 
+/// 正则缓存（批次 C）：解析每个文件要跑十余个模式，
+/// 原先每次现编译 NSRegularExpression，3000 文件即
+/// 数万次编译且在主线程；模式集固定，缓存复用。
+/// NSRegularExpression 本身线程安全，字典读写加锁
+private static let regexLock = NSLock()
+private static var regexCache: [String: NSRegularExpression] = [:]
+
+private static func cachedRegex(_ pattern: String) -> NSRegularExpression? {
+regexLock.lock()
+defer { regexLock.unlock() }
+if let cached = regexCache[pattern] { return cached }
+guard let regex = try? NSRegularExpression(pattern: pattern)
+else { return nil }
+regexCache[pattern] = regex
+return regex
+}
+
 private static func firstMatch(
 _ pattern: String, in text: String
 ) -> Match? {
-guard let regex = try? NSRegularExpression(pattern: pattern),
+guard let regex = cachedRegex(pattern),
 let result = regex.firstMatch(
 in: text, range: NSRange(text.startIndex..., in: text)
 ),
@@ -640,7 +703,7 @@ return text
 private static func replaceAll(
 _ pattern: String, in text: String, with replacement: String
 ) -> String {
-guard let regex = try? NSRegularExpression(pattern: pattern)
+guard let regex = cachedRegex(pattern)
 else { return text}
 return regex.stringByReplacingMatches(
 in: text,
@@ -669,11 +732,23 @@ struct MetaCandidate: Identifiable {
 /// 刮削用的极简 HTTP：JSON 进出，20 秒超时；
 /// Bangumi 要求带 UA，用现成的浏览器 UA 常量
 enum ScrapeHTTP {
+    /// 刮削专用会话（批次 C）：原先走 URLSession.shared，
+    /// 无连接数上限、缓存策略默认；五源并发 + 换词重试
+    /// 时对同一元数据站可堆很多连接。限每主机 4 连接、
+    /// 不用本地缓存（元数据要新不要旧），超时仍 20 秒
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 4
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 30
+        return URLSession(configuration: config)
+    }()
+
     static func getJSON(_ url: URL) async throws -> [String: Any] {
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
         request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
-        let (data, _) = try await URLSession.shared.data(for: request)
+        let (data, _) = try await session.data(for: request)
         return (try? JSONSerialization.jsonObject(with: data))
             as? [String: Any] ?? [:]
     }
@@ -689,7 +764,7 @@ enum ScrapeHTTP {
         if let referer {
             request.setValue(referer, forHTTPHeaderField: "Referer")
         }
-        let (data, _) = try await URLSession.shared.data(for: request)
+        let (data, _) = try await session.data(for: request)
         return (try? JSONSerialization.jsonObject(with: data))
             as? [Any] ?? []
     }
@@ -703,7 +778,7 @@ enum ScrapeHTTP {
         request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, _) = try await URLSession.shared.data(for: request)
+        let (data, _) = try await session.data(for: request)
         return (try? JSONSerialization.jsonObject(with: data))
             as? [String: Any] ?? [:]
     }
@@ -720,6 +795,9 @@ enum MetadataService {
     static func searchAll(
         title: String, tmdbKeys: [String]
     ) async -> (candidates: [MetaCandidate], tmdbFailed: Bool) {
+        // 已取消就不再发五源请求（批次 C）：刮削任务被
+        // 取消/超时后换词重试不该继续烧网络
+        if Task.isCancelled { return ([], false) }
         // 五源并发（修复轮 34 刮削优化）：原先逐源串行，
         // 一部剧最坏要等五轮网络往返；并发查、合并顺序
         // 不变（TMDB → Bangumi → 豆瓣 → 猫眼 →
@@ -790,6 +868,7 @@ enum MetadataService {
             guard candidate.kind == "tv" else { return [:] }
             var result: [Int: [Int: String]] = [:]
             for season in seasons {
+                if Task.isCancelled { return result }
                 // 多 Key 槽（2.3.2）：按顺序逐个试 Key，
                 // 请求成功即用（哪怕 0 集），只有报错
                 // 才换下一个；全失败则跳过该季
@@ -822,6 +901,7 @@ enum MetadataService {
             var titles: [Int: String] = [:]
             var offset = 0
             while offset < 1000 {
+                if Task.isCancelled { break }
                 guard let url = URL(string:
                     "https://api.bgm.tv/v0/episodes?subject_id="
                     + "\(candidate.externalId)&type=0&limit=100&offset=\(offset)"
@@ -1099,32 +1179,72 @@ enum ScrapeEngine {
     ) async throws -> [(
         entry: FileEntry, folderName: String, folderChain: [String]
     )] {
+        typealias Folder = (
+            path: String?, name: String, depth: Int, chain: [String]
+        )
         var collected: [(
             entry: FileEntry, folderName: String, folderChain: [String]
         )] = []
-        var queue: [(
-            path: String?, name: String, depth: Int, chain: [String]
-        )] = [(rootPath, rootName, 0, [rootName])]
-        while !queue.isEmpty {
-            let current = queue.removeFirst()
-            let entries = try await client.list(current.path)
-            for entry in entries {
-                if entry.isDirectory {
-                    if current.depth < maxDepth {
-                        queue.append((
-                            path: entry.href, name: entry.name,
-                            depth: current.depth + 1,
-                            chain: current.chain + [entry.name]
-                        ))
+        var frontier: [Folder] = [(rootPath, rootName, 0, [rootName])]
+        // 已访文件夹（批次 C）：同一 href 只列一次——
+        // 网盘快捷方式/符号链接成环时原先会反复列同一
+        // 夹直至深度上限，文件还重复入库
+        var visited: Set<String> = [rootPath ?? ""]
+        // 同层文件夹限流并发列举（批次 C）：原先逐夹串行，
+        // 云盘一夹一次往返、大库刮削全耗在等网络；同层
+        // 最多 3 路并发（FTP 每路一条连接、云盘接口也
+        // 不宜猛打），结果按原顺序合并，分组/排序口径
+        // 与串行版一致。任一夹失败仍整批抛错（与原一致，
+        // 不静默漏刮）；任务取消时子任务一并取消
+        let maxConcurrent = 3
+        while !frontier.isEmpty {
+            try Task.checkCancellation()
+            var nextFrontier: [Folder] = []
+            var index = 0
+            while index < frontier.count {
+                try Task.checkCancellation()
+                let chunk = Array(
+                    frontier[index..<min(index + maxConcurrent, frontier.count)]
+                )
+                index += chunk.count
+                let listings = try await withThrowingTaskGroup(
+                    of: (Int, [FileEntry]).self
+                ) { group in
+                    for (offset, folder) in chunk.enumerated() {
+                        group.addTask {
+                            (offset, try await client.list(folder.path))
+                        }
                     }
-                } else if entry.isVideo {
-                    collected.append((
-                        entry: entry, folderName: current.name,
-                        folderChain: current.chain
-                    ))
-                    if collected.count >= maxFiles { return collected }
+                    var byOffset: [Int: [FileEntry]] = [:]
+                    for try await (offset, entries) in group {
+                        byOffset[offset] = entries
+                    }
+                    return chunk.indices.map { byOffset[$0] ?? [] }
+                }
+                for (folder, entries) in zip(chunk, listings) {
+                    for entry in entries {
+                        if entry.isDirectory {
+                            if folder.depth < maxDepth,
+                               visited.insert(entry.href).inserted {
+                                nextFrontier.append((
+                                    path: entry.href, name: entry.name,
+                                    depth: folder.depth + 1,
+                                    chain: folder.chain + [entry.name]
+                                ))
+                            }
+                        } else if entry.isVideo {
+                            collected.append((
+                                entry: entry, folderName: folder.name,
+                                folderChain: folder.chain
+                            ))
+                            if collected.count >= maxFiles {
+                                return collected
+                            }
+                        }
+                    }
                 }
             }
+            frontier = nextFrontier
         }
         return collected
     }
@@ -1196,8 +1316,24 @@ enum ScrapeEngine {
             $0.folderRef == (folderRef ?? "")
         }
 
+        // 既有条目归一化索引（批次 C）：原先每组都对
+        // preExisting 逐条 normalize 线性找亲
+        let existingByIdentity = Dictionary(
+            preExisting.map {
+                (ScrapeNameParser.normalize($0.queryTitle), $0)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
         var tmdbFailedNoted = false
+        var unsavedCount = 0
         for groupKey in groupOrder {
+            // 取消即停（批次 C）：已入库的先落盘再返回，
+            // 不把半成品留在只内存状态
+            if Task.isCancelled {
+                if unsavedCount > 0 { library.flushSave() }
+                outcome.notes.append("刮削已取消。")
+                return outcome
+            }
             guard let group = groups[groupKey] else { continue }
             var show = ScrapedShow()
             show.sourceId = source.id
@@ -1208,10 +1344,9 @@ enum ScrapeEngine {
             // 同源同夹同检索名的既有条目（优化轮 ⑭）：
             // 有就沿用它的 id（详情页按 id 认条目，重
             // 刮不许换 id），已匹配的在下面走锁定沿用
-            let existing = preExisting.first {
-                ScrapeNameParser.normalize($0.queryTitle)
-                    == ScrapeNameParser.normalize(group.queryTitle)
-            }
+            let existing = existingByIdentity[
+                ScrapeNameParser.normalize(group.queryTitle)
+            ]
             if let existing {
                 show.id = existing.id
             }
@@ -1272,7 +1407,8 @@ enum ScrapeEngine {
                 )
                 outcome.matchedCount += 1
                 show.updatedAt = Date()
-                library.upsert(show)
+                library.upsert(show, persist: false)
+                unsavedCount += 1
                 outcome.showCount += 1
                 continue
             }
@@ -1287,7 +1423,8 @@ enum ScrapeEngine {
                         + "无可继承的剧名，只建未匹配条目"
                 )
                 show.updatedAt = Date()
-                library.upsert(show)
+                library.upsert(show, persist: false)
+                unsavedCount += 1
                 outcome.showCount += 1
                 continue
             }
@@ -1344,7 +1481,8 @@ enum ScrapeEngine {
                 outcome.matchedCount += 1
             }
             show.updatedAt = Date()
-            library.upsert(show)
+            library.upsert(show, persist: false)
+            unsavedCount += 1
             outcome.showCount += 1
         }
 
@@ -1373,8 +1511,10 @@ enum ScrapeEngine {
             DiaryStore.shared.add(
                 "刮削归并：旧碎片条目《\(old.title)》的文件已并入新条目，移除"
             )
-            library.removeShow(id: old.id)
+            library.removeShow(id: old.id, persist: false)
+            unsavedCount += 1
         }
+        if unsavedCount > 0 { library.flushSave() }
         progress("刮削完成")
         return outcome
     }

@@ -162,8 +162,9 @@ enum LegacySettingsSeed {
     }
 
     private static func readStoreFile(_ url: URL) -> Any? {
-        if let value = AppData.readJSON(url) { return value }
-        return AppData.readJSON(URL(fileURLWithPath: url.path + ".bak"))
+        // readJSON 本身已回落 <name>.bak（批次 C 去冗余：
+        // 原先再读一次 .bak.bak，永远不存在、白跑一遍 IO）
+        AppData.readJSON(url)
     }
 }
 
@@ -244,7 +245,8 @@ final class AppearanceStore: ObservableObject {
 
     init(dataDirectory: URL) {
         file = dataDirectory.appendingPathComponent("appearance.json")
-        var dict = AppData.readJSONDictionary(file)
+        let stored = AppData.readJSONDictionary(file)
+        var dict = stored
         if dict == nil {
             dict = LegacySettingsSeed.globalSettings()
         }
@@ -274,7 +276,8 @@ final class AppearanceStore: ObservableObject {
             ? true : JSON.dictBool(source["blurAllCovers"])
         launchOnFavorites = JSON.dictBool(source["launchOnFavorites"])
         loading = false
-        if AppData.readJSONDictionary(file) == nil, dict != nil {
+        // 用上面已读的结果判断（批次 C：原先把文件再读一遍）
+        if stored == nil, dict != nil {
             save()
         }
     }
@@ -514,7 +517,8 @@ final class DownloadPreferencesStore: ObservableObject {
         file = dataDirectory.appendingPathComponent(
             "download-preferences.json"
         )
-        var dict = AppData.readJSONDictionary(file)
+        let stored = AppData.readJSONDictionary(file)
+        var dict = stored
         if dict == nil,
            let user = LegacySettingsSeed.userSettings(),
            let seeded = user["downloadPreferences"] as? [String: Any] {
@@ -525,7 +529,7 @@ final class DownloadPreferencesStore: ObservableObject {
         quality = Self.qualities.contains(storedQuality) ? storedQuality : 0
         includeVip = JSON.dictBool(source["includeVip"])
         loading = false
-        if AppData.readJSONDictionary(file) == nil, dict != nil {
+        if stored == nil, dict != nil {
             save()
         }
     }

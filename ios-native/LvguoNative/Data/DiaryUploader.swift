@@ -22,18 +22,34 @@ enum DiaryUploadKeychain {
     /// 读不到令牌时区分「真没存」与「存了但当下读不
     /// 到」（如锁屏后台被可访问级别挡下），跳过行据
     /// 此记清原因，不再只有一句「令牌为空」
-    private(set) static var lastReadStatus: OSStatus = errSecSuccess
+    private static let lock = NSLock()
+    private static var storedLastReadStatus: OSStatus = errSecSuccess
+    static var lastReadStatus: OSStatus {
+        lock.lock(); defer { lock.unlock() }
+        return storedLastReadStatus
+    }
+    /// 令牌内存缓存：sendBlockers/上传/检测一轮要读
+    /// 好几次，旧版每次都走 SecItemCopyMatching 还顺
+    /// 手 SecItemUpdate 写一遍钥匙串。只缓存成功读到
+    /// 的非空值——读失败（锁屏被挡）不缓存，下次照常
+    /// 重读；写入/清空时同步更新缓存
+    private static var cachedToken: String?
+    /// 存量可访问级别迁移每进程至多做一次
+    private static var migrationDone = false
 
     static func readToken() -> String {
+        lock.lock(); defer { lock.unlock() }
+        if let cachedToken { return cachedToken }
         var query = baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        lastReadStatus = status
+        storedLastReadStatus = status
         guard status == errSecSuccess,
               let data = item as? Data,
-              let text = String(data: data, encoding: .utf8) else {
+              let text = String(data: data, encoding: .utf8),
+              !text.isEmpty else {
             return ""
         }
         // 存量迁移（2.2.13，缺陷 6a）：旧条目按默认
@@ -42,11 +58,15 @@ enum DiaryUploadKeychain {
         // 发却成功）。读成功时顺手把可访问级别更新为
         // AfterFirstUnlock，存量令牌无需用户重粘即可
         // 在锁屏后台读到；更新失败不影响本次读取结果
-        SecItemUpdate(
-            baseQuery as CFDictionary,
-            [kSecAttrAccessible as String:
-                kSecAttrAccessibleAfterFirstUnlock] as CFDictionary
-        )
+        if !migrationDone {
+            migrationDone = true
+            SecItemUpdate(
+                baseQuery as CFDictionary,
+                [kSecAttrAccessible as String:
+                    kSecAttrAccessibleAfterFirstUnlock] as CFDictionary
+            )
+        }
+        cachedToken = text
         return text
     }
 
@@ -61,7 +81,9 @@ enum DiaryUploadKeychain {
 
     @discardableResult
     static func writeToken(_ token: String) -> WriteResult {
+        lock.lock(); defer { lock.unlock() }
         SecItemDelete(baseQuery as CFDictionary)
+        cachedToken = nil
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             // 清空即删除：删完就是目标状态，算成功
@@ -81,6 +103,12 @@ enum DiaryUploadKeychain {
         attributes[kSecAttrAccessible as String] =
             kSecAttrAccessibleAfterFirstUnlock
         let status = SecItemAdd(attributes as CFDictionary, nil)
+        if status == errSecSuccess {
+            // 不直接填缓存：设置页回读校验要真读一遍
+            // 钥匙串，缓存填了校验就成同义反复；回读
+            // 成功后 readToken 自会缓存
+            migrationDone = true // 新条目已是 AfterFirstUnlock
+        }
         return WriteResult(ok: status == errSecSuccess, status: status)
     }
 }
@@ -197,7 +225,8 @@ private final class DiaryBackgroundLease {
 /// 方分类——旧实现 postJSON 只抛 badServerResponse，
 /// 401（令牌无效）与断网在日记里长得一模一样，没法查
 private enum DiaryUploadError: Error {
-    case http(status: Int)
+    /// retryAfter：服务端 Retry-After 头（秒），退避下限
+    case http(status: Int, retryAfter: TimeInterval?)
     case transport(reason: String)
     case badResponse
 }
@@ -250,6 +279,16 @@ final class DiaryUploader {
     /// 结果一变（含网络失败原因变化）照常落行。只
     /// 影响落行，检测与持久记录本身不变
     private var lastValidationDiaryState: DiaryConnectionState?
+    /// 瞬时失败（断网/429/5xx）进程内退避重试：旧版
+    /// 失败只置待发、等下次启动/回前台才补，App 一直
+    /// 在前台时失败日记能拖很久。30→60→120→240 秒，
+    /// 至多 4 次；401/403/404 等配置类错误不重试
+    private var retryTask: Task<Void, Never>?
+    private var retryAttempt = 0
+    private static let maxRetryAttempts = 4
+    /// 连接检测合并：设置页连环触发时共用同一轮检测，
+    /// 不并发打 GitHub、不重复落行
+    private var validationTask: Task<DiaryConnectionState, Never>?
 
     private static let pendingKey = "diaryUploadPendingV1"
     /// 上次成功上报时的日记哈希：启动时比对当前日记，
@@ -367,6 +406,10 @@ final class DiaryUploader {
             return
         }
         triggerCount += 1
+        // 新失败由防抖轮接管，旧退避重试作废、预算重置
+        retryTask?.cancel()
+        retryTask = nil
+        retryAttempt = 0
         setPending()
         let now = Date()
         if now.timeIntervalSince(lastTriggerLogAt) > 30 {
@@ -396,6 +439,9 @@ final class DiaryUploader {
     /// 手动上报（设置页按钮）：不走防抖、立即全量，
     /// 结果回给页面显示
     func manualUpload() async -> DiaryUploadOutcome {
+        retryTask?.cancel()
+        retryTask = nil
+        retryAttempt = 0
         let lease = beginBackgroundTask(named: "diary-upload-manual")
         let outcome = await performUpload(source: .manual)
         lease.finish()
@@ -530,9 +576,13 @@ final class DiaryUploader {
         isUploading = true
         defer { isUploading = false }
         let triggerSnapshot = triggerCount
-        let diary = DiaryStore.shared
-        let lineCount = diary.entries.count
-        let chunks = Self.chunkText(diary.fullText)
+        let snapshot = DiaryStore.shared.entries
+        let lineCount = snapshot.count
+        // 拼串+分片挪出主线程：满环 500 行时在主线程
+        // 做是可感知的卡顿，且与播放无关、不该占帧
+        let chunks = await Task.detached(priority: .utility) {
+            DiaryUploader.chunkText(snapshot.joined(separator: "\n"))
+        }.value
         guard !chunks.isEmpty else {
             // 日记为空：没有待发内容，清标记收尾（旧实
             // 现在此静默 return、未发送标记永不清）
@@ -541,6 +591,7 @@ final class DiaryUploader {
             return .skipped(reason: "日记为空")
         }
         let token = DiaryUploadKeychain.readToken()
+        var issueCreated = false
         do {
             var firstBody = "触发来源：\(source.logLabel)\n\n" + chunks[0]
             if chunks.count > 1 {
@@ -550,6 +601,7 @@ final class DiaryUploader {
                 parts: parts, token: token,
                 title: Self.issueTitle(source: source), body: firstBody
             )
+            issueCreated = true
             for index in chunks.indices.dropFirst() {
                 let body = "（续 \(index)/\(chunks.count - 1)）\n" + chunks[index]
                 try await addComment(
@@ -557,6 +609,7 @@ final class DiaryUploader {
                     number: number, body: body
                 )
             }
+            retryAttempt = 0
             DiaryStore.shared.add("日记自动上报：已发送（\(lineCount) 行）")
             if triggerCount == triggerSnapshot {
                 clearPending()
@@ -574,7 +627,18 @@ final class DiaryUploader {
                 return .skipped(reason: "被新的触发接管")
             }
             let reason = Self.failureReason(for: error)
-            DiaryStore.shared.add("日记自动上报：发送失败（\(reason)），已置待发，下次补发")
+            // issue 已建、续篇评论失败时不整轮重试：
+            // 重发会再建一个重复 issue。此情形保留待发
+            // 标记走原补发路径，与旧行为一致
+            if !issueCreated, let delay = retryDelay(for: error) {
+                retryAttempt += 1
+                DiaryStore.shared.add(
+                    "日记自动上报：发送失败（\(reason)），\(Int(delay)) 秒后自动重试（第 \(retryAttempt)/\(Self.maxRetryAttempts) 次）"
+                )
+                scheduleRetry(after: delay, source: source)
+            } else {
+                DiaryStore.shared.add("日记自动上报：发送失败（\(reason)），已置待发，下次补发")
+            }
             return .failed(reason: reason)
         }
     }
@@ -586,7 +650,7 @@ final class DiaryUploader {
             return "未知错误"
         }
         switch uploadError {
-        case .http(let status):
+        case .http(let status, _):
             switch status {
             case 401: return "HTTP 401，令牌无效"
             case 403, 404: return "HTTP \(status)，仓库不存在或无权访问"
@@ -596,6 +660,45 @@ final class DiaryUploader {
             return reason
         case .badResponse:
             return "服务器响应异常"
+        }
+    }
+
+    /// 退避间隔：瞬时错误才重试（断网类、429、5xx），
+    /// 30 秒起翻倍；服务端给了 Retry-After 时取较大者
+    /// （上限 15 分钟，防异常头把重试拖没）。配置类
+    /// 错误（401/403/404）与预算耗尽返回 nil
+    private func retryDelay(for error: Error) -> TimeInterval? {
+        guard retryAttempt < Self.maxRetryAttempts,
+              let uploadError = error as? DiaryUploadError else {
+            return nil
+        }
+        let base = 30.0 * pow(2.0, Double(retryAttempt))
+        switch uploadError {
+        case .transport:
+            return base
+        case .http(let status, let retryAfter)
+            where status == 429 || (500..<600).contains(status):
+            return min(max(base, retryAfter ?? 0), 900)
+        case .http, .badResponse:
+            return nil
+        }
+    }
+
+    private func scheduleRetry(after delay: TimeInterval, source: UploadSource) {
+        retryTask?.cancel()
+        retryTask = Task { @MainActor in
+            let lease = DiaryUploader.shared.beginBackgroundTask(
+                named: "diary-upload-retry"
+            )
+            try? await Task.sleep(
+                nanoseconds: UInt64(delay * 1_000_000_000)
+            )
+            if Task.isCancelled {
+                lease.finish()
+                return
+            }
+            await DiaryUploader.shared.performUpload(source: source)
+            lease.finish()
         }
     }
 
@@ -610,38 +713,49 @@ final class DiaryUploader {
     }
 
     /// 按行切分正文为 ≤chunkLimit 的片（单行超限时硬切），
-    /// 保证组装顺序与原文一致
-    static func chunkText(_ text: String) -> [String] {
+    /// 保证组装顺序与原文一致。线性实现：旧版每行都
+    /// 拼 candidate 并数 count，满片 6 万字时是平方级
+    /// 拷贝；现只累计长度、片内行数组最后一次 join
+    nonisolated static func chunkText(_ text: String) -> [String] {
         guard !text.isEmpty else { return [] }
         var chunks: [String] = []
-        var current = ""
+        var currentLines: [String] = []
+        var currentCount = 0 // 含行间换行
+        func flush() {
+            guard !currentLines.isEmpty else { return }
+            let joined = currentLines.joined(separator: "\n")
+            if !joined.isEmpty { chunks.append(joined) }
+            currentLines = []
+            currentCount = 0
+        }
         for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let piece = String(line)
-            if piece.count > chunkLimit {
-                if !current.isEmpty {
-                    chunks.append(current)
-                    current = ""
+            let pieceCount = piece.count
+            if pieceCount > chunkLimit {
+                flush()
+                var start = piece.startIndex
+                while let cut = piece.index(
+                    start, offsetBy: chunkLimit, limitedBy: piece.endIndex
+                ), cut != piece.endIndex {
+                    chunks.append(String(piece[start..<cut]))
+                    start = cut
                 }
-                var rest = piece
-                while rest.count > chunkLimit {
-                    let cut = rest.index(rest.startIndex, offsetBy: chunkLimit)
-                    chunks.append(String(rest[..<cut]))
-                    rest = String(rest[cut...])
-                }
-                current = rest
+                let rest = String(piece[start...])
+                currentLines = [rest]
+                currentCount = rest.count
                 continue
             }
-            let candidate = current.isEmpty ? piece : current + "\n" + piece
-            if candidate.count > chunkLimit {
-                chunks.append(current)
-                current = piece
+            let added = currentLines.isEmpty ? pieceCount : pieceCount + 1
+            if currentCount + added > chunkLimit {
+                flush()
+                currentLines = [piece]
+                currentCount = pieceCount
             } else {
-                current = candidate
+                currentLines.append(piece)
+                currentCount += added
             }
         }
-        if !current.isEmpty {
-            chunks.append(current)
-        }
+        flush()
         return chunks
     }
 
@@ -676,6 +790,19 @@ final class DiaryUploader {
     /// 仓库可达 + issues 可达，结果落持久记录并写
     /// 日记行。令牌只进请求头，绝不进日志/记录
     func validateConnection() async -> DiaryConnectionState {
+        if let validationTask {
+            return await validationTask.value
+        }
+        let task = Task { @MainActor in
+            await DiaryUploader.shared.runValidation()
+        }
+        validationTask = task
+        let state = await task.value
+        validationTask = nil
+        return state
+    }
+
+    private func runValidation() async -> DiaryConnectionState {
         let state = await performValidation()
         let defaults = UserDefaults.standard
         defaults.set(state.storedForm, forKey: Self.checkStateKey)
@@ -735,7 +862,7 @@ final class DiaryUploader {
     }
 
     /// 网络错误的人话口径（上报失败行与连接检测共用）
-    private static func networkReason(for error: Error) -> String {
+    private nonisolated static func networkReason(for error: Error) -> String {
         guard let urlError = error as? URLError else { return "网络错误" }
         switch urlError.code {
         case .notConnectedToInternet: return "网络错误（无网络连接）"
@@ -749,7 +876,7 @@ final class DiaryUploader {
 
     // MARK: - GitHub API
 
-    private func createIssue(
+    private nonisolated func createIssue(
         parts: (owner: String, repo: String), token: String,
         title: String, body: String
     ) async throws -> Int {
@@ -766,7 +893,7 @@ final class DiaryUploader {
         return number
     }
 
-    private func addComment(
+    private nonisolated func addComment(
         parts: (owner: String, repo: String), token: String,
         number: Int, body: String
     ) async throws {
@@ -778,10 +905,11 @@ final class DiaryUploader {
         )
     }
 
-    private func postJSON(
+    private nonisolated func postJSON(
         url: URL, token: String, payload: [String: Any]
     ) async throws -> [String: Any] {
         var request = URLRequest(url: url)
+        request.timeoutInterval = 30
         request.httpMethod = "POST"
         request.setValue(
             "Bearer \(token)", forHTTPHeaderField: "Authorization"
@@ -810,7 +938,12 @@ final class DiaryUploader {
             throw DiaryUploadError.badResponse
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw DiaryUploadError.http(status: http.statusCode)
+            let retryAfter = http.value(
+                forHTTPHeaderField: "Retry-After"
+            ).flatMap(TimeInterval.init)
+            throw DiaryUploadError.http(
+                status: http.statusCode, retryAfter: retryAfter
+            )
         }
         guard let object = try? JSONSerialization.jsonObject(with: data) else {
             throw DiaryUploadError.badResponse
@@ -818,8 +951,9 @@ final class DiaryUploader {
         return object as? [String: Any] ?? [:]
     }
 
-    private func getStatusCode(url: URL, token: String) async throws -> Int {
+    private nonisolated func getStatusCode(url: URL, token: String) async throws -> Int {
         var request = URLRequest(url: url)
+        request.timeoutInterval = 30
         request.httpMethod = "GET"
         request.setValue(
             "Bearer \(token)", forHTTPHeaderField: "Authorization"

@@ -1461,6 +1461,15 @@ struct PlayerPage: View {
                 didLogPageCreated = true
                 DiaryStore.shared.add("播放页已创建：《\(activeRequest.title)》")
             }
+            // EQ 滑杆与引擎存值对齐：引擎跨播放页保留
+            // EQ 并在装载/切内核时重应用，本页 @State
+            // 恒从 0 起——不对齐则重进页面滑杆显示 0
+            // 而画面带 EQ，拖任一杆还会把另两杆的存值
+            // 一并清零。引擎是唯一真值，入页即同步
+            let storedEQ = engine.currentEQ
+            eqBrightness = storedEQ.brightness
+            eqContrast = storedEQ.contrast
+            eqSaturation = storedEQ.saturation
             // 页面在场标记（2.2.13，缺陷 2）：与
             // onDisappear 的 notePlayerPageExited 成对，
             // failNow 据此拦页面已退出后的后台落页
@@ -4503,14 +4512,24 @@ struct PlaybackSettingsSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                if !engine.subtitleOptions.isEmpty {
-                    Section("字幕") {
+                // 字幕区双内核常显：旧版无轨道即整区消失
+                // ——系统内核无 legible 组时不显、软件内
+                // 核恒有「关闭」行显，两内核入口不一致，
+                // 用户无从判断是没字幕还是功能缺失。无轨
+                // 道时明示，单音轨同理（见下方音轨区）
+                Section("字幕") {
+                    if engine.subtitleOptions.isEmpty {
+                        Text("无可用字幕")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .frame(minHeight: 44)
+                    } else {
                         ForEach(engine.subtitleOptions) { option in
                             checkRow(title: option.title, checked: option.selected) {
                                 engine.selectSubtitle(id: option.id)
                             }
                         }
-                        Text("字幕延迟：AVPlayer 没有字幕延迟接口，此项不可用")
+                        Text("字幕延迟暂不可用")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -4533,8 +4552,15 @@ struct PlaybackSettingsSheet: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                if engine.audioOptions.count > 1 {
-                    Section("音轨") {
+                // 音轨区双内核常显（同字幕区）：旧版单音
+                // 轨整区消失；现单轨也出选中行、无轨明示
+                Section("音轨") {
+                    if engine.audioOptions.isEmpty {
+                        Text("无可用音轨")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .frame(minHeight: 44)
+                    } else {
                         ForEach(engine.audioOptions) { option in
                             checkRow(title: option.title, checked: option.selected) {
                                 engine.selectAudioTrack(id: option.id)

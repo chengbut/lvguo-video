@@ -71,6 +71,15 @@ enum HomeCatalogCache {
     }
 
     static func save(moduleId: String, payload: Payload) {
+        // 落盘挪后台：旧版在主线程同步序列化 + 写文件
+        // （含 .bak 拷贝），首页第一页到货当刻正赶上
+        // 渲染新条目，同步写盘直接卡一帧
+        Task.detached(priority: .utility) {
+            write(moduleId: moduleId, payload: payload)
+        }
+    }
+
+    private static func write(moduleId: String, payload: Payload) {
         let dict: [String: Any] = [
             "categories": payload.categories.map {
                 ["id": $0.id, "name": $0.name]
@@ -391,6 +400,13 @@ final class FeedDetailCache {
                     ),
                     chapters: result.chapters
                 )
+                // 上限收口：池子越扩越大、滑过的详情全
+                // 留内存（每条一份选集数组）；超 80 条
+                // 随机淘汰一条旧的，滑回时重新拉即可
+                if storage.count >= 80, storage[item.id] == nil,
+                   let evict = storage.keys.first {
+                    storage[evict] = nil
+                }
                 storage[item.id] = value
                 return value
             } catch {
@@ -420,6 +436,13 @@ final class FeedDetailCache {
 enum FeedSeenStore {
     private static let cap = 300
     private static var cachedIDs: [String]?
+    /// 待落盘任务（合并写）：markSeen 在每次滑条时
+    /// 调用，旧版当场同步写 JSON（含 .bak 拷贝）到
+    /// 磁盘，正卡在滑动动画的主线程上；现只更新内存
+    /// 缓存、2 秒无新标记才后台落盘一遍，连滑只写
+    /// 最后一次。进程被杀最多丢最近 2 秒的已看标记，
+    /// 只影响冷启动排序先后，可接受
+    private static var pendingWrite: Task<Void, Never>?
 
     private static var fileURL: URL {
         AppData.directory.appendingPathComponent("feed-seen.json")
@@ -429,13 +452,21 @@ enum FeedSeenStore {
 
     static func markSeen(_ id: String) {
         var ids = loadIDs()
+        if ids.last == id { return }
         ids.removeAll { $0 == id }
         ids.append(id)
         if ids.count > cap {
             ids.removeFirst(ids.count - cap)
         }
         cachedIDs = ids
-        AppData.writeJSON(["ids": ids], to: fileURL)
+        pendingWrite?.cancel()
+        let snapshot = ids
+        let url = fileURL
+        pendingWrite = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            AppData.writeJSON(["ids": snapshot], to: url)
+        }
     }
 
     private static func loadIDs() -> [String] {
@@ -528,6 +559,14 @@ final class FeedResolveCache {
         guard storage[id] == nil, inFlight[id] == nil else { return }
         guard prefetchAllowed(moduleId: provider.manifest.id)
         else { return }
+        // 过期条目顺手清掉：旧版只进不出，滑过的预
+        // 解析请求（含签名地址）无限堆积
+        if storage.count > 40 {
+            let now = Date()
+            storage = storage.filter {
+                now.timeIntervalSince($0.value.createdAt) < Self.freshness
+            }
+        }
         let task = Task { [weak self] () -> PlaybackRequest? in
             // 先让出一拍：保证 inFlight 登记先于任务体
             // 推进（任务若在登记前跑完，自清会落空）
@@ -1347,6 +1386,10 @@ struct StationFeedView: View {
     @State private var loadingMore = false
     /// 冷启动扩池只做一次（修复轮 29）
     @State private var poolWidened = false
+    /// 池子代次：切分类/切源换池时自增，在途扩池与
+    /// 续拉回来先对代次——旧版无守门，旧池的扩池
+    /// 任务会把旧分类条目拼进新池（串池）
+    @State private var poolGeneration = 0
     /// 本实例绑定的分类（修复轮 29）：initialItems
     /// 变化时靠它区分「同分类新到货」与「切了分类」
     @State private var boundCategoryId = ""
@@ -1382,16 +1425,22 @@ struct StationFeedView: View {
         // 取高，真机上塌陷成封面比例（一屏挤多条、
         // 分页与可见性判定全乱），是「不是全屏」与
         // 「不播放」的共同土壤
-        GeometryReader { proxy in
+        // 当前下标只算一次：旧版每格 isNext/isNextNext
+        // 各做一遍 firstIndex 全表扫描，body 重算即
+        // O(n²)，池子扩到上百条时滑动跟手性直接受累
+        let currentIndex = activeIndex
+        return GeometryReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 0) {
-                    ForEach(items) { item in
+                    ForEach(
+                        Array(items.enumerated()), id: \.element.id
+                    ) { index, item in
                         FeedCellView(
                             item: item,
                             provider: provider,
                             isActive: item.id == activeId,
-                            isNext: isNextItem(item),
-                            isNextNext: isNextNextItem(item),
+                            isNext: currentIndex.map { index == $0 + 1 } ?? false,
+                            isNextNext: currentIndex.map { index == $0 + 2 } ?? false,
                             box: shadowRegistry.box(
                                 for: item, context: shadowContext
                             ),
@@ -1512,25 +1561,6 @@ struct StationFeedView: View {
         return items.firstIndex { $0.id == activeId }
     }
 
-    /// 是否紧邻当前条的下一条（修复轮 25）：引擎预
-    /// 热的近身位（+1）
-    private func isNextItem(_ item: DramaItem) -> Bool {
-        guard let index = activeIndex else { return false }
-        return items.indices.contains(index + 1)
-            && items[index + 1].id == item.id
-    }
-
-    /// 是否当前条的下下条（2.2.14，根因 3）：影子
-    /// 预开覆盖面从 +1 扩到 +2 的远位——快滑连跳时
-    /// 落点条多半是它，只做地址预解析时落地还要付
-    /// 整段门控 + 开流 + 首帧；与 +1 同口径预开到
-    /// 首帧冻住待命，落到哪条接管哪条
-    private func isNextNextItem(_ item: DramaItem) -> Bool {
-        guard let index = activeIndex else { return false }
-        return items.indices.contains(index + 2)
-            && items[index + 2].id == item.id
-    }
-
     /// 冷启动新鲜序（修复轮 23）：未看过的打乱在前、
     /// 已看过的打乱在后——先推没看过的，看完一轮再
     /// 循环已看的；两组各自随机，每次打开顺序不同。
@@ -1539,8 +1569,17 @@ struct StationFeedView: View {
         _ source: [DramaItem]
     ) -> [DramaItem] {
         let seen = FeedSeenStore.seenIDs()
-        let unseen = source.filter { !seen.contains($0.id) }.shuffled()
-        let watched = source.filter { seen.contains($0.id) }.shuffled()
+        var unseen: [DramaItem] = []
+        var watched: [DramaItem] = []
+        for item in source {
+            if seen.contains(item.id) {
+                watched.append(item)
+            } else {
+                unseen.append(item)
+            }
+        }
+        unseen.shuffle()
+        watched.shuffle()
         if !watched.isEmpty {
             DiaryStore.shared.add(
                 "推荐流冷启动排序：共 \(source.count) 条，"
@@ -1563,7 +1602,7 @@ struct StationFeedView: View {
         // 动。现在下两条都提前拉详情 + 预解析地址，
         // 给取址留出两条的观看时长；引擎预热（影子
         // 预开）2.2.14 起同为 +1/+2 两条（根因 3，
-        // 见 isNextItem / isNextNextItem）
+        // 见 body 里的下标判定）
         for offset in [1, 2] {
             if items.indices.contains(index + offset) {
                 let ahead = items[index + offset]
@@ -1577,6 +1616,7 @@ struct StationFeedView: View {
         }
         if hasMore, !loadingMore, index >= items.count - 3 {
             loadingMore = true
+            let generation = poolGeneration
             Task {
                 defer { loadingMore = false }
                 do {
@@ -1584,6 +1624,7 @@ struct StationFeedView: View {
                     let result = try await provider.catalogPage(
                         page: next, category: categoryId
                     )
+                    guard generation == poolGeneration else { return }
                     var seen = Set(items.map(\.id))
                     items.append(contentsOf: result.items.filter {
                         seen.insert($0.id).inserted
@@ -1610,6 +1651,7 @@ struct StationFeedView: View {
             // 销毁（影子释放 + 引擎关停），新池从零建
             // 盒子——盒子按 id 持有，跨池同 id 也不能
             // 串用旧引擎
+            poolGeneration += 1
             shadowRegistry.disposeAll(shadowReason: "切源换池")
             var seen = Set<String>()
             let deduped = newItems.filter {
@@ -1655,12 +1697,14 @@ struct StationFeedView: View {
     private func widenPool() async {
         guard !poolWidened else { return }
         poolWidened = true
+        let generation = poolGeneration
         var pulled = 0
         while hasMore, pulled < 3 {
             let next = page + 1
             guard let result = try? await provider.catalogPage(
                 page: next, category: categoryId
             ) else { break }
+            guard generation == poolGeneration else { return }
             var seen = Set(items.map(\.id))
             let fresh = result.items.filter {
                 seen.insert($0.id).inserted
@@ -1693,8 +1737,17 @@ struct StationFeedView: View {
         let pinned = Array(rest.prefix(2))
         let tail = Array(rest.dropFirst(pinned.count))
         let seen = FeedSeenStore.seenIDs()
-        let unseen = tail.filter { !seen.contains($0.id) }.shuffled()
-        let watched = tail.filter { seen.contains($0.id) }.shuffled()
+        var unseen: [DramaItem] = []
+        var watched: [DramaItem] = []
+        for item in tail {
+            if seen.contains(item.id) {
+                watched.append(item)
+            } else {
+                unseen.append(item)
+            }
+        }
+        unseen.shuffle()
+        watched.shuffle()
         items = head + pinned + unseen + watched
         DiaryStore.shared.add(
             "推荐流扩池重排：共 \(items.count) 条，"
@@ -1905,7 +1958,11 @@ private struct FeedCellView: View {
             // 剧、激活以秒计时时整屏冻在错剧末帧上
             //（用户报「滑到新条卡在旧条画面」，诊断
             // Q3），故流内停用交接帧、只用本条封面
-            if !item.coverURL.isEmpty, !isLandscapeContent {
+            // 出画前盖图在场时打底层同图不重复渲染：
+            // 两层同为本条封面整屏图，旧版同时挂两份
+            // CoverImageView 全屏解码绘制，纯浪费
+            if !item.coverURL.isEmpty, !isLandscapeContent,
+               !started || coverLifted {
                 CoverImageView(
                     url: URL(string: item.coverURL), maxPixelSize: 720
                 )

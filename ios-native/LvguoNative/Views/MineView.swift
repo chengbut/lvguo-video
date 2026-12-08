@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// 我的：照搬 Flutter mine_page.dart 的结构——页头下一列
-/// 设置分组入口卡（液态玻璃卡，与原版 _Entry 的 LiquidGlass
-/// 对位），点开进各自的子页。分组与原版设置页同序：
+/// 设置分组入口卡（内容层卡片，批次 B 起不用液态玻璃，
+/// 玻璃只留浮层），点开进各自的子页。分组与原版设置页同序：
 /// 外观 / 播放 / 弹幕 / 下载 / 存储 / 代理 / 诊断（摸鱼组是
 /// 桌面端专属，iOS 上原版也不显示）。底栏历史页签被外观
 /// 设置关掉时，这里补一个观看记录入口（原版语义）。
@@ -37,7 +37,7 @@ struct MineView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 12) {
+                LazyVStack(spacing: 12) {
                     moduleLoginSection
                     // 资源入口（2.2.21，用户定）：底栏资源
                     // 页签已改成收藏，资源页搬进「我的」、
@@ -201,9 +201,16 @@ struct MineView: View {
         }
         .padding(.horizontal, 16)
         .frame(height: 72)
-        .glassEffect(
-            .regular.interactive(),
+        // 入口卡是内容层（批次 B）：不用液态玻璃，
+        // 半透明次级底 + 细描边压在主题渐变上，
+        // 玻璃只留系统浮层（底栏/工具栏）
+        .background(
+            Color.primary.opacity(0.05),
             in: RoundedRectangle(cornerRadius: 20)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
         )
         .contentShape(RoundedRectangle(cornerRadius: 20))
     }
@@ -257,7 +264,8 @@ struct MineView: View {
     /// 步一次（用户口径：登录了就抓取）
     @ViewBuilder
     private var moduleLoginSection: some View {
-        if !loginModules.isEmpty {
+        let modules = loginModules
+        if !modules.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 14) {
                     if let avatarURL = loggedInProfile?.avatarURL {
@@ -293,13 +301,18 @@ struct MineView: View {
                     }
                     Spacer()
                 }
-                ForEach(loginModules) { module in
+                ForEach(modules) { module in
                     moduleLoginRow(module)
                 }
             }
             .padding(16)
-            .glassEffect(
-                .regular, in: RoundedRectangle(cornerRadius: 20)
+            .background(
+                Color.primary.opacity(0.05),
+                in: RoundedRectangle(cornerRadius: 20)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 20)
+                    .stroke(Color.primary.opacity(0.06), lineWidth: 1)
             )
         }
     }
@@ -322,7 +335,8 @@ struct MineView: View {
                             .font(.subheadline.weight(.medium))
                     }
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
+                .controlSize(.large)
                 .disabled(syncingModuleId != nil)
             }
             if module.manifest?.hasLoginEntry == true {
@@ -336,7 +350,8 @@ struct MineView: View {
                             .font(.subheadline.weight(.medium))
                     }
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
                 .disabled(invokingModuleId != nil)
             } else if module.manifest?.capabilities.contains("login") == true {
                 Button {
@@ -349,7 +364,8 @@ struct MineView: View {
                             .font(.subheadline.weight(.medium))
                     }
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(.bordered)
+                .controlSize(.large)
                 .disabled(statusModuleId != nil)
             }
         }
@@ -569,6 +585,7 @@ struct PlaybackSettingsView: View {
     private static let outroOptions: [(Int, String)] = [
         (0, "关闭"), (10, "10 秒"), (30, "30 秒"), (60, "60 秒"), (90, "90 秒"),
     ]
+    private static let boostSpeeds: [Double] = [1.5, 2.0, 2.5, 3.0, 4.0]
 
     var body: some View {
         List {
@@ -690,9 +707,13 @@ struct PlaybackSettingsView: View {
                 }
                 HStack {
                     Button("检测连接") { runDiaryValidation() }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                         .disabled(diaryConnChecking)
                     Spacer()
                     Button("立即上报全部日记") { runDiaryManualUpload() }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                         .disabled(diaryUploadBusy)
                 }
                 if let diaryUploadStatusText {
@@ -713,7 +734,7 @@ struct PlaybackSettingsView: View {
                 // 播放页长按不再触发临时倍速，倍率选择随之禁用
                 Toggle("长按倍速", isOn: $settings.longPressBoostEnabled)
                 Picker("长按倍速倍率", selection: $settings.boostSpeed) {
-                    ForEach([1.5, 2.0, 2.5, 3.0, 4.0], id: \.self) { speed in
+                    ForEach(Self.boostSpeeds, id: \.self) { speed in
                         Text(speedLabel(speed)).tag(speed)
                     }
                 }

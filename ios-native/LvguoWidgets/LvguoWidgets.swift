@@ -14,14 +14,26 @@ struct LvguoWidgetsBundle: WidgetBundle {
 /// 的 PlaybackActivityManager 推送（剧名固定，
 /// 集数/播放态/进度随播随更）
 struct PlaybackLiveActivity: Widget {
+    /// 播放态图标（批次 D 去冗余：锁屏/展开/紧凑/最小
+    /// 四处原先各写一份三元表达式，口径只留这一处）
+    private func stateIcon(isPlaying: Bool) -> some View {
+        Image(systemName: isPlaying
+            ? "play.circle.fill" : "pause.circle.fill")
+            .accessibilityLabel(isPlaying ? "正在播放" : "已暂停")
+    }
+
+    /// 进度钳制到 0...1（推送方异常值不撑坏进度条）
+    private func clampedProgress(_ value: Double) -> Double {
+        value.isFinite ? min(max(value, 0), 1) : 0
+    }
+
     var body: some WidgetConfiguration {
         ActivityConfiguration(
             for: PlaybackActivityAttributes.self
         ) { context in
             // 锁屏横幅
             HStack(spacing: 12) {
-                Image(systemName: context.state.isPlaying
-                    ? "play.circle.fill" : "pause.circle.fill")
+                stateIcon(isPlaying: context.state.isPlaying)
                     .font(.title2)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(context.attributes.dramaTitle)
@@ -30,11 +42,13 @@ struct PlaybackLiveActivity: Widget {
                     Text(context.state.episodeLabel)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 Spacer()
                 ProgressView(
-                    value: min(max(context.state.progress, 0), 1)
+                    value: clampedProgress(context.state.progress)
                 )
+                .accessibilityLabel("播放进度")
                 .frame(width: 64)
             }
             .padding(16)
@@ -47,13 +61,13 @@ struct PlaybackLiveActivity: Widget {
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Image(systemName: context.state.isPlaying
-                        ? "play.circle.fill" : "pause.circle.fill")
+                    stateIcon(isPlaying: context.state.isPlaying)
                         .font(.title3)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     Text(context.state.episodeLabel)
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -61,22 +75,22 @@ struct PlaybackLiveActivity: Widget {
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                         ProgressView(
-                            value: min(
-                                max(context.state.progress, 0), 1
+                            value: clampedProgress(
+                                context.state.progress
                             )
                         )
+                        .accessibilityLabel("播放进度")
                     }
                 }
             } compactLeading: {
-                Image(systemName: context.state.isPlaying
-                    ? "play.circle.fill" : "pause.circle.fill")
+                stateIcon(isPlaying: context.state.isPlaying)
             } compactTrailing: {
                 Text(context.state.episodeLabel)
                     .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
                     .frame(maxWidth: 48)
             } minimal: {
-                Image(systemName: context.state.isPlaying
-                    ? "play.circle.fill" : "pause.circle.fill")
+                stateIcon(isPlaying: context.state.isPlaying)
             }
             // 点岛回播放（2.3.0，症状 6）：同上，挂在
             // 灵动岛根视图上。此前岛是纯展示、点岛只把

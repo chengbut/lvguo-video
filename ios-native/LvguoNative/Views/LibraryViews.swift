@@ -47,16 +47,22 @@ struct LibrarySectionView: View {
                 } label: {
                     Image(systemName: "gearshape")
                         .foregroundStyle(.secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("片库设置")
                 NavigationLink {
                     FileSourceOpenView(source: source)
                 } label: {
                     Text("浏览文件")
                         .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .glassEffect(.regular, in: Capsule())
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(
+                            Color.primary.opacity(0.06), in: Capsule()
+                        )
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -76,6 +82,16 @@ struct LibrarySectionView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    Spacer(minLength: 0)
+                    // 取消刮削（批次 C 的 cancelAllScrapes）：
+                    // 清排队并停正在刮的，已入库保留
+                    Button("取消") {
+                        library.cancelAllScrapes()
+                    }
+                    .font(.caption.weight(.medium))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                    .accessibilityLabel("取消全部刮削")
                 }
             } else if let note = library.lastScrapeNote {
                 Text(note)
@@ -87,9 +103,10 @@ struct LibrarySectionView: View {
             // 14，按下标奇偶一次分列定死——不按载入后
             // 的高度动态重分列，条目不会在左右列跳动。
             // 外层已是首页 ScrollView，不再嵌套滚动容器
+            let columns = Self.columns(shows)
             HStack(alignment: .top, spacing: 12) {
                 LazyVStack(spacing: 14) {
-                    ForEach(leftShows) { show in
+                    ForEach(columns.left) { show in
                         NavigationLink {
                             LibraryShowView(showId: show.id)
                         } label: {
@@ -100,7 +117,7 @@ struct LibrarySectionView: View {
                 }
                 .frame(maxWidth: .infinity)
                 LazyVStack(spacing: 14) {
-                    ForEach(rightShows) { show in
+                    ForEach(columns.right) { show in
                         NavigationLink {
                             LibraryShowView(showId: show.id)
                         } label: {
@@ -124,18 +141,23 @@ struct LibrarySectionView: View {
         }
     }
 
-    /// 左列：下标偶数的剧目（瀑布流分列一次定死）
-    private var leftShows: [ScrapedShow] {
-        shows.enumerated()
-            .filter { $0.offset.isMultiple(of: 2) }
-            .map(\.element)
-    }
-
-    /// 右列：下标奇数的剧目
-    private var rightShows: [ScrapedShow] {
-        shows.enumerated()
-            .filter { !$0.offset.isMultiple(of: 2) }
-            .map(\.element)
+    /// 瀑布流分列一次定死（批次 B）：一遍分完左右列，
+    /// 不再左右各 enumerated+filter+map 扫一遍
+    private static func columns(
+        _ shows: [ScrapedShow]
+    ) -> (left: [ScrapedShow], right: [ScrapedShow]) {
+        var left: [ScrapedShow] = []
+        var right: [ScrapedShow] = []
+        left.reserveCapacity((shows.count + 1) / 2)
+        right.reserveCapacity(shows.count / 2)
+        for (index, show) in shows.enumerated() {
+            if index.isMultiple(of: 2) {
+                left.append(show)
+            } else {
+                right.append(show)
+            }
+        }
+        return (left, right)
     }
 }
 
@@ -195,16 +217,14 @@ struct LibraryShowView: View {
         return fileStore.sourceById(show.sourceId)
     }
 
-    /// 全部集按季→集号平铺（播放列表顺序）
-    private func flatEpisodes(_ show: ScrapedShow) -> [ScrapedEpisode] {
-        show.seasons.flatMap { show.episodes(inSeason: $0) }
-    }
+    // 全部集平铺已并入 episodeList 的一次分组
+    // （批次 B 删冗余 flatEpisodes，避免重复计算）
 
     var body: some View {
         Group {
             if let show {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                    LazyVStack(alignment: .leading, spacing: 16) {
                         header(show)
                         if let notice {
                             Text(notice)
@@ -269,7 +289,10 @@ struct LibraryShowView: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("更多操作")
             }
         }
         .sheet(isPresented: $showRebind) {
@@ -334,22 +357,35 @@ struct LibraryShowView: View {
             Spacer(minLength: 0)
         }
         .padding(14)
-        .glassEffect(
-            .regular.tint(appearance.themeColor.seed.opacity(0.08)),
+        // 内容层详情头不用液态玻璃（批次 B）：主题色
+        // 微染底 + 细描边，爆米花式片库头的观感保留
+        .background(
+            appearance.themeColor.seed.opacity(0.08),
             in: RoundedRectangle(cornerRadius: 20)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
         )
     }
 
     @ViewBuilder
     private func episodeList(_ show: ScrapedShow) -> some View {
-        let flat = flatEpisodes(show)
-        ForEach(show.seasons, id: \.self) { season in
-            VStack(alignment: .leading, spacing: 8) {
-                if show.seasons.count > 1 {
-                    Text("第 \(season) 季")
+        // 一次算清（批次 B）：seasons 与 episodes(inSeason:)
+        // 都是计算属性（Set+排序 / filter+排序），旧版
+        // flatEpisodes 里算一遍、渲染每季再各算一遍；
+        // 现在按季分组一次，flat 由分组拼出
+        let grouped = show.seasons.map { season in
+            (season: season, episodes: show.episodes(inSeason: season))
+        }
+        let flat = grouped.flatMap(\.episodes)
+        ForEach(grouped, id: \.season) { group in
+            LazyVStack(alignment: .leading, spacing: 8) {
+                if grouped.count > 1 {
+                    Text("第 \(group.season) 季")
                         .font(.subheadline.weight(.semibold))
                 }
-                ForEach(show.episodes(inSeason: season)) { episode in
+                ForEach(group.episodes) { episode in
                     Button {
                         if let index = flat.firstIndex(
                             where: { $0.id == episode.id }
@@ -373,13 +409,23 @@ struct LibraryShowView: View {
                                     .lineLimit(1)
                             }
                             Spacer()
-                            Image(systemName: "play.circle")
-                                .foregroundStyle(.secondary)
+                            if opening {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "play.circle")
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         .padding(.vertical, 6)
+                        .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    // 打开中禁用全部集行（批次 B 状态一致）：
+                    // 旧版 opening 只在 play() 里挡重复点，
+                    // 界面上看不出在加载、也还能连点
+                    .disabled(opening)
                 }
             }
         }
@@ -539,11 +585,21 @@ struct RebindShowView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Button("搜索") { Task { await search() } }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                         .disabled(searching || query.isEmpty)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
+                .padding(.leading, 12)
+                .padding(.trailing, 4)
+                .frame(minHeight: 44)
+                .background(
+                    Color.primary.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 12)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                )
                 if settings.effectiveTmdbKeys.isEmpty {
                     Text("未填 TMDB Key，当前走豆瓣/猫眼/Bangumi/Bilibili 匹配；填 Key 后 TMDB 优先。")
                         .font(.footnote)
@@ -592,9 +648,11 @@ struct RebindShowView: View {
                             }
                             Spacer()
                         }
+                        .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(applying)
                 }
                 .listStyle(.plain)
             }
@@ -665,8 +723,11 @@ struct LibrarySettingsView: View {
                             } label: {
                                 Image(systemName: "trash")
                                     .foregroundStyle(.red)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("删除这个 Key")
                         }
                     }
                     HStack(spacing: 8) {
@@ -674,6 +735,8 @@ struct LibrarySettingsView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         Button("添加") { addKey() }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                             .disabled(
                                 keyText.trimmingCharacters(
                                     in: .whitespaces
@@ -707,8 +770,11 @@ struct LibrarySettingsView: View {
                             } label: {
                                 Image(systemName: "trash")
                                     .foregroundStyle(.red)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("移出这个文件夹")
                         }
                     }
                     NavigationLink {
@@ -732,11 +798,11 @@ struct LibrarySettingsView: View {
             .navigationTitle("片库设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                // 只留「完成」（批次 B 删冗余）：旧版
+                // 「取消」与「完成」同为 dismiss 且改动
+                // 即时生效，两个按钮语义重复易误解
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("取消") { dismiss() }
                 }
             }
         }

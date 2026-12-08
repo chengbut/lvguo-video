@@ -117,18 +117,18 @@ struct ResourcesView: View {
                                         // 折行（与模块行同口径）
                                         Label("设为当前", systemImage: "checkmark.circle")
                                             .lineLimit(1)
+                                            .frame(minHeight: 44)
                                     }
                                     .buttonStyle(.bordered)
-                                    .controlSize(.small)
                                 }
                                 Button(role: .destructive) {
                                     pendingDeleteFileSource = source
                                 } label: {
                                     Label("删除", systemImage: "trash")
                                         .lineLimit(1)
+                                        .frame(minHeight: 44)
                                 }
                                 .buttonStyle(.bordered)
-                                .controlSize(.small)
                                 Spacer()
                             }
                             // 源下方设置（修复轮 29 追加，用户
@@ -148,7 +148,7 @@ struct ResourcesView: View {
                                     Text("文件列表").tag("list")
                                 }
                                 .pickerStyle(.segmented)
-                                .frame(maxWidth: 200)
+                                .frame(maxWidth: 200, minHeight: 44)
                             }
                         }
                     }
@@ -267,7 +267,11 @@ struct ResourcesView: View {
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .glassEffect(.regular.tint(.white.opacity(0.35)), in: Capsule())
+                                // 内容层徽标不用玻璃（批次 B）
+                                .background(
+                                    Color.primary.opacity(0.08),
+                                    in: Capsule()
+                                )
                         }
                     }
                     Text("\(module.id) · v\(module.manifest?.version ?? "-")")
@@ -306,9 +310,9 @@ struct ResourcesView: View {
                         // 单行的「卸载」高，同排必须等高
                         Label("设为当前", systemImage: "checkmark.circle")
                             .lineLimit(1)
+                            .frame(minHeight: 44)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
                     .disabled(!module.isUsable)
                 }
                 // 模块登录入口（修复轮 20 条目 8）：仅当
@@ -323,6 +327,7 @@ struct ResourcesView: View {
                             Label {
                                 Text("打开中…")
                                     .lineLimit(1)
+                                    .frame(minHeight: 44)
                             } icon: {
                                 ProgressView()
                                     .controlSize(.small)
@@ -330,10 +335,10 @@ struct ResourcesView: View {
                         } else {
                             Label("模块登录", systemImage: "person.circle")
                                 .lineLimit(1)
+                                .frame(minHeight: 44)
                         }
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
                     .disabled(!module.enabled || invokingLoginId != nil)
                 }
                 Button(role: .destructive) {
@@ -341,9 +346,9 @@ struct ResourcesView: View {
                 } label: {
                     Label("卸载", systemImage: "trash")
                         .lineLimit(1)
+                        .frame(minHeight: 44)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
                 Spacer()
             }
             // 源下方设置（修复轮 29 追加，用户定）：这个
@@ -363,7 +368,7 @@ struct ResourcesView: View {
                     Text("网格").tag("grid")
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 200)
+                .frame(maxWidth: 200, minHeight: 44)
             }
         }
     }

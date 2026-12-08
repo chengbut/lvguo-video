@@ -48,21 +48,24 @@ enum JSON {
 
     /// 对应 Go 的 NativeText：字符串直接用；对象取 url/src/cover/image/pic；
     /// 数组取第一个能取到的文本。
-    static func nativeText(_ value: Any?) -> String {
+    static func nativeText(_ value: Any?, depth: Int = 0) -> String {
+        // 递归深度上限（批次 D）：模块返回的嵌套结构
+        // 不受宿主控制，深嵌套不能把解析栈打爆
+        guard depth < 8 else { return "" }
         switch value {
         case let text as String:
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
         case let dict as [String: Any]:
             for key in ["url", "src", "cover", "image", "pic"] {
-                let text = nativeText(dict[key])
+                let text = nativeText(dict[key], depth: depth + 1)
                 if !text.isEmpty {
                     return text
                 }
             }
             return ""
         case let array as [Any]:
-            for entry in array {
-                let text = nativeText(entry)
+            for entry in array.prefix(64) {
+                let text = nativeText(entry, depth: depth + 1)
                 if !text.isEmpty {
                     return text
                 }
@@ -82,7 +85,9 @@ struct CatalogCategory: Identifiable, Equatable {
 
     static func parseList(_ value: Any?) -> [CatalogCategory] {
         if let array = value as? [Any] {
-            return array.compactMap { item in
+            // 分类条数上限（批次 D）：防模块回超大数组
+            // 把首页解析与渲染拖垮，正常分类远不及此
+            return array.prefix(512).compactMap { item in
                 guard let dict = item as? [String: Any] else { return nil }
                 return CatalogCategory(
                     id: JSON.dictString(dict["id"]),
@@ -195,7 +200,10 @@ struct DramaPage {
     static func parse(_ value: Any?, fallbackSource: String) -> DramaPage {
         guard let dict = value as? [String: Any] else { return DramaPage() }
         var page = DramaPage()
-        page.items = (dict["items"] as? [Any] ?? []).compactMap { entry in
+        // 单页条数上限（批次 D）：一页正常几十条，
+        // 超限截断保渲染与内存
+        page.items = (dict["items"] as? [Any] ?? [])
+            .prefix(1000).compactMap { entry in
             (entry as? [String: Any]).map {
                 DramaItem.parse($0, fallbackSource: fallbackSource)
             }
@@ -294,6 +302,7 @@ struct MediaPlan {
             }
             return ""
         case let array as [Any]:
+            guard array.count == 16 else { return "" }
             var bytes: [UInt8] = []
             for item in array {
                 guard let number = item as? NSNumber else { return "" }
@@ -403,7 +412,7 @@ struct MediaPlan {
         default:
             break
         }
-        return raw.map { entry in
+        return raw.prefix(64).map { entry in
             if let dict = entry as? [String: Any] {
                 var quality = 0
                 for key in ["quality", "resolution", "qualityLabel", "label", "height", "definition"] {
@@ -506,7 +515,10 @@ struct MediaPlan {
     static func parse(_ media: [String: Any]) -> MediaPlan {
         var plan = MediaPlan()
         let rawVariants = media["variants"] as? [[String: Any]] ?? []
-        plan.variants = rawVariants.map { variant(from: $0, fallback: media) }
+        // 变体条数上限（批次 D）：画质档位正常个位数，
+        // 超限截断防解析与选流被超大数组拖慢
+        plan.variants = rawVariants.prefix(64)
+            .map { variant(from: $0, fallback: media) }
         // officialTiers 补档：模块对每集都给 5 档时，第 2、4 集
         // 的 variants 只有 4 条（最高 720P）；官方档位表里若有
         // 带地址的 1080P，在此补进 variants（防御性解析，

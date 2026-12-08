@@ -98,6 +98,15 @@ struct LvguoNativeApp: App {
                         // init 只配了 category，激活在此补调；
                         // 已激活或仍在后台时内部直接返回
                         PlaybackEngine.retryAudioSessionActivationIfNeeded()
+                    } else if newPhase == .background {
+                        // 退后台兜底（批次 D）：writeJSON 已改
+                        // 后台合并落盘，进程可能在队列排空前
+                        // 被系统回收；进后台时同步刷完挂起的
+                        // 写入，历史/进度/设置不丢最后一笔。
+                        // flushPendingWrites 已确认存在于
+                        // AppData（Data/Stores.swift），无挂起
+                        // 写入时立即返回，不拖慢退后台
+                        AppData.flushPendingWrites()
                     }
                 }
         }
