@@ -1399,6 +1399,31 @@ final class SoftwarePiPFrameTap {
             insertedHostView = source.hostView
             timelineBroken = true
         }
+        // 小窗画幅：采样层宿主只占视频等比矩形，不铺满竖屏容器，
+        // 否则系统按竖屏层框定小窗比例、横屏画面被卡在竖框里
+        let natural = source.player.naturalSize
+        let hostBounds = source.hostView.bounds
+        if natural.width > 0, natural.height > 0,
+           hostBounds.width > 0, hostBounds.height > 0 {
+            let scale = min(hostBounds.width / natural.width,
+                            hostBounds.height / natural.height)
+            let rect = CGRect(
+                x: (hostBounds.width - natural.width * scale) / 2,
+                y: (hostBounds.height - natural.height * scale) / 2,
+                width: natural.width * scale,
+                height: natural.height * scale
+            )
+            if abs(hostView.frame.width - rect.width) > 1
+                || abs(hostView.frame.height - rect.height) > 1 {
+                hostView.translatesAutoresizingMaskIntoConstraints = true
+                for constraint in source.hostView.constraints
+                where constraint.firstItem === hostView
+                    || constraint.secondItem === hostView {
+                    constraint.isActive = false
+                }
+                hostView.frame = rect
+            }
+        }
         if recoverLayerIfFailed() { return }
         syncTimebaseRate(player: source.player,
                          enginePaused: source.enginePaused)

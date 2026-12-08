@@ -790,6 +790,7 @@ struct PlayerPage: View {
     /// 时小窗还没落定、恢复检查被小窗门跳过后，0.8
     /// 秒后补查一次，防跳过一次就永远没人续播
     @State private var deferredResumeCheck: Task<Void, Never>?
+    @State private var foregroundAnchorPosition: Double?
     /// 回前台失败重装节流（2.3.0，症状 1）：.failed
     /// 重装两次之间至少隔 5 秒，防重装又快败、延迟复
     /// 查几拍内连着重装烧预算
@@ -865,16 +866,6 @@ struct PlayerPage: View {
     /// 抓不到（系统内核/无帧）时为空、卡面回落剧目
     /// 封面（既有行为）
     @State private var episodeCardSnapshot: UIImage?
-    /// 氛围填充采样帧（优化轮 ⑤）：软件内核在播时
-    /// 每 4 秒采一帧当前画面，作横屏留边的模糊底
-    @State private var ambientFrame: UIImage?
-
-    /// 氛围采样开关：软件内核、已就绪、在播才采
-    private var ambientSamplingActive: Bool {
-        engine.activeKernel == .software
-            && engine.phase == .ready
-            && engine.isPlaying
-    }
     /// 首帧等待代次（优化轮 ⑰）：迟到的轮询凭它作废
     @State private var cardFrameWaitGeneration = 0
 
@@ -1063,52 +1054,9 @@ struct PlayerPage: View {
         return URL(string: cover)
     }
 
-    @ViewBuilder
     private var backdropLayer: some View {
-        Group {
-            if let ambientFrame {
-                // 氛围填充（优化轮 ⑤，用户 22:53 点名）：
-                // 正在播的画面本身放大 + 高斯模糊 + 压
-                // 暗，与推荐流同一套参数；与画面同色
-                // 系，没有封面原图填充的拼缝与切脸
-                Image(uiImage: ambientFrame)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                    .scaleEffect(1.25)
-                    .blur(radius: 34)
-                    .overlay(Color.black.opacity(0.38))
-                    .ignoresSafeArea()
-            } else if let backdropCoverURL {
-                // 采不到帧时的兜底（刚开播 / 系统内核）：
-                // 封面图同款模糊压暗（修复轮 18 原路）
-                CoverImageView(url: backdropCoverURL, maxPixelSize: 240)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                    .scaleEffect(1.08)
-                    .blur(radius: 36)
-                    .overlay(Color.black.opacity(0.45))
-                    .ignoresSafeArea()
-            } else {
-                Color.black.ignoresSafeArea()
-            }
-        }
-        .task(id: ambientSamplingActive) {
-            // 氛围帧采样：开关合上期间每 4 秒采一帧；
-            // 暂停 / 切内核 / 未就绪时任务随 id 变化
-            // 自动取消，保留最后一帧作背景
-            guard ambientSamplingActive else { return }
-            while !Task.isCancelled {
-                if let cgImage = await engine.softwareControl?
-                    .kernelSnapshot() {
-                    ambientFrame = UIImage(cgImage: cgImage)
-                }
-                try? await Task.sleep(
-                    nanoseconds: 4_000_000_000
-                )
-            }
-        }
+        // 上下留白直接留黑（2026-12-09 用户改定）：不渲染模糊填充，省资源冲流畅度
+        Color.black.ignoresSafeArea()
     }
 
     /// 播放表面层（CI 补丁 3 从 body 抽出）：body 的
@@ -1149,7 +1097,7 @@ struct PlayerPage: View {
                 fit: fit,
                 videoSize: engine.presentationSize,
                 pipBridge: pipBridge,
-                backdropTransparent: backdropCoverURL != nil
+                backdropTransparent: false
             )
             // 同上（修复轮 20）：系统内核表面同样钉死
             // 窗口尺寸，PlayerContainerView 在真实屏宽
@@ -1313,14 +1261,27 @@ struct PlayerPage: View {
                     }
                     return windowSafeInsets.leading + 10
                 }()
-                lockButton(peekOnly: true)
-                    .frame(
-                        maxWidth: .infinity, maxHeight: .infinity,
-                        alignment: portrait ? .topTrailing : .leading
-                    )
-                    .padding(.top, topPadding)
-                    .padding(.trailing, trailingPadding)
-                    .padding(.leading, leadingPadding)
+                // 锁钮只占自身尺寸：旧版 frame(maxWidth/Height:.infinity)
+                // 把按钮命中区撑满全屏，点哪都像点锁/挡住其它控件
+                VStack {
+                    if portrait {
+                        HStack {
+                            Spacer()
+                            lockButton(peekOnly: true)
+                        }
+                        Spacer()
+                    } else {
+                        Spacer()
+                        HStack {
+                            lockButton(peekOnly: true)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                }
+                .padding(.top, topPadding)
+                .padding(.trailing, trailingPadding)
+                .padding(.leading, leadingPadding)
             }
             .ignoresSafeArea()
         }
@@ -2081,6 +2042,37 @@ struct PlayerPage: View {
             resumeCheckIfNeeded(source: "回前台补续播（延迟复查）")
             reloadFailedEngineIfNeeded(
                 source: "回前台补续播（延迟复查）")
+            // 前台进度看门狗：isPlaying 乐观置位但实际没推进时
+            // （后台缓冲空/表面脱钩），旧判据全部跳过、静默卡死。
+            // 0.8 秒记锚点，2.4 秒未推进先重挂+play，3.2 秒仍不动整段重装
+            if engine.phase == .ready, !engine.isPaused {
+                if attempt == 0 {
+                    foregroundAnchorPosition = engine.currentTime
+                    scheduleDeferredResumeCheck(attempt: 1)
+                } else if let anchor = foregroundAnchorPosition,
+                          engine.currentTime - anchor < 0.5 {
+                    if attempt < 3 {
+                        DiaryStore.shared.add("回前台进度未推进，重挂表面并续播")
+                        if engine.activeKernel == .software {
+                            engine.softwareControl?.kernelRehost()
+                        }
+                        engine.claimAudibleFocus()
+                        engine.play()
+                        scheduleDeferredResumeCheck(attempt: attempt + 1)
+                    } else {
+                        DiaryStore.shared.add("回前台进度仍未推进，整段重装续播")
+                        foregroundAnchorPosition = nil
+                        var reload = effectiveRequest(activeRequest)
+                        if engine.currentTime > 5 {
+                            reload.startPosition = engine.currentTime
+                        }
+                        engine.claimAudibleFocus()
+                        engine.load(reload, autoplay: true)
+                    }
+                } else {
+                    foregroundAnchorPosition = nil
+                }
+            }
         }
     }
 
@@ -2771,7 +2763,7 @@ struct PlayerPage: View {
             )
             .simultaneousGesture(
                 SpatialTapGesture(count: 1)
-                    .onEnded { _ in handleSingleTap() }
+                    .onEnded { value in handleSingleTap(at: value.location) }
             )
             .simultaneousGesture(
                 DragGesture(minimumDistance: 10)
@@ -2865,7 +2857,19 @@ struct PlayerPage: View {
     /// 撤销第一拍的 toggle。toggle 前先记下当前显隐，
     /// 供那次撤销使用；隐藏走 hideControls 的 1 秒
     /// 最小驻留守门
-    private func handleSingleTap() {
+    private func handleSingleTap(at location: CGPoint) {
+        // 控件区点按不 toggle：顶/底栏与锁钮的按钮自己处理，
+        // 手势层同时收到会把控件瞬间藏掉（全屏控件/小锁失效）
+        if controlsVisible, !locked {
+            let size = windowSize
+            if size.height > 0,
+               location.y < windowSafeInsets.top + 64
+                || location.y > size.height - windowSafeInsets.bottom - 190
+                || (location.x < 76 && abs(location.y - size.height / 2) < 60) {
+                noteControlsInteraction()
+                return
+            }
+        }
         let now = Date()
         // 双击已先行处理：本拍是它的第二拍，跳过
         // （修复轮 17：跳过窗口由 0.4 秒收紧到 0.25 秒）
