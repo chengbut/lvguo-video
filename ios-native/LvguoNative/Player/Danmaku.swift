@@ -331,7 +331,7 @@ var body: some View {
 GeometryReader { proxy in
 let key = laneKey(size: proxy.size)
 Group {
-if preferences.enabled,!controller.items.isEmpty {
+if preferences.enabled, !controller.items.isEmpty {
 TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
 ZStack(alignment:.topLeading) {
 ForEach(
