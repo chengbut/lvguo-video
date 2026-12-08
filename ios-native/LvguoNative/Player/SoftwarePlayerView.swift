@@ -1401,7 +1401,7 @@ final class SoftwarePiPFrameTap {
         }
         // 小窗画幅：采样层宿主只占视频等比矩形，不铺满竖屏容器，
         // 否则系统按竖屏层框定小窗比例、横屏画面被卡在竖框里
-        let natural = source.player.naturalSize
+        let natural = MainActor.assumeIsolated { source.player.naturalSize }
         let hostBounds = source.hostView.bounds
         if natural.width > 0, natural.height > 0,
            hostBounds.width > 0, hostBounds.height > 0 {
