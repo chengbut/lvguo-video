@@ -427,6 +427,7 @@ struct DramaDetailView: View {
     /// 的那条。不足两季不显示选季行。失败静默，但结
     /// 果（含扫描数与命中数）记日记，下次不出选季行
     /// 时凭日记就能定位卡在哪一环
+    @MainActor
     private func lookupSeasons() async {
         // 选季约定（2.3.5）：优先调模块 seasons()，扁
         // 平字段直建菜单；不可用/报错/返回空时回退下
@@ -512,6 +513,7 @@ struct DramaDetailView: View {
         }
         var scanned = 0
         for plan in queries {
+          for attempt in 0..<3 {
             do {
                 var page = 1
                 var hasMore = true
@@ -565,11 +567,16 @@ struct DramaDetailView: View {
                     hasMore = result.hasMore
                     page += 1
                 }
+                break
             } catch {
                 DiaryStore.shared.add(
-                    "选季查找失败（静默）：\(error.localizedDescription)"
+                    "选季查找失败（第 \(attempt + 1) 次）：\(error.localizedDescription)"
                 )
+                if attempt < 2 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
             }
+          }
         }
         DiaryStore.shared.add(
             "选季查找：《\(activeItem.title)》扫 \(scanned) 条、命中 \(found.count) 季"
@@ -778,7 +785,9 @@ struct DramaDetailView: View {
         // 多季查找只做一次（修复轮 30）：切季复用结果
         if !seasonLookupDone {
             seasonLookupDone = true
-            await lookupSeasons()
+            // 独立任务：详情页 .task 随点播/离页取消时选季不陪葬
+            // （CancellationError 静默失败、永不重试的根源）
+            Task { await lookupSeasons() }
         }
     }
 

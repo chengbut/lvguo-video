@@ -1835,11 +1835,6 @@ private struct FeedCellView: View {
     @State private var coverLifted = false
     @State private var coverWaitGeneration = 0
     @State private var coverShownAt: Date?
-    /// 氛围填充采样帧（修复轮 36）：横屏内容在播时
-    /// 每 4 秒经软件内核采样一帧当前画面，作上下留
-    /// 边的模糊背景；无帧时氛围层用封面图兜底
-    @State private var ambientFrame: UIImage?
-
     init(
         item: DramaItem, provider: ModuleProvider,
         isActive: Bool, isNext: Bool, isNextNext: Bool,
@@ -1900,50 +1895,6 @@ private struct FeedCellView: View {
             && contentSize.width > contentSize.height
     }
 
-    /// 氛围采样开关（修复轮 36）：当前条、软件内核、
-    /// 横屏、已就绪且在播时才采样当前帧喂氛围层
-    private var ambientSamplingActive: Bool {
-        isActive && !gate.suspended
-            && engine.activeKernel == .software
-            && engine.phase == .ready
-            && engine.isPlaying
-            && isLandscapeContent
-    }
-
-    /// 氛围填充层（修复轮 36，用户点名）：正在播的
-    /// 画面本身放大 + 高斯模糊 + 压暗作背景——取材
-    /// 于内容本身、与画面同色系，没有封面原图填充
-    /// 的拼缝与切脸；采不到帧（刚开播 / 系统内核）
-    /// 时用封面图同款模糊压暗兜底。放大 1.25 倍是
-    /// 为盖住高斯模糊的边缘透光，压暗让中间的清晰
-    /// 画面跳出来
-    private var ambientBackground: some View {
-        ZStack {
-            Group {
-                if let ambientFrame {
-                    Image(uiImage: ambientFrame)
-                        .resizable()
-                        .scaledToFill()
-                } else if !item.coverURL.isEmpty {
-                    CoverImageView(
-                        url: URL(string: item.coverURL),
-                        maxPixelSize: 360
-                    )
-                } else {
-                    Color.black
-                }
-            }
-            .frame(width: cellSize.width, height: cellSize.height)
-            .scaleEffect(1.25)
-            .blur(radius: 34)
-            .clipped()
-            Color.black.opacity(0.38)
-        }
-        .frame(width: cellSize.width, height: cellSize.height)
-        .clipped()
-        .allowsHitTesting(false)
-    }
-
     var body: some View {
         ZStack {
             Color.black
@@ -1954,7 +1905,7 @@ private struct FeedCellView: View {
             // 剧、激活以秒计时时整屏冻在错剧末帧上
             //（用户报「滑到新条卡在旧条画面」，诊断
             // Q3），故流内停用交接帧、只用本条封面
-            if !item.coverURL.isEmpty {
+            if !item.coverURL.isEmpty, !isLandscapeContent {
                 CoverImageView(
                     url: URL(string: item.coverURL), maxPixelSize: 720
                 )
@@ -1964,12 +1915,7 @@ private struct FeedCellView: View {
                 .clipped()
                 .coverBlur(source: provider.manifest.id, explore: true)
             }
-            // 横屏氛围填充（修复轮 36）：横屏内容的上下
-            // 留边改垫氛围层（当前画面放大模糊压暗，见
-            // ambientBackground），不再露封面原图
-            if isLandscapeContent {
-                ambientBackground
-            }
+            // 横屏上下留白直接留黑（2026-12-09），不渲染填充
             // 播放面：与全屏页同一套表面视图（系统内核
             // PlayerLayerView / 软件内核 SoftwarePlayer
             // Surface），按引擎活动内核切换
@@ -2018,7 +1964,7 @@ private struct FeedCellView: View {
             // 见打底层注释）
             if started, !coverLifted {
                 if isLandscapeContent {
-                    ambientBackground
+                    Color.black.allowsHitTesting(false)
                 } else if !item.coverURL.isEmpty {
                     CoverImageView(
                         url: URL(string: item.coverURL),
@@ -2219,22 +2165,6 @@ private struct FeedCellView: View {
             // 从全屏返回：按历史对齐集数/进度后续放
             if !shown, isActive {
                 Task { await activateIfNeeded() }
-            }
-        }
-        .task(id: ambientSamplingActive) {
-            // 氛围帧采样（修复轮 36）：开关合上期间每
-            // 4 秒经软件内核控制面采一帧当前画面喂氛
-            // 围层；开关断开（滑走/暂停/切内核/内容转
-            // 竖屏）时任务随 id 变化自动取消
-            guard ambientSamplingActive else { return }
-            while !Task.isCancelled {
-                if let cgImage = await engine.softwareControl?
-                    .kernelSnapshot() {
-                    ambientFrame = UIImage(cgImage: cgImage)
-                }
-                try? await Task.sleep(
-                    nanoseconds: 4_000_000_000
-                )
             }
         }
     }
