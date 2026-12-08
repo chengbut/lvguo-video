@@ -2214,6 +2214,8 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// 同样在就绪 1 秒后再取一次），就绪时排一次
         /// 延迟重报补漏；换集/拆除时取消
         private var trackReportWork: DispatchWorkItem?
+        /// 切速时钟重对齐防抖（2.4.0 音画同步）
+        private var rateRealignWork: DispatchWorkItem?
         /// EQ 缓存（2.3.5，Q1）：kernelSetVideoEQ 下
         /// 发的值，换选项（换集重开 / 影子预开 / 影子
         /// 接管）时重打——makeOptions 每请求新建
@@ -3116,8 +3118,31 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             }
         }
 
-        func kernelSetRate(_ rate: Float) {
-            layer?.player.playbackRate = rate
+        func kernelSetRate(_ rate: Float, realign: Bool) {
+            guard let layer else { return }
+            let changed = layer.player.playbackRate != rate
+            layer.player.playbackRate = rate
+            // 切速重对齐（2.4.0 音画同步）：KSPlayer 变速
+            // 只改音频 atempo 与视频时钟倍率，已入队帧
+            // 仍按旧速率时间戳出队，倍速越高音画漂移
+            // 越大且不自愈。切速后防抖 250ms 微 seek
+            // 回当前位，冲掉新旧速率混排的音视频队列、
+            // 以同一 PTS 重新起钟；连点切速只对齐一次
+            guard changed, realign, layer.player.isPlaying else { return }
+            rateRealignWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let layer = self.layer,
+                      layer.player.isPlaying,
+                      !self.tornDown, !self.deferredTeardown
+                else { return }
+                let position = layer.player.currentPlaybackTime
+                guard position.isFinite, position > 0 else { return }
+                layer.player.seek(time: position) { _ in }
+            }
+            rateRealignWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.25, execute: work
+            )
         }
 
         func kernelSetMuted(_ muted: Bool) {

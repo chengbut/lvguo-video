@@ -1872,7 +1872,7 @@ protocol SoftwareKernelControlling: AnyObject {
     /// 视图拆除（优化轮 ⑥ 软件内核单实例纪律）
     func kernelStop()
     func kernelSeek(to seconds: Double)
-    func kernelSetRate(_ rate: Float)
+    func kernelSetRate(_ rate: Float, realign: Bool)
     func kernelSetMuted(_ muted: Bool)
     /// 画面调节（2.3.5，Q1）：把引擎存的 EQ 值下
     /// 发给软件渲染层。实现侧走 KSPlayer 滤镜面
@@ -2022,7 +2022,16 @@ final class PlaybackEngine: ObservableObject {
 
     var outroThreshold: Double = 0
     private var outroFired = false
-    var playbackRate: Float = 1.0
+    var playbackRate: Float = 1.0 {
+        didSet {
+            // 倍速即时下发（2.4.0 音画同步）：旧版只是
+            // 裸存储，播放中切速要等下次 play() 才生效，
+            // 期间界面倍速与内核实际速率不一致、长按
+            // 临时速率松手后又跳变，音画时钟被反复扰动
+            guard playbackRate != oldValue, intentToPlay else { return }
+            applyRateToKernel(playbackRate)
+        }
+    }
 
     private(set) var currentRequest: PlaybackRequest?
     private var pendingStartPosition: Double = 0
@@ -4029,6 +4038,10 @@ final class PlaybackEngine: ObservableObject {
         if currentRequest?.isFeedContext == true {
             item.preferredForwardBufferDuration = 5
         }
+        // 变速音调算法钉 timeDomain（2.4.0 音画同步）：
+        // 默认 spectral 延迟更高，倍速下音频处理延迟
+        // 与画面时钟差更明显；timeDomain 延迟低、同步稳
+        item.audioTimePitchAlgorithm = .timeDomain
         applyVideoEQ(to: item)
         itemStatusObservation = item.observe(\AVPlayerItem.status, options: [.new]) { [weak self] item, _ in
             DispatchQueue.main.async {
@@ -5915,7 +5928,7 @@ final class PlaybackEngine: ObservableObject {
                 return
             }
             softwareControl?.kernelPlay()
-            softwareControl?.kernelSetRate(playbackRate)
+            softwareControl?.kernelSetRate(playbackRate, realign: false)
             isPlaying = true
             // 接管落点即时上屏复核（2.2.15）：接管/
             // 续播的 play 是画面该上屏的时刻，排一
@@ -6019,9 +6032,16 @@ final class PlaybackEngine: ObservableObject {
     /// 长按倍速的临时速率：只改当前内核的实际速率，
     /// 不动 playbackRate（松手后由调用方恢复为常速值）
     func applyTransientRate(_ rate: Float) {
+        applyRateToKernel(rate, realign: false)
+    }
+
+    /// 速率下发单口（2.4.0 音画同步）：双内核统一经此，
+    /// 系统内核直接设 rate（AVPlayer 内部音视频同钟），
+    /// 软件内核由协调器切速后重对齐时钟
+    private func applyRateToKernel(_ rate: Float, realign: Bool = true) {
         if activeKernel == .software {
-            softwareControl?.kernelSetRate(rate)
-        } else {
+            softwareControl?.kernelSetRate(rate, realign: realign)
+        } else if intentToPlay {
             player.rate = rate
         }
     }
