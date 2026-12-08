@@ -1413,7 +1413,13 @@ final class SoftwarePiPFrameTap {
                 width: natural.width * scale,
                 height: natural.height * scale
             )
-            if abs(hostView.frame.width - rect.width) > 1
+            // 位置也要比：采样层先按全屏容器居中后，渲染视图
+            // 随后缩成横屏等比框并自带居中偏移，此时采样层尺寸
+            // 不变、只剩原点多偏一次，不校正会在主画面下方再
+            // 露一份相同画面（2.3.8 真机上下重复）
+            if abs(hostView.frame.origin.x - rect.origin.x) > 1
+                || abs(hostView.frame.origin.y - rect.origin.y) > 1
+                || abs(hostView.frame.width - rect.width) > 1
                 || abs(hostView.frame.height - rect.height) > 1 {
                 hostView.translatesAutoresizingMaskIntoConstraints = true
                 for constraint in source.hostView.constraints

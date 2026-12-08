@@ -23,6 +23,21 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
 
     /// 播放页开始播放：起活动 + 正在播放 + 远程命令
     func begin(title: String, episodeLabel: String) {
+        // 同剧已有活动只更新不重建：后台重建 Live
+        // Activity 可能被系统拒绝，先 end 再 begin 会
+        // 把岛弄丢（小窗关闭/回前台恢复路径）
+        if activity != nil, self.title == title {
+            self.episodeLabel = episodeLabel
+            lastReportedSecond = -1
+            wireRemoteCommands()
+            update(
+                isPlaying: engine?.isPlaying ?? true,
+                elapsed: engine?.currentTime ?? 0,
+                duration: engine?.duration ?? 0,
+                episodeLabel: episodeLabel
+            )
+            return
+        }
         self.title = title
         self.episodeLabel = episodeLabel
         lastReportedSecond = -1

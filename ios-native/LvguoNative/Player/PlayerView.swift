@@ -809,6 +809,20 @@ struct PlayerPage: View {
     @State private var toast: String?
     @State private var showSettings = false
     @State private var showEpisodes = false
+    /// 页内二级面板（倍速/清晰度/比例/定时）：不用系统
+    /// Menu——系统菜单锚在底栏、向上展开后上半截落在
+    /// 手势层判定区外，点按被全屏手势层同时收到并
+    /// toggle 隐藏控件，菜单宿主被拆、选项点不到。
+    /// 页内面板置于 ZStack 最上层、自带遮罩拦截，
+    /// 每行 52pt 全宽命中，点选立即生效并关闭
+    @State private var secondaryPanel: SecondaryPanel?
+
+    private enum SecondaryPanel: Equatable {
+        case speed
+        case quality
+        case fit
+        case sleep
+    }
 
     // 手势状态
     @State private var dragSeekTarget: Double?
@@ -1357,20 +1371,31 @@ struct PlayerPage: View {
 
             centerOverlays
 
+            if engine.isPaused, engine.phase == .ready, !locked {
+                pausedMark
+            }
+            badges
+            // 控件层置顶：暂停标记/徽章的全屏容器曾盖在
+            // chrome 之上，控件看得见却点不动（锁/全屏失效）
             if controlsVisible, !locked, engine.phase != .failed {
                 chrome
+                    .zIndex(2)
                     // 显隐淡入淡出（优化轮 ㉒）：与
                     // showControls/hideControls 的基线
                     // 动画配套，chrome 不再硬切
                     .transition(.opacity)
             }
             lockPeekLayer
-            if engine.isPaused, engine.phase == .ready, !locked {
-                pausedMark
+                .zIndex(3)
+
+            if let secondaryPanel {
+                secondaryPanelView(secondaryPanel)
+                    .zIndex(10)
+                    .transition(.opacity)
             }
-            badges
 
             SystemVolumeView()
+                .allowsHitTesting(false)
                 .frame(width: 1, height: 1)
                 .opacity(0.02)
         }
@@ -1447,9 +1472,11 @@ struct PlayerPage: View {
             loadingWatchdog?.cancel()
             deferredResumeCheck?.cancel()
             // 灵动岛活动与锁屏正在播放随页收尾（修复
-            // 轮 29）；切后台不走 onDisappear，活动
-            // 在后台/锁屏期间照常存续
-            activityManager.end()
+            // 轮 29）；小窗托管续播时不收——岛要陪后台
+            // 播放存续，页面退出不等于播放结束
+            if !pipBridge.isActive, !softwarePipBridge.isActive {
+                activityManager.end()
+            }
             engine.onSoftwarePiPActivity = nil
             engine.notePlayerPageExited()
             if settings.keepScreenAwake {
@@ -1514,6 +1541,19 @@ struct PlayerPage: View {
             }
             if phase == .background,
                settings.backgroundPlaybackEnabled,
+               !engine.isPaused {
+                // 退后台当刻把岛/锁屏置播放态：后台
+                // currentTime 可能不再推进，靠它同步会
+                // 让岛冻在旧态
+                activityManager.update(
+                    isPlaying: true,
+                    elapsed: engine.currentTime,
+                    duration: engine.duration,
+                    episodeLabel: activityEpisodeLabel
+                )
+            }
+            if phase == .background,
+               settings.backgroundPlaybackEnabled,
                settings.autoPictureInPicture,
                !engine.isPaused {
                 if engine.activeKernel == .software {
@@ -1555,12 +1595,14 @@ struct PlayerPage: View {
             if !active, scenePhase == .active,
                !pipBridge.isActive {
                 resumeCheckIfNeeded(source: "回前台补续播（小窗落定）")
+                scheduleDeferredResumeCheck()
             }
         }
         .onChange(of: pipBridge.isActive) { _, active in
             if !active, scenePhase == .active,
                !softwarePipBridge.isActive {
                 resumeCheckIfNeeded(source: "回前台补续播（小窗落定）")
+                scheduleDeferredResumeCheck()
             }
         }
         .onChange(of: engine.phase) { _, phase in
@@ -1818,8 +1860,10 @@ struct PlayerPage: View {
         engine.onSoftwarePiPActivity = {
             [activityManager, session, request] active in
             if active {
-                activityManager.end()
-                DiaryStore.shared.add("小窗期间灵动岛活动已关闭")
+                // 小窗期间保留灵动岛（用户定：灵动岛保持
+                // 后台播放）；旧版关岛后后台再 begin 可能
+                // 被系统拒，岛就此消失
+                DiaryStore.shared.add("小窗期间灵动岛活动保留")
             } else {
                 // 集数标签现取（2.3.0，症状 6 H3）：旧版
                 // 用 start() 时捕获的标签，切集/失败后岛
@@ -2001,6 +2045,7 @@ struct PlayerPage: View {
             DiaryStore.shared.add(
                 "\(source)：引擎被停住，按播放意图续播"
             )
+            PlaybackEngine.activateAudioSession()
             engine.play()
         }
     }
@@ -2019,7 +2064,7 @@ struct PlayerPage: View {
     /// 再无触发点）。守门落空时落三值取证行并最多再
     /// 挂 3 次（共 4 次、约 3.2 秒），仍不通过就放弃
     /// 并留行
-    private func scheduleDeferredResumeCheck(attempt: Int = 0) {
+    private func scheduleDeferredResumeCheck(attempt: Int = 0, guardRetry: Int = 0) {
         deferredResumeCheck?.cancel()
         deferredResumeCheck = Task {
             try? await Task.sleep(nanoseconds: 800_000_000)
@@ -2031,11 +2076,12 @@ struct PlayerPage: View {
                     "回前台延迟复查守门落空（第 \(attempt + 1) 次）："
                         + "scenePhase=\(scenePhase) · \(pipGateTrace)"
                 )
-                if attempt < 3 {
-                    scheduleDeferredResumeCheck(attempt: attempt + 1)
+                if guardRetry < 12 {
+                    scheduleDeferredResumeCheck(
+                        attempt: attempt, guardRetry: guardRetry + 1)
                 } else {
                     DiaryStore.shared.add(
-                        "回前台延迟复查：4 次均未通过守门，放弃")
+                        "回前台延迟复查：守门重试耗尽，放弃")
                 }
                 return
             }
@@ -2045,8 +2091,12 @@ struct PlayerPage: View {
             // 前台进度看门狗：isPlaying 乐观置位但实际没推进时
             // （后台缓冲空/表面脱钩），旧判据全部跳过、静默卡死。
             // 0.8 秒记锚点，2.4 秒未推进先重挂+play，3.2 秒仍不动整段重装
-            if engine.phase == .ready, !engine.isPaused {
-                if attempt == 0 {
+            if engine.phase != .ready, !engine.isPaused,
+               engine.phase == .loading, guardRetry < 12 {
+                scheduleDeferredResumeCheck(
+                    attempt: 0, guardRetry: guardRetry + 1)
+            } else if engine.phase == .ready, !engine.isPaused {
+                if foregroundAnchorPosition == nil {
                     foregroundAnchorPosition = engine.currentTime
                     scheduleDeferredResumeCheck(attempt: 1)
                 } else if let anchor = foregroundAnchorPosition,
@@ -2057,17 +2107,14 @@ struct PlayerPage: View {
                             engine.softwareControl?.kernelRehost()
                         }
                         engine.claimAudibleFocus()
+                        PlaybackEngine.activateAudioSession()
                         engine.play()
                         scheduleDeferredResumeCheck(attempt: attempt + 1)
                     } else {
                         DiaryStore.shared.add("回前台进度仍未推进，整段重装续播")
                         foregroundAnchorPosition = nil
-                        var reload = effectiveRequest(activeRequest)
-                        if engine.currentTime > 5 {
-                            reload.startPosition = engine.currentTime
-                        }
-                        engine.claimAudibleFocus()
-                        engine.load(reload, autoplay: true)
+                        reloadAtCurrentPosition(
+                            source: "回前台进度看门狗")
                     }
                 } else {
                     foregroundAnchorPosition = nil
@@ -2082,6 +2129,32 @@ struct PlayerPage: View {
     /// activateIfNeeded 的 .failed 分支同口径（整段重
     /// 新激活）。load() 自带新链预算清零；两次重装至
     /// 少隔 5 秒，防重装又快败、复查几拍内连着重装
+    /// 整段重装先重取址（流断/签名过期时旧地址重装
+    /// 只会再死一次）：onRefresh 拿到新请求就用新的，
+    /// 取不到回落当前请求；位置始终带回离开时进度
+    private func reloadAtCurrentPosition(source: String) {
+        let position = engine.currentTime
+        Task {
+            var reload = effectiveRequest(activeRequest)
+            if let session,
+               let fresh = await session.onRefresh?(session) {
+                currentRequest = fresh
+                reload = effectiveRequest(fresh)
+            }
+            if position > 5, position > reload.startPosition {
+                reload.startPosition = position
+            }
+            DiaryStore.shared.add(
+                "\(source)：整段重装续播"
+                    + "（起始位置 \(Int(reload.startPosition)) 秒）"
+            )
+            engine.claimAudibleFocus()
+            PlaybackEngine.activateAudioSession()
+            engine.noteForegroundRecoveryTakeover()
+            engine.load(reload, autoplay: true)
+        }
+    }
+
     private func reloadFailedEngineIfNeeded(source: String) {
         guard engine.phase == .failed else { return }
         if let last = lastFailedReloadAt,
@@ -2089,18 +2162,7 @@ struct PlayerPage: View {
             return
         }
         lastFailedReloadAt = Date()
-        var reload = effectiveRequest(activeRequest)
-        if engine.currentTime > 5,
-           engine.currentTime > reload.startPosition {
-            reload.startPosition = engine.currentTime
-        }
-        DiaryStore.shared.add(
-            "\(source)：引擎处于失败态，整段重装续播"
-                + "（起始位置 \(Int(reload.startPosition)) 秒）"
-        )
-        engine.claimAudibleFocus()
-        engine.noteForegroundRecoveryTakeover()
-        engine.load(reload, autoplay: true)
+        reloadAtCurrentPosition(source: "\(source)：引擎处于失败态")
     }
 
     /// 回前台恢复（修复轮 29）：切后台/熄屏回来播不
@@ -2109,6 +2171,7 @@ struct PlayerPage: View {
     /// 且手里有可播请求）就按当前请求重装；还在加
     /// 载的把看门狗重新计时，防后台把计时冻住
     private func recoverAfterBackground() {
+        foregroundAnchorPosition = nil
         // 小窗进行中不碰引擎（2.2.1 线 B）：小窗/灵动
         // 岛回来时引擎正由小窗链路托管，前台恢复的
         // 续播/重装判断只会与小窗打架（2.2.0 真机：
@@ -2615,7 +2678,9 @@ struct PlayerPage: View {
         }
         // 唤出时刻是隐藏计时的可信起点（修复轮 16）
         controlsShownAt = Date()
-        controlsMenuOpen = false
+        // 不清 controlsMenuOpen：点开二级面板时 chrome 的
+        // simultaneous 点按与开面板动作同时触发，清掉标志
+        // 会让自动隐藏在面板开着时拆掉控件层（点不到主因）
         noteControlsInteraction()
         scheduleControlsHide()
     }
@@ -2627,6 +2692,10 @@ struct PlayerPage: View {
     /// scheduleControlsHide 自己的 5 秒复查、不经这里；
     /// 锁定走 setLocked 的直接置位、也不经这里
     private func hideControls() {
+        guard secondaryPanel == nil else {
+            noteControlsInteraction()
+            return
+        }
         guard Date().timeIntervalSince(controlsShownAt) >= 1 else {
             noteControlsInteraction()
             return
@@ -2676,7 +2745,7 @@ struct PlayerPage: View {
             }
             if !engine.isPaused, engine.phase == .ready,
                !engine.isStalled, !showSettings, !showEpisodes,
-               !controlsMenuOpen,
+               !controlsMenuOpen, secondaryPanel == nil,
                scrubValue == nil, dragKind == .none {
                 withAnimation(PlayerPage.controlsAnim) {
                     controlsVisible = false
@@ -2708,6 +2777,22 @@ struct PlayerPage: View {
         }
         menuFlagWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: work)
+    }
+
+    private func openSecondaryPanel(_ panel: SecondaryPanel) {
+        controlsMenuOpened()
+        withAnimation(PlayerPage.panelAnim) {
+            secondaryPanel = panel
+        }
+    }
+
+    private func closeSecondaryPanel() {
+        withAnimation(PlayerPage.panelAnim) {
+            secondaryPanel = nil
+        }
+        controlsMenuOpen = false
+        menuFlagWork?.cancel()
+        showControls()
     }
 
     private func showHint(_ text: String) {
@@ -2801,7 +2886,7 @@ struct PlayerPage: View {
     /// 长按倍速开始（修复轮 20 开关守门 + 修复轮 26
     /// 分区）：开关关、锁定、未就绪、暂停中都不触发
     private func beginBoost() {
-        guard settings.longPressBoostEnabled, !locked,
+        guard settings.longPressBoostEnabled, !locked, secondaryPanel == nil,
               engine.phase == .ready, !engine.isPaused else { return }
         boostActive = true
         engine.applyTransientRate(Float(settings.boostSpeed))
@@ -2857,18 +2942,27 @@ struct PlayerPage: View {
     /// 撤销第一拍的 toggle。toggle 前先记下当前显隐，
     /// 供那次撤销使用；隐藏走 hideControls 的 1 秒
     /// 最小驻留守门
+    /// 点按是否落在控件区（顶/底栏、中间左侧锁钮）：
+    /// 手势层与按钮同时收到点按时，控件区一律让按钮
+    /// 自己处理，单击不 toggle、双击不播停/快进
+    private func isControlsZone(_ location: CGPoint) -> Bool {
+        guard controlsVisible, !locked else { return false }
+        let size = windowSize
+        guard size.height > 0 else { return false }
+        if location.y < windowSafeInsets.top + 64 { return true }
+        if location.y > size.height - windowSafeInsets.bottom - 230 {
+            return true
+        }
+        return location.x < 76
+            && abs(location.y - size.height / 2) < 60
+    }
+
     private func handleSingleTap(at location: CGPoint) {
-        // 控件区点按不 toggle：顶/底栏与锁钮的按钮自己处理，
-        // 手势层同时收到会把控件瞬间藏掉（全屏控件/小锁失效）
-        if controlsVisible, !locked {
-            let size = windowSize
-            if size.height > 0,
-               location.y < windowSafeInsets.top + 64
-                || location.y > size.height - windowSafeInsets.bottom - 190
-                || (location.x < 76 && abs(location.y - size.height / 2) < 60) {
-                noteControlsInteraction()
-                return
-            }
+        // 二级面板开着时全屏手势一律让行，面板遮罩/行按钮独占
+        guard secondaryPanel == nil else { return }
+        if isControlsZone(location) {
+            noteControlsInteraction()
+            return
         }
         let now = Date()
         // 双击已先行处理：本拍是它的第二拍，跳过
@@ -2892,6 +2986,12 @@ struct PlayerPage: View {
     }
 
     private func handleDoubleTap(at location: CGPoint) {
+        guard secondaryPanel == nil else { return }
+        // 控件区双击让按钮处理，不播停/快进抢动作
+        if isControlsZone(location) {
+            noteControlsInteraction()
+            return
+        }
         // 显隐恢复（修复轮 17）：双击已被识别器确认，
         // 第一拍单击的 toggle 在这里撤销——恢复到双击
         // 前的显隐。恢复为显形走 showControls 重新计时；
@@ -2942,7 +3042,7 @@ struct PlayerPage: View {
     }
 
     private func handleDragChanged(_ value: DragGesture.Value) {
-        guard !locked else { return }
+        guard !locked, secondaryPanel == nil else { return }
         let size = UIScreen.main.bounds.size
         if dragKind == .none {
             let horizontal = abs(value.translation.width) > abs(value.translation.height)
@@ -3492,7 +3592,7 @@ struct PlayerPage: View {
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 38, height: 44)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 Text(displayTitle)
@@ -3547,7 +3647,7 @@ struct PlayerPage: View {
                 } label: {
                     Image(systemName: "pip.enter")
                         .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 38, height: 44)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 Button {
@@ -3556,7 +3656,7 @@ struct PlayerPage: View {
                 } label: {
                     Image(systemName: "gearshape")
                         .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 38, height: 44)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
             }
@@ -3619,7 +3719,7 @@ struct PlayerPage: View {
                                 Text(caption)
                                     .font(.caption.weight(.medium))
                             }
-                            .frame(height: 30)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                         }
                     } else {
@@ -3659,7 +3759,7 @@ struct PlayerPage: View {
                     Task { await switchEpisode(previous: true) }
                 } label: {
                     Image(systemName: "backward.end.fill")
-                        .frame(width: 40, height: 44)
+                        .frame(width: 44, height: 44)
                 }
                 .disabled(!session.canPrevious || switching)
             }
@@ -3676,7 +3776,7 @@ struct PlayerPage: View {
                     Task { await switchEpisode(previous: false) }
                 } label: {
                     Image(systemName: "forward.end.fill")
-                        .frame(width: 40, height: 44)
+                        .frame(width: 44, height: 44)
                 }
                 .disabled(!session.canNext || switching)
             }
@@ -3685,30 +3785,14 @@ struct PlayerPage: View {
                 .foregroundStyle(.white.opacity(0.86))
                 .padding(.leading, 8)
             Spacer()
-            Menu {
-                ForEach(Self.speedOptions, id: \.self) { speed in
-                    Button {
-                        engine.playbackRate = Float(speed)
-                        settings.speed = speed
-                        if !engine.isPaused { engine.play() }
-                        showControls()
-                    } label: {
-                        if speed == settings.speed {
-                            Label(speedLabel(speed), systemImage: "checkmark")
-                        } else {
-                            Text(speedLabel(speed))
-                        }
-                    }
-                }
+            Button {
+                openSecondaryPanel(.speed)
             } label: {
                 Text(speedLabel(settings.speed))
                     .font(.subheadline.weight(.bold))
-                    .frame(height: 44)
-                    .padding(.horizontal, 6)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
-            .simultaneousGesture(
-                TapGesture().onEnded { controlsMenuOpened() }
-            )
             // 全屏按钮（优化轮 ⑲）：原在此处的是选集
             // 列表按钮，与胶囊左下角的集数入口重复（用
             // 户点名没用）——换成全屏：竖屏点按转横屏
@@ -3718,7 +3802,7 @@ struct PlayerPage: View {
                 toggleFullscreen()
             } label: {
                 Image(systemName: fullscreenIconName)
-                    .frame(width: 40, height: 44)
+                    .frame(width: 44, height: 44)
             }
         }
         .foregroundStyle(.white)
@@ -3729,22 +3813,16 @@ struct PlayerPage: View {
     /// 标签高度按所在行传入：横屏行 48 / 竖屏小字行 30）
     private var sleepMenu: some View { sleepMenuView(height: 48) }
 
-    private var sleepMenuCompact: some View { sleepMenuView(height: 30) }
+    private var sleepMenuCompact: some View { sleepMenuView(height: 44) }
 
     private func sleepMenuView(height: CGFloat) -> some View {
-        Menu {
-            Button("关闭") { applySleep(.off) }
-            Button("播完本集") { applySleep(.episodeEnd) }
-            ForEach([15, 30, 60, 90], id: \.self) { minutes in
-                Button("\(minutes) 分钟") { applySleep(.minutes(minutes)) }
-            }
+        Button {
+            openSecondaryPanel(.sleep)
         } label: {
             Image(systemName: sleepOption == .off ? "moon" : "moon.zzz.fill")
-                .frame(width: 40, height: height)
+                .frame(width: 44, height: max(height, 44))
+                .contentShape(Rectangle())
         }
-        .simultaneousGesture(
-            TapGesture().onEnded { controlsMenuOpened() }
-        )
     }
 
     private var sliderRow: some View {
@@ -3759,15 +3837,15 @@ struct PlayerPage: View {
                 Capsule()
                     .fill(.white.opacity(0.22))
                     .frame(height: 4)
-                    .position(x: geometry.size.width / 2, y: 14)
+                    .position(x: geometry.size.width / 2, y: 22)
                 if engine.duration > 0 {
                     Capsule()
                         .fill(.white.opacity(0.45))
                         .frame(width: bufferedWidth, height: 4)
-                        .position(x: bufferedWidth / 2, y: 14)
+                        .position(x: bufferedWidth / 2, y: 22)
                 }
             }
-            .frame(height: 28)
+            .frame(height: 44)
             Slider(
                 value: Binding(
                     get: { displayPosition },
@@ -3794,9 +3872,9 @@ struct PlayerPage: View {
             }
             // 修复轮 27：进度条改跟随主题色（旧版写死绿）
             .tint(appearance.themeColor.seed)
-            .frame(height: 28)
+            .frame(height: 44)
         }
-        .frame(height: 28)
+        .frame(height: 44)
         // 钉住提前释放（优化轮 ㉔）：引擎位置追上目标
         // （1.5 秒内）即清 scrubValue，滑块无缝交回
         // 引擎位置；追不上由 scheduleScrubRelease 的
@@ -3830,7 +3908,7 @@ struct PlayerPage: View {
                     Task { await switchEpisode(previous: true) }
                 } label: {
                     Image(systemName: "backward.end.fill")
-                        .frame(width: 40, height: 48)
+                        .frame(width: 44, height: 48)
                 }
                 .disabled(!session.canPrevious || switching)
             }
@@ -3847,7 +3925,7 @@ struct PlayerPage: View {
                     Task { await switchEpisode(previous: false) }
                 } label: {
                     Image(systemName: "forward.end.fill")
-                        .frame(width: 40, height: 48)
+                        .frame(width: 44, height: 48)
                 }
                 .disabled(!session.canNext || switching)
             }
@@ -3867,88 +3945,30 @@ struct PlayerPage: View {
             // 质；旧版 variants.count > 1 才显示，多数
             // 单变体视频控制栏上根本看不到画质调节
             if !activeRequest.variants.isEmpty {
-                Menu {
-                    // 同画质多线路（优化轮 ⑳）：与设置
-                    // 面板共用展示项——线路标注 + 本体
-                    // 选中态；旧版以 quality 为 ForEach
-                    // id，重复画质 id 冲突行为未定义
-                    ForEach(
-                        qualityDisplayOptions(for: activeRequest)
-                    ) { option in
-                        Button {
-                            switchQuality(option.variant)
-                            showControls()
-                        } label: {
-                            if option.isCurrent {
-                                Label(
-                                    option.title,
-                                    systemImage: "checkmark"
-                                )
-                            } else {
-                                Text(option.title)
-                            }
-                        }
-                    }
-                    // 单变体注明仅此一档（2.3.5）
-                    if qualityDisplayOptions(for: activeRequest).count == 1 {
-                        Text("仅此一档")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
+                Button {
+                    openSecondaryPanel(.quality)
                 } label: {
                     Text(qualityLabel)
                         .font(.subheadline.weight(.medium))
-                        .frame(height: 48)
-                        .padding(.horizontal, 6)
+                        .frame(minWidth: 44, minHeight: 48)
+                        .contentShape(Rectangle())
                 }
-                .simultaneousGesture(
-                    TapGesture().onEnded { controlsMenuOpened() }
-                )
             }
-            Menu {
-                ForEach(Self.speedOptions, id: \.self) { speed in
-                    Button {
-                        engine.playbackRate = Float(speed)
-                        settings.speed = speed
-                        if !engine.isPaused { engine.play() }
-                        showControls()
-                    } label: {
-                        if speed == settings.speed {
-                            Label(speedLabel(speed), systemImage: "checkmark")
-                        } else {
-                            Text(speedLabel(speed))
-                        }
-                    }
-                }
+            Button {
+                openSecondaryPanel(.speed)
             } label: {
                 Text(speedLabel(settings.speed))
                     .font(.subheadline.weight(.bold))
-                    .frame(height: 48)
-                    .padding(.horizontal, 6)
+                    .frame(minWidth: 44, minHeight: 48)
+                    .contentShape(Rectangle())
             }
-            .simultaneousGesture(
-                TapGesture().onEnded { controlsMenuOpened() }
-            )
-            Menu {
-                ForEach(VideoFitMode.allCases, id: \.self) { mode in
-                    Button {
-                        fitOverride = mode
-                        showControls()
-                    } label: {
-                        if mode == fit {
-                            Label(mode.label, systemImage: "checkmark")
-                        } else {
-                            Text(mode.label)
-                        }
-                    }
-                }
+            Button {
+                openSecondaryPanel(.fit)
             } label: {
                 Image(systemName: "aspectratio")
-                    .frame(width: 40, height: 48)
+                    .frame(width: 44, height: 48)
+                    .contentShape(Rectangle())
             }
-            .simultaneousGesture(
-                TapGesture().onEnded { controlsMenuOpened() }
-            )
             // 全屏按钮（优化轮 ⑲）：原选集列表按钮与
             // 竖屏胶囊的集数入口重复，换成全屏切换；
             // 横屏下选集走上下集按钮与滑动切集
@@ -3956,7 +3976,7 @@ struct PlayerPage: View {
                 toggleFullscreen()
             } label: {
                 Image(systemName: fullscreenIconName)
-                    .frame(width: 40, height: 48)
+                    .frame(width: 44, height: 48)
             }
             sleepMenu
             // 小窗按钮常显常亮（修复轮 13，同顶栏；
@@ -4022,13 +4042,171 @@ struct PlayerPage: View {
         showControls()
     }
 
+    // MARK: 页内二级面板
+
+    private var secondaryPanelBottomPadding: CGFloat {
+        if windowSize.height > windowSize.width {
+            return 226
+        }
+        return 134
+    }
+
+    private var secondaryPanelRowsMaxHeight: CGFloat {
+        if windowSize.height > windowSize.width {
+            return 52 * 6
+        }
+        return 52 * 3
+    }
+
+    private func secondaryPanelTitle(
+        _ panel: SecondaryPanel
+    ) -> String {
+        switch panel {
+        case .speed: return "倍速"
+        case .quality: return "清晰度"
+        case .fit: return "画面比例"
+        case .sleep: return "定时停止"
+        }
+    }
+
+    /// 二级面板本体：遮罩全屏拦截点按（不漏给手势层），
+    /// 面板贴底栏上方、不被底栏遮挡；每行 52pt 全宽
+    private func secondaryPanelView(
+        _ panel: SecondaryPanel
+    ) -> some View {
+        ZStack {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { closeSecondaryPanel() }
+            VStack(spacing: 0) {
+                Text(secondaryPanelTitle(panel))
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                Divider()
+                ScrollView {
+                    VStack(spacing: 0) {
+                        secondaryPanelRows(panel)
+                    }
+                }
+                .frame(maxHeight: secondaryPanelRowsMaxHeight)
+            }
+            .frame(maxWidth: 380)
+            .glassEffect(
+                .regular,
+                in: RoundedRectangle(cornerRadius: 24)
+            )
+            .padding(.horizontal, 16)
+            .padding(.bottom, secondaryPanelBottomPadding)
+            .frame(
+                maxWidth: .infinity,
+                maxHeight: .infinity,
+                alignment: .bottom
+            )
+        }
+        .foregroundStyle(.white)
+    }
+
+    @ViewBuilder
+    private func secondaryPanelRows(
+        _ panel: SecondaryPanel
+    ) -> some View {
+        switch panel {
+        case .speed:
+            ForEach(
+                Array(Self.speedOptions.reversed()),
+                id: \.self
+            ) { speed in
+                secondaryRow(
+                    title: speedLabel(speed),
+                    selected: speed == settings.speed
+                ) {
+                    engine.playbackRate = Float(speed)
+                    settings.speed = speed
+                    if !engine.isPaused { engine.play() }
+                }
+            }
+        case .quality:
+            ForEach(
+                qualityDisplayOptions(for: activeRequest)
+            ) { option in
+                secondaryRow(
+                    title: option.title,
+                    selected: option.isCurrent
+                ) {
+                    switchQuality(option.variant)
+                }
+            }
+            if qualityDisplayOptions(for: activeRequest).count == 1 {
+                Text("仅此一档")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+        case .fit:
+            ForEach(VideoFitMode.allCases, id: \.self) { mode in
+                secondaryRow(
+                    title: mode.label,
+                    selected: mode == fit
+                ) {
+                    fitOverride = mode
+                }
+            }
+        case .sleep:
+            secondaryRow(
+                title: "关闭",
+                selected: sleepOption == .off
+            ) { applySleep(.off) }
+            secondaryRow(
+                title: "播完本集",
+                selected: sleepOption == .episodeEnd
+            ) { applySleep(.episodeEnd) }
+            ForEach([15, 30, 60, 90], id: \.self) { minutes in
+                secondaryRow(
+                    title: "\(minutes) 分钟",
+                    selected: sleepOption == .minutes(minutes)
+                ) { applySleep(.minutes(minutes)) }
+            }
+        }
+    }
+
+    /// 二级面板行：52pt 高、全宽 contentShape，
+    /// 点选立即执行并关闭面板
+    private func secondaryRow(
+        title: String,
+        selected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            action()
+            closeSecondaryPanel()
+        } label: {
+            HStack(spacing: 12) {
+                Text(title)
+                    .font(.body.weight(
+                        selected ? .semibold : .regular
+                    ))
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark")
+                        .fontWeight(.semibold)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .padding(.horizontal, 20)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func lockButton(peekOnly: Bool) -> some View {
         Button {
             setLocked(!locked)
         } label: {
             Image(systemName: locked ? "lock.fill" : "lock.open")
                 .font(.headline)
-                .padding(10)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
                 // 透明度看齐首页（修复轮 21，条目 4）：
                 // 旧版 .glass 按钮样式是 .regular 量级，
                 // 与顶/底栏同批改 .clear 玻璃圆底
@@ -4131,6 +4309,7 @@ struct PlayerPage: View {
 private struct PlayerPressButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .contentShape(Rectangle())
             .scaleEffect(configuration.isPressed ? 0.9 : 1)
             .opacity(configuration.isPressed ? 0.75 : 1)
             .animation(
@@ -4286,25 +4465,39 @@ struct PlaybackSettingsSheet: View {
                             : "A \(clockText(engine.abA ?? 0))") {
                             engine.setPointA()
                         }
+                        .frame(minWidth: 64, minHeight: 44)
+                        .contentShape(Rectangle())
                         Spacer()
                         Button(engine.abB == nil
                             ? "设 B 点"
                             : "B \(clockText(engine.abB ?? 0))") {
                             engine.setPointB()
                         }
+                        .frame(minWidth: 64, minHeight: 44)
+                        .contentShape(Rectangle())
                         .disabled(engine.abA == nil)
                         if engine.abA != nil || engine.abB != nil {
                             Spacer()
                             Button("清除", role: .destructive) {
                                 engine.clearAB()
                             }
+                            .frame(minWidth: 64, minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                     }
                     .buttonStyle(.plain)
                 }
                 Section("截图") {
-                    Button("截图") {
+                    Button {
                         Task { await onScreenshot() }
+                    } label: {
+                        Text("截图")
+                            .frame(
+                                maxWidth: .infinity,
+                                minHeight: 44,
+                                alignment: .leading
+                            )
+                            .contentShape(Rectangle())
                     }
                     Text("保存当前帧到应用文件")
                         .font(.caption)
@@ -4324,7 +4517,18 @@ struct PlaybackSettingsSheet: View {
                 }
                 Section("弹幕") {
                     Toggle("显示弹幕", isOn: $danmakuPreferences.enabled)
-                    Button("弹幕设置…") { showDanmakuSettings = true }
+                        .frame(minHeight: 44)
+                    Button {
+                        showDanmakuSettings = true
+                    } label: {
+                        Text("弹幕设置…")
+                            .frame(
+                                maxWidth: .infinity,
+                                minHeight: 44,
+                                alignment: .leading
+                            )
+                            .contentShape(Rectangle())
+                    }
                     Text("弹幕仅在站源模块声明弹幕能力且返回数据时显示")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -4363,11 +4567,23 @@ struct PlaybackSettingsSheet: View {
                         onPiP()
                     } label: {
                         Label("小窗播放", systemImage: "pip.enter")
+                            .frame(
+                                maxWidth: .infinity,
+                                minHeight: 44,
+                                alignment: .leading
+                            )
+                            .contentShape(Rectangle())
                     }
                     Button {
                         onLock()
                     } label: {
                         Label("锁定屏幕", systemImage: "lock")
+                            .frame(
+                                maxWidth: .infinity,
+                                minHeight: 44,
+                                alignment: .leading
+                            )
+                            .contentShape(Rectangle())
                     }
                 }
             }
@@ -4415,6 +4631,7 @@ struct PlaybackSettingsSheet: View {
                 .font(.callout.monospacedDigit())
                 .frame(width: 40, alignment: .trailing)
         }
+        .frame(minHeight: 44)
     }
 
     /// 选项胶囊组（优化轮 ⑳）：倍速/清晰度/画面比
@@ -4450,8 +4667,8 @@ struct PlaybackSettingsSheet: View {
                     selected ? .semibold : .regular
                 ))
                 .lineLimit(1)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .glassEffect(
@@ -4479,6 +4696,7 @@ struct PlaybackSettingsSheet: View {
                         .fontWeight(.semibold)
                 }
             }
+            .frame(maxWidth: .infinity, minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -4511,8 +4729,11 @@ struct EpisodeGridSheet: View {
                                     index == current ? .semibold : .regular
                                 ))
                                 .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
+                                .frame(
+                                    maxWidth: .infinity,
+                                    minHeight: 48
+                                )
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .glassEffect(
