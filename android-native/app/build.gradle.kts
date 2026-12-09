@@ -10,7 +10,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
+        versionCode = 242
         versionName = "2.4.2"
     }
     flavorDimensions += "formFactor"
@@ -20,7 +20,27 @@ android {
             dimension = "formFactor"
         }
     }
-    buildTypes { release { isMinifyEnabled = false } }
+    // 固定签名：CI 每轮随机 debug 签名会导致覆盖安装失败，keystore 以 base64 文本随仓保存、构建时解码
+    signingConfigs {
+        create("fixed") {
+            val ks = layout.buildDirectory.file("lvguo.keystore").get().asFile
+            ks.parentFile.mkdirs()
+            ks.writeBytes(java.util.Base64.getMimeDecoder().decode(rootProject.file("lvguo.keystore.b64").readText()))
+            storeFile = ks
+            storePassword = "lvguo-video"
+            keyAlias = "lvguo"
+            keyPassword = "lvguo-video"
+            enableV1Signing = true
+            enableV2Signing = true
+        }
+    }
+    buildTypes {
+        debug { signingConfig = signingConfigs.getByName("fixed") }
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("fixed")
+        }
+    }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true; buildConfig = true }
