@@ -49,7 +49,49 @@ final class ModuleStore: ObservableObject {
             at: stateDirectory, withIntermediateDirectories: true
         )
         loadLibraryState()
+        installBuiltinModulesIfNeeded()
         reload()
+    }
+
+    /// 内置模块首次自动安装（2.4.2）：ai2048/taiav 随包
+    /// 内置，首次启动装好即可用。标记文件记已处理过的
+    /// 内置 id——用户卸载后不再自动装回；已手动装过同
+    /// id 的不覆盖（不降级用户自己的版本），只记标记。
+    private func installBuiltinModulesIfNeeded() {
+        let markerFile = dataDirectory
+            .appendingPathComponent("builtin-modules.json")
+        var handled: [String: String] = [:]
+        if let data = try? Data(contentsOf: markerFile),
+           let dict = try? JSONSerialization.jsonObject(with: data)
+               as? [String: String] {
+            handled = dict
+        }
+        var changed = false
+        for package in BuiltinModules.packages
+        where handled[package.id] == nil {
+            let directory = modulesDirectory
+                .appendingPathComponent(package.id)
+            if FileManager.default.fileExists(atPath: directory.path) {
+                handled[package.id] = package.version
+                changed = true
+                continue
+            }
+            guard let data = Data(base64Encoded: package.base64),
+                  (try? Self.preparePackage(
+                      data: data, modulesDirectory: modulesDirectory
+                  )) != nil else {
+                // 装失败不记标记，下次启动重试
+                continue
+            }
+            handled[package.id] = package.version
+            changed = true
+        }
+        if changed,
+           let data = try? JSONSerialization.data(
+               withJSONObject: handled
+           ) {
+            try? data.write(to: markerFile)
+        }
     }
 
     // MARK: - 列表与状态
