@@ -58,4 +58,5 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.4.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.mozilla:rhino:1.7.15")
+    implementation("dev.chrisbanes.haze:haze:1.5.3")
 }

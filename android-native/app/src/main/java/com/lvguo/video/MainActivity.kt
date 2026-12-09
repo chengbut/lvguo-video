@@ -61,6 +61,8 @@ import com.lvguo.video.ui.PlayerScreen
 import com.lvguo.video.ui.ResourcesScreen
 import com.lvguo.video.ui.UiDrama
 import com.lvguo.video.ui.rememberIsTv
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.delay
 import java.io.File
 
@@ -184,12 +186,14 @@ class MainActivity : ComponentActivity() {
 }
 
 /** 主题种子色（设置 themeColor 生效点）。 */
+// 对照 iOS ThemeColorOption.seed：暖橙/玫红/琥珀/青/蓝/紫
 private fun seedColor(name: String): Color = when (name) {
-    "green" -> Color(0xFF2E9E5B)
-    "blue" -> Color(0xFF2F6FDE)
-    "purple" -> Color(0xFF7B4FD0)
-    "pink" -> Color(0xFFD94F8A)
-    else -> Color(0xFFF07D1A)
+    "green", "teal" -> Color(0xFF009C85)
+    "blue" -> Color(0xFF008AD1)
+    "purple", "violet" -> Color(0xFF7870D6)
+    "pink", "rose" -> Color(0xFFC25485)
+    "amber" -> Color(0xFFB37000)
+    else -> Color(0xFFFF664F)
 }
 
 @Composable
@@ -219,21 +223,21 @@ fun LvguoApp(
     }
     val seed = seedColor(settings.themeColor)
     val baseScheme = if (dark) darkColorScheme() else lightColorScheme()
+    // 对照 iOS 系统色：浅色分组底 #F2F2F7/白面，深色黑底/#1C1C1E 面
     val scheme = baseScheme.copy(
         primary = seed,
         onPrimary = Color.White,
         primaryContainer = seed.copy(alpha = if (dark) 0.35f else 0.18f),
         onPrimaryContainer = if (dark) Color.White else seed,
-        background = if (dark && settings.pureBlack) {
-            Color.Black
-        } else {
-            baseScheme.background
+        background = when {
+            dark && settings.pureBlack -> Color.Black
+            dark -> Color.Black
+            else -> Color(0xFFF2F2F7)
         },
-        surface = if (dark && settings.pureBlack) {
-            Color.Black
-        } else {
-            baseScheme.surface
-        },
+        surface = if (dark) Color(0xFF1C1C1E) else Color.White,
+        onSurface = if (dark) Color.White else Color.Black,
+        onSurfaceVariant = if (dark) Color(0xFF98989F) else Color(0xFF6C6C70),
+        surfaceVariant = if (dark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA),
     )
     val message = appState.message
     LaunchedEffect(message) {
@@ -282,6 +286,7 @@ fun LvguoApp(
                 else -> detailDrama = null
             }
         }
+        val hazeState = remember { HazeState() }
         Box(Modifier.fillMaxSize().background(scheme.background)) {
           Row(
             Modifier.fillMaxSize().padding(
@@ -300,7 +305,7 @@ fun LvguoApp(
                     }, icon = { Text(t.glyph) }, label = { Text(t.label) })
                 }
             }
-            Box(Modifier.weight(1f).fillMaxSize()) {
+            Box(Modifier.weight(1f).fillMaxSize().hazeSource(hazeState)) {
                 val req = playRequest
                 val detail = detailDrama
                 when {
@@ -530,7 +535,7 @@ fun LvguoApp(
                   Modifier.align(Alignment.BottomCenter),
                   contentAlignment = Alignment.Center,
               ) {
-                  GlassBottomBar {
+                  GlassBottomBar(hazeState) {
                       Tab.entries.forEach { t ->
                           val selected = tab == t && detailDrama == null &&
                               !showResources && !showFileSources &&
@@ -539,7 +544,9 @@ fun LvguoApp(
                               Modifier.clip(RoundedCornerShape(50))
                                   .background(
                                       if (selected) {
-                                          seed.copy(alpha = 0.22f)
+                                          // 玻璃高亮亮面（对照 iOS 选中胶囊），非彩色填充
+                                          if (dark) Color.White.copy(alpha = 0.24f)
+                                          else Color.White.copy(alpha = 0.85f)
                                       } else {
                                           Color.Transparent
                                       }
@@ -557,7 +564,7 @@ fun LvguoApp(
                               Text(
                                   t.glyph, fontSize = 17.sp,
                                   color = if (selected) {
-                                      seed
+                                      scheme.onSurface
                                   } else {
                                       scheme.onSurfaceVariant
                                   },
@@ -570,7 +577,7 @@ fun LvguoApp(
                                       FontWeight.Normal
                                   },
                                   color = if (selected) {
-                                      seed
+                                      scheme.onSurface
                                   } else {
                                       scheme.onSurfaceVariant
                                   },

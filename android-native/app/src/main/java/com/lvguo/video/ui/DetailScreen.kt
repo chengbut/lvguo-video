@@ -20,7 +20,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -77,7 +76,7 @@ fun DetailScreen(
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                 CoverImage(drama.coverUrl, drama.title,
-                    Modifier.width(110.dp).aspectRatio(3f / 4f).clip(RoundedCornerShape(10.dp)))
+                    Modifier.width(104.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(14.dp)))
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text(drama.title.ifBlank { "短剧" }, fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -147,8 +146,7 @@ fun DetailScreen(
                 FlowRow(Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     seasons.forEach { s ->
-                        FilterChip(selected = s == season, onClick = { season = s },
-                            label = { Text(s) })
+                        GlassChip(s, selected = s == season) { season = s }
                     }
                 }
             }
@@ -172,8 +170,9 @@ fun DetailScreen(
                             .tvFocusHighlight(RoundedCornerShape(12.dp))
                             .then(
                                 if (isLast) {
+                                    // 选中集玻璃高亮（中性亮面），非主题色填充
                                     Modifier.clip(RoundedCornerShape(12.dp))
-                                        .background(MaterialTheme.colorScheme.primary)
+                                        .background(MaterialTheme.colorScheme.onSurface)
                                 } else {
                                     Modifier.glassSurface(
                                         RoundedCornerShape(12.dp), elevation = 2.dp)
@@ -185,7 +184,7 @@ fun DetailScreen(
                             )
                             .padding(horizontal = 12.dp, vertical = 9.dp)) {
                             Text(chapter.episodeLabel.ifBlank { "${index + 1}" },
-                                color = if (isLast) MaterialTheme.colorScheme.onPrimary
+                                color = if (isLast) MaterialTheme.colorScheme.background
                                     else MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontSize = 13.sp)
                         }

@@ -105,7 +105,7 @@ data class UiSettings(
 private fun PageHeader(title: String, action: String? = null, onAction: () -> Unit = {}) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Text(title, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        Text(title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
         if (action != null) TextButton(onClick = onAction) { Text(action) }
     }
 }
@@ -136,7 +136,7 @@ fun HistoryScreen(
                 GlassCard(Modifier.fillMaxWidth().tvFocusHighlight(), onClick = { onOpen(item) }) {
                     Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         CoverImage(item.drama.coverUrl, item.drama.title,
-                            Modifier.size(width = 54.dp, height = 72.dp).clip(RoundedCornerShape(6.dp)))
+                            Modifier.size(width = 52.dp, height = 78.dp).clip(RoundedCornerShape(10.dp)))
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(item.drama.title, fontWeight = FontWeight.Medium, maxLines = 1,
@@ -198,17 +198,33 @@ fun DownloadsScreen(
     onDelete: (UiDownloadItem) -> Unit = {},
     onClearDone: () -> Unit = {},
 ) {
+    var segment by remember { mutableStateOf(0) }
+    val shown = items.filter {
+        if (segment == 0) it.state != DownloadState.DONE else it.state == DownloadState.DONE
+    }
     Column(Modifier.fillMaxSize()) {
         PageHeader("下载", if (items.any { it.state == DownloadState.DONE }) "清已完成" else null,
             onClearDone)
-        if (items.isEmpty()) { EmptyState("没有下载任务，详情页或播放页点下载"); return@Column }
+        // 对照 iOS 下载页分段：下载中 / 已下载
+        Row(Modifier.padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            GlassChip("下载中 ${items.count { it.state != DownloadState.DONE }}",
+                selected = segment == 0) { segment = 0 }
+            GlassChip("已下载 ${items.count { it.state == DownloadState.DONE }}",
+                selected = segment == 1) { segment = 1 }
+        }
+        if (shown.isEmpty()) {
+            EmptyState(if (segment == 0) "没有下载中的任务，在详情页点下载选集"
+                else "还没有已下载的视频")
+            return@Column
+        }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(items, key = { it.id }) { item ->
+            items(shown, key = { it.id }) { item ->
                 GlassCard(Modifier.fillMaxWidth().tvFocusHighlight(), onClick = if (item.state == DownloadState.DONE) ({ onPlay(item) }) else null) {
                     Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         CoverImage(item.drama.coverUrl, item.drama.title,
-                            Modifier.size(width = 54.dp, height = 72.dp).clip(RoundedCornerShape(6.dp)))
+                            Modifier.size(width = 52.dp, height = 78.dp).clip(RoundedCornerShape(10.dp)))
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(item.drama.title, fontWeight = FontWeight.Medium, maxLines = 1,
@@ -281,7 +297,8 @@ private fun ValueRow(title: String, value: String, onClick: () -> Unit = {}) {
 
 @Composable
 private fun SectionTitle(text: String) {
-    Text(text, fontWeight = FontWeight.Bold, fontSize = 15.sp,
+    Text(text, fontWeight = FontWeight.Medium, fontSize = 13.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(start = 16.dp, top = 18.dp, bottom = 4.dp))
 }
 
@@ -442,7 +459,7 @@ fun ResourcesScreen(
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("‹ 返回") }
-            Text("资源模块", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            Text("资源", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically) {

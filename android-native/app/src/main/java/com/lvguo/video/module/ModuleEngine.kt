@@ -210,7 +210,7 @@ class ModuleEngine(
             )
             // 与 Go parseModule 相同的包装方式：(function(module, exports, host) { <main.js> })
             val wrapper = cx.evaluateString(
-                sc, "(function(module, exports, host) {\n$code\n})", "main.js", 1, null
+                sc, "(function(module, exports, host) {\n${downgradeConst(code)}\n})", "main.js", 1, null
             ) as org.mozilla.javascript.Function
             val moduleObject = cx.evaluateString(sc, "({ exports: {} })", "module", 1, null)
             val exports = ScriptableObject.getProperty(
@@ -264,6 +264,59 @@ class ModuleEngine(
     companion object {
         private const val CALL_TIMEOUT_MS = 60_000L
     }
+}
+
+/**
+ * Rhino 的 const 是函数作用域（同函数不同块重复声明 const 直接
+ * 报 redeclaration，iOS JSC 无此问题）。加载前把 const 声明降为
+ * let（块作用域正确）；扫描跳过字符串/模板/注释，不误伤文本。
+ */
+private fun downgradeConst(code: String): String {
+    val out = StringBuilder(code.length)
+    var i = 0
+    val n = code.length
+    while (i < n) {
+        val c = code[i]
+        when {
+            c == '"' || c == '\'' || c == '`' -> {
+                var j = i + 1
+                while (j < n) {
+                    if (code[j] == '\\') { j += 2; continue }
+                    if (code[j] == c) { j++; break }
+                    if (c != '`' && code[j] == '\n') break
+                    j++
+                }
+                out.append(code, i, minOf(j, n)); i = j
+            }
+            c == '/' && i + 1 < n && code[i + 1] == '/' -> {
+                var j = code.indexOf('\n', i)
+                if (j < 0) j = n
+                out.append(code, i, j); i = j
+            }
+            c == '/' && i + 1 < n && code[i + 1] == '*' -> {
+                var j = code.indexOf("*/", i + 2)
+                j = if (j < 0) n else j + 2
+                out.append(code, i, j); i = j
+            }
+            c.isLetter() || c == '_' || c == '$' -> {
+                var j = i
+                while (j < n && (code[j].isLetterOrDigit() || code[j] == '_' || code[j] == '$')) j++
+                val word = code.substring(i, j)
+                if (word == "const") {
+                    var k = j
+                    while (k < n && code[k].isWhitespace()) k++
+                    val next = if (k < n) code[k] else ' '
+                    val prevOk = out.isEmpty() || !(out.last().isLetterOrDigit() || out.last() == '.')
+                    if (prevOk && (next.isLetter() || next == '_' || next == '$' || next == '{' || next == '[')) {
+                        out.append("let")
+                    } else out.append(word)
+                } else out.append(word)
+                i = j
+            }
+            else -> { out.append(c); i++ }
+        }
+    }
+    return out.toString()
 }
 
 private class ModuleTimeoutError : Error("模块响应超时")

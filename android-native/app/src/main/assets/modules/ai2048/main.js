@@ -163,9 +163,9 @@ function getJson(path, opts) {
         let body;
         try { body = JSON.parse(res.body); } catch (e) { throw new Error("非 JSON: " + path); }
         if (body && body.code !== 200 && body.code !== undefined) {
-          const err = new Error(body.message || "接口错误 " + body.code);
-          err.noRetry = body.code >= 400 && body.code < 500;
-          throw err;
+          const apiErr = new Error(body.message || "接口错误 " + body.code);
+          apiErr.noRetry = body.code >= 400 && body.code < 500;
+          throw apiErr;
         }
         const data = body && body.data !== undefined ? body.data : body;
         if (bases[c]) promoteHost("api", bases[c].replace(/^https?:\/\//, "").replace(/\/.*$/, ""));

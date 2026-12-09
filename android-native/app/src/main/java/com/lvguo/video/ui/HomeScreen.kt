@@ -45,6 +45,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
@@ -147,29 +148,28 @@ fun CoverImage(url: String, title: String, modifier: Modifier = Modifier, blur: 
 
 @Composable
 fun DramaCard(drama: UiDrama, progress: Float = 0f, blurCover: Boolean = false, onClick: () -> Unit) {
-    GlassCard(Modifier.tvFocusHighlight(), onClick = onClick) {
-        Column {
-            Box {
-                CoverImage(drama.coverUrl, drama.title,
-                    Modifier.fillMaxWidth().aspectRatio(3f / 4f), blur = blurCover)
-                if (drama.totalEpisodes > 0) Text("共${drama.totalEpisodes}集",
-                    color = Color.White, fontSize = 11.sp,
-                    modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)
-                        .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
-                        .padding(horizontal = 5.dp, vertical = 2.dp))
-                if (progress > 0f) Box(Modifier.align(Alignment.BottomStart)
-                    .fillMaxWidth(progress.coerceIn(0f, 1f)).height(3.dp)
-                    .background(MaterialTheme.colorScheme.primary))
-            }
-            Column(Modifier.padding(8.dp)) {
-                Text(drama.title.ifBlank { "短剧" }, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
-                val sub = listOf(drama.score, drama.year, drama.tags.firstOrNull() ?: "")
-                    .filter { it.isNotBlank() }.joinToString(" · ")
-                if (sub.isNotBlank()) Text(sub, fontSize = 12.sp, maxLines = 1,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+    // 对照 iOS CoverFrame+标题：封面 2:3 圆角 14 无玻璃外框，标题在封面下
+    Column(Modifier.tvFocusHighlight(RoundedCornerShape(14.dp)).clickable { onClick() }) {
+        Box {
+            CoverImage(drama.coverUrl, drama.title,
+                Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(14.dp)),
+                blur = blurCover)
+            if (drama.totalEpisodes > 0) Text("共${drama.totalEpisodes}集",
+                color = Color.White, fontSize = 11.sp,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)
+                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 5.dp, vertical = 2.dp))
+            if (progress > 0f) Box(Modifier.align(Alignment.BottomStart)
+                .fillMaxWidth(progress.coerceIn(0f, 1f)).height(3.dp)
+                .background(MaterialTheme.colorScheme.primary))
         }
+        Spacer(Modifier.height(6.dp))
+        Text(drama.title.ifBlank { "短剧" }, maxLines = 1, fontSize = 14.sp,
+            overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+        val sub = listOf(drama.score, drama.year, drama.tags.firstOrNull() ?: "")
+            .filter { it.isNotBlank() }.joinToString(" · ")
+        if (sub.isNotBlank()) Text(sub, fontSize = 12.sp, maxLines = 1,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -183,6 +183,14 @@ fun EmptyState(text: String, actionLabel: String? = null, onAction: (() -> Unit)
             Spacer(Modifier.height(12.dp))
             OutlinedButton(onClick = onAction) { Text(actionLabel) }
         }
+    }
+}
+
+@Composable
+fun GlassIconButton(glyph: String, onClick: () -> Unit) {
+    Box(Modifier.size(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+        .clickable { onClick() }, contentAlignment = Alignment.Center) {
+        Text(glyph, fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurface)
     }
 }
 
@@ -223,27 +231,27 @@ fun HomeScreen(
     var query by remember { mutableStateOf("") }
     val columns = gridColumns() // span lambda 非 Composable，先捕获列数
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        // 对照 iOS 页头：源名玻璃胶囊 + 玻璃圆钮（搜索/模式/刷新），无文字按钮
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("绿果视频", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                if (sourceName.isNotBlank()) {
-                    Spacer(Modifier.height(4.dp))
-                    Box(Modifier.glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                        .padding(horizontal = 10.dp, vertical = 3.dp)) {
-                        Text(sourceName, fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurface)
-                    }
+            if (sourceName.isNotBlank()) {
+                Box(Modifier.glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Text(sourceName, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, color = MaterialTheme.colorScheme.onSurface)
                 }
+            } else {
+                Text("绿果视频", fontSize = 17.sp, fontWeight = FontWeight.Bold)
             }
-            TextButton(onClick = { searching = !searching }) {
-                Text(if (searching) "取消" else "搜索")
-            }
-            TextButton(onClick = {
+            Spacer(Modifier.weight(1f))
+            GlassIconButton(if (searching) "✕" else "⌕") { searching = !searching }
+            Spacer(Modifier.size(8.dp))
+            GlassIconButton(if (mode == HomeMode.FEED) "▦" else "▶") {
                 mode = if (mode == HomeMode.FEED) HomeMode.GRID else HomeMode.FEED
                 onModeChange(mode)
-            }) { Text(if (mode == HomeMode.FEED) "网格" else "推荐流") }
-            TextButton(onClick = onRefresh) { Text("刷新") }
+            }
+            Spacer(Modifier.size(8.dp))
+            GlassIconButton("↻") { onRefresh() }
         }
         if (searching) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)
@@ -267,9 +275,9 @@ fun HomeScreen(
             }
             if (searchResults.isEmpty()) EmptyState(if (loading) "搜索中…" else "输入剧名搜索当前源")
             else LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 items(searchResults, key = { it.id }) { DramaCard(it, blurCover = blurCovers) { onOpenDrama(it) } }
             }
             return@Column
@@ -320,9 +328,9 @@ fun HomeScreen(
                 }
             }
             else -> LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 items(items, key = { it.id }) { DramaCard(it, blurCover = blurCovers) { onOpenDrama(it) } }
                 if (hasMore) item(span = { GridItemSpan(columns) }) {
                     Box(Modifier.fillMaxWidth().padding(8.dp), Alignment.Center) {

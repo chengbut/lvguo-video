@@ -1,6 +1,5 @@
 package com.lvguo.video.ui
 
-import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,42 +19,45 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.asComposeRenderEffect
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.HazeStyle
+import dev.chrisbanes.haze.HazeTint
+import dev.chrisbanes.haze.hazeEffect
 
 /**
- * 液态玻璃（对齐 iOS 26 玻璃质感的安卓近似）：
- * 半透明渐变底 + 顶部高光描边 + 柔和投影 + 胶囊圆角。
- * API 31+ 时对玻璃内部的装饰光晕层施加 RenderEffect 模糊，
- * 形成毛玻璃的漫射感；悬浮底栏本身半透明，内容可延伸到其下透出。
- * 注：Compose 无系统级 backdrop blur，无法真正模糊玻璃背后的像素，
- * 故以半透明 + 内部模糊光晕近似（深浅色自动适配）。
+ * 液态玻璃（对照 iOS 26 .glassEffect）：
+ * 底栏走 Haze 真 backdrop 模糊（内容层 hazeSource 注册，胶囊内
+ * 模糊背后像素 + 中性 tint + 高光描边）；其余浮层用中性半透明
+ * 玻璃表面。选中态一律玻璃高亮（中性亮面 + 描边），不用主题色
+ * 实心填充——iOS 玻璃选中就是亮面高亮，不是彩色大圆。
  */
 @Composable
-fun glassColors(): Triple<Color, Color, Color> {
-    val primary = MaterialTheme.colorScheme.primary
+fun glassDark(): Boolean {
     val bg = MaterialTheme.colorScheme.background
-    val dark = (0.299f * bg.red + 0.587f * bg.green + 0.114f * bg.blue) < 0.5f
-    return if (dark) {
+    return (0.299f * bg.red + 0.587f * bg.green + 0.114f * bg.blue) < 0.5f
+}
+
+/** 玻璃表面三色：顶面、底面、高光描边（中性，不带主题色）。 */
+@Composable
+fun glassColors(): Triple<Color, Color, Color> =
+    if (glassDark()) {
         Triple(
-            Color.White.copy(alpha = 0.10f),
-            Color.White.copy(alpha = 0.04f),
-            Color.White.copy(alpha = 0.28f),
+            Color.White.copy(alpha = 0.14f),
+            Color.White.copy(alpha = 0.05f),
+            Color.White.copy(alpha = 0.35f),
         )
     } else {
         Triple(
-            Color.White.copy(alpha = 0.55f),
-            primary.copy(alpha = 0.10f),
-            Color.White.copy(alpha = 0.75f),
+            Color.White.copy(alpha = 0.62f),
+            Color.White.copy(alpha = 0.38f),
+            Color.White.copy(alpha = 0.85f),
         )
     }
-}
 
-/** 给任意容器套上玻璃表面（不含内容布局）。 */
 @Composable
 fun Modifier.glassSurface(
     shape: Shape = RoundedCornerShape(20.dp),
@@ -69,13 +71,13 @@ fun Modifier.glassSurface(
         .border(
             width = 1.dp,
             brush = Brush.verticalGradient(
-                listOf(highlight, highlight.copy(alpha = 0.08f))
+                listOf(highlight, highlight.copy(alpha = 0.10f))
             ),
             shape = shape,
         )
 }
 
-/** 玻璃容器：内部光晕层在 API 31+ 经 RenderEffect 模糊，内容浮于其上。 */
+/** 玻璃容器（浮层/控件条）：中性玻璃面 + 顶部镜面高光带。 */
 @Composable
 fun GlassBox(
     modifier: Modifier = Modifier,
@@ -83,33 +85,24 @@ fun GlassBox(
     contentAlignment: Alignment = Alignment.TopStart,
     content: @Composable BoxScope.() -> Unit,
 ) {
-    val primary = MaterialTheme.colorScheme.primary
     Box(modifier.glassSurface(shape), contentAlignment = contentAlignment) {
-        // 装饰光晕：模糊后形成玻璃漫射（API < 31 时为低透明渐变，效果接近）
         Box(
-            Modifier.matchParentSize()
-                .then(
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        Modifier.graphicsLayer {
-                            renderEffect = android.graphics.RenderEffect
-                                .createBlurEffect(28f, 28f, android.graphics.Shader.TileMode.CLAMP)
-                                .asComposeRenderEffect()
-                        }
-                    } else {
-                        Modifier
-                    }
+            Modifier.matchParentSize().background(
+                Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = if (glassDark()) 0.10f else 0.35f),
+                        Color.Transparent,
+                    ),
+                    startY = 0f,
+                    endY = 90f,
                 )
-                .background(
-                    Brush.radialGradient(
-                        listOf(primary.copy(alpha = 0.18f), Color.Transparent)
-                    )
-                )
+            )
         )
         content()
     }
 }
 
-/** 玻璃胶囊按钮/标签：选中态用主题色填充，未选中为玻璃。 */
+/** 玻璃胶囊：选中 = 玻璃高亮亮面 + 描边 + 粗体字（无彩色填充）。 */
 @Composable
 fun GlassChip(
     text: String,
@@ -117,13 +110,24 @@ fun GlassChip(
     onClick: () -> Unit = {},
 ) {
     val shape = RoundedCornerShape(50)
-    val bg = if (selected) {
-        Modifier.clip(shape).background(MaterialTheme.colorScheme.primary)
+    val dark = glassDark()
+    val base = if (selected) {
+        Modifier.shadow(3.dp, shape, clip = false).clip(shape)
+            .background(
+                if (dark) Color.White.copy(alpha = 0.28f)
+                else Color.White.copy(alpha = 0.92f)
+            )
+            .border(
+                1.dp,
+                if (dark) Color.White.copy(alpha = 0.45f)
+                else Color.Black.copy(alpha = 0.08f),
+                shape,
+            )
     } else {
         Modifier.glassSurface(shape, elevation = 2.dp)
     }
     Box(
-        bg.clickable { onClick() }
+        base.clickable { onClick() }
             .padding(horizontal = 14.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -131,32 +135,68 @@ fun GlassChip(
             text,
             fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            color = if (selected) MaterialTheme.colorScheme.onPrimary
-            else MaterialTheme.colorScheme.onSurface,
+            color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
         )
     }
 }
 
-/** 玻璃卡片（我的页/资源页/历史等列表卡）。 */
+/** 玻璃卡片（列表行/设置组）：轻玻璃面，圆角 16 对齐 iOS。 */
 @Composable
 fun GlassCard(
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
-    val shape = RoundedCornerShape(18.dp)
-    var m = modifier.glassSurface(shape, elevation = 4.dp)
+    val shape = RoundedCornerShape(16.dp)
+    var m = modifier.glassSurface(shape, elevation = 3.dp)
     if (onClick != null) m = m.clickable { onClick() }
     Box(m) { content() }
 }
 
-/** 悬浮玻璃底栏：一枚胶囊浮在内容之上，内容延伸到其下。 */
+/**
+ * 悬浮玻璃底栏：Haze 真 backdrop 模糊胶囊（对照 iOS 26 TabView
+ * 液态玻璃底栏）。hazeState 由内容层 hazeSource 注册；无 state
+ * 时退化为中性玻璃面。
+ */
 @Composable
-fun GlassBottomBar(content: @Composable RowScope.() -> Unit) {
-    GlassBox(
-        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
-        shape = RoundedCornerShape(50),
+fun GlassBottomBar(
+    hazeState: HazeState? = null,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val shape = RoundedCornerShape(50)
+    val dark = glassDark()
+    val bg = MaterialTheme.colorScheme.background
+    var m = Modifier.padding(horizontal = 22.dp, vertical = 12.dp)
+        .shadow(14.dp, shape, clip = false)
+        .clip(shape)
+    m = if (hazeState != null) {
+        m.hazeEffect(
+            state = hazeState,
+            style = HazeStyle(
+                backgroundColor = bg,
+                tint = HazeTint(
+                    if (dark) Color.Black.copy(alpha = 0.28f)
+                    else Color.White.copy(alpha = 0.34f)
+                ),
+                blurRadius = 26.dp,
+                noiseFactor = 0.04f,
+            ),
+        )
+    } else {
+        m.glassSurface(shape, elevation = 0.dp)
+    }
+    Box(
+        m.border(
+            width = 1.dp,
+            brush = Brush.verticalGradient(
+                listOf(
+                    Color.White.copy(alpha = if (dark) 0.38f else 0.9f),
+                    Color.White.copy(alpha = 0.08f),
+                )
+            ),
+            shape = shape,
+        )
     ) {
         Row(
             Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
