@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.lvguo.video.BuildConfig
 import com.lvguo.video.module.ChapterItem
 import com.lvguo.video.module.DramaItem
 import com.lvguo.video.module.ModuleEngine
@@ -51,34 +52,59 @@ class AppState(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     // MARK: - 界面状态（主线程读写）
-    var modules by mutableStateOf<List<UiModuleItem>>(emptyList()); private set
-    var categories by mutableStateOf<List<UiCategory>>(emptyList()); private set
-    var selectedCategoryId by mutableStateOf(""); private set
-    var homeItems by mutableStateOf<List<UiDrama>>(emptyList()); private set
-    var homeLoading by mutableStateOf(false); private set
-    var homeHasMore by mutableStateOf(false); private set
-    var homeWarning by mutableStateOf(""); private set
-    var homeMode by mutableStateOf(HomeMode.FEED); private set
-    var searchResults by mutableStateOf<List<UiDrama>>(emptyList()); private set
-    var searchLoading by mutableStateOf(false); private set
-    var searchHistory by mutableStateOf<List<String>>(emptyList()); private set
-    var historyItems by mutableStateOf<List<UiHistoryItem>>(emptyList()); private set
-    var favorites by mutableStateOf<List<UiDrama>>(emptyList()); private set
-    var downloads by mutableStateOf<List<UiDownloadItem>>(emptyList()); private set
-    var settings by mutableStateOf(UiSettings(versionText = APP_VERSION)); private set
-    var detailDrama by mutableStateOf<UiDrama?>(null); private set
-    var detailChapters by mutableStateOf<List<UiChapter>>(emptyList()); private set
-    var detailLoading by mutableStateOf(false); private set
+    var modules by mutableStateOf<List<UiModuleItem>>(emptyList())
+        private set
+    var categories by mutableStateOf<List<UiCategory>>(emptyList())
+        private set
+    var selectedCategoryId by mutableStateOf("")
+        private set
+    var homeItems by mutableStateOf<List<UiDrama>>(emptyList())
+        private set
+    var homeLoading by mutableStateOf(false)
+        private set
+    var homeHasMore by mutableStateOf(false)
+        private set
+    var homeWarning by mutableStateOf("")
+        private set
+    var homeMode by mutableStateOf(HomeMode.FEED)
+        private set
+    var searchResults by mutableStateOf<List<UiDrama>>(emptyList())
+        private set
+    var searchLoading by mutableStateOf(false)
+        private set
+    var searchHistory by mutableStateOf<List<String>>(emptyList())
+        private set
+    var historyItems by mutableStateOf<List<UiHistoryItem>>(emptyList())
+        private set
+    var favorites by mutableStateOf<List<UiDrama>>(emptyList())
+        private set
+    var downloads by mutableStateOf<List<UiDownloadItem>>(emptyList())
+        private set
+    var settings by mutableStateOf(UiSettings(versionText = APP_VERSION))
+        private set
+    var detailDrama by mutableStateOf<UiDrama?>(null)
+        private set
+    var detailChapters by mutableStateOf<List<UiChapter>>(emptyList())
+        private set
+    var detailLoading by mutableStateOf(false)
+        private set
     /** 全屏播放页当前变体；playVariantsChapter 指明它们属于哪一集，防切集串流。 */
-    var playDramaId by mutableStateOf(""); private set
-    var playVariants by mutableStateOf<List<UiVariant>>(emptyList()); private set
-    var playVariantsChapter by mutableStateOf(-1); private set
+    var playDramaId by mutableStateOf("")
+        private set
+    var playVariants by mutableStateOf<List<UiVariant>>(emptyList())
+        private set
+    var playVariantsChapter by mutableStateOf(-1)
+        private set
     /** 推荐流已 resolve 的变体（dramaId -> 第 1 集变体），失败记 feedErrors。 */
-    var feedVariants by mutableStateOf<Map<String, List<UiVariant>>>(emptyMap()); private set
-    var feedErrors by mutableStateOf<Map<String, String>>(emptyMap()); private set
-    var feedLoadingIds by mutableStateOf<Set<String>>(emptySet()); private set
+    var feedVariants by mutableStateOf<Map<String, List<UiVariant>>>(emptyMap())
+        private set
+    var feedErrors by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+    var feedLoadingIds by mutableStateOf<Set<String>>(emptySet())
+        private set
     /** 一次性提示（安装结果/错误/未接入功能），MainActivity 展示后 clearMessage。 */
-    var message by mutableStateOf<String?>(null); private set
+    var message by mutableStateOf<String?>(null)
+        private set
 
     val currentSourceName: String
         get() = modules.firstOrNull { it.isCurrent }?.name ?: ""
@@ -841,6 +867,6 @@ class AppState(context: Context) {
     )
 
     companion object {
-        const val APP_VERSION = "1.1.0"
+        val APP_VERSION: String = BuildConfig.VERSION_NAME
     }
 }

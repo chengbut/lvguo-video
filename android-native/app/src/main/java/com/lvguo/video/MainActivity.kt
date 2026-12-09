@@ -8,11 +8,15 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.Text
@@ -20,6 +24,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,10 +40,12 @@ import com.lvguo.video.ui.DownloadsScreen
 import com.lvguo.video.ui.FavoritesScreen
 import com.lvguo.video.ui.HistoryScreen
 import com.lvguo.video.ui.HomeScreen
+import com.lvguo.video.ui.LocalIsTv
 import com.lvguo.video.ui.MineScreen
 import com.lvguo.video.ui.PlayRequest
 import com.lvguo.video.ui.PlayerScreen
 import com.lvguo.video.ui.ResourcesScreen
+import com.lvguo.video.ui.rememberIsTv
 import com.lvguo.video.ui.UiDrama
 import kotlinx.coroutines.delay
 
@@ -94,6 +101,7 @@ fun LvguoApp(
     var playRequest by remember { mutableStateOf<PlayRequest?>(null) }
     var showResources by remember { mutableStateOf(false) }
 
+    val isTv = rememberIsTv()
     val settings = appState.settings
     val dark = when (settings.appearance) {
         "深色" -> true; "浅色" -> false
@@ -110,6 +118,7 @@ fun LvguoApp(
     }
 
     MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+      CompositionLocalProvider(LocalIsTv provides isTv) {
         fun openDrama(d: UiDrama) {
             detailDrama = d
             appState.openDrama(d)
@@ -132,7 +141,7 @@ fun LvguoApp(
             }
         }
         Scaffold(bottomBar = {
-            if (playRequest == null) NavigationBar {
+            if (!isTv && playRequest == null) NavigationBar {
                 Tab.entries.forEach { t ->
                     NavigationBarItem(selected = tab == t, onClick = {
                         tab = t; detailDrama = null; showResources = false
@@ -140,7 +149,23 @@ fun LvguoApp(
                 }
             }
         }) { padding ->
-            Box(Modifier.padding(padding).fillMaxSize()) {
+          Row(
+            Modifier.padding(padding).fillMaxSize().padding(
+                if (isTv && playRequest == null) {
+                    PaddingValues(horizontal = 48.dp, vertical = 27.dp)
+                } else {
+                    PaddingValues(0.dp)
+                }
+            )
+          ) {
+            if (isTv && playRequest == null) NavigationRail {
+                Tab.entries.forEach { t ->
+                    NavigationRailItem(selected = tab == t, onClick = {
+                        tab = t; detailDrama = null; showResources = false
+                    }, icon = { Text(t.glyph) }, label = { Text(t.label) })
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxSize()) {
                 val req = playRequest
                 val detail = detailDrama
                 when {
@@ -206,7 +231,7 @@ fun LvguoApp(
                             lastPositionMs = last?.positionMs ?: 0L,
                             onBack = { detailDrama = null },
                             onPlay = { play(detail, chapters, it,
-                                if (it == last?.chapterIndex) last.positionMs else 0L) },
+                                if (last != null && it == last.chapterIndex) last.positionMs else 0L) },
                             onToggleFavorite = { appState.toggleFavorite(detail) },
                             onDownloadAll = { appState.showMessage("下载暂未接入安卓版") },
                             onDownloadChapter = { appState.showMessage("下载暂未接入安卓版") },
@@ -297,6 +322,8 @@ fun LvguoApp(
                     ) { Text(message) }
                 }
             }
+          }
         }
+      }
     }
 }

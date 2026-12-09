@@ -55,6 +55,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -81,7 +82,7 @@ fun formatTime(ms: Long): String {
  * 让数据层 resolveMedia。variant.headers 经 mediaSourceFor 注入
  * DefaultHttpDataSourceFactory.setDefaultRequestProperties。
  */
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, UnstableApi::class)
 @Composable
 fun PlayerScreen(
     request: PlayRequest,

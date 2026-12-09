@@ -11,12 +11,19 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = 1
-        versionName = "1.1.0"
+        versionName = "2.4.1"
+    }
+    flavorDimensions += "formFactor"
+    productFlavors {
+        create("phone") { dimension = "formFactor" }
+        create("tv") {
+            dimension = "formFactor"
+        }
     }
     buildTypes { release { isMinifyEnabled = false } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
 }
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")

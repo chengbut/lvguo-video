@@ -2,6 +2,7 @@ package com.lvguo.video.ui
 
 import android.content.Context
 import androidx.media3.common.MediaItem
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
@@ -12,6 +13,7 @@ import androidx.media3.exoplayer.source.MediaSource
  * setDefaultRequestProperties 注入，HLS 分片请求同样带上。
  * 推荐流与全屏播放页共用，避免两处注入方式不一致。
  */
+@OptIn(UnstableApi::class)
 fun mediaSourceFor(context: Context, variant: UiVariant): MediaSource {
     val headers = variant.headers.filterKeys { it.isNotBlank() }
     val userAgent = headers.entries.firstOrNull {

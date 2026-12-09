@@ -169,6 +169,7 @@ fun DetailScreen(
                     visible.forEach { (index, chapter) ->
                         val isLast = index == lastChapterIndex
                         Box(Modifier
+                            .tvFocusHighlight(RoundedCornerShape(8.dp))
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (isLast) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.surfaceVariant)

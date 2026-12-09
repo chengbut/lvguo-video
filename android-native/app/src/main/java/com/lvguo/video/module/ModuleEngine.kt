@@ -214,7 +214,7 @@ class ModuleEngine(
             )
             val hostObject = ScriptableObject.getProperty(sc, "__hostObject")
             wrapper.call(cx, sc, sc, arrayOf(moduleObject, exports, hostObject))
-            val liveExports = ScriptableObject.getProperty(moduleObject, "exports")
+            val liveExports = ScriptableObject.getProperty(moduleObject as ScriptableObject, "exports")
             // 与 Go moduleInvoker 相同的调用器（异步函数拒绝）
             val factory = cx.evaluateString(
                 sc,

@@ -60,6 +60,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -130,7 +131,7 @@ fun CoverImage(url: String, title: String, modifier: Modifier = Modifier) {
 
 @Composable
 fun DramaCard(drama: UiDrama, progress: Float = 0f, onClick: () -> Unit) {
-    Card(Modifier.clickable { onClick() }) {
+    Card(Modifier.tvFocusHighlight().clickable { onClick() }) {
         Column {
             Box {
                 CoverImage(drama.coverUrl, drama.title,
@@ -203,6 +204,7 @@ fun HomeScreen(
     var mode by remember(initialMode) { mutableStateOf(initialMode) }
     var searching by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
+    val columns = gridColumns() // span lambda 非 Composable，先捕获列数
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically) {
@@ -240,7 +242,7 @@ fun HomeScreen(
                 }
             }
             if (searchResults.isEmpty()) EmptyState(if (loading) "搜索中…" else "输入剧名搜索当前源")
-            else LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxSize(),
+            else LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -292,12 +294,12 @@ fun HomeScreen(
                     }
                 }
             }
-            else -> LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxSize(),
+            else -> LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(items, key = { it.id }) { DramaCard(it) { onOpenDrama(it) } }
-                if (hasMore) item(span = { GridItemSpan(3) }) {
+                if (hasMore) item(span = { GridItemSpan(columns) }) {
                     Box(Modifier.fillMaxWidth().padding(8.dp), Alignment.Center) {
                         if (loading) CircularProgressIndicator()
                         else OutlinedButton(onClick = onLoadMore) { Text("加载更多") }
@@ -313,6 +315,7 @@ fun HomeScreen(
  * 循环第 1 集），滑走即暂停释放；取流/播放失败显示封面 + 重试；
  * 点画面暂停/继续，点「播放」带进度进全屏续播。
  */
+@OptIn(UnstableApi::class)
 @Composable
 private fun FeedPage(
     drama: UiDrama,

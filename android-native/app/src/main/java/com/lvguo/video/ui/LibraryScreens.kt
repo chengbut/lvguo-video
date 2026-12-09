@@ -128,7 +128,7 @@ fun HistoryScreen(
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(items, key = { it.drama.id + it.chapterIndex }) { item ->
-                Card(Modifier.clickable { onOpen(item) }) {
+                Card(Modifier.tvFocusHighlight().clickable { onOpen(item) }) {
                     Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         CoverImage(item.drama.coverUrl, item.drama.title,
                             Modifier.size(width = 54.dp, height = 72.dp).clip(RoundedCornerShape(6.dp)))
@@ -170,7 +170,7 @@ fun FavoritesScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp))
         if (items.isEmpty()) { EmptyState("还没有收藏，详情页点 ☆ 收藏"); return@Column }
-        LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxSize(),
+        LazyVerticalGrid(GridCells.Fixed(gridColumns()), Modifier.fillMaxSize(),
             contentPadding = PaddingValues(12.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -200,7 +200,7 @@ fun DownloadsScreen(
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(items, key = { it.id }) { item ->
-                Card(Modifier.clickable(enabled = item.state == DownloadState.DONE) { onPlay(item) }) {
+                Card(Modifier.tvFocusHighlight().clickable(enabled = item.state == DownloadState.DONE) { onPlay(item) }) {
                     Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         CoverImage(item.drama.coverUrl, item.drama.title,
                             Modifier.size(width = 54.dp, height = 72.dp).clip(RoundedCornerShape(6.dp)))
