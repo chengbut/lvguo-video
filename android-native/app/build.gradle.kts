@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -25,7 +27,7 @@ android {
         create("fixed") {
             val ks = layout.buildDirectory.file("lvguo.keystore").get().asFile
             ks.parentFile.mkdirs()
-            ks.writeBytes(java.util.Base64.getMimeDecoder().decode(rootProject.file("lvguo.keystore.b64").readText()))
+            ks.writeBytes(Base64.getMimeDecoder().decode(rootProject.file("lvguo.keystore.b64").readText()))
             storeFile = ks
             storePassword = "lvguo-video"
             keyAlias = "lvguo"
