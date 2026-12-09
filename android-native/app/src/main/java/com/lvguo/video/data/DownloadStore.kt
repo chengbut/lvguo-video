@@ -142,7 +142,6 @@ class DownloadStore(context: Context) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
-    private var records: MutableList<DownloadRecord> = load()
     private var activeJob: Job? = null
     private var activeId: String = ""
 
@@ -155,6 +154,7 @@ class DownloadStore(context: Context) {
         File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "downloads")
             .apply { mkdirs() }
     private val indexFile = File(appContext.filesDir, "downloads.json")
+    private var records: MutableList<DownloadRecord> = load()
 
     fun items(): List<UiDownloadItem> = synchronized(lock) { records.map { it.toUi() } }
 

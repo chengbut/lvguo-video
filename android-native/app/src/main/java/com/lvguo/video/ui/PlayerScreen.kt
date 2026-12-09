@@ -51,7 +51,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -98,6 +99,7 @@ private data class AspectOption(
     val ratio: Float = 16f / 9f,
 )
 
+@OptIn(UnstableApi::class)
 private val ASPECT_OPTIONS = listOf(
     AspectOption("适应", AspectRatioFrameLayout.RESIZE_MODE_FIT),
     AspectOption("填充", AspectRatioFrameLayout.RESIZE_MODE_FILL),
@@ -178,9 +180,9 @@ fun PlayerScreen(
     }
     var eqEnabled by remember { mutableStateOf(true) }
     var eqLevels by remember(equalizer) {
-        mutableStateOf(
+        mutableStateOf<List<Int>>(
             if (equalizer == null) {
-                emptyList()
+                emptyList<Int>()
             } else {
                 (0 until equalizer.numberOfBands.toInt()).map { band ->
                     equalizer.getBandLevel(band.toShort()).toInt()
