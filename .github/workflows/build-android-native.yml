@@ -18,14 +18,19 @@ jobs:
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.7' }
-      - name: Build debug APK
+      - name: Build debug APKs (phone + tv)
         working-directory: android-native
-        run: gradle assembleDebug --stacktrace
+        run: gradle assemblePhoneDebug assembleTvDebug --stacktrace
       - name: Surface errors
         if: failure()
-        run: echo "::error::Android build failed, see assembleDebug log"
+        run: echo "::error::Android build failed, see assemblePhoneDebug/assembleTvDebug log"
       - uses: actions/upload-artifact@v4
         with:
-          name: lvguo-android-1.1.0
-          path: android-native/app/build/outputs/apk/debug/*.apk
+          name: lvguo-android-2.4.1
+          path: android-native/app/build/outputs/apk/phone/debug/*.apk
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lvguo-android-2.4.1-tv
+          path: android-native/app/build/outputs/apk/tv/debug/*.apk
           if-no-files-found: error
