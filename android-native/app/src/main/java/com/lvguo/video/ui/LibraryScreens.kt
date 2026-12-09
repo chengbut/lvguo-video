@@ -1,0 +1,463 @@
+package com.lvguo.video.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+/* 历史/收藏/下载/我的/资源模块占位模型，与 iOS Stores/Downloads/ModuleStore 对应。 */
+data class UiHistoryItem(
+    val drama: UiDrama,
+    val chapterTitle: String = "",
+    val chapterIndex: Int = 0,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val updatedAtText: String = "",
+)
+
+enum class DownloadState { QUEUED, DOWNLOADING, PAUSED, DONE, FAILED }
+
+data class UiDownloadItem(
+    val id: String = "",
+    val drama: UiDrama,
+    val chapterTitle: String = "",
+    val progress: Float = 0f,
+    val state: DownloadState = DownloadState.QUEUED,
+    val sizeText: String = "",
+    val localPath: String = "",
+)
+
+data class UiModuleItem(
+    val id: String = "",
+    val name: String = "",
+    val version: String = "",
+    val desc: String = "",
+    val enabled: Boolean = true,
+    val isCurrent: Boolean = false,
+    val homeModeText: String = "",       // 首页展示：推荐流/网格/片库网格/文件列表
+    val hasLogin: Boolean = false,
+    val loginStateText: String = "",     // 未登录/已登录/检测中…
+    val isFileSource: Boolean = false,
+)
+
+data class UiSettings(
+    val backgroundPlay: Boolean = true,
+    val autoPip: Boolean = true,
+    val defaultSpeed: Float = 1f,
+    val longPressSpeed: Float = 2f,
+    val skipIntroSec: Int = 0,
+    val skipOutroSec: Int = 0,
+    val showClock: Boolean = false,
+    val showSpeedMeter: Boolean = false,
+    val danmakuEnabled: Boolean = true,
+    val appearance: String = "跟随系统",
+    val proxyEnabled: Boolean = false,
+    val proxyAddress: String = "",
+    val downloadWifiOnly: Boolean = true,
+    val storageText: String = "",
+    val versionText: String = "",
+)
+
+@Composable
+private fun PageHeader(title: String, action: String? = null, onAction: () -> Unit = {}) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(title, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        if (action != null) TextButton(onClick = onAction) { Text(action) }
+    }
+}
+
+@Composable
+fun HistoryScreen(
+    items: List<UiHistoryItem>,
+    sourceName: String = "",
+    onOpen: (UiHistoryItem) -> Unit = {},
+    onDelete: (UiHistoryItem) -> Unit = {},
+    onClearAll: () -> Unit = {},
+    onSyncHistory: (() -> Unit)? = null,
+) {
+    Column(Modifier.fillMaxSize()) {
+        PageHeader("历史", if (items.isEmpty()) null else "清空", onClearAll)
+        if (sourceName.isNotBlank() || onSyncHistory != null) {
+            Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (sourceName.isNotBlank()) Text("当前源：$sourceName", fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f))
+                if (onSyncHistory != null) TextButton(onClick = onSyncHistory) { Text("同步历史") }
+            }
+        }
+        if (items.isEmpty()) { EmptyState("还没有观看记录，去首页挑一部吧"); return@Column }
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(items, key = { it.drama.id + it.chapterIndex }) { item ->
+                Card(Modifier.clickable { onOpen(item) }) {
+                    Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CoverImage(item.drama.coverUrl, item.drama.title,
+                            Modifier.size(width = 54.dp, height = 72.dp).clip(RoundedCornerShape(6.dp)))
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(item.drama.title, fontWeight = FontWeight.Medium, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis)
+                            Text(listOf(item.chapterTitle,
+                                if (item.positionMs > 0) "看到 ${formatTime(item.positionMs)}" else "",
+                                item.updatedAtText).filter { it.isNotBlank() }.joinToString(" · "),
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (item.durationMs > 0) {
+                                Spacer(Modifier.height(6.dp))
+                                LinearProgressIndicator(
+                                    progress = { (item.positionMs.toFloat() / item.durationMs)
+                                        .coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth())
+                            }
+                        }
+                        TextButton(onClick = { onDelete(item) }) { Text("删除") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun FavoritesScreen(
+    items: List<UiDrama>,
+    sourceName: String = "",
+    onOpen: (UiDrama) -> Unit = {},
+    onRemove: (UiDrama) -> Unit = {},
+    onClearAll: () -> Unit = {},
+) {
+    Column(Modifier.fillMaxSize()) {
+        PageHeader("收藏", if (items.isEmpty()) null else "清空", onClearAll)
+        if (sourceName.isNotBlank()) Text("当前源：$sourceName", fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp))
+        if (items.isEmpty()) { EmptyState("还没有收藏，详情页点 ☆ 收藏"); return@Column }
+        LazyVerticalGrid(GridCells.Fixed(3), Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(items, key = { it.id }) { drama ->
+                Column {
+                    DramaCard(drama) { onOpen(drama) }
+                    TextButton(onClick = { onRemove(drama) }) { Text("取消收藏", fontSize = 12.sp) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun DownloadsScreen(
+    items: List<UiDownloadItem>,
+    onPlay: (UiDownloadItem) -> Unit = {},
+    onPauseResume: (UiDownloadItem) -> Unit = {},
+    onRetry: (UiDownloadItem) -> Unit = {},
+    onDelete: (UiDownloadItem) -> Unit = {},
+    onClearDone: () -> Unit = {},
+) {
+    Column(Modifier.fillMaxSize()) {
+        PageHeader("下载", if (items.any { it.state == DownloadState.DONE }) "清已完成" else null,
+            onClearDone)
+        if (items.isEmpty()) { EmptyState("没有下载任务，详情页或播放页点下载"); return@Column }
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(items, key = { it.id }) { item ->
+                Card(Modifier.clickable(enabled = item.state == DownloadState.DONE) { onPlay(item) }) {
+                    Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CoverImage(item.drama.coverUrl, item.drama.title,
+                            Modifier.size(width = 54.dp, height = 72.dp).clip(RoundedCornerShape(6.dp)))
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(item.drama.title, fontWeight = FontWeight.Medium, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis)
+                            val stateText = when (item.state) {
+                                DownloadState.QUEUED -> "排队中"
+                                DownloadState.DOWNLOADING -> "下载中 ${(item.progress * 100).toInt()}%"
+                                DownloadState.PAUSED -> "已暂停 ${(item.progress * 100).toInt()}%"
+                                DownloadState.DONE -> "已完成"
+                                DownloadState.FAILED -> "失败"
+                            }
+                            Text(listOf(item.chapterTitle, stateText, item.sizeText)
+                                .filter { it.isNotBlank() }.joinToString(" · "),
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (item.state == DownloadState.DOWNLOADING ||
+                                item.state == DownloadState.PAUSED) {
+                                Spacer(Modifier.height(6.dp))
+                                LinearProgressIndicator(
+                                    progress = { item.progress.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth())
+                            }
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            when (item.state) {
+                                DownloadState.DONE ->
+                                    TextButton(onClick = { onPlay(item) }) { Text("播放") }
+                                DownloadState.FAILED ->
+                                    TextButton(onClick = { onRetry(item) }) { Text("重试") }
+                                else -> TextButton(onClick = { onPauseResume(item) }) {
+                                    Text(if (item.state == DownloadState.PAUSED) "继续" else "暂停")
+                                }
+                            }
+                            TextButton(onClick = { onDelete(item) }) { Text("删除") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
+                      onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title)
+            if (desc.isNotBlank()) Text(desc, fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked, onChange)
+    }
+}
+
+@Composable
+private fun ValueRow(title: String, value: String, onClick: () -> Unit = {}) {
+    Row(Modifier.fillMaxWidth().clickable { onClick() }
+        .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f))
+        Text(value, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+        Text("  ›", color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(text, fontWeight = FontWeight.Bold, fontSize = 15.sp,
+        modifier = Modifier.padding(start = 16.dp, top = 18.dp, bottom = 4.dp))
+}
+
+/**
+ * 我的：模块登录区、资源模块管理入口、播放/外观/弹幕/下载/存储/代理/诊断设置。
+ * 设置变更经 onSettingsChange 回传整份 UiSettings，数据层负责落盘。
+ */
+@Composable
+fun MineScreen(
+    settings: UiSettings,
+    modules: List<UiModuleItem>,
+    accountName: String = "",
+    onSettingsChange: (UiSettings) -> Unit = {},
+    onOpenResources: () -> Unit = {},
+    onModuleLogin: (UiModuleItem) -> Unit = {},
+    onSyncHistory: (UiModuleItem) -> Unit = {},
+    onDiagnostics: () -> Unit = {},
+    onCheckUpdate: () -> Unit = {},
+    onBackup: () -> Unit = {},
+    onRestore: () -> Unit = {},
+) {
+    var proxyDraft by remember(settings.proxyAddress) { mutableStateOf(settings.proxyAddress) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        PageHeader("我的")
+        val loginModules = modules.filter { it.hasLogin }
+        if (loginModules.isNotEmpty() || accountName.isNotBlank()) {
+            SectionTitle("账号")
+            if (accountName.isNotBlank()) ValueRow(accountName, "已登录")
+            loginModules.forEach { m ->
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(m.name)
+                        Text(m.loginStateText.ifBlank { "未登录" }, fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    TextButton(onClick = { onSyncHistory(m) }) { Text("同步历史") }
+                    OutlinedButton(onClick = { onModuleLogin(m) }) { Text("登录") }
+                }
+            }
+        }
+        SectionTitle("资源")
+        ValueRow("资源模块管理", "${modules.size} 个") { onOpenResources() }
+        modules.firstOrNull { it.isCurrent }?.let {
+            ValueRow("当前源", it.name) { onOpenResources() }
+        }
+        SectionTitle("播放")
+        SwitchRow("后台播放", "退到后台继续出声", settings.backgroundPlay) {
+            onSettingsChange(settings.copy(backgroundPlay = it))
+        }
+        SwitchRow("自动小窗", "仅后台播放开启时生效", settings.autoPip) {
+            onSettingsChange(settings.copy(autoPip = it))
+        }
+        ValueRow("默认倍速", "${settings.defaultSpeed}x") {
+            val speeds = listOf(0.75f, 1f, 1.25f, 1.5f, 2f)
+            val next = speeds[(speeds.indexOf(settings.defaultSpeed) + 1).mod(speeds.size)]
+            onSettingsChange(settings.copy(defaultSpeed = next))
+        }
+        ValueRow("长按倍速", "${settings.longPressSpeed}x") {
+            val speeds = listOf(1.5f, 2f, 3f)
+            val next = speeds[(speeds.indexOf(settings.longPressSpeed) + 1).mod(speeds.size)]
+            onSettingsChange(settings.copy(longPressSpeed = next))
+        }
+        ValueRow("跳过片头", if (settings.skipIntroSec == 0) "关闭" else "${settings.skipIntroSec} 秒") {
+            val opts = listOf(0, 10, 30, 60, 90)
+            onSettingsChange(settings.copy(
+                skipIntroSec = opts[(opts.indexOf(settings.skipIntroSec) + 1).mod(opts.size)]))
+        }
+        ValueRow("跳过片尾", if (settings.skipOutroSec == 0) "关闭" else "${settings.skipOutroSec} 秒") {
+            val opts = listOf(0, 10, 30, 60, 90)
+            onSettingsChange(settings.copy(
+                skipOutroSec = opts[(opts.indexOf(settings.skipOutroSec) + 1).mod(opts.size)]))
+        }
+        SwitchRow("显示时钟", "", settings.showClock) {
+            onSettingsChange(settings.copy(showClock = it))
+        }
+        SwitchRow("显示网速", "", settings.showSpeedMeter) {
+            onSettingsChange(settings.copy(showSpeedMeter = it))
+        }
+        SectionTitle("弹幕与外观")
+        SwitchRow("弹幕", "", settings.danmakuEnabled) {
+            onSettingsChange(settings.copy(danmakuEnabled = it))
+        }
+        ValueRow("外观", settings.appearance) {
+            val opts = listOf("跟随系统", "浅色", "深色")
+            onSettingsChange(settings.copy(
+                appearance = opts[(opts.indexOf(settings.appearance) + 1).mod(opts.size)]))
+        }
+        SectionTitle("下载与存储")
+        SwitchRow("仅 Wi-Fi 下载", "", settings.downloadWifiOnly) {
+            onSettingsChange(settings.copy(downloadWifiOnly = it))
+        }
+        if (settings.storageText.isNotBlank()) ValueRow("存储占用", settings.storageText)
+        ValueRow("备份数据", "") { onBackup() }
+        ValueRow("恢复数据", "") { onRestore() }
+        SectionTitle("代理")
+        SwitchRow("启用代理", "", settings.proxyEnabled) {
+            onSettingsChange(settings.copy(proxyEnabled = it))
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(proxyDraft, { proxyDraft = it }, Modifier.weight(1f),
+                placeholder = { Text("http://127.0.0.1:7890") }, singleLine = true)
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton(onClick = {
+                onSettingsChange(settings.copy(proxyAddress = proxyDraft.trim()))
+            }) { Text("保存") }
+        }
+        SectionTitle("其他")
+        ValueRow("诊断", "") { onDiagnostics() }
+        ValueRow("检查更新", settings.versionText) { onCheckUpdate() }
+        if (settings.versionText.isNotBlank()) {
+            Box(Modifier.fillMaxWidth().padding(20.dp), Alignment.Center) {
+                Text("绿果视频 ${settings.versionText}", fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+/** 资源模块管理：设为当前源、启停、首页展示方式、登录、安装（URL）、删除。 */
+@Composable
+fun ResourcesScreen(
+    modules: List<UiModuleItem>,
+    onBack: () -> Unit = {},
+    onSetCurrent: (UiModuleItem) -> Unit = {},
+    onToggleEnabled: (UiModuleItem, Boolean) -> Unit = { _, _ -> },
+    onCycleHomeMode: (UiModuleItem) -> Unit = {},
+    onInstallFromUrl: (String) -> Unit = {},
+    onInstallFromFile: () -> Unit = {},
+    onRemove: (UiModuleItem) -> Unit = {},
+    onModuleLogin: (UiModuleItem) -> Unit = {},
+) {
+    var installUrl by remember { mutableStateOf("") }
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("‹ 返回") }
+            Text("资源模块", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(installUrl, { installUrl = it }, Modifier.weight(1f),
+                placeholder = { Text("模块包 URL（.zip）") }, singleLine = true)
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = {
+                if (installUrl.isNotBlank()) { onInstallFromUrl(installUrl.trim()); installUrl = "" }
+            }) { Text("安装") }
+            TextButton(onClick = onInstallFromFile) { Text("选文件") }
+        }
+        if (modules.isEmpty()) { EmptyState("还没有资源模块，粘贴模块包 URL 安装"); return@Column }
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(modules, key = { it.id }) { m ->
+                Card {
+                    Column(Modifier.padding(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(m.name + if (m.isCurrent) "（当前源）" else "",
+                                    fontWeight = FontWeight.Bold)
+                                Text(listOf(if (m.isFileSource) "文件源" else "站源模块",
+                                    m.version, m.desc).filter { it.isNotBlank() }
+                                    .joinToString(" · "), fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                            Switch(m.enabled, { onToggleEnabled(m, it) })
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (!m.isCurrent) OutlinedButton(onClick = { onSetCurrent(m) },
+                                enabled = m.enabled) { Text("设为当前") }
+                            if (m.homeModeText.isNotBlank()) {
+                                OutlinedButton(onClick = { onCycleHomeMode(m) }) {
+                                    Text("首页：${m.homeModeText}")
+                                }
+                            }
+                            if (m.hasLogin) OutlinedButton(onClick = { onModuleLogin(m) }) {
+                                Text(m.loginStateText.ifBlank { "登录" })
+                            }
+                            TextButton(onClick = { onRemove(m) }) { Text("删除") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

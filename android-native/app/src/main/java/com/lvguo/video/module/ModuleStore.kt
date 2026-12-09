@@ -1,0 +1,267 @@
+package com.lvguo.video.module
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.InputStream
+import java.util.zip.ZipInputStream
+
+/** 已安装模块在资源页的一行（对齐 iOS InstalledModule）。 */
+data class InstalledModule(
+    val directoryName: String,
+    val manifest: ModuleManifest? = null,
+    val loadError: String = "",
+    val enabled: Boolean = true,
+) {
+    val id: String get() = manifest?.id ?: directoryName
+    val name: String get() = manifest?.name ?: directoryName
+    val isUsable: Boolean get() = manifest != null
+}
+
+/**
+ * 模块存储与管理：布局与 iOS/Go 核心一致——
+ *   filesDir/modules/<id>/manifest.json, main.js  —— 已安装模块
+ *   filesDir/module-state/module-<id>-<name>       —— host.loadState/saveState 落盘
+ * 管理状态 {current, disabled} 存 SharedPreferences（iOS 为 library.json）。
+ * 所有方法同步阻塞（文件 IO），调用方须在后台线程调用。
+ */
+class ModuleStore(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    val modulesDirectory: File = File(appContext.filesDir, "modules")
+    val stateDirectory: File = File(appContext.filesDir, "module-state")
+
+    @Volatile var modules: List<InstalledModule> = emptyList()
+        private set
+    @Volatile var currentSourceId: String = ""
+        private set
+
+    private var disabledIds: Set<String> = emptySet()
+    private val engines = HashMap<String, ModuleEngine>()
+    private val engineErrors = HashMap<String, String>()
+
+    init {
+        modulesDirectory.mkdirs()
+        stateDirectory.mkdirs()
+        loadLibraryState()
+        reload()
+    }
+
+    val currentModule: InstalledModule?
+        get() = modules.firstOrNull {
+            it.id == currentSourceId && it.enabled && it.isUsable
+        }
+
+    // MARK: - 列表与状态
+
+    @Synchronized
+    fun reload() {
+        val loaded = ArrayList<InstalledModule>()
+        val entries = modulesDirectory.listFiles()
+            ?.filter { it.isDirectory }
+            ?.sortedBy { it.name }
+            .orEmpty()
+        for (directory in entries) {
+            val manifestFile = File(directory, "manifest.json")
+            var manifest: ModuleManifest? = null
+            var loadError = ""
+            try {
+                if (!manifestFile.isFile) throw ModuleException("模块缺少 manifest.json")
+                if (manifestFile.length() > ModuleManifest.MANIFEST_LIMIT) {
+                    throw ModuleException("manifest.json 过大")
+                }
+                manifest = ModuleManifest.parse(manifestFile.readBytes())
+                if (!File(directory, "main.js").isFile) {
+                    throw ModuleException("模块缺少 main.js")
+                }
+            } catch (e: Exception) {
+                loadError = e.message ?: "模块清单无法解析"
+                manifest = null
+            }
+            loaded.add(
+                InstalledModule(
+                    directoryName = directory.name,
+                    manifest = manifest,
+                    loadError = loadError,
+                    enabled = directory.name !in disabledIds &&
+                        (manifest?.id ?: directory.name) !in disabledIds,
+                )
+            )
+        }
+        modules = loaded
+    }
+
+    @Synchronized
+    fun setCurrent(id: String) {
+        if (modules.none { it.id == id && it.isUsable }) return
+        currentSourceId = id
+        saveLibraryState()
+    }
+
+    @Synchronized
+    fun setEnabled(id: String, enabled: Boolean) {
+        disabledIds = if (enabled) disabledIds - id else disabledIds + id
+        if (!enabled) closeEngine(id)
+        saveLibraryState()
+        reload()
+    }
+
+    @Synchronized
+    fun uninstall(id: String) {
+        closeEngine(id)
+        File(modulesDirectory, id).deleteRecursively()
+        disabledIds = disabledIds - id
+        if (currentSourceId == id) currentSourceId = ""
+        saveLibraryState()
+        reload()
+    }
+
+    // MARK: - 安装
+
+    /**
+     * 安装一个 zip 包：包根目录或唯一一层文件夹里放 manifest.json + main.js
+     * （与 Go modulePackageFiles / iOS preparePackage 一致）。返回装好的清单。
+     */
+    @Synchronized
+    fun installPackage(data: ByteArray): ModuleManifest {
+        if (data.size > PACKAGE_LIMIT) throw ModuleException("安装包超过 8 MB")
+        // 先只读目录找 manifest 所在前缀（根或唯一一层文件夹）
+        val entryNames = ArrayList<String>()
+        ZipInputStream(ByteArrayInputStream(data)).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory) entryNames.add(entry.name)
+                entry = zip.nextEntry
+            }
+        }
+        val prefixes = entryNames.mapNotNull { name ->
+            when {
+                name == "manifest.json" -> ""
+                name.endsWith("/manifest.json") &&
+                    name.removeSuffix("manifest.json").count { it == '/' } == 1 ->
+                    name.removeSuffix("manifest.json")
+                else -> null
+            }
+        }
+        if (prefixes.size != 1) {
+            throw ModuleException("安装包根目录或唯一的文件夹里应有 manifest.json 和 main.js")
+        }
+        val prefix = prefixes[0]
+        val manifestData = extractEntry(data, prefix + "manifest.json", MANIFEST_LIMIT)
+        val manifest = ModuleManifest.parse(manifestData)
+        val codeData = extractEntry(data, prefix + "main.js", ENTRY_LIMIT)
+        val directory = File(modulesDirectory, manifest.id)
+        directory.mkdirs()
+        File(directory, "manifest.json").writeBytes(manifestData)
+        File(directory, "main.js").writeBytes(codeData)
+        closeEngine(manifest.id) // 覆盖安装后旧引擎作废，下次取用重建
+        reload()
+        return manifest
+    }
+
+    fun installPackage(input: InputStream): ModuleManifest {
+        val data = input.use { stream ->
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = stream.read(buffer)
+                if (read < 0) break
+                out.write(buffer, 0, read)
+                if (out.size() > PACKAGE_LIMIT) throw ModuleException("安装包超过 8 MB")
+            }
+            out.toByteArray()
+        }
+        return installPackage(data)
+    }
+
+    /** 解压单个条目，超限在解压过程中即中止（防 zip 炸弹）。 */
+    private fun extractEntry(data: ByteArray, name: String, limit: Int): ByteArray {
+        ZipInputStream(ByteArrayInputStream(data)).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                if (entry.name == name) {
+                    val out = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = zip.read(buffer)
+                        if (read < 0) break
+                        out.write(buffer, 0, read)
+                        if (out.size() > limit) {
+                            throw ModuleException(
+                                "${name.substringAfterLast('/')} 超过 ${limit shr 10} KB"
+                            )
+                        }
+                    }
+                    return out.toByteArray()
+                }
+                entry = zip.nextEntry
+            }
+        }
+        throw ModuleException("安装包里缺少 ${name.substringAfterLast('/')}")
+    }
+
+    // MARK: - 运行时
+
+    /** 当前站源的调用入口；没有可用模块时返回 null。 */
+    fun currentEngine(): ModuleEngine? = currentModule?.let { engineFor(it.id) }
+
+    /**
+     * 任意已安装可用模块的调用入口（历史续播按条目自带模块 id 取，
+     * 不要求它就是当前模块）。同模块共用一个引擎实例、调用串行；
+     * iOS 为 4 实例池，Android 首版单实例（host.exclusive 因此天然成立）。
+     */
+    @Synchronized
+    fun engineFor(id: String): ModuleEngine? {
+        val module = modules.firstOrNull { it.id == id && it.enabled && it.isUsable }
+            ?: return null
+        val manifest = module.manifest ?: return null
+        engines[manifest.id]?.let { return it }
+        val codeFile = File(File(modulesDirectory, manifest.id), "main.js")
+        val code = try {
+            codeFile.readText(Charsets.UTF_8)
+        } catch (e: Exception) {
+            engineErrors[manifest.id] = "模块缺少 main.js"
+            return null
+        }
+        // 模块代码惰性加载：加载错误在首次调用时以原始错误透出
+        val engine = ModuleEngine(manifest, code, stateDirectory)
+        engines[manifest.id] = engine
+        engineErrors.remove(manifest.id)
+        return engine
+    }
+
+    /** 最近一次创建当前模块引擎失败的原因（供首页展示诊断）。 */
+    fun engineError(): String? = currentModule?.let { engineErrors[it.id] }
+
+    @Synchronized
+    private fun closeEngine(id: String) {
+        engines.remove(id)?.close()
+    }
+
+    // MARK: - 管理状态落盘
+
+    private fun loadLibraryState() {
+        val text = prefs.getString(KEY_LIBRARY, null) ?: return
+        val dict = try { JSONObject(text) } catch (e: Exception) { return }
+        currentSourceId = ModuleJson.str(dict.opt("current"))
+        disabledIds = ModuleJson.stringArray(dict.opt("disabled")).toSet()
+    }
+
+    private fun saveLibraryState() {
+        val dict = JSONObject()
+            .put("current", currentSourceId)
+            .put("disabled", JSONArray(disabledIds.toList()))
+        prefs.edit().putString(KEY_LIBRARY, dict.toString()).apply()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "lvguo_modules"
+        private const val KEY_LIBRARY = "library"
+        const val PACKAGE_LIMIT = 8 shl 20    // Go modulePackageBytes
+        const val MANIFEST_LIMIT = 64 shl 10  // Go moduleManifestBytes
+        const val ENTRY_LIMIT = 4 shl 20      // Go moduleEntryBytes
+    }
+}

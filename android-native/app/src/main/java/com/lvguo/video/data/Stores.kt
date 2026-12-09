@@ -1,0 +1,308 @@
+package com.lvguo.video.data
+
+import android.content.Context
+import com.lvguo.video.module.DramaItem
+import com.lvguo.video.module.ModuleJson
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+/**
+ * 站源观看历史一条：字段语义对齐 iOS StationHistoryEntry / Flutter WatchEntry
+ * （drama + 集号 + position/duration 秒 + updatedAt + favorite）。
+ */
+data class HistoryEntry(
+    val dramaId: String = "",       // "source:sourceId"
+    val source: String = "",        // 模块 id
+    val sourceId: String = "",
+    val title: String = "",
+    val coverURL: String = "",
+    val totalEpisodes: Int = 0,
+    val episodeIndex: Int = 0,      // 0 基下标（详情页集数列表位置）
+    val episodeLabel: String = "",  // 集号文本
+    val position: Double = 0.0,     // 秒
+    val duration: Double = 0.0,     // 秒
+    val updatedAt: Long = System.currentTimeMillis(),
+    /** 收藏标记随条目落盘；进度回写（HistoryStore.record）必须保留，不许覆盖掉。 */
+    val favorite: Boolean = false,
+) {
+    val id: String get() = dramaId
+    val finished: Boolean get() = duration > 1 && position >= duration - 1
+    val episodeNumber: Int get() = episodeLabel.toIntOrNull() ?: episodeIndex + 1
+
+    /** 详情查找用的源内 id：老条目 sourceId 可能为空，从复合键剥出来。 */
+    val resolvedSourceId: String
+        get() = sourceId.ifEmpty {
+            val colon = dramaId.indexOf(':')
+            if (colon < 0) dramaId else dramaId.substring(colon + 1)
+        }
+
+    fun normalized(): HistoryEntry =
+        if (sourceId.isEmpty()) copy(sourceId = resolvedSourceId) else this
+
+    fun toDramaItem(): DramaItem = DramaItem(
+        id = dramaId,
+        source = source,
+        sourceId = resolvedSourceId,
+        title = title,
+        coverURL = coverURL,
+        totalEpisodes = totalEpisodes,
+    )
+
+    fun toJSON(): JSONObject = JSONObject()
+        .put("dramaId", dramaId)
+        .put("source", source)
+        .put("sourceId", sourceId)
+        .put("title", title)
+        .put("coverURL", coverURL)
+        .put("totalEpisodes", totalEpisodes)
+        .put("episodeIndex", episodeIndex)
+        .put("episodeLabel", episodeLabel)
+        .put("position", position)
+        .put("duration", duration)
+        .put("updatedAt", isoString(updatedAt))
+        .put("favorite", favorite)
+
+    companion object {
+        fun fromJSON(dict: JSONObject): HistoryEntry? {
+            val dramaId = ModuleJson.str(dict.opt("dramaId"))
+            if (dramaId.isEmpty()) return null
+            return HistoryEntry(
+                dramaId = dramaId,
+                source = ModuleJson.str(dict.opt("source")),
+                sourceId = ModuleJson.str(dict.opt("sourceId")),
+                title = ModuleJson.str(dict.opt("title")),
+                coverURL = ModuleJson.str(dict.opt("coverURL")),
+                totalEpisodes = ModuleJson.int(dict.opt("totalEpisodes")),
+                episodeIndex = ModuleJson.int(dict.opt("episodeIndex")),
+                episodeLabel = ModuleJson.str(dict.opt("episodeLabel")),
+                position = (dict.opt("position") as? Number)?.toDouble() ?: 0.0,
+                duration = (dict.opt("duration") as? Number)?.toDouble() ?: 0.0,
+                updatedAt = parseIso(dict.opt("updatedAt")) ?: 0L,
+                favorite = ModuleJson.bool(dict.opt("favorite")),
+            )
+        }
+
+        internal fun isoString(millis: Long): String {
+            val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+            format.timeZone = TimeZone.getTimeZone("UTC")
+            return format.format(Date(millis))
+        }
+
+        internal fun parseIso(value: Any?): Long? {
+            val text = value as? String ?: return null
+            for (pattern in listOf(
+                "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+                "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+                "yyyy-MM-dd'T'HH:mm:ssXXX",
+            )) {
+                try {
+                    val format = SimpleDateFormat(pattern, Locale.US)
+                    format.timeZone = TimeZone.getTimeZone("UTC")
+                    return format.parse(text)?.time
+                } catch (e: Exception) {
+                    // 换下一种格式
+                }
+            }
+            return null
+        }
+    }
+}
+
+/**
+ * 历史/收藏存储：SharedPreferences + JSON 数组（对齐 iOS HistoryStore）。
+ * 收藏是历史条目的标记位（favorites 为过滤视图），上限 300 条，
+ * 截断时优先保护收藏条目。方法线程安全，可在任意线程调用。
+ */
+class HistoryStore(context: Context) {
+    private val prefs = context.applicationContext
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    @Volatile var entries: List<HistoryEntry> = load()
+        private set
+
+    val favorites: List<HistoryEntry> get() = entries.filter { it.favorite }
+
+    fun entryFor(dramaId: String): HistoryEntry? =
+        entries.firstOrNull { it.dramaId == dramaId }
+
+    fun isFavorite(dramaId: String): Boolean = entryFor(dramaId)?.favorite == true
+
+    /** 记录/更新观看进度：同 dramaId 覆盖并置顶，收藏标记保留。 */
+    @Synchronized
+    fun record(entry: HistoryEntry) {
+        var next = entry.normalized()
+        val old = entryFor(next.dramaId)
+        if (old != null && old.favorite) next = next.copy(favorite = true)
+        val rest = entries.filter { it.dramaId != next.dramaId }
+        entries = capped(listOf(next) + rest)
+        save()
+    }
+
+    @Synchronized
+    fun setFavorite(dramaId: String, favorite: Boolean) {
+        val index = entries.indexOfFirst { it.dramaId == dramaId }
+        if (index < 0) return
+        val next = entries.toMutableList()
+        next[index] = next[index].copy(favorite = favorite)
+        entries = next
+        save()
+    }
+
+    /** 收藏一条尚不在历史里的剧（详情页收藏）：建条目并置收藏。 */
+    @Synchronized
+    fun favoriteEntry(entry: HistoryEntry) {
+        if (entryFor(entry.dramaId) != null) {
+            setFavorite(entry.dramaId, true)
+            return
+        }
+        entries = capped(listOf(entry.normalized().copy(favorite = true)) + entries)
+        save()
+    }
+
+    @Synchronized
+    fun remove(dramaId: String) {
+        entries = entries.filter { it.dramaId != dramaId }
+        save()
+    }
+
+    @Synchronized
+    fun clear() {
+        entries = emptyList()
+        save()
+    }
+
+    /** 只清某个模块的历史（收藏条目也一并清，与 iOS clear(source:) 同口径）。 */
+    @Synchronized
+    fun clear(source: String) {
+        entries = entries.filter { it.source != source }
+        save()
+    }
+
+    private fun capped(list: List<HistoryEntry>): List<HistoryEntry> {
+        if (list.size <= LIMIT) return list
+        val keptFavorites = list.filter { it.favorite }.take(LIMIT)
+        val keptRest = list.filter { !it.favorite }
+            .take(maxOf(LIMIT - keptFavorites.size, 0))
+        val keptIds = (keptFavorites + keptRest).map { it.dramaId }.toSet()
+        return list.filter { it.dramaId in keptIds }
+    }
+
+    private fun load(): List<HistoryEntry> {
+        val text = prefs.getString(KEY_HISTORY, null) ?: return emptyList()
+        val array = try { JSONArray(text) } catch (e: Exception) { return emptyList() }
+        val out = ArrayList<HistoryEntry>()
+        for (i in 0 until array.length()) {
+            val dict = array.optJSONObject(i) ?: continue
+            HistoryEntry.fromJSON(dict)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    private fun save() {
+        val array = JSONArray()
+        for (entry in entries) array.put(entry.toJSON())
+        prefs.edit().putString(KEY_HISTORY, array.toString()).apply()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "lvguo_data"
+        private const val KEY_HISTORY = "history"
+        const val LIMIT = 300
+    }
+}
+
+/**
+ * 应用设置：SharedPreferences + JSON 对象，键名与 iOS/Flutter LocalStore 对齐
+ * （themeMode / pureBlack / themeColor / displayMode / historyTab /
+ * blurCoversButton / blurAllCovers / launchOnFavorites / quality 等）。
+ * 未知键原样保留（读改写整包 JSON），新设置加 typed 属性即可。
+ */
+class SettingsStore(context: Context) {
+    private val prefs = context.applicationContext
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val dict: JSONObject = load()
+
+    @Synchronized
+    fun getString(key: String, default: String = ""): String =
+        ModuleJson.str(dict.opt(key)).ifEmpty { default }
+
+    @Synchronized
+    fun getBoolean(key: String, default: Boolean = false): Boolean =
+        dict.opt(key) as? Boolean ?: default
+
+    @Synchronized
+    fun getInt(key: String, default: Int = 0): Int =
+        if (dict.has(key)) ModuleJson.int(dict.opt(key)) else default
+
+    @Synchronized
+    fun put(key: String, value: String) { dict.put(key, value); save() }
+
+    @Synchronized
+    fun put(key: String, value: Boolean) { dict.put(key, value); save() }
+
+    @Synchronized
+    fun put(key: String, value: Int) { dict.put(key, value); save() }
+
+    // 外观（对齐 iOS AppearanceStore）
+    var themeMode: String
+        get() = getString("themeMode", "system")
+            .takeIf { it in listOf("light", "dark", "system") } ?: "system"
+        set(value) = put("themeMode", value)
+    var pureBlack: Boolean
+        get() = getBoolean("pureBlack")
+        set(value) = put("pureBlack", value)
+    var themeColorName: String
+        get() = getString("themeColor", "orange")
+        set(value) = put("themeColor", value)
+    var displayMode: String
+        get() = getString("displayMode", "auto")
+        set(value) = put("displayMode", value)
+    var historyTab: Boolean
+        get() = getBoolean("historyTab")
+        set(value) = put("historyTab", value)
+    var blurCoversButton: Boolean
+        get() = getBoolean("blurCoversButton")
+        set(value) = put("blurCoversButton", value)
+    var blurAllCovers: Boolean
+        get() = getBoolean("blurAllCovers")
+        set(value) = put("blurAllCovers", value)
+    var launchOnFavorites: Boolean
+        get() = getBoolean("launchOnFavorites")
+        set(value) = put("launchOnFavorites", value)
+
+    // 播放（对齐 iOS「我的→播放」：后台播放默认开、自动小窗默认开、内核三档默认自动）
+    var backgroundPlay: Boolean
+        get() = getBoolean("backgroundPlay", true)
+        set(value) = put("backgroundPlay", value)
+    var autoPip: Boolean
+        get() = getBoolean("autoPip", true)
+        set(value) = put("autoPip", value)
+    /** auto / system / software。 */
+    var playerKernel: String
+        get() = getString("playerKernel", "auto")
+            .takeIf { it in listOf("auto", "system", "software") } ?: "auto"
+        set(value) = put("playerKernel", value)
+    /** 画质档位（0 = 自动最高）。 */
+    var quality: Int
+        get() = getInt("quality", 0)
+        set(value) = put("quality", value)
+
+    private fun load(): JSONObject {
+        val text = prefs.getString(KEY_SETTINGS, null) ?: return JSONObject()
+        return try { JSONObject(text) } catch (e: Exception) { JSONObject() }
+    }
+
+    private fun save() {
+        prefs.edit().putString(KEY_SETTINGS, dict.toString()).apply()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "lvguo_data"
+        private const val KEY_SETTINGS = "settings"
+    }
+}

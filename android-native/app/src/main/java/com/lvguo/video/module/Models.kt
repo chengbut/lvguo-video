@@ -1,0 +1,433 @@
+package com.lvguo.video.module
+
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 模块返回的宽松 JSON 取值助手：与 iOS ModuleModels.swift 的 JSON 枚举对齐
+ * （字段类型不固定，字符串/数字/对象都可能出现）。
+ */
+object ModuleJson {
+    fun str(value: Any?): String = when (value) {
+        is String -> value
+        is Number -> if (value is Double && value % 1.0 == 0.0) {
+            value.toLong().toString()
+        } else {
+            value.toString()
+        }
+        else -> ""
+    }
+
+    fun int(value: Any?): Int = when (value) {
+        is Number -> value.toInt()
+        is String -> value.trim().toIntOrNull() ?: 0
+        else -> 0
+    }
+
+    fun long(value: Any?): Long = when (value) {
+        is Number -> value.toLong()
+        is String -> value.trim().toLongOrNull() ?: 0L
+        else -> 0L
+    }
+
+    fun bool(value: Any?): Boolean = value as? Boolean ?: false
+
+    fun stringArray(value: Any?): List<String> {
+        val array = value as? JSONArray ?: return emptyList()
+        val out = ArrayList<String>(array.length())
+        for (i in 0 until array.length()) {
+            when (val item = array.opt(i)) {
+                is String -> out.add(item)
+                is Number -> out.add(str(item))
+            }
+        }
+        return out
+    }
+
+    /** 对应 Go NativeText：字符串直接用；对象取 url/src/cover/image/pic；数组取第一个能取到的。 */
+    fun nativeText(value: Any?, depth: Int = 0): String {
+        if (depth >= 8) return ""
+        return when (value) {
+            is String -> value.trim()
+            is JSONObject -> {
+                for (key in listOf("url", "src", "cover", "image", "pic")) {
+                    val text = nativeText(value.opt(key), depth + 1)
+                    if (text.isNotEmpty()) return text
+                }
+                ""
+            }
+            is JSONArray -> {
+                for (i in 0 until minOf(value.length(), 64)) {
+                    val text = nativeText(value.opt(i), depth + 1)
+                    if (text.isNotEmpty()) return text
+                }
+                ""
+            }
+            is Number -> str(value)
+            else -> ""
+        }
+    }
+}
+
+data class CatalogCategory(val id: String, val name: String) {
+    companion object {
+        fun parseList(value: Any?): List<CatalogCategory> {
+            val array = when (value) {
+                is JSONArray -> value
+                // Go Categories 还接受 {items: [...], incomplete: bool} 形状
+                is JSONObject -> value.optJSONArray("items") ?: return emptyList()
+                else -> return emptyList()
+            }
+            val out = ArrayList<CatalogCategory>()
+            for (i in 0 until minOf(array.length(), 512)) {
+                val dict = array.optJSONObject(i) ?: continue
+                out.add(
+                    CatalogCategory(
+                        id = ModuleJson.str(dict.opt("id")),
+                        name = ModuleJson.str(dict.opt("name")),
+                    )
+                )
+            }
+            return out
+        }
+    }
+}
+
+/** 首页/搜索的一条剧目：字段对应 Go Drama / iOS DramaItem。 */
+data class DramaItem(
+    val id: String = "",          // "source:sourceId"
+    val source: String = "",
+    val sourceId: String = "",
+    val title: String = "",
+    val desc: String = "",
+    val coverURL: String = "",
+    val totalEpisodes: Int = 0,
+) {
+    companion object {
+        private val COVER_KEYS = listOf(
+            "cover", "coverUrl", "cover_url", "image", "imageUrl", "image_url",
+            "img", "pic", "picture", "poster", "thumb", "thumbnail",
+        )
+        private val EPISODE_KEYS = listOf(
+            "totalEpisode", "total_episode", "chapterCount", "chapter_count",
+            "episodeCount", "episode_count", "total", "episodes",
+        )
+
+        fun parse(dict: JSONObject, fallbackSource: String): DramaItem {
+            val source = ModuleJson.str(dict.opt("source")).ifEmpty { fallbackSource }
+            val sourceId = ModuleJson.str(dict.opt("sourceId"))
+            val id = ModuleJson.str(dict.opt("id")).ifEmpty { "$source:$sourceId" }
+            val title = ModuleJson.str(dict.opt("title"))
+            val name = ModuleJson.str(dict.opt("name"))
+            var cover = ""
+            for (key in COVER_KEYS) {
+                cover = ModuleJson.nativeText(dict.opt(key))
+                if (cover.isNotEmpty()) break
+            }
+            var total = 0
+            for (key in EPISODE_KEYS) {
+                if (dict.has(key)) {
+                    total = ModuleJson.int(dict.opt(key))
+                    break
+                }
+            }
+            return DramaItem(
+                id = id,
+                source = source,
+                sourceId = sourceId,
+                title = title.ifEmpty { name.ifEmpty { "短剧" } },
+                desc = ModuleJson.str(dict.opt("desc"))
+                    .ifEmpty { ModuleJson.str(dict.opt("intro")) },
+                coverURL = cover,
+                totalEpisodes = total,
+            )
+        }
+    }
+}
+
+/**
+ * 一集：字段对应 Go Chapter / iOS ChapterItem。[raw] 保留原始 JSON，
+ * resolveMedia 时按 Go Task.chapter 的形状原样回传给模块。
+ */
+data class ChapterItem(
+    val id: String = "",
+    val title: String = "",
+    val episodeLabel: String = "",
+    val referer: String = "",
+    val mediaType: String = "",
+    val raw: JSONObject = JSONObject(),
+) {
+    companion object {
+        fun parse(dict: JSONObject, index: Int): ChapterItem {
+            val label = episodeString(dict.opt("currentEpisode"), index + 1)
+            return ChapterItem(
+                id = ModuleJson.str(dict.opt("id")),
+                title = ModuleJson.str(dict.opt("title")).ifEmpty { "第 $label 集" },
+                episodeLabel = label,
+                referer = ModuleJson.str(dict.opt("referer")),
+                mediaType = ModuleJson.str(dict.opt("mediaType")),
+                raw = dict,
+            )
+        }
+
+        /** 对应 Go Chapter.EpisodeString：字符串原样、数字取整、都没有用序号兜底。 */
+        fun episodeString(value: Any?, fallback: Int): String = when (value) {
+            is String -> value.trim().ifEmpty { fallback.toString() }
+            is Number -> if (value.toDouble() > 0) value.toInt().toString() else fallback.toString()
+            else -> fallback.toString()
+        }
+    }
+}
+
+data class DramaPage(
+    val items: List<DramaItem> = emptyList(),
+    val hasMore: Boolean = false,
+    val warning: String = "",
+) {
+    companion object {
+        fun parse(value: Any?, fallbackSource: String): DramaPage {
+            val dict = value as? JSONObject ?: return DramaPage()
+            val array = dict.optJSONArray("items") ?: JSONArray()
+            val items = ArrayList<DramaItem>()
+            for (i in 0 until minOf(array.length(), 1000)) {
+                val entry = array.optJSONObject(i) ?: continue
+                items.add(DramaItem.parse(entry, fallbackSource))
+            }
+            return DramaPage(
+                items = items,
+                hasMore = ModuleJson.bool(dict.opt("hasMore")),
+                warning = ModuleJson.str(dict.opt("warning")),
+            )
+        }
+    }
+}
+
+data class MediaCredentials(
+    val cookie: String = "",
+    val origin: String = "",
+    val referer: String = "",
+    val userAgent: String = "",
+) {
+    companion object {
+        fun parse(value: Any?): MediaCredentials? {
+            val dict = value as? JSONObject ?: return null
+            return MediaCredentials(
+                cookie = ModuleJson.str(dict.opt("cookie")),
+                origin = ModuleJson.str(dict.opt("origin")),
+                referer = ModuleJson.str(dict.opt("referer")),
+                userAgent = ModuleJson.str(dict.opt("userAgent")),
+            )
+        }
+    }
+}
+
+/**
+ * 播放计划里的一个画质变体：凭据在解析时就地展开成请求头
+ * （变体缺凭据时回落到外层凭据，同 Go/Dart/iOS）。
+ */
+data class MediaVariant(
+    val quality: Int = 0,
+    val url: String = "",
+    val playlistText: String = "",
+    val headers: Map<String, String> = emptyMap(),
+    val durationMs: Long = 0,
+    /**
+     * 计划自带的 CENC 解密密钥（hex）。红线：只在内存里流转——
+     * 绝不落盘、绝不进日志，日志只记「有/无」。
+     */
+    val decryptionKeyHex: String = "",
+) {
+    val isPlayable: Boolean get() = url.isNotEmpty() || playlistText.isNotEmpty()
+}
+
+/**
+ * resolveMedia 的结果 → 播放计划（对应 iOS MediaPlan）。
+ * 全部变体都保留：清晰度切换与备用线路直接用变体重开，不必再问模块。
+ */
+data class MediaPlan(
+    val url: String = "",
+    val headers: Map<String, String> = emptyMap(),
+    val quality: Int = 0,
+    val qualities: List<Int> = emptyList(),
+    /** 模块只回了内嵌播放列表文本、没有 URL 时非空。 */
+    val playlistText: String = "",
+    val durationMs: Long = 0,
+    /** 所选变体自带的 CENC 密钥（hex；红线同 MediaVariant）。 */
+    val decryptionKeyHex: String = "",
+    val variants: List<MediaVariant> = emptyList(),
+) {
+    val isPlayable: Boolean get() = url.isNotEmpty() || playlistText.isNotEmpty()
+
+    companion object {
+        /**
+         * 计划自带的 CENC 密钥 → hex：只接受能严格解出的 16 字节
+         * （32 位 hex 串、base64 串、字节数组）；其余一律当无密钥。
+         */
+        private fun cencKeyHex(value: Any?): String {
+            fun hex(bytes: ByteArray): String =
+                if (bytes.size == 16) bytes.joinToString("") { "%02x".format(it) } else ""
+            return when (value) {
+                is String -> {
+                    val trimmed = value.trim()
+                    if (trimmed.length == 32 && trimmed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                        val bytes = ByteArray(16)
+                        for (i in 0 until 16) {
+                            bytes[i] = trimmed.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+                        }
+                        hex(bytes)
+                    } else {
+                        try {
+                            hex(Base64.decode(trimmed, Base64.DEFAULT))
+                        } catch (e: Exception) {
+                            ""
+                        }
+                    }
+                }
+                is JSONArray -> {
+                    if (value.length() != 16) {
+                        ""
+                    } else {
+                        val bytes = ByteArray(16)
+                        var ok = true
+                        for (i in 0 until 16) {
+                            val n = value.opt(i) as? Number
+                            if (n == null) { ok = false; break }
+                            bytes[i] = n.toInt().toByte()
+                        }
+                        if (ok) hex(bytes) else ""
+                    }
+                }
+                else -> ""
+            }
+        }
+
+        /** 一个媒体字典（外层或某个变体）→ 变体：凭据展开成请求头。 */
+        private fun variantFrom(dict: JSONObject, fallback: JSONObject?): MediaVariant {
+            fun field(key: String): Any? {
+                val own = dict.opt(key)
+                if (own != null && own !== JSONObject.NULL) return own
+                return fallback?.opt(key)
+            }
+            var referer = ModuleJson.str(field("referer"))
+            val headers = LinkedHashMap<String, String>()
+            MediaCredentials.parse(field("credentials"))?.let { cred ->
+                if (cred.cookie.isNotEmpty()) headers["Cookie"] = cred.cookie
+                if (cred.userAgent.isNotEmpty()) headers["User-Agent"] = cred.userAgent
+                if (cred.origin.isNotEmpty()) headers["Origin"] = cred.origin
+                if (cred.referer.isNotEmpty()) referer = cred.referer
+            }
+            if (referer.isNotEmpty()) headers["Referer"] = referer
+            var keyHex = cencKeyHex(field("cencKey"))
+            if (keyHex.isEmpty()) keyHex = cencKeyHex(field("decryptionKey"))
+            return MediaVariant(
+                quality = ModuleJson.int(dict.opt("quality")),
+                url = ModuleJson.str(dict.opt("url")),
+                playlistText = ModuleJson.str(dict.opt("playlist")),
+                headers = headers,
+                durationMs = ModuleJson.long(dict.opt("durationMs")),
+                decryptionKeyHex = keyHex,
+            )
+        }
+
+        /** 画质数字提取：数字直接取；"1920x1080" 取高度；"1080P" 取前导数字；<100 视为无法识别。 */
+        private fun tierQuality(value: Any?): Int {
+            val number = when (value) {
+                is Number -> value.toInt()
+                is String -> {
+                    val lower = value.trim().lowercase()
+                    val x = lower.indexOfFirst { it == 'x' || it == '×' }
+                    if (x >= 0) {
+                        lower.substring(x + 1).takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+                    } else {
+                        lower.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+                    }
+                }
+                else -> 0
+            }
+            return if (number >= 100) number else 0
+        }
+
+        /**
+         * officialTiers 补档（iOS 2.3.0）：只并入「画质可识别且带可播地址、
+         * 且 variants 里还没有同画质」的条目，合并发生在选流之前。
+         */
+        private fun mergeOfficialTiers(
+            variants: MutableList<MediaVariant>,
+            media: JSONObject,
+        ) {
+            val raw: JSONArray = when (val v = media.opt("officialTiers")) {
+                is JSONArray -> v
+                is JSONObject -> v.optJSONArray("items")
+                    ?: v.optJSONArray("tiers")
+                    ?: v.optJSONArray("list")
+                    ?: return
+                is String -> JSONArray(v.split(",").map { it.trim() })
+                else -> return
+            }
+            val known = variants.map { it.quality }.toMutableSet()
+            for (i in 0 until minOf(raw.length(), 64)) {
+                val entry = raw.optJSONObject(i) ?: continue
+                var quality = 0
+                for (key in listOf("quality", "resolution", "qualityLabel", "label", "height", "definition")) {
+                    quality = tierQuality(entry.opt(key))
+                    if (quality > 0) break
+                }
+                if (quality <= 0 || quality in known) continue
+                // 地址/画质归一化到 variantFrom 认的键
+                val dict = JSONObject(entry.toString())
+                if (ModuleJson.str(dict.opt("url")).isEmpty()) {
+                    for (key in listOf("address", "src", "playUrl", "mediaUrl", "videoUrl")) {
+                        val addr = ModuleJson.str(dict.opt(key))
+                        if (addr.isNotEmpty()) { dict.put("url", addr); break }
+                    }
+                }
+                if (ModuleJson.str(dict.opt("playlist")).isEmpty()) {
+                    for (key in listOf("playlistText", "m3u8")) {
+                        val pl = ModuleJson.str(dict.opt(key))
+                        if (pl.isNotEmpty()) { dict.put("playlist", pl); break }
+                    }
+                }
+                dict.put("quality", quality)
+                if (ModuleJson.long(dict.opt("durationMs")) == 0L) {
+                    dict.put("durationMs", ModuleJson.long(media.opt("durationMs")))
+                }
+                val variant = variantFrom(dict, media)
+                if (!variant.isPlayable) continue
+                variants.add(variant)
+                known.add(quality)
+            }
+        }
+
+        fun parse(media: JSONObject): MediaPlan {
+            val rawVariants = media.optJSONArray("variants") ?: JSONArray()
+            val variants = ArrayList<MediaVariant>()
+            for (i in 0 until minOf(rawVariants.length(), 64)) {
+                val entry = rawVariants.optJSONObject(i) ?: continue
+                variants.add(variantFrom(entry, media))
+            }
+            mergeOfficialTiers(variants, media)
+            // 选画质最高且可播的变体（先带 URL，其次带播放列表文本）；都不可用回落外层
+            val chosen = variants.filter { it.url.isNotEmpty() }.maxByOrNull { it.quality }
+                ?: variants.filter { it.playlistText.isNotEmpty() }.maxByOrNull { it.quality }
+            val outer = variantFrom(media, null)
+            val effective = chosen ?: outer
+            return MediaPlan(
+                url = effective.url,
+                headers = effective.headers,
+                quality = effective.quality,
+                qualities = variants.map { it.quality }.sortedDescending(),
+                playlistText = effective.playlistText,
+                durationMs = effective.durationMs,
+                decryptionKeyHex = effective.decryptionKeyHex,
+                variants = variants.ifEmpty { listOf(outer) },
+            )
+        }
+    }
+}
+
+/** detail(sourceId) 的结果：{drama, chapters}。 */
+data class DramaDetail(
+    val drama: DramaItem,
+    val chapters: List<ChapterItem>,
+)

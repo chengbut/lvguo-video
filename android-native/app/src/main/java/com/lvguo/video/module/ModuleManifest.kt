@@ -1,0 +1,117 @@
+package com.lvguo.video.module
+
+import org.json.JSONObject
+
+/** 模块校验/运行错误，message 直接可展示给用户（对齐 iOS ModuleValidationError 文案）。 */
+class ModuleException(message: String) : Exception(message)
+
+/**
+ * 模块清单：与 iOS ModuleManifest.swift / Go 核心 ModuleManifest 同构。
+ * 模块包 = zip（manifest.json + main.js，位于包根目录或唯一一层文件夹内），
+ * 安装后落盘为 filesDir/modules/<id>/manifest.json + main.js（见 ModuleStore）。
+ */
+data class ModuleManifest(
+    val id: String = "",
+    val name: String = "",
+    val version: String = "",
+    val description: String = "",
+    val runtime: String = "",
+    val api: Int = 0,
+    val hosts: List<String> = emptyList(),
+    val capabilities: List<String> = emptyList(),
+    /** Go 侧为 *bool：缺失即校验失败，用可空保留这一语义。 */
+    val adult: Boolean? = null,
+    val group: String = "",
+    val entryName: String = "",
+    val mediaAuthPaths: List<String> = emptyList(),
+    /** 登录入口命令（可选）：非空表示模块声明登录入口，值是经 account 通道交给模块的命令名。
+     *  登录页与流程归模块自身，宿主只预留入口，不收集任何第三方账号凭据。 */
+    val loginEntry: String = "",
+    /** 历史同步命令（可选）：非空表示模块能经 account 通道返回观看历史。 */
+    val historySyncEntry: String = "",
+) {
+    val hasLoginEntry: Boolean get() = loginEntry.isNotEmpty()
+    val hasHistorySyncEntry: Boolean get() = historySyncEntry.isNotEmpty()
+
+    /** 与 Go allowsHost 对应：精确匹配或 `*.` 通配后缀。 */
+    fun allowsHost(host: String): Boolean {
+        val h = host.lowercase()
+        for (raw in hosts) {
+            val pattern = raw.trim().lowercase()
+            if (pattern.startsWith("*.")) {
+                if (h.endsWith(pattern.substring(1))) return true // 保留前导点
+            } else if (pattern.isNotEmpty() && pattern == h) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** 与 Go parseModule 的校验一一对应（错误文案沿用 Go/iOS 侧中文）。 */
+    fun validate() {
+        if (!ID_PATTERN.matches(id)) {
+            throw ModuleException("模块标识只能用小写字母、数字、下划线和连字符，最长 32 个字符")
+        }
+        if (name.isBlank()) throw ModuleException("模块缺少名称")
+        if (runtime != "js") throw ModuleException("不支持的模块运行时 $runtime")
+        if (api != API_VERSION) {
+            throw ModuleException("模块接口版本为 $api，当前应用支持 $API_VERSION")
+        }
+        if (adult == null) throw ModuleException("模块缺少 adult 声明")
+        // 未知能力不拦安装（iOS 修复轮 36）：宿主不认识的能力忽略即可
+        val hasMediaAuth = capabilities.contains("mediaAuth")
+        if (hasMediaAuth != mediaAuthPaths.isNotEmpty()) {
+            throw ModuleException("媒体鉴权能力与 mediaAuthPaths 须同时声明")
+        }
+        for (path in mediaAuthPaths) {
+            if (!path.startsWith("/")) {
+                throw ModuleException("mediaAuthPaths 的每一项须以 / 开头")
+            }
+        }
+    }
+
+    companion object {
+        const val API_VERSION = 1
+        const val MANIFEST_LIMIT = 64 shl 10
+
+        val KNOWN_CAPABILITIES: Set<String> = setOf(
+            "search", "account", "suggestions", "recommendations", "danmaku",
+            "devices", "rankings", "seasons", "cover", "metadata", "catalogState",
+            "mediaAuth", "login", "historySync", "history",
+        )
+
+        private val ID_PATTERN = Regex("^[a-z0-9][a-z0-9_-]{0,31}$")
+
+        fun parse(data: ByteArray): ModuleManifest {
+            if (data.size > MANIFEST_LIMIT) throw ModuleException("manifest.json 过大")
+            val dict = try {
+                JSONObject(String(data, Charsets.UTF_8))
+            } catch (e: Exception) {
+                throw ModuleException("manifest.json 无法解析")
+            }
+            return parse(dict)
+        }
+
+        fun parse(dict: JSONObject): ModuleManifest {
+            val manifest = ModuleManifest(
+                id = ModuleJson.str(dict.opt("id")),
+                name = ModuleJson.str(dict.opt("name")),
+                version = ModuleJson.str(dict.opt("version")),
+                description = ModuleJson.str(dict.opt("description")),
+                runtime = ModuleJson.str(dict.opt("runtime")),
+                api = ModuleJson.int(dict.opt("api")),
+                // 数组条数上限，防单字段塞满条目拖慢 allowsHost 逐条匹配
+                hosts = ModuleJson.stringArray(dict.opt("hosts")).take(256),
+                capabilities = ModuleJson.stringArray(dict.opt("capabilities")).take(64),
+                adult = if (dict.opt("adult") is Boolean) dict.optBoolean("adult") else null,
+                group = ModuleJson.str(dict.opt("group")),
+                entryName = ModuleJson.str(dict.opt("entryName")),
+                mediaAuthPaths = ModuleJson.stringArray(dict.opt("mediaAuthPaths")).take(256),
+                loginEntry = ModuleJson.str(dict.opt("loginEntry")),
+                historySyncEntry = ModuleJson.str(dict.opt("historySyncEntry")),
+            )
+            manifest.validate()
+            return manifest
+        }
+    }
+}
