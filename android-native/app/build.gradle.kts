@@ -7,7 +7,7 @@ plugins {
 }
 android {
     namespace = "com.lvguo.video"
-    compileSdk = 34
+    compileSdk = 35
     defaultConfig {
         applicationId = "com.lvguo.video"
         minSdk = 26
