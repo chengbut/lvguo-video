@@ -199,7 +199,7 @@ fun PlayerScreen(
                     this.player = player; useController = false
                     setResizeMode(resizeMode)
                 }
-            }, update = { it.setResizeMode(resizeMode) }, Modifier.fillMaxSize())
+            }, update = { it.setResizeMode(resizeMode) }, modifier = Modifier.fillMaxSize())
             if (buffering && errorText.isBlank()) CircularProgressIndicator(color = Color.White)
             if (errorText.isNotBlank()) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally,
@@ -310,7 +310,7 @@ fun PlayerScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 request.chapters.forEachIndexed { i, ch ->
-                    Box(Modifier.clip(RoundedCornerShape(8.dp))
+                    Box(Modifier.tvFocusHighlight(RoundedCornerShape(8.dp)).clip(RoundedCornerShape(8.dp))
                         .background(if (i == chapterIndex) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.surfaceVariant)
                         .clickable {

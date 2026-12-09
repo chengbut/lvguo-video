@@ -152,7 +152,7 @@ class ModuleEngine(
     }
 
     private fun invokeSync(function: String, arguments: JSONArray): Any? {
-        val cx = DeadlineContextFactory.enter()
+        val cx = DeadlineContextFactory.enterCx()
         try {
             cx.optimizationLevel = -1 // 解释模式：Android 不能生成 JVM 字节码
             cx.languageVersion = Context.VERSION_ES6
@@ -268,11 +268,11 @@ private class ModuleTimeoutError : Error("模块响应超时")
 private object DeadlineContextFactory : ContextFactory() {
     @Volatile var deadlineMs: Long = Long.MAX_VALUE
 
-    init {
+    override fun makeContext(): Context = super.makeContext().apply {
         instructionObserverThreshold = 10_000
     }
 
-    fun enter(): Context = enterContext()
+    fun enterCx(): Context = enterContext()
 
     override fun observeInstructionCount(cx: Context, instructionCount: Int) {
         if (System.currentTimeMillis() > deadlineMs) throw ModuleTimeoutError()
