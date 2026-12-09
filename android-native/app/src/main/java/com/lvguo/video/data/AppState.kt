@@ -285,7 +285,7 @@ class AppState(context: Context) {
         }
     }
 
-    fun setHomeMode(mode: HomeMode) {
+    fun updateHomeMode(mode: HomeMode) {
         homeMode = mode
         settingsStore.put("homeMode", if (mode == HomeMode.FEED) "feed" else "grid")
         publishModules()
@@ -805,7 +805,7 @@ class AppState(context: Context) {
     }
 
     fun cycleHomeMode() {
-        setHomeMode(if (homeMode == HomeMode.FEED) HomeMode.GRID else HomeMode.FEED)
+        updateHomeMode(if (homeMode == HomeMode.FEED) HomeMode.GRID else HomeMode.FEED)
     }
 
     /** 登录/历史同步归模块自身流程，宿主只预留入口（同 iOS 口径），暂未接登录页。 */

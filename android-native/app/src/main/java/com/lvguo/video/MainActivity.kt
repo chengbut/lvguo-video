@@ -261,7 +261,7 @@ fun LvguoApp(
                             },
                             onRefresh = { appState.refreshHome() },
                             onLoadMore = { appState.loadMoreHome() },
-                            onModeChange = { appState.setHomeMode(it) },
+                            onModeChange = { appState.updateHomeMode(it) },
                             onFeedPageChanged = { appState.onFeedPageChanged(it) },
                             onFeedRetry = { appState.retryFeed(it) },
                             onFeedProgress = { drama, pos, dur ->
