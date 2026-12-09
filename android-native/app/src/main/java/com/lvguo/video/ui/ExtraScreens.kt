@@ -100,7 +100,8 @@ fun DiagnosticsScreen(
             Modifier.fillMaxWidth().padding(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TextButton(onClick = onBack) { Text("‹ 返回") }
+            Box(Modifier.size(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp).clickable { onBack() }, contentAlignment = Alignment.Center) { LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface) }
+            Spacer(Modifier.width(10.dp))
             Text("诊断", fontSize = 19.sp, fontWeight = FontWeight.Bold)
         }
         GlassCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
@@ -152,7 +153,8 @@ fun FileSourcesScreen(
             Modifier.fillMaxWidth().padding(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TextButton(onClick = onBack) { Text("‹ 返回") }
+            Box(Modifier.size(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp).clickable { onBack() }, contentAlignment = Alignment.Center) { LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface) }
+            Spacer(Modifier.width(10.dp))
             Text("文件源", fontSize = 19.sp, fontWeight = FontWeight.Bold)
         }
         Row(
@@ -304,7 +306,7 @@ fun FileSourcesScreen(
                                             .onSurfaceVariant,
                                     )
                                 }
-                                Text("▶", fontSize = 16.sp)
+                                LvIconView(LvIcon.PLAY, size = 16.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             if (expandedGroup == group.title) {
                                 Spacer(Modifier.height(10.dp))

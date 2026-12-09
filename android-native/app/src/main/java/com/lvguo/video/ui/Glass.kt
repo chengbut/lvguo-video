@@ -107,6 +107,7 @@ fun GlassBox(
 fun GlassChip(
     text: String,
     selected: Boolean = false,
+    small: Boolean = false,
     onClick: () -> Unit = {},
 ) {
     val shape = RoundedCornerShape(50)
@@ -128,13 +129,13 @@ fun GlassChip(
     }
     Box(
         base.clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 7.dp),
+            .padding(horizontal = if (small) 12.dp else 14.dp, vertical = if (small) 6.dp else 7.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
-            fontSize = 13.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            fontSize = if (small) 13.sp else 15.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
         )
@@ -148,8 +149,10 @@ fun GlassCard(
     onClick: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
-    val shape = RoundedCornerShape(16.dp)
-    var m = modifier.glassSurface(shape, elevation = 3.dp)
+    // iOS 内容层卡片：primary 0.05 平底、圆角20、无玻璃（玻璃只留浮层）
+    val shape = RoundedCornerShape(20.dp)
+    var m = modifier.clip(shape)
+        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
     if (onClick != null) m = m.clickable { onClick() }
     Box(m) { content() }
 }

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -379,7 +380,8 @@ fun PlayerScreen(
                 Modifier.fillMaxWidth().padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = onBack) { Text("‹ 返回") }
+                Box(Modifier.size(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp).clickable { onBack() }, contentAlignment = Alignment.Center) { LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface) }
+                Spacer(Modifier.size(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         request.drama.title, fontWeight = FontWeight.Bold,
@@ -391,11 +393,12 @@ fun PlayerScreen(
                         maxLines = 1,
                     )
                 }
-                TextButton(onClick = onToggleFavorite) {
-                    Text(if (isFavorite) "★" else "☆")
+                Box(Modifier.size(36.dp).clickable { onToggleFavorite() }, contentAlignment = Alignment.Center) {
+                    LvIconView(if (isFavorite) LvIcon.STAR_FILL else LvIcon.STAR, size = 20.dp,
+                        tint = if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                TextButton(onClick = { onDownloadChapter(chapterIndex) }) {
-                    Text("下载")
+                Box(Modifier.size(36.dp).clickable { onDownloadChapter(chapterIndex) }, contentAlignment = Alignment.Center) {
+                    LvIconView(LvIcon.DOWNLOAD, size = 20.dp, tint = MaterialTheme.colorScheme.onSurface)
                 }
             }
         }
@@ -508,7 +511,7 @@ fun PlayerScreen(
                         .clickable { locked = false }
                         .padding(horizontal = 16.dp, vertical = 9.dp)
                 ) {
-                    Text("🔒 解锁", color = Color.White, fontSize = 13.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically) { LvIconView(LvIcon.LOCK, size = 15.dp, tint = Color.White); Spacer(Modifier.size(6.dp)); Text("解锁", color = Color.White, fontSize = 13.sp) }
                 }
             }
             if (errorText.isNotBlank()) {
@@ -597,7 +600,9 @@ fun PlayerScreen(
                     player.seekTo((player.currentPosition - 10_000).coerceAtLeast(0))
                 }) { Text("-10秒") }
                 Button(onClick = { if (playing) player.pause() else player.play() }) {
-                    Text(if (playing) "❚❚ 暂停" else "▶ 播放")
+                    LvIconView(if (playing) LvIcon.PAUSE else LvIcon.PLAY, size = 15.dp, tint = Color.White)
+                    Spacer(Modifier.size(6.dp))
+                    Text(if (playing) "暂停" else "播放", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 }
                 TextButton(onClick = {
                     player.seekTo(player.currentPosition + 10_000)
@@ -615,7 +620,7 @@ fun PlayerScreen(
         }
         // 倍速
         Text(
-            "倍速", fontWeight = FontWeight.Bold,
+            "倍速", fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(start = 16.dp, top = 12.dp),
         )
         FlowRow(

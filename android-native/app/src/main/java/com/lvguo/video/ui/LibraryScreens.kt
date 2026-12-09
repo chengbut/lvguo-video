@@ -1,5 +1,6 @@
 package com.lvguo.video.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -103,7 +104,7 @@ data class UiSettings(
 
 @Composable
 private fun PageHeader(title: String, action: String? = null, onAction: () -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
         if (action != null) TextButton(onClick = onAction) { Text(action) }
@@ -174,7 +175,7 @@ fun FavoritesScreen(
         if (sourceName.isNotBlank()) Text("当前源：$sourceName", fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 16.dp))
-        if (items.isEmpty()) { EmptyState("还没有收藏，详情页点 ☆ 收藏"); return@Column }
+        if (items.isEmpty()) { EmptyState("还没有收藏，详情页点星标收藏"); return@Column }
         LazyVerticalGrid(GridCells.Fixed(gridColumns()), Modifier.fillMaxSize(),
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -269,12 +270,13 @@ fun DownloadsScreen(
 @Composable
 private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
                       onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-        .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
-        .padding(horizontal = 14.dp, vertical = 8.dp),
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp)
+        .clip(RoundedCornerShape(12.dp))
+        .background(MaterialTheme.colorScheme.surface)
+        .padding(horizontal = 16.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(title)
+            Text(title, fontSize = 17.sp)
             if (desc.isNotBlank()) Text(desc, fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -284,22 +286,25 @@ private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
 
 @Composable
 private fun ValueRow(title: String, value: String, onClick: () -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-        .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp)
+        .clip(RoundedCornerShape(12.dp))
+        .background(MaterialTheme.colorScheme.surface)
         .clickable { onClick() }
-        .padding(horizontal = 14.dp, vertical = 12.dp),
+        .padding(horizontal = 16.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f))
-        Text(value, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
-        Text("  ›", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(title, Modifier.weight(1f), fontSize = 17.sp)
+        Text(value, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 17.sp)
+        Spacer(Modifier.width(4.dp))
+        LvIconView(LvIcon.CHEVRON_RIGHT, size = 14.dp,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
     }
 }
 
 @Composable
 private fun SectionTitle(text: String) {
-    Text(text, fontWeight = FontWeight.Medium, fontSize = 13.sp,
+    Text(text, fontWeight = FontWeight.Normal, fontSize = 13.sp,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(start = 16.dp, top = 18.dp, bottom = 4.dp))
+        modifier = Modifier.padding(start = 32.dp, top = 22.dp, bottom = 7.dp))
 }
 
 /**
@@ -458,7 +463,8 @@ fun ResourcesScreen(
     var installUrl by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = onBack) { Text("‹ 返回") }
+            Box(Modifier.size(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp).clickable { onBack() }, contentAlignment = Alignment.Center) { LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface) }
+            Spacer(Modifier.width(10.dp))
             Text("资源", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),

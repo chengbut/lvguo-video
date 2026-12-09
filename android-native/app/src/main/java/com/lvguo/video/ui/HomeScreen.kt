@@ -154,21 +154,19 @@ fun DramaCard(drama: UiDrama, progress: Float = 0f, blurCover: Boolean = false, 
             CoverImage(drama.coverUrl, drama.title,
                 Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(14.dp)),
                 blur = blurCover)
-            if (drama.totalEpisodes > 0) Text("共${drama.totalEpisodes}集",
-                color = Color.White, fontSize = 11.sp,
-                modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)
-                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
-                    .padding(horizontal = 5.dp, vertical = 2.dp))
             if (progress > 0f) Box(Modifier.align(Alignment.BottomStart)
                 .fillMaxWidth(progress.coerceIn(0f, 1f)).height(3.dp)
                 .background(MaterialTheme.colorScheme.primary))
         }
         Spacer(Modifier.height(6.dp))
-        Text(drama.title.ifBlank { "短剧" }, maxLines = 1, fontSize = 14.sp,
+        Text(drama.title.ifBlank { "短剧" }, maxLines = 2, minLines = 2,
+            fontSize = 13.sp, lineHeight = 16.sp,
             overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
-        val sub = listOf(drama.score, drama.year, drama.tags.firstOrNull() ?: "")
-            .filter { it.isNotBlank() }.joinToString(" · ")
-        if (sub.isNotBlank()) Text(sub, fontSize = 12.sp, maxLines = 1,
+        val sub = listOf(
+            if (drama.totalEpisodes > 0) "共 ${drama.totalEpisodes} 集" else "",
+            drama.score, drama.year,
+        ).filter { it.isNotBlank() }.joinToString(" · ")
+        if (sub.isNotBlank()) Text(sub, fontSize = 11.sp, maxLines = 1,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
@@ -178,19 +176,27 @@ fun EmptyState(text: String, actionLabel: String? = null, onAction: (() -> Unit)
     Column(Modifier.fillMaxSize().padding(32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center) {
-        Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        LvIconView(LvIcon.GRID, size = 44.dp,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
+        Spacer(Modifier.height(14.dp))
+        Text(text, fontSize = 15.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (actionLabel != null && onAction != null) {
             Spacer(Modifier.height(12.dp))
-            OutlinedButton(onClick = onAction) { Text(actionLabel) }
+            Box(Modifier.glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                .clickable { onAction() }
+                .padding(horizontal = 20.dp, vertical = 10.dp)) {
+                Text(actionLabel, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            }
         }
     }
 }
 
 @Composable
-fun GlassIconButton(glyph: String, onClick: () -> Unit) {
+fun GlassIconButton(icon: LvIcon, onClick: () -> Unit) {
     Box(Modifier.size(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp)
         .clickable { onClick() }, contentAlignment = Alignment.Center) {
-        Text(glyph, fontSize = 16.sp, color = MaterialTheme.colorScheme.onSurface)
+        LvIconView(icon, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface)
     }
 }
 
@@ -235,23 +241,23 @@ fun HomeScreen(
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             if (sourceName.isNotBlank()) {
-                Box(Modifier.glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                    .padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    Text(sourceName, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                Box(Modifier.height(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                    .padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
+                    Text(sourceName, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, color = MaterialTheme.colorScheme.onSurface)
                 }
             } else {
-                Text("绿果视频", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("绿果视频", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.weight(1f))
-            GlassIconButton(if (searching) "✕" else "⌕") { searching = !searching }
+            GlassIconButton(if (searching) LvIcon.CLOSE else LvIcon.SEARCH) { searching = !searching }
             Spacer(Modifier.size(8.dp))
-            GlassIconButton(if (mode == HomeMode.FEED) "▦" else "▶") {
+            GlassIconButton(if (mode == HomeMode.FEED) LvIcon.GRID else LvIcon.PLAY) {
                 mode = if (mode == HomeMode.FEED) HomeMode.GRID else HomeMode.FEED
                 onModeChange(mode)
             }
             Spacer(Modifier.size(8.dp))
-            GlassIconButton("↻") { onRefresh() }
+            GlassIconButton(LvIcon.REFRESH) { onRefresh() }
         }
         if (searching) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)
@@ -277,7 +283,7 @@ fun HomeScreen(
             else LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 items(searchResults, key = { it.id }) { DramaCard(it, blurCover = blurCovers) { onOpenDrama(it) } }
             }
             return@Column
@@ -330,12 +336,18 @@ fun HomeScreen(
             else -> LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 items(items, key = { it.id }) { DramaCard(it, blurCover = blurCovers) { onOpenDrama(it) } }
                 if (hasMore) item(span = { GridItemSpan(columns) }) {
                     Box(Modifier.fillMaxWidth().padding(8.dp), Alignment.Center) {
                         if (loading) CircularProgressIndicator()
-                        else OutlinedButton(onClick = onLoadMore) { Text("加载更多") }
+                        else Box(Modifier.fillMaxWidth()
+                            .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                            .clickable { onLoadMore() }
+                            .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center) {
+                            Text("加载更多", fontSize = 15.sp)
+                        }
                     }
                 }
             }
@@ -443,12 +455,11 @@ private fun FeedPage(
                 },
             )
             if (userPaused) {
-                Text(
-                    "❚❚", color = Color.White, fontSize = 44.sp,
-                    modifier = Modifier.align(Alignment.Center)
-                        .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(50))
-                        .padding(horizontal = 26.dp, vertical = 14.dp),
-                )
+                Box(Modifier.align(Alignment.Center).size(72.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(50)),
+                    contentAlignment = Alignment.Center) {
+                    LvIconView(LvIcon.PAUSE, size = 34.dp, tint = Color.White)
+                }
             }
         } else {
             CoverImage(drama.coverUrl, drama.title, Modifier.fillMaxSize())
@@ -493,7 +504,9 @@ private fun FeedPage(
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(onClick = { onPlayFeed(drama, positionMs.longValue) }) {
-                    Text("▶ 播放")
+                    LvIconView(LvIcon.PLAY, size = 14.dp, tint = Color.White)
+                    Spacer(Modifier.size(6.dp))
+                    Text("播放", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 }
                 OutlinedButton(onClick = { onOpenDrama(drama) }) {
                     Text(

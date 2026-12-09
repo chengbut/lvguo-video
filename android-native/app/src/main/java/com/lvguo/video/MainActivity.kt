@@ -66,9 +66,12 @@ import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.delay
 import java.io.File
 
-enum class Tab(val label: String, val glyph: String) {
-    HOME("首页", "⌂"), HISTORY("历史", "◷"), FAVORITES("收藏", "★"),
-    DOWNLOADS("下载", "↓"), MINE("我的", "☺"),
+enum class Tab(val label: String, val icon: com.lvguo.video.ui.LvIcon) {
+    HOME("首页", com.lvguo.video.ui.LvIcon.HOUSE),
+    HISTORY("历史", com.lvguo.video.ui.LvIcon.HISTORY),
+    FAVORITES("收藏", com.lvguo.video.ui.LvIcon.STAR_FILL),
+    DOWNLOADS("下载", com.lvguo.video.ui.LvIcon.DOWNLOAD),
+    MINE("我的", com.lvguo.video.ui.LvIcon.PERSON),
 }
 
 class MainActivity : ComponentActivity() {
@@ -255,7 +258,17 @@ fun LvguoApp(
         }
     }
 
-    MaterialTheme(colorScheme = scheme) {
+    MaterialTheme(colorScheme = scheme, typography = androidx.compose.material3.Typography(
+        bodyLarge = androidx.compose.ui.text.TextStyle(fontSize = 17.sp, lineHeight = 22.sp),
+        bodyMedium = androidx.compose.ui.text.TextStyle(fontSize = 15.sp, lineHeight = 20.sp),
+        bodySmall = androidx.compose.ui.text.TextStyle(fontSize = 13.sp, lineHeight = 18.sp),
+        titleLarge = androidx.compose.ui.text.TextStyle(fontSize = 22.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold),
+        titleMedium = androidx.compose.ui.text.TextStyle(fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold),
+        titleSmall = androidx.compose.ui.text.TextStyle(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold),
+        labelLarge = androidx.compose.ui.text.TextStyle(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium),
+        labelMedium = androidx.compose.ui.text.TextStyle(fontSize = 12.sp, lineHeight = 16.sp),
+        labelSmall = androidx.compose.ui.text.TextStyle(fontSize = 11.sp, lineHeight = 13.sp),
+    )) {
       CompositionLocalProvider(LocalIsTv provides isTv) {
         fun openDrama(d: UiDrama) {
             detailDrama = d
@@ -302,7 +315,7 @@ fun LvguoApp(
                     NavigationRailItem(selected = tab == t, onClick = {
                         tab = t; detailDrama = null; showResources = false
                         showFileSources = false; showDiagnostics = false
-                    }, icon = { Text(t.glyph) }, label = { Text(t.label) })
+                    }, icon = { com.lvguo.video.ui.LvIconView(t.icon, size = 22.dp) }, label = { Text(t.label) })
                 }
             }
             Box(Modifier.weight(1f).fillMaxSize().hazeSource(hazeState)) {
@@ -557,20 +570,17 @@ fun LvguoApp(
                                       showFileSources = false
                                       showDiagnostics = false
                                   }
-                                  .padding(horizontal = 18.dp, vertical = 7.dp),
+                                  .padding(horizontal = 16.dp, vertical = 6.dp),
                               horizontalAlignment = Alignment.CenterHorizontally,
                               verticalArrangement = Arrangement.Center,
                           ) {
-                              Text(
-                                  t.glyph, fontSize = 17.sp,
-                                  color = if (selected) {
-                                      scheme.onSurface
-                                  } else {
-                                      scheme.onSurfaceVariant
-                                  },
+                              com.lvguo.video.ui.LvIconView(
+                                  t.icon, size = 23.dp,
+                                  tint = if (selected) scheme.primary
+                                      else scheme.onSurfaceVariant,
                               )
                               Text(
-                                  t.label, fontSize = 11.sp,
+                                  t.label, fontSize = 10.sp,
                                   fontWeight = if (selected) {
                                       FontWeight.Bold
                                   } else {
