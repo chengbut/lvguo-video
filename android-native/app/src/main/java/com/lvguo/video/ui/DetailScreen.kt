@@ -1,7 +1,8 @@
 package com.lvguo.video.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,7 +42,7 @@ import androidx.compose.ui.unit.sp
  * 详情页：封面/简介/评分标签、收藏、继续播放、选季+选集、整剧下载。
  * 对齐 iOS DramaDetailView；章节数据由回调层（module resolveChapters）注入。
  */
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun DetailScreen(
     drama: UiDrama,
@@ -95,9 +96,8 @@ fun DetailScreen(
                             drama.tags.forEach { tag ->
                                 Text(tag, fontSize = 11.sp,
                                     modifier = Modifier
-                                        .background(MaterialTheme.colorScheme.surfaceVariant,
-                                            RoundedCornerShape(20.dp))
-                                        .padding(horizontal = 8.dp, vertical = 3.dp))
+                                        .glassSurface(RoundedCornerShape(20.dp), elevation = 2.dp)
+                                        .padding(horizontal = 10.dp, vertical = 4.dp))
                             }
                         }
                     }
@@ -169,11 +169,20 @@ fun DetailScreen(
                     visible.forEach { (index, chapter) ->
                         val isLast = index == lastChapterIndex
                         Box(Modifier
-                            .tvFocusHighlight(RoundedCornerShape(8.dp))
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (isLast) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.surfaceVariant)
-                            .clickable { onPlay(index) }
+                            .tvFocusHighlight(RoundedCornerShape(12.dp))
+                            .then(
+                                if (isLast) {
+                                    Modifier.clip(RoundedCornerShape(12.dp))
+                                        .background(MaterialTheme.colorScheme.primary)
+                                } else {
+                                    Modifier.glassSurface(
+                                        RoundedCornerShape(12.dp), elevation = 2.dp)
+                                }
+                            )
+                            .combinedClickable(
+                                onClick = { onPlay(index) },
+                                onLongClick = { onDownloadChapter(index) },
+                            )
                             .padding(horizontal = 12.dp, vertical = 9.dp)) {
                             Text(chapter.episodeLabel.ifBlank { "${index + 1}" },
                                 color = if (isLast) MaterialTheme.colorScheme.onPrimary
@@ -184,14 +193,14 @@ fun DetailScreen(
                 }
             }
             if (chapters.isNotEmpty()) {
-                Text("长按集数可单集下载（点下方按钮下载当前续播集）",
+                Text("长按集数可单集下载",
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp))
                 TextButton(onClick = {
                     onDownloadChapter(if (lastChapterIndex in chapters.indices) lastChapterIndex else 0)
                 }, Modifier.padding(horizontal = 8.dp)) { Text("下载这一集") }
             }
-            Spacer(Modifier.height(32.dp))
+            Spacer(Modifier.height(96.dp))
         }
     }
 }

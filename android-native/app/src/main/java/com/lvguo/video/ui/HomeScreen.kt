@@ -48,6 +48,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -94,6 +96,9 @@ data class UiChapter(
 data class UiVariant(
     val id: String = "", val label: String = "", val url: String = "",
     val headers: Map<String, String> = emptyMap(), val isDefault: Boolean = false,
+    /** CENC 解密密钥 hex（只在内存流转，不落盘不进日志；空 = 无加密）。 */
+    val decryptionKeyHex: String = "",
+    val quality: Int = 0,
 )
 
 data class PlayRequest(
@@ -102,13 +107,15 @@ data class PlayRequest(
     val startPositionMs: Long = 0L,
     /** variants 属于哪一集（-1 = 尚无变体）；切集后旧变体不许串播。 */
     val variantsChapterIndex: Int = -1,
+    /** 本地/文件源播放：每集一个直达变体，切集不走模块 resolve。 */
+    val chapterVariants: List<UiVariant> = emptyList(),
 )
 
 enum class HomeMode { FEED, GRID }
 
 /** 无 Coil 依赖的封面加载；失败/无图显示标题首字占位，横竖封面撑满裁切。 */
 @Composable
-fun CoverImage(url: String, title: String, modifier: Modifier = Modifier) {
+fun CoverImage(url: String, title: String, modifier: Modifier = Modifier, blur: Boolean = false) {
     var bitmap by remember(url) { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(url) {
         if (url.isBlank()) return@LaunchedEffect
@@ -122,7 +129,18 @@ fun CoverImage(url: String, title: String, modifier: Modifier = Modifier) {
     }
     Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant), Alignment.Center) {
         val bmp = bitmap
-        if (bmp != null) Image(bmp.asImageBitmap(), title, Modifier.fillMaxSize(),
+        if (bmp != null) Image(bmp.asImageBitmap(), title,
+            Modifier.fillMaxSize().then(
+                if (blur && android.os.Build.VERSION.SDK_INT >= 31) {
+                    Modifier.graphicsLayer {
+                        renderEffect = android.graphics.RenderEffect
+                            .createBlurEffect(24f, 24f, android.graphics.Shader.TileMode.CLAMP)
+                            .asComposeRenderEffect()
+                    }
+                } else {
+                    Modifier
+                }
+            ),
             contentScale = ContentScale.Crop)
         else Text(title.take(2).ifBlank { "绿果" }, fontSize = 22.sp,
             fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -130,12 +148,12 @@ fun CoverImage(url: String, title: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun DramaCard(drama: UiDrama, progress: Float = 0f, onClick: () -> Unit) {
-    Card(Modifier.tvFocusHighlight().clickable { onClick() }) {
+fun DramaCard(drama: UiDrama, progress: Float = 0f, blurCover: Boolean = false, onClick: () -> Unit) {
+    GlassCard(Modifier.tvFocusHighlight(), onClick = onClick) {
         Column {
             Box {
                 CoverImage(drama.coverUrl, drama.title,
-                    Modifier.fillMaxWidth().aspectRatio(3f / 4f))
+                    Modifier.fillMaxWidth().aspectRatio(3f / 4f), blur = blurCover)
                 if (drama.totalEpisodes > 0) Text("共${drama.totalEpisodes}集",
                     color = Color.White, fontSize = 11.sp,
                     modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)
@@ -200,6 +218,7 @@ fun HomeScreen(
     onFeedPageChanged: (Int) -> Unit = {},
     onFeedRetry: (UiDrama) -> Unit = {},
     onFeedProgress: (UiDrama, Long, Long) -> Unit = { _, _, _ -> },
+    blurCovers: Boolean = false,
 ) {
     var mode by remember(initialMode) { mutableStateOf(initialMode) }
     var searching by remember { mutableStateOf(false) }
@@ -210,8 +229,14 @@ fun HomeScreen(
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("绿果视频", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                if (sourceName.isNotBlank()) Text(sourceName, fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (sourceName.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Box(Modifier.glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                        .padding(horizontal = 10.dp, vertical = 3.dp)) {
+                        Text(sourceName, fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurface)
+                    }
+                }
             }
             TextButton(onClick = { searching = !searching }) {
                 Text(if (searching) "取消" else "搜索")
@@ -223,7 +248,9 @@ fun HomeScreen(
             TextButton(onClick = onRefresh) { Text("刷新") }
         }
         if (searching) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                .glassSurface(RoundedCornerShape(24.dp), elevation = 3.dp)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(query, { query = it }, Modifier.weight(1f),
                     placeholder = { Text("搜剧名") }, singleLine = true)
@@ -236,17 +263,16 @@ fun HomeScreen(
                 LazyRow(Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(searchHistory) { h ->
-                        FilterChip(selected = false,
-                            onClick = { query = h; onSearch(h) }, label = { Text(h) })
+                        GlassChip(h) { query = h; onSearch(h) }
                     }
                 }
             }
             if (searchResults.isEmpty()) EmptyState(if (loading) "搜索中…" else "输入剧名搜索当前源")
             else LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(12.dp),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(searchResults, key = { it.id }) { DramaCard(it) { onOpenDrama(it) } }
+                items(searchResults, key = { it.id }) { DramaCard(it, blurCover = blurCovers) { onOpenDrama(it) } }
             }
             return@Column
         }
@@ -254,8 +280,9 @@ fun HomeScreen(
             LazyRow(Modifier.padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(categories, key = { it.id }) { c ->
-                    FilterChip(selected = c.id == selectedCategoryId,
-                        onClick = { onCategory(c) }, label = { Text(c.name) })
+                    GlassChip(c.name, selected = c.id == selectedCategoryId) {
+                        onCategory(c)
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
@@ -295,10 +322,10 @@ fun HomeScreen(
                 }
             }
             else -> LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(12.dp),
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(items, key = { it.id }) { DramaCard(it) { onOpenDrama(it) } }
+                items(items, key = { it.id }) { DramaCard(it, blurCover = blurCovers) { onOpenDrama(it) } }
                 if (hasMore) item(span = { GridItemSpan(columns) }) {
                     Box(Modifier.fillMaxWidth().padding(8.dp), Alignment.Center) {
                         if (loading) CircularProgressIndicator()
@@ -444,7 +471,10 @@ private fun FeedPage(
         }
         Column(
             Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.45f)).padding(16.dp)
+                .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 84.dp)
+                .glassSurface(RoundedCornerShape(22.dp))
+                .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(22.dp))
+                .padding(16.dp)
         ) {
             Text(
                 drama.title, color = Color.White, fontSize = 19.sp,

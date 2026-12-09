@@ -63,6 +63,7 @@ data class UiDownloadItem(
     val state: DownloadState = DownloadState.QUEUED,
     val sizeText: String = "",
     val localPath: String = "",
+    val chapterIndex: Int = 0,
 )
 
 data class UiModuleItem(
@@ -75,6 +76,8 @@ data class UiModuleItem(
     val homeModeText: String = "",       // 首页展示：推荐流/网格/片库网格/文件列表
     val hasLogin: Boolean = false,
     val loginStateText: String = "",     // 未登录/已登录/检测中…
+    val accountName: String = "",
+    val accountAvatarUrl: String = "",
     val isFileSource: Boolean = false,
 )
 
@@ -92,6 +95,9 @@ data class UiSettings(
     val proxyEnabled: Boolean = false,
     val proxyAddress: String = "",
     val downloadWifiOnly: Boolean = true,
+    val pureBlack: Boolean = false,
+    val themeColor: String = "orange",   // orange/green/blue/purple/pink
+    val blurCovers: Boolean = false,
     val storageText: String = "",
     val versionText: String = "",
 )
@@ -125,10 +131,10 @@ fun HistoryScreen(
             }
         }
         if (items.isEmpty()) { EmptyState("还没有观看记录，去首页挑一部吧"); return@Column }
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(items, key = { it.drama.id + it.chapterIndex }) { item ->
-                Card(Modifier.tvFocusHighlight().clickable { onOpen(item) }) {
+                GlassCard(Modifier.fillMaxWidth().tvFocusHighlight(), onClick = { onOpen(item) }) {
                     Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         CoverImage(item.drama.coverUrl, item.drama.title,
                             Modifier.size(width = 54.dp, height = 72.dp).clip(RoundedCornerShape(6.dp)))
@@ -171,7 +177,7 @@ fun FavoritesScreen(
             modifier = Modifier.padding(horizontal = 16.dp))
         if (items.isEmpty()) { EmptyState("还没有收藏，详情页点 ☆ 收藏"); return@Column }
         LazyVerticalGrid(GridCells.Fixed(gridColumns()), Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(12.dp),
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(items, key = { it.id }) { drama ->
@@ -197,10 +203,10 @@ fun DownloadsScreen(
         PageHeader("下载", if (items.any { it.state == DownloadState.DONE }) "清已完成" else null,
             onClearDone)
         if (items.isEmpty()) { EmptyState("没有下载任务，详情页或播放页点下载"); return@Column }
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(items, key = { it.id }) { item ->
-                Card(Modifier.tvFocusHighlight().clickable(enabled = item.state == DownloadState.DONE) { onPlay(item) }) {
+                GlassCard(Modifier.fillMaxWidth().tvFocusHighlight(), onClick = if (item.state == DownloadState.DONE) ({ onPlay(item) }) else null) {
                     Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         CoverImage(item.drama.coverUrl, item.drama.title,
                             Modifier.size(width = 54.dp, height = 72.dp).clip(RoundedCornerShape(6.dp)))
@@ -248,7 +254,9 @@ fun DownloadsScreen(
 @Composable
 private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
                       onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+        .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
+        .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title)
@@ -261,8 +269,10 @@ private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
 
 @Composable
 private fun ValueRow(title: String, value: String, onClick: () -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().clickable { onClick() }
-        .padding(horizontal = 16.dp, vertical = 13.dp),
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+        .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
+        .clickable { onClick() }
+        .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f))
         Text(value, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
@@ -287,6 +297,7 @@ fun MineScreen(
     accountName: String = "",
     onSettingsChange: (UiSettings) -> Unit = {},
     onOpenResources: () -> Unit = {},
+    onOpenFileSources: () -> Unit = {},
     onModuleLogin: (UiModuleItem) -> Unit = {},
     onSyncHistory: (UiModuleItem) -> Unit = {},
     onDiagnostics: () -> Unit = {},
@@ -304,8 +315,13 @@ fun MineScreen(
             loginModules.forEach { m ->
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
+                    if (m.accountAvatarUrl.isNotBlank()) {
+                        CoverImage(m.accountAvatarUrl, m.accountName.ifBlank { m.name },
+                            Modifier.size(40.dp).clip(androidx.compose.foundation.shape.CircleShape))
+                        Spacer(Modifier.width(10.dp))
+                    }
                     Column(Modifier.weight(1f)) {
-                        Text(m.name)
+                        Text(m.accountName.ifBlank { m.name })
                         Text(m.loginStateText.ifBlank { "未登录" }, fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -316,6 +332,7 @@ fun MineScreen(
         }
         SectionTitle("资源")
         ValueRow("资源模块管理", "${modules.size} 个") { onOpenResources() }
+        ValueRow("文件源 / 片库", "本地 · WebDAV") { onOpenFileSources() }
         modules.firstOrNull { it.isCurrent }?.let {
             ValueRow("当前源", it.name) { onOpenResources() }
         }
@@ -361,6 +378,20 @@ fun MineScreen(
             onSettingsChange(settings.copy(
                 appearance = opts[(opts.indexOf(settings.appearance) + 1).mod(opts.size)]))
         }
+        SwitchRow("纯黑背景", "深色下背景纯黑", settings.pureBlack) {
+            onSettingsChange(settings.copy(pureBlack = it))
+        }
+        ValueRow("主题色", when (settings.themeColor) {
+            "green" -> "绿"; "blue" -> "蓝"; "purple" -> "紫"; "pink" -> "粉"
+            else -> "橙"
+        }) {
+            val opts = listOf("orange", "green", "blue", "purple", "pink")
+            onSettingsChange(settings.copy(
+                themeColor = opts[(opts.indexOf(settings.themeColor) + 1).mod(opts.size)]))
+        }
+        SwitchRow("模糊封面", "封面毛玻璃模糊", settings.blurCovers) {
+            onSettingsChange(settings.copy(blurCovers = it))
+        }
         SectionTitle("下载与存储")
         SwitchRow("仅 Wi-Fi 下载", "", settings.downloadWifiOnly) {
             onSettingsChange(settings.copy(downloadWifiOnly = it))
@@ -390,7 +421,7 @@ fun MineScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(96.dp))
     }
 }
 
@@ -406,6 +437,7 @@ fun ResourcesScreen(
     onInstallFromFile: () -> Unit = {},
     onRemove: (UiModuleItem) -> Unit = {},
     onModuleLogin: (UiModuleItem) -> Unit = {},
+    onOpenFileSources: () -> Unit = {},
 ) {
     var installUrl by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize()) {
@@ -423,11 +455,14 @@ fun ResourcesScreen(
             }) { Text("安装") }
             TextButton(onClick = onInstallFromFile) { Text("选文件") }
         }
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+            GlassChip("文件源 / 片库（本地 · WebDAV）") { onOpenFileSources() }
+        }
         if (modules.isEmpty()) { EmptyState("还没有资源模块，粘贴模块包 URL 安装"); return@Column }
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp),
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(modules, key = { it.id }) { m ->
-                Card {
+                GlassCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {

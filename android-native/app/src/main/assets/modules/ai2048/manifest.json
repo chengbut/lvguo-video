@@ -1,0 +1,28 @@
+{
+  "id": "ai2048",
+  "name": "2048AI短剧",
+  "version": "1.0.11",
+  "description": "2048AI短剧。v1.0.11 适配绿果宿主：播放计划补 credentials/durationMs 对齐 MediaPlan 解析，修 resolveMedia 把宿主 0 基 index 当集号串集，章节补 referer，详情空标题守卫；能力只声明实际实现的 search/cover。",
+  "runtime": "js",
+  "api": 1,
+  "adult": true,
+  "hosts": [
+    "2048ai.vip",
+    "*.2048ai.vip",
+    "mdaiapi.2346dv1m.work",
+    "*.2346dv1m.work",
+    "madou.ymkizv84.work",
+    "img.ymkizv84.work",
+    "acfan.ymkizv84.work",
+    "cdn.ymkizv84.work",
+    "*.ymkizv84.work",
+    "gwbe.jw5cqzrc.work",
+    "*.jw5cqzrc.work",
+    "h5.w0f50nmh.work",
+    "*.w0f50nmh.work"
+  ],
+  "capabilities": [
+    "search",
+    "cover"
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "id": "taiav",
+  "name": "Taiav",
+  "version": "1.1.4",
+  "description": "成人影片合集 · 热门榜单 · 分类标签（v1.1.4：适配绿果App宿主，返回字段对齐宿主模型 totalEpisode/章节referer/mediaType、resolveMedia补quality与单条同址variants、hosts补同族通配、能力声明与导出一致；播放行为同1.1.3）",
+  "runtime": "js",
+  "api": 1,
+  "adult": true,
+  "hosts": [
+    "taiav.com",
+    "www.taiav.com",
+    "img.louloufans.net",
+    "louloufans.net",
+    "www.louloufans.net",
+    "v16cdn.snmovie.com",
+    "snmovie.com",
+    "*.taiav.com",
+    "*.louloufans.net",
+    "*.snmovie.com"
+  ],
+  "capabilities": [
+    "search",
+    "suggestions",
+    "rankings",
+    "cover",
+    "metadata",
+    "catalogState"
+  ],
+  "aliases": [
+    "taiav.com",
+    "www.taiav.com",
+    "louloufans.net",
+    "www.louloufans.net"
+  ],
+  "baseUrl": "https://louloufans.net",
+  "continuousFeed": false,
+  "rankings": [
+    {
+      "id": "taiav-week",
+      "name": "一周热门",
+      "description": "Taiav 一周热门榜；每日更新。"
+    },
+    {
+      "id": "taiav-month",
+      "name": "月度热门",
+      "description": "Taiav 月度热门榜；每日更新。"
+    },
+    {
+      "id": "taiav-year",
+      "name": "年度热门",
+      "description": "Taiav 年度热门榜；每日更新。"
+    }
+  ]
+}

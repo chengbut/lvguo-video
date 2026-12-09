@@ -10,6 +10,7 @@ import com.lvguo.video.module.ChapterItem
 import com.lvguo.video.module.DramaItem
 import com.lvguo.video.module.ModuleEngine
 import com.lvguo.video.module.ModuleException
+import com.lvguo.video.module.ModuleJson
 import com.lvguo.video.module.ModuleStore
 import com.lvguo.video.ui.HomeMode
 import com.lvguo.video.ui.PlayRequest
@@ -31,11 +32,23 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/** 模块登录页请求（宿主只开 WebView，不读 cookie/令牌）。 */
+data class LoginRequest(val moduleId: String, val moduleName: String, val url: String)
+
+/** 模块账号展示资料（status 查询结果，只进界面不落盘）。 */
+data class AccountProfile(
+    val loggedIn: Boolean = false,
+    val name: String = "",
+    val avatarUrl: String = "",
+)
 
 /**
  * 数据层：接 ModuleStore / HistoryStore / SettingsStore，把模块 Models
@@ -49,6 +62,9 @@ class AppState(context: Context) {
     private val moduleStore = ModuleStore(appContext)
     private val historyStore = HistoryStore(appContext)
     private val settingsStore = SettingsStore(appContext)
+    private val downloadStore = DownloadStore(appContext)
+    private val fileSourceStore = FileSourceStore(appContext)
+    private val accountProfiles = HashMap<String, AccountProfile>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     // MARK: - 界面状态（主线程读写）
@@ -105,6 +121,20 @@ class AppState(context: Context) {
     /** 一次性提示（安装结果/错误/未接入功能），MainActivity 展示后 clearMessage。 */
     var message by mutableStateOf<String?>(null)
         private set
+    var loginRequest by mutableStateOf<LoginRequest?>(null)
+        private set
+    var fileSources by mutableStateOf<List<FileSource>>(emptyList())
+        private set
+    var fileGroups by mutableStateOf<List<ScrapeGroup>>(emptyList())
+        private set
+    var fileSourceTitle by mutableStateOf("")
+        private set
+    var fileLoading by mutableStateOf(false)
+        private set
+    var diagnosticsText by mutableStateOf("")
+        private set
+    var backupFilePath by mutableStateOf("")
+        private set
 
     val currentSourceName: String
         get() = modules.firstOrNull { it.isCurrent }?.name ?: ""
@@ -139,13 +169,24 @@ class AppState(context: Context) {
         }
         searchHistory = readSearchHistory()
         publishHistory()
+        downloadStore.wifiOnly = settings.downloadWifiOnly
+        downloadStore.onChange = { items ->
+            scope.launch { downloads = items }
+        }
+        downloads = downloadStore.items()
+        fileSources = fileSourceStore.sources
         scope.launch {
             withContext(Dispatchers.IO) {
+                installBuiltinModules()
                 moduleStore.reload()
                 ensureCurrentModule()
             }
             publishModules()
+            downloadStore.pump()
             refreshHome()
+            refreshAccountStatuses()
+            val storage = withContext(Dispatchers.IO) { storageSummary() }
+            settings = settings.copy(storageText = storage)
         }
     }
 
@@ -171,7 +212,20 @@ class AppState(context: Context) {
                     ""
                 },
                 hasLogin = m.manifest?.hasLoginEntry == true ||
-                    m.manifest?.hasHistorySyncEntry == true,
+                    m.manifest?.hasHistorySyncEntry == true ||
+                    m.manifest?.capabilities?.any {
+                        it == "history" || it == "login" || it == "account"
+                    } == true,
+                loginStateText = accountProfiles[m.id]?.let { profile ->
+                    when {
+                        profile.loggedIn && profile.name.isNotEmpty() ->
+                            "已登录（${profile.name}）"
+                        profile.loggedIn -> "已登录"
+                        else -> "未登录"
+                    }
+                } ?: "",
+                accountName = accountProfiles[m.id]?.name ?: "",
+                accountAvatarUrl = accountProfiles[m.id]?.avatarUrl ?: "",
             )
         }
     }
@@ -438,6 +492,8 @@ class AppState(context: Context) {
                 url = variant.url,
                 headers = variant.headers,
                 isDefault = isDefault,
+                decryptionKeyHex = variant.decryptionKeyHex,
+                quality = variant.quality,
             )
         }.let { list ->
             if (list.any { it.isDefault }) list
@@ -659,6 +715,11 @@ class AppState(context: Context) {
         settingsStore.put("proxyEnabled", next.proxyEnabled)
         settingsStore.put("proxyAddress", next.proxyAddress)
         settingsStore.put("downloadWifiOnly", next.downloadWifiOnly)
+        settingsStore.pureBlack = next.pureBlack
+        settingsStore.themeColorName = next.themeColor
+        settingsStore.blurAllCovers = next.blurCovers
+        downloadStore.wifiOnly = next.downloadWifiOnly
+        if (!next.downloadWifiOnly) downloadStore.pump()
     }
 
     private fun readSettings(): UiSettings = UiSettings(
@@ -679,6 +740,9 @@ class AppState(context: Context) {
         proxyEnabled = settingsStore.getBoolean("proxyEnabled"),
         proxyAddress = settingsStore.getString("proxyAddress", ""),
         downloadWifiOnly = settingsStore.getBoolean("downloadWifiOnly", true),
+        pureBlack = settingsStore.pureBlack,
+        themeColor = settingsStore.themeColorName,
+        blurCovers = settingsStore.blurAllCovers,
         versionText = APP_VERSION,
     )
 
@@ -808,10 +872,722 @@ class AppState(context: Context) {
         updateHomeMode(if (homeMode == HomeMode.FEED) HomeMode.GRID else HomeMode.FEED)
     }
 
-    /** 登录/历史同步归模块自身流程，宿主只预留入口（同 iOS 口径），暂未接登录页。 */
-    fun moduleAccountAction(module: UiModuleItem?) {
-        message = "「${module?.name ?: "模块"}」登录/同步需模块登录页，安卓版暂未接入"
+    // MARK: - 内置模块（ai2048 / taiav，首次启动自动安装）
+
+    /** 后台线程调用：assets 内置包只在首次启动装一次，已装不重复、删了不复活。 */
+    private fun installBuiltinModules() {
+        if (settingsStore.getBoolean("builtinModulesInstalled")) return
+        val installedIds = moduleStore.modules.map { it.id }.toSet()
+        for (moduleId in listOf("ai2048", "taiav")) {
+            if (moduleId in installedIds) continue
+            try {
+                // 内置模块以文本资产存放，内存打包成 zip 再走统一安装
+                val out = java.io.ByteArrayOutputStream()
+                java.util.zip.ZipOutputStream(out).use { zip ->
+                    for (name in listOf("manifest.json", "main.js")) {
+                        zip.putNextEntry(java.util.zip.ZipEntry(name))
+                        appContext.assets.open("modules/$moduleId/$name")
+                            .use { it.copyTo(zip) }
+                        zip.closeEntry()
+                    }
+                }
+                moduleStore.installPackage(out.toByteArray())
+            } catch (e: Exception) {
+                // 内置包损坏不阻断启动
+            }
+        }
+        settingsStore.put("builtinModulesInstalled", true)
     }
+
+    // MARK: - 下载
+
+    fun downloadChapter(drama: UiDrama, chapterIndex: Int) {
+        message = "正在取下载地址…"
+        scope.launch {
+            try {
+                val variants = resolveVariants(drama, chapterIndex)
+                val variant = variants.firstOrNull { it.isDefault }
+                    ?: variants.firstOrNull()
+                    ?: throw ModuleException("模块未返回可下载地址")
+                if (variant.decryptionKeyHex.isNotEmpty()) {
+                    message = "该集为加密流（CENC），无法离线下载"
+                    return@launch
+                }
+                val chapterTitle = chaptersRaw[drama.id]
+                    ?.getOrNull(chapterIndex)?.title
+                    ?: "第 ${chapterIndex + 1} 集"
+                message = downloadStore.enqueue(
+                    DownloadRecord(
+                        id = "${drama.id}#$chapterIndex",
+                        dramaId = drama.id,
+                        source = drama.source,
+                        sourceId = sourceIdOf(drama),
+                        title = drama.title,
+                        coverUrl = drama.coverUrl,
+                        totalEpisodes = drama.totalEpisodes,
+                        chapterIndex = chapterIndex,
+                        chapterTitle = chapterTitle,
+                        url = variant.url,
+                        headers = variant.headers,
+                    )
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "下载失败：${e.message ?: "未知错误"}"
+            }
+        }
+    }
+
+    fun downloadAll(drama: UiDrama) {
+        message = "正在准备下载全集…"
+        scope.launch {
+            try {
+                val total = withContext(Dispatchers.IO) {
+                    (chaptersRaw[drama.id] ?: fetchDetail(drama).second).size
+                }
+                if (total == 0) {
+                    message = "暂无剧集可下载"
+                    return@launch
+                }
+                var queued = 0
+                var skipped = 0
+                for (index in 0 until total) {
+                    try {
+                        val variants = resolveVariants(drama, index)
+                        val variant = variants.firstOrNull { it.isDefault }
+                            ?: variants.firstOrNull() ?: continue
+                        if (variant.decryptionKeyHex.isNotEmpty()) {
+                            skipped++
+                            continue
+                        }
+                        downloadStore.enqueue(
+                            DownloadRecord(
+                                id = "${drama.id}#$index",
+                                dramaId = drama.id,
+                                source = drama.source,
+                                sourceId = sourceIdOf(drama),
+                                title = drama.title,
+                                coverUrl = drama.coverUrl,
+                                totalEpisodes = drama.totalEpisodes,
+                                chapterIndex = index,
+                                chapterTitle = chaptersRaw[drama.id]
+                                    ?.getOrNull(index)?.title
+                                    ?: "第 ${index + 1} 集",
+                                url = variant.url,
+                                headers = variant.headers,
+                            )
+                        )
+                        queued++
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        skipped++
+                    }
+                }
+                message = "已加入下载 $queued 集" +
+                    if (skipped > 0) "，跳过 $skipped 集（取流失败/加密）" else ""
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "下载全集失败：${e.message ?: "未知错误"}"
+            }
+        }
+    }
+
+    fun pauseResumeDownload(item: UiDownloadItem) =
+        downloadStore.pauseResume(item.id)
+
+    fun retryDownload(item: UiDownloadItem) = downloadStore.retry(item.id)
+
+    fun deleteDownload(item: UiDownloadItem) = downloadStore.delete(item.id)
+
+    fun clearDoneDownloads() {
+        downloadStore.clearDone()
+        message = "已清除已完成下载"
+    }
+
+    /** 已下载集的本地播放请求（file:// 直达，不走模块）。 */
+    fun localPlayRequest(item: UiDownloadItem): PlayRequest? {
+        if (item.localPath.isEmpty() || !File(item.localPath).isFile) {
+            message = "下载文件不存在，可能已被清理"
+            return null
+        }
+        val variant = UiVariant(
+            id = "local", label = "本地", url = "file://${item.localPath}",
+            isDefault = true,
+        )
+        return PlayRequest(
+            drama = item.drama,
+            chapters = listOf(
+                UiChapter(
+                    id = item.id, title = item.chapterTitle,
+                    episodeLabel = (item.chapterIndex + 1).toString(),
+                )
+            ),
+            chapterIndex = 0,
+            variants = listOf(variant),
+            variantsChapterIndex = 0,
+            chapterVariants = listOf(variant),
+        )
+    }
+
+    // MARK: - 登录 / 同步历史（模块 account / accountEntry 通道）
+
+    /**
+     * 登录入口：manifest.loginEntry 命令经 account 通道交给模块，
+     * 返回 {url} 开 WebView 登录页（宿主不读 cookie/令牌）；
+     * 无 loginEntry 时退化为同步历史。
+     */
+    fun moduleAccountAction(module: UiModuleItem?) {
+        val target = module ?: modules.firstOrNull { it.hasLogin } ?: run {
+            message = "没有带登录入口的模块"
+            return
+        }
+        val manifest = moduleStore.modules
+            .firstOrNull { it.id == target.id }?.manifest
+        if (manifest == null || !manifest.hasLoginEntry) {
+            syncHistory(target)
+            return
+        }
+        message = "正在打开「${target.name}」登录…"
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val engine = moduleStore.engineFor(target.id)
+                        ?: throw ModuleException("模块不可用")
+                    val raw = try {
+                        engine.account(manifest.loginEntry, null)
+                    } catch (e: Exception) {
+                        engine.accountEntry(manifest.loginEntry)
+                    }
+                    unwrapAccountEnvelope(raw)
+                }
+                val dict = result as? JSONObject
+                val url = ModuleJson.str(dict?.opt("url"))
+                val text = ModuleJson.str(dict?.opt("message"))
+                when {
+                    url.startsWith("http://") || url.startsWith("https://") -> {
+                        message = null
+                        loginRequest = LoginRequest(target.id, target.name, url)
+                    }
+                    text.isNotEmpty() -> message = text
+                    else -> {
+                        message = "已唤起「${target.name}」登录流程"
+                        refreshAccountStatus(target.id)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "登录入口失败：${e.message ?: "未知错误"}"
+            }
+        }
+    }
+
+    /** 登录页关闭：模块自取会话（pullSession），再查状态并同步历史。 */
+    fun onLoginClosed() {
+        val request = loginRequest ?: return
+        loginRequest = null
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                val engine = moduleStore.engineFor(request.moduleId)
+                if (engine != null) {
+                    runCatching { engine.account("pullSession", null) }
+                        .recoverCatching { engine.accountEntry("pullSession") }
+                }
+            }
+            refreshAccountStatus(request.moduleId)
+            modules.firstOrNull { it.id == request.moduleId }
+                ?.let { syncHistory(it) }
+        }
+    }
+
+    fun refreshAccountStatuses() {
+        modules.filter { it.hasLogin }.forEach { refreshAccountStatus(it.id) }
+    }
+
+    private fun refreshAccountStatus(moduleId: String) {
+        scope.launch {
+            val profile = withContext(Dispatchers.IO) {
+                runCatching {
+                    val engine = moduleStore.engineFor(moduleId)
+                        ?: return@runCatching null
+                    val raw = engine.accountEntry("status")
+                    val data = unwrapAccountEnvelope(raw) as? JSONObject
+                        ?: return@runCatching null
+                    val avatar = listOf(
+                        "avatar", "avatarUrl", "avatar_url", "headImg", "headimgurl",
+                    ).firstNotNullOfOrNull { key ->
+                        ModuleJson.str(data.opt(key)).ifEmpty { null }
+                    } ?: ""
+                    AccountProfile(
+                        loggedIn = ModuleJson.bool(data.opt("loggedIn")),
+                        name = ModuleJson.str(data.opt("name")),
+                        avatarUrl = avatar,
+                    )
+                }.getOrNull()
+            }
+            if (profile != null) {
+                accountProfiles[moduleId] = profile
+                publishModules()
+            }
+        }
+    }
+
+    /** 同步历史：historySyncEntry 命令优先，否则 accountEntry("history")。 */
+    fun syncHistory(module: UiModuleItem) {
+        message = "正在同步「${module.name}」历史…"
+        scope.launch {
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    val engine = moduleStore.engineFor(module.id)
+                        ?: throw ModuleException("模块不可用")
+                    val manifest = engine.manifest
+                    val raw = when {
+                        manifest.hasHistorySyncEntry ->
+                            engine.account(manifest.historySyncEntry, null)
+                        manifest.capabilities.contains("history") ->
+                            engine.accountEntry("history")
+                        else -> throw ModuleException("该模块未声明历史同步")
+                    }
+                    mergeSyncedHistory(unwrapAccountEnvelope(raw), module.id)
+                }
+                publishHistory()
+                message = if (count > 0) {
+                    "已同步 $count 条观看历史"
+                } else {
+                    "没有可同步的观看历史（可能未登录）"
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "同步历史失败：${e.message ?: "未知错误"}"
+            }
+        }
+    }
+
+    /** {ok, data, error} 信封解包（同 iOS unwrapAccountEnvelope）。 */
+    private fun unwrapAccountEnvelope(raw: Any?): Any? {
+        val dict = raw as? JSONObject ?: return raw
+        if (!dict.has("ok") && !dict.has("data")) return raw
+        if (dict.has("ok") && !ModuleJson.bool(dict.opt("ok"))) {
+            return JSONObject().put(
+                "message",
+                ModuleJson.str(dict.opt("error")).ifEmpty { "模块账号入口返回失败" },
+            )
+        }
+        val data = dict.opt("data")
+        return if (data == null || data === JSONObject.NULL) dict else data
+    }
+
+    /** 模块历史数组 -> 本地历史合并（字段宽容读取，同 iOS ModuleHistorySync）。 */
+    private fun mergeSyncedHistory(payload: Any?, moduleId: String): Int {
+        val rows: JSONArray = when (payload) {
+            is JSONArray -> payload
+            is JSONObject -> payload.optJSONArray("items")
+                ?: payload.optJSONArray("history")
+                ?: return 0
+            else -> return 0
+        }
+        var merged = 0
+        for (i in 0 until rows.length()) {
+            val dict = rows.optJSONObject(i) ?: continue
+            val title = ModuleJson.str(dict.opt("title"))
+            if (title.isEmpty()) continue
+            var sourceId = ModuleJson.str(dict.opt("sourceId"))
+            if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("id"))
+            if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("dramaId"))
+            sourceId = sourceId.removePrefix("$moduleId:")
+            if (sourceId.isEmpty()) sourceId = "title:$title"
+            val dramaId = "$moduleId:$sourceId"
+            val label = ModuleJson.str(dict.opt("episodeLabel"))
+            val number = ModuleJson.int(dict.opt("episodeIndex"))
+            val episodeIndex: Int
+            val episodeLabel: String
+            if (label.isNotEmpty()) {
+                episodeLabel = label
+                episodeIndex = maxOf((label.toIntOrNull() ?: number) - 1, 0)
+            } else if (number > 0) {
+                episodeLabel = number.toString()
+                episodeIndex = number - 1
+            } else {
+                episodeLabel = ""
+                episodeIndex = 0
+            }
+            val updatedAt = syncedTimeMillis(dict)
+            val existing = historyStore.entryFor(dramaId)
+            // 本地更新的进度不被旧同步覆盖
+            if (existing != null && updatedAt > 0 &&
+                existing.updatedAt > updatedAt
+            ) {
+                continue
+            }
+            val favoriteValue = when {
+                dict.has("favorite") && dict.opt("favorite") !== JSONObject.NULL ->
+                    ModuleJson.bool(dict.opt("favorite"))
+                dict.has("isFavorite") &&
+                    dict.opt("isFavorite") !== JSONObject.NULL ->
+                    ModuleJson.bool(dict.opt("isFavorite"))
+                else -> existing?.favorite ?: false
+            }
+            historyStore.record(
+                HistoryEntry(
+                    dramaId = dramaId,
+                    source = moduleId,
+                    sourceId = sourceId,
+                    title = title,
+                    coverURL = ModuleJson.str(dict.opt("coverURL"))
+                        .ifEmpty { ModuleJson.str(dict.opt("cover")) },
+                    totalEpisodes = ModuleJson.int(dict.opt("totalEpisodes")),
+                    episodeIndex = episodeIndex,
+                    episodeLabel = episodeLabel,
+                    position = doubleOf(
+                        dict.opt("positionSeconds") ?: dict.opt("position")
+                    ),
+                    duration = doubleOf(
+                        dict.opt("durationSeconds") ?: dict.opt("duration")
+                    ),
+                    updatedAt = if (updatedAt > 0) {
+                        updatedAt
+                    } else {
+                        System.currentTimeMillis()
+                    },
+                    favorite = favoriteValue,
+                )
+            )
+            // record 保留旧收藏标记；模块明确给了收藏状态时以模块为准
+            if (dict.has("favorite") || dict.has("isFavorite")) {
+                historyStore.setFavorite(dramaId, favoriteValue)
+            }
+            merged++
+        }
+        return merged
+    }
+
+    private fun doubleOf(value: Any?): Double = when (value) {
+        is Number -> value.toDouble()
+        is String -> value.toDoubleOrNull() ?: 0.0
+        else -> 0.0
+    }
+
+    private fun syncedTimeMillis(dict: JSONObject): Long {
+        HistoryEntry.parseIso(dict.opt("updatedAt"))?.let { return it }
+        val timestamp = doubleOf(dict.opt("timestamp"))
+        if (timestamp > 0) {
+            return if (timestamp > 4_000_000_000.0) {
+                timestamp.toLong()
+            } else {
+                (timestamp * 1000).toLong()
+            }
+        }
+        return 0L
+    }
+
+    // MARK: - 备份 / 恢复 / 诊断
+
+    /** 备份到应用外部文件目录 backup/，路径经 backupFilePath 供分享。 */
+    fun exportBackup() {
+        scope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    val dir = File(
+                        appContext.getExternalFilesDir(null)
+                            ?: appContext.filesDir,
+                        "backup",
+                    ).apply { mkdirs() }
+                    val stamp = SimpleDateFormat(
+                        "yyyyMMdd-HHmmss", Locale.getDefault(),
+                    ).format(Date())
+                    val target = File(dir, "lvguo-backup-$stamp.json")
+                    val historyArray = JSONArray()
+                    historyStore.entries.forEach {
+                        historyArray.put(it.toJSON())
+                    }
+                    val moduleArray = JSONArray()
+                    moduleStore.modules.forEach { m ->
+                        moduleArray.put(
+                            JSONObject()
+                                .put("id", m.id)
+                                .put("name", m.name)
+                                .put("version", m.manifest?.version ?: "")
+                                .put("isCurrent", m.id == moduleStore.currentSourceId)
+                        )
+                    }
+                    val root = JSONObject()
+                        .put("app", "lvguo-video")
+                        .put("version", APP_VERSION)
+                        .put("exportedAt", System.currentTimeMillis())
+                        .put("settings", settingsStore.exportJson())
+                        .put("history", historyArray)
+                        .put("modules", moduleArray)
+                    target.writeText(root.toString(2))
+                    target
+                }
+                backupFilePath = file.absolutePath
+                message = "备份已导出：${file.absolutePath}"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "备份失败：${e.message ?: "未知错误"}"
+            }
+        }
+    }
+
+    /** 从备份目录最新一份恢复（设置 + 历史/收藏）。 */
+    fun restoreLatestBackup() {
+        scope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    val dir = File(
+                        appContext.getExternalFilesDir(null)
+                            ?: appContext.filesDir,
+                        "backup",
+                    )
+                    dir.listFiles { f -> f.name.endsWith(".json") }
+                        ?.maxByOrNull { it.lastModified() }
+                        ?: throw ModuleException("备份目录里没有备份文件")
+                }
+                restoreFromText(withContext(Dispatchers.IO) { file.readText() })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "恢复失败：${e.message ?: "未知错误"}"
+            }
+        }
+    }
+
+    fun hasBackup(): Boolean {
+        val dir = File(
+            appContext.getExternalFilesDir(null) ?: appContext.filesDir, "backup",
+        )
+        return dir.listFiles { f -> f.name.endsWith(".json") }
+            ?.isNotEmpty() == true
+    }
+
+    fun restoreFromUri(uri: Uri) {
+        scope.launch {
+            try {
+                val text = withContext(Dispatchers.IO) {
+                    appContext.contentResolver.openInputStream(uri)
+                        ?.use { it.readBytes().toString(Charsets.UTF_8) }
+                        ?: throw ModuleException("无法读取所选文件")
+                }
+                restoreFromText(text)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "恢复失败：${e.message ?: "未知错误"}"
+            }
+        }
+    }
+
+    private fun restoreFromText(text: String) {
+        val root = JSONObject(text)
+        root.optJSONObject("settings")?.let { settingsStore.importJson(it) }
+        val historyArray = root.optJSONArray("history")
+        var count = 0
+        if (historyArray != null) {
+            val entries = ArrayList<HistoryEntry>()
+            for (i in 0 until historyArray.length()) {
+                historyArray.optJSONObject(i)
+                    ?.let { HistoryEntry.fromJSON(it) }
+                    ?.let { entries.add(it) }
+            }
+            historyStore.replaceAll(entries)
+            count = entries.size
+        }
+        settings = readSettings()
+        downloadStore.wifiOnly = settings.downloadWifiOnly
+        publishHistory()
+        message = "已恢复备份（历史/收藏 $count 条，设置已还原）"
+    }
+
+    fun refreshDiagnostics() {
+        scope.launch {
+            diagnosticsText = withContext(Dispatchers.IO) { buildDiagnostics() }
+        }
+    }
+
+    private fun buildDiagnostics(): String {
+        val lines = ArrayList<String>()
+        lines.add("绿果视频 $APP_VERSION（Android）")
+        lines.add("当前源：${currentSourceName.ifEmpty { "无" }}")
+        lines.add("已安装模块 ${moduleStore.modules.size} 个：")
+        moduleStore.modules.forEach { m ->
+            lines.add(
+                "· ${m.name} ${m.manifest?.version ?: ""}" +
+                    (if (m.id == moduleStore.currentSourceId) "（当前源）" else "") +
+                    (if (m.loadError.isNotEmpty()) " 加载错误：${m.loadError}" else "")
+            )
+        }
+        lines.add("文件源 ${fileSourceStore.sources.size} 个")
+        lines.add("下载任务 ${downloads.size} 个（已完成 " +
+            "${downloads.count { it.state.name == "DONE" }}）")
+        lines.add("历史 ${historyStore.entries.size} 条，收藏 " +
+            "${historyStore.favorites.size} 条")
+        lines.add("存储占用：${storageSummary()}")
+        lines.add("缓存占用：${formatBytes(dirSize(appContext.cacheDir))}")
+        lines.add("下载目录：${downloadStore.downloadDir.absolutePath}")
+        lines.add(
+            "备份目录：" + File(
+                appContext.getExternalFilesDir(null) ?: appContext.filesDir,
+                "backup",
+            ).absolutePath
+        )
+        return lines.joinToString("\n")
+    }
+
+    fun clearCache() {
+        scope.launch {
+            val freed = withContext(Dispatchers.IO) {
+                var total = 0L
+                listOfNotNull(appContext.cacheDir, appContext.externalCacheDir)
+                    .forEach { dir ->
+                        total += dirSize(dir)
+                        dir.listFiles()?.forEach { it.deleteRecursively() }
+                    }
+                total
+            }
+            message = "已清理缓存 ${formatBytes(freed)}"
+            refreshDiagnostics()
+            settings = settings.copy(
+                storageText = withContext(Dispatchers.IO) { storageSummary() }
+            )
+        }
+    }
+
+    private fun dirSize(dir: File?): Long {
+        if (dir == null || !dir.exists()) return 0L
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }
+
+    private fun storageSummary(): String {
+        val internal = dirSize(appContext.filesDir)
+        val external = dirSize(appContext.getExternalFilesDir(null))
+        val cache = dirSize(appContext.cacheDir)
+        return "内部 ${formatBytes(internal)} · 外部 ${formatBytes(external)}" +
+            " · 缓存 ${formatBytes(cache)}"
+    }
+
+    // MARK: - 文件源 / 刮削片库
+
+    fun addLocalTreeSource(uri: Uri, name: String) {
+        val source = FileSource(
+            id = "local-${System.currentTimeMillis()}",
+            kind = "localTree",
+            name = name.ifEmpty { "本地目录" },
+            root = uri.toString(),
+        )
+        fileSourceStore.add(source)
+        fileSources = fileSourceStore.sources
+        message = "已添加本地目录「${source.name}」"
+        openFileSource(source)
+    }
+
+    fun addLocalFilesSource(files: List<Pair<String, String>>) {
+        if (files.isEmpty()) return
+        val array = JSONArray()
+        files.forEach { (uri, name) ->
+            array.put(JSONObject().put("uri", uri).put("name", name))
+        }
+        val source = FileSource(
+            id = "files-${System.currentTimeMillis()}",
+            kind = "localFiles",
+            name = "本地文件（${files.size} 个）",
+            filesJson = array.toString(),
+        )
+        fileSourceStore.add(source)
+        fileSources = fileSourceStore.sources
+        message = "已添加 ${files.size} 个本地文件"
+        openFileSource(source)
+    }
+
+    fun addWebDavSource(name: String, url: String, username: String, password: String) {
+        val source = FileSource(
+            id = "webdav-${System.currentTimeMillis()}",
+            kind = "webdav",
+            name = name.ifEmpty { "WebDAV" },
+            root = url.trim(),
+            username = username.trim(),
+            password = password,
+        )
+        fileSourceStore.add(source)
+        fileSources = fileSourceStore.sources
+        message = "已添加 WebDAV「${source.name}」"
+        openFileSource(source)
+    }
+
+    fun removeFileSource(source: FileSource) {
+        fileSourceStore.remove(source.id)
+        fileSources = fileSourceStore.sources
+        if (fileSourceTitle == source.name) {
+            fileGroups = emptyList()
+            fileSourceTitle = ""
+        }
+        message = "已删除文件源「${source.name}」"
+    }
+
+    /** 打开文件源：列条目并按文件名刮削分组片库。 */
+    fun openFileSource(source: FileSource) {
+        fileSourceTitle = source.name
+        fileLoading = true
+        fileGroups = emptyList()
+        scope.launch {
+            try {
+                val groups = withContext(Dispatchers.IO) {
+                    FileSourceStore.scrape(fileSourceStore.listEntries(source))
+                }
+                fileGroups = groups
+                if (groups.isEmpty()) message = "「${source.name}」里没有找到视频文件"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "打开文件源失败：${e.message ?: "未知错误"}"
+            } finally {
+                fileLoading = false
+            }
+        }
+    }
+
+    /** 文件源片库播放请求（每集直达变体，切集不走模块）。 */
+    fun filePlayRequest(group: ScrapeGroup, index: Int): PlayRequest {
+        val variants = group.episodes.mapIndexed { i, entry ->
+            UiVariant(
+                id = "file#$i",
+                label = "本地",
+                url = entry.uriOrUrl,
+                headers = entry.headers,
+                isDefault = i == index,
+            )
+        }
+        val chapters = group.episodes.mapIndexed { i, entry ->
+            val episode = FileSourceStore.scrapeTitle(entry.name).second
+            UiChapter(
+                id = "file#$i",
+                title = entry.name,
+                episodeLabel = if (episode > 0) {
+                    episode.toString()
+                } else {
+                    (i + 1).toString()
+                },
+            )
+        }
+        return PlayRequest(
+            drama = UiDrama(
+                id = "file:${group.title}",
+                source = "file",
+                title = group.title,
+                totalEpisodes = group.episodes.size,
+            ),
+            chapters = chapters,
+            chapterIndex = index,
+            variants = listOf(variants[index]),
+            variantsChapterIndex = index,
+            chapterVariants = variants,
+        )
+    }
+
 
     private fun clearHomeCaches() {
         homeGeneration++

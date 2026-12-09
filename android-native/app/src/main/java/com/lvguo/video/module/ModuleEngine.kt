@@ -132,6 +132,10 @@ class ModuleEngine(
     fun account(command: String, payload: Any?): Any? =
         call("account", JSONArray().put(command).put(payload ?: JSONObject.NULL))
 
+    /** accountEntry(action, payload)：单入口账号通道（status/history/pullSession）。 */
+    fun accountEntry(action: String, payload: JSONObject = JSONObject()): Any? =
+        call("accountEntry", JSONArray().put(action).put(payload))
+
     fun close() {
         executor.shutdownNow()
     }

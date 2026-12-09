@@ -164,6 +164,13 @@ class HistoryStore(context: Context) {
         save()
     }
 
+    /** 恢复备份：整表替换。 */
+    @Synchronized
+    fun replaceAll(next: List<HistoryEntry>) {
+        entries = capped(next.map { it.normalized() })
+        save()
+    }
+
     @Synchronized
     fun remove(dramaId: String) {
         entries = entries.filter { it.dramaId != dramaId }
@@ -291,6 +298,19 @@ class SettingsStore(context: Context) {
     var quality: Int
         get() = getInt("quality", 0)
         set(value) = put("quality", value)
+
+    /** 备份导出：整包设置 JSON 副本。 */
+    @Synchronized
+    fun exportJson(): JSONObject = JSONObject(dict.toString())
+
+    /** 恢复备份：整包替换设置。 */
+    @Synchronized
+    fun importJson(next: JSONObject) {
+        val keys = dict.keys().asSequence().toList()
+        keys.forEach { dict.remove(it) }
+        next.keys().forEach { key -> dict.put(key, next.opt(key)) }
+        save()
+    }
 
     private fun load(): JSONObject {
         val text = prefs.getString(KEY_SETTINGS, null) ?: return JSONObject()

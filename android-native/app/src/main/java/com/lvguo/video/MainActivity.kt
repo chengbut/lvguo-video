@@ -2,22 +2,26 @@ package com.lvguo.video
 
 import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -32,22 +36,33 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import com.lvguo.video.data.AppState
 import com.lvguo.video.ui.DetailScreen
+import com.lvguo.video.ui.DiagnosticsScreen
 import com.lvguo.video.ui.DownloadsScreen
 import com.lvguo.video.ui.FavoritesScreen
+import com.lvguo.video.ui.FileSourcesScreen
+import com.lvguo.video.ui.GlassBottomBar
 import com.lvguo.video.ui.HistoryScreen
 import com.lvguo.video.ui.HomeScreen
 import com.lvguo.video.ui.LocalIsTv
+import com.lvguo.video.ui.LoginWebViewScreen
 import com.lvguo.video.ui.MineScreen
+import com.lvguo.video.ui.PipController
 import com.lvguo.video.ui.PlayRequest
 import com.lvguo.video.ui.PlayerScreen
 import com.lvguo.video.ui.ResourcesScreen
-import com.lvguo.video.ui.rememberIsTv
 import com.lvguo.video.ui.UiDrama
+import com.lvguo.video.ui.rememberIsTv
 import kotlinx.coroutines.delay
+import java.io.File
 
 enum class Tab(val label: String, val glyph: String) {
     HOME("首页", "⌂"), HISTORY("历史", "◷"), FAVORITES("收藏", "★"),
@@ -62,6 +77,57 @@ class MainActivity : ComponentActivity() {
             if (uri != null) appState.installFromUri(uri)
         }
 
+    private val restoreFileLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) appState.restoreFromUri(uri)
+        }
+
+    private val localTreeLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            if (uri != null) {
+                runCatching {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+                val name = Uri.decode(uri.lastPathSegment ?: "")
+                    .substringAfterLast(':').substringAfterLast('/')
+                    .ifEmpty { "本地目录" }
+                appState.addLocalTreeSource(uri, name)
+            }
+        }
+
+    private val localFilesLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.OpenMultipleDocuments()
+        ) { uris ->
+            if (uris.isNotEmpty()) {
+                val files = uris.map { uri ->
+                    runCatching {
+                        contentResolver.takePersistableUriPermission(
+                            uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                        )
+                    }
+                    uri.toString() to displayName(uri)
+                }
+                appState.addLocalFilesSource(files)
+            }
+        }
+
+    private fun displayName(uri: Uri): String {
+        contentResolver.query(
+            uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                cursor.getString(0)?.let { return it }
+            }
+        }
+        return Uri.decode(uri.lastPathSegment ?: "视频")
+            .substringAfterLast('/')
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         appState.load()
@@ -69,9 +135,23 @@ class MainActivity : ComponentActivity() {
             LvguoApp(
                 appState = appState,
                 onInstallFromFile = { installFileLauncher.launch(arrayOf("*/*")) },
+                onRestoreFromFile = {
+                    restoreFileLauncher.launch(arrayOf("application/json", "*/*"))
+                },
+                onAddLocalTree = { localTreeLauncher.launch(null) },
+                onAddLocalFiles = {
+                    localFilesLauncher.launch(arrayOf("video/*", "*/*"))
+                },
                 onShare = { drama -> shareDrama(drama) },
+                onShareFile = { path -> shareFile(path) },
             )
         }
+    }
+
+    /** 退后台：播放页登记了自动小窗动作时进 PiP。 */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        PipController.enterPip?.invoke()
     }
 
     override fun onDestroy() {
@@ -87,19 +167,48 @@ class MainActivity : ComponentActivity() {
         }
         startActivity(Intent.createChooser(intent, "分享"))
     }
+
+    private fun shareFile(path: String) {
+        val file = File(path)
+        if (!file.isFile) return
+        val uri = FileProvider.getUriForFile(
+            this, "com.lvguo.video.fileprovider", file,
+        )
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/json"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(intent, "分享备份"))
+    }
+}
+
+/** 主题种子色（设置 themeColor 生效点）。 */
+private fun seedColor(name: String): Color = when (name) {
+    "green" -> Color(0xFF2E9E5B)
+    "blue" -> Color(0xFF2F6FDE)
+    "purple" -> Color(0xFF7B4FD0)
+    "pink" -> Color(0xFFD94F8A)
+    else -> Color(0xFFF07D1A)
 }
 
 @Composable
 fun LvguoApp(
     appState: AppState,
     onInstallFromFile: () -> Unit = {},
+    onRestoreFromFile: () -> Unit = {},
+    onAddLocalTree: () -> Unit = {},
+    onAddLocalFiles: () -> Unit = {},
     onShare: (UiDrama) -> Unit = {},
+    onShareFile: (String) -> Unit = {},
 ) {
-    // 导航状态留 UI 层；数据全部来自 AppState（模块/历史/收藏/设置真实状态）
     var tab by remember { mutableStateOf(Tab.HOME) }
     var detailDrama by remember { mutableStateOf<UiDrama?>(null) }
     var playRequest by remember { mutableStateOf<PlayRequest?>(null) }
     var showResources by remember { mutableStateOf(false) }
+    var showFileSources by remember { mutableStateOf(false) }
+    var showDiagnostics by remember { mutableStateOf(false) }
+    var lastSharedBackup by remember { mutableStateOf("") }
 
     val isTv = rememberIsTv()
     val settings = appState.settings
@@ -108,7 +217,24 @@ fun LvguoApp(
         else -> LocalConfiguration.current.uiMode and
             Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
     }
-    // 一次性提示自动消失
+    val seed = seedColor(settings.themeColor)
+    val baseScheme = if (dark) darkColorScheme() else lightColorScheme()
+    val scheme = baseScheme.copy(
+        primary = seed,
+        onPrimary = Color.White,
+        primaryContainer = seed.copy(alpha = if (dark) 0.35f else 0.18f),
+        onPrimaryContainer = if (dark) Color.White else seed,
+        background = if (dark && settings.pureBlack) {
+            Color.Black
+        } else {
+            baseScheme.background
+        },
+        surface = if (dark && settings.pureBlack) {
+            Color.Black
+        } else {
+            baseScheme.surface
+        },
+    )
     val message = appState.message
     LaunchedEffect(message) {
         if (message != null) {
@@ -116,8 +242,16 @@ fun LvguoApp(
             appState.clearMessage()
         }
     }
+    // 备份导出完成后自动弹分享
+    val backupPath = appState.backupFilePath
+    LaunchedEffect(backupPath) {
+        if (backupPath.isNotEmpty() && backupPath != lastSharedBackup) {
+            lastSharedBackup = backupPath
+            onShareFile(backupPath)
+        }
+    }
 
-    MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+    MaterialTheme(colorScheme = scheme) {
       CompositionLocalProvider(LocalIsTv provides isTv) {
         fun openDrama(d: UiDrama) {
             detailDrama = d
@@ -133,35 +267,36 @@ fun LvguoApp(
                 startPositionMs = pos,
             )
         }
-        BackHandler(enabled = playRequest != null || detailDrama != null || showResources) {
+        val login = appState.loginRequest
+        BackHandler(
+            enabled = login != null || playRequest != null ||
+                detailDrama != null || showResources ||
+                showFileSources || showDiagnostics
+        ) {
             when {
+                login != null -> appState.onLoginClosed()
                 playRequest != null -> playRequest = null
+                showDiagnostics -> showDiagnostics = false
+                showFileSources -> showFileSources = false
                 showResources -> showResources = false
                 else -> detailDrama = null
             }
         }
-        Scaffold(bottomBar = {
-            if (!isTv && playRequest == null) NavigationBar {
-                Tab.entries.forEach { t ->
-                    NavigationBarItem(selected = tab == t, onClick = {
-                        tab = t; detailDrama = null; showResources = false
-                    }, icon = { Text(t.glyph) }, label = { Text(t.label) })
-                }
-            }
-        }) { padding ->
+        Box(Modifier.fillMaxSize().background(scheme.background)) {
           Row(
-            Modifier.padding(padding).fillMaxSize().padding(
-                if (isTv && playRequest == null) {
+            Modifier.fillMaxSize().padding(
+                if (isTv && playRequest == null && login == null) {
                     PaddingValues(horizontal = 48.dp, vertical = 27.dp)
                 } else {
                     PaddingValues(0.dp)
                 }
             )
           ) {
-            if (isTv && playRequest == null) NavigationRail {
+            if (isTv && playRequest == null && login == null) NavigationRail {
                 Tab.entries.forEach { t ->
                     NavigationRailItem(selected = tab == t, onClick = {
                         tab = t; detailDrama = null; showResources = false
+                        showFileSources = false; showDiagnostics = false
                     }, icon = { Text(t.glyph) }, label = { Text(t.label) })
                 }
             }
@@ -169,9 +304,16 @@ fun LvguoApp(
                 val req = playRequest
                 val detail = detailDrama
                 when {
+                    login != null -> LoginWebViewScreen(
+                        moduleName = login.moduleName,
+                        url = login.url,
+                        onClose = { appState.onLoginClosed() },
+                    )
                     req != null -> {
-                        // 变体以 AppState 为准（resolve 完成/切集后实时注入）
-                        val effective = if (appState.playDramaId == req.drama.id) {
+                        val effective = if (
+                            appState.playDramaId == req.drama.id &&
+                            req.chapterVariants.isEmpty()
+                        ) {
                             req.copy(
                                 variants = appState.playVariants,
                                 variantsChapterIndex = appState.playVariantsChapter,
@@ -185,20 +327,61 @@ fun LvguoApp(
                         PlayerScreen(
                             request = effective,
                             defaultSpeed = settings.defaultSpeed,
+                            longPressSpeed = settings.longPressSpeed,
                             skipIntroSec = settings.skipIntroSec,
+                            skipOutroSec = settings.skipOutroSec,
+                            backgroundPlay = settings.backgroundPlay,
+                            autoPip = settings.autoPip,
+                            showClock = settings.showClock,
+                            showSpeedMeter = settings.showSpeedMeter,
                             isFavorite = appState.isFavorite(req.drama.id),
                             onBack = { playRequest = null },
-                            onChapterChange = { appState.resolveForPlayer(req.drama, it) },
-                            onNeedVariants = { appState.resolveForPlayer(req.drama, it) },
+                            onChapterChange = {
+                                if (req.chapterVariants.isEmpty()) {
+                                    appState.resolveForPlayer(req.drama, it)
+                                }
+                            },
+                            onNeedVariants = {
+                                appState.resolveForPlayer(req.drama, it)
+                            },
                             onProgress = { idx, pos, dur ->
-                                appState.recordProgress(req.drama, idx, pos, dur)
+                                if (req.chapterVariants.isEmpty()) {
+                                    appState.recordProgress(req.drama, idx, pos, dur)
+                                }
                             },
                             onToggleFavorite = { appState.toggleFavorite(req.drama) },
-                            onDownloadChapter = {
-                                appState.showMessage("下载暂未接入安卓版")
+                            onDownloadChapter = { idx ->
+                                if (req.chapterVariants.isNotEmpty()) {
+                                    appState.showMessage("本地文件无需下载")
+                                } else {
+                                    appState.downloadChapter(req.drama, idx)
+                                }
                             },
                         )
                     }
+                    showDiagnostics -> DiagnosticsScreen(
+                        text = appState.diagnosticsText,
+                        onBack = { showDiagnostics = false },
+                        onRefresh = { appState.refreshDiagnostics() },
+                        onClearCache = { appState.clearCache() },
+                    )
+                    showFileSources -> FileSourcesScreen(
+                        sources = appState.fileSources,
+                        groups = appState.fileGroups,
+                        currentTitle = appState.fileSourceTitle,
+                        loading = appState.fileLoading,
+                        onBack = { showFileSources = false },
+                        onAddLocalTree = onAddLocalTree,
+                        onAddLocalFiles = onAddLocalFiles,
+                        onAddWebDav = { name, url, user, pass ->
+                            appState.addWebDavSource(name, url, user, pass)
+                        },
+                        onOpenSource = { appState.openFileSource(it) },
+                        onRemoveSource = { appState.removeFileSource(it) },
+                        onPlayGroup = { group, index ->
+                            playRequest = appState.filePlayRequest(group, index)
+                        },
+                    )
                     showResources -> ResourcesScreen(
                         modules = appState.modules,
                         onBack = { showResources = false },
@@ -209,6 +392,7 @@ fun LvguoApp(
                         onInstallFromFile = onInstallFromFile,
                         onRemove = { appState.removeModule(it) },
                         onModuleLogin = { appState.moduleAccountAction(it) },
+                        onOpenFileSources = { showFileSources = true },
                     )
                     detail != null -> {
                         val last = appState.historyItems
@@ -233,8 +417,10 @@ fun LvguoApp(
                             onPlay = { play(detail, chapters, it,
                                 if (last != null && it == last.chapterIndex) last.positionMs else 0L) },
                             onToggleFavorite = { appState.toggleFavorite(detail) },
-                            onDownloadAll = { appState.showMessage("下载暂未接入安卓版") },
-                            onDownloadChapter = { appState.showMessage("下载暂未接入安卓版") },
+                            onDownloadAll = { appState.downloadAll(detail) },
+                            onDownloadChapter = { idx ->
+                                appState.downloadChapter(detail, idx)
+                            },
                             onShare = { onShare(detail) },
                         )
                     }
@@ -253,6 +439,7 @@ fun LvguoApp(
                             feedVariants = appState.feedVariants,
                             feedErrors = appState.feedErrors,
                             feedLoadingIds = appState.feedLoadingIds,
+                            blurCovers = settings.blurCovers,
                             onCategory = { appState.selectCategory(it) },
                             onSearch = { appState.search(it) },
                             onOpenDrama = { openDrama(it) },
@@ -276,7 +463,7 @@ fun LvguoApp(
                             onClearAll = { appState.clearHistory() },
                             onSyncHistory = appState.modules
                                 .firstOrNull { it.hasLogin }?.let { m ->
-                                    { appState.moduleAccountAction(m) }
+                                    { appState.syncHistory(m) }
                                 },
                         )
                         Tab.FAVORITES -> FavoritesScreen(
@@ -288,32 +475,46 @@ fun LvguoApp(
                         )
                         Tab.DOWNLOADS -> DownloadsScreen(
                             items = appState.downloads,
-                            onPlay = { d -> play(d.drama, emptyList(), 0) },
-                            onPauseResume = { appState.showMessage("下载暂未接入安卓版") },
-                            onRetry = { appState.showMessage("下载暂未接入安卓版") },
-                            onDelete = { appState.showMessage("下载暂未接入安卓版") },
-                            onClearDone = { appState.showMessage("下载暂未接入安卓版") },
+                            onPlay = { d ->
+                                appState.localPlayRequest(d)?.let {
+                                    playRequest = it
+                                }
+                            },
+                            onPauseResume = { appState.pauseResumeDownload(it) },
+                            onRetry = { appState.retryDownload(it) },
+                            onDelete = { appState.deleteDownload(it) },
+                            onClearDone = { appState.clearDoneDownloads() },
                         )
                         Tab.MINE -> MineScreen(
                             settings = settings,
                             modules = appState.modules,
                             onSettingsChange = { appState.updateSettings(it) },
                             onOpenResources = { showResources = true },
+                            onOpenFileSources = { showFileSources = true },
                             onModuleLogin = { appState.moduleAccountAction(it) },
-                            onSyncHistory = { appState.moduleAccountAction(it) },
-                            onDiagnostics = { appState.showMessage("诊断暂未接入安卓版") },
+                            onSyncHistory = { appState.syncHistory(it) },
+                            onDiagnostics = {
+                                appState.refreshDiagnostics()
+                                showDiagnostics = true
+                            },
                             onCheckUpdate = {
                                 appState.showMessage("当前版本 ${AppState.APP_VERSION}")
                             },
-                            onBackup = { appState.showMessage("备份暂未接入安卓版") },
-                            onRestore = { appState.showMessage("恢复暂未接入安卓版") },
+                            onBackup = { appState.exportBackup() },
+                            onRestore = {
+                                if (appState.hasBackup()) {
+                                    appState.restoreLatestBackup()
+                                } else {
+                                    onRestoreFromFile()
+                                }
+                            },
                         )
                     }
                 }
                 if (message != null) {
                     Snackbar(
                         modifier = Modifier.align(Alignment.BottomCenter)
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .padding(horizontal = 16.dp, vertical = 92.dp),
                         action = {
                             TextButton(onClick = { appState.clearMessage() }) {
                                 Text("知道了")
@@ -322,6 +523,62 @@ fun LvguoApp(
                     ) { Text(message) }
                 }
             }
+          }
+          // 悬浮玻璃胶囊底栏：内容延伸到其下透出
+          if (!isTv && playRequest == null && login == null) {
+              Box(
+                  Modifier.align(Alignment.BottomCenter),
+                  contentAlignment = Alignment.Center,
+              ) {
+                  GlassBottomBar {
+                      Tab.entries.forEach { t ->
+                          val selected = tab == t && detailDrama == null &&
+                              !showResources && !showFileSources &&
+                              !showDiagnostics
+                          Column(
+                              Modifier.clip(RoundedCornerShape(50))
+                                  .background(
+                                      if (selected) {
+                                          seed.copy(alpha = 0.22f)
+                                      } else {
+                                          Color.Transparent
+                                      }
+                                  )
+                                  .clickable {
+                                      tab = t; detailDrama = null
+                                      showResources = false
+                                      showFileSources = false
+                                      showDiagnostics = false
+                                  }
+                                  .padding(horizontal = 18.dp, vertical = 7.dp),
+                              horizontalAlignment = Alignment.CenterHorizontally,
+                              verticalArrangement = Arrangement.Center,
+                          ) {
+                              Text(
+                                  t.glyph, fontSize = 17.sp,
+                                  color = if (selected) {
+                                      seed
+                                  } else {
+                                      scheme.onSurfaceVariant
+                                  },
+                              )
+                              Text(
+                                  t.label, fontSize = 11.sp,
+                                  fontWeight = if (selected) {
+                                      FontWeight.Bold
+                                  } else {
+                                      FontWeight.Normal
+                                  },
+                                  color = if (selected) {
+                                      seed
+                                  } else {
+                                      scheme.onSurfaceVariant
+                                  },
+                              )
+                          }
+                      }
+                  }
+              }
           }
         }
       }
