@@ -442,7 +442,21 @@ fun HomeScreen(
             }
             if (!fileMode) GlassIconButton(if (searching) LvIcon.CLOSE else LvIcon.SEARCH) {
                 searching = !searching
-                if (fileMode) {
+                if (searching) {
+                    // 每次打开搜索回到最近搜索态（对齐 iOS 推入搜索页）
+                    query = ""
+                    onResetSearch()
+                }
+            }
+            if (!fileMode) Spacer(Modifier.size(8.dp))
+            if (!fileMode) GlassIconButton(if (mode == HomeMode.FEED) LvIcon.GRID else LvIcon.PLAY) {
+                mode = if (mode == HomeMode.FEED) HomeMode.GRID else HomeMode.FEED
+                onModeChange(mode)
+            }
+            if (!fileMode) Spacer(Modifier.size(8.dp))
+            if (!fileMode) GlassIconButton(LvIcon.REFRESH) { onRefresh() }
+        }
+        if (fileMode) {
             val source = fileSource
             if (source == null) {
                 EmptyState(
@@ -511,20 +525,6 @@ fun HomeScreen(
                 }
             }
             return@Column
-        }
-        if (searching) {
-                    // 每次打开搜索回到最近搜索态（对齐 iOS 推入搜索页）
-                    query = ""
-                    onResetSearch()
-                }
-            }
-            if (!fileMode) Spacer(Modifier.size(8.dp))
-            if (!fileMode) GlassIconButton(if (mode == HomeMode.FEED) LvIcon.GRID else LvIcon.PLAY) {
-                mode = if (mode == HomeMode.FEED) HomeMode.GRID else HomeMode.FEED
-                onModeChange(mode)
-            }
-            if (!fileMode) Spacer(Modifier.size(8.dp))
-            if (!fileMode) GlassIconButton(LvIcon.REFRESH) { onRefresh() }
         }
         if (searching) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)
