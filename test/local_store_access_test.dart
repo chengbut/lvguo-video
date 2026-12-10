@@ -74,11 +74,14 @@ void main() {
       expect(store.canDownload, isFalse);
       await store.toggleFavorite(huangdou);
       expect(store.favorites, isEmpty);
-      await expectLater(
-        store.setSourceEnabled('hongguo', false),
-        throwsStateError,
-      );
-      await expectLater(store.setSourceOrder(['hongguo']), throwsStateError);
+      // 管理员概念已移除（lib/local_store.dart 的 _requireAdmin 只剩锁定
+      // 检查）：非管理员用户也能改站源开关与排序，单用户下直接可用。
+      await store.setSourceEnabled('hongguo', false);
+      expect(store.allowsSource('hongguo'), isFalse);
+      await store.setSourceEnabled('hongguo', true);
+      expect(store.allowsSource('hongguo'), isTrue);
+      await store.setSourceOrder(['hongguo']);
+      expect(store.sourceOrder, ['hongguo']);
 
       await expectLater(
         store.switchProfile('default', pin: 'wrong'),

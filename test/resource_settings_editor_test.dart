@@ -27,11 +27,35 @@ void main() {
     expect(editor.saving, isFalse);
   });
 
-  test('other users never load the settings', () async {
+  test('other users load the settings in single-user mode', () async {
+    // 管理员概念已移除（lib/resource_settings_editor.dart 的 allowed
+    // 只看用户世代与锁定状态；lib/core_bridge.dart 同步注释）：
+    // 非管理员用户也能加载资源设置。
+    final repository = FakeRepository()
+      ..resource = const ResourceSettings(catalogConcurrency: 4);
     final editor = ResourceSettingsEditor(
-      FakeRepository(),
+      repository,
       await openStore(viewerPreferences),
     );
+    addTearDown(editor.dispose);
+
+    await editor.load();
+    expect(editor.allowed, isTrue);
+    expect(editor.settings?.catalogConcurrency, 4);
+  });
+
+  test('a locked user never loads the settings', () async {
+    final store = await openStore();
+    await store.saveProfile(
+      id: 'default',
+      name: '管理员',
+      sources: [],
+      download: true,
+      pin: 'abcdef12',
+    );
+    final locked = await restartStore(store);
+    expect(locked.locked, isTrue);
+    final editor = ResourceSettingsEditor(FakeRepository(), locked);
     addTearDown(editor.dispose);
 
     await editor.load();

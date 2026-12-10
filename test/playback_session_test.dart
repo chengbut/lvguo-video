@@ -6,6 +6,8 @@ import 'package:duanju_app/models.dart';
 import 'package:duanju_app/playback_session.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
+import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
 import 'support/fake_player.dart';
 import 'support/fakes.dart';
@@ -92,6 +94,16 @@ Future<(PlaybackSession, FakePlayer)> _open(
 
 final _closed = <PlaybackSession>{};
 
+/// 取流/播放失败后会话先自动恢复（重新取地址数次、再换线路），
+/// 都失败了才把错误露出来；等到错误出现为止。
+Future<void> _waitForError(PlaybackSession session) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 20));
+  while (session.error == null && DateTime.now().isBefore(deadline)) {
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    await pumpEventQueue();
+  }
+}
+
 void _close(PlaybackSession session) {
   _closed.add(session);
   session.dispose();
@@ -106,7 +118,24 @@ Future<void> _settle(FakePlayer player) async {
   await pumpEventQueue();
 }
 
+/// 播放会话构造时会开屏幕常亮（WakelockPlus），测试里换成无副作用的假实现，
+/// 免得平台通道在没有真机时把异步错误漏进测试。
+class _FakeWakelockPlatform extends WakelockPlusPlatformInterface {
+  var _enabled = false;
+
+  @override
+  Future<void> toggle({required bool enable}) async {
+    _enabled = enable;
+  }
+
+  @override
+  Future<bool> get enabled async => _enabled;
+}
+
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  wakelockPlusPlatformInstance = _FakeWakelockPlatform();
+
   test('blocked words saved elsewhere reach the playing session', () async {
     final store = await openStore();
     final (session, _) = await _open(_PlaybackRepository(), store);
@@ -180,13 +209,23 @@ void main() {
     final (session, player) = await _open(repository, store);
 
     player.progress(_seconds(20), duration: _seconds(100));
-    player.fail('connection reset by https://media.test/1.m3u8?token=x');
-    await Future<void>.delayed(const Duration(milliseconds: 1000));
-    await pumpEventQueue();
+    // 播放器报错后先自动重新取地址（3 次），再报错才换备用线路：
+    // 连续失败 4 次，第 4 次恢复应落到换线路。
+    for (var i = 0; i < 4; i++) {
+      final openedBefore = player.opened.length;
+      player.fail('connection reset by https://media.test/1.m3u8?token=x');
+      final deadline = DateTime.now().add(const Duration(seconds: 15));
+      while (player.opened.length == openedBefore &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await pumpEventQueue();
+      }
+      expect(player.opened.length, greaterThan(openedBefore));
+    }
 
     expect(repository.fallbacks, 1);
-    expect(repository.resolved, hasLength(1));
-    expect(player.opened, hasLength(2));
+    expect(repository.resolved, hasLength(4));
+    expect(player.opened, hasLength(5));
     expect(player.opened.last.start, _seconds(20));
     expect(session.ready, isTrue);
     expect(repository.released, contains('session-1'));
@@ -247,13 +286,18 @@ void main() {
     expect(player.seeks, hasLength(1));
   });
 
-  test('a failed resolve shows the reason and retry loads again', () async {
+  test('a failed resolve retries, then shows an error; retry loads', () async {
     final repository = _PlaybackRepository()..resolveFailure = '站源暂时不可用';
     final store = await openStore();
     final (session, player) = await _open(repository, store);
 
+    // 取流失败先自动重新取地址，不立刻露错。
     expect(session.ready, isFalse);
-    expect(session.error, '站源暂时不可用');
+    expect(session.error, isNull);
+    expect(player.opened, isEmpty);
+
+    await _waitForError(session);
+    expect(session.error, '无法播放这一集，请重试或换一集。');
     expect(player.opened, isEmpty);
 
     repository.resolveFailure = '';
@@ -273,6 +317,7 @@ void main() {
       position: 35,
     );
     expect(session.currentPosition, 35);
+    await _waitForError(session);
     expect(session.error, isNotNull);
 
     repository.resolveFailure = '';
@@ -470,8 +515,9 @@ void main() {
       );
 
       session.togglePlayback();
+      // 片尾前 90 秒才开始备播下一集：还剩 95 秒时不该动手。
       player.state = player.state.copyWith(buffer: _seconds(24));
-      player.progress(_seconds(20), duration: _seconds(100));
+      player.progress(_seconds(5), duration: _seconds(100));
       await Future<void>.delayed(const Duration(milliseconds: 700));
       await pumpEventQueue();
       expect(repository.preloaded, isEmpty);

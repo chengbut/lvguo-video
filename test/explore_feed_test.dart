@@ -28,9 +28,11 @@ void main() {
   test('hongguo opens on picks with the first one featured', () async {
     final explore = await _open(FakeRepository());
     expect(explore.source?.id, 'hongguo');
+    // 可见 tab 只留推荐 + 榜单（榜单少于 2 个时保留全部），
+    // 分类 tab 隐藏但代码保留。
     expect(
       [for (final tab in explore.tabs) tab.id],
-      [recommendTab.id, '', 'short_play', 'local:未分类'],
+      [recommendTab.id, ''],
     );
     expect(explore.recommending, isTrue);
     expect(explore.featured?.title, '推荐剧一');
@@ -46,10 +48,10 @@ void main() {
     expect(explore.featured, isNull);
     expect(_titles(explore), ['推荐剧一', '推荐剧二', '推荐剧三']);
 
-    explore.select('short_play');
+    explore.select('');
     await pumpEventQueue();
     expect(explore.resume, isNull);
-    expect(_titles(explore), ['分类short_play']);
+    expect(_titles(explore), ['分类']);
   });
 
   test(
@@ -60,9 +62,9 @@ void main() {
       final picks = explore.feed;
       final requests = repository.recommendRequests.length;
 
-      explore.select('short_play');
+      explore.select('');
       await pumpEventQueue();
-      expect(_titles(explore), ['分类short_play']);
+      expect(_titles(explore), ['分类']);
 
       explore.select(recommendTab.id);
       expect(explore.feed, same(picks));
@@ -78,31 +80,33 @@ void main() {
     await explore.refresh();
     expect(repository.recommendRequests.last, (more: false, force: true));
 
-    explore.select('short_play');
+    explore.select('');
     await pumpEventQueue();
     await explore.refresh();
     expect(
       repository.catalogRequests.where((request) => request.endsWith('!')),
-      ['hongguo|short_play||1!'],
+      ['hongguo|||1!'],
     );
   });
 
   test(
     'neighbors of a loaded tab are fetched ahead on their own lane',
     () async {
-      final repository = FakeRepository();
+      final repository = FakeRepository()
+        ..boardList = const [
+          RankingBoard(id: 'hongguo-hot', source: 'hongguo', name: '总热播榜'),
+        ];
       final explore = await _open(repository);
+      // 推荐 tab 的邻居（全部）开屏时就已在 ahead 通道提前拉好。
       expect(repository.catalogRequests, ['hongguo|||1']);
+      expect(repository.catalogLanes, ['ahead']);
 
       explore.select('');
       expect(explore.feed!.loading, isFalse);
       expect(_titles(explore), ['分类']);
       await pumpEventQueue();
-      expect(repository.catalogRequests, [
-        'hongguo|||1',
-        'hongguo|short_play||1',
-      ]);
-      expect(repository.catalogLanes, ['ahead', 'ahead']);
+      // 全部 tab 的另一侧邻居（榜单）也被提前拉取。
+      expect(repository.rankingRequests, ['hongguo-hot|1']);
     },
   );
 
@@ -114,9 +118,11 @@ void main() {
       ];
     final explore = await _open(repository);
     final tabs = explore.tabs;
+    // 可见 tab：推荐 + 全部（榜单少于 2 个时保留）+ 本源榜单；
+    // 其他源的榜单不跟过来，分类 tab 不显示。
     expect(
       [for (final tab in tabs) tab.name],
-      ['推荐', '全部', '总热播榜', '真人剧', '未分类'],
+      ['推荐', '全部', '总热播榜'],
     );
     expect(explore.resume, isNull);
 
@@ -136,9 +142,9 @@ void main() {
       'hongguo-hot|1!',
     ]);
 
-    explore.select('short_play');
+    explore.select(recommendTab.id);
     await pumpEventQueue();
-    expect(explore.rankOf(explore.items.single), isNull);
+    expect(explore.rankOf(explore.items.first), isNull);
   });
 
   test('turning the source off moves on, then back when it returns', () async {

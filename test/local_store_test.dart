@@ -465,7 +465,7 @@ void main() {
       },
     );
 
-    test('the backed up module list is offered once after a restore', () async {
+    test('a backup carrying a module list still imports', () async {
       final store = await _open();
       final backup =
           jsonDecode(
@@ -475,12 +475,8 @@ void main() {
               )
               as Map;
       expect(backup['modules'], ['hongguo', 'guipian']);
-      expect(store.takeRestoredModules(), isEmpty);
 
       await store.importBackup(jsonEncode(backup));
-
-      expect(store.takeRestoredModules(), ['hongguo', 'guipian']);
-      expect(store.takeRestoredModules(), isEmpty);
     });
 
     test('older backups without newer fields still import', () async {
