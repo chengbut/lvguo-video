@@ -1,6 +1,38 @@
 package com.lvguo.video.ui
 
 import android.app.Activity
+import android.app.PendingIntent
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.drawable.Icon
+import android.os.Handler
+import android.os.Looper
+import android.view.PixelCopy
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.offset
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.core.content.ContextCompat
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.lvguo.video.R
+import com.lvguo.video.data.DiaryStore
+import com.lvguo.video.playback.PictureEqEffect
+import com.lvguo.video.playback.PlaybackHolder
+import com.lvguo.video.playback.PlaybackService
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.io.FileOutputStream
+import kotlin.math.abs
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.ContextWrapper
@@ -96,6 +128,9 @@ fun formatTime(ms: Long): String {
 /** 退后台进小窗的桥：MainActivity.onUserLeaveHint 调用播放页登记的动作。 */
 object PipController {
     @Volatile var enterPip: (() -> Boolean)? = null
+    val isInPip = androidx.compose.runtime.mutableStateOf(false)
+    const val ACTION_PIP_CONTROL = "com.lvguo.video.PIP_CONTROL"
+    const val EXTRA_PIP_ACTION = "pip_action"
 }
 
 /** 8 档画面比例：前 5 档为 PlayerView resizeMode，后 3 档固定容器比例。 */
@@ -107,14 +142,17 @@ private data class AspectOption(
 
 @OptIn(UnstableApi::class)
 private val ASPECT_OPTIONS = listOf(
-    AspectOption("适应", AspectRatioFrameLayout.RESIZE_MODE_FIT),
-    AspectOption("填充", AspectRatioFrameLayout.RESIZE_MODE_FILL),
-    AspectOption("拉伸宽", AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH),
-    AspectOption("拉伸高", AspectRatioFrameLayout.RESIZE_MODE_FIXED_HEIGHT),
-    AspectOption("放大", AspectRatioFrameLayout.RESIZE_MODE_ZOOM),
-    AspectOption("16:9", AspectRatioFrameLayout.RESIZE_MODE_FIT, 16f / 9f),
+    AspectOption("自动", AspectRatioFrameLayout.RESIZE_MODE_FIT),
+    AspectOption("拉伸", AspectRatioFrameLayout.RESIZE_MODE_FILL),
+    AspectOption("裁切", AspectRatioFrameLayout.RESIZE_MODE_ZOOM),
+    AspectOption("等宽", AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH),
+    AspectOption("等高", AspectRatioFrameLayout.RESIZE_MODE_FIXED_HEIGHT),
+    AspectOption("原始", AspectRatioFrameLayout.RESIZE_MODE_FIT),
     AspectOption("4:3", AspectRatioFrameLayout.RESIZE_MODE_FIT, 4f / 3f),
-    AspectOption("21:9", AspectRatioFrameLayout.RESIZE_MODE_FIT, 21f / 9f),
+    AspectOption("16:9", AspectRatioFrameLayout.RESIZE_MODE_FIT, 16f / 9f),
+)
+private val VIDEO_FIT_KEYS = listOf(
+    "auto", "stretch", "crop", "fitWidth", "fitHeight", "original", "4:3", "16:9",
 )
 
 /**
@@ -138,6 +176,16 @@ fun PlayerScreen(
     showClock: Boolean = false,
     showSpeedMeter: Boolean = false,
     swipeLevels: Boolean = true,
+    startMuted: Boolean = false,
+    keepScreenAwake: Boolean = true,
+    recordHistory: Boolean = true,
+    doubleTapSeek: Boolean = true,
+    swipeEpisodes: Boolean = false,
+    longPressBoostEnabled: Boolean = true,
+    boostZone: String = "center",
+    boostZoneWidth: Float = 0.34f,
+    videoFit: String = "auto",
+    autoAdvance: Boolean = true,
     danmakuEnabled: Boolean = true,
     danmakuPrefs: DanmakuPrefs = DanmakuPrefs(),
     onLoadDanmaku: (chapterIndex: Int, (List<DanmakuItem>) -> Unit) -> Unit =
@@ -145,6 +193,9 @@ fun PlayerScreen(
     onBack: () -> Unit = {},
     onChapterChange: (Int) -> Unit = {},
     onNeedVariants: (chapterIndex: Int) -> Unit = {},
+    onRecoverResolve: suspend (chapterIndex: Int) -> List<UiVariant> = { emptyList() },
+    onPrefetchNeighbors: (chapterIndex: Int) -> Unit = {},
+    onSpeedChange: (Float) -> Unit = {},
     onProgress: (chapterIndex: Int, positionMs: Long, durationMs: Long) -> Unit = { _, _, _ -> },
     onToggleFavorite: () -> Unit = {},
     isFavorite: Boolean = false,
@@ -164,7 +215,7 @@ fun PlayerScreen(
     var scrubbing by remember { mutableStateOf(false) }
     var scrubValue by remember { mutableFloatStateOf(0f) }
     var errorText by remember { mutableStateOf("") }
-    var aspectIndex by remember { mutableIntStateOf(0) }
+    var aspectIndex by remember(videoFit) { mutableIntStateOf(VIDEO_FIT_KEYS.indexOf(videoFit).coerceAtLeast(0)) }
     var retryTick by remember { mutableIntStateOf(0) }
     var locked by remember { mutableStateOf(false) }
     var sleepMinutes by remember { mutableIntStateOf(0) }
@@ -176,6 +227,49 @@ fun PlayerScreen(
     var netSpeedText by remember { mutableStateOf("") }
     var outroSkippedChapter by remember { mutableIntStateOf(-1) }
     var danmakuItems by remember { mutableStateOf<List<DanmakuItem>>(emptyList()) }
+    // Batch 2：播放设置 / A-B / 画面 EQ / 恢复链状态
+    val scope = rememberCoroutineScope()
+    val isInPip by PipController.isInPip
+    var muted by remember(request.drama.id) { mutableStateOf(startMuted) }
+    var sleepEndEpisode by remember { mutableStateOf(false) }
+    var abAMs by remember(request.drama.id) { mutableStateOf<Long?>(null) }
+    var abBMs by remember(request.drama.id) { mutableStateOf<Long?>(null) }
+    var eqBrightness by remember { mutableIntStateOf(0) }
+    var eqContrast by remember { mutableIntStateOf(0) }
+    var eqSaturation by remember { mutableIntStateOf(0) }
+    var videoAspect by remember { mutableFloatStateOf(0f) }
+    var overrideVariant by remember { mutableStateOf<UiVariant?>(null) }
+    var overrideChapter by remember { mutableIntStateOf(-1) }
+    var loadTick by remember { mutableIntStateOf(0) }
+    var pendingStartMs by remember(request.drama.id) {
+        mutableLongStateOf(request.startPositionMs)
+    }
+    var loadStartedAt by remember { mutableLongStateOf(0L) }
+    var loadStartPosMs by remember { mutableLongStateOf(0L) }
+    var firstFrameSeen by remember { mutableStateOf(false) }
+    var recovering by remember { mutableStateOf(false) }
+    var recoveryText by remember { mutableStateOf("") }
+    var failureText by remember { mutableStateOf("") }
+    var attempts by remember { mutableIntStateOf(0) }
+    var refreshes by remember { mutableIntStateOf(0) }
+    var chainStartedAt by remember { mutableLongStateOf(0L) }
+    var successCleared by remember { mutableStateOf(false) }
+    var formatConfirmUsed by remember { mutableStateOf(false) }
+    var reresolveUsed by remember { mutableIntStateOf(0) }
+    var excludedUrls by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var deadHosts by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var hostFailCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var lastReason by remember { mutableStateOf("") }
+    var prefetchedChapter by remember { mutableIntStateOf(-1) }
+    var episodeDragPx by remember { mutableFloatStateOf(0f) }
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    // 恢复链入口（variant 定义后赋值，listener 经此转发，避免前向引用）
+    val recoveryTrigger = remember {
+        object {
+            var fn: ((String, String, PlaybackException?) -> Unit)? = null
+        }
+    }
+    val endedTrigger = remember { object { var fn: (() -> Unit)? = null } }
 
     // 切集/开关变化时加载本集弹幕（模块无弹幕能力时回调空表）
     LaunchedEffect(chapterIndex, danmakuEnabled, danmakuPrefs.words, danmakuPrefs.merge) {
@@ -203,9 +297,48 @@ fun PlayerScreen(
     }
 
     val player = remember {
-        ExoPlayer.Builder(context).build().apply {
+        PlaybackHolder.acquire(context).apply {
             playWhenReady = true
+            volume = if (startMuted) 0f else 1f
             setPlaybackParameters(PlaybackParameters(defaultSpeed))
+        }
+    }
+    // 后台播放：绑定 MediaSession 服务（媒体通知/锁屏播控）；关后台播放不绑
+    DisposableEffect(backgroundPlay) {
+        var future: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
+        if (backgroundPlay) {
+            if (Build.VERSION.SDK_INT >= 33) {
+                runCatching {
+                    val activity = context.findActivity()
+                    if (activity != null &&
+                        ContextCompat.checkSelfPermission(
+                            context, android.Manifest.permission.POST_NOTIFICATIONS,
+                        ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                    ) {
+                        activity.requestPermissions(
+                            arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7,
+                        )
+                    }
+                }
+            }
+            future = MediaController.Builder(
+                context,
+                SessionToken(
+                    context,
+                    android.content.ComponentName(context, PlaybackService::class.java),
+                ),
+            ).buildAsync()
+        }
+        onDispose { future?.let { MediaController.releaseFuture(it) } }
+    }
+    // 保持屏幕常亮（对齐 iOS keepScreenAwake，进页开/退页关）
+    DisposableEffect(keepScreenAwake) {
+        val window = context.findActivity()?.window
+        if (keepScreenAwake) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -233,9 +366,23 @@ fun PlayerScreen(
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
             override fun onPlaybackStateChanged(state: Int) {
                 buffering = state == Player.STATE_BUFFERING
-                if (state == Player.STATE_ENDED &&
-                    chapterIndex < request.chapters.lastIndex) {
-                    chapterIndex += 1; onChapterChange(chapterIndex)
+                if (state == Player.STATE_ENDED) endedTrigger.fn?.invoke()
+            }
+            override fun onRenderedFirstFrame() {
+                firstFrameSeen = true
+                if (prefetchedChapter != chapterIndex &&
+                    request.chapterVariants.isEmpty()
+                ) {
+                    prefetchedChapter = chapterIndex
+                    onPrefetchNeighbors(chapterIndex)
+                }
+            }
+            override fun onVideoSizeChanged(
+                videoSize: androidx.media3.common.VideoSize,
+            ) {
+                if (videoSize.height > 0) {
+                    videoAspect = videoSize.width *
+                        videoSize.pixelWidthHeightRatio / videoSize.height
                 }
             }
             override fun onTracksChanged(
@@ -245,16 +392,23 @@ fun PlayerScreen(
             }
             override fun onPlayerError(error: PlaybackException) {
                 buffering = false
-                errorText = error.message ?: "播放失败"
-                onError(errorText)
+                recoveryTrigger.fn?.invoke(
+                    "open_exception", error.message ?: "播放器报错", error,
+                )
             }
         }
         player.addListener(listener)
         onDispose {
-            onProgress(chapterIndex, player.currentPosition, player.duration.coerceAtLeast(0))
+            if (recordHistory) {
+                onProgress(
+                    chapterIndex, player.currentPosition,
+                    player.duration.coerceAtLeast(0),
+                )
+            }
             player.removeListener(listener)
             runCatching { equalizer?.release() }
-            player.release()
+            // player 归 PlaybackHolder 所有，退页不释放（后台/小窗续播）；
+            // 显式返回/PiP 关闭由 onBack 路径 release
         }
     }
 
@@ -280,6 +434,70 @@ fun PlayerScreen(
         onDispose {
             if (PipController.enterPip === action) PipController.enterPip = null
         }
+    }
+    // PiP 参数持续同步：真实视频比例（钳制 1/2.39..2.39）+ 三动作播控
+    fun buildPipParams(): PictureInPictureParams? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+        val ratio = (if (videoAspect > 0f) videoAspect else 16f / 9f)
+            .coerceIn(1f / 2.39f, 2.39f)
+        fun action(code: Int, icon: Int, title: String, act: String, enabled: Boolean): RemoteAction {
+            val intent = Intent(PipController.ACTION_PIP_CONTROL)
+                .setPackage(context.packageName)
+                .putExtra(PipController.EXTRA_PIP_ACTION, act)
+            val pending = PendingIntent.getBroadcast(
+                context, code, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            return RemoteAction(Icon.createWithResource(context, icon), title, title, pending)
+                .apply { isEnabled = enabled }
+        }
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational((ratio * 1000).toInt(), 1000))
+            .setActions(
+                listOf(
+                    action(1, R.drawable.ic_pip_previous, "上一集", "prev", chapterIndex > 0),
+                    action(
+                        2,
+                        if (playing) R.drawable.ic_pip_pause else R.drawable.ic_pip_play,
+                        if (playing) "暂停" else "播放",
+                        "toggle", true,
+                    ),
+                    action(
+                        3, R.drawable.ic_pip_next, "下一集", "next",
+                        chapterIndex < request.chapters.lastIndex,
+                    ),
+                )
+            )
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setAutoEnterEnabled(backgroundPlay && autoPip && playing)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+    LaunchedEffect(playing, chapterIndex, videoAspect, backgroundPlay, autoPip) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            buildPipParams()?.let { params ->
+                runCatching {
+                    context.findActivity()?.setPictureInPictureParams(params)
+                }
+            }
+        }
+    }
+    // PiP 动作接收 + 通知自定义命令 handler（共用上下集入口，switchChapter 后赋值）
+    val pipActionTrigger = remember { object { var fn: ((String) -> Unit)? = null } }
+    DisposableEffect(Unit) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, intent: Intent?) {
+                intent?.getStringExtra(PipController.EXTRA_PIP_ACTION)
+                    ?.let { pipActionTrigger.fn?.invoke(it) }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context, receiver,
+            IntentFilter(PipController.ACTION_PIP_CONTROL),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, player, backgroundPlay, autoPip) {
@@ -307,56 +525,458 @@ fun PlayerScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // 变体必须属于当前集：切集后新变体未到之前不许拿上一集的地址串播
+    // 变体必须属于当前集：切集后新变体未到之前不许拿上一集的地址串播；
+    // 恢复链选中的变体经 overrideVariant 直达，不受列表重置冲掉
     val variant = when {
         request.chapterVariants.isNotEmpty() ->
             request.chapterVariants.getOrNull(chapterIndex)
+        overrideVariant != null && overrideChapter == chapterIndex -> overrideVariant
         request.variantsChapterIndex == chapterIndex ->
             request.variants.getOrNull(variantIndex)
         else -> null
     }
-    LaunchedEffect(chapterIndex, variant?.url, retryTick) {
-        errorText = ""
-        if (variant == null || variant.url.isBlank()) {
-            if (request.chapterVariants.isEmpty()) onNeedVariants(chapterIndex)
+    val isLocalSource = request.chapterVariants.isNotEmpty()
+
+    fun hostOf(url: String): String =
+        runCatching { java.net.URI(url).host ?: "" }.getOrDefault("")
+
+    fun sanitizeRaw(raw: String): String =
+        raw.replace(Regex("https?://\\S+"), "<地址>")
+            .replace(Regex("(?i)(cookie|token|key)=[^&\\s]+"), "$1=<已隐藏>")
+            .take(300)
+
+    fun resetRecoveryBudget() {
+        attempts = 0; refreshes = 0; chainStartedAt = 0L
+        successCleared = false; formatConfirmUsed = false; reresolveUsed = 0
+        excludedUrls = emptySet(); deadHosts = emptySet(); hostFailCounts = emptyMap()
+        recovering = false; recoveryText = ""
+    }
+
+    fun switchChapter(target: Int, startMs: Long = 0L) {
+        if (target !in request.chapters.indices || target == chapterIndex) return
+        if (recordHistory) {
+            onProgress(chapterIndex, player.currentPosition, durationMs)
+        }
+        resetRecoveryBudget()
+        failureText = ""; errorText = ""
+        overrideVariant = null; overrideChapter = -1
+        variantIndex = 0
+        pendingStartMs = startMs
+        positionMs = startMs
+        chapterIndex = target
+        onChapterChange(target)
+    }
+
+    fun terminalFailure(reason: String, raw: String, is403: Boolean = false) {
+        recovering = false; recoveryText = ""
+        val symptom = when (reason) {
+            "position_stalled_20s" -> "画面长时间没有进度"
+            "early_completion" -> "视频提前结束"
+            "open_exception" -> "视频打开失败"
+            "swap_no_start" -> "切集后没有开始播放"
+            else -> "播放器报错"
+        }
+        failureText = when {
+            is403 -> "视频打开失败：播放节点拒绝访问（403），" +
+                "已等待节点恢复并多次重试仍未成功。" +
+                "可稍后重试、换一集或选择其他清晰度。"
+            isLocalSource ->
+                "$symptom，本地视频没能播放。可重试或重新下载，也可以改为在线播放。"
+            else ->
+                "$symptom，自动恢复未成功。可重试、换一集或选择其他清晰度。"
+        } + "\n原始错误：${sanitizeRaw(raw)}"
+        player.pause()
+        // 终局行是日记上报触发键（MainActivity 写「播放失败：」前缀）
+        onError(failureText)
+    }
+
+    fun reloadWith(chosen: UiVariant, keepPosMs: Long) {
+        overrideVariant = chosen; overrideChapter = chapterIndex
+        pendingStartMs = keepPosMs
+        firstFrameSeen = false
+        loadTick++
+    }
+
+    fun chooseVariant(
+        candidates: List<UiVariant>, currentUrl: String,
+    ): UiVariant? {
+        val currentHost = hostOf(currentUrl)
+        val usable = candidates.filter { it.url.isNotBlank() }
+        if (usable.isEmpty()) return null
+        val notExcluded = usable.filter { it.url !in excludedUrls }
+        val alive = notExcluded.filter { hostOf(it.url) !in deadHosts }
+        val pool = when {
+            alive.isNotEmpty() -> alive
+            notExcluded.isNotEmpty() -> notExcluded
+            else -> return null
+        }
+        // 优先异主机最高画质，否则同主机下一档（quality 降序、原序号升序）
+        val sorted = pool.withIndex()
+            .sortedWith(compareByDescending<IndexedValue<UiVariant>> { it.value.quality }
+                .thenBy { it.index })
+            .map { it.value }
+        return sorted.firstOrNull { hostOf(it.url) != currentHost }
+            ?: sorted.firstOrNull()
+    }
+
+    fun startRecovery(reason: String, raw: String, error: PlaybackException?) {
+        if (recovering || failureText.isNotBlank()) return
+        val keepPos = player.currentPosition.coerceAtLeast(0)
+        if (isLocalSource) {
+            // 本地/文件源无重取址可用，直接落失败页（Flutter 口径）
+            terminalFailure(reason, raw)
+            return
+        }
+        val is403 = generateSequence(error as Throwable?) { it.cause }
+            .any {
+                it is androidx.media3.datasource.HttpDataSource
+                    .InvalidResponseCodeException && it.responseCode == 403
+            }
+        val isFormat = error != null && error.errorCode in setOf(
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+        )
+        // 首帧前失败的变体记入排除集；同主机 ≥2 或实播 403 整台判死
+        val failedVariant = variant
+        if (!firstFrameSeen && failedVariant != null) {
+            excludedUrls = excludedUrls + failedVariant.url
+            val host = hostOf(failedVariant.url)
+            if (host.isNotBlank()) {
+                val count = (hostFailCounts[host] ?: 0) + 1
+                hostFailCounts = hostFailCounts + (host to count)
+                if (count >= 2 || is403) {
+                    if (host !in deadHosts) {
+                        DiaryStore.add(
+                            "恢复链换主机：排除主机 $host" +
+                                if (is403) "（403 判死）" else "（累计 $count 个变体失败）"
+                        )
+                    }
+                    deadHosts = deadHosts + host
+                }
+            }
+        }
+        if (chainStartedAt == 0L) chainStartedAt = System.currentTimeMillis()
+        lastReason = reason
+        recovering = true
+        scope.launch {
+            var currentRaw = raw
+            var current403 = is403
+            var currentFormat = isFormat
+            while (recovering) {
+                attempts++
+                val elapsedSec =
+                    (System.currentTimeMillis() - chainStartedAt) / 1000
+                if (attempts > 6 || elapsedSec > 75) {
+                    if (elapsedSec > 75) {
+                        DiaryStore.add("恢复链已达总时限 75 秒，停止重试")
+                    }
+                    terminalFailure(lastReason, currentRaw, current403)
+                    break
+                }
+                // 格式类确定性失败：同计划最多再重取 1 次确认、不轮换
+                if (currentFormat) {
+                    if (formatConfirmUsed) {
+                        terminalFailure(lastReason, currentRaw, current403)
+                        break
+                    }
+                    formatConfirmUsed = true
+                    recoveryText = "正在重新获取播放地址确认"
+                    val resolved = withTimeoutOrNull(20_000L) {
+                        runCatching { onRecoverResolve(chapterIndex) }.getOrNull()
+                    }
+                    val chosen = resolved?.firstOrNull { it.isDefault }
+                        ?: resolved?.firstOrNull()
+                    if (chosen == null) {
+                        terminalFailure(lastReason, currentRaw, current403)
+                        break
+                    }
+                    refreshes++
+                    reloadWith(chosen, keepPos)
+                    break
+                }
+                val backoffs = listOf(800L, 1500L, 2500L, 4000L, 6000L, 6000L)
+                if (current403) {
+                    DiaryStore.add("恢复链：上轮为 403 明确拒绝，跳过退避立即重取址")
+                } else {
+                    delay(backoffs[(attempts - 1).coerceIn(0, 5)])
+                }
+                DiaryStore.add(
+                    "[Play] 自动恢复 原因=$lastReason " +
+                        "处理=${if (attempts <= 3) "refresh" else "alternative"} " +
+                        "线路=$attempts/6"
+                )
+                recoveryText = if (refreshes >= 3 && attempts > 3) {
+                    "正在切换备用线路"
+                } else {
+                    "正在重新获取播放地址"
+                }
+                val currentUrl = variant?.url ?: ""
+                val currentQuality = variant?.quality ?: 0
+                // attempt 4-6 先取第一个 quality 不同的可播变体作备用线路
+                val alternative = if (attempts > 3) {
+                    request.variants.firstOrNull {
+                        it.quality != currentQuality && it.url !in excludedUrls &&
+                            hostOf(it.url) !in deadHosts
+                    }
+                } else {
+                    null
+                }
+                if (alternative != null) {
+                    DiaryStore.add(
+                        "恢复链换变体：排除主机 ${hostOf(currentUrl)}，" +
+                            "改选 ${alternative.label}（主机 ${hostOf(alternative.url)}）"
+                    )
+                    reloadWith(alternative, keepPos)
+                    break
+                }
+                val resolved = withTimeoutOrNull(20_000L) {
+                    runCatching { onRecoverResolve(chapterIndex) }.getOrNull()
+                }
+                if (resolved.isNullOrEmpty()) {
+                    currentRaw = "重新取址未取到播放地址"
+                    continue
+                }
+                refreshes++
+                val needRotate = resolved.any {
+                    it.url in excludedUrls || hostOf(it.url) in deadHosts
+                } && resolved.firstOrNull { it.isDefault }?.url in excludedUrls
+                val chosen = if (needRotate) {
+                    chooseVariant(resolved, currentUrl)
+                } else {
+                    resolved.firstOrNull { it.isDefault } ?: resolved.firstOrNull()
+                }
+                if (chosen != null && chosen.url !in excludedUrls) {
+                    if (needRotate) {
+                        DiaryStore.add(
+                            "恢复链换变体：改选 ${chosen.label}" +
+                                "（主机 ${hostOf(chosen.url)}）"
+                        )
+                    }
+                    reloadWith(chosen, keepPos)
+                    break
+                }
+                // 轮换耗尽：重取址档位（每链最多 2 次）
+                if (reresolveUsed < 2) {
+                    reresolveUsed++
+                    DiaryStore.add(
+                        "恢复链重取址：第 $reresolveUsed 次" +
+                            "（轮换无变体可换，经模块重新取址换新计划）"
+                    )
+                    val again = withTimeoutOrNull(20_000L) {
+                        runCatching { onRecoverResolve(chapterIndex) }.getOrNull()
+                    }
+                    val againChosen = again?.let { chooseVariant(it, currentUrl) }
+                    if (againChosen != null && againChosen.url !in excludedUrls) {
+                        reloadWith(againChosen, keepPos)
+                        break
+                    }
+                    DiaryStore.add("恢复链重取址：未取到新路线")
+                    continue
+                }
+                DiaryStore.add("恢复链换变体：无剩余变体可换")
+                // 死路等待再重装同计划（封顶剩余预算）
+                val remainingSec = (75 - elapsedSec).coerceAtLeast(0)
+                val waitSec = if (resolved.size <= 1) {
+                    listOf(10L, 15L, 20L, 25L)[(attempts - 1).coerceIn(0, 3)]
+                } else {
+                    minOf(15L, maxOf(3L, remainingSec / (7 - attempts).coerceAtLeast(1)))
+                }.coerceAtMost(remainingSec)
+                if (waitSec <= 0) {
+                    terminalFailure(lastReason, currentRaw, current403)
+                    break
+                }
+                DiaryStore.add(
+                    "恢复链：无新路线可换，同地址等待节点恢复" +
+                        "（第 $attempts 次，等待 $waitSec 秒，预算剩余约 $remainingSec 秒）"
+                )
+                delay(waitSec * 1000L)
+                variant?.let { reloadWith(it, keepPos) }
+                break
+            }
+        }
+    }
+    recoveryTrigger.fn = { reason, raw, error -> startRecovery(reason, raw, error) }
+    pipActionTrigger.fn = { act ->
+        when (act) {
+            "toggle" -> if (player.isPlaying) player.pause() else player.play()
+            "next" -> switchChapter(chapterIndex + 1)
+            "prev" -> switchChapter(chapterIndex - 1)
+        }
+    }
+    DisposableEffect(chapterIndex, request.chapters.size) {
+        PlaybackHolder.hasNext = chapterIndex < request.chapters.lastIndex
+        PlaybackHolder.hasPrevious = chapterIndex > 0
+        PlaybackHolder.onNextEpisode = {
+            if (chapterIndex < request.chapters.lastIndex) {
+                switchChapter(chapterIndex + 1); true
+            } else {
+                false
+            }
+        }
+        PlaybackHolder.onPreviousEpisode = {
+            if (chapterIndex > 0) {
+                switchChapter(chapterIndex - 1); true
+            } else {
+                false
+            }
+        }
+        onDispose {
+            PlaybackHolder.onNextEpisode = null
+            PlaybackHolder.onPreviousEpisode = null
+        }
+    }
+    endedTrigger.fn = {
+        when {
+            sleepEndEpisode -> {
+                sleepEndEpisode = false
+                player.pause()
+            }
+            durationMs > 0 && durationMs - player.currentPosition > 30_000L &&
+                !isLocalSource ->
+                startRecovery("early_completion", "视频提前结束", null)
+            autoAdvance && chapterIndex < request.chapters.lastIndex ->
+                switchChapter(chapterIndex + 1)
+            else -> player.pause()
+        }
+    }
+
+    // 首播取址：20s 硬超时，失败隔 1.5s 自动重试一次，两次不成落失败页
+    LaunchedEffect(chapterIndex, variant == null, failureText) {
+        if (isLocalSource || variant != null || failureText.isNotBlank()) {
             return@LaunchedEffect
         }
-        val keepPos = if (retryTick > 0 || variantIndex >= 0) positionMs else 0L
-        player.setMediaSource(mediaSourceFor(context, variant))
-        player.prepare()
-        val start = when {
-            keepPos > 0 -> keepPos
-            chapterIndex == request.chapterIndex && request.startPositionMs > 0 ->
-                request.startPositionMs
-            skipIntroSec > 0 -> skipIntroSec * 1000L
-            else -> 0L
+        recoveryText = "正在准备播放"
+        onNeedVariants(chapterIndex)
+        var ok = false
+        for (tryIndex in 0..1) {
+            val resolved = withTimeoutOrNull(20_000L) {
+                runCatching { onRecoverResolve(chapterIndex) }.getOrNull()
+            }
+            if (!resolved.isNullOrEmpty()) {
+                ok = true
+                break
+            }
+            if (tryIndex == 0) delay(1500L)
         }
+        if (!ok && variant == null) {
+            terminalFailure("open_exception", "取播放地址失败")
+        }
+    }
+
+    LaunchedEffect(chapterIndex, variant?.url, loadTick) {
+        if (variant == null || variant.url.isBlank()) return@LaunchedEffect
+        errorText = ""
+        firstFrameSeen = false
+        loadStartedAt = System.currentTimeMillis()
+        val start = maxOf(pendingStartMs, skipIntroSec * 1000L)
+            .takeIf { pendingStartMs > 1000L || skipIntroSec > 0 } ?: 0L
+        loadStartPosMs = start
+        player.setMediaSource(
+            mediaSourceFor(
+                context, variant,
+                title = request.drama.title,
+                episodeLabel = request.chapters.getOrNull(chapterIndex)
+                    ?.let { it.episodeLabel.ifBlank { it.title } } ?: "",
+                coverUrl = request.drama.coverUrl,
+            )
+        )
+        player.prepare()
         if (start > 0) player.seekTo(start)
+        player.volume = if (muted) 0f else 1f
         player.playWhenReady = true
+    }
+    // 画面 EQ：全零摘除滤镜走直通（对齐 iOS）
+    LaunchedEffect(eqBrightness, eqContrast, eqSaturation) {
+        runCatching {
+            if (eqBrightness == 0 && eqContrast == 0 && eqSaturation == 0) {
+                player.setVideoEffects(emptyList())
+            } else {
+                player.setVideoEffects(
+                    listOf(PictureEqEffect(eqBrightness, eqContrast, eqSaturation))
+                )
+            }
+        }.onFailure {
+            DiaryStore.add("画面调节应用失败，已回退无滤镜：${it.message ?: ""}")
+            runCatching { player.setVideoEffects(emptyList()) }
+        }
     }
     LaunchedEffect(player) {
         var ticks = 0
+        var lastAdvancePos = 0L
+        var lastAdvanceAt = System.currentTimeMillis()
+        var lastBuffered = 0L
+        var watchdogExtensions = 0
+        var watchdogForLoad = 0L
         while (true) {
             if (!scrubbing) {
                 positionMs = player.currentPosition.coerceAtLeast(0)
                 durationMs = player.duration.takeIf { it != C.TIME_UNSET }
                     ?.coerceAtLeast(0) ?: 0L
             }
-            if (++ticks % 20 == 0 && positionMs > 0) {
-                onProgress(chapterIndex, positionMs, durationMs)
+            val now = System.currentTimeMillis()
+            if (watchdogForLoad != loadStartedAt) {
+                watchdogForLoad = loadStartedAt
+                watchdogExtensions = 0
+                lastBuffered = player.bufferedPosition
+                lastAdvancePos = positionMs
+                lastAdvanceAt = now
             }
-            // 跳片尾：临近结尾自动下一集（每集只跳一次）
-            if (skipOutroSec > 0 && durationMs > skipOutroSec * 1000L &&
+            // 成功清零：越过起始点 1s 且有首帧才清（每链一次，iOS 语义）
+            if (firstFrameSeen && !successCleared &&
+                positionMs > loadStartPosMs + 1000L
+            ) {
+                successCleared = true
+                attempts = 0; refreshes = 0; chainStartedAt = 0L
+                recovering = false; recoveryText = ""
+            }
+            if (positionMs - lastAdvancePos > 250L) {
+                lastAdvancePos = positionMs
+                lastAdvanceAt = now
+            }
+            // 首帧看门狗 8s（缓冲仍在增长最多延长 3 次）
+            if (loadStartedAt > 0 && !firstFrameSeen && !recovering &&
+                failureText.isBlank() &&
+                now - loadStartedAt > 8000L * (watchdogExtensions + 1)
+            ) {
+                val buffered = player.bufferedPosition
+                if (buffered > lastBuffered && watchdogExtensions < 3) {
+                    watchdogExtensions++
+                    lastBuffered = buffered
+                } else if (player.playbackState != Player.STATE_ENDED) {
+                    DiaryStore.add("起播首帧超时 8 秒（ExoPlayer），进入恢复链")
+                    startRecovery("swap_no_start", "起播首帧超时", null)
+                }
+            }
+            // 位置停滞 10s（意图播放 + ready + 未播完）
+            if (player.playWhenReady &&
+                player.playbackState == Player.STATE_READY &&
+                firstFrameSeen && !recovering && failureText.isBlank() &&
+                now - lastAdvanceAt > 10_000L && durationMs > 0 &&
+                positionMs < durationMs - 1000L
+            ) {
+                lastAdvanceAt = now
+                startRecovery("position_stalled_20s", "画面长时间没有进度", null)
+            }
+            // A-B 循环（优先于跳片尾判定）
+            val abA = abAMs
+            val abB = abBMs
+            if (abA != null && abB != null && abB > abA && positionMs >= abB) {
+                player.seekTo(abA)
+                positionMs = abA
+            } else if (autoAdvance && skipOutroSec > 0 &&
+                durationMs > skipOutroSec * 1000L &&
                 positionMs >= durationMs - skipOutroSec * 1000L &&
                 chapterIndex < request.chapters.lastIndex &&
                 outroSkippedChapter != chapterIndex
             ) {
                 outroSkippedChapter = chapterIndex
-                chapterIndex += 1
-                positionMs = 0
-                onChapterChange(chapterIndex)
+                switchChapter(chapterIndex + 1)
             }
-            delay(500)
+            if (++ticks % 20 == 0 && positionMs > 0 && recordHistory) {
+                onProgress(chapterIndex, positionMs, durationMs)
+            }
+            delay(if (abAMs != null && abBMs != null) 100L else 500L)
         }
     }
     LaunchedEffect(speed) { player.setPlaybackParameters(PlaybackParameters(speed)) }
@@ -410,13 +1030,34 @@ fun PlayerScreen(
 
     val chapter = request.chapters.getOrNull(chapterIndex)
     val aspect = ASPECT_OPTIONS[aspectIndex]
+    val containerRatio = when (VIDEO_FIT_KEYS[aspectIndex]) {
+        "auto", "original" -> if (videoAspect > 0f) videoAspect else 16f / 9f
+        else -> aspect.ratio
+    }
+    // PiP 内只渲染视频（隐藏标题/控件/选集/弹幕），回前台恢复全 UI
+    if (isInPip) {
+        Box(Modifier.fillMaxSize().background(Color.Black), Alignment.Center) {
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        this.player = player; useController = false
+                        setResizeMode(aspect.resizeMode)
+                        playerViewRef = this
+                    }
+                },
+                update = { it.setResizeMode(aspect.resizeMode) },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        return
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         if (!locked) {
             Row(
                 Modifier.fillMaxWidth().padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.size(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp).clickable { onBack() }, contentAlignment = Alignment.Center) { LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface) }
+                Box(Modifier.size(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp).clickable { PlaybackHolder.release(context); onBack() }, contentAlignment = Alignment.Center) { LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface) }
                 Spacer(Modifier.size(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -439,7 +1080,7 @@ fun PlayerScreen(
             }
         }
         Box(
-            Modifier.fillMaxWidth().aspectRatio(aspect.ratio)
+            Modifier.fillMaxWidth().aspectRatio(containerRatio)
                 .background(Color.Black),
             Alignment.Center,
         ) {
@@ -448,6 +1089,7 @@ fun PlayerScreen(
                     PlayerView(ctx).apply {
                         this.player = player; useController = false
                         setResizeMode(aspect.resizeMode)
+                        playerViewRef = this
                     }
                 },
                 update = { it.setResizeMode(aspect.resizeMode) },
@@ -461,36 +1103,74 @@ fun PlayerScreen(
                     positionMsProvider = { player.currentPosition },
                 )
             }
-            // 手势层：双击左右快退/快进，长按倍速（松手恢复），
-            // 竖滑左半屏亮度/右半屏音量（对齐 iOS swipeLevels），锁定后禁用
+            // 手势层（对齐 iOS 仲裁）：双击外侧 1/4 快进退/中间播停，
+            // 长按倍速（开关+区域），竖滑：竖屏多集恒切集、横屏中间带切集、
+            // 两侧亮度/音量，其余 swipeLevels 优先于 swipeEpisodes。锁定后禁用。
+            // 注：Android 播放页为滚动列+视频框，手势域只有视频框（iOS 全屏域）。
             if (!locked) {
+                val configuration = LocalConfiguration.current
+                val isLandscape = configuration.orientation ==
+                    android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                val density = LocalDensity.current
                 Box(
                     Modifier.fillMaxSize()
-                        .pointerInput(longPressSpeed, speed, swipeLevels) {
+                        .pointerInput(
+                            longPressSpeed, speed, swipeLevels, swipeEpisodes,
+                            doubleTapSeek, longPressBoostEnabled, boostZone,
+                            boostZoneWidth, isLandscape, chapterIndex,
+                        ) {
                             coroutineScope {
                                 launch {
                                     var longPressed = false
                                     detectTapGestures(
                                         onDoubleTap = { offset ->
-                                            if (offset.x < size.width / 2) {
-                                                player.seekTo(
-                                                    (player.currentPosition - 10_000)
-                                                        .coerceAtLeast(0)
-                                                )
-                                                gestureText = "« 10秒"
-                                            } else {
-                                                player.seekTo(
-                                                    player.currentPosition + 10_000,
-                                                )
-                                                gestureText = "10秒 »"
+                                            val quarter = size.width / 4f
+                                            when {
+                                                !doubleTapSeek -> Unit
+                                                offset.x < quarter -> {
+                                                    player.seekTo(
+                                                        (player.currentPosition - 10_000)
+                                                            .coerceAtLeast(0)
+                                                    )
+                                                    gestureText = "« 10秒"
+                                                }
+                                                offset.x > size.width - quarter -> {
+                                                    player.seekTo(
+                                                        player.currentPosition + 10_000,
+                                                    )
+                                                    gestureText = "10秒 »"
+                                                }
+                                                else -> {
+                                                    if (player.isPlaying) {
+                                                        player.pause()
+                                                    } else {
+                                                        player.play()
+                                                    }
+                                                }
                                             }
                                         },
-                                        onLongPress = {
-                                            longPressed = true
-                                            player.setPlaybackParameters(
-                                                PlaybackParameters(longPressSpeed),
-                                            )
-                                            gestureText = "${longPressSpeed}x 倍速中"
+                                        onLongPress = { offset ->
+                                            val inZone = if (isLandscape) {
+                                                true
+                                            } else if (boostZone == "sides") {
+                                                val centerHalf =
+                                                    size.width * boostZoneWidth / 2f
+                                                val outsideCenter =
+                                                    abs(offset.x - size.width / 2f) > centerHalf
+                                                val midVertical = offset.y in
+                                                    (size.height * 0.25f)..(size.height * 0.75f)
+                                                outsideCenter && midVertical
+                                            } else {
+                                                abs(offset.x - size.width / 2f) <=
+                                                    size.width * boostZoneWidth / 2f
+                                            }
+                                            if (longPressBoostEnabled && inZone) {
+                                                longPressed = true
+                                                player.setPlaybackParameters(
+                                                    PlaybackParameters(longPressSpeed),
+                                                )
+                                                gestureText = "${longPressSpeed}x 倍速中"
+                                            }
                                         },
                                         onPress = {
                                             tryAwaitRelease()
@@ -504,103 +1184,202 @@ fun PlayerScreen(
                                         },
                                     )
                                 }
-                                if (swipeLevels) {
-                                    launch {
-                                        val audioManager = context.getSystemService(
-                                            Context.AUDIO_SERVICE,
-                                        ) as? AudioManager
-                                        var brightnessSide = true
-                                        var startFraction = 0f
-                                        var totalDrag = 0f
-                                        detectVerticalDragGestures(
-                                            onDragStart = { offset ->
-                                                brightnessSide =
-                                                    offset.x < size.width / 2
-                                                totalDrag = 0f
-                                                startFraction = if (brightnessSide) {
-                                                    val current = context
-                                                        .findActivity()?.window
-                                                        ?.attributes
-                                                        ?.screenBrightness ?: -1f
-                                                    if (current >= 0f) {
-                                                        current
-                                                    } else {
-                                                        runCatching {
-                                                            android.provider.Settings
-                                                                .System.getInt(
-                                                                    context
-                                                                        .contentResolver,
-                                                                    android.provider
-                                                                        .Settings.System
-                                                                        .SCREEN_BRIGHTNESS,
-                                                                ) / 255f
-                                                        }.getOrDefault(0.5f)
-                                                    }
+                                launch {
+                                    val audioManager = context.getSystemService(
+                                        Context.AUDIO_SERVICE,
+                                    ) as? AudioManager
+                                    // mode: 0 未定 1 亮度/音量 2 切集 3 忽略
+                                    var mode = 0
+                                    var brightnessSide = true
+                                    var startFraction = 0f
+                                    var totalDrag = 0f
+                                    var startX = 0f
+                                    detectDragGestures(
+                                        onDragStart = { offset ->
+                                            mode = 0
+                                            totalDrag = 0f
+                                            startX = offset.x
+                                            brightnessSide = offset.x < size.width / 2
+                                            startFraction = if (brightnessSide) {
+                                                val current = context
+                                                    .findActivity()?.window
+                                                    ?.attributes
+                                                    ?.screenBrightness ?: -1f
+                                                if (current >= 0f) {
+                                                    current
                                                 } else {
-                                                    val max = audioManager
-                                                        ?.getStreamMaxVolume(
-                                                            AudioManager.STREAM_MUSIC,
-                                                        ) ?: 1
-                                                    val current = audioManager
-                                                        ?.getStreamVolume(
-                                                            AudioManager.STREAM_MUSIC,
-                                                        ) ?: 0
-                                                    if (max > 0) {
-                                                        current.toFloat() / max
-                                                    } else {
-                                                        0f
+                                                    runCatching {
+                                                        android.provider.Settings
+                                                            .System.getInt(
+                                                                context.contentResolver,
+                                                                android.provider.Settings
+                                                                    .System.SCREEN_BRIGHTNESS,
+                                                            ) / 255f
+                                                    }.getOrDefault(0.5f)
+                                                }
+                                            } else {
+                                                val max = audioManager
+                                                    ?.getStreamMaxVolume(
+                                                        AudioManager.STREAM_MUSIC,
+                                                    ) ?: 1
+                                                val current = audioManager
+                                                    ?.getStreamVolume(
+                                                        AudioManager.STREAM_MUSIC,
+                                                    ) ?: 0
+                                                if (max > 0) current.toFloat() / max else 0f
+                                            }
+                                        },
+                                        onDragEnd = {
+                                            if (mode == 2) {
+                                                val threshold = with(density) { 60.dp.toPx() }
+                                                when {
+                                                    totalDrag < -threshold -> {
+                                                        if (chapterIndex <
+                                                            request.chapters.lastIndex
+                                                        ) {
+                                                            switchChapter(chapterIndex + 1)
+                                                        } else {
+                                                            gestureText = "已经是最后一集"
+                                                        }
+                                                    }
+                                                    totalDrag > threshold -> {
+                                                        if (chapterIndex > 0) {
+                                                            switchChapter(chapterIndex - 1)
+                                                        } else {
+                                                            gestureText = "已经是第一集"
+                                                        }
                                                     }
                                                 }
-                                            },
-                                            onVerticalDrag = { change, dragAmount ->
-                                                change.consume()
-                                                totalDrag += dragAmount
+                                            }
+                                            episodeDragPx = 0f
+                                            mode = 0
+                                        },
+                                        onDragCancel = {
+                                            episodeDragPx = 0f
+                                            mode = 0
+                                        },
+                                    ) { change, dragAmount ->
+                                        if (mode == 0) {
+                                            val verticalDominant =
+                                                abs(dragAmount.y) >= abs(dragAmount.x)
+                                            if (!verticalDominant) {
+                                                mode = 3 // 横滑进度不在本批，留仲裁位
+                                            } else {
+                                                val multiEpisode =
+                                                    request.chapters.size > 1
+                                                val inCenterBand =
+                                                    abs(startX - size.width / 2f) <=
+                                                        size.width * boostZoneWidth / 2f
+                                                mode = when {
+                                                    !isLandscape && multiEpisode -> 2
+                                                    isLandscape && inCenterBand &&
+                                                        multiEpisode -> 2
+                                                    swipeLevels -> 1
+                                                    swipeEpisodes && multiEpisode -> 2
+                                                    else -> 3
+                                                }
+                                            }
+                                        }
+                                        if (mode == 1 || mode == 2) change.consume()
+                                        totalDrag += dragAmount.y
+                                        when (mode) {
+                                            1 -> {
                                                 val fraction = (startFraction -
                                                     totalDrag / size.height)
                                                     .coerceIn(0f, 1f)
                                                 if (brightnessSide) {
                                                     context.findActivity()
                                                         ?.window?.let { window ->
-                                                            val attrs =
-                                                                window.attributes
+                                                            val attrs = window.attributes
                                                             attrs.screenBrightness =
-                                                                fraction
-                                                                    .coerceIn(
-                                                                        0.01f, 1f,
-                                                                    )
-                                                            window.attributes =
-                                                                attrs
+                                                                fraction.coerceIn(0.01f, 1f)
+                                                            window.attributes = attrs
                                                         }
-                                                    gestureText = "亮度 " +
-                                                        "${(fraction * 100).toInt()}%"
+                                                    gestureText =
+                                                        "亮度 ${(fraction * 100).toInt()}%"
                                                 } else {
                                                     val max = audioManager
                                                         ?.getStreamMaxVolume(
                                                             AudioManager.STREAM_MUSIC,
                                                         ) ?: 0
                                                     if (max > 0) {
-                                                        audioManager
-                                                            ?.setStreamVolume(
-                                                                AudioManager
-                                                                    .STREAM_MUSIC,
-                                                                (fraction * max)
-                                                                    .toInt()
-                                                                    .coerceIn(0, max),
-                                                                0,
-                                                            )
+                                                        audioManager?.setStreamVolume(
+                                                            AudioManager.STREAM_MUSIC,
+                                                            (fraction * max).toInt()
+                                                                .coerceIn(0, max),
+                                                            0,
+                                                        )
                                                     }
-                                                    gestureText = "音量 " +
-                                                        "${(fraction * 100).toInt()}%"
+                                                    if (fraction > 0f && muted) {
+                                                        muted = false
+                                                        player.volume = 1f
+                                                    }
+                                                    gestureText =
+                                                        "音量 ${(fraction * 100).toInt()}%"
                                                 }
-                                            },
-                                        )
+                                            }
+                                            2 -> {
+                                                episodeDragPx = totalDrag
+                                                val threshold = with(density) { 60.dp.toPx() }
+                                                gestureText = when {
+                                                    totalDrag < -threshold ->
+                                                        if (chapterIndex <
+                                                            request.chapters.lastIndex
+                                                        ) {
+                                                            "松手播放下一集"
+                                                        } else {
+                                                            "已经是最后一集"
+                                                        }
+                                                    totalDrag > threshold ->
+                                                        if (chapterIndex > 0) {
+                                                            "松手播放上一集"
+                                                        } else {
+                                                            "已经是第一集"
+                                                        }
+                                                    else -> ""
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                 )
             }
-            if (buffering && errorText.isBlank()) {
+            // 滑集跟手卡：目标集封面+标题随拖动位移（>8dp 出现）
+            if (abs(episodeDragPx) > 24f) {
+                val targetIndex = if (episodeDragPx < 0) {
+                    chapterIndex + 1
+                } else {
+                    chapterIndex - 1
+                }
+                val target = request.chapters.getOrNull(targetIndex)
+                if (target != null) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.align(Alignment.Center)
+                            .offset { IntOffset(0, episodeDragPx.toInt()) }
+                            .background(
+                                Color.Black.copy(alpha = 0.65f),
+                                RoundedCornerShape(16.dp),
+                            )
+                            .padding(16.dp),
+                    ) {
+                        CoverImage(
+                            request.drama.coverUrl, request.drama.title,
+                            Modifier.size(width = 90.dp, height = 135.dp)
+                                .clip(RoundedCornerShape(10.dp)),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            target.title.ifBlank { "第 ${targetIndex + 1} 集" },
+                            color = Color.White, fontSize = 13.sp,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            if (buffering && failureText.isBlank() && !recovering) {
                 CircularProgressIndicator(color = Color.White)
             }
             if (gestureText.isNotEmpty()) {
@@ -658,30 +1437,96 @@ fun PlayerScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) { LvIconView(LvIcon.LOCK, size = 15.dp, tint = Color.White); Spacer(Modifier.size(6.dp)); Text("解锁", color = Color.White, fontSize = 13.sp) }
                 }
             }
-            if (errorText.isNotBlank()) {
+            if (failureText.isNotBlank()) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(20.dp),
                 ) {
                     Text(
-                        "播放失败：$errorText" +
-                            if (variant?.decryptionKeyHex?.isNotEmpty() == true) {
-                                "（该集为 CENC 加密流，系统 ClearKey 未能解密）"
+                        "暂时无法播放", color = Color.White, fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(failureText, color = Color.White, fontSize = 13.sp)
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = {
+                            // 手动重试：清预算，走重新取址
+                            val keepPos = player.currentPosition.coerceAtLeast(0)
+                            resetRecoveryBudget()
+                            failureText = ""
+                            pendingStartMs = keepPos
+                            if (isLocalSource) {
+                                loadTick++
                             } else {
-                                ""
-                            },
+                                scope.launch {
+                                    val resolved = withTimeoutOrNull(20_000L) {
+                                        runCatching {
+                                            onRecoverResolve(chapterIndex)
+                                        }.getOrNull()
+                                    }
+                                    val chosen = resolved
+                                        ?.firstOrNull { it.isDefault }
+                                        ?: resolved?.firstOrNull()
+                                    if (chosen != null) {
+                                        reloadWith(chosen, keepPos)
+                                    } else {
+                                        terminalFailure(
+                                            "open_exception", "取播放地址失败",
+                                        )
+                                    }
+                                }
+                            }
+                        }) { Text("重试") }
+                        if (player.currentPosition > 0) {
+                            OutlinedButton(onClick = {
+                                resetRecoveryBudget()
+                                failureText = ""
+                                pendingStartMs = 0L
+                                positionMs = 0L
+                                if (isLocalSource) {
+                                    loadTick++
+                                } else {
+                                    scope.launch {
+                                        val resolved = withTimeoutOrNull(20_000L) {
+                                            runCatching {
+                                                onRecoverResolve(chapterIndex)
+                                            }.getOrNull()
+                                        }
+                                        val chosen = resolved
+                                            ?.firstOrNull { it.isDefault }
+                                            ?: resolved?.firstOrNull()
+                                        if (chosen != null) {
+                                            reloadWith(chosen, 0L)
+                                        } else {
+                                            terminalFailure(
+                                                "open_exception", "取播放地址失败",
+                                            )
+                                        }
+                                    }
+                                }
+                            }) { Text("从头播放") }
+                        }
+                        OutlinedButton(onClick = {
+                            PlaybackHolder.release(context)
+                            onBack()
+                        }) { Text("返回") }
+                    }
+                }
+            } else if (recovering || recoveryText.isNotBlank()) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(20.dp),
+                ) {
+                    CircularProgressIndicator(color = Color.White)
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        recoveryText.ifBlank { "正在准备播放" },
                         color = Color.White, fontSize = 13.sp,
                     )
-                    Spacer(Modifier.height(10.dp))
-                    Button(onClick = {
-                        retryTick++
-                        if (request.chapterVariants.isEmpty()) {
-                            onNeedVariants(chapterIndex)
-                        }
-                    }) { Text("重试") }
                 }
             } else if (variant == null) {
-                Text("正在取播放地址…", color = Color.White, fontSize = 13.sp)
+                Text("正在准备播放", color = Color.White, fontSize = 13.sp)
             }
         }
         if (locked) {
@@ -732,12 +1577,7 @@ fun PlayerScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 TextButton(
-                    onClick = {
-                        if (chapterIndex > 0) {
-                            chapterIndex--; positionMs = 0
-                            onChapterChange(chapterIndex)
-                        }
-                    },
+                    onClick = { switchChapter(chapterIndex - 1) },
                     enabled = chapterIndex > 0,
                 ) { Text("上一集") }
                 TextButton(onClick = {
@@ -751,13 +1591,12 @@ fun PlayerScreen(
                 TextButton(onClick = {
                     player.seekTo(player.currentPosition + 10_000)
                 }) { Text("+10秒") }
+                TextButton(onClick = {
+                    muted = !muted
+                    player.volume = if (muted) 0f else 1f
+                }) { Text(if (muted) "恢复声音" else "静音") }
                 TextButton(
-                    onClick = {
-                        if (chapterIndex < request.chapters.lastIndex) {
-                            chapterIndex++; positionMs = 0
-                            onChapterChange(chapterIndex)
-                        }
-                    },
+                    onClick = { switchChapter(chapterIndex + 1) },
                     enabled = chapterIndex < request.chapters.lastIndex,
                 ) { Text("下一集") }
             }
@@ -772,8 +1611,8 @@ fun PlayerScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f).forEach { s ->
-                GlassChip("${s}x", selected = speed == s) { speed = s }
+            listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f).forEach { s ->
+                GlassChip("${s}x", selected = speed == s) { speed = s; onSpeedChange(s) }
             }
         }
         // 画质（常显；多档可切）
@@ -795,8 +1634,10 @@ fun PlayerScreen(
                             v.label.ifBlank { "线路${i + 1}" },
                             selected = i == variantIndex,
                         ) {
-                            positionMs = player.currentPosition
+                            pendingStartMs = player.currentPosition
+                            overrideVariant = null; overrideChapter = -1
                             variantIndex = i
+                            loadTick++
                         }
                     }
                 } else {
@@ -820,6 +1661,142 @@ fun PlayerScreen(
                 }
             }
         }
+        // 画面调节（对齐 iOS sheet 顺序：画面比例后）
+        Text(
+            "画面调节", fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(start = 16.dp, top = 8.dp),
+        )
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+            listOf(
+                Triple("亮度", eqBrightness) { v: Int -> eqBrightness = v },
+                Triple("对比度", eqContrast) { v: Int -> eqContrast = v },
+                Triple("饱和度", eqSaturation) { v: Int -> eqSaturation = v },
+            ).forEach { (label, value, setValue) ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(label, fontSize = 13.sp, modifier = Modifier.size(width = 52.dp, height = 24.dp))
+                    Slider(
+                        value = value.toFloat(),
+                        onValueChange = { setValue(it.toInt()) },
+                        valueRange = -100f..100f,
+                        steps = 199,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        "$value", fontSize = 13.sp,
+                        modifier = Modifier.size(width = 40.dp, height = 24.dp),
+                    )
+                }
+            }
+        }
+        // A-B 循环
+        Text(
+            "A-B 循环", fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(start = 16.dp, top = 8.dp),
+        )
+        FlowRow(
+            Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            GlassChip(
+                abAMs?.let { "A ${formatTime(it)}" } ?: "设 A 点",
+                selected = abAMs != null,
+            ) {
+                abAMs = player.currentPosition
+                if (abBMs != null && abBMs!! <= abAMs!!) abBMs = null
+            }
+            GlassChip(
+                abBMs?.let { "B ${formatTime(it)}" } ?: "设 B 点",
+                selected = abBMs != null,
+            ) {
+                val a = abAMs
+                if (a != null && player.currentPosition > a) {
+                    abBMs = player.currentPosition
+                }
+            }
+            if (abAMs != null || abBMs != null) {
+                GlassChip("清除", selected = false) {
+                    abAMs = null; abBMs = null
+                }
+            }
+        }
+        // 截图（PixelCopy 纯视频帧，PNG 存应用文件 screenshots/，对齐 iOS）
+        FlowRow(
+            Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(onClick = {
+                val view = playerViewRef
+                val surfaceView = view?.videoSurfaceView as? android.view.SurfaceView
+                if (surfaceView == null || surfaceView.width <= 0) {
+                    Toast.makeText(context, "截图失败", Toast.LENGTH_SHORT).show()
+                    return@OutlinedButton
+                }
+                val bitmap = Bitmap.createBitmap(
+                    surfaceView.width, surfaceView.height, Bitmap.Config.ARGB_8888,
+                )
+                PixelCopy.request(
+                    surfaceView, bitmap,
+                    { result ->
+                        if (result != PixelCopy.SUCCESS) {
+                            Toast.makeText(context, "截图失败", Toast.LENGTH_SHORT).show()
+                            return@request
+                        }
+                        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            val saved = runCatching {
+                                // 按视频比例裁掉黑边
+                                val cropped = if (videoAspect > 0f) {
+                                    val viewRatio =
+                                        bitmap.width.toFloat() / bitmap.height
+                                    when {
+                                        viewRatio > videoAspect -> {
+                                            val w = (bitmap.height * videoAspect).toInt()
+                                            Bitmap.createBitmap(
+                                                bitmap, (bitmap.width - w) / 2, 0,
+                                                w, bitmap.height,
+                                            )
+                                        }
+                                        viewRatio < videoAspect -> {
+                                            val h = (bitmap.width / videoAspect).toInt()
+                                            Bitmap.createBitmap(
+                                                bitmap, 0, (bitmap.height - h) / 2,
+                                                bitmap.width, h,
+                                            )
+                                        }
+                                        else -> bitmap
+                                    }
+                                } else {
+                                    bitmap
+                                }
+                                val dir = File(context.filesDir, "screenshots")
+                                dir.mkdirs()
+                                val file = File(
+                                    dir,
+                                    "shot-${System.currentTimeMillis() / 1000}.png",
+                                )
+                                FileOutputStream(file).use { out ->
+                                    cropped.compress(Bitmap.CompressFormat.PNG, 100, out)
+                                }
+                                file.absolutePath
+                            }.getOrNull()
+                            scope.launch(kotlinx.coroutines.Dispatchers.Main) {
+                                Toast.makeText(
+                                    context,
+                                    if (saved != null) "已保存：$saved" else "截图失败",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
+                        }
+                    },
+                    Handler(Looper.getMainLooper()),
+                )
+            }) { Text("截图") }
+            Text(
+                "保存当前帧到应用文件", fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 12.dp),
+            )
+        }
         // 更多：横屏/小窗/锁定/定时/字幕音轨/EQ
         FlowRow(
             Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -836,17 +1813,16 @@ fun PlayerScreen(
             }) { Text("竖屏") }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 OutlinedButton(onClick = {
-                    context.findActivity()?.enterPictureInPictureMode(
-                        PictureInPictureParams.Builder()
-                            .setAspectRatio(Rational(16, 9)).build()
-                    )
+                    buildPipParams()?.let { params ->
+                        context.findActivity()?.enterPictureInPictureMode(params)
+                    }
                 }) { Text("小窗") }
             }
             OutlinedButton(onClick = { locked = true }) { Text("锁定") }
             OutlinedButton(onClick = { showTracks = !showTracks }) {
                 Text("字幕/音轨")
             }
-            OutlinedButton(onClick = { showEq = !showEq }) { Text("EQ") }
+            OutlinedButton(onClick = { showEq = !showEq }) { Text("均衡器") }
         }
         Text(
             "定时停止", fontWeight = FontWeight.Bold,
@@ -857,11 +1833,15 @@ fun PlayerScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            GlassChip("播完本集", selected = sleepEndEpisode) {
+                sleepEndEpisode = !sleepEndEpisode
+                if (sleepEndEpisode) sleepMinutes = 0
+            }
             listOf(0, 15, 30, 60, 90).forEach { minutes ->
                 GlassChip(
                     if (minutes == 0) "关闭" else "$minutes 分钟",
-                    selected = sleepMinutes == minutes,
-                ) { sleepMinutes = minutes }
+                    selected = !sleepEndEpisode && sleepMinutes == minutes,
+                ) { sleepMinutes = minutes; sleepEndEpisode = false }
             }
         }
         // 字幕 / 音轨切换（ExoPlayer track selector）
@@ -1067,12 +2047,7 @@ fun PlayerScreen(
                                     MaterialTheme.colorScheme.surfaceVariant
                                 }
                             )
-                            .clickable {
-                                if (i != chapterIndex) {
-                                    chapterIndex = i; positionMs = 0
-                                    onChapterChange(i)
-                                }
-                            }
+                            .clickable { switchChapter(i) }
                             .padding(horizontal = 12.dp, vertical = 9.dp)
                     ) {
                         Text(

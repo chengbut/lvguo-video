@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Base64
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -23,7 +24,13 @@ import androidx.media3.exoplayer.source.MediaSource
  * 密钥只在内存流转，不落盘、不进日志。
  */
 @OptIn(UnstableApi::class)
-fun mediaSourceFor(context: Context, variant: UiVariant): MediaSource {
+fun mediaSourceFor(
+    context: Context,
+    variant: UiVariant,
+    title: String = "",
+    episodeLabel: String = "",
+    coverUrl: String = "",
+): MediaSource {
     val headers = variant.headers.filterKeys { it.isNotBlank() }
     val userAgent = headers.entries.firstOrNull {
         it.key.equals("User-Agent", ignoreCase = true)
@@ -40,6 +47,15 @@ fun mediaSourceFor(context: Context, variant: UiVariant): MediaSource {
     val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
 
     val builder = MediaItem.Builder().setUri(variant.url)
+        .setMediaMetadata(
+            MediaMetadata.Builder()
+                .setTitle(title.ifBlank { null })
+                .setArtist(episodeLabel.ifBlank { null })
+                .setArtworkUri(coverUrl.ifBlank { null }?.let { android.net.Uri.parse(it) })
+                .setIsBrowsable(false)
+                .setIsPlayable(true)
+                .build()
+        )
     val keyHex = variant.decryptionKeyHex.trim()
     if (keyHex.length == 32) {
         clearKeyLicenseUri(keyHex)?.let { licenseUri ->

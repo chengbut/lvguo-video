@@ -88,9 +88,20 @@ data class UiSettings(
     val longPressSpeed: Float = 2f,
     val skipIntroSec: Int = 0,
     val skipOutroSec: Int = 0,
-    val showClock: Boolean = false,
-    val showSpeedMeter: Boolean = false,
+    val showClock: Boolean = true,
+    val showSpeedMeter: Boolean = true,
     val swipeLevels: Boolean = true,
+    // 播放设置补全（对齐 iOS Stores.swift 键名/默认值）
+    val startMuted: Boolean = false,
+    val keepScreenAwake: Boolean = true,
+    val recordHistory: Boolean = true,
+    val doubleTapSeek: Boolean = true,
+    val swipeEpisodes: Boolean = false,
+    val longPressBoostEnabled: Boolean = true,
+    val boostZone: String = "center", // center / sides
+    val boostZoneWidth: Float = 0.34f,
+    val videoFit: String = "auto", // auto/stretch/crop/fitWidth/fitHeight/original/4:3/16:9
+    val autoAdvance: Boolean = true,
     val diaryUploadEnabled: Boolean = false,
     val diaryUploadRepo: String = "chengbut/lvguo-diary",
     val danmakuEnabled: Boolean = true,
@@ -371,10 +382,34 @@ fun MineScreen(
             ValueRow("当前源", it.name) { onOpenResources() }
         }
         SectionTitle("播放")
+        ValueRow("默认倍速", "${settings.defaultSpeed}x") {
+            val speeds = listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
+            val next = speeds[(speeds.indexOf(settings.defaultSpeed) + 1).mod(speeds.size)]
+            onSettingsChange(settings.copy(defaultSpeed = next))
+        }
+        SwitchRow("默认静音播放", "打开后每次进播放先静音，点音量按钮恢复声音", settings.startMuted) {
+            onSettingsChange(settings.copy(startMuted = it))
+        }
+        ValueRow("跳过片头", if (settings.skipIntroSec == 0) "关闭" else "${settings.skipIntroSec} 秒") {
+            val opts = listOf(0, 5, 10, 15, 30)
+            onSettingsChange(settings.copy(
+                skipIntroSec = opts[(opts.indexOf(settings.skipIntroSec) + 1).mod(opts.size)]))
+        }
+        ValueRow("跳过片尾", if (settings.skipOutroSec == 0) "关闭" else "${settings.skipOutroSec} 秒") {
+            val opts = listOf(0, 10, 30, 60, 90)
+            onSettingsChange(settings.copy(
+                skipOutroSec = opts[(opts.indexOf(settings.skipOutroSec) + 1).mod(opts.size)]))
+        }
+        SwitchRow("播放时保持屏幕常亮", "", settings.keepScreenAwake) {
+            onSettingsChange(settings.copy(keepScreenAwake = it))
+        }
+        SwitchRow("记录观看历史", "", settings.recordHistory) {
+            onSettingsChange(settings.copy(recordHistory = it))
+        }
         SwitchRow("后台播放", "退到后台继续出声", settings.backgroundPlay) {
             onSettingsChange(settings.copy(backgroundPlay = it))
         }
-        SwitchRow("自动小窗", "仅后台播放开启时生效", settings.autoPip) {
+        SwitchRow("自动画中画", "仅后台播放开启时生效", settings.autoPip) {
             onSettingsChange(settings.copy(autoPip = it))
         }
         // 日记自动上报（对齐 iOS「我的→播放」同组位置）：默认关；
@@ -460,25 +495,15 @@ fun MineScreen(
                 )
             }
         }
-        ValueRow("默认倍速", "${settings.defaultSpeed}x") {
-            val speeds = listOf(0.75f, 1f, 1.25f, 1.5f, 2f)
-            val next = speeds[(speeds.indexOf(settings.defaultSpeed) + 1).mod(speeds.size)]
-            onSettingsChange(settings.copy(defaultSpeed = next))
+        SectionTitle("手势与显示")
+        SwitchRow("双击快进 / 快退", "双击画面外侧快进或快退 10 秒", settings.doubleTapSeek) {
+            onSettingsChange(settings.copy(doubleTapSeek = it))
         }
-        ValueRow("长按倍速", "${settings.longPressSpeed}x") {
-            val speeds = listOf(1.5f, 2f, 3f)
-            val next = speeds[(speeds.indexOf(settings.longPressSpeed) + 1).mod(speeds.size)]
-            onSettingsChange(settings.copy(longPressSpeed = next))
+        SwitchRow("滑动调节亮度 / 音量", "左半屏上下滑调亮度，右半屏调音量", settings.swipeLevels) {
+            onSettingsChange(settings.copy(swipeLevels = it))
         }
-        ValueRow("跳过片头", if (settings.skipIntroSec == 0) "关闭" else "${settings.skipIntroSec} 秒") {
-            val opts = listOf(0, 10, 30, 60, 90)
-            onSettingsChange(settings.copy(
-                skipIntroSec = opts[(opts.indexOf(settings.skipIntroSec) + 1).mod(opts.size)]))
-        }
-        ValueRow("跳过片尾", if (settings.skipOutroSec == 0) "关闭" else "${settings.skipOutroSec} 秒") {
-            val opts = listOf(0, 10, 30, 60, 90)
-            onSettingsChange(settings.copy(
-                skipOutroSec = opts[(opts.indexOf(settings.skipOutroSec) + 1).mod(opts.size)]))
+        SwitchRow("滑动切换集数", "上下滑动切换上一集 / 下一集", settings.swipeEpisodes) {
+            onSettingsChange(settings.copy(swipeEpisodes = it))
         }
         SwitchRow("显示时钟", "", settings.showClock) {
             onSettingsChange(settings.copy(showClock = it))
@@ -486,9 +511,37 @@ fun MineScreen(
         SwitchRow("显示网速", "", settings.showSpeedMeter) {
             onSettingsChange(settings.copy(showSpeedMeter = it))
         }
-        SectionTitle("手势与显示")
-        SwitchRow("滑动调节亮度 / 音量", "左半屏上下滑调亮度，右半屏调音量", settings.swipeLevels) {
-            onSettingsChange(settings.copy(swipeLevels = it))
+        SwitchRow("长按倍速", "", settings.longPressBoostEnabled) {
+            onSettingsChange(settings.copy(longPressBoostEnabled = it))
+        }
+        ValueRow("长按倍速倍率", "${settings.longPressSpeed}x") {
+            val speeds = listOf(1.5f, 2f, 2.5f, 3f, 4f)
+            val next = speeds[(speeds.indexOf(settings.longPressSpeed) + 1).mod(speeds.size)]
+            onSettingsChange(settings.copy(longPressSpeed = next))
+        }
+        ValueRow(
+            "长按倍速区域",
+            if (settings.boostZone == "sides") "两侧中间条" else "中央区域",
+        ) {
+            onSettingsChange(settings.copy(
+                boostZone = if (settings.boostZone == "sides") "center" else "sides"))
+        }
+        ValueRow("区域宽度", "${(settings.boostZoneWidth * 100).toInt()}%") {
+            val opts = listOf(0.2f, 0.26f, 0.34f, 0.42f, 0.5f, 0.6f)
+            val idx = opts.indexOfFirst { kotlin.math.abs(it - settings.boostZoneWidth) < 0.01f }
+            onSettingsChange(settings.copy(boostZoneWidth = opts[(idx + 1).mod(opts.size)]))
+        }
+        ValueRow("默认画面比例", when (settings.videoFit) {
+            "stretch" -> "拉伸"; "crop" -> "裁切"; "fitWidth" -> "等宽"
+            "fitHeight" -> "等高"; "original" -> "原始"; "4:3" -> "4:3"
+            "16:9" -> "16:9"; else -> "自动"
+        }) {
+            val opts = listOf(
+                "auto", "stretch", "crop", "fitWidth", "fitHeight",
+                "original", "4:3", "16:9",
+            )
+            onSettingsChange(settings.copy(
+                videoFit = opts[(opts.indexOf(settings.videoFit) + 1).mod(opts.size)]))
         }
         SectionTitle("弹幕与外观")
         SwitchRow("弹幕", "", settings.danmakuEnabled) {

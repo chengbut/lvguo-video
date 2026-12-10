@@ -165,6 +165,25 @@ class MainActivity : ComponentActivity() {
         PipController.enterPip?.invoke()
     }
 
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        PipController.isInPip.value = isInPictureInPictureMode
+        if (!isInPictureInPictureMode) {
+            // 点窗回 App（restore）保持播放；点 X 关闭则 Activity 随即 stop，
+            // 延迟一拍判定，避免误杀
+            window.decorView.postDelayed({
+                if (!isFinishing &&
+                    lifecycle.currentState == androidx.lifecycle.Lifecycle.State.CREATED
+                ) {
+                    com.lvguo.video.playback.PlaybackHolder.release(this)
+                }
+            }, 300)
+        }
+    }
+
     override fun onDestroy() {
         appState.close()
         super.onDestroy()
@@ -298,7 +317,10 @@ fun LvguoApp(
         ) {
             when {
                 login != null -> appState.onLoginClosed()
-                playRequest != null -> playRequest = null
+                playRequest != null -> {
+                    com.lvguo.video.playback.PlaybackHolder.release(this@MainActivity)
+                    playRequest = null
+                }
                 showDiagnostics -> showDiagnostics = false
                 showFileSources -> showFileSources = false
                 showResources -> showResources = false
@@ -359,6 +381,16 @@ fun LvguoApp(
                             showClock = settings.showClock,
                             showSpeedMeter = settings.showSpeedMeter,
                             swipeLevels = settings.swipeLevels,
+                            startMuted = settings.startMuted,
+                            keepScreenAwake = settings.keepScreenAwake,
+                            recordHistory = settings.recordHistory,
+                            doubleTapSeek = settings.doubleTapSeek,
+                            swipeEpisodes = settings.swipeEpisodes,
+                            longPressBoostEnabled = settings.longPressBoostEnabled,
+                            boostZone = settings.boostZone,
+                            boostZoneWidth = settings.boostZoneWidth,
+                            videoFit = settings.videoFit,
+                            autoAdvance = settings.autoAdvance,
                             danmakuEnabled = settings.danmakuEnabled,
                             danmakuPrefs = settings.danmakuPrefs,
                             onLoadDanmaku = { chapterIndex, callback ->
@@ -378,6 +410,19 @@ fun LvguoApp(
                             },
                             onNeedVariants = {
                                 appState.resolveForPlayer(req.drama, it)
+                            },
+                            onRecoverResolve = {
+                                appState.resolveForRecovery(req.drama, it)
+                            },
+                            onPrefetchNeighbors = {
+                                appState.prefetchNeighbors(
+                                    req.drama, it, req.chapters.size,
+                                )
+                            },
+                            onSpeedChange = { speed ->
+                                appState.updateSettings(
+                                    settings.copy(defaultSpeed = speed)
+                                )
                             },
                             onProgress = { idx, pos, dur ->
                                 if (req.chapterVariants.isEmpty()) {

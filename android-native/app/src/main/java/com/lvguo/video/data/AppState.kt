@@ -165,7 +165,8 @@ class AppState(context: Context) {
     // MARK: - 内部缓存（原始模型，resolveMedia 需要 ChapterItem.raw 原样回传）
     private val dramaRaw = HashMap<String, DramaItem>()
     private val chaptersRaw = HashMap<String, List<ChapterItem>>()
-    private val variantCache = HashMap<String, List<UiVariant>>() // "dramaId#chapter"
+    // "dramaId#chapter" -> (变体, 取址时刻)；新鲜度 300 秒（对齐 iOS episodeCache）
+    private val variantCache = HashMap<String, Pair<List<UiVariant>, Long>>()
     private val inFlight = HashMap<String, Deferred<List<UiVariant>>>()
     private var loaded = false
     private var homePage = 0
@@ -481,7 +482,9 @@ class AppState(context: Context) {
         force: Boolean = false,
     ): List<UiVariant> {
         val key = "${drama.id}#$chapterIndex"
-        if (!force) variantCache[key]?.let { return it }
+        if (!force) variantCache[key]?.let { (cached, storedAt) ->
+            if (System.currentTimeMillis() - storedAt < 300_000L) return cached
+        }
         val deferred = synchronized(inFlight) {
             inFlight[key] ?: scope.async(Dispatchers.IO) {
                 resolveVariantsBlocking(drama, chapterIndex)
@@ -493,7 +496,7 @@ class AppState(context: Context) {
             }
         }
         val variants = deferred.await()
-        variantCache[key] = variants
+        variantCache[key] = variants to System.currentTimeMillis()
         return variants
     }
 
@@ -541,6 +544,7 @@ class AppState(context: Context) {
     fun beginPlay(drama: UiDrama, chapterIndex: Int) {
         playDramaId = drama.id
         val cached = variantCache["${drama.id}#$chapterIndex"]
+            ?.takeIf { System.currentTimeMillis() - it.second < 300_000L }?.first
         if (cached != null) {
             playVariants = cached
             playVariantsChapter = chapterIndex
@@ -557,7 +561,15 @@ class AppState(context: Context) {
      */
     fun resolveForPlayer(drama: UiDrama, chapterIndex: Int) {
         if (playDramaId != drama.id) playDramaId = drama.id
-        val force = playVariantsChapter == chapterIndex && playVariants.isNotEmpty()
+        // 切集先发布新鲜缓存（300 秒内），不打穿预解析；强制重取走恢复链
+        val cached = variantCache["${drama.id}#$chapterIndex"]
+            ?.takeIf { System.currentTimeMillis() - it.second < 300_000L }?.first
+        if (cached != null) {
+            playVariants = cached
+            playVariantsChapter = chapterIndex
+            return
+        }
+        val force = false
         scope.launch {
             try {
                 val variants = resolveVariants(drama, chapterIndex, force)
@@ -571,6 +583,34 @@ class AppState(context: Context) {
                 if (playDramaId == drama.id) {
                     message = e.message ?: "取播放地址失败"
                 }
+            }
+        }
+    }
+
+    /**
+     * 恢复链专用取址：force 重取、20 秒硬超时由调用侧 withTimeout 包裹；
+     * 成功后发布到播放页状态。失败抛异常给恢复链消耗 attempt。
+     */
+    suspend fun resolveForRecovery(drama: UiDrama, chapterIndex: Int): List<UiVariant> {
+        val variants = resolveVariants(drama, chapterIndex, force = true)
+        if (playDramaId == drama.id) {
+            playVariants = variants
+            playVariantsChapter = chapterIndex
+        }
+        return variants
+    }
+
+    /**
+     * 相邻集预解析（对齐 iOS：当前集 ready 后顺序预解析下一集再上一集，
+     * 只写缓存不写播放状态，失败静默，新鲜命中不重复）。
+     */
+    fun prefetchNeighbors(drama: UiDrama, chapterIndex: Int, total: Int) {
+        scope.launch {
+            for (target in listOf(chapterIndex + 1, chapterIndex - 1)) {
+                if (target !in 0 until total) continue
+                val cachedAt = variantCache["${drama.id}#$target"]?.second ?: 0L
+                if (System.currentTimeMillis() - cachedAt < 300_000L) continue
+                runCatching { resolveVariants(drama, target, force = false) }
             }
         }
     }
@@ -633,6 +673,7 @@ class AppState(context: Context) {
         durationMs: Long,
     ) {
         if (positionMs <= 0) return
+        if (!settings.recordHistory) return
         val label = chaptersRaw[drama.id]?.getOrNull(chapterIndex)?.episodeLabel
             ?: (chapterIndex + 1).toString()
         historyStore.record(
@@ -746,6 +787,24 @@ class AppState(context: Context) {
         settingsStore.put("showClock", next.showClock)
         settingsStore.put("showSpeedMeter", next.showSpeedMeter)
         settingsStore.put("swipeLevels", next.swipeLevels)
+        // iOS 键名对位（备份/跨端对齐）+ 新播放设置
+        settingsStore.put("speed", next.defaultSpeed.toDouble())
+        settingsStore.put("boostSpeed", next.longPressSpeed.toDouble())
+        settingsStore.put("skipIntroSeconds", next.skipIntroSec)
+        settingsStore.put("skipOutroSeconds", next.skipOutroSec)
+        settingsStore.put("backgroundPlaybackEnabled", next.backgroundPlay)
+        settingsStore.put("autoPictureInPicture", next.autoPip)
+        settingsStore.put("showNetworkSpeed", next.showSpeedMeter)
+        settingsStore.put("startMuted", next.startMuted)
+        settingsStore.put("keepScreenAwake", next.keepScreenAwake)
+        settingsStore.put("recordHistory", next.recordHistory)
+        settingsStore.put("doubleTapSeek", next.doubleTapSeek)
+        settingsStore.put("swipeEpisodes", next.swipeEpisodes)
+        settingsStore.put("longPressBoostEnabled", next.longPressBoostEnabled)
+        settingsStore.put("boostZone", next.boostZone)
+        settingsStore.put("boostZoneWidth", next.boostZoneWidth.toDouble())
+        settingsStore.put("videoFit", next.videoFit)
+        settingsStore.put("autoAdvance", next.autoAdvance)
         settingsStore.put("diaryUploadEnabled", next.diaryUploadEnabled)
         settingsStore.put("diaryUploadRepo", next.diaryUploadRepo)
         settingsStore.put("danmakuEnabled", next.danmakuEnabled)
@@ -781,9 +840,29 @@ class AppState(context: Context) {
         longPressSpeed = settingsStore.getString("longPressSpeed", "2.0").toFloatOrNull() ?: 2f,
         skipIntroSec = settingsStore.getInt("skipIntroSec", 0),
         skipOutroSec = settingsStore.getInt("skipOutroSec", 0),
-        showClock = settingsStore.getBoolean("showClock"),
-        showSpeedMeter = settingsStore.getBoolean("showSpeedMeter"),
+        showClock = settingsStore.getBoolean("showClock", true),
+        showSpeedMeter = settingsStore.getBoolean(
+            "showSpeedMeter", settingsStore.getBoolean("showNetworkSpeed", true),
+        ),
         swipeLevels = settingsStore.getBoolean("swipeLevels", true),
+        startMuted = settingsStore.getBoolean("startMuted"),
+        keepScreenAwake = settingsStore.getBoolean("keepScreenAwake", true),
+        recordHistory = settingsStore.getBoolean("recordHistory", true),
+        doubleTapSeek = settingsStore.getBoolean("doubleTapSeek", true),
+        swipeEpisodes = settingsStore.getBoolean("swipeEpisodes"),
+        longPressBoostEnabled = settingsStore.getBoolean("longPressBoostEnabled", true),
+        boostZone = settingsStore.getString("boostZone", "center")
+            .takeIf { it == "sides" } ?: "center",
+        boostZoneWidth = settingsStore.getDouble("boostZoneWidth", 0.34)
+            .toFloat().coerceIn(0.2f, 0.6f),
+        videoFit = settingsStore.getString("videoFit", "auto")
+            .takeIf {
+                it in listOf(
+                    "auto", "stretch", "crop", "fitWidth", "fitHeight",
+                    "original", "4:3", "16:9",
+                )
+            } ?: "auto",
+        autoAdvance = settingsStore.getBoolean("autoAdvance", true),
         diaryUploadEnabled = settingsStore.getBoolean("diaryUploadEnabled"),
         diaryUploadRepo = settingsStore.getString("diaryUploadRepo", "")
             .trim().ifEmpty { "chengbut/lvguo-diary" },
