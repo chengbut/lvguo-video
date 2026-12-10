@@ -24,6 +24,7 @@ import com.lvguo.video.ui.UiCategory
 import com.lvguo.video.ui.UiChapter
 import com.lvguo.video.ui.UiDownloadItem
 import com.lvguo.video.ui.UiDrama
+import com.lvguo.video.ui.UiFileHistoryItem
 import com.lvguo.video.ui.UiHistoryItem
 import com.lvguo.video.ui.UiModuleItem
 import com.lvguo.video.ui.UiSettings
@@ -174,6 +175,12 @@ class AppState(context: Context) {
         private set
     var backupFilePath by mutableStateOf("")
         private set
+    var storageBreakdown by mutableStateOf<StorageBreakdown?>(null)
+        private set
+    var fileHistoryItems by mutableStateOf<List<UiFileHistoryItem>>(
+        emptyList(),
+    )
+        private set
     // 日记自动上报（对齐 iOS MineView 状态行）
     var diaryTokenDraft by mutableStateOf("")
         private set
@@ -274,7 +281,31 @@ class AppState(context: Context) {
         }
         searchHistory = readSearchHistory()
         publishHistory()
+        applyProxySettings(settings)
         downloadStore.wifiOnly = settings.downloadWifiOnly
+        downloadStore.maxConcurrent = settings.downloadConcurrency
+        downloadStore.bySource = settings.downloadBySource
+        downloadStore.stationResolver = { record ->
+            runCatching {
+                val drama = UiDrama(
+                    id = record.dramaId, source = record.source,
+                    sourceId = record.sourceId, title = record.title,
+                    coverUrl = record.coverUrl,
+                    totalEpisodes = record.totalEpisodes,
+                )
+                val variants = resolveVariantsBlocking(
+                    drama, record.chapterIndex,
+                )
+                val variant = pickDownloadVariant(variants)
+                if (variant == null ||
+                    variant.decryptionKeyHex.isNotEmpty()
+                ) {
+                    null
+                } else {
+                    variant.url to variant.headers
+                }
+            }.getOrNull()
+        }
         downloadStore.onChange = { items ->
             scope.launch { downloads = items }
         }
@@ -330,6 +361,7 @@ class AppState(context: Context) {
             refreshAccountStatuses()
             val storage = withContext(Dispatchers.IO) { storageSummary() }
             settings = settings.copy(storageText = storage)
+            refreshStorage()
         }
     }
 
@@ -1341,14 +1373,23 @@ class AppState(context: Context) {
         publishHistory()
     }
 
+    /** 只清当前源历史（同 iOS 清空当前源历史）。 */
     fun clearHistory() {
-        historyStore.clear()
+        val source = moduleStore.currentSourceId
+        if (source.isEmpty()) {
+            historyStore.clear()
+        } else {
+            historyStore.clear(source)
+        }
         publishHistory()
     }
 
-    /** 清空收藏只摘收藏标记，不删观看进度。 */
+    /** 清空当前源收藏只摘收藏标记，不删观看进度。 */
     fun clearFavorites() {
-        historyStore.favorites.forEach { historyStore.setFavorite(it.dramaId, false) }
+        val source = moduleStore.currentSourceId
+        historyStore.favorites
+            .filter { source.isEmpty() || it.source == source }
+            .forEach { historyStore.setFavorite(it.dramaId, false) }
         publishHistory()
     }
 
@@ -1370,9 +1411,77 @@ class AppState(context: Context) {
                 } else {
                     ""
                 },
+                updatedAt = entry.updatedAt,
+                favorite = entry.favorite,
+                source = entry.source,
+                sourceName = moduleStore.modules
+                    .firstOrNull { it.id == entry.source }?.name
+                    ?: entry.source,
+                episodeNumber = entry.episodeNumber,
+                totalEpisodes = entry.totalEpisodes,
+                finished = entry.finished,
             )
         }
         favorites = historyStore.favorites.map { it.toDramaItem().toUi() }
+        fileHistoryItems = fileSourceStore.records.map { (key, progress) ->
+            UiFileHistoryItem(
+                key = key,
+                title = progress.title,
+                sourceId = progress.sourceId,
+                sourceName = progress.sourceName,
+                ref = progress.ref,
+                positionSec = progress.position,
+                durationSec = progress.duration,
+                updatedAt = progress.updatedAt,
+                favorite = progress.favorite,
+            )
+        }
+    }
+
+    /** 历史页文件侧：续播/删除/收藏/按源清空（6.4）。 */
+    fun openFileHistory(
+        item: UiFileHistoryItem,
+        onReady: (PlayRequest) -> Unit,
+    ) {
+        val source = fileSourceStore.sourceById(item.sourceId)
+        if (source == null) {
+            message = "这个文件源已被删除，无法续播"
+            return
+        }
+        val entry = FileEntry(
+            name = item.title, href = item.ref, isDirectory = false,
+        )
+        prepareFilePlay(source, listOf(entry), 0, onReady)
+    }
+
+    fun deleteFileHistory(item: UiFileHistoryItem) {
+        fileSourceStore.removeProgress(item.key)
+        publishFileSources()
+        publishHistory()
+    }
+
+    fun toggleFileHistoryFavorite(item: UiFileHistoryItem) {
+        fileSourceStore.setFavorite(item.key, !item.favorite)
+        publishFileSources()
+        publishHistory()
+    }
+
+    fun clearFileHistory(favoritesOnly: Boolean) {
+        val sourceId = currentFileSource?.id ?: return
+        if (favoritesOnly) {
+            fileSourceStore.records
+                .filter { it.second.sourceId == sourceId && it.second.favorite }
+                .forEach { fileSourceStore.setFavorite(it.first, false) }
+        } else {
+            fileSourceStore.clearProgress(sourceId)
+        }
+        publishFileSources()
+        publishHistory()
+    }
+
+    fun toggleHistoryFavorite(item: UiHistoryItem) {
+        historyStore.setFavorite(item.drama.id, !item.favorite)
+        publishHistory()
     }
 
     // MARK: - 设置持久化
@@ -1431,7 +1540,40 @@ class AppState(context: Context) {
         refreshDiaryConnDisplay()
         settingsStore.put("proxyEnabled", next.proxyEnabled)
         settingsStore.put("proxyAddress", next.proxyAddress)
+        // 代理 iOS 键名（resource-settings 口径）
+        settingsStore.put("proxyMode", next.proxyMode)
+        settingsStore.put("proxyUrl", next.proxyUrl)
+        val sourceProxies = JSONObject()
+        next.sourceProxyModes.forEach { (id, mode) ->
+            if (mode != "follow") {
+                val entry = JSONObject().put("mode", mode)
+                if (mode == "manual") {
+                    entry.put("url", next.sourceProxyUrls[id] ?: "")
+                }
+                sourceProxies.put(id, entry)
+            }
+        }
+        settingsStore.put("sourceProxies", sourceProxies.toString())
         settingsStore.put("downloadWifiOnly", next.downloadWifiOnly)
+        settingsStore.put("wifiOnlyDownloads", next.downloadWifiOnly)
+        settingsStore.put(
+            "downloadConcurrency",
+            if (next.downloadConcurrency in 1..6) {
+                next.downloadConcurrency
+            } else {
+                2
+            },
+        )
+        settingsStore.put("downloadBySource", next.downloadBySource)
+        settingsStore.put(
+            "downloadQuality",
+            if (next.downloadQuality in listOf(0, 1080, 720, 480)) {
+                next.downloadQuality
+            } else {
+                0
+            },
+        )
+        settingsStore.put("includeVip", next.includeVip)
         settingsStore.pureBlack = next.pureBlack
         settingsStore.themeColorName = next.themeColor
         // 外观三件套 + 封面模糊（iOS AppearanceStore 键名/口径）
@@ -1441,7 +1583,88 @@ class AppState(context: Context) {
         settingsStore.put("blurCoversLaunch", next.blurCoversLaunch)
         settingsStore.put("blurAllCovers", next.blurAllCovers)
         downloadStore.wifiOnly = next.downloadWifiOnly
+        downloadStore.maxConcurrent = next.downloadConcurrency
+        downloadStore.bySource = next.downloadBySource
+        applyProxySettings(next)
         if (!next.downloadWifiOnly) downloadStore.pump()
+    }
+
+    private fun readSourceProxies(): Map<String, Pair<String, String>> {
+        val text = settingsStore.getString("sourceProxies", "")
+        if (text.isBlank()) return emptyMap()
+        val obj = runCatching { JSONObject(text) }.getOrNull()
+            ?: return emptyMap()
+        val out = LinkedHashMap<String, Pair<String, String>>()
+        obj.keys().forEach { id ->
+            val entry = obj.optJSONObject(id) ?: return@forEach
+            val mode = entry.optString("mode", "follow")
+                .takeIf { it in listOf("auto", "direct", "manual") }
+                ?: return@forEach
+            out[id] = mode to if (mode == "manual") {
+                entry.optString("url", "")
+            } else {
+                ""
+            }
+        }
+        return out
+    }
+
+    /** 同步代理快照（改完不用重启，同 iOS generation 机制）。 */
+    private fun applyProxySettings(next: UiSettings) {
+        ProxySettings.configure(
+            ProxySettings.Entry(next.proxyMode, next.proxyUrl),
+            next.sourceProxyModes.mapValues { (id, mode) ->
+                ProxySettings.Entry(mode, next.sourceProxyUrls[id] ?: "")
+            },
+        )
+    }
+
+    /** 下载画质选择（5.8）：精确匹配，否则不高于指定值的最高档。 */
+    private fun pickDownloadVariant(
+        variants: List<UiVariant>,
+    ): UiVariant? {
+        if (variants.isEmpty()) return null
+        val quality = settings.downloadQuality
+        if (quality == 0) {
+            return variants.firstOrNull { it.isDefault }
+                ?: variants.firstOrNull()
+        }
+        return variants.firstOrNull { it.quality == quality }
+            ?: variants.filter { it.quality in 1..quality }
+                .maxByOrNull { it.quality }
+            ?: variants.filter { it.quality > 0 }
+                .minByOrNull { it.quality }
+            ?: variants.firstOrNull { it.isDefault }
+            ?: variants.firstOrNull()
+    }
+
+    private fun episodeSaveBase(
+        drama: UiDrama,
+        chapterIndex: Int,
+    ): String {
+        val chapter = chaptersRaw[drama.id]?.getOrNull(chapterIndex)
+        val label = chapter?.episodeLabel
+            ?.ifEmpty { (chapterIndex + 1).toString() }
+            ?: (chapterIndex + 1).toString()
+        val season = chapter?.season?.trim()?.toIntOrNull()
+            ?.takeIf { it > 0 }
+        val title = DownloadStore.sanitizeFileName(drama.title)
+            .ifEmpty {
+                DownloadStore.sanitizeFileName(chapter?.title ?: "")
+            }
+        if (title.isEmpty()) return ""
+        return if (season != null) {
+            "$title-第${season}季-第${label}集"
+        } else {
+            "$title-第${label}集"
+        }
+    }
+
+    private fun isVipChapter(dramaId: String, chapterIndex: Int): Boolean {
+        val raw = chaptersRaw[dramaId]?.getOrNull(chapterIndex)?.raw
+            ?: return false
+        return raw.opt("vip") == true ||
+            raw.optString("vip") == "true"
     }
 
     private fun readSettings(): UiSettings {
@@ -1543,7 +1766,30 @@ class AppState(context: Context) {
         },
         proxyEnabled = settingsStore.getBoolean("proxyEnabled"),
         proxyAddress = settingsStore.getString("proxyAddress", ""),
-        downloadWifiOnly = settingsStore.getBoolean("downloadWifiOnly", true),
+        proxyMode = settingsStore.getString("proxyMode", "")
+            .takeIf { it in listOf("auto", "direct", "manual") }
+            ?: if (settingsStore.getBoolean("proxyEnabled") &&
+                settingsStore.getString("proxyAddress", "").isNotBlank()
+            ) {
+                "manual"
+            } else {
+                "auto"
+            },
+        proxyUrl = settingsStore.getString("proxyUrl", "")
+            .ifEmpty { settingsStore.getString("proxyAddress", "") },
+        sourceProxyModes = readSourceProxies().mapValues { it.value.first },
+        sourceProxyUrls = readSourceProxies().mapValues { it.value.second },
+        downloadWifiOnly = settingsStore.getBoolean(
+            "wifiOnlyDownloads",
+            settingsStore.getBoolean("downloadWifiOnly", false),
+        ),
+        downloadConcurrency = settingsStore
+            .getInt("downloadConcurrency", 2)
+            .takeIf { it in 1..6 } ?: 2,
+        downloadBySource = settingsStore.getBoolean("downloadBySource"),
+        downloadQuality = settingsStore.getInt("downloadQuality", 0)
+            .takeIf { it in listOf(0, 1080, 720, 480) } ?: 0,
+        includeVip = settingsStore.getBoolean("includeVip"),
         pureBlack = settingsStore.pureBlack,
         themeColor = settingsStore.themeColorName,
         historyTab = settingsStore.getBoolean("historyTab", true),
@@ -1661,7 +1907,7 @@ class AppState(context: Context) {
 
     /** 后台线程调用：下载模块 zip，上限与 ModuleStore.PACKAGE_LIMIT 一致。 */
     private fun downloadPackage(url: String): ByteArray {
-        val conn = URL(url).openConnection() as HttpURLConnection
+        val conn = ProxySettings.openHttp(url, null)
         conn.connectTimeout = 15_000
         conn.readTimeout = 30_000
         conn.instanceFollowRedirects = true
@@ -1722,15 +1968,19 @@ class AppState(context: Context) {
     // MARK: - 下载
 
     fun downloadChapter(drama: UiDrama, chapterIndex: Int) {
+        if (isVipChapter(drama.id, chapterIndex) && !settings.includeVip) {
+            message = "第 ${chapterIndex + 1} 集是 VIP 集，未加入下载" +
+                "（可在「我的 → 下载」打开默认包含 VIP 集）"
+            return
+        }
         message = "正在取下载地址…"
         scope.launch {
             try {
                 val variants = resolveVariants(drama, chapterIndex)
-                val variant = variants.firstOrNull { it.isDefault }
-                    ?: variants.firstOrNull()
-                    ?: throw ModuleException("模块未返回可下载地址")
+                val variant = pickDownloadVariant(variants)
+                    ?: throw ModuleException("模块没有返回可下载地址")
                 if (variant.decryptionKeyHex.isNotEmpty()) {
-                    message = "该集为加密流（CENC），无法离线下载"
+                    message = "加密内容暂不支持下载"
                     return@launch
                 }
                 val chapterTitle = chaptersRaw[drama.id]
@@ -1749,6 +1999,7 @@ class AppState(context: Context) {
                         chapterTitle = chapterTitle,
                         url = variant.url,
                         headers = variant.headers,
+                        saveBase = episodeSaveBase(drama, chapterIndex),
                     )
                 )
             } catch (e: CancellationException) {
@@ -1774,9 +2025,15 @@ class AppState(context: Context) {
                 var skipped = 0
                 for (index in 0 until total) {
                     try {
+                        if (isVipChapter(drama.id, index) &&
+                            !settings.includeVip
+                        ) {
+                            skipped++
+                            continue
+                        }
                         val variants = resolveVariants(drama, index)
-                        val variant = variants.firstOrNull { it.isDefault }
-                            ?: variants.firstOrNull() ?: continue
+                        val variant = pickDownloadVariant(variants)
+                            ?: continue
                         if (variant.decryptionKeyHex.isNotEmpty()) {
                             skipped++
                             continue
@@ -1796,6 +2053,7 @@ class AppState(context: Context) {
                                     ?: "第 ${index + 1} 集",
                                 url = variant.url,
                                 headers = variant.headers,
+                                saveBase = episodeSaveBase(drama, index),
                             )
                         )
                         queued++
@@ -1821,6 +2079,10 @@ class AppState(context: Context) {
     fun retryDownload(item: UiDownloadItem) = downloadStore.retry(item.id)
 
     fun deleteDownload(item: UiDownloadItem) = downloadStore.delete(item.id)
+
+    fun pauseAllDownloads() = downloadStore.pauseAll()
+
+    fun resumeAllDownloads() = downloadStore.resumeAll()
 
     fun clearDoneDownloads() {
         downloadStore.clearDone()
@@ -2106,43 +2368,23 @@ class AppState(context: Context) {
 
     // MARK: - 备份 / 恢复 / 诊断
 
-    /** 备份到应用外部文件目录 backup/，路径经 backupFilePath 供分享。 */
+    /**
+     * 导出备份 zip（9.9，同构 iOS）：清单 + 数据目录全量
+     * （排除 downloads/ 媒体），路径经 backupFilePath 供分享。
+     */
     fun exportBackup() {
         scope.launch {
             try {
                 val file = withContext(Dispatchers.IO) {
-                    val dir = File(
-                        appContext.getExternalFilesDir(null)
-                            ?: appContext.filesDir,
-                        "backup",
-                    ).apply { mkdirs() }
-                    val stamp = SimpleDateFormat(
-                        "yyyyMMdd-HHmmss", Locale.getDefault(),
-                    ).format(Date())
-                    val target = File(dir, "lvguo-backup-$stamp.json")
                     val historyArray = JSONArray()
                     historyStore.entries.forEach {
                         historyArray.put(it.toJSON())
                     }
-                    val moduleArray = JSONArray()
-                    moduleStore.modules.forEach { m ->
-                        moduleArray.put(
-                            JSONObject()
-                                .put("id", m.id)
-                                .put("name", m.name)
-                                .put("version", m.manifest?.version ?: "")
-                                .put("isCurrent", m.id == moduleStore.currentSourceId)
-                        )
-                    }
-                    val root = JSONObject()
-                        .put("app", "lvguo-video")
-                        .put("version", APP_VERSION)
-                        .put("exportedAt", System.currentTimeMillis())
-                        .put("settings", settingsStore.exportJson())
-                        .put("history", historyArray)
-                        .put("modules", moduleArray)
-                    target.writeText(root.toString(2))
-                    target
+                    BackupKit.exportZip(
+                        appContext,
+                        settingsStore.exportJson().toString(),
+                        historyArray.toString(),
+                    )
                 }
                 backupFilePath = file.absolutePath
                 message = "备份已导出：${file.absolutePath}"
@@ -2154,7 +2396,7 @@ class AppState(context: Context) {
         }
     }
 
-    /** 从备份目录最新一份恢复（设置 + 历史/收藏）。 */
+    /** 从备份目录最新一份恢复（zip 优先，兼容旧 JSON）。 */
     fun restoreLatestBackup() {
         scope.launch {
             try {
@@ -2164,11 +2406,14 @@ class AppState(context: Context) {
                             ?: appContext.filesDir,
                         "backup",
                     )
-                    dir.listFiles { f -> f.name.endsWith(".json") }
-                        ?.maxByOrNull { it.lastModified() }
+                    dir.listFiles { f ->
+                        f.name.endsWith(".zip") || f.name.endsWith(".json")
+                    }?.maxByOrNull { it.lastModified() }
                         ?: throw ModuleException("备份目录里没有备份文件")
                 }
-                restoreFromText(withContext(Dispatchers.IO) { file.readText() })
+                restoreFromBytes(
+                    withContext(Dispatchers.IO) { file.readBytes() },
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2179,27 +2424,64 @@ class AppState(context: Context) {
 
     fun hasBackup(): Boolean {
         val dir = File(
-            appContext.getExternalFilesDir(null) ?: appContext.filesDir, "backup",
+            appContext.getExternalFilesDir(null) ?: appContext.filesDir,
+            "backup",
         )
-        return dir.listFiles { f -> f.name.endsWith(".json") }
-            ?.isNotEmpty() == true
+        return dir.listFiles { f ->
+            f.name.endsWith(".zip") || f.name.endsWith(".json")
+        }?.isNotEmpty() == true
     }
 
     fun restoreFromUri(uri: Uri) {
         scope.launch {
             try {
-                val text = withContext(Dispatchers.IO) {
+                val bytes = withContext(Dispatchers.IO) {
                     appContext.contentResolver.openInputStream(uri)
-                        ?.use { it.readBytes().toString(Charsets.UTF_8) }
+                        ?.use { it.readBytes() }
                         ?: throw ModuleException("无法读取所选文件")
                 }
-                restoreFromText(text)
+                restoreFromBytes(bytes)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 message = "恢复失败：${e.message ?: "未知错误"}"
             }
         }
+    }
+
+    private fun restoreFromBytes(bytes: ByteArray) {
+        val isZip = bytes.size >= 4 &&
+            bytes[0] == 'P'.code.toByte() &&
+            bytes[1] == 'K'.code.toByte()
+        if (!isZip) {
+            restoreFromText(bytes.toString(Charsets.UTF_8))
+            return
+        }
+        val result = BackupKit.restoreZip(appContext, bytes)
+        result.settingsJson?.let { text ->
+            runCatching { JSONObject(text) }.getOrNull()
+                ?.let { settingsStore.importJson(it) }
+        }
+        result.historyJson?.let { text ->
+            val array = runCatching { JSONArray(text) }.getOrNull()
+            if (array != null) {
+                val entries = ArrayList<HistoryEntry>()
+                for (i in 0 until array.length()) {
+                    array.optJSONObject(i)
+                        ?.let { HistoryEntry.fromJSON(it) }
+                        ?.let { entries.add(it) }
+                }
+                historyStore.replaceAll(entries)
+            }
+        }
+        settings = readSettings()
+        applyProxySettings(settings)
+        downloadStore.wifiOnly = settings.downloadWifiOnly
+        downloadStore.maxConcurrent = settings.downloadConcurrency
+        downloadStore.bySource = settings.downloadBySource
+        publishHistory()
+        message = "已恢复 ${result.fileCount} 个文件，" +
+            "请从后台划掉应用后重新打开"
     }
 
     private fun restoreFromText(text: String) {
@@ -2218,9 +2500,48 @@ class AppState(context: Context) {
             count = entries.size
         }
         settings = readSettings()
+        applyProxySettings(settings)
         downloadStore.wifiOnly = settings.downloadWifiOnly
         publishHistory()
         message = "已恢复备份（历史/收藏 $count 条，设置已还原）"
+    }
+
+    /** 存储页分类用量刷新（9.7）。 */
+    fun refreshStorage() {
+        scope.launch {
+            storageBreakdown = withContext(Dispatchers.IO) {
+                StorageKit.breakdown(appContext, downloadStore.downloadDir)
+            }
+        }
+    }
+
+    /**
+     * 删除全部数据（9.7，同 iOS）：清数据目录内容 + 下载目录 +
+     * 缓存 + SharedPreferences，完成后提示划掉应用重开。
+     */
+    fun deleteAllData() {
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                downloadStore.pauseAll()
+                appContext.filesDir.listFiles()?.forEach {
+                    it.deleteRecursively()
+                }
+                downloadStore.downloadDir.listFiles()?.forEach {
+                    it.deleteRecursively()
+                }
+                listOfNotNull(
+                    appContext.cacheDir, appContext.externalCacheDir,
+                ).forEach { dir ->
+                    dir.listFiles()?.forEach { it.deleteRecursively() }
+                }
+                appContext.getSharedPreferences(
+                    "lvguo_data", Context.MODE_PRIVATE,
+                ).edit().clear().apply()
+            }
+            CoverLoader.clear()
+            message = "数据已删除，请从后台划掉应用后重新打开。"
+            refreshStorage()
+        }
     }
 
     // MARK: - 日记自动上报（对齐 iOS DiaryUploader + MineView）
@@ -2397,11 +2718,12 @@ class AppState(context: Context) {
                     }
                 total
             }
-            message = "已清理缓存 ${formatBytes(freed)}"
+            message = "缓存已清理（释放 ${formatBytes(freed)}）"
             refreshDiagnostics()
             settings = settings.copy(
                 storageText = withContext(Dispatchers.IO) { storageSummary() }
             )
+            refreshStorage()
         }
     }
 
@@ -2424,6 +2746,7 @@ class AppState(context: Context) {
         fileSources = fileSourceStore.sources
         currentFileSourceId = fileSourceStore.currentSourceId
         fileProgress = fileSourceStore.progress
+        publishHistory()
     }
 
     fun fileClient(source: FileSource): FileSourceClient =

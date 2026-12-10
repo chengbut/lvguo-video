@@ -51,7 +51,7 @@ fun createFileSourceClient(context: Context, source: FileSource): FileSourceClie
 /**
  * 文件源 HTTP 请求统一入口：25 秒级超时（同 iOS FileNetwork），
  * 网络错误翻成 FileSourceFailure 中文文案。返回 (状态码, 正文)。
- * 代理真生效是 Batch 6（9.8），此处不接假开关。
+ * 代理走全局设置（9.8，同 iOS 文件源只用全局）。
  */
 object FileNetwork {
     fun request(
@@ -61,7 +61,7 @@ object FileNetwork {
         body: ByteArray? = null,
     ): Pair<Int, String> {
         val conn = try {
-            URL(url).openConnection() as HttpURLConnection
+            ProxySettings.openHttp(url, null)
         } catch (e: Exception) {
             throw FileSourceFailure("地址无效：${excerptText(url)}")
         }

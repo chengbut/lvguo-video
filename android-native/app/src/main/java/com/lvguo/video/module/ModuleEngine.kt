@@ -1117,7 +1117,9 @@ class HostBridge(
     ): Outcome {
         var connection: HttpURLConnection? = null
         return try {
-            connection = (url.openConnection() as HttpURLConnection).apply {
+            connection = com.lvguo.video.data.ProxySettings.openHttp(
+                url.toString(), manifest.id,
+            ).apply {
                 requestMethod = method
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs

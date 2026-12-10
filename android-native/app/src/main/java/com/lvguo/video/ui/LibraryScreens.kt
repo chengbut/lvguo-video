@@ -44,6 +44,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lvguo.video.data.FileSource
+import com.lvguo.video.data.StorageBreakdown
+import com.lvguo.video.data.StorageKit
 
 /* 历史/收藏/下载/我的/资源模块占位模型，与 iOS Stores/Downloads/ModuleStore 对应。 */
 data class UiHistoryItem(
@@ -53,9 +55,32 @@ data class UiHistoryItem(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val updatedAtText: String = "",
+    val updatedAt: Long = 0L,
+    val favorite: Boolean = false,
+    val source: String = "",
+    val sourceName: String = "",
+    val episodeNumber: Int = 0,
+    val totalEpisodes: Int = 0,
+    val finished: Boolean = false,
 )
 
-enum class DownloadState { QUEUED, DOWNLOADING, PAUSED, DONE, FAILED }
+/** 文件侧历史一条（对齐 iOS FileProgress 行）。 */
+data class UiFileHistoryItem(
+    val key: String,
+    val title: String = "",
+    val sourceId: String = "",
+    val sourceName: String = "",
+    val ref: String = "",
+    val positionSec: Double = 0.0,
+    val durationSec: Double = 0.0,
+    val updatedAt: Long = 0L,
+    val favorite: Boolean = false,
+) {
+    val finished: Boolean
+        get() = durationSec > 1 && positionSec >= durationSec - 1
+}
+
+enum class DownloadState { QUEUED, DOWNLOADING, CONVERTING, PAUSED, DONE, FAILED }
 
 data class UiDownloadItem(
     val id: String = "",
@@ -111,7 +136,17 @@ data class UiSettings(
     val appearance: String = "跟随系统",
     val proxyEnabled: Boolean = false,
     val proxyAddress: String = "",
-    val downloadWifiOnly: Boolean = true,
+    // 代理（9.8，对齐 iOS resource-settings 键名）
+    val proxyMode: String = "auto", // auto/direct/manual
+    val proxyUrl: String = "",
+    val sourceProxyModes: Map<String, String> = emptyMap(),
+    val sourceProxyUrls: Map<String, String> = emptyMap(),
+    val downloadWifiOnly: Boolean = false,
+    // 下载设置（5.7/5.8/5.9，对齐 iOS 键名/默认）
+    val downloadConcurrency: Int = 2,
+    val downloadBySource: Boolean = false,
+    val downloadQuality: Int = 0, // 0/1080/720/480
+    val includeVip: Boolean = false,
     val pureBlack: Boolean = false,
     val themeColor: String = "orange",   // orange/green/blue/purple/pink
     // 外观（对齐 iOS AppearanceStore 键名/默认值）
@@ -133,6 +168,11 @@ private fun PageHeader(title: String, action: String? = null, onAction: () -> Un
     }
 }
 
+/**
+ * 历史/收藏（6.2/6.3/6.4，对齐 iOS HistoryView）：跟随当前源类
+ * （站源/文件），只显示当前源记录；站源按今天/昨天/更早分组，
+ * 两侧共用搜索「搜片名、来源」；收藏页复用同一屏只看收藏。
+ */
 @Composable
 fun HistoryScreen(
     items: List<UiHistoryItem>,
@@ -142,48 +182,275 @@ fun HistoryScreen(
     onDelete: (UiHistoryItem) -> Unit = {},
     onClearAll: () -> Unit = {},
     onSyncHistory: (() -> Unit)? = null,
+    favoritesOnly: Boolean = false,
+    followFile: Boolean = false,
+    currentSourceId: String = "",
+    fileItems: List<UiFileHistoryItem> = emptyList(),
+    onToggleFavorite: (UiHistoryItem) -> Unit = {},
+    onOpenFile: (UiFileHistoryItem) -> Unit = {},
+    onDeleteFile: (UiFileHistoryItem) -> Unit = {},
+    onToggleFileFavorite: (UiFileHistoryItem) -> Unit = {},
+    onClearFile: () -> Unit = {},
 ) {
+    var query by remember { mutableStateOf("") }
+    val title = if (favoritesOnly) "收藏" else "历史"
     Column(Modifier.fillMaxSize()) {
-        PageHeader("历史", if (items.isEmpty()) null else "清空", onClearAll)
+        PageHeader(
+            title,
+            when {
+                followFile && fileItems.isNotEmpty() ->
+                    if (favoritesOnly) "清空当前源收藏" else "清空当前文件源记录"
+                !followFile && items.isNotEmpty() ->
+                    if (favoritesOnly) "清空当前源收藏" else "清空当前源历史"
+                else -> null
+            },
+        ) { if (followFile) onClearFile() else onClearAll() }
         if (sourceName.isNotBlank() || onSyncHistory != null) {
-            Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (sourceName.isNotBlank()) Text("当前源：$sourceName", fontSize = 12.sp,
+            Row(
+                Modifier.padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (sourceName.isNotBlank()) Text(
+                    "当前源：$sourceName", fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f))
-                if (onSyncHistory != null) TextButton(onClick = onSyncHistory) { Text("同步历史") }
+                    modifier = Modifier.weight(1f),
+                )
+                if (onSyncHistory != null && !followFile) {
+                    TextButton(onClick = onSyncHistory) { Text("同步历史") }
+                }
             }
         }
-        if (items.isEmpty()) { EmptyState("还没有观看记录，去首页挑一部吧"); return@Column }
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(items, key = { it.drama.id + it.chapterIndex }) { item ->
-                GlassCard(Modifier.fillMaxWidth().tvFocusHighlight(), onClick = { onOpen(item) }) {
-                    Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        CoverImage(item.drama.coverUrl, item.drama.title,
-                            Modifier.size(width = 52.dp, height = 78.dp).clip(RoundedCornerShape(10.dp)),
-                            blur = blurCovers)
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(item.drama.title, fontWeight = FontWeight.Medium, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis)
-                            Text(listOf(item.chapterTitle,
-                                if (item.positionMs > 0) "看到 ${formatTime(item.positionMs)}" else "",
-                                item.updatedAtText).filter { it.isNotBlank() }.joinToString(" · "),
-                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            if (item.durationMs > 0) {
-                                Spacer(Modifier.height(6.dp))
-                                LinearProgressIndicator(
-                                    progress = { (item.positionMs.toFloat() / item.durationMs)
-                                        .coerceIn(0f, 1f) },
-                                    modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(
+            query, { query = it },
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            placeholder = { Text("搜片名、来源") },
+            singleLine = true,
+            trailingIcon = if (query.isNotEmpty()) {
+                { TextButton(onClick = { query = "" }) { Text("清除") } }
+            } else {
+                null
+            },
+        )
+        val keyword = query.trim().lowercase()
+        if (followFile) {
+            val shown = fileItems.filter { item ->
+                item.sourceId == currentSourceId &&
+                    (!favoritesOnly || item.favorite) &&
+                    (keyword.isEmpty() ||
+                        item.title.lowercase().contains(keyword) ||
+                        item.sourceName.lowercase().contains(keyword))
+            }.sortedByDescending { it.updatedAt }
+            if (shown.isEmpty()) {
+                EmptyState(
+                    when {
+                        keyword.isNotEmpty() -> "没有匹配的记录"
+                        favoritesOnly ->
+                            "这个文件源还没有收藏"
+                        else -> "这个文件源还没有播放记录"
+                    },
+                )
+                return@Column
+            }
+            LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(shown, key = { it.key }) { item ->
+                    GlassCard(
+                        Modifier.fillMaxWidth().tvFocusHighlight(),
+                        onClick = { onOpenFile(item) },
+                    ) {
+                        Row(
+                            Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    item.title.ifBlank { "文件" },
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val status = when {
+                                    item.finished -> "已看完"
+                                    item.positionSec > 0 -> "看到 " +
+                                        formatTime(
+                                            (item.positionSec * 1000).toLong(),
+                                        )
+                                    else -> "未开始"
+                                }
+                                Text(
+                                    listOf(item.sourceName, status)
+                                        .filter { it.isNotBlank() }
+                                        .joinToString(" · "),
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                )
+                                if (item.durationSec > 0) {
+                                    Spacer(Modifier.height(6.dp))
+                                    LinearProgressIndicator(
+                                        progress = {
+                                            (item.positionSec /
+                                                item.durationSec)
+                                                .toFloat().coerceIn(0f, 1f)
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+                            TextButton(
+                                onClick = { onToggleFileFavorite(item) },
+                            ) {
+                                Text(
+                                    if (item.favorite) "取消收藏" else "收藏",
+                                )
+                            }
+                            TextButton(onClick = { onDeleteFile(item) }) {
+                                Text("删除")
                             }
                         }
-                        TextButton(onClick = { onDelete(item) }) { Text("删除") }
+                    }
+                }
+            }
+            return@Column
+        }
+        val shown = items.filter { item ->
+            (currentSourceId.isEmpty() || item.source == currentSourceId) &&
+                (!favoritesOnly || item.favorite) &&
+                (keyword.isEmpty() ||
+                    item.drama.title.lowercase().contains(keyword) ||
+                    item.sourceName.lowercase().contains(keyword) ||
+                    item.source.lowercase().contains(keyword))
+        }.sortedByDescending { it.updatedAt }
+        if (shown.isEmpty()) {
+            EmptyState(
+                when {
+                    keyword.isNotEmpty() -> "没有匹配的观看记录"
+                    favoritesOnly -> "暂无收藏"
+                    else -> "「$sourceName」还没有观看记录"
+                },
+            )
+            return@Column
+        }
+        val todayStart = startOfDayOffset(0)
+        val yesterdayStart = startOfDayOffset(-1)
+        val groups = listOf(
+            "今天" to shown.filter { it.updatedAt >= todayStart },
+            "昨天" to shown.filter {
+                it.updatedAt in yesterdayStart until todayStart
+            },
+            "更早" to shown.filter { it.updatedAt < yesterdayStart },
+        ).filter { it.second.isNotEmpty() }
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            groups.forEach { (groupTitle, groupItems) ->
+                item(key = "group-$groupTitle") {
+                    Text(
+                        groupTitle, fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+                items(
+                    groupItems,
+                    key = { it.drama.id + it.chapterIndex },
+                ) { item ->
+                    GlassCard(
+                        Modifier.fillMaxWidth().tvFocusHighlight(),
+                        onClick = { onOpen(item) },
+                    ) {
+                        Row(
+                            Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CoverImage(
+                                item.drama.coverUrl, item.drama.title,
+                                Modifier.size(width = 52.dp, height = 78.dp)
+                                    .clip(RoundedCornerShape(10.dp)),
+                                blur = blurCovers,
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    (if (item.favorite) "★ " else "") +
+                                        item.drama.title,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val status = when {
+                                    item.finished &&
+                                        (item.totalEpisodes <= 0 ||
+                                            item.episodeNumber >=
+                                            item.totalEpisodes) -> "已看完"
+                                    item.totalEpisodes > 0 ->
+                                        "看到第 ${item.episodeNumber} 集" +
+                                            " / 共 ${item.totalEpisodes} 集"
+                                    item.episodeNumber > 0 ->
+                                        "看到第 ${item.episodeNumber} 集"
+                                    else -> item.chapterTitle
+                                }
+                                Text(
+                                    listOf(status, item.sourceName)
+                                        .filter { it.isNotBlank() }
+                                        .joinToString(" · "),
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                )
+                                if (item.durationMs > 0) {
+                                    Spacer(Modifier.height(6.dp))
+                                    LinearProgressIndicator(
+                                        progress = {
+                                            (item.positionMs.toFloat() /
+                                                item.durationMs)
+                                                .coerceIn(0f, 1f)
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                TextButton(
+                                    onClick = { onToggleFavorite(item) },
+                                ) {
+                                    Text(
+                                        if (item.favorite) {
+                                            "取消收藏"
+                                        } else {
+                                            "收藏"
+                                        },
+                                    )
+                                }
+                                TextButton(onClick = { onDelete(item) }) {
+                                    Text("删除")
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
+}
+
+private fun startOfDayOffset(days: Int): Long {
+    val calendar = java.util.Calendar.getInstance()
+    calendar.set(java.util.Calendar.HOUR_OF_DAY, 0)
+    calendar.set(java.util.Calendar.MINUTE, 0)
+    calendar.set(java.util.Calendar.SECOND, 0)
+    calendar.set(java.util.Calendar.MILLISECOND, 0)
+    calendar.add(java.util.Calendar.DAY_OF_YEAR, days)
+    return calendar.timeInMillis
 }
 
 @Composable
@@ -195,20 +462,33 @@ fun FavoritesScreen(
     onRemove: (UiDrama) -> Unit = {},
     onClearAll: () -> Unit = {},
 ) {
+    // 收藏页复用历史屏（favoritesOnly）在 MainActivity 接线；
+    // 此入口保留兼容旧调用，网格形态不变。
     Column(Modifier.fillMaxSize()) {
-        PageHeader("收藏", if (items.isEmpty()) null else "清空", onClearAll)
-        if (sourceName.isNotBlank()) Text("当前源：$sourceName", fontSize = 12.sp,
+        PageHeader("收藏", if (items.isEmpty()) null else "清空当前源收藏", onClearAll)
+        if (sourceName.isNotBlank()) Text(
+            "当前源：$sourceName", fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp))
-        if (items.isEmpty()) { EmptyState("还没有收藏，详情页点星标收藏"); return@Column }
-        LazyVerticalGrid(GridCells.Fixed(gridColumns()), Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
+            modifier = Modifier.padding(horizontal = 16.dp),
+        )
+        if (items.isEmpty()) {
+            EmptyState("暂无收藏")
+            return@Column
+        }
+        LazyVerticalGrid(
+            GridCells.Fixed(gridColumns()), Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp,
+            ),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             items(items, key = { it.id }) { drama ->
                 Column {
                     DramaCard(drama, blurCover = blurCovers) { onOpen(drama) }
-                    TextButton(onClick = { onRemove(drama) }) { Text("取消收藏", fontSize = 12.sp) }
+                    TextButton(onClick = { onRemove(drama) }) {
+                        Text("取消收藏", fontSize = 12.sp)
+                    }
                 }
             }
         }
@@ -224,68 +504,202 @@ fun DownloadsScreen(
     onRetry: (UiDownloadItem) -> Unit = {},
     onDelete: (UiDownloadItem) -> Unit = {},
     onClearDone: () -> Unit = {},
+    onPauseAll: () -> Unit = {},
+    onResumeAll: () -> Unit = {},
+    onExport: (UiDownloadItem) -> Unit = {},
 ) {
     var segment by remember { mutableStateOf(0) }
+    var pendingDelete by remember { mutableStateOf<UiDownloadItem?>(null) }
+    pendingDelete?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除下载「${item.drama.title}」？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    onDelete(item)
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
     val shown = items.filter {
-        if (segment == 0) it.state != DownloadState.DONE else it.state == DownloadState.DONE
+        if (segment == 0) it.state != DownloadState.DONE
+        else it.state == DownloadState.DONE
     }
     Column(Modifier.fillMaxSize()) {
-        PageHeader("下载", if (items.any { it.state == DownloadState.DONE }) "清已完成" else null,
-            onClearDone)
-        // 对照 iOS 下载页分段：下载中 / 已下载
-        Row(Modifier.padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            GlassChip("下载中 ${items.count { it.state != DownloadState.DONE }}",
-                selected = segment == 0) { segment = 0 }
-            GlassChip("已下载 ${items.count { it.state == DownloadState.DONE }}",
-                selected = segment == 1) { segment = 1 }
+        PageHeader(
+            "下载",
+            if (items.any { it.state == DownloadState.DONE }) {
+                "清已完成"
+            } else {
+                null
+            },
+            onClearDone,
+        )
+        Row(
+            Modifier.padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            GlassChip(
+                "下载中 ${items.count { it.state != DownloadState.DONE }}",
+                selected = segment == 0,
+            ) { segment = 0 }
+            GlassChip(
+                "已下载 ${items.count { it.state == DownloadState.DONE }}",
+                selected = segment == 1,
+            ) { segment = 1 }
+            Spacer(Modifier.weight(1f))
+            if (items.any {
+                    it.state == DownloadState.QUEUED ||
+                        it.state == DownloadState.DOWNLOADING
+                }
+            ) {
+                TextButton(onClick = onPauseAll) { Text("全部暂停") }
+            }
+            if (items.any {
+                    it.state == DownloadState.PAUSED ||
+                        it.state == DownloadState.FAILED
+                }
+            ) {
+                TextButton(onClick = onResumeAll) { Text("全部继续") }
+            }
         }
         if (shown.isEmpty()) {
-            EmptyState(if (segment == 0) "没有下载中的任务，在详情页点下载选集"
-                else "还没有已下载的视频")
+            EmptyState(
+                if (segment == 0) {
+                    "暂无下载中的任务"
+                } else {
+                    "暂无已下载"
+                },
+            )
+            Text(
+                "在详情页点『下载选集』选集数，或在文件浏览页点下载按钮。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
             return@Column
         }
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             items(shown, key = { it.id }) { item ->
-                GlassCard(Modifier.fillMaxWidth().tvFocusHighlight(), onClick = if (item.state == DownloadState.DONE) ({ onPlay(item) }) else null) {
-                    Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        CoverImage(item.drama.coverUrl, item.drama.title,
-                            Modifier.size(width = 52.dp, height = 78.dp).clip(RoundedCornerShape(10.dp)),
-                            blur = blurCovers)
+                GlassCard(
+                    Modifier.fillMaxWidth().tvFocusHighlight(),
+                    onClick = if (item.state == DownloadState.DONE) {
+                        { onPlay(item) }
+                    } else {
+                        null
+                    },
+                ) {
+                    Row(
+                        Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CoverImage(
+                            item.drama.coverUrl, item.drama.title,
+                            Modifier.size(width = 52.dp, height = 78.dp)
+                                .clip(RoundedCornerShape(10.dp)),
+                            blur = blurCovers,
+                        )
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(item.drama.title, fontWeight = FontWeight.Medium, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis)
+                            Text(
+                                item.drama.title,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             val stateText = when (item.state) {
-                                DownloadState.QUEUED -> "排队中"
-                                DownloadState.DOWNLOADING -> "下载中 ${(item.progress * 100).toInt()}%"
-                                DownloadState.PAUSED -> "已暂停 ${(item.progress * 100).toInt()}%"
-                                DownloadState.DONE -> "已完成"
-                                DownloadState.FAILED -> "失败"
+                                DownloadState.QUEUED -> "等待下载"
+                                DownloadState.DOWNLOADING ->
+                                    "正在下载 ${(item.progress * 100).toInt()}%"
+                                DownloadState.CONVERTING -> "正在处理"
+                                DownloadState.PAUSED ->
+                                    "已暂停 ${(item.progress * 100).toInt()}%"
+                                DownloadState.DONE -> "已下载"
+                                DownloadState.FAILED -> "下载失败"
                             }
-                            Text(listOf(item.chapterTitle, stateText, item.sizeText)
-                                .filter { it.isNotBlank() }.joinToString(" · "),
-                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                listOf(
+                                    item.chapterTitle, stateText,
+                                    item.sizeText,
+                                ).filter { it.isNotBlank() }
+                                    .joinToString(" · "),
+                                fontSize = 12.sp,
+                                color = if (
+                                    item.state == DownloadState.FAILED
+                                ) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme
+                                        .onSurfaceVariant
+                                },
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             if (item.state == DownloadState.DOWNLOADING ||
-                                item.state == DownloadState.PAUSED) {
+                                item.state == DownloadState.QUEUED ||
+                                item.state == DownloadState.PAUSED ||
+                                item.state == DownloadState.CONVERTING
+                            ) {
                                 Spacer(Modifier.height(6.dp))
                                 LinearProgressIndicator(
-                                    progress = { item.progress.coerceIn(0f, 1f) },
-                                    modifier = Modifier.fillMaxWidth())
+                                    progress = {
+                                        if (item.state ==
+                                            DownloadState.CONVERTING
+                                        ) {
+                                            1f
+                                        } else {
+                                            item.progress.coerceIn(0f, 1f)
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
                             }
                         }
                         Column(horizontalAlignment = Alignment.End) {
                             when (item.state) {
-                                DownloadState.DONE ->
-                                    TextButton(onClick = { onPlay(item) }) { Text("播放") }
+                                DownloadState.DONE -> {
+                                    TextButton(onClick = { onPlay(item) }) {
+                                        Text("播放")
+                                    }
+                                    TextButton(
+                                        onClick = { onExport(item) },
+                                    ) { Text("导出") }
+                                }
                                 DownloadState.FAILED ->
-                                    TextButton(onClick = { onRetry(item) }) { Text("重试") }
-                                else -> TextButton(onClick = { onPauseResume(item) }) {
-                                    Text(if (item.state == DownloadState.PAUSED) "继续" else "暂停")
+                                    TextButton(onClick = { onRetry(item) }) {
+                                        Text("重试")
+                                    }
+                                DownloadState.CONVERTING -> {}
+                                else -> TextButton(
+                                    onClick = { onPauseResume(item) },
+                                ) {
+                                    Text(
+                                        if (item.state ==
+                                            DownloadState.PAUSED
+                                        ) {
+                                            "继续"
+                                        } else {
+                                            "暂停"
+                                        },
+                                    )
                                 }
                             }
-                            TextButton(onClick = { onDelete(item) }) { Text("删除") }
+                            TextButton(
+                                onClick = { pendingDelete = item },
+                            ) { Text("删除") }
                         }
                     }
                 }
@@ -361,8 +775,98 @@ fun MineScreen(
     onDiaryValidate: () -> Unit = {},
     onDiaryManualUpload: () -> Unit = {},
     onOpenHistory: () -> Unit = {},
+    storage: StorageBreakdown? = null,
+    onRefreshStorage: () -> Unit = {},
+    onClearCache: () -> Unit = {},
+    onDeleteAllData: () -> Unit = {},
 ) {
-    var proxyDraft by remember(settings.proxyAddress) { mutableStateOf(settings.proxyAddress) }
+    var showDeleteAll by remember { mutableStateOf(false) }
+    var proxyEditTarget by remember { mutableStateOf<String?>(null) }
+    var proxyDraft by remember { mutableStateOf("") }
+    if (showDeleteAll) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAll = false },
+            title = { Text("删除全部数据？") },
+            text = {
+                Text(
+                    "将删除所有用户、追剧、观看记录、设置、已安装模块、" +
+                        "缓存和已下载的视频，无法恢复。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteAll = false
+                    onDeleteAllData()
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAll = false }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+    proxyEditTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { proxyEditTarget = null },
+            title = {
+                Text(
+                    if (target.isEmpty()) {
+                        "代理地址"
+                    } else {
+                        val name = modules.firstOrNull { it.id == target }
+                            ?.name ?: target
+                        "$name · 代理地址"
+                    },
+                )
+            },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        proxyDraft, { proxyDraft = it },
+                        placeholder = { Text("http://127.0.0.1:7890") },
+                        singleLine = true,
+                    )
+                    Text(
+                        "支持 HTTP、HTTPS、SOCKS5",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val url = proxyDraft.trim()
+                    if (url.isNotEmpty()) {
+                        onSettingsChange(
+                            if (target.isEmpty()) {
+                                settings.copy(
+                                    proxyMode = "manual", proxyUrl = url,
+                                    proxyEnabled = true,
+                                    proxyAddress = url,
+                                )
+                            } else {
+                                settings.copy(
+                                    sourceProxyModes =
+                                        settings.sourceProxyModes +
+                                            (target to "manual"),
+                                    sourceProxyUrls =
+                                        settings.sourceProxyUrls +
+                                            (target to url),
+                                )
+                            },
+                        )
+                    }
+                    proxyEditTarget = null
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { proxyEditTarget = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
     var showDanmakuSettings by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         PageHeader("我的")
@@ -641,25 +1145,183 @@ fun MineScreen(
                 ))
             }
         }
-        SectionTitle("下载与存储")
-        SwitchRow("仅 Wi-Fi 下载", "", settings.downloadWifiOnly) {
+        SectionTitle("下载")
+        ValueRow(
+            "默认画质",
+            when (settings.downloadQuality) {
+                1080 -> "1080P"; 720 -> "720P"; 480 -> "480P"
+                else -> "自动（优先高清）"
+            },
+        ) {
+            val opts = listOf(0, 1080, 720, 480)
+            onSettingsChange(settings.copy(
+                downloadQuality = opts[
+                    (opts.indexOf(settings.downloadQuality) + 1)
+                        .mod(opts.size)
+                ],
+            ))
+        }
+        SwitchRow(
+            "默认包含 VIP 集",
+            "VIP 集可能仅提供试看内容，下载前仍可调整选择",
+            settings.includeVip,
+        ) {
+            onSettingsChange(settings.copy(includeVip = it))
+        }
+        ValueRow("同时下载数量", "${settings.downloadConcurrency}") {
+            val next = settings.downloadConcurrency % 6 + 1
+            onSettingsChange(settings.copy(downloadConcurrency = next))
+        }
+        SwitchRow(
+            "按站源分类保存",
+            "新任务放入各站源的子目录，已有下载继续使用原位置",
+            settings.downloadBySource,
+        ) {
+            onSettingsChange(settings.copy(downloadBySource = it))
+        }
+        SwitchRow(
+            "仅 Wi-Fi 下载",
+            "蜂窝网络下不启动新下载，单个请求也不走蜂窝",
+            settings.downloadWifiOnly,
+        ) {
             onSettingsChange(settings.copy(downloadWifiOnly = it))
         }
-        if (settings.storageText.isNotBlank()) ValueRow("存储占用", settings.storageText)
-        ValueRow("备份数据", "") { onBackup() }
-        ValueRow("恢复数据", "") { onRestore() }
-        SectionTitle("代理")
-        SwitchRow("启用代理", "", settings.proxyEnabled) {
-            onSettingsChange(settings.copy(proxyEnabled = it))
+        SectionTitle("存储")
+        if (storage != null) {
+            ValueRow(
+                "已使用 ${StorageKit.sizeText(storage.usedBytes)}",
+                "剩余 ${StorageKit.sizeText(storage.freeBytes)}" +
+                    " · ${storage.downloadFileCount} 个下载文件",
+            ) { onRefreshStorage() }
+            ValueRow("下载", StorageKit.sizeText(storage.downloadsBytes))
+            ValueRow("模块", StorageKit.sizeText(storage.modulesBytes))
+            ValueRow("缓存", StorageKit.sizeText(storage.cacheBytes))
+            ValueRow("其他数据", StorageKit.sizeText(storage.otherBytes))
+            ValueRow("当前下载目录", storage.downloadDirPath)
+            ValueRow("刷新用量", "") { onRefreshStorage() }
+        } else if (settings.storageText.isNotBlank()) {
+            ValueRow("存储占用", settings.storageText) {
+                onRefreshStorage()
+            }
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(proxyDraft, { proxyDraft = it }, Modifier.weight(1f),
-                placeholder = { Text("http://127.0.0.1:7890") }, singleLine = true)
-            Spacer(Modifier.width(8.dp))
-            OutlinedButton(onClick = {
-                onSettingsChange(settings.copy(proxyAddress = proxyDraft.trim()))
-            }) { Text("保存") }
+        ValueRow(
+            "清理缓存",
+            "海报、目录和榜单会重新加载",
+        ) { onClearCache() }
+        ValueRow(
+            "删除全部数据",
+            "删除用户、记录、设置、站源模块、缓存和已下载的视频",
+        ) { showDeleteAll = true }
+        SectionTitle("备份")
+        ValueRow(
+            "导出备份",
+            "包含本地用户、追剧、观看记录、设置、站源开关和已安装模块，不含视频文件",
+        ) { onBackup() }
+        ValueRow(
+            "恢复备份",
+            "替换本机的用户、追剧、观看记录、设置和站源开关，已下载视频保留，完成后重启应用生效",
+        ) { onRestore() }
+        SectionTitle("代理")
+        if (settings.proxyMode == "manual" &&
+            com.lvguo.video.data.ProxySettings
+                .parseProxy(settings.proxyUrl) == null
+        ) {
+            Text(
+                "代理地址格式无效，当前按直连处理",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+        }
+        ValueRow(
+            "连接方式",
+            when (settings.proxyMode) {
+                "direct" -> "直连"
+                "manual" -> "手动代理"
+                else -> "自动"
+            },
+        ) {
+            when (settings.proxyMode) {
+                "auto" -> onSettingsChange(
+                    settings.copy(proxyMode = "direct"),
+                )
+                "direct" -> {
+                    proxyDraft = settings.proxyUrl
+                    proxyEditTarget = ""
+                }
+                else -> onSettingsChange(
+                    settings.copy(proxyMode = "auto"),
+                )
+            }
+        }
+        if (settings.proxyMode == "auto") {
+            Text(
+                com.lvguo.video.data.ProxySettings.systemProxyText(),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+        }
+        if (settings.proxyMode == "manual") {
+            ValueRow(
+                "代理地址",
+                if (settings.proxyUrl.isBlank()) "未设置" else "已设置",
+            ) {
+                proxyDraft = settings.proxyUrl
+                proxyEditTarget = ""
+            }
+        }
+        val proxyModules = modules.filter { !it.isFileSource }
+        if (proxyModules.isNotEmpty()) {
+            Text(
+                "站源单独设置后，该站源的请求、播放与下载优先使用这里的方式",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            proxyModules.forEach { module ->
+                val mode = settings.sourceProxyModes[module.id] ?: "follow"
+                ValueRow(
+                    module.name,
+                    when (mode) {
+                        "auto" -> "自动"
+                        "direct" -> "直连"
+                        "manual" -> "手动代理"
+                        else -> "跟随全局"
+                    },
+                ) {
+                    when (mode) {
+                        "follow" -> onSettingsChange(settings.copy(
+                            sourceProxyModes =
+                                settings.sourceProxyModes +
+                                    (module.id to "auto"),
+                        ))
+                        "auto" -> onSettingsChange(settings.copy(
+                            sourceProxyModes =
+                                settings.sourceProxyModes +
+                                    (module.id to "direct"),
+                        ))
+                        "direct" -> {
+                            proxyDraft =
+                                settings.sourceProxyUrls[module.id] ?: ""
+                            proxyEditTarget = module.id
+                        }
+                        else -> onSettingsChange(settings.copy(
+                            sourceProxyModes =
+                                settings.sourceProxyModes - module.id,
+                            sourceProxyUrls =
+                                settings.sourceProxyUrls - module.id,
+                        ))
+                    }
+                }
+                if (mode == "manual") {
+                    ValueRow("${module.name} · 代理地址", "已设置") {
+                        proxyDraft =
+                            settings.sourceProxyUrls[module.id] ?: ""
+                        proxyEditTarget = module.id
+                    }
+                }
+            }
         }
         SectionTitle("其他")
         // 底栏历史页签关闭时从这里打开观看记录（对照 iOS MineView）

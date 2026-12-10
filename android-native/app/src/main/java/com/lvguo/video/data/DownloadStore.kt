@@ -2,6 +2,9 @@ package com.lvguo.video.data
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.net.NetworkCapabilities
 import com.lvguo.video.module.ModuleJson
 import com.lvguo.video.ui.DownloadState
@@ -19,6 +22,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
 
 /** 一条下载记录（落盘 downloads.json；CENC 密钥绝不进这里）。 */
 data class DownloadRecord(
@@ -31,8 +35,8 @@ data class DownloadRecord(
     val totalEpisodes: Int = 0,
     val chapterIndex: Int = 0,
     val chapterTitle: String = "",
-    val url: String = "",
-    val headers: Map<String, String> = emptyMap(),
+    var url: String = "",
+    var headers: Map<String, String> = emptyMap(),
     var state: DownloadState = DownloadState.QUEUED,
     var downloadedBytes: Long = 0L,
     var totalBytes: Long = 0L,
@@ -46,6 +50,10 @@ data class DownloadRecord(
      * file/ftp 记录只存 fileSourceId + fileRef（定位符），直链与
      * 请求头（含 Cookie）每次开跑现取，绝不落盘。
      */
+    /** 合并失败等透出文案（对齐 iOS job.note）。 */
+    var note: String = "",
+    /** 保存基名（剧名-第X集，对齐 iOS saveBase；空=回落旧命名）。 */
+    val saveBase: String = "",
     val kind: String = "station",
     val fileSourceId: String = "",
     val fileRef: String = "",
@@ -74,7 +82,7 @@ data class DownloadRecord(
             downloadedBytes > 0 -> formatBytes(downloadedBytes)
             error.isNotEmpty() && state == DownloadState.FAILED -> error
             else -> ""
-        },
+        } + if (note.isNotEmpty()) " · $note" else "",
         localPath = localPath,
         chapterIndex = chapterIndex,
     )
@@ -97,7 +105,7 @@ data class DownloadRecord(
             .put("totalBytes", totalBytes)
             .put("localPath", localPath)
             .put("segmentIndex", segmentIndex)
-            .put("error", error)
+            .put("error", error).put("note", note).put("saveBase", saveBase)
             .put("kind", kind)
             .put("fileSourceId", fileSourceId)
             .put("fileRef", fileRef)
@@ -127,7 +135,9 @@ data class DownloadRecord(
                 url = ModuleJson.str(dict.opt("url")),
                 headers = headers,
                 // 进程重启后进行中的任务一律回排队，可续传
-                state = if (state == DownloadState.DOWNLOADING) {
+                state = if (state == DownloadState.DOWNLOADING ||
+                    state == DownloadState.CONVERTING
+                ) {
                     DownloadState.QUEUED
                 } else {
                     state
@@ -137,6 +147,8 @@ data class DownloadRecord(
                 localPath = ModuleJson.str(dict.opt("localPath")),
                 segmentIndex = ModuleJson.int(dict.opt("segmentIndex")),
                 error = ModuleJson.str(dict.opt("error")),
+                note = ModuleJson.str(dict.opt("note")),
+                saveBase = ModuleJson.str(dict.opt("saveBase")),
                 kind = ModuleJson.str(dict.opt("kind"))
                     .ifEmpty { "station" },
                 fileSourceId = ModuleJson.str(dict.opt("fileSourceId")),
@@ -162,8 +174,17 @@ class DownloadStore(context: Context) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
-    private var activeJob: Job? = null
-    private var activeId: String = ""
+    private val activeJobs = HashMap<String, Job>()
+
+    /** 同时下载数量（5.7，对齐 iOS downloadConcurrency 1-6 默认 2）。 */
+    @Volatile var maxConcurrent: Int = 2
+        set(value) {
+            field = if (value in 1..6) value else 2
+            pump()
+        }
+
+    /** 按站源分类保存子目录（5.9，仅新任务）。 */
+    @Volatile var bySource: Boolean = false
 
     /** 仅 Wi-Fi 下载（设置生效点：入队/续传/开跑前都查）。 */
     @Volatile var wifiOnly: Boolean = true
@@ -183,6 +204,14 @@ class DownloadStore(context: Context) {
      * progress 回报已写字节，shouldContinue 为 false 时抛
      * FtpCancelledException（暂停/删除）。
      */
+    /**
+     * 站源重取址器（5.2，AppState 注入）：开跑/重试时按
+     * dramaId+chapterIndex 重新 resolveMedia，返回 (url, headers)；
+     * 失败返回 null 静默回落记录里的旧地址（同 iOS）。
+     */
+    @Volatile var stationResolver:
+        ((DownloadRecord) -> Pair<String, Map<String, String>>?)? = null
+
     @Volatile var ftpDownloader:
         ((DownloadRecord, File, (Long) -> Unit, () -> Boolean) -> Unit)? =
         null
@@ -225,10 +254,28 @@ class DownloadStore(context: Context) {
                 } else {
                     extensionOf(record.url)
                 }
-                File(
-                    downloadDir,
-                    "${sanitize(record.dramaId)}_${record.chapterIndex}.$ext",
-                ).absolutePath
+                val base = sanitizeFileName(record.saveBase).ifEmpty {
+                    "${sanitize(record.dramaId)}_${record.chapterIndex}"
+                }
+                val dir = if (bySource) {
+                    File(
+                        downloadDir,
+                        sanitizeFileName(record.source).ifEmpty { "_" },
+                    ).apply { mkdirs() }
+                } else {
+                    downloadDir
+                }
+                val candidate = File(dir, "$base.$ext")
+                if (candidate.exists() &&
+                    records.none { it.localPath == candidate.absolutePath }
+                ) {
+                    File(
+                        dir,
+                        "$base-${sanitize(record.id).take(8)}.$ext",
+                    ).absolutePath
+                } else {
+                    candidate.absolutePath
+                }
             } else {
                 // 文件源下载保留原文件名（同 iOS fileName）；同名冲突
                 // 加记录 id 后缀区分
@@ -262,13 +309,44 @@ class DownloadStore(context: Context) {
             when (record.state) {
                 DownloadState.DOWNLOADING, DownloadState.QUEUED -> {
                     record.state = DownloadState.PAUSED
-                    if (activeId == id) activeJob?.cancel()
+                    activeJobs[id]?.cancel()
                 }
                 DownloadState.PAUSED, DownloadState.FAILED -> {
                     record.state = DownloadState.QUEUED
                     record.error = ""
                 }
-                DownloadState.DONE -> return
+                // 合并中不可暂停（同 iOS converting 无暂停按钮）
+                DownloadState.CONVERTING, DownloadState.DONE -> return
+            }
+            saveLocked(); publishLocked(); pumpLocked()
+        }
+    }
+
+    /** 全部暂停（5.6）：queued/downloading 转 paused，converting 不动。 */
+    fun pauseAll() {
+        synchronized(lock) {
+            records.forEach { record ->
+                if (record.state == DownloadState.DOWNLOADING ||
+                    record.state == DownloadState.QUEUED
+                ) {
+                    record.state = DownloadState.PAUSED
+                    activeJobs[record.id]?.cancel()
+                }
+            }
+            saveLocked(); publishLocked()
+        }
+    }
+
+    /** 全部继续（5.6）：paused/failed 回队列，只清 error（同 iOS）。 */
+    fun resumeAll() {
+        synchronized(lock) {
+            records.forEach { record ->
+                if (record.state == DownloadState.PAUSED ||
+                    record.state == DownloadState.FAILED
+                ) {
+                    record.state = DownloadState.QUEUED
+                    record.error = ""
+                }
             }
             saveLocked(); publishLocked(); pumpLocked()
         }
@@ -277,9 +355,13 @@ class DownloadStore(context: Context) {
     fun retry(id: String) {
         synchronized(lock) {
             val record = records.firstOrNull { it.id == id } ?: return
-            if (record.state == DownloadState.DONE) return
+            if (record.state != DownloadState.FAILED) return
+            // 重试清 error/note/bytes/hlsDone（同 iOS），重跑时重取址
             record.state = DownloadState.QUEUED
             record.error = ""
+            record.note = ""
+            record.downloadedBytes = 0L
+            record.segmentIndex = 0
             saveLocked(); publishLocked(); pumpLocked()
         }
     }
@@ -287,7 +369,7 @@ class DownloadStore(context: Context) {
     fun delete(id: String) {
         synchronized(lock) {
             val record = records.firstOrNull { it.id == id } ?: return
-            if (activeId == id) activeJob?.cancel()
+            activeJobs[id]?.cancel()
             runCatching { File(record.localPath).delete() }
             records.remove(record)
             saveLocked(); publishLocked(); pumpLocked()
@@ -309,41 +391,66 @@ class DownloadStore(context: Context) {
     fun pump() = synchronized(lock) { pumpLocked() }
 
     private fun pumpLocked() {
-        if (activeJob?.isActive == true) return
         if (wifiOnly && !onWifi()) return
-        val next = records.firstOrNull { it.state == DownloadState.QUEUED } ?: return
-        next.state = DownloadState.DOWNLOADING
-        next.error = ""
-        activeId = next.id
-        saveLocked(); publishLocked()
-        activeJob = scope.launch {
-            try {
-                download(next)
-                synchronized(lock) {
-                    if (next.state == DownloadState.DOWNLOADING) {
-                        next.state = DownloadState.DONE
-                        next.totalBytes = maxOf(next.totalBytes, next.downloadedBytes)
+        while (activeJobs.size < maxOf(1, maxConcurrent)) {
+            val next = records.firstOrNull {
+                it.state == DownloadState.QUEUED
+            } ?: return
+            next.state = DownloadState.DOWNLOADING
+            next.error = ""
+            saveLocked(); publishLocked()
+            val job = scope.launch {
+                try {
+                    download(next)
+                    synchronized(lock) {
+                        if (next.state == DownloadState.DOWNLOADING ||
+                            next.state == DownloadState.CONVERTING
+                        ) {
+                            next.state = DownloadState.DONE
+                            next.totalBytes =
+                                maxOf(next.totalBytes, next.downloadedBytes)
+                        }
                     }
-                }
-            } catch (e: CancellationException) {
-                // 暂停/删除触发：状态已由调用方置好
-            } catch (e: Exception) {
-                synchronized(lock) {
-                    if (next.state == DownloadState.DOWNLOADING) {
-                        next.state = DownloadState.FAILED
-                        next.error = e.message ?: "下载失败"
+                } catch (e: CancellationException) {
+                    // 暂停/删除触发：状态已由调用方置好
+                } catch (e: Exception) {
+                    synchronized(lock) {
+                        if (next.state == DownloadState.DOWNLOADING ||
+                            next.state == DownloadState.CONVERTING
+                        ) {
+                            next.state = DownloadState.FAILED
+                            next.error = e.message ?: "下载失败"
+                            DiaryStore.add(
+                                "下载失败：${next.title} " +
+                                    "${next.chapterTitle}：${next.error}",
+                            )
+                        }
                     }
-                }
-            } finally {
-                synchronized(lock) {
-                    if (activeId == next.id) { activeId = ""; activeJob = null }
-                    saveLocked(); publishLocked(); pumpLocked()
+                } finally {
+                    synchronized(lock) {
+                        activeJobs.remove(next.id)
+                        saveLocked(); publishLocked(); pumpLocked()
+                    }
                 }
             }
+            activeJobs[next.id] = job
         }
     }
 
+    private val currentSourceId = ThreadLocal<String?>()
+
     private fun download(record: DownloadRecord) {
+        currentSourceId.set(
+            if (record.kind == "station") record.source else null,
+        )
+        try {
+            downloadInner(record)
+        } finally {
+            currentSourceId.remove()
+        }
+    }
+
+    private fun downloadInner(record: DownloadRecord) {
         when (record.kind) {
             "ftp" -> downloadFtp(record)
             "file" -> {
@@ -361,6 +468,10 @@ class DownloadStore(context: Context) {
                 resolved.segmentIndex = record.segmentIndex
                 if (isHls(resolved.url)) {
                     downloadHls(resolved) { record.state }
+                    resolved.state = record.state
+                    convertHlsToMp4(resolved)
+                    record.localPath = resolved.localPath
+                    record.note = resolved.note
                 } else {
                     downloadDirect(resolved) { record.state }
                 }
@@ -368,10 +479,41 @@ class DownloadStore(context: Context) {
                 record.totalBytes = resolved.totalBytes
                 record.segmentIndex = resolved.segmentIndex
             }
-            else -> if (isHls(record.url)) {
-                downloadHls(record) { record.state }
-            } else {
-                downloadDirect(record) { record.state }
+            else -> {
+                // 重取址（5.2）：开跑/重试先重新 resolve，失败回落旧地址
+                stationResolver?.invoke(record)?.let { (url, headers) ->
+                    if (url.isNotEmpty()) {
+                        // 地址变了且旧文件是另一种形态时清掉重下
+                        if (isHls(url) != isHls(record.url)) {
+                            runCatching { File(record.localPath).delete() }
+                            record.segmentIndex = 0
+                            record.downloadedBytes = 0L
+                            val ext = if (isHls(url)) {
+                                "ts"
+                            } else {
+                                extensionOf(url)
+                            }
+                            val parent = File(record.localPath).parentFile
+                                ?: downloadDir
+                            val base = sanitizeFileName(record.saveBase)
+                                .ifEmpty {
+                                    "${sanitize(record.dramaId)}_" +
+                                        "${record.chapterIndex}"
+                                }
+                            record.localPath =
+                                File(parent, "$base.$ext").absolutePath
+                        }
+                        record.url = url
+                        record.headers = headers
+                        synchronized(lock) { saveLocked() }
+                    }
+                }
+                if (isHls(record.url)) {
+                    downloadHls(record) { record.state }
+                    convertHlsToMp4(record)
+                } else {
+                    downloadDirect(record) { record.state }
+                }
             }
         }
     }
@@ -401,7 +543,7 @@ class DownloadStore(context: Context) {
     }
 
     private fun open(url: String, headers: Map<String, String>): HttpURLConnection {
-        val conn = URL(url).openConnection() as HttpURLConnection
+        val conn = ProxySettings.openHttp(url, currentSourceId.get())
         conn.connectTimeout = 15_000
         conn.readTimeout = 30_000
         conn.instanceFollowRedirects = true
@@ -520,6 +662,128 @@ class DownloadStore(context: Context) {
         }
     }
 
+
+    /**
+     * HLS 合并为单文件 mp4（5.4，对齐 iOS converting 态）：
+     * MediaExtractor 读拼接的 TS、MediaMuxer 直通转封装为 MP4
+     * （不重编码，同 iOS passthrough）。成功删 .ts、localPath
+     * 指向 mp4；失败保留分片形态，note 透出原因，任务仍完成。
+     */
+    private fun convertHlsToMp4(record: DownloadRecord) {
+        val tsFile = File(record.localPath)
+        if (!tsFile.isFile || tsFile.length() == 0L) {
+            record.note = "合并为单文件失败（分片文件为空），已按分片形式保存"
+            return
+        }
+        synchronized(lock) {
+            record.state = DownloadState.CONVERTING
+            saveLocked(); publishLocked()
+        }
+        val base = sanitizeFileName(record.saveBase).ifEmpty {
+            tsFile.nameWithoutExtension
+        }
+        val mp4File = File(tsFile.parentFile ?: downloadDir, "$base.mp4")
+        val tmpFile = File(
+            tsFile.parentFile ?: downloadDir, "$base.converting.mp4",
+        )
+        runCatching { tmpFile.delete() }
+        try {
+            remuxToMp4(tsFile, tmpFile)
+            if (!tmpFile.isFile || tmpFile.length() == 0L) {
+                throw Exception("合并产物为空")
+            }
+            runCatching { mp4File.delete() }
+            if (!tmpFile.renameTo(mp4File)) {
+                tmpFile.copyTo(mp4File, overwrite = true)
+                tmpFile.delete()
+            }
+            runCatching { tsFile.delete() }
+            record.localPath = mp4File.absolutePath
+            record.downloadedBytes = mp4File.length()
+            record.totalBytes = mp4File.length()
+            record.note = ""
+        } catch (e: CancellationException) {
+            runCatching { tmpFile.delete() }
+            throw e
+        } catch (e: Exception) {
+            runCatching { tmpFile.delete() }
+            record.note = "合并为单文件失败" +
+                "（${e.message ?: e.javaClass.simpleName}），已按分片形式保存"
+            DiaryStore.add(
+                "下载合并失败：${record.title} ${record.chapterTitle}：" +
+                    (e.message ?: "未知错误"),
+            )
+        }
+    }
+
+    /** TS/fMP4 直通转封装 MP4：逐轨复制样本，时间戳归一到 0 起。 */
+    private fun remuxToMp4(input: File, output: File) {
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        try {
+            extractor.setDataSource(input.absolutePath)
+            val trackCount = extractor.trackCount
+            if (trackCount == 0) throw Exception("分片里没有音视频轨")
+            muxer = MediaMuxer(
+                output.absolutePath,
+                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
+            )
+            val trackMap = HashMap<Int, Int>()
+            var maxInputSize = 1024 * 1024
+            for (i in 0 until trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
+                if (!mime.startsWith("video/") && !mime.startsWith("audio/")) {
+                    continue
+                }
+                // Muxer 不接受带 csd 之外的私有键，保留原 format 直通
+                trackMap[i] = muxer.addTrack(format)
+                extractor.selectTrack(i)
+                if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                    maxInputSize = maxOf(
+                        maxInputSize,
+                        format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE),
+                    )
+                }
+            }
+            if (trackMap.isEmpty()) throw Exception("分片里没有可合并的音视频轨")
+            muxer.start()
+            val buffer = ByteBuffer.allocate(maxInputSize)
+            val info = android.media.MediaCodec.BufferInfo()
+            var firstPts = -1L
+            var samples = 0
+            while (true) {
+                val trackIndex = extractor.sampleTrackIndex
+                if (trackIndex < 0) break
+                val size = extractor.readSampleData(buffer, 0)
+                if (size < 0) break
+                val pts = extractor.sampleTime
+                if (firstPts < 0) firstPts = pts
+                info.offset = 0
+                info.size = size
+                info.presentationTimeUs = maxOf(pts - firstPts, 0L)
+                info.flags = if (
+                    extractor.sampleFlags and
+                    MediaExtractor.SAMPLE_FLAG_SYNC != 0
+                ) {
+                    android.media.MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else {
+                    0
+                }
+                trackMap[trackIndex]?.let { outTrack ->
+                    muxer.writeSampleData(outTrack, buffer, info)
+                    samples++
+                }
+                extractor.advance()
+            }
+            if (samples == 0) throw Exception("分片里没有样本")
+        } finally {
+            runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            extractor.release()
+        }
+    }
+
     private fun fetchText(url: String, headers: Map<String, String>): String {
         val conn = open(url, headers)
         try {
@@ -575,12 +839,14 @@ class DownloadStore(context: Context) {
         runCatching {
             val array = JSONArray()
             records.forEach { array.put(it.toJSON()) }
-            indexFile.writeText(array.toString())
+            AppData.atomicWrite(
+                indexFile, array.toString().toByteArray(Charsets.UTF_8),
+            )
         }
     }
 
     private fun load(): MutableList<DownloadRecord> {
-        val text = runCatching { indexFile.readText() }.getOrNull()
+        val text = AppData.readTextWithBak(indexFile)
             ?: return mutableListOf()
         val array = runCatching { JSONArray(text) }.getOrNull()
             ?: return mutableListOf()

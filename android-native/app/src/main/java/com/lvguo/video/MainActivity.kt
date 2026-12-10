@@ -209,11 +209,18 @@ class MainActivity : ComponentActivity() {
             this, "com.lvguo.video.fileprovider", file,
         )
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/json"
+            type = when {
+                path.endsWith(".zip") -> "application/zip"
+                path.endsWith(".mp4") -> "video/mp4"
+                path.endsWith(".mkv") -> "video/x-matroska"
+                path.endsWith(".ts") -> "video/mp2t"
+                path.endsWith(".ipa") -> "application/octet-stream"
+                else -> "application/json"
+            }
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        startActivity(Intent.createChooser(intent, "分享备份"))
+        startActivity(Intent.createChooser(intent, "分享文件"))
     }
 }
 
@@ -826,14 +833,71 @@ fun LvguoApp(
                                 .firstOrNull { it.hasLogin }?.let { m ->
                                     { appState.syncHistory(m) }
                                 },
+                            followFile =
+                                appState.homeFollowKind == "file",
+                            currentSourceId = if (
+                                appState.homeFollowKind == "file"
+                            ) {
+                                appState.currentFileSource?.id ?: ""
+                            } else {
+                                appState.modules
+                                    .firstOrNull { it.isCurrent }?.id ?: ""
+                            },
+                            fileItems = appState.fileHistoryItems,
+                            onToggleFavorite = {
+                                appState.toggleHistoryFavorite(it)
+                            },
+                            onOpenFile = { item ->
+                                appState.openFileHistory(item) { request ->
+                                    playRequest = request
+                                }
+                            },
+                            onDeleteFile = {
+                                appState.deleteFileHistory(it)
+                            },
+                            onToggleFileFavorite = {
+                                appState.toggleFileHistoryFavorite(it)
+                            },
+                            onClearFile = {
+                                appState.clearFileHistory(false)
+                            },
                         )
-                        Tab.FAVORITES -> FavoritesScreen(
-                            items = appState.favorites,
+                        Tab.FAVORITES -> HistoryScreen(
+                            items = appState.historyItems,
                             sourceName = appState.currentSourceName,
                             blurCovers = appState.blursCover(explore = false),
-                            onOpen = { openDrama(it) },
-                            onRemove = { appState.toggleFavorite(it) },
+                            onOpen = { openDrama(it.drama) },
+                            onDelete = { appState.deleteHistory(it) },
                             onClearAll = { appState.clearFavorites() },
+                            favoritesOnly = true,
+                            followFile =
+                                appState.homeFollowKind == "file",
+                            currentSourceId = if (
+                                appState.homeFollowKind == "file"
+                            ) {
+                                appState.currentFileSource?.id ?: ""
+                            } else {
+                                appState.modules
+                                    .firstOrNull { it.isCurrent }?.id ?: ""
+                            },
+                            fileItems = appState.fileHistoryItems,
+                            onToggleFavorite = {
+                                appState.toggleHistoryFavorite(it)
+                            },
+                            onOpenFile = { item ->
+                                appState.openFileHistory(item) { request ->
+                                    playRequest = request
+                                }
+                            },
+                            onDeleteFile = {
+                                appState.deleteFileHistory(it)
+                            },
+                            onToggleFileFavorite = {
+                                appState.toggleFileHistoryFavorite(it)
+                            },
+                            onClearFile = {
+                                appState.clearFileHistory(true)
+                            },
                         )
                         Tab.DOWNLOADS -> DownloadsScreen(
                             items = appState.downloads,
@@ -847,6 +911,15 @@ fun LvguoApp(
                             onRetry = { appState.retryDownload(it) },
                             onDelete = { appState.deleteDownload(it) },
                             onClearDone = { appState.clearDoneDownloads() },
+                            onPauseAll = { appState.pauseAllDownloads() },
+                            onResumeAll = {
+                                appState.resumeAllDownloads()
+                            },
+                            onExport = { item ->
+                                if (item.localPath.isNotEmpty()) {
+                                    onShareFile(item.localPath)
+                                }
+                            },
                         )
                         Tab.MINE -> MineScreen(
                             settings = settings,
@@ -892,6 +965,14 @@ fun LvguoApp(
                                 appState.manualDiaryUpload()
                             },
                             onOpenHistory = { tab = Tab.HISTORY },
+                            storage = appState.storageBreakdown,
+                            onRefreshStorage = {
+                                appState.refreshStorage()
+                            },
+                            onClearCache = { appState.clearCache() },
+                            onDeleteAllData = {
+                                appState.deleteAllData()
+                            },
                         )
                     }
                 }

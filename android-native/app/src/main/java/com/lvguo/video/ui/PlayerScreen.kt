@@ -884,6 +884,7 @@ fun PlayerScreen(
                 episodeLabel = request.chapters.getOrNull(chapterIndex)
                     ?.let { it.episodeLabel.ifBlank { it.title } } ?: "",
                 coverUrl = request.drama.coverUrl,
+                sourceId = request.drama.source.ifEmpty { null },
             )
         )
         player.prepare()
