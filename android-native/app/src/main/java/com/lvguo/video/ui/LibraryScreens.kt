@@ -388,7 +388,7 @@ fun MineScreen(
         }
         SectionTitle("资源")
         ValueRow("资源模块管理", "${modules.size} 个") { onOpenResources() }
-        ValueRow("文件源 / 片库", "本地 · WebDAV") { onOpenFileSources() }
+        ValueRow("文件源 / 片库", "云盘 · WebDAV · FTP · 本地") { onOpenFileSources() }
         modules.firstOrNull { it.isCurrent }?.let {
             ValueRow("当前源", it.name) { onOpenResources() }
         }
@@ -710,7 +710,7 @@ fun ResourcesScreen(
             TextButton(onClick = onInstallFromFile) { Text("选文件") }
         }
         Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-            GlassChip("文件源 / 片库（本地 · WebDAV）") { onOpenFileSources() }
+            GlassChip("文件源 / 片库（云盘 · WebDAV · FTP · 本地）") { onOpenFileSources() }
         }
         if (modules.isEmpty()) { EmptyState("还没有资源模块，粘贴模块包 URL 安装"); return@Column }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),

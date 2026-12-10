@@ -372,7 +372,8 @@ fun LvguoApp(
                     req != null -> {
                         val effective = if (
                             appState.playDramaId == req.drama.id &&
-                            req.chapterVariants.isEmpty()
+                            (req.chapterVariants.isEmpty() ||
+                                req.fileRefs.isNotEmpty())
                         ) {
                             req.copy(
                                 variants = appState.playVariants,
@@ -408,9 +409,11 @@ fun LvguoApp(
                             danmakuEnabled = settings.danmakuEnabled,
                             danmakuPrefs = settings.danmakuPrefs,
                             onLoadDanmaku = { chapterIndex, callback ->
-                                appState.loadDanmaku(
-                                    req.drama, chapterIndex, callback,
-                                )
+                                if (req.fileRefs.isEmpty()) {
+                                    appState.loadDanmaku(
+                                        req.drama, chapterIndex, callback,
+                                    )
+                                }
                             },
                             onError = { reason ->
                                 appState.notePlaybackFailure(reason)
@@ -418,20 +421,35 @@ fun LvguoApp(
                             isFavorite = appState.isFavorite(req.drama.id),
                             onBack = { playRequest = null },
                             onChapterChange = {
-                                if (req.chapterVariants.isEmpty()) {
-                                    appState.resolveForPlayer(req.drama, it)
+                                when {
+                                    req.fileRefs.isNotEmpty() ->
+                                        appState.resolveFileChapter(req, it)
+                                    req.chapterVariants.isEmpty() ->
+                                        appState.resolveForPlayer(
+                                            req.drama, it,
+                                        )
                                 }
                             },
                             onNeedVariants = {
-                                appState.resolveForPlayer(req.drama, it)
+                                if (req.fileRefs.isNotEmpty()) {
+                                    appState.resolveFileChapter(req, it)
+                                } else {
+                                    appState.resolveForPlayer(req.drama, it)
+                                }
                             },
                             onRecoverResolve = {
-                                appState.resolveForRecovery(req.drama, it)
+                                if (req.fileRefs.isNotEmpty()) {
+                                    appState.resolveFileForRecovery(req, it)
+                                } else {
+                                    appState.resolveForRecovery(req.drama, it)
+                                }
                             },
                             onPrefetchNeighbors = {
-                                appState.prefetchNeighbors(
-                                    req.drama, it, req.chapters.size,
-                                )
+                                if (req.fileRefs.isEmpty()) {
+                                    appState.prefetchNeighbors(
+                                        req.drama, it, req.chapters.size,
+                                    )
+                                }
                             },
                             onSpeedChange = { speed ->
                                 appState.updateSettings(
@@ -439,16 +457,49 @@ fun LvguoApp(
                                 )
                             },
                             onProgress = { idx, pos, dur ->
-                                if (req.chapterVariants.isEmpty()) {
-                                    appState.recordProgress(req.drama, idx, pos, dur)
+                                when {
+                                    req.fileRefs.isNotEmpty() ->
+                                        appState.recordFileProgress(
+                                            req, idx, pos, dur,
+                                        )
+                                    req.chapterVariants.isEmpty() ->
+                                        appState.recordProgress(
+                                            req.drama, idx, pos, dur,
+                                        )
                                 }
                             },
                             onToggleFavorite = { appState.toggleFavorite(req.drama) },
                             onDownloadChapter = { idx ->
-                                if (req.chapterVariants.isNotEmpty()) {
-                                    appState.showMessage("本地文件无需下载")
-                                } else {
-                                    appState.downloadChapter(req.drama, idx)
+                                when {
+                                    req.fileRefs.isNotEmpty() -> {
+                                        val source = appState.fileSources
+                                            .firstOrNull {
+                                                it.id == req.fileSourceId
+                                            }
+                                        val ref = req.fileRefs
+                                            .getOrNull(idx)
+                                        if (source != null && ref != null) {
+                                            appState.enqueueFileDownload(
+                                                source,
+                                                com.lvguo.video.data
+                                                    .FileEntry(
+                                                        name = req.chapters
+                                                            .getOrNull(idx)
+                                                            ?.title ?: "",
+                                                        href = ref,
+                                                        isDirectory = false,
+                                                    ),
+                                            )
+                                        }
+                                    }
+                                    req.chapterVariants.isNotEmpty() ->
+                                        appState.showMessage(
+                                            "本地文件无需下载"
+                                        )
+                                    else ->
+                                        appState.downloadChapter(
+                                            req.drama, idx,
+                                        )
                                 }
                             },
                         )
@@ -461,19 +512,58 @@ fun LvguoApp(
                     )
                     showFileSources -> FileSourcesScreen(
                         sources = appState.fileSources,
+                        currentSourceId = appState.currentFileSourceId,
                         groups = appState.fileGroups,
-                        currentTitle = appState.fileSourceTitle,
-                        loading = appState.fileLoading,
+                        groupsTitle = appState.fileSourceTitle,
+                        groupsLoading = appState.fileLoading,
+                        progress = appState.fileProgress,
                         onBack = { showFileSources = false },
                         onAddLocalTree = onAddLocalTree,
                         onAddLocalFiles = onAddLocalFiles,
-                        onAddWebDav = { name, url, user, pass ->
-                            appState.addWebDavSource(name, url, user, pass)
-                        },
-                        onOpenSource = { appState.openFileSource(it) },
+                        onAddSource = { appState.addFileSource(it) },
                         onRemoveSource = { appState.removeFileSource(it) },
+                        onSetCurrent = { appState.setCurrentFileSource(it) },
+                        onOpenGroups = { appState.openFileSource(it) },
                         onPlayGroup = { group, index ->
-                            playRequest = appState.filePlayRequest(group, index)
+                            val source = appState.fileSources.firstOrNull {
+                                it.id == appState.fileGroupsSourceId
+                            }
+                            if (source != null) {
+                                appState.prepareFilePlay(
+                                    source, group.episodes, index,
+                                ) { playRequest = it }
+                            }
+                        },
+                        listDirectory = { source, path ->
+                            appState.listFileDirectory(source, path)
+                        },
+                        progressKeyOf = { source, entry ->
+                            appState.progressKeyOf(source, entry)
+                        },
+                        isFavorite = { source, entry ->
+                            appState.isFileFavorite(source, entry)
+                        },
+                        onToggleFavorite = { source, entry ->
+                            appState.toggleFileFavorite(source, entry)
+                        },
+                        onDownload = { source, entry ->
+                            appState.enqueueFileDownload(source, entry)
+                        },
+                        onPlay = { source, videos, index ->
+                            appState.prepareFilePlay(
+                                source, videos, index,
+                            ) { playRequest = it }
+                        },
+                        onPlayHttp = { source ->
+                            appState.prepareHttpPlay(source) {
+                                playRequest = it
+                            }
+                        },
+                        probeCredential = { type, candidates ->
+                            appState.probeCloudCredential(type, candidates)
+                        },
+                        onScrapeFolder = { source, entry ->
+                            appState.openFileSource(source, entry.href)
                         },
                     )
                     showResources -> ResourcesScreen(

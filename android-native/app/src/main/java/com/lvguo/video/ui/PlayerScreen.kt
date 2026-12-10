@@ -528,14 +528,19 @@ fun PlayerScreen(
     // 变体必须属于当前集：切集后新变体未到之前不许拿上一集的地址串播；
     // 恢复链选中的变体经 overrideVariant 直达，不受列表重置冲掉
     val variant = when {
-        request.chapterVariants.isNotEmpty() ->
-            request.chapterVariants.getOrNull(chapterIndex)
+        // 文件源预取变体（点播集）优先；空 url = 该集待现取，
+        // 落到 variants（切集现取结果）/ onNeedVariants 通道
+        request.chapterVariants.getOrNull(chapterIndex)
+            ?.takeIf { it.url.isNotBlank() } != null ->
+            request.chapterVariants[chapterIndex]
         overrideVariant != null && overrideChapter == chapterIndex -> overrideVariant
         request.variantsChapterIndex == chapterIndex ->
             request.variants.getOrNull(variantIndex)
         else -> null
     }
-    val isLocalSource = request.chapterVariants.isNotEmpty()
+    // 文件源（fileRefs 非空）切集要现取址，不算纯本地直达
+    val isLocalSource = request.chapterVariants.isNotEmpty() &&
+        request.fileRefs.isEmpty()
 
     fun hostOf(url: String): String =
         runCatching { java.net.URI(url).host ?: "" }.getOrDefault("")

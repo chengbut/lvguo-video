@@ -117,6 +117,15 @@ data class PlayRequest(
     val variantsChapterIndex: Int = -1,
     /** 本地/文件源播放：每集一个直达变体，切集不走模块 resolve。 */
     val chapterVariants: List<UiVariant> = emptyList(),
+    /**
+     * 文件源播放（Batch 4）：fileSourceId + 每集定位符 fileRefs。
+     * 云盘直链有时效，只预取点播集（chapterVariants 对应位），
+     * 切集时经 onChapterChange/onNeedVariants 现取（同 iOS 会话
+     * onNext/onSelectEpisode 现取址）；进度按 progressKey 写
+     * FileSourceStore。空 = 非文件源播放。
+     */
+    val fileSourceId: String = "",
+    val fileRefs: List<String> = emptyList(),
 )
 
 enum class HomeMode { FEED, GRID }

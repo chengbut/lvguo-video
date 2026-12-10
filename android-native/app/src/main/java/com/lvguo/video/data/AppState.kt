@@ -154,9 +154,18 @@ class AppState(context: Context) {
         private set
     var fileSources by mutableStateOf<List<FileSource>>(emptyList())
         private set
+    /** 当前文件源 id（对齐 iOS currentSourceId，资源页/文件源页设当前）。 */
+    var currentFileSourceId by mutableStateOf("")
+        private set
+    /** 文件播放进度快照（浏览器副标题/收藏态；写后刷新）。 */
+    var fileProgress by mutableStateOf<Map<String, FileProgress>>(emptyMap())
+        private set
     var fileGroups by mutableStateOf<List<ScrapeGroup>>(emptyList())
         private set
     var fileSourceTitle by mutableStateOf("")
+        private set
+    /** fileGroups 所属文件源 id（片库点集播放现取址用）。 */
+    var fileGroupsSourceId by mutableStateOf("")
         private set
     var fileLoading by mutableStateOf(false)
         private set
@@ -260,7 +269,37 @@ class AppState(context: Context) {
             scope.launch { downloads = items }
         }
         downloads = downloadStore.items()
-        fileSources = fileSourceStore.sources
+        // 文件源下载通道：直链现取（不落盘）+ FTP RETR（5.10）
+        downloadStore.fileTargetResolver = { record ->
+            val source = fileSourceStore.sourceById(record.fileSourceId)
+            if (source == null) {
+                null
+            } else {
+                val entry = FileEntry(
+                    name = record.title,
+                    href = record.fileRef,
+                    isDirectory = false,
+                    size = record.totalBytes,
+                )
+                runCatching {
+                    createFileSourceClient(appContext, source).target(entry)
+                }.getOrNull()
+            }
+        }
+        downloadStore.ftpDownloader = { record, file, progress, shouldContinue ->
+            val source = fileSourceStore.sourceById(record.fileSourceId)
+                ?: throw FileSourceFailure("文件源已被删除")
+            val entry = FileEntry(
+                name = record.title,
+                href = record.fileRef,
+                isDirectory = false,
+                size = record.totalBytes,
+            )
+            FtpSourceClient(source).download(
+                entry, file, progress, shouldContinue,
+            )
+        }
+        publishFileSources()
         scope.launch {
             withContext(Dispatchers.IO) {
                 installBuiltinModules()
@@ -2320,19 +2359,28 @@ class AppState(context: Context) {
             " · 缓存 ${formatBytes(cache)}"
     }
 
-    // MARK: - 文件源 / 刮削片库
+    // MARK: - 文件源 / 文件浏览器 / 刮削分组
+
+    private fun publishFileSources() {
+        fileSources = fileSourceStore.sources
+        currentFileSourceId = fileSourceStore.currentSourceId
+        fileProgress = fileSourceStore.progress
+    }
+
+    fun fileClient(source: FileSource): FileSourceClient =
+        createFileSourceClient(appContext, source)
 
     fun addLocalTreeSource(uri: Uri, name: String) {
         val source = FileSource(
-            id = "local-${System.currentTimeMillis()}",
-            kind = "localTree",
+            id = newFileSourceId(),
             name = name.ifEmpty { "本地目录" },
-            root = uri.toString(),
+            type = FileSourceType.LOCAL,
+            localKind = "tree",
+            localRoot = uri.toString(),
         )
         fileSourceStore.add(source)
-        fileSources = fileSourceStore.sources
+        publishFileSources()
         message = "已添加本地目录「${source.name}」"
-        openFileSource(source)
     }
 
     fun addLocalFilesSource(files: List<Pair<String, String>>) {
@@ -2342,80 +2390,238 @@ class AppState(context: Context) {
             array.put(JSONObject().put("uri", uri).put("name", name))
         }
         val source = FileSource(
-            id = "files-${System.currentTimeMillis()}",
-            kind = "localFiles",
+            id = newFileSourceId(),
             name = "本地文件（${files.size} 个）",
-            filesJson = array.toString(),
+            type = FileSourceType.LOCAL,
+            localKind = "files",
+            localFiles = array.toString(),
         )
         fileSourceStore.add(source)
-        fileSources = fileSourceStore.sources
+        publishFileSources()
         message = "已添加 ${files.size} 个本地文件"
-        openFileSource(source)
     }
 
-    fun addWebDavSource(name: String, url: String, username: String, password: String) {
-        val source = FileSource(
-            id = "webdav-${System.currentTimeMillis()}",
-            kind = "webdav",
-            name = name.ifEmpty { "WebDAV" },
-            root = url.trim(),
-            username = username.trim(),
-            password = password,
-        )
+    /** 添加文件源（表单保存，对齐 iOS FileSourceFormView.save）。 */
+    fun addFileSource(source: FileSource) {
         fileSourceStore.add(source)
-        fileSources = fileSourceStore.sources
-        message = "已添加 WebDAV「${source.name}」"
-        openFileSource(source)
+        publishFileSources()
+        message = "已添加${source.type.label}「${source.name}」"
+        DiaryStore.add("添加文件源：${source.type.label}「${source.name}」")
+    }
+
+    fun setCurrentFileSource(source: FileSource) {
+        fileSourceStore.setCurrentSource(source.id)
+        publishFileSources()
     }
 
     fun removeFileSource(source: FileSource) {
         fileSourceStore.remove(source.id)
-        fileSources = fileSourceStore.sources
-        if (fileSourceTitle == source.name) {
+        publishFileSources()
+        if (fileGroupsSourceId == source.id) {
             fileGroups = emptyList()
             fileSourceTitle = ""
+            fileGroupsSourceId = ""
         }
         message = "已删除文件源「${source.name}」"
     }
 
-    /** 打开文件源：列条目并按文件名刮削分组片库。 */
-    fun openFileSource(source: FileSource) {
+    /**
+     * 列一个目录（文件浏览器逐层导航，7.11）：30 秒总超时守门
+     * （同 iOS FileBrowserView.load），超时/失败抛 FileSourceFailure
+     * 由页面落错误态。阻塞调用放 IO，超时靠协程取消 + 客户端
+     * 自身 socket 超时兜底。
+     */
+    suspend fun listFileDirectory(
+        source: FileSource,
+        path: String?,
+    ): List<FileEntry> = withContext(Dispatchers.IO) {
+        val deferred = async { fileClient(source).list(path) }
+        try {
+            kotlinx.coroutines.withTimeout(30_000L) { deferred.await() }
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            deferred.cancel()
+            throw FileSourceFailure(
+                "加载超时：30 秒没拿到文件列表，请检查网络，" +
+                    "或重新登录这个文件源后再试"
+            )
+        }
+    }
+
+    /**
+     * 云盘网页登录探活（7.9）：拿候选凭据逐个调列表接口，
+     * 第一个通过的即登录凭据（同 iOS CloudLoginModel.finish）。
+     * 返回 (凭据, 失败文案)。
+     */
+    suspend fun probeCloudCredential(
+        type: FileSourceType,
+        candidates: List<String>,
+    ): Pair<String?, String> = withContext(Dispatchers.IO) {
+        var lastError: String? = null
+        for (credential in candidates) {
+            val probe = FileSource(
+                id = "login-probe",
+                name = type.label,
+                type = type,
+                mode = FileSourceMode.NATIVE,
+                cookie = credential,
+            )
+            try {
+                fileClient(probe).list(null)
+                return@withContext credential to ""
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e.message
+            }
+        }
+        null to (lastError ?: "接口验证没通过")
+    }
+
+    /**
+     * 打开文件源片库：递归列全部视频并按文件名刮削分组
+     * （元数据刮削片库是 Batch 5；此处保留既有文件名分组）。
+     * folderRef 非空时只刮该文件夹（浏览器长按「刮削此文件夹」）。
+     */
+    fun openFileSource(source: FileSource, folderRef: String? = null) {
         fileSourceTitle = source.name
+        fileGroupsSourceId = source.id
         fileLoading = true
         fileGroups = emptyList()
         scope.launch {
             try {
                 val groups = withContext(Dispatchers.IO) {
-                    FileSourceStore.scrape(fileSourceStore.listEntries(source))
+                    FileSourceStore.scrape(
+                        listAllVideos(source, folderRef)
+                    )
                 }
                 fileGroups = groups
-                if (groups.isEmpty()) message = "「${source.name}」里没有找到视频文件"
+                if (groups.isEmpty()) {
+                    message = "「${source.name}」里没有找到视频文件"
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 message = "打开文件源失败：${e.message ?: "未知错误"}"
+                DiaryStore.add(
+                    "打开文件源失败（${source.type.label}）：" +
+                        (e.message ?: "未知错误")
+                )
             } finally {
                 fileLoading = false
             }
         }
     }
 
-    /** 文件源片库播放请求（每集直达变体，切集不走模块）。 */
-    fun filePlayRequest(group: ScrapeGroup, index: Int): PlayRequest {
-        val variants = group.episodes.mapIndexed { i, entry ->
-            UiVariant(
-                id = "file#$i",
-                label = "本地",
-                url = entry.uriOrUrl,
-                headers = entry.headers,
-                isDefault = i == index,
+    /** 递归列全部视频（限深 4、限 1000 条、限 200 次列目录）。 */
+    private fun listAllVideos(
+        source: FileSource,
+        folderRef: String?,
+    ): List<FileEntry> {
+        if (source.type == FileSourceType.HTTP) {
+            val name = source.url.substringBefore('?')
+                .substringAfterLast('/').ifEmpty { source.name }
+            return listOf(
+                FileEntry(
+                    name = name, href = source.url, isDirectory = false,
+                )
             )
         }
-        val chapters = group.episodes.mapIndexed { i, entry ->
-            val episode = FileSourceStore.scrapeTitle(entry.name).second
+        val client = fileClient(source)
+        val out = ArrayList<FileEntry>()
+        var listCalls = 0
+        fun walk(path: String?, depth: Int) {
+            if (depth > 4 || out.size >= 1000 || listCalls >= 200) return
+            listCalls++
+            val entries = client.list(path)
+            for (entry in entries) {
+                if (entry.isDirectory) {
+                    walk(entry.href, depth + 1)
+                } else if (entry.isVideo) {
+                    out.add(entry)
+                }
+                if (out.size >= 1000) return
+            }
+        }
+        walk(folderRef, 0)
+        return out
+    }
+
+    /**
+     * 文件播放请求组装（对齐 iOS FileBrowserView.makeSession）：
+     * 同文件夹全部视频为列表，只预取点播集地址（云盘现取），
+     * 切集经 resolveFileChapter 现取；进度键/续播位置按
+     * FileSourceStore。取址失败返回 null 并已写 message/日记。
+     */
+    fun prepareFilePlay(
+        source: FileSource,
+        videos: List<FileEntry>,
+        index: Int,
+        onReady: (PlayRequest) -> Unit,
+    ) {
+        if (videos.isEmpty() || index !in videos.indices) return
+        val entry = videos[index]
+        message = "正在打开《${entry.name}》，现取播放地址…"
+        scope.launch {
+            try {
+                val request = withContext(Dispatchers.IO) {
+                    buildFilePlayRequest(source, videos, index)
+                }
+                publishFileSources()
+                message = null
+                onReady(request)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DiaryStore.add(
+                    "文件源点播取链失败（${source.type.label}）：" +
+                        (e.message ?: "未知错误")
+                )
+                message = "打开失败：${e.message ?: "未知错误"}"
+            }
+        }
+    }
+
+    private fun buildFilePlayRequest(
+        source: FileSource,
+        videos: List<FileEntry>,
+        index: Int,
+    ): PlayRequest {
+        val entry = videos[index]
+        val client = fileClient(source)
+        val target = if (source.type == FileSourceType.HTTP) {
+            FilePlayTarget(source.url)
+        } else {
+            client.target(entry)
+        }
+        if (!target.url.contains("://")) {
+            DiaryStore.add(
+                "文件源点播取到的地址不是合法 URL" +
+                    "（${source.type.label}，长度 ${target.url.length}）"
+            )
+            throw FileSourceFailure("播放地址无效，请重试或重新登录这个文件源")
+        }
+        val key = progressKeyOf(source, entry)
+        val progress = fileSourceStore.progressFor(key)
+        fileSourceStore.saveProgress(
+            key,
+            position = progress?.position ?: 0.0,
+            duration = progress?.duration ?: 0.0,
+            title = entry.name,
+            sourceName = source.name,
+            sourceId = source.id,
+            url = target.url,
+            ref = entry.href,
+        )
+        val startMs = if (progress != null && !progress.finished) {
+            (progress.position * 1000).toLong()
+        } else {
+            0L
+        }
+        val chapters = videos.mapIndexed { i, video ->
+            val episode = FileSourceStore.scrapeTitle(video.name).second
             UiChapter(
                 id = "file#$i",
-                title = entry.name,
+                title = video.name,
                 episodeLabel = if (episode > 0) {
                     episode.toString()
                 } else {
@@ -2423,19 +2629,209 @@ class AppState(context: Context) {
                 },
             )
         }
+        val chapterVariants = videos.mapIndexed { i, _ ->
+            if (i == index) {
+                UiVariant(
+                    id = "file#$i", label = source.type.label,
+                    url = target.url, headers = target.headers,
+                    isDefault = true,
+                )
+            } else {
+                UiVariant(id = "file#$i", label = source.type.label)
+            }
+        }
         return PlayRequest(
             drama = UiDrama(
-                id = "file:${group.title}",
+                id = "file:${source.id}",
                 source = "file",
-                title = group.title,
-                totalEpisodes = group.episodes.size,
+                sourceId = source.id,
+                title = entry.name,
+                totalEpisodes = videos.size,
             ),
             chapters = chapters,
             chapterIndex = index,
-            variants = listOf(variants[index]),
+            variants = listOf(chapterVariants[index]),
+            startPositionMs = startMs,
             variantsChapterIndex = index,
-            chapterVariants = variants,
+            chapterVariants = chapterVariants,
+            fileSourceId = source.id,
+            fileRefs = videos.map { it.href },
         )
+    }
+
+    /** HTTP 直链源播放（对齐 iOS FileSourceOpenView.playHttp）。 */
+    fun prepareHttpPlay(source: FileSource, onReady: (PlayRequest) -> Unit) {
+        val entry = FileEntry(
+            name = source.name, href = source.url, isDirectory = false,
+        )
+        prepareFilePlay(source, listOf(entry), 0, onReady)
+    }
+
+    fun progressKeyOf(source: FileSource, entry: FileEntry): String =
+        if (source.type == FileSourceType.HTTP) {
+            source.url
+        } else {
+            fileClient(source).progressKey(entry)
+        }
+
+    /**
+     * 切集/恢复现取址（对齐 iOS session.onNext/onRefresh）：
+     * 成功写 playVariants 供播放页消费并返回变体列表。
+     */
+    fun resolveFileChapter(request: PlayRequest, chapterIndex: Int) {
+        scope.launch {
+            resolveFileChapterInternal(request, chapterIndex)
+        }
+    }
+
+    suspend fun resolveFileForRecovery(
+        request: PlayRequest,
+        chapterIndex: Int,
+    ): List<UiVariant> = resolveFileChapterInternal(request, chapterIndex)
+
+    private suspend fun resolveFileChapterInternal(
+        request: PlayRequest,
+        chapterIndex: Int,
+    ): List<UiVariant> {
+        val source = fileSourceStore.sourceById(request.fileSourceId)
+            ?: return emptyList()
+        val ref = request.fileRefs.getOrNull(chapterIndex)
+            ?: return emptyList()
+        val name = request.chapters.getOrNull(chapterIndex)?.title ?: ""
+        val entry = FileEntry(name = name, href = ref, isDirectory = false)
+        return try {
+            val target = withContext(Dispatchers.IO) {
+                if (source.type == FileSourceType.HTTP) {
+                    FilePlayTarget(source.url)
+                } else {
+                    fileClient(source).target(entry)
+                }
+            }
+            val key = progressKeyOf(source, entry)
+            val progress = fileSourceStore.progressFor(key)
+            fileSourceStore.saveProgress(
+                key,
+                position = progress?.position ?: 0.0,
+                duration = progress?.duration ?: 0.0,
+                title = name,
+                sourceName = source.name,
+                sourceId = source.id,
+                url = target.url,
+                ref = ref,
+            )
+            publishFileSources()
+            val variant = UiVariant(
+                id = "file#$chapterIndex", label = source.type.label,
+                url = target.url, headers = target.headers,
+                isDefault = true,
+            )
+            playDramaId = request.drama.id
+            playVariants = listOf(variant)
+            playVariantsChapter = chapterIndex
+            listOf(variant)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            DiaryStore.add(
+                "文件源切集取链失败（${source.type.label}）：" +
+                    (e.message ?: "未知错误")
+            )
+            emptyList()
+        }
+    }
+
+    private val fileProgressThrottle = HashMap<String, Long>()
+
+    /** 文件播放进度回写（对齐 iOS session.onProgress；5 秒节流落盘）。 */
+    fun recordFileProgress(
+        request: PlayRequest,
+        chapterIndex: Int,
+        positionMs: Long,
+        durationMs: Long,
+    ) {
+        val source = fileSourceStore.sourceById(request.fileSourceId)
+            ?: return
+        val ref = request.fileRefs.getOrNull(chapterIndex) ?: return
+        val name = request.chapters.getOrNull(chapterIndex)?.title ?: ""
+        val entry = FileEntry(name = name, href = ref, isDirectory = false)
+        val key = progressKeyOf(source, entry)
+        val now = System.currentTimeMillis()
+        val last = fileProgressThrottle[key] ?: 0L
+        // 暂停/切集时 position 与上次差大或距上次写已久才落盘，
+        // 避免每秒全量序列化进度表
+        if (now - last < 5_000L && durationMs > 0 &&
+            positionMs < durationMs - 1_000L
+        ) {
+            return
+        }
+        fileProgressThrottle[key] = now
+        fileSourceStore.saveProgress(
+            key,
+            position = positionMs / 1000.0,
+            duration = durationMs / 1000.0,
+            title = name,
+            sourceName = source.name,
+            sourceId = source.id,
+            ref = ref,
+        )
+        fileProgress = fileSourceStore.progress
+    }
+
+    /** 收藏开关（对齐 iOS toggleFavorite：无记录先写零进度记录）。 */
+    fun toggleFileFavorite(source: FileSource, entry: FileEntry) {
+        val key = progressKeyOf(source, entry)
+        if (fileSourceStore.progressFor(key) == null) {
+            fileSourceStore.saveProgress(
+                key, position = 0.0, duration = 0.0,
+                title = entry.name,
+                sourceName = source.name, sourceId = source.id,
+                ref = entry.href,
+            )
+        }
+        val favorite = fileSourceStore.progressFor(key)?.favorite ?: false
+        fileSourceStore.setFavorite(key, !favorite)
+        publishFileSources()
+        message = if (favorite) "已取消收藏" else "已收藏「${entry.name}」"
+    }
+
+    fun isFileFavorite(source: FileSource, entry: FileEntry): Boolean =
+        fileProgress[progressKeyOf(source, entry)]?.favorite ?: false
+
+    /**
+     * 文件源下载入队（5.10，对齐 iOS enqueueFile）：WebDAV/云盘
+     * 直链与 FTP RETR 两通道；本地文件已在本地不入队。
+     * 记录只存 sourceId+ref，直链/请求头开跑现取不落盘。
+     */
+    fun enqueueFileDownload(source: FileSource, entry: FileEntry) {
+        if (source.isLocal) {
+            message = "本地文件无需下载"
+            return
+        }
+        val kind = if (source.type == FileSourceType.FTP) "ftp" else "file"
+        val result = downloadStore.enqueue(
+            DownloadRecord(
+                id = "file:${source.id}:${entry.href.hashCode()}",
+                dramaId = "file:${source.id}:${entry.href}",
+                source = "file",
+                sourceId = source.id,
+                title = entry.name,
+                totalEpisodes = 1,
+                chapterIndex = 0,
+                chapterTitle = source.name,
+                totalBytes = entry.size,
+                kind = kind,
+                fileSourceId = source.id,
+                fileRef = entry.href,
+            )
+        )
+        message = when (result) {
+            "已开始下载", "已继续下载" ->
+                "已加入下载：${entry.name}（在「下载」页看进度）"
+            "这一集已下载" -> "这个文件已下载"
+            "这一集已在下载队列" -> "这个文件已在下载队列"
+            else -> result
+        }
+        DiaryStore.add("文件源下载入队（${source.type.label}）：${entry.name}")
     }
 
 
