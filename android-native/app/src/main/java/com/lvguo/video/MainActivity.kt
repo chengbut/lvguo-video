@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -243,6 +244,7 @@ fun LvguoApp(
     var lastSharedBackup by remember { mutableStateOf("") }
 
     val isTv = rememberIsTv()
+    val context = LocalContext.current
     val settings = appState.settings
     val dark = when (settings.appearance) {
         "深色" -> true; "浅色" -> false
@@ -318,7 +320,7 @@ fun LvguoApp(
             when {
                 login != null -> appState.onLoginClosed()
                 playRequest != null -> {
-                    com.lvguo.video.playback.PlaybackHolder.release(this@MainActivity)
+                    com.lvguo.video.playback.PlaybackHolder.release(context)
                     playRequest = null
                 }
                 showDiagnostics -> showDiagnostics = false

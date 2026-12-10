@@ -101,7 +101,7 @@ class PlaybackService : MediaSessionService() {
         mediaSession = MediaSession.Builder(this, player)
             .setCallback(SessionCallback())
             .setSessionActivity(sessionActivity)
-            .setMediaButtonPreferences(ImmutableList.of(prevButton, nextButton))
+            .setCustomLayout(ImmutableList.of(prevButton, nextButton))
             .build()
     }
 
