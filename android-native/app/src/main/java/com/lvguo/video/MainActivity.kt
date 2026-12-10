@@ -54,7 +54,10 @@ import com.lvguo.video.ui.GlassBottomBar
 import com.lvguo.video.ui.HistoryScreen
 import com.lvguo.video.ui.HomeScreen
 import com.lvguo.video.ui.LocalIsTv
+import com.lvguo.video.ui.LibrarySettingsScreen
+import com.lvguo.video.ui.LibraryShowScreen
 import com.lvguo.video.ui.LoginWebViewScreen
+import com.lvguo.video.ui.RebindShowScreen
 import com.lvguo.video.ui.MineScreen
 import com.lvguo.video.ui.PipController
 import com.lvguo.video.ui.PlayRequest
@@ -247,6 +250,10 @@ fun LvguoApp(
     var showResources by remember { mutableStateOf(false) }
     var showFileSources by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
+    var libraryShowId by remember { mutableStateOf<String?>(null) }
+    var rebindShowId by remember { mutableStateOf<String?>(null) }
+    var showLibrarySettings by remember { mutableStateOf(false) }
+    var fileBrowserSourceId by remember { mutableStateOf<String?>(null) }
     var lastSharedBackup by remember { mutableStateOf("") }
 
     val isTv = rememberIsTv()
@@ -327,7 +334,9 @@ fun LvguoApp(
         BackHandler(
             enabled = login != null || playRequest != null ||
                 detailDrama != null || showResources ||
-                showFileSources || showDiagnostics
+                showFileSources || showDiagnostics ||
+                libraryShowId != null || rebindShowId != null ||
+                showLibrarySettings
         ) {
             when {
                 login != null -> appState.onLoginClosed()
@@ -335,8 +344,14 @@ fun LvguoApp(
                     com.lvguo.video.playback.PlaybackHolder.release(context)
                     playRequest = null
                 }
+                rebindShowId != null -> rebindShowId = null
+                showLibrarySettings -> showLibrarySettings = false
+                libraryShowId != null -> libraryShowId = null
                 showDiagnostics -> showDiagnostics = false
-                showFileSources -> showFileSources = false
+                showFileSources -> {
+                    showFileSources = false
+                    fileBrowserSourceId = null
+                }
                 showResources -> showResources = false
                 else -> detailDrama = null
             }
@@ -357,6 +372,9 @@ fun LvguoApp(
                     NavigationRailItem(selected = tab == t, onClick = {
                         tab = t; detailDrama = null; showResources = false
                         showFileSources = false; showDiagnostics = false
+                        libraryShowId = null; rebindShowId = null
+                        showLibrarySettings = false
+                        fileBrowserSourceId = null
                     }, icon = { com.lvguo.video.ui.LvIconView(t.icon, size = 22.dp) }, label = { Text(t.label) })
                 }
             }
@@ -510,30 +528,92 @@ fun LvguoApp(
                         onRefresh = { appState.refreshDiagnostics() },
                         onClearCache = { appState.clearCache() },
                     )
+                    rebindShowId != null -> {
+                        val show = appState.libraryStore.shows
+                            .firstOrNull { it.id == rebindShowId }
+                        if (show == null) {
+                            LaunchedEffect(rebindShowId) {
+                                rebindShowId = null
+                            }
+                        } else {
+                            RebindShowScreen(
+                                show = show,
+                                hasTmdbKey = appState.tmdbApiKeys.isNotEmpty(),
+                                onSearch = { appState.searchMetadata(it) },
+                                onApply = { appState.applyRebind(show, it) },
+                                onBack = { rebindShowId = null },
+                            )
+                        }
+                    }
+                    showLibrarySettings -> {
+                        val source = appState.currentFileSource
+                        if (source == null) {
+                            LaunchedEffect(Unit) {
+                                showLibrarySettings = false
+                            }
+                        } else {
+                            LibrarySettingsScreen(
+                                source = source,
+                                tmdbApiKeys = appState.tmdbApiKeys,
+                                watchedFolders = appState.libraryStore
+                                    .watchedFoldersForSource(source.id),
+                                onAddKey = { appState.addTmdbKey(it) },
+                                onRemoveKey = { appState.removeTmdbKey(it) },
+                                onRemoveWatched = {
+                                    appState.removeWatchedFolder(source.id, it)
+                                },
+                                onAddFolder = {
+                                    showLibrarySettings = false
+                                    fileBrowserSourceId = source.id
+                                    showFileSources = true
+                                },
+                                onBack = { showLibrarySettings = false },
+                            )
+                        }
+                    }
+                    libraryShowId != null -> LibraryShowScreen(
+                        show = appState.libraryStore.shows
+                            .firstOrNull { it.id == libraryShowId },
+                        onBack = { libraryShowId = null },
+                        onPlay = { show, flat, index ->
+                            appState.prepareLibraryPlay(show, flat, index) {
+                                playRequest = it
+                            }
+                        },
+                        onRebind = { rebindShowId = it.id },
+                        onRescrape = { show ->
+                            val source = appState.fileSources
+                                .firstOrNull { it.id == show.sourceId }
+                            if (source != null) {
+                                appState.enqueueScrape(
+                                    source, show.folderRef,
+                                    show.folderName, force = true,
+                                )
+                            } else {
+                                appState.showMessage(
+                                    "这个文件源已被删除，无法重刮。"
+                                )
+                            }
+                        },
+                        onRemove = { appState.removeLibraryShow(it) },
+                    )
                     showFileSources -> FileSourcesScreen(
                         sources = appState.fileSources,
                         currentSourceId = appState.currentFileSourceId,
-                        groups = appState.fileGroups,
-                        groupsTitle = appState.fileSourceTitle,
-                        groupsLoading = appState.fileLoading,
                         progress = appState.fileProgress,
-                        onBack = { showFileSources = false },
+                        initialSource = appState.fileSources.firstOrNull {
+                            it.id == fileBrowserSourceId
+                        },
+                        onBack = {
+                            showFileSources = false
+                            fileBrowserSourceId = null
+                        },
                         onAddLocalTree = onAddLocalTree,
                         onAddLocalFiles = onAddLocalFiles,
                         onAddSource = { appState.addFileSource(it) },
                         onRemoveSource = { appState.removeFileSource(it) },
                         onSetCurrent = { appState.setCurrentFileSource(it) },
                         onOpenGroups = { appState.openFileSource(it) },
-                        onPlayGroup = { group, index ->
-                            val source = appState.fileSources.firstOrNull {
-                                it.id == appState.fileGroupsSourceId
-                            }
-                            if (source != null) {
-                                appState.prepareFilePlay(
-                                    source, group.episodes, index,
-                                ) { playRequest = it }
-                            }
-                        },
                         listDirectory = { source, path ->
                             appState.listFileDirectory(source, path)
                         },
@@ -563,20 +643,49 @@ fun LvguoApp(
                             appState.probeCloudCredential(type, candidates)
                         },
                         onScrapeFolder = { source, entry ->
-                            appState.openFileSource(source, entry.href)
+                            appState.enqueueScrape(
+                                source, entry.href, entry.name,
+                            )
+                            appState.showMessage(
+                                "已开始后台刮削「${entry.name}」"
+                            )
                         },
                     )
                     showResources -> ResourcesScreen(
                         modules = appState.modules,
+                        fileSources = appState.fileSources,
+                        currentFileSourceId = appState.currentFileSourceId,
+                        homeFollowKind = appState.homeFollowKind,
+                        moduleHomeModes = appState.moduleHomeModes,
+                        fileHomeModes = appState.fileHomeModes,
                         onBack = { showResources = false },
                         onSetCurrent = { appState.setCurrentModule(it) },
                         onToggleEnabled = { m, on -> appState.setModuleEnabled(m, on) },
                         onCycleHomeMode = { appState.cycleHomeMode() },
+                        onSetModuleHomeMode = { m, mode ->
+                            appState.setModuleHomeMode(m.id, mode)
+                        },
                         onInstallFromUrl = { appState.installFromUrl(it) },
                         onInstallFromFile = onInstallFromFile,
                         onRemove = { appState.removeModule(it) },
                         onModuleLogin = { appState.moduleAccountAction(it) },
-                        onOpenFileSources = { showFileSources = true },
+                        onOpenFileSources = {
+                            fileBrowserSourceId = null
+                            showFileSources = true
+                        },
+                        onSetCurrentFileSource = {
+                            appState.setCurrentFileSource(it)
+                        },
+                        onRemoveFileSource = {
+                            appState.removeFileSource(it)
+                        },
+                        onSetFileHomeMode = { source, mode ->
+                            appState.setFileHomeMode(source.id, mode)
+                        },
+                        onOpenFileSource = { source ->
+                            fileBrowserSourceId = source.id
+                            showFileSources = true
+                        },
                     )
                     detail != null -> {
                         val last = appState.historyItems
@@ -654,7 +763,10 @@ fun LvguoApp(
                             feedActive = tab == Tab.HOME &&
                                 detailDrama == null && playRequest == null &&
                                 !showResources && !showFileSources &&
-                                !showDiagnostics && login == null,
+                                !showDiagnostics && login == null &&
+                                appState.homeFollowKind != "file" &&
+                                libraryShowId == null &&
+                                !showLibrarySettings,
                             initialFeedIndex = appState.feedPageIndex,
                             initialFeedItemId = appState.feedPageItemId,
                             searchQuery = appState.searchQuery,
@@ -681,6 +793,26 @@ fun LvguoApp(
                             onFeedRetry = { appState.retryFeed(it) },
                             onFeedProgress = { drama, pos, dur ->
                                 appState.recordProgress(drama, 0, pos, dur)
+                            },
+                            fileMode = appState.homeFollowKind == "file",
+                            fileSource = appState.currentFileSource,
+                            fileHomeMode = appState.currentFileSource
+                                ?.let { appState.fileHomeMode(it.id) }
+                                ?: "grid",
+                            libraryShows = appState.currentFileSource
+                                ?.let {
+                                    appState.libraryStore
+                                        .showsForSource(it.id)
+                                } ?: emptyList(),
+                            libraryStore = appState.libraryStore,
+                            onOpenLibraryShow = { libraryShowId = it.id },
+                            onOpenLibrarySettings = {
+                                showLibrarySettings = true
+                            },
+                            onBrowseFiles = {
+                                fileBrowserSourceId =
+                                    appState.currentFileSource?.id
+                                showFileSources = true
                             },
                         )
                         Tab.HISTORY -> HistoryScreen(
@@ -721,7 +853,10 @@ fun LvguoApp(
                             modules = appState.modules,
                             onSettingsChange = { appState.updateSettings(it) },
                             onOpenResources = { showResources = true },
-                            onOpenFileSources = { showFileSources = true },
+                            onOpenFileSources = {
+                                fileBrowserSourceId = null
+                                showFileSources = true
+                            },
                             onModuleLogin = { appState.moduleAccountAction(it) },
                             onSyncHistory = { appState.syncHistory(it) },
                             onDiagnostics = {
@@ -783,7 +918,8 @@ fun LvguoApp(
                       visibleTabs.forEach { t ->
                           val selected = tab == t && detailDrama == null &&
                               !showResources && !showFileSources &&
-                              !showDiagnostics
+                              !showDiagnostics && libraryShowId == null &&
+                              !showLibrarySettings
                           Column(
                               Modifier.clip(RoundedCornerShape(50))
                                   .background(
@@ -800,6 +936,10 @@ fun LvguoApp(
                                       showResources = false
                                       showFileSources = false
                                       showDiagnostics = false
+                                      libraryShowId = null
+                                      rebindShowId = null
+                                      showLibrarySettings = false
+                                      fileBrowserSourceId = null
                                   }
                                   .padding(horizontal = 16.dp, vertical = 6.dp),
                               horizontalAlignment = Alignment.CenterHorizontally,

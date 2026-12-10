@@ -57,7 +57,6 @@ import com.lvguo.video.data.FileProgress
 import com.lvguo.video.data.FileSource
 import com.lvguo.video.data.FileSourceMode
 import com.lvguo.video.data.FileSourceType
-import com.lvguo.video.data.ScrapeGroup
 import com.lvguo.video.data.formatBytes
 import com.lvguo.video.data.newFileSourceId
 import kotlinx.coroutines.CancellationException
@@ -86,10 +85,8 @@ private sealed interface FsScreen {
 fun FileSourcesScreen(
     sources: List<FileSource>,
     currentSourceId: String,
-    groups: List<ScrapeGroup>,
-    groupsTitle: String,
-    groupsLoading: Boolean,
     progress: Map<String, FileProgress>,
+    initialSource: FileSource? = null,
     onBack: () -> Unit = {},
     onAddLocalTree: () -> Unit = {},
     onAddLocalFiles: () -> Unit = {},
@@ -97,7 +94,6 @@ fun FileSourcesScreen(
     onRemoveSource: (FileSource) -> Unit = {},
     onSetCurrent: (FileSource) -> Unit = {},
     onOpenGroups: (FileSource) -> Unit = {},
-    onPlayGroup: (ScrapeGroup, Int) -> Unit = { _, _ -> },
     listDirectory: suspend (FileSource, String?) -> List<FileEntry> =
         { _, _ -> emptyList() },
     progressKeyOf: (FileSource, FileEntry) -> String = { _, e -> e.href },
@@ -111,7 +107,16 @@ fun FileSourcesScreen(
     ) -> Pair<String?, String> = { _, _ -> null to "" },
     onScrapeFolder: (FileSource, FileEntry) -> Unit = { _, _ -> },
 ) {
-    var screen by remember { mutableStateOf<FsScreen>(FsScreen.SourceList) }
+    var screen by remember(initialSource?.id) {
+        mutableStateOf<FsScreen>(
+            when {
+                initialSource == null -> FsScreen.SourceList
+                initialSource.type == FileSourceType.HTTP ->
+                    FsScreen.HttpOpen(initialSource)
+                else -> FsScreen.Browser(initialSource)
+            }
+        )
+    }
 
     BackHandler(enabled = screen !is FsScreen.SourceList) {
         screen = when (val current = screen) {
@@ -124,9 +129,6 @@ fun FileSourcesScreen(
         FsScreen.SourceList -> SourceListScreen(
             sources = sources,
             currentSourceId = currentSourceId,
-            groups = groups,
-            groupsTitle = groupsTitle,
-            groupsLoading = groupsLoading,
             onBack = onBack,
             onAddLocalTree = onAddLocalTree,
             onAddLocalFiles = onAddLocalFiles,
@@ -141,7 +143,6 @@ fun FileSourcesScreen(
             onRemoveSource = onRemoveSource,
             onSetCurrent = onSetCurrent,
             onOpenGroups = onOpenGroups,
-            onPlayGroup = onPlayGroup,
         )
         FsScreen.TypePicker -> FileSourceTypePickerScreen(
             onBack = { screen = FsScreen.SourceList },
@@ -166,10 +167,7 @@ fun FileSourcesScreen(
             onToggleFavorite = onToggleFavorite,
             onDownload = onDownload,
             onPlay = onPlay,
-            onScrapeFolder = { source, entry ->
-                onScrapeFolder(source, entry)
-                screen = FsScreen.SourceList
-            },
+            onScrapeFolder = onScrapeFolder,
         )
         is FsScreen.HttpOpen -> HttpSourceOpenScreen(
             source = current.source,
@@ -227,9 +225,6 @@ private fun FsTopBar(
 private fun SourceListScreen(
     sources: List<FileSource>,
     currentSourceId: String,
-    groups: List<ScrapeGroup>,
-    groupsTitle: String,
-    groupsLoading: Boolean,
     onBack: () -> Unit,
     onAddLocalTree: () -> Unit,
     onAddLocalFiles: () -> Unit,
@@ -238,9 +233,7 @@ private fun SourceListScreen(
     onRemoveSource: (FileSource) -> Unit,
     onSetCurrent: (FileSource) -> Unit,
     onOpenGroups: (FileSource) -> Unit,
-    onPlayGroup: (ScrapeGroup, Int) -> Unit,
 ) {
-    var expandedGroup by remember { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxSize()) {
         FsTopBar("文件源", onBack)
         Row(
@@ -342,7 +335,7 @@ private fun SourceListScreen(
                                     )
                                 }
                                 DropdownMenuItem(
-                                    text = { Text("刮削分组片库") },
+                                    text = { Text("刮削整个源") },
                                     onClick = {
                                         menuOpen = false
                                         onOpenGroups(source)
@@ -355,131 +348,6 @@ private fun SourceListScreen(
                                         onRemoveSource(source)
                                     },
                                 )
-                            }
-                        }
-                    }
-                }
-            }
-            if (groupsLoading) {
-                item {
-                    Box(
-                        Modifier.fillMaxWidth().padding(24.dp),
-                        Alignment.Center,
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CircularProgressIndicator()
-                            Spacer(Modifier.height(10.dp))
-                            Text(
-                                "正在刮削分组…",
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme
-                                    .onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
-            if (groupsTitle.isNotEmpty() && groups.isNotEmpty()) {
-                item {
-                    Text(
-                        "片库 · $groupsTitle（${groups.size} 部）",
-                        fontWeight = FontWeight.Bold, fontSize = 16.sp,
-                        modifier = Modifier.padding(top = 10.dp, start = 4.dp),
-                    )
-                }
-                items(groups, key = { it.title }) { group ->
-                    GlassCard(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(12.dp)) {
-                            Row(
-                                Modifier.fillMaxWidth().clickable {
-                                    if (group.episodes.size == 1) {
-                                        onPlayGroup(group, 0)
-                                    } else {
-                                        expandedGroup =
-                                            if (expandedGroup == group.title) {
-                                                null
-                                            } else {
-                                                group.title
-                                            }
-                                    }
-                                },
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                CoverImage(
-                                    "", group.title,
-                                    Modifier
-                                        .size(width = 48.dp, height = 64.dp)
-                                        .clip(RoundedCornerShape(8.dp)),
-                                )
-                                Spacer(Modifier.width(12.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        group.title,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        if (group.episodes.size > 1) {
-                                            "共 ${group.episodes.size} 集 · 点开选集"
-                                        } else {
-                                            group.episodes.firstOrNull()
-                                                ?.let {
-                                                    if (it.size > 0) {
-                                                        formatBytes(it.size)
-                                                    } else {
-                                                        "点按播放"
-                                                    }
-                                                } ?: ""
-                                        },
-                                        fontSize = 12.sp,
-                                        color = MaterialTheme.colorScheme
-                                            .onSurfaceVariant,
-                                    )
-                                }
-                                LvIconView(
-                                    LvIcon.PLAY, size = 16.dp,
-                                    tint = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                )
-                            }
-                            if (expandedGroup == group.title) {
-                                Spacer(Modifier.height(10.dp))
-                                group.episodes.forEachIndexed { index, entry ->
-                                    Row(
-                                        Modifier.fillMaxWidth()
-                                            .clickable {
-                                                onPlayGroup(group, index)
-                                            }
-                                            .padding(vertical = 7.dp),
-                                        verticalAlignment =
-                                            Alignment.CenterVertically,
-                                    ) {
-                                        Text(
-                                            "第 ${index + 1} 集",
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                        Spacer(Modifier.width(10.dp))
-                                        Text(
-                                            entry.name, fontSize = 12.sp,
-                                            color = MaterialTheme.colorScheme
-                                                .onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        if (entry.size > 0) {
-                                            Text(
-                                                formatBytes(entry.size),
-                                                fontSize = 11.sp,
-                                                color = MaterialTheme
-                                                    .colorScheme
-                                                    .onSurfaceVariant,
-                                            )
-                                        }
-                                    }
-                                }
                             }
                         }
                     }
@@ -872,6 +740,22 @@ private fun FileBrowserScreen(
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.width(120.dp),
             )
+            TextButton(onClick = {
+                onScrapeFolder(
+                    source,
+                    FileEntry(
+                        name = if (stack.size > 1) {
+                            pathLabel.substringAfterLast('/')
+                                .ifEmpty { source.name }
+                        } else {
+                            source.name
+                        },
+                        href = currentPath ?: "",
+                        isDirectory = true,
+                    ),
+                )
+                notice = "已开始后台刮削，进度在首页片库区查看"
+            }) { Text("刮削此文件夹") }
             TextButton(onClick = { reloadTick++ }) { Text("刷新") }
         }
         when {

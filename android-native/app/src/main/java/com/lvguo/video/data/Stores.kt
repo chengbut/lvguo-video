@@ -308,6 +308,77 @@ class SettingsStore(context: Context) {
         get() = getInt("quality", 0)
         set(value) = put("quality", value)
 
+    // 刮削片库（对齐 iOS SettingsStore，Batch 5）
+
+    /**
+     * TMDB API Key 列表（多 Key 槽）：用户在「片库设置」自填，
+     * 按顺序尝试；无内置兜底。旧单键 tmdbApiKey 迁移到首位。
+     */
+    var tmdbApiKeys: List<String>
+        get() {
+            val stored = ModuleJson.stringArray(dict.opt("tmdbApiKeys"))
+                .map { it.trim() }.filter { it.isNotEmpty() }
+            val legacy = getString("tmdbApiKey").trim()
+            return if (legacy.isNotEmpty() && legacy !in stored) {
+                listOf(legacy) + stored
+            } else {
+                stored
+            }
+        }
+        set(value) {
+            synchronized(this) {
+                dict.put("tmdbApiKeys", JSONArray(value))
+                dict.remove("tmdbApiKey")
+                save()
+            }
+        }
+
+    /** 刮削用的 Key：trim、去空、保序去重（同 iOS effectiveTmdbKeys）。 */
+    val effectiveTmdbKeys: List<String>
+        get() = tmdbApiKeys.map { it.trim() }
+            .filter { it.isNotEmpty() }.distinct()
+
+    /** 首页跟随的源类："module" / "file"，最后设为当前的那类赢。 */
+    var homeFollowKind: String
+        get() = if (getString("homeFollowKind") == "file") {
+            "file"
+        } else {
+            "module"
+        }
+        set(value) = put("homeFollowKind", value)
+
+    /** 每模块首页展示：moduleId -> "feed"/"grid"（缺省 feed）。 */
+    var moduleHomeModes: Map<String, String>
+        get() = stringMap("moduleHomeModes")
+        set(value) = putStringMap("moduleHomeModes", value)
+
+    /** 每文件源首页展示：sourceId -> "grid"/"list"（缺省 grid）。 */
+    var fileHomeModes: Map<String, String>
+        get() = stringMap("fileHomeModes")
+        set(value) = putStringMap("fileHomeModes", value)
+
+    fun moduleHomeMode(id: String): String =
+        if (moduleHomeModes[id] == "grid") "grid" else "feed"
+
+    fun fileHomeMode(id: String): String =
+        if (fileHomeModes[id] == "list") "list" else "grid"
+
+    @Synchronized
+    private fun stringMap(key: String): Map<String, String> {
+        val obj = dict.optJSONObject(key) ?: return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        obj.keys().forEach { k -> out[k] = ModuleJson.str(obj.opt(k)) }
+        return out
+    }
+
+    @Synchronized
+    private fun putStringMap(key: String, value: Map<String, String>) {
+        val obj = JSONObject()
+        value.forEach { (k, v) -> obj.put(k, v) }
+        dict.put(key, obj)
+        save()
+    }
+
     /** 备份导出：整包设置 JSON 副本。 */
     @Synchronized
     fun exportJson(): JSONObject = JSONObject(dict.toString())

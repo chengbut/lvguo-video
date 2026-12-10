@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -42,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lvguo.video.data.FileSource
 
 /* 历史/收藏/下载/我的/资源模块占位模型，与 iOS Stores/Downloads/ModuleStore 对应。 */
 data class UiHistoryItem(
@@ -678,75 +680,364 @@ fun MineScreen(
     }
 }
 
-/** 资源模块管理：设为当前源、启停、首页展示方式、登录、安装（URL）、删除。 */
+/**
+ * 资源页合并（7.16，对齐 iOS ResourcesView）：站源模块与文件源
+ * 同页管理；「设为当前」决定首页跟随哪一类（homeFollowKind），
+ * 每源首页展示方式分段切换；卸载/删除均先确认并说明保留数据。
+ */
 @Composable
 fun ResourcesScreen(
     modules: List<UiModuleItem>,
+    fileSources: List<FileSource> = emptyList(),
+    currentFileSourceId: String = "",
+    homeFollowKind: String = "module",
+    moduleHomeModes: Map<String, String> = emptyMap(),
+    fileHomeModes: Map<String, String> = emptyMap(),
     onBack: () -> Unit = {},
     onSetCurrent: (UiModuleItem) -> Unit = {},
     onToggleEnabled: (UiModuleItem, Boolean) -> Unit = { _, _ -> },
     onCycleHomeMode: (UiModuleItem) -> Unit = {},
+    onSetModuleHomeMode: (UiModuleItem, String) -> Unit = { _, _ -> },
     onInstallFromUrl: (String) -> Unit = {},
     onInstallFromFile: () -> Unit = {},
     onRemove: (UiModuleItem) -> Unit = {},
     onModuleLogin: (UiModuleItem) -> Unit = {},
     onOpenFileSources: () -> Unit = {},
+    onSetCurrentFileSource: (FileSource) -> Unit = {},
+    onRemoveFileSource: (FileSource) -> Unit = {},
+    onSetFileHomeMode: (FileSource, String) -> Unit = { _, _ -> },
+    onOpenFileSource: (FileSource) -> Unit = {},
 ) {
     var installUrl by remember { mutableStateOf("") }
+    var pendingRemoveModule by remember { mutableStateOf<UiModuleItem?>(null) }
+    var pendingRemoveFile by remember { mutableStateOf<FileSource?>(null) }
+
+    pendingRemoveModule?.let { m ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoveModule = null },
+            title = { Text("卸载「${m.name}」？") },
+            text = {
+                Text(
+                    "追剧、观看记录和已下载视频会保留，重新安装前不显示；" +
+                        "正在下载的集会暂停。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingRemoveModule = null
+                    onRemove(m)
+                }) { Text("卸载", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemoveModule = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+    pendingRemoveFile?.let { source ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoveFile = null },
+            title = { Text("删除文件源「${source.name}」？") },
+            text = {
+                Text("只删除这台设备上的连接信息，网盘/服务器上的文件不受影响。")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingRemoveFile = null
+                    onRemoveFileSource(source)
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemoveFile = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp).clickable { onBack() }, contentAlignment = Alignment.Center) { LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface) }
+        Row(
+            Modifier.fillMaxWidth().padding(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier.size(36.dp)
+                    .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                    .clickable { onBack() },
+                contentAlignment = Alignment.Center,
+            ) {
+                LvIconView(
+                    LvIcon.CHEVRON_LEFT, size = 18.dp,
+                    tint = MaterialTheme.colorScheme.onSurface,
+                )
+            }
             Spacer(Modifier.width(10.dp))
             Text("资源", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(installUrl, { installUrl = it }, Modifier.weight(1f),
-                placeholder = { Text("模块包 URL（.zip）") }, singleLine = true)
-            Spacer(Modifier.width(8.dp))
-            Button(onClick = {
-                if (installUrl.isNotBlank()) { onInstallFromUrl(installUrl.trim()); installUrl = "" }
-            }) { Text("安装") }
-            TextButton(onClick = onInstallFromFile) { Text("选文件") }
-        }
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-            GlassChip("文件源 / 片库（云盘 · WebDAV · FTP · 本地）") { onOpenFileSources() }
-        }
-        if (modules.isEmpty()) { EmptyState("还没有资源模块，粘贴模块包 URL 安装"); return@Column }
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 96.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(modules, key = { it.id }) { m ->
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 12.dp, end = 12.dp, top = 8.dp, bottom = 96.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item {
+                Text(
+                    "站源 · 模块管理", fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+                )
+            }
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        installUrl, { installUrl = it }, Modifier.weight(1f),
+                        placeholder = { Text("模块包 URL（.zip）") },
+                        singleLine = true,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = {
+                        if (installUrl.isNotBlank()) {
+                            onInstallFromUrl(installUrl.trim())
+                            installUrl = ""
+                        }
+                    }) { Text("安装") }
+                    TextButton(onClick = onInstallFromFile) { Text("选文件") }
+                }
+            }
+            item {
+                Text(
+                    "已安装模块", fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 4.dp, top = 8.dp),
+                )
+            }
+            if (modules.isEmpty()) {
+                item {
+                    Text(
+                        "还没有资源模块，粘贴模块包 URL 安装。",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(4.dp),
+                    )
+                }
+            }
+            items(modules, key = { "m-" + it.id }) { m ->
+                val isUnifiedCurrent = m.isCurrent && m.enabled &&
+                    homeFollowKind == "module"
+                val mode = if (moduleHomeModes[m.id] == "grid") {
+                    "grid"
+                } else {
+                    "feed"
+                }
                 GlassCard(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(14.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text(m.name + if (m.isCurrent) "（当前源）" else "",
-                                    fontWeight = FontWeight.Bold)
-                                Text(listOf(if (m.isFileSource) "文件源" else "站源模块",
-                                    m.version, m.desc).filter { it.isNotBlank() }
-                                    .joinToString(" · "), fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Row(
+                                    verticalAlignment =
+                                        Alignment.CenterVertically,
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        m.name, fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (isUnifiedCurrent) {
+                                        CurrentBadge()
+                                    }
+                                }
+                                Text(
+                                    listOf(m.id, m.version, m.desc)
+                                        .filter { it.isNotBlank() }
+                                        .joinToString(" · "),
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                             Switch(m.enabled, { onToggleEnabled(m, it) })
                         }
                         Spacer(Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (!m.isCurrent) OutlinedButton(onClick = { onSetCurrent(m) },
-                                enabled = m.enabled) { Text("设为当前") }
-                            if (m.homeModeText.isNotBlank()) {
-                                OutlinedButton(onClick = { onCycleHomeMode(m) }) {
-                                    Text("首页：${m.homeModeText}")
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (!isUnifiedCurrent) {
+                                OutlinedButton(
+                                    onClick = { onSetCurrent(m) },
+                                    enabled = m.enabled,
+                                ) { Text("设为当前") }
+                            }
+                            if (m.hasLogin) {
+                                OutlinedButton(
+                                    onClick = { onModuleLogin(m) },
+                                ) {
+                                    Text(m.loginStateText.ifBlank { "登录" })
                                 }
                             }
-                            if (m.hasLogin) OutlinedButton(onClick = { onModuleLogin(m) }) {
-                                Text(m.loginStateText.ifBlank { "登录" })
+                            TextButton(
+                                onClick = { pendingRemoveModule = m },
+                            ) {
+                                Text(
+                                    "卸载",
+                                    color = MaterialTheme.colorScheme.error,
+                                )
                             }
-                            TextButton(onClick = { onRemove(m) }) { Text("删除") }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                "首页展示", fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                            GlassChip("推荐流", selected = mode == "feed") {
+                                onSetModuleHomeMode(m, "feed")
+                            }
+                            GlassChip("网格", selected = mode == "grid") {
+                                onSetModuleHomeMode(m, "grid")
+                            }
+                        }
+                    }
+                }
+            }
+            item {
+                Row(
+                    Modifier.padding(start = 4.dp, top = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "文件源", fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    GlassChip("添加文件源") { onOpenFileSources() }
+                }
+            }
+            if (fileSources.isEmpty()) {
+                item {
+                    Text(
+                        "还没有文件源。点「添加文件源」添加云盘、WebDAV、" +
+                            "FTP、HTTP 直链或本地目录。",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(4.dp),
+                    )
+                }
+            }
+            items(fileSources, key = { "f-" + it.id }) { source ->
+                val isUnifiedCurrent = source.id == currentFileSourceId &&
+                    homeFollowKind == "file"
+                val mode = if (fileHomeModes[source.id] == "list") {
+                    "list"
+                } else {
+                    "grid"
+                }
+                GlassCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            LvIconView(
+                                if (source.nativeMode) {
+                                    LvIcon.CLOUD
+                                } else {
+                                    LvIcon.DRIVE
+                                },
+                                size = 22.dp,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment =
+                                        Alignment.CenterVertically,
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        source.name,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (isUnifiedCurrent) {
+                                        CurrentBadge()
+                                    }
+                                }
+                                Text(
+                                    "${source.type.label} · ${source.host}",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedButton(
+                                onClick = { onOpenFileSource(source) },
+                            ) { Text("打开浏览") }
+                            if (!isUnifiedCurrent) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onSetCurrentFileSource(source)
+                                    },
+                                ) { Text("设为当前") }
+                            }
+                            TextButton(
+                                onClick = { pendingRemoveFile = source },
+                            ) {
+                                Text(
+                                    "删除",
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                "首页展示", fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                            GlassChip("片库网格", selected = mode == "grid") {
+                                onSetFileHomeMode(source, "grid")
+                            }
+                            GlassChip("文件列表", selected = mode == "list") {
+                                onSetFileHomeMode(source, "list")
+                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/** 统一当前徽标（同 iOS「当前」胶囊）。 */
+@Composable
+private fun CurrentBadge() {
+    Box(
+        Modifier.clip(RoundedCornerShape(50))
+            .glassSurface(RoundedCornerShape(50), elevation = 1.dp)
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+    ) {
+        Text("当前", fontSize = 10.sp)
     }
 }

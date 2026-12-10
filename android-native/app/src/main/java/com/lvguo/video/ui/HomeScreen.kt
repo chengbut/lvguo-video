@@ -32,6 +32,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -80,6 +82,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
+import com.lvguo.video.data.FileSource
+import com.lvguo.video.data.LibraryStore
+import com.lvguo.video.data.ScrapedShow
 
 /*
  * UI 层占位模型：字段与 iOS ModuleModels（DramaItem/ChapterItem/MediaVariant/
@@ -403,6 +408,15 @@ fun HomeScreen(
     onRetrySearch: () -> Unit = {},
     onClearSearchHistory: () -> Unit = {},
     onResetSearch: () -> Unit = {},
+    // 首页文件模式（1.3/7.12）：跟随资源页统一当前，不设分段开关
+    fileMode: Boolean = false,
+    fileSource: FileSource? = null,
+    fileHomeMode: String = "grid",
+    libraryShows: List<ScrapedShow> = emptyList(),
+    libraryStore: LibraryStore? = null,
+    onOpenLibraryShow: (ScrapedShow) -> Unit = {},
+    onOpenLibrarySettings: () -> Unit = {},
+    onBrowseFiles: () -> Unit = {},
 ) {
     var mode by remember(initialMode) { mutableStateOf(initialMode) }
     var searching by remember { mutableStateOf(false) }
@@ -422,25 +436,95 @@ fun HomeScreen(
                 Text("绿果视频", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.weight(1f))
-            if (showBlurButton) {
+            if (!fileMode && showBlurButton) {
                 EyeGlassButton(coverBlurred) { onToggleBlur() }
                 Spacer(Modifier.size(8.dp))
             }
-            GlassIconButton(if (searching) LvIcon.CLOSE else LvIcon.SEARCH) {
+            if (!fileMode) GlassIconButton(if (searching) LvIcon.CLOSE else LvIcon.SEARCH) {
                 searching = !searching
-                if (searching) {
+                if (fileMode) {
+            val source = fileSource
+            if (source == null) {
+                EmptyState(
+                    "还没有文件源",
+                    "去资源页添加",
+                    onOpenResources,
+                    description = "添加云盘、WebDAV、FTP、HTTP 直链或本地目录后，" +
+                        "在这里设为当前即可浏览和刮削片库。",
+                )
+            } else if (fileHomeMode == "list") {
+                Column(
+                    Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    GlassCard(Modifier.fillMaxWidth(), onClick = onBrowseFiles) {
+                        Row(
+                            Modifier.padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            LvIconView(
+                                LvIcon.FOLDER, size = 24.dp,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(source.name, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "文件列表 · 点按浏览文件",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            LvIconView(
+                                LvIcon.CHEVRON_RIGHT, size = 16.dp,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            } else {
+                Column(
+                    Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                        .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (libraryStore != null) {
+                        LibrarySection(
+                            source = source,
+                            shows = libraryShows,
+                            library = libraryStore,
+                            onOpenShow = onOpenLibraryShow,
+                            onOpenSettings = onOpenLibrarySettings,
+                            onBrowseFiles = onBrowseFiles,
+                        )
+                    }
+                    if (libraryShows.isEmpty()) {
+                        EmptyState(
+                            "片库还是空的",
+                            "浏览文件",
+                            onBrowseFiles,
+                            description = "进入文件浏览，长按装剧集的文件夹选" +
+                                "「刮削此文件夹」，刮好的剧会出现在这里。",
+                        )
+                    }
+                }
+            }
+            return@Column
+        }
+        if (searching) {
                     // 每次打开搜索回到最近搜索态（对齐 iOS 推入搜索页）
                     query = ""
                     onResetSearch()
                 }
             }
-            Spacer(Modifier.size(8.dp))
-            GlassIconButton(if (mode == HomeMode.FEED) LvIcon.GRID else LvIcon.PLAY) {
+            if (!fileMode) Spacer(Modifier.size(8.dp))
+            if (!fileMode) GlassIconButton(if (mode == HomeMode.FEED) LvIcon.GRID else LvIcon.PLAY) {
                 mode = if (mode == HomeMode.FEED) HomeMode.GRID else HomeMode.FEED
                 onModeChange(mode)
             }
-            Spacer(Modifier.size(8.dp))
-            GlassIconButton(LvIcon.REFRESH) { onRefresh() }
+            if (!fileMode) Spacer(Modifier.size(8.dp))
+            if (!fileMode) GlassIconButton(LvIcon.REFRESH) { onRefresh() }
         }
         if (searching) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)

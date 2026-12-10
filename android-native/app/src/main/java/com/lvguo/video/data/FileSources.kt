@@ -395,12 +395,6 @@ const val BROWSER_USER_AGENT =
 fun newFileSourceId(): String =
     (System.currentTimeMillis() * 1000).toString()
 
-/** 刮削分组：同剧多集归一组（文件名解析，元数据刮削见 Batch 5）。 */
-data class ScrapeGroup(
-    val title: String,
-    val episodes: List<FileEntry>,
-)
-
 /**
  * 文件源与文件播放进度的存储（对齐 iOS FileSourceStore）：sources
  * 数组 + currentSourceId + progress 键→记录。Android 落
@@ -636,23 +630,5 @@ class FileSourceStore(context: Context) {
             }) to episode
         }
 
-        /** 刮削分组：同剧归组、组内按集号排序，单文件也成组（电影）。 */
-        fun scrape(entries: List<FileEntry>): List<ScrapeGroup> {
-            val groups = LinkedHashMap<String, MutableList<Pair<Int, FileEntry>>>()
-            for (entry in entries) {
-                val (title, episode) = scrapeTitle(entry.name)
-                groups.getOrPut(title.lowercase()) { mutableListOf() }
-                    .add(episode to entry)
-            }
-            return groups.values.map { list ->
-                val sorted = list.sortedWith(
-                    compareBy({ it.first }, { it.second.name.lowercase() })
-                )
-                ScrapeGroup(
-                    title = scrapeTitle(sorted.first().second.name).first,
-                    episodes = sorted.map { it.second },
-                )
-            }.sortedBy { it.title.lowercase() }
-        }
     }
 }

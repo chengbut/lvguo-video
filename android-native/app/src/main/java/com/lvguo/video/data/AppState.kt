@@ -72,6 +72,7 @@ class AppState(context: Context) {
     private val settingsStore = SettingsStore(appContext)
     private val downloadStore = DownloadStore(appContext)
     private val fileSourceStore = FileSourceStore(appContext)
+    val libraryStore = LibraryStore(appContext)
     private val accountProfiles = HashMap<String, AccountProfile>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -160,14 +161,14 @@ class AppState(context: Context) {
     /** 文件播放进度快照（浏览器副标题/收藏态；写后刷新）。 */
     var fileProgress by mutableStateOf<Map<String, FileProgress>>(emptyMap())
         private set
-    var fileGroups by mutableStateOf<List<ScrapeGroup>>(emptyList())
+    /** 首页跟随源类 module/file（对齐 iOS homeFollowKind，最后设为当前的那类赢）。 */
+    var homeFollowKind by mutableStateOf("module")
         private set
-    var fileSourceTitle by mutableStateOf("")
+    var moduleHomeModes by mutableStateOf<Map<String, String>>(emptyMap())
         private set
-    /** fileGroups 所属文件源 id（片库点集播放现取址用）。 */
-    var fileGroupsSourceId by mutableStateOf("")
+    var fileHomeModes by mutableStateOf<Map<String, String>>(emptyMap())
         private set
-    var fileLoading by mutableStateOf(false)
+    var tmdbApiKeys by mutableStateOf<List<String>>(emptyList())
         private set
     var diagnosticsText by mutableStateOf("")
         private set
@@ -195,7 +196,16 @@ class AppState(context: Context) {
     )
 
     val currentSourceName: String
-        get() = modules.firstOrNull { it.isCurrent }?.name ?: ""
+        get() = if (homeFollowKind == "file") {
+            currentFileSource?.name ?: ""
+        } else {
+            modules.firstOrNull { it.isCurrent }?.name ?: ""
+        }
+
+    /** 当前文件源（内部当前，首页呈现再认 homeFollowKind）。 */
+    val currentFileSource: FileSource?
+        get() = fileSources.firstOrNull { it.id == currentFileSourceId }
+            ?: fileSources.firstOrNull()
 
     // MARK: - 内部缓存（原始模型，resolveMedia 需要 ChapterItem.raw 原样回传）
     private val dramaRaw = HashMap<String, DramaItem>()
@@ -300,6 +310,14 @@ class AppState(context: Context) {
             )
         }
         publishFileSources()
+        homeFollowKind = settingsStore.homeFollowKind
+        moduleHomeModes = settingsStore.moduleHomeModes
+        fileHomeModes = settingsStore.fileHomeModes
+        tmdbApiKeys = settingsStore.tmdbApiKeys
+        // 持续刮削回查（对齐 iOS 首页 onAppear）：进程内只查一轮
+        libraryStore.kickContinuousScrape(
+            fileSourceStore.sources, settingsStore.effectiveTmdbKeys,
+        )
         scope.launch {
             withContext(Dispatchers.IO) {
                 installBuiltinModules()
@@ -333,11 +351,12 @@ class AppState(context: Context) {
                 desc = m.manifest?.description?.ifEmpty { m.loadError } ?: m.loadError,
                 enabled = m.enabled,
                 isCurrent = m.id == moduleStore.currentSourceId,
-                homeModeText = if (m.id == moduleStore.currentSourceId) {
-                    if (homeMode == HomeMode.FEED) "推荐流" else "网格"
-                } else {
-                    ""
-                },
+                homeModeText =
+                    if (settingsStore.moduleHomeMode(m.id) == "grid") {
+                        "网格"
+                    } else {
+                        "推荐流"
+                    },
                 hasLogin = m.manifest?.hasLoginEntry == true ||
                     m.manifest?.hasHistorySyncEntry == true ||
                     m.manifest?.capabilities?.any {
@@ -846,8 +865,40 @@ class AppState(context: Context) {
     fun updateHomeMode(mode: HomeMode) {
         homeMode = mode
         settingsStore.put("homeMode", if (mode == HomeMode.FEED) "feed" else "grid")
+        val moduleId = moduleStore.currentSourceId
+        if (moduleId.isNotEmpty()) {
+            setModuleHomeMode(
+                moduleId, if (mode == HomeMode.FEED) "feed" else "grid",
+            )
+        }
         publishModules()
     }
+
+    /** 每模块首页展示（资源页分段，对齐 iOS moduleHomeModes）。 */
+    fun setModuleHomeMode(moduleId: String, mode: String) {
+        val next = moduleHomeModes + (moduleId to mode)
+        moduleHomeModes = next
+        settingsStore.moduleHomeModes = next
+        if (moduleId == moduleStore.currentSourceId) {
+            homeMode = if (mode == "grid") HomeMode.GRID else HomeMode.FEED
+            settingsStore.put("homeMode", mode)
+        }
+        publishModules()
+    }
+
+    /** 每文件源首页展示（资源页分段，对齐 iOS fileHomeModes）。 */
+    fun setFileHomeMode(sourceId: String, mode: String) {
+        val next = fileHomeModes + (sourceId to mode)
+        fileHomeModes = next
+        settingsStore.fileHomeModes = next
+    }
+
+    fun fileHomeMode(sourceId: String): String =
+        if (fileHomeModes[sourceId] == "list") "list" else "grid"
+
+    fun moduleHomeMode(moduleId: String): String =
+        if (moduleHomeModes[moduleId] == "grid") "grid" else "feed"
+
 
     // MARK: - 搜索（对齐 iOS SearchView：分页/最近搜索/页内错误重试）
 
@@ -1509,6 +1560,14 @@ class AppState(context: Context) {
     // MARK: - 模块管理（安装 URL/文件、启停、设当前、删除）
 
     fun setCurrentModule(module: UiModuleItem) {
+        DiaryStore.add("资源页点按：设模块「${module.name}」为当前")
+        homeFollowKind = "module"
+        settingsStore.homeFollowKind = "module"
+        homeMode = if (moduleHomeMode(module.id) == "grid") {
+            HomeMode.GRID
+        } else {
+            HomeMode.FEED
+        }
         scope.launch {
             withContext(Dispatchers.IO) { moduleStore.setCurrent(module.id) }
             publishModules()
@@ -2410,18 +2469,87 @@ class AppState(context: Context) {
     }
 
     fun setCurrentFileSource(source: FileSource) {
+        DiaryStore.add("资源页点按：设文件源「${source.name}」为当前")
         fileSourceStore.setCurrentSource(source.id)
+        homeFollowKind = "file"
+        settingsStore.homeFollowKind = "file"
         publishFileSources()
     }
+
+    // MARK: - 刮削片库（Batch 5，对齐 iOS LibraryStore/LibraryViews）
+
+    /** 刮削入队（点即开刮、后台串行，同 iOS enqueueScrape）。 */
+    fun enqueueScrape(
+        source: FileSource,
+        folderRef: String?,
+        folderName: String,
+        force: Boolean = false,
+    ): Boolean = libraryStore.enqueueScrape(
+        source = source,
+        folderRef = folderRef,
+        folderName = folderName,
+        tmdbKeys = settingsStore.effectiveTmdbKeys,
+        force = force,
+    )
+
+    fun cancelScrapes() = libraryStore.cancelAllScrapes()
+
+    fun removeLibraryShow(show: ScrapedShow) =
+        libraryStore.removeShow(show.id)
+
+    fun removeWatchedFolder(sourceId: String, folderRef: String) =
+        libraryStore.removeWatched(sourceId, folderRef)
+
+    fun addTmdbKey(key: String) {
+        val trimmed = key.trim()
+        if (trimmed.isEmpty() || trimmed in tmdbApiKeys) return
+        tmdbApiKeys = tmdbApiKeys + trimmed
+        settingsStore.tmdbApiKeys = tmdbApiKeys
+    }
+
+    fun removeTmdbKey(key: String) {
+        tmdbApiKeys = tmdbApiKeys.filter { it != key }
+        settingsStore.tmdbApiKeys = tmdbApiKeys
+    }
+
+    /** 重新匹配搜索（五源合并序，同 iOS RebindShowView.search）。 */
+    suspend fun searchMetadata(query: String): List<MetaCandidate> =
+        MetadataService.searchAll(
+            query, settingsStore.effectiveTmdbKeys,
+        ).first
+
+    /** 套用改绑候选（元数据+集标题，文件绑定不动，同 iOS）。 */
+    suspend fun applyRebind(show: ScrapedShow, candidate: MetaCandidate) {
+        val titles = MetadataService.episodeTitles(
+            candidate, show.seasons, settingsStore.effectiveTmdbKeys,
+        )
+        val updated = ScrapeEngine.apply(candidate, titles, show)
+            .copy(updatedAt = System.currentTimeMillis())
+        libraryStore.upsert(updated)
+    }
+
+    /** 片库点集播放：集列表平铺为文件播放链（同 iOS LibraryShowView.play）。 */
+    fun prepareLibraryPlay(
+        show: ScrapedShow,
+        flat: List<ScrapedEpisode>,
+        index: Int,
+        onReady: (PlayRequest) -> Unit,
+    ) {
+        val source = fileSourceStore.sourceById(show.sourceId)
+        if (source == null) {
+            message = "这个文件源已被删除，无法播放。"
+            return
+        }
+        val videos = flat.map {
+            FileEntry(name = it.fileName, href = it.fileRef, isDirectory = false)
+        }
+        prepareFilePlay(source, videos, index, onReady)
+    }
+
 
     fun removeFileSource(source: FileSource) {
         fileSourceStore.remove(source.id)
         publishFileSources()
-        if (fileGroupsSourceId == source.id) {
-            fileGroups = emptyList()
-            fileSourceTitle = ""
-            fileGroupsSourceId = ""
-        }
         message = "已删除文件源「${source.name}」"
     }
 
@@ -2478,37 +2606,22 @@ class AppState(context: Context) {
     }
 
     /**
-     * 打开文件源片库：递归列全部视频并按文件名刮削分组
-     * （元数据刮削片库是 Batch 5；此处保留既有文件名分组）。
-     * folderRef 非空时只刮该文件夹（浏览器长按「刮削此文件夹」）。
+     * 刮削此文件夹/整源（Batch 5）：入队后台刮削（同 iOS
+     * enqueueScrape），成果进 LibraryStore 海报墙；不再做
+     * 旧版即时文件名分组。
      */
     fun openFileSource(source: FileSource, folderRef: String? = null) {
-        fileSourceTitle = source.name
-        fileGroupsSourceId = source.id
-        fileLoading = true
-        fileGroups = emptyList()
-        scope.launch {
-            try {
-                val groups = withContext(Dispatchers.IO) {
-                    FileSourceStore.scrape(
-                        listAllVideos(source, folderRef)
-                    )
-                }
-                fileGroups = groups
-                if (groups.isEmpty()) {
-                    message = "「${source.name}」里没有找到视频文件"
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                message = "打开文件源失败：${e.message ?: "未知错误"}"
-                DiaryStore.add(
-                    "打开文件源失败（${source.type.label}）：" +
-                        (e.message ?: "未知错误")
-                )
-            } finally {
-                fileLoading = false
-            }
+        val folderName = if (folderRef.isNullOrEmpty()) {
+            source.name
+        } else {
+            folderRef.trimEnd('/').substringAfterLast('/')
+                .ifEmpty { source.name }
+        }
+        val enqueued = enqueueScrape(source, folderRef, folderName)
+        message = if (enqueued) {
+            "已开始后台刮削「$folderName」"
+        } else {
+            "这个文件夹已在刮削队列中"
         }
     }
 
