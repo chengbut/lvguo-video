@@ -347,7 +347,7 @@ class MobileSourceClient(private val source: FileSource) : FileSourceClient {
                     )
                 )
             }
-            val next = data.optString("nextPageCursor", "")
+            val next = data?.optString("nextPageCursor", "") ?: ""
             if (next.isEmpty()) return sortFileEntries(entries)
             cursor = next
         }

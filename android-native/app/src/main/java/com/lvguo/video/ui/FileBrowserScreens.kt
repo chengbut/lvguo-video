@@ -179,7 +179,9 @@ fun FileSourcesScreen(
                 onDownload(
                     current.source,
                     FileEntry(
-                        name = current.source.name,
+                        name = current.source.url.substringBefore('?')
+                            .substringAfterLast('/')
+                            .ifEmpty { current.source.name },
                         href = current.source.url,
                         isDirectory = false,
                     ),
@@ -939,23 +941,12 @@ private fun FileBrowserScreen(
                                         onClick = {
                                             when {
                                                 entry.isDirectory ->
-                                                    stack = stack +
-                                                        (entry.href to
-                                                            if (source.nativeMode ||
-                                                                source.isLocal
-                                                            ) {
-                                                                entry.name
-                                                            } else {
-                                                                runCatching {
-                                                                    java.net.URLDecoder
-                                                                        .decode(
-                                                                            entry.href,
-                                                                            "UTF-8",
-                                                                        )
-                                                                }.getOrDefault(
-                                                                    entry.href
-                                                                )
-                                                            })
+                                                    stack = stack + (
+                                                        entry.href to
+                                                            browserPathLabel(
+                                                                source, entry,
+                                                            )
+                                                        )
                                                 entry.isVideo -> {
                                                     val videos = list
                                                         .filter { it.isVideo }
@@ -1089,6 +1080,18 @@ private fun FileBrowserScreen(
             }
         }
     }
+}
+
+private fun browserPathLabel(
+    source: FileSource,
+    entry: FileEntry,
+): String {
+    if (source.nativeMode || source.isLocal) return entry.name
+    return runCatching {
+        java.net.URLDecoder.decode(
+            entry.href.replace("+", "%2B"), "UTF-8",
+        )
+    }.getOrDefault(entry.href)
 }
 
 private fun entrySubtitle(
