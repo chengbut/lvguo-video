@@ -449,11 +449,6 @@ fun HomeScreen(
                 }
             }
             if (!fileMode) Spacer(Modifier.size(8.dp))
-            if (!fileMode) GlassIconButton(if (mode == HomeMode.FEED) LvIcon.GRID else LvIcon.PLAY) {
-                mode = if (mode == HomeMode.FEED) HomeMode.GRID else HomeMode.FEED
-                onModeChange(mode)
-            }
-            if (!fileMode) Spacer(Modifier.size(8.dp))
             if (!fileMode) GlassIconButton(LvIcon.REFRESH) { onRefresh() }
         }
         if (fileMode) {
@@ -463,65 +458,47 @@ fun HomeScreen(
                     "还没有文件源",
                     "去资源页添加",
                     onOpenResources,
-                    description = "添加云盘、WebDAV、FTP、HTTP 直链或本地目录后，" +
-                        "在这里设为当前即可浏览和刮削片库。",
+                    description = "去「资源」页添加 WebDAV / FTP / HTTP 直链，" +
+                        "或天翼 / 移动云盘。",
                 )
-            } else if (fileHomeMode == "list") {
-                Column(
-                    Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    GlassCard(Modifier.fillMaxWidth(), onClick = onBrowseFiles) {
-                        Row(
-                            Modifier.padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            LvIconView(
-                                LvIcon.FOLDER, size = 24.dp,
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                            Column(Modifier.weight(1f)) {
-                                Text(source.name, fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    "文件列表 · 点按浏览文件",
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            LvIconView(
-                                LvIcon.CHEVRON_RIGHT, size = 16.dp,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
             } else {
                 Column(
                     Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                         .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    if (libraryStore != null) {
-                        LibrarySection(
-                            source = source,
-                            shows = libraryShows,
-                            library = libraryStore,
-                            onOpenShow = onOpenLibraryShow,
-                            onOpenSettings = onOpenLibrarySettings,
-                            onBrowseFiles = onBrowseFiles,
-                        )
+                    if (fileHomeMode != "list") {
+                        if (libraryShows.isNotEmpty() && libraryStore != null) {
+                            LibrarySection(
+                                source = source,
+                                shows = libraryShows,
+                                library = libraryStore,
+                                onOpenShow = onOpenLibraryShow,
+                                onOpenSettings = onOpenLibrarySettings,
+                                onBrowseFiles = onBrowseFiles,
+                            )
+                        } else if (libraryShows.isEmpty()) {
+                            Text(
+                                "这个源还没有片库。点下方卡片进文件浏览，" +
+                                    "长按一个文件夹选「刮削此文件夹」，" +
+                                    "刮完这里就是海报墙。",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                            if (libraryStore != null) {
+                                LibrarySection(
+                                    source = source,
+                                    shows = libraryShows,
+                                    library = libraryStore,
+                                    onOpenShow = onOpenLibraryShow,
+                                    onOpenSettings = onOpenLibrarySettings,
+                                    onBrowseFiles = onBrowseFiles,
+                                )
+                            }
+                        }
                     }
-                    if (libraryShows.isEmpty()) {
-                        EmptyState(
-                            "片库还是空的",
-                            "浏览文件",
-                            onBrowseFiles,
-                            description = "进入文件浏览，长按装剧集的文件夹选" +
-                                "「刮削此文件夹」，刮好的剧会出现在这里。",
-                        )
-                    }
+                    CurrentFileSourceCard(source, onBrowseFiles)
                 }
             }
             return@Column
@@ -974,5 +951,51 @@ private fun FeedPage(
                 .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
                 .padding(horizontal = 6.dp, vertical = 2.dp),
         )
+    }
+}
+
+/** 首页文件模式恒有的当前源卡片（同 iOS fileContent 底部 FileSourceRow）。 */
+@Composable
+private fun CurrentFileSourceCard(source: FileSource, onClick: () -> Unit) {
+    GlassCard(Modifier.fillMaxWidth(), onClick = onClick) {
+        Row(
+            Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            LvIconView(
+                if (source.nativeMode) LvIcon.CLOUD else LvIcon.DRIVE,
+                size = 22.dp,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+            Column(Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        source.name, fontWeight = FontWeight.Medium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    Box(
+                        Modifier.clip(RoundedCornerShape(50))
+                            .glassSurface(RoundedCornerShape(50), elevation = 1.dp)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text("当前", fontSize = 10.sp)
+                    }
+                }
+                Text(
+                    "${source.type.label} · ${source.host}",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            LvIconView(
+                LvIcon.CHEVRON_RIGHT, size = 16.dp,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
