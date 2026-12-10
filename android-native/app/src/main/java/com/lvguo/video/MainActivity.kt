@@ -433,6 +433,16 @@ fun LvguoApp(
                             autoAdvance = settings.autoAdvance,
                             danmakuEnabled = settings.danmakuEnabled,
                             danmakuPrefs = settings.danmakuPrefs,
+                            kernelPreference = settings.kernelPreference,
+                            onPeekVariants = {
+                                if (req.fileRefs.isEmpty() &&
+                                    req.chapterVariants.isEmpty()
+                                ) {
+                                    appState.peekVariants(req.drama, it)
+                                } else {
+                                    emptyList()
+                                }
+                            },
                             onLoadDanmaku = { chapterIndex, callback ->
                                 if (req.fileRefs.isEmpty()) {
                                     appState.loadDanmaku(

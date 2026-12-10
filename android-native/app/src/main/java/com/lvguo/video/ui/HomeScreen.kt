@@ -764,10 +764,12 @@ fun HomeScreen(
 
 /**
  * 推荐流一页：当前页自动播放（正常声音、循环第 1 集）；下一页影子
- * 预备（prepare 但暂停静音，滑到即播，有界池=1）；滑走超过下一页
- * 即释放。暂停仲裁（对齐 iOS gate）：只有 当前页 && feedActive
- * （首页 tab 可见且无子页覆盖）&& 前台 && 非用户暂停 才出声播放，
- * 任一不成立立即暂停——切 tab/进详情/退后台都不会双声道。
+ * 预备（prepare 但暂停静音，滑到即播）。播放器经 FeedShadowRegistry
+ * 影子池借还（1.7）：滑走停回池中保留缓冲/进度，滑回直接复用；
+ * 播放出错的播放器剔除释放、绝不回池。暂停仲裁（对齐 iOS gate）：
+ * 只有 当前页 && feedActive（首页 tab 可见且无子页覆盖）&& 前台 &&
+ * 非用户暂停 才出声播放，任一不成立立即暂停——切 tab/进详情/退
+ * 后台都不会双声道，池中播放器恒暂停静音不算激活。
  * 取流/播放失败显示封面 + 重试；点画面暂停/继续，点「播放」带进度
  * 进全屏续播。
  */
@@ -794,20 +796,30 @@ private fun FeedPage(
     var lifecycleResumed by remember { mutableStateOf(true) }
     // 进度只在点「播放」/离开时读，不参与重组
     val positionMs = remember(drama.id) { mutableLongStateOf(0L) }
+    // 出过错的播放器实例：离开时释放而非停回池中（坏的不许复用）
+    val failedPlayer = remember(drama.id) {
+        mutableStateOf<ExoPlayer?>(null)
+    }
     val errorText = playError.ifEmpty { resolveError }
-    // 当前页播放、下一页影子预备；其余页只显示封面，不建播放器
+    // 当前页播放、下一页影子预备；其余页只显示封面，不借播放器
     val showPlayer = (isCurrent || isNext) &&
         variant != null && playError.isEmpty()
     val shouldPlay = isCurrent && feedActive &&
         lifecycleResumed && !userPaused
 
-    val player = if (showPlayer) {
-        remember(drama.id, variant?.url, retryTick) {
-            ExoPlayer.Builder(context).build().apply {
-                repeatMode = Player.REPEAT_MODE_ONE
-                volume = 0f
-                playWhenReady = false
-            }
+    // 服务端已标看过的同步进影子池 watched 集（1.7）
+    LaunchedEffect(drama.id, drama.watched) {
+        if (drama.watched) FeedShadowRegistry.markWatched(drama.id)
+    }
+
+    // 所有权：acquire 从影子池借出（或新建并 prepare），本页持有；
+    // 下方 DisposableEffect 离开时 park 交回或出错释放，只交一次。
+    val player = if (showPlayer && variant != null) {
+        remember(drama.id, variant.url, retryTick) {
+            FeedShadowRegistry.acquire(
+                context, drama.id, variant,
+                drama.sourceId.ifBlank { null },
+            )
         }
     } else {
         null
@@ -817,22 +829,35 @@ private fun FeedPage(
         DisposableEffect(player, variant.url) {
             val listener = object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
+                    // 坏播放器剔除出池并标记，onDispose 直接释放，
+                    // 重试走 acquire 必然拿到新建的
+                    failedPlayer.value = player
+                    FeedShadowRegistry.evict(drama.id, variant.url)
                     playError = error.message ?: "播放失败"
                 }
             }
             player.addListener(listener)
-            player.setMediaSource(mediaSourceFor(context, variant))
-            player.prepare()
-            // 滑回这一页/重试时从离开的进度续播，不从头播
-            if (positionMs.longValue > 0) player.seekTo(positionMs.longValue)
+            // 媒体源已在 acquire 时注入并 prepare（池中复用的更是
+            // 已缓冲好），这里不重设，免把预备成果清掉。进度与
+            // 离开时记录的偏差大才 seek（复用时通常本就停在原地）
+            val drift = player.currentPosition - positionMs.longValue
+            if (positionMs.longValue > 0 && (drift > 1_500 || drift < -1_500)) {
+                player.seekTo(positionMs.longValue)
+            }
             onDispose {
-                // 滑走/进全屏/切 tab：记进度后暂停释放
+                // 滑走/进全屏/切 tab：记进度后交回影子池停放
+                // （暂停静音、保留缓冲，滑回即播）；出过错的释放
                 val pos = player.currentPosition.coerceAtLeast(0)
                 val dur = player.duration.takeIf { it > 0 } ?: 0L
                 if (pos > 0) onProgress(pos, dur)
+                if (pos > 3_000) FeedShadowRegistry.markWatched(drama.id)
                 player.removeListener(listener)
-                player.pause()
-                player.release()
+                if (failedPlayer.value === player) {
+                    player.pause()
+                    player.release()
+                } else {
+                    FeedShadowRegistry.park(drama.id, variant.url, player)
+                }
             }
         }
         // 暂停仲裁单一出口：shouldPlay 变化即应用（影子页恒暂停静音）
@@ -845,6 +870,10 @@ private fun FeedPage(
             if (!isCurrent) return@LaunchedEffect
             while (true) {
                 positionMs.longValue = player.currentPosition.coerceAtLeast(0)
+                // 实际看了 3 秒以上记入 watched 集（1.7）
+                if (positionMs.longValue > 3_000) {
+                    FeedShadowRegistry.markWatched(drama.id)
+                }
                 delay(500)
             }
         }
@@ -903,6 +932,11 @@ private fun FeedPage(
                     )
                     Spacer(Modifier.height(10.dp))
                     Button(onClick = {
+                        // 重试不许复用失败的池中播放器（出错时已
+                        // evict，这里再兜一层同 key 残留）
+                        variant?.let {
+                            FeedShadowRegistry.evict(drama.id, it.url)
+                        }
                         playError = ""
                         retryTick++
                         onRetry()

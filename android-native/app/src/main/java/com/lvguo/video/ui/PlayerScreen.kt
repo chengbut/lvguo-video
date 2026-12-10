@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.PendingIntent
 import android.app.RemoteAction
 import android.content.BroadcastReceiver
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
@@ -15,6 +16,8 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.rememberCoroutineScope
@@ -26,8 +29,13 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.lvguo.video.R
 import com.lvguo.video.data.DiaryStore
+import com.lvguo.video.playback.KernelMemory
+import com.lvguo.video.playback.KernelPlayerFactory
+import com.lvguo.video.playback.KernelPreference
+import com.lvguo.video.playback.KernelRouter
 import com.lvguo.video.playback.PictureEqEffect
 import com.lvguo.video.playback.PlaybackHolder
+import com.lvguo.video.playback.PlaybackKernel
 import com.lvguo.video.playback.PlaybackService
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -163,7 +171,7 @@ private val VIDEO_FIT_KEYS = listOf(
  * variants 为空/不属于当前集时回调 onNeedVariants 让数据层 resolveMedia；
  * chapterVariants 非空（本地/文件源）时切集直达不走模块。
  */
-@OptIn(ExperimentalLayoutApi::class, UnstableApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class, UnstableApi::class)
 @Composable
 fun PlayerScreen(
     request: PlayRequest,
@@ -201,6 +209,10 @@ fun PlayerScreen(
     isFavorite: Boolean = false,
     onDownloadChapter: (Int) -> Unit = {},
     onError: (String) -> Unit = {},
+    // Batch 7：内核偏好（auto/system/software，设置页原样透传，路由层解析）
+    // 与下一集变体窥探（影子预开用；只取址不切集，父级保证无副作用）
+    kernelPreference: String = "auto",
+    onPeekVariants: suspend (chapterIndex: Int) -> List<UiVariant> = { emptyList() },
 ) {
     val context = LocalContext.current
     var chapterIndex by remember(request.drama.id) { mutableIntStateOf(request.chapterIndex) }
@@ -261,6 +273,19 @@ fun PlayerScreen(
     var hostFailCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     var lastReason by remember { mutableStateOf("") }
     var prefetchedChapter by remember { mutableIntStateOf(-1) }
+    // Batch 7：内核路由 / 失败换核 / 路由提示（对齐 iOS 双内核语义）
+    var kernel by remember { mutableStateOf(PlaybackHolder.currentKernel) }
+    var kernelOverride by remember { mutableStateOf<PlaybackKernel?>(null) }
+    var kernelSwitchUsed by remember { mutableStateOf(false) }
+    var noticeText by remember { mutableStateOf("") }
+    // ticker 是长驻 effect，variant 是每帧重算的 val 会被冻住；
+    // 成功记内核记忆要读当前源/地址，经 holder 读最新值
+    val playbackIdentity = remember {
+        object {
+            var sourceId: String? = null
+            var variantUrl: String? = null
+        }
+    }
     var episodeDragPx by remember { mutableFloatStateOf(0f) }
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     // 恢复链入口（variant 定义后赋值，listener 经此转发，避免前向引用）
@@ -270,6 +295,127 @@ fun PlayerScreen(
         }
     }
     val endedTrigger = remember { object { var fn: (() -> Unit)? = null } }
+
+    // Batch 7 影子预开（4.23，对齐 iOS PlaybackEngine.prepareNextEpisodeShadow）：
+    // 当前集首帧后把下一集在静音暂停的影子播放器里预开到 STATE_READY，
+    // 切集时整机接管秒切。影子无画面（ExoPlayer 无 surface 不出首帧），
+    // 就绪门槛只能用 STATE_READY，这点与 iOS 首帧就绪不同，如实标注。
+    // 状态不进 Compose（UI 不读），只放 holder；generation 防并发预开串扰。
+    val shadow = remember {
+        object {
+            var player: ExoPlayer? = null
+            var chapter: Int = -1
+            var url: String = ""
+            var kernel: PlaybackKernel = PlaybackKernel.SYSTEM
+            var ready: Boolean = false
+            var generation: Int = 0
+            var listener: Player.Listener? = null
+            // 接管登记：load effect 据此跳过重装源；variant 未到不许消费
+            var adoptedChapter: Int = -1
+            var adoptedUrl: String = ""
+        }
+    }
+    fun releaseShadow() {
+        shadow.generation++
+        shadow.player?.let { sp ->
+            shadow.listener?.let { runCatching { sp.removeListener(it) } }
+            runCatching { sp.release() }
+        }
+        shadow.player = null; shadow.chapter = -1
+        shadow.url = ""; shadow.ready = false; shadow.listener = null
+    }
+    fun prepareShadowFor(chapter: Int) {
+        // 只给站源预开：本地/文件源切集直达不需要影子（iOS 同口径）
+        if (request.chapterVariants.isNotEmpty()) return
+        if (chapter !in request.chapters.indices || chapter <= chapterIndex) return
+        val gen = ++shadow.generation
+        scope.launch {
+            val variants = runCatching { onPeekVariants(chapter) }
+                .getOrDefault(emptyList())
+            // 窥探期间已切集/已释放/已有更新的预开：本轮作废
+            if (gen != shadow.generation) return@launch
+            val v = variants.firstOrNull { it.isDefault && it.url.isNotBlank() }
+                ?: variants.firstOrNull { it.url.isNotBlank() }
+                ?: return@launch
+            if (shadow.player != null && shadow.chapter == chapter &&
+                shadow.url == v.url
+            ) {
+                return@launch // 同集同址已预开，不重复建
+            }
+            // 影子内核按正式路由预测，切集接管后 load effect 不会再换核重装
+            val decision = KernelRouter.decide(
+                KernelPreference.fromRaw(kernelPreference),
+                request.drama.source.ifEmpty { null },
+                v.url,
+                v.decryptionKeyHex.isNotBlank(),
+                log = false,
+            )
+            releaseShadow()
+            val sp = KernelPlayerFactory.buildShadow(context, decision.kernel)
+            shadow.player = sp; shadow.chapter = chapter; shadow.url = v.url
+            shadow.kernel = decision.kernel; shadow.ready = false
+            val shadowListener = object : Player.Listener {
+                override fun onPlaybackStateChanged(state: Int) {
+                    if (shadow.player === sp && state == Player.STATE_READY) {
+                        shadow.ready = true
+                    }
+                }
+                override fun onPlayerError(error: PlaybackException) {
+                    // 已被接管/替换的旧影子报错不许误杀现任
+                    if (shadow.player !== sp) return
+                    DiaryStore.add(
+                        "影子预开失败，已释放：第${chapter + 1}集 " +
+                            error.errorCodeName
+                    )
+                    releaseShadow()
+                }
+            }
+            shadow.listener = shadowListener
+            sp.addListener(shadowListener)
+            runCatching {
+                sp.setMediaSource(
+                    mediaSourceFor(
+                        context, v,
+                        title = request.drama.title,
+                        episodeLabel = request.chapters.getOrNull(chapter)
+                            ?.let { it.episodeLabel.ifBlank { it.title } } ?: "",
+                        coverUrl = request.drama.coverUrl,
+                        sourceId = request.drama.source.ifEmpty { null },
+                    )
+                )
+                sp.prepare()
+            }.onFailure {
+                DiaryStore.add(
+                    "影子预开失败，已释放：第${chapter + 1}集 ${it.message ?: ""}"
+                )
+                if (shadow.player === sp) releaseShadow()
+            }
+        }
+    }
+    // listener 长驻捕获的 prepareShadowFor 会冻住旧 request/回调，
+    // 经 trigger 每帧刷新到最新一版（同 recoveryTrigger 口径）
+    val shadowTrigger = remember { object { var fn: ((Int) -> Unit)? = null } }
+    shadowTrigger.fn = { prepareShadowFor(it) }
+    // 退页/内存吃紧释放影子：影子是纯投机占用，系统喊紧先还它
+    DisposableEffect(Unit) {
+        val callbacks = object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                    releaseShadow()
+                }
+            }
+            override fun onConfigurationChanged(
+                newConfig: android.content.res.Configuration,
+            ) = Unit
+            override fun onLowMemory() = releaseShadow()
+        }
+        val appContext = context.applicationContext
+        appContext.registerComponentCallbacks(callbacks)
+        onDispose {
+            appContext.unregisterComponentCallbacks(callbacks)
+            releaseShadow()
+        }
+    }
 
     // 切集/开关变化时加载本集弹幕（模块无弹幕能力时回调空表）
     LaunchedEffect(chapterIndex, danmakuEnabled, danmakuPrefs.words, danmakuPrefs.merge) {
@@ -296,12 +442,17 @@ fun PlayerScreen(
         }
     }
 
-    val player = remember {
-        PlaybackHolder.acquire(context).apply {
-            playWhenReady = true
-            volume = if (startMuted) 0f else 1f
-            setPlaybackParameters(PlaybackParameters(defaultSpeed))
-        }
+    // 内核切换/影子接管会整机换播放器，player 必须是状态；
+    // 首次 acquire 的音量/倍速/播放意图只在 remember 初始化时套一次，
+    // 重组不重置（换机时各路径手动重套）
+    var player by remember {
+        mutableStateOf(
+            PlaybackHolder.acquire(context).apply {
+                playWhenReady = true
+                volume = if (startMuted) 0f else 1f
+                setPlaybackParameters(PlaybackParameters(defaultSpeed))
+            }
+        )
     }
     // 后台播放：绑定 MediaSession 服务（媒体通知/锁屏播控）；关后台播放不绑
     DisposableEffect(backgroundPlay) {
@@ -375,6 +526,8 @@ fun PlayerScreen(
                 ) {
                     prefetchedChapter = chapterIndex
                     onPrefetchNeighbors(chapterIndex)
+                    // 首帧后预开下一集影子（4.23）；最后一集 prepare 内自拦
+                    shadowTrigger.fn?.invoke(chapterIndex + 1)
                 }
             }
             override fun onVideoSizeChanged(
@@ -541,6 +694,8 @@ fun PlayerScreen(
     // 文件源（fileRefs 非空）切集要现取址，不算纯本地直达
     val isLocalSource = request.chapterVariants.isNotEmpty() &&
         request.fileRefs.isEmpty()
+    playbackIdentity.sourceId = request.drama.source.ifEmpty { null }
+    playbackIdentity.variantUrl = variant?.url
 
     fun hostOf(url: String): String =
         runCatching { java.net.URI(url).host ?: "" }.getOrDefault("")
@@ -553,6 +708,9 @@ fun PlayerScreen(
     fun resetRecoveryBudget() {
         attempts = 0; refreshes = 0; chainStartedAt = 0L
         successCleared = false; formatConfirmUsed = false; reresolveUsed = 0
+        // 换核预算随恢复预算重置；override 清掉后 load effect 回到正常路由
+        kernelSwitchUsed = false; kernelOverride = null
+        shadow.adoptedChapter = -1; shadow.adoptedUrl = ""
         excludedUrls = emptySet(); deadHosts = emptySet(); hostFailCounts = emptyMap()
         recovering = false; recoveryText = ""
     }
@@ -562,18 +720,59 @@ fun PlayerScreen(
         if (recordHistory) {
             onProgress(chapterIndex, player.currentPosition, durationMs)
         }
+        // 影子接管判定先于 reset（reset 会清 kernelOverride 等）；
+        // 非接管目标的影子直接释放，不留投机占用
+        val shadowPlayer = shadow.player
+        val canAdopt = shadowPlayer != null && shadow.chapter == target &&
+            shadow.ready
+        if (!canAdopt) releaseShadow()
         resetRecoveryBudget()
         failureText = ""; errorText = ""
         overrideVariant = null; overrideChapter = -1
         variantIndex = 0
         pendingStartMs = startMs
         positionMs = startMs
+        if (canAdopt && shadowPlayer != null) {
+            val adoptedKernel = shadow.kernel
+            shadow.adoptedChapter = target
+            shadow.adoptedUrl = shadow.url
+            // 先摘登记再 adopt：影子从此是主播放器，
+            // trim/退页的 releaseShadow 不许误放它
+            shadow.player = null; shadow.chapter = -1
+            shadow.url = ""; shadow.ready = false
+            shadow.listener?.let {
+                runCatching { shadowPlayer.removeListener(it) }
+            }
+            shadow.listener = null
+            player = PlaybackHolder.adopt(context, shadowPlayer, adoptedKernel)
+            kernel = adoptedKernel
+            kernelOverride = null
+            // 影子无 surface 出不了首帧，STATE_READY 即首帧等价就绪门槛
+            firstFrameSeen = true
+            loadStartedAt = System.currentTimeMillis()
+            loadStartPosMs = startMs
+            buffering = false
+            player.volume = if (muted) 0f else 1f
+            player.setPlaybackParameters(PlaybackParameters(speed))
+            if (startMs > 0) player.seekTo(startMs)
+            player.playWhenReady = true
+            DiaryStore.add("切集影子接管：第${target + 1}集已预开，就绪秒切")
+        }
         chapterIndex = target
         onChapterChange(target)
+        if (canAdopt) {
+            // 接管后 onRenderedFirstFrame 未必再触发，手动续上
+            // 预取 + 下一集影子链；prefetchedChapter 置 -1 让
+            // 首帧若真触发也能再走一遍（影子同集同址自跳过）
+            prefetchedChapter = -1
+            onPrefetchNeighbors(target)
+            prepareShadowFor(target + 1)
+        }
     }
 
     fun terminalFailure(reason: String, raw: String, is403: Boolean = false) {
         recovering = false; recoveryText = ""
+        releaseShadow() // 终局失败不再投机预开下一集
         val symptom = when (reason) {
             "position_stalled_20s" -> "画面长时间没有进度"
             "early_completion" -> "视频提前结束"
@@ -642,8 +841,44 @@ fun PlayerScreen(
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
         )
-        // 首帧前失败的变体记入排除集；同主机 ≥2 或实播 403 整台判死
+        val isDecoder = error != null && error.errorCode in setOf(
+            PlaybackException.ERROR_CODE_DECODING_FAILED,
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+        )
+        // 格式/解码类失败先自动换核重试一次（对齐 iOS 双内核兜底）：
+        // 换地址治不了的确定性失败，换内核才有意义。加密流不换——
+        // 解密只在系统内核路径，换过去必挂。放在排除集记账之前，
+        // 免得同变体换核成功后还背着排除标记毒化后续恢复链。
+        // kernelOverride 钉住目标核，否则 reload 触发的 load effect
+        // 重新路由会把刚换的核又换回去。
         val failedVariant = variant
+        if ((isFormat || isDecoder) && !kernelSwitchUsed &&
+            failedVariant != null && failedVariant.decryptionKeyHex.isBlank()
+        ) {
+            kernelSwitchUsed = true
+            val target = if (kernel == PlaybackKernel.SYSTEM) {
+                PlaybackKernel.SOFTWARE
+            } else {
+                PlaybackKernel.SYSTEM
+            }
+            DiaryStore.add(
+                "失败自动换核：${kernel.displayName} 播不了，" +
+                    "改用${target.displayName}重试"
+            )
+            noticeText = "已自动换到${target.displayName}重试"
+            releaseShadow()
+            shadow.adoptedChapter = -1; shadow.adoptedUrl = ""
+            player = PlaybackHolder.acquire(context, target)
+            kernel = target
+            kernelOverride = target
+            recovering = false; recoveryText = ""
+            player.volume = if (muted) 0f else 1f
+            player.setPlaybackParameters(PlaybackParameters(speed))
+            reloadWith(failedVariant, keepPos)
+            return
+        }
+        // 首帧前失败的变体记入排除集；同主机 ≥2 或实播 403 整台判死
         if (!firstFrameSeen && failedVariant != null) {
             excludedUrls = excludedUrls + failedVariant.url
             val host = hostOf(failedVariant.url)
@@ -871,12 +1106,56 @@ fun PlayerScreen(
 
     LaunchedEffect(chapterIndex, variant?.url, loadTick) {
         if (variant == null || variant.url.isBlank()) return@LaunchedEffect
+        // 影子接管消费：variant 未到时上面已早退、登记不被吃掉；
+        // 到达且同址 = 影子内容就是要播的，不重装源不 prepare，
+        // 只补音量/播放意图/续播点。异址（切画质/地址刷新）放弃接管，
+        // 落回正常装载覆盖影子内容。
+        if (shadow.adoptedChapter == chapterIndex) {
+            val adoptedUrl = shadow.adoptedUrl
+            shadow.adoptedChapter = -1; shadow.adoptedUrl = ""
+            if (variant.url == adoptedUrl) {
+                errorText = ""
+                player.volume = if (muted) 0f else 1f
+                if (pendingStartMs > 0 &&
+                    player.currentPosition < pendingStartMs
+                ) {
+                    player.seekTo(pendingStartMs)
+                }
+                player.playWhenReady = true
+                return@LaunchedEffect
+            }
+        }
         errorText = ""
         firstFrameSeen = false
         loadStartedAt = System.currentTimeMillis()
         val start = maxOf(pendingStartMs, skipIntroSec * 1000L)
             .takeIf { pendingStartMs > 1000L || skipIntroSec > 0 } ?: 0L
         loadStartPosMs = start
+        // 内核路由（Batch 7）：偏好/源记忆/加密约束由 KernelRouter 定核，
+        // 失败换核的 kernelOverride 优先于路由结论。定核与现任不同
+        // （或 holder 里的播放器已被换掉）才整机重建并重套音量/倍速。
+        val decision = KernelRouter.decide(
+            KernelPreference.fromRaw(kernelPreference),
+            request.drama.source.ifEmpty { null },
+            variant.url,
+            variant.decryptionKeyHex.isNotBlank(),
+        )
+        val routedKernel = kernelOverride ?: decision.kernel
+        if (routedKernel != PlaybackHolder.currentKernel ||
+            player !== PlaybackHolder.peek()
+        ) {
+            player = PlaybackHolder.acquire(context, routedKernel)
+            player.volume = if (muted) 0f else 1f
+            player.setPlaybackParameters(PlaybackParameters(speed))
+            player.playWhenReady = true
+        }
+        kernel = routedKernel
+        if (kernelOverride == null) {
+            decision.notice?.let {
+                noticeText = it
+                DiaryStore.add("路由：$it")
+            }
+        }
         player.setMediaSource(
             mediaSourceFor(
                 context, variant,
@@ -893,7 +1172,7 @@ fun PlayerScreen(
         player.playWhenReady = true
     }
     // 画面 EQ：全零摘除滤镜走直通（对齐 iOS）
-    LaunchedEffect(eqBrightness, eqContrast, eqSaturation) {
+    LaunchedEffect(player, eqBrightness, eqContrast, eqSaturation) {
         runCatching {
             if (eqBrightness == 0 && eqContrast == 0 && eqSaturation == 0) {
                 player.setVideoEffects(emptyList())
@@ -935,6 +1214,10 @@ fun PlayerScreen(
                 successCleared = true
                 attempts = 0; refreshes = 0; chainStartedAt = 0L
                 recovering = false; recoveryText = ""
+                // 实播越过起始点才算这个内核对这个源真能播，记进内核记忆
+                KernelMemory.record(
+                    playbackIdentity.sourceId, playbackIdentity.variantUrl, kernel,
+                )
             }
             if (positionMs - lastAdvancePos > 250L) {
                 lastAdvancePos = positionMs
@@ -985,7 +1268,7 @@ fun PlayerScreen(
             delay(if (abAMs != null && abBMs != null) 100L else 500L)
         }
     }
-    LaunchedEffect(speed) { player.setPlaybackParameters(PlaybackParameters(speed)) }
+    LaunchedEffect(player, speed) { player.setPlaybackParameters(PlaybackParameters(speed)) }
 
     // 定时停止
     LaunchedEffect(sleepMinutes) {
@@ -1033,6 +1316,13 @@ fun PlayerScreen(
             gestureText = ""
         }
     }
+    // 路由/换核提示停留久一点，够用户看清换了什么
+    LaunchedEffect(noticeText) {
+        if (noticeText.isNotEmpty()) {
+            delay(3500)
+            noticeText = ""
+        }
+    }
 
     val chapter = request.chapters.getOrNull(chapterIndex)
     val aspect = ASPECT_OPTIONS[aspectIndex]
@@ -1051,7 +1341,10 @@ fun PlayerScreen(
                         playerViewRef = this
                     }
                 },
-                update = { it.setResizeMode(aspect.resizeMode) },
+                update = {
+                    it.setResizeMode(aspect.resizeMode)
+                    if (it.player !== player) it.player = player
+                },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -1068,7 +1361,10 @@ fun PlayerScreen(
                 Column(Modifier.weight(1f)) {
                     Text(
                         request.drama.title, fontWeight = FontWeight.Bold,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        maxLines = 1,
+                        // 长标题跑马灯滚动看全（4.26，对齐 iOS marquee）；
+                        // 不带 Ellipsis，否则省略号会把滚动截停
+                        modifier = Modifier.basicMarquee(),
                     )
                     if (chapter != null) Text(
                         chapter.title, fontSize = 12.sp,
@@ -1090,6 +1386,18 @@ fun PlayerScreen(
                 .background(Color.Black),
             Alignment.Center,
         ) {
+            // 竖屏视频框毛玻璃封面底（4.26，对齐 iOS）：比例不合的
+            // 黑边区域透出模糊封面而非纯黑，压一层黑保证字幕/控件可读
+            if (request.drama.coverUrl.isNotBlank()) {
+                CoverImage(
+                    request.drama.coverUrl, request.drama.title,
+                    Modifier.fillMaxSize(), blur = true, maxPixelSize = 360,
+                )
+                Box(
+                    Modifier.fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.45f))
+                )
+            }
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
@@ -1098,7 +1406,10 @@ fun PlayerScreen(
                         playerViewRef = this
                     }
                 },
-                update = { it.setResizeMode(aspect.resizeMode) },
+                update = {
+                    it.setResizeMode(aspect.resizeMode)
+                    if (it.player !== player) it.player = player
+                },
                 modifier = Modifier.fillMaxSize(),
             )
             // 弹幕层（不拦截触摸，位于手势层之下）
@@ -1398,6 +1709,20 @@ fun PlayerScreen(
                             RoundedCornerShape(50),
                         )
                         .padding(horizontal = 18.dp, vertical = 9.dp),
+                )
+            }
+            // 内核路由/自动换核提示（样式同手势提示，靠上不挡画面中心）
+            if (noticeText.isNotEmpty()) {
+                Text(
+                    noticeText, color = Color.White, fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.TopCenter)
+                        .padding(top = 44.dp)
+                        .background(
+                            Color.Black.copy(alpha = 0.5f),
+                            RoundedCornerShape(50),
+                        )
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             }
             // 清晰度常显（单档也显示）

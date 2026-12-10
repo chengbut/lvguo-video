@@ -39,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -46,6 +47,8 @@ import androidx.compose.ui.unit.sp
 import com.lvguo.video.data.FileSource
 import com.lvguo.video.data.StorageBreakdown
 import com.lvguo.video.data.StorageKit
+import com.lvguo.video.playback.KernelMemory
+import com.lvguo.video.playback.KernelPreference
 
 /* 历史/收藏/下载/我的/资源模块占位模型，与 iOS Stores/Downloads/ModuleStore 对应。 */
 data class UiHistoryItem(
@@ -111,6 +114,9 @@ data class UiModuleItem(
 data class UiSettings(
     val backgroundPlay: Boolean = true,
     val autoPip: Boolean = true,
+    // 播放内核偏好（对齐 iOS settings.json 的 kernelPreference 键）：
+    // auto 自动（按来源记忆+失败换核）/ system 系统内核 / software 软件内核
+    val kernelPreference: String = "auto",
     val defaultSpeed: Float = 1f,
     val longPressSpeed: Float = 2f,
     val skipIntroSec: Int = 0,
@@ -899,6 +905,52 @@ fun MineScreen(
             ValueRow("当前源", it.name) { onOpenResources() }
         }
         SectionTitle("播放")
+        // 播放内核（对齐 iOS「我的」播放组首行）：自动 = 按来源
+        // 记忆与失败自动换核；系统 / 软件 = 强制先走所选内核，
+        // 结构上播不了的组合明确提示后回退，不静默换核
+        val kernelContext = LocalContext.current
+        remember { KernelMemory.init(kernelContext) }
+        var kernelMemoryTick by remember { mutableStateOf(0) }
+        val kernelPreference = KernelPreference.fromRaw(settings.kernelPreference)
+        ValueRow("播放内核", kernelPreference.label) {
+            val next = when (kernelPreference) {
+                KernelPreference.AUTO -> KernelPreference.SYSTEM
+                KernelPreference.SYSTEM -> KernelPreference.SOFTWARE
+                KernelPreference.SOFTWARE -> KernelPreference.AUTO
+            }
+            onSettingsChange(settings.copy(kernelPreference = next.raw))
+        }
+        Text(
+            "自动：按来源记忆选内核、播不了自动换。系统 / 软件：所有内容先走所选内核；" +
+                "加密流只能用系统内核（软件内核没有解密口），遇到时会提示后回退。",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+        )
+        // 内核记忆条数（对齐 iOS 诊断页可查看与清除）：有记忆
+        // 才摆行，清除后 tick 触发重组把行收掉
+        val kernelMemoryCount = remember(kernelMemoryTick) {
+            KernelMemory.entryCount()
+        }
+        if (kernelMemoryCount > 0) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "已记住 $kernelMemoryCount 个来源的内核",
+                    fontSize = 17.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = {
+                    KernelMemory.clear()
+                    kernelMemoryTick++
+                }) { Text("清除") }
+            }
+        }
         ValueRow("默认倍速", "${settings.defaultSpeed}x") {
             val speeds = listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
             val next = speeds[(speeds.indexOf(settings.defaultSpeed) + 1).mod(speeds.size)]

@@ -1168,8 +1168,21 @@ class AppState(context: Context) {
         }.let { list ->
             if (list.any { it.isDefault }) list
             else list.mapIndexed { i, v -> if (i == 0) v.copy(isDefault = true) else v }
+        }.let { list ->
+            // 变体门控（4.22，对齐 iOS 明文优先审计）：探针判
+            // 加密/可达后重排默认变体；探针失败不阻断播放。
+            // 本函数在 IO 线程，门控内部并行探针总封顶约 4 秒，
+            // 结果缓存 5 分钟（预热），推荐流预取同样受益。
+            runCatching {
+                VariantGate.order(list, drama.source.ifEmpty { null })
+            }.getOrDefault(list)
         }
     }
+
+    /** 影子预开窥探（4.23）：取相邻集变体（走缓存/预解析），失败回空表。 */
+    suspend fun peekVariants(drama: UiDrama, chapterIndex: Int): List<UiVariant> =
+        runCatching { resolveVariants(drama, chapterIndex, force = false) }
+            .getOrDefault(emptyList())
 
     // MARK: - 全屏播放
 
@@ -1519,6 +1532,7 @@ class AppState(context: Context) {
         settingsStore.put("boostZone", next.boostZone)
         settingsStore.put("boostZoneWidth", next.boostZoneWidth.toDouble())
         settingsStore.put("videoFit", next.videoFit)
+        settingsStore.put("kernelPreference", next.kernelPreference)
         settingsStore.put("autoAdvance", next.autoAdvance)
         settingsStore.put("diaryUploadEnabled", next.diaryUploadEnabled)
         settingsStore.put("diaryUploadRepo", next.diaryUploadRepo)
@@ -1724,6 +1738,8 @@ class AppState(context: Context) {
                 )
             } ?: "auto",
         autoAdvance = settingsStore.getBoolean("autoAdvance", true),
+        kernelPreference = settingsStore.getString("kernelPreference", "auto")
+            .takeIf { it in listOf("auto", "system", "software") } ?: "auto",
         diaryUploadEnabled = settingsStore.getBoolean("diaryUploadEnabled"),
         diaryUploadRepo = settingsStore.getString("diaryUploadRepo", "")
             .trim().ifEmpty { "chengbut/lvguo-diary" },
