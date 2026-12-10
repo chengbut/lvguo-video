@@ -453,58 +453,17 @@ fun LvguoApp(
                 }
             }
         }
-        // 启动自动检查更新（9.10）：只取版本信息，有新版弹窗
-        var pendingUpdate by remember {
-            mutableStateOf<com.lvguo.video.data.UpdateChecker.Update?>(null)
-        }
+        // 启动自动更新（用户定：自动下载）：开关开且有新版
+        // 且未忽略时自动下载，进度弹窗可转后台下载，下完
+        // 弹「立即安装」；检查失败/已最新不打扰（silent）。
+        // 控制器记在根组合，切页不中断下载。
+        val updateFlow = com.lvguo.video.ui.rememberUpdateFlow()
         LaunchedEffect(Unit) {
-            val result = kotlinx.coroutines.withContext(
-                kotlinx.coroutines.Dispatchers.IO,
-            ) {
-                com.lvguo.video.data.UpdateChecker.check(
-                    context, manual = false,
-                )
-            }
-            if (result is
-                com.lvguo.video.data.UpdateChecker.Result.Available
-            ) {
-                pendingUpdate = result.update
-            }
-        }
-        pendingUpdate?.let { update ->
-            androidx.compose.material3.AlertDialog(
-                onDismissRequest = { pendingUpdate = null },
-                title = { Text("有新版本 ${update.version}") },
-                text = { Text("去发布页下载最新版安装包，覆盖安装即可。") },
-                confirmButton = {
-                    TextButton(onClick = {
-                        pendingUpdate = null
-                        runCatching {
-                            context.startActivity(
-                                Intent(
-                                    Intent.ACTION_VIEW,
-                                    Uri.parse(update.url),
-                                ),
-                            )
-                        }
-                    }) { Text("去下载") }
-                },
-                dismissButton = {
-                    Row {
-                        TextButton(onClick = {
-                            com.lvguo.video.data.UpdateChecker
-                                .ignoreVersion(context, update.version)
-                            pendingUpdate = null
-                        }) { Text("忽略此版本") }
-                        TextButton(onClick = {
-                            com.lvguo.video.data.UpdateChecker
-                                .setCheckEnabled(context, false)
-                            pendingUpdate = null
-                        }) { Text("不再提醒") }
-                    }
-                },
+            updateFlow.startCheck(
+                manual = false, autoDownload = true, silent = true,
             )
         }
+        com.lvguo.video.ui.UpdateFlowDialog(updateFlow)
         val login = appState.loginRequest
         BackHandler(
             enabled = login != null || playRequest != null ||

@@ -1,0 +1,37 @@
+{
+  "apps": [
+    {
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      },
+      "bundleIdentifier": "com.lvguo.video",
+      "category": "entertainment",
+      "developerName": "chengbut",
+      "iconURL": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png",
+      "localizedDescription": "绿果视频 iOS 原生版：站源模块与文件源（WebDAV / FTP / HTTP）播放、双播放内核、弹幕、下载、画中画与后台播放。iOS 版为未签名 IPA，需经 SideStore（或 AltStore）侧载安装；覆盖安装保留数据与设置。",
+      "name": "绿果",
+      "screenshots": [],
+      "subtitle": "绿果视频原生版",
+      "tintColor": "2EAF4C",
+      "versions": [
+        {
+          "buildVersion": "73",
+          "date": "2026-12-10T00:00:00+08:00",
+          "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.4.5/lvguo-2.4.5-ios-unsigned.ipa",
+          "localizedDescription": "绿果视频 2.4.5（build 73）。本版更新内容见 GitHub 发布页：https://github.com/chengbut/lvguo-video/releases/tag/v2.4.5",
+          "size": 15158018,
+          "version": "2.4.5"
+        }
+      ]
+    }
+  ],
+  "description": "绿果视频 iOS 版发布源。在 SideStore（或 AltStore）里添加本源后，即可一键安装与更新绿果。源文件与安装包都托管在本项目 GitHub 仓库，发布说明见 https://github.com/chengbut/lvguo-video/releases",
+  "iconURL": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png",
+  "identifier": "com.lvguo.video.source",
+  "name": "绿果",
+  "news": [],
+  "subtitle": "绿果视频官方源（SideStore / AltStore）",
+  "tintColor": "2EAF4C",
+  "website": "https://github.com/chengbut/lvguo-video"
+}

@@ -937,57 +937,14 @@ fun MineScreen(
     ) { uri ->
         if (uri != null) switchDir(DownloadDirMode.CUSTOM, uri)
     }
-    var updateBusy by remember { mutableStateOf(false) }
-    var updateStatus by remember { mutableStateOf("") }
-    var pendingUpdate by remember {
-        mutableStateOf<UpdateChecker.Update?>(null)
-    }
+    // 自动更新共享流程（检查→自动下载→立即安装），
+    // 与启动/诊断共用 ui/UpdateFlow；手动检查忽略
+    // ignoredVersion，点下即查、查到即下
+    val updateFlow = rememberUpdateFlow()
     var autoUpdate by remember {
         mutableStateOf(UpdateChecker.checkEnabled(mineContext))
     }
-    pendingUpdate?.let { update ->
-        AlertDialog(
-            onDismissRequest = { pendingUpdate = null },
-            title = { Text("发现新版本 ${update.version}") },
-            text = {
-                Text(
-                    "当前版本 " +
-                        UpdateChecker.currentVersion(mineContext) +
-                        "。更新在项目发布页下载安装包完成。",
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingUpdate = null
-                    runCatching {
-                        mineContext.startActivity(
-                            android.content.Intent(
-                                android.content.Intent.ACTION_VIEW,
-                                android.net.Uri.parse(update.url),
-                            ),
-                        )
-                    }.onFailure {
-                        updateStatus = "无法打开浏览器，发布页：" +
-                            update.url
-                    }
-                }) { Text("更新") }
-            },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = {
-                        UpdateChecker.ignoreVersion(
-                            mineContext, update.version,
-                        )
-                        pendingUpdate = null
-                        updateStatus = "已忽略版本 ${update.version}"
-                    }) { Text("忽略此版本") }
-                    TextButton(onClick = { pendingUpdate = null }) {
-                        Text("以后再说")
-                    }
-                }
-            },
-        )
-    }
+    UpdateFlowDialog(updateFlow)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         PageHeader("我的")
         val loginModules = modules.filter { it.hasLogin }
@@ -1585,38 +1542,25 @@ fun MineScreen(
         ValueRow("诊断", "") { onDiagnostics() }
         ValueRow("老板键（快速隐藏）", "暂停播放并退到后台") { onBossKey() }
         ValueRow("使用条款", "") { showTerms = true }
-        // 检查更新真实现（9.10）：查项目发布页最新版，
-        // 只取版本信息；忽略此版本/不再提醒同 Flutter
+        // 检查更新（自动更新流程）：手动点下即查，查到
+        // 新版自动下载，下完弹「立即安装」；下载中再点
+        // 重新打开进度弹窗
         ValueRow(
             "检查更新",
             when {
-                updateBusy -> "正在检查…"
-                updateStatus.isNotEmpty() -> updateStatus
+                updateFlow.statusText.isNotEmpty() ->
+                    updateFlow.statusText
                 else -> settings.versionText
             },
         ) {
-            if (!updateBusy) {
-                updateBusy = true
-                updateStatus = ""
-                mineScope.launch {
-                    val result = withContext(Dispatchers.IO) {
-                        UpdateChecker.check(mineContext, manual = true)
-                    }
-                    updateBusy = false
-                    when (result) {
-                        is UpdateChecker.Result.Available ->
-                            pendingUpdate = result.update
-                        UpdateChecker.Result.UpToDate ->
-                            updateStatus = "已是最新版本"
-                        is UpdateChecker.Result.Failed ->
-                            updateStatus = result.message
-                    }
-                }
-            }
+            updateFlow.startCheck(
+                manual = true, autoDownload = true,
+            )
         }
         SwitchRow(
             "自动检查更新",
-            "启动时检查新版本（只取版本信息）；关掉即不再提醒",
+            "启动时自动检查并下载新版本，下载完提示安装；" +
+                "关掉即不再自动更新",
             autoUpdate,
         ) {
             autoUpdate = it

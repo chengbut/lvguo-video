@@ -1,0 +1,556 @@
+package com.lvguo.video.ui
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.lvguo.video.data.UpdateChecker
+import com.lvguo.video.data.UpdateDownloader
+import java.io.File
+import java.util.Locale
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * 自动更新共享流程（启动 /「我的」/ 诊断三处共用一份）：
+ * 检查 → 有新版自动下载（用户定：自动下载，不按 WiFi
+ * 拦截）→ 下载完弹「立即安装」→ 系统安装器一键确认
+ * （非系统应用无法静默安装，文案如实说）。控制器记在
+ * 宿主组合里，弹窗「后台下载」关掉后下载在宿主协程
+ * 作用域里继续，下完自动再弹安装提示；宿主是
+ * MainActivity 根时切页不中断。
+ */
+sealed class UpdateFlowState {
+    object Idle : UpdateFlowState()
+    object Checking : UpdateFlowState()
+    data class Available(
+        val update: UpdateChecker.Update,
+    ) : UpdateFlowState()
+
+    data class Downloading(
+        val update: UpdateChecker.Update,
+        val downloaded: Long,
+        val total: Long,
+    ) : UpdateFlowState()
+
+    data class Ready(
+        val update: UpdateChecker.Update,
+        val file: File,
+    ) : UpdateFlowState()
+
+    /** 已下好但没「安装未知应用」许可，等用户去系统设置开启。 */
+    data class NeedPermission(
+        val update: UpdateChecker.Update,
+        val file: File,
+    ) : UpdateFlowState()
+
+    object UpToDate : UpdateFlowState()
+
+    data class Failed(
+        val message: String,
+        /** 非空时重试直接重下这个版本，否则重试检查。 */
+        val update: UpdateChecker.Update? = null,
+    ) : UpdateFlowState()
+}
+
+class UpdateFlowController(
+    private val appContext: Context,
+    private val scope: CoroutineScope,
+) {
+    var state by mutableStateOf<UpdateFlowState>(
+        UpdateFlowState.Idle,
+    )
+        private set
+
+    /** 弹窗是否可见；后台下载时为 false，任务照跑。 */
+    var dialogVisible by mutableStateOf(false)
+        private set
+
+    /** 给宿主行内副标题用的一句话状态。 */
+    var statusText by mutableStateOf("")
+        private set
+
+    val busy: Boolean
+        get() = state is UpdateFlowState.Checking ||
+            state is UpdateFlowState.Downloading
+
+    private var job: Job? = null
+
+    @Volatile
+    private var downloadCancelled = false
+
+    // 重试检查时复用的上次参数
+    private var lastManual = true
+    private var lastAutoDownload = true
+    private var lastSilent = false
+
+    /**
+     * 开始检查。manual=false（启动）尊重自动更新开关与
+     * 忽略版本（UpdateChecker 内处理）；silent=true 时
+     * 检查中/已最新/检查失败都不弹窗，只在有新版进入
+     * 下载时才弹。autoDownload=true 时发现新版立即下载
+     * （启动与手动点「检查更新」都如此）。
+     */
+    fun startCheck(
+        manual: Boolean,
+        autoDownload: Boolean = true,
+        silent: Boolean = false,
+    ) {
+        if (busy) {
+            dialogVisible = true
+            return
+        }
+        lastManual = manual
+        lastAutoDownload = autoDownload
+        lastSilent = silent
+        state = UpdateFlowState.Checking
+        statusText = "正在检查更新…"
+        dialogVisible = !silent
+        job = scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                UpdateChecker.check(appContext, manual = manual)
+            }
+            when (result) {
+                is UpdateChecker.Result.Available -> {
+                    statusText = "发现新版本 ${result.update.version}"
+                    if (autoDownload &&
+                        result.update.asset != null
+                    ) {
+                        startDownload(result.update)
+                    } else {
+                        state = UpdateFlowState.Available(
+                            result.update,
+                        )
+                        dialogVisible = true
+                    }
+                }
+                UpdateChecker.Result.UpToDate -> {
+                    state = UpdateFlowState.UpToDate
+                    statusText = "已是最新版本"
+                    dialogVisible = !silent
+                }
+                is UpdateChecker.Result.Failed -> {
+                    state = UpdateFlowState.Failed(result.message)
+                    statusText = result.message
+                    dialogVisible = !silent
+                }
+            }
+        }
+    }
+
+    /** 开始（或重试）下载指定版本；已下好校验通过的直接进 Ready。 */
+    fun startDownload(update: UpdateChecker.Update) {
+        if (state is UpdateFlowState.Downloading) return
+        downloadCancelled = false
+        state = UpdateFlowState.Downloading(
+            update, 0L, update.asset?.size ?: -1L,
+        )
+        statusText = "正在下载新版本 ${update.version}…"
+        dialogVisible = true
+        job = scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                UpdateDownloader.download(
+                    appContext,
+                    update,
+                    isCancelled = { downloadCancelled },
+                    onProgress = { downloaded, total ->
+                        // 下载线程回调；快照状态可跨线程写
+                        if (!downloadCancelled) {
+                            state = UpdateFlowState.Downloading(
+                                update, downloaded, total,
+                            )
+                        }
+                    },
+                )
+            }
+            when (result) {
+                is UpdateDownloader.DownloadResult.Success -> {
+                    state = UpdateFlowState.Ready(
+                        update, result.file,
+                    )
+                    statusText = "新版本 ${update.version} 已下载，" +
+                        "可立即安装"
+                    // 后台下载下完也要弹安装提示
+                    dialogVisible = true
+                }
+                is UpdateDownloader.DownloadResult.Failed -> {
+                    state = UpdateFlowState.Failed(
+                        result.message, update,
+                    )
+                    statusText = result.message
+                    dialogVisible = true
+                }
+                UpdateDownloader.DownloadResult.Cancelled -> {
+                    state = UpdateFlowState.Idle
+                    statusText = ""
+                    dialogVisible = false
+                }
+            }
+        }
+    }
+
+    /** 「立即安装」：没许可先去系统设置开启，有许可拉系统安装器。 */
+    fun install() {
+        val (update, file) = when (val current = state) {
+            is UpdateFlowState.Ready -> current.update to current.file
+            is UpdateFlowState.NeedPermission ->
+                current.update to current.file
+            else -> return
+        }
+        if (!UpdateDownloader.canInstall(appContext)) {
+            state = UpdateFlowState.NeedPermission(update, file)
+            dialogVisible = true
+            return
+        }
+        if (UpdateDownloader.installApk(appContext, file)) {
+            statusText = "已打开系统安装器，点「安装」完成更新"
+            dialogVisible = false
+            state = UpdateFlowState.Idle
+        } else {
+            state = UpdateFlowState.Failed(
+                "无法打开系统安装器，请重试", update,
+            )
+            dialogVisible = true
+        }
+    }
+
+    fun openInstallPermissionSettings() {
+        if (!UpdateDownloader
+                .openInstallPermissionSettings(appContext)
+        ) {
+            statusText = "无法打开系统设置，请到系统设置里" +
+                "允许绿果视频安装未知应用"
+        }
+    }
+
+    /** 忽略此版本：停下载、记 ignoredUpdate、关弹窗。 */
+    fun ignore(update: UpdateChecker.Update) {
+        cancelDownload()
+        UpdateChecker.ignoreVersion(appContext, update.version)
+        state = UpdateFlowState.Idle
+        statusText = "已忽略版本 ${update.version}"
+        dialogVisible = false
+    }
+
+    /** 关闭自动更新：停下载、关 checkUpdates、关弹窗。 */
+    fun disableAutoUpdate() {
+        cancelDownload()
+        UpdateChecker.setCheckEnabled(appContext, false)
+        state = UpdateFlowState.Idle
+        statusText = "已关闭自动更新"
+        dialogVisible = false
+    }
+
+    /** 失败重试：有版本信息重下，否则重新检查。 */
+    fun retry() {
+        val failed = state as? UpdateFlowState.Failed ?: return
+        val update = failed.update
+        if (update?.asset != null) {
+            startDownload(update)
+        } else {
+            state = UpdateFlowState.Idle
+            startCheck(lastManual, lastAutoDownload, lastSilent)
+        }
+    }
+
+    /** 关弹窗（下载中即转后台下载，任务继续；检查中则取消检查）。 */
+    fun dismissDialog() {
+        dialogVisible = false
+        if (state is UpdateFlowState.Checking) {
+            cancelDownload()
+            state = UpdateFlowState.Idle
+            statusText = ""
+            return
+        }
+        if (state is UpdateFlowState.UpToDate ||
+            state is UpdateFlowState.Failed ||
+            state is UpdateFlowState.Available
+        ) {
+            state = UpdateFlowState.Idle
+        }
+    }
+
+    fun showDialog() {
+        if (state !is UpdateFlowState.Idle) dialogVisible = true
+    }
+
+    private fun cancelDownload() {
+        downloadCancelled = true
+        job?.cancel()
+        job = null
+    }
+
+    /** 无匹配安装包时兜底：打开发布页手动下载。 */
+    fun openReleasePage(update: UpdateChecker.Update) {
+        val opened = runCatching {
+            appContext.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(update.url))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            true
+        }.getOrDefault(false)
+        if (opened) {
+            dismissDialog()
+        } else {
+            statusText = "无法打开浏览器，发布页：${update.url}"
+            dialogVisible = false
+        }
+    }
+}
+
+@Composable
+fun rememberUpdateFlow(): UpdateFlowController {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    return remember(context, scope) {
+        UpdateFlowController(context.applicationContext, scope)
+    }
+}
+
+private fun formatMb(bytes: Long): String =
+    String.format(Locale.US, "%.1f MB", bytes / 1048576.0)
+
+@Composable
+private fun UpdateNotes(update: UpdateChecker.Update) {
+    if (update.notes.isBlank()) return
+    Spacer(Modifier.height(8.dp))
+    Text(
+        update.notes,
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 180.dp)
+            .verticalScroll(rememberScrollState()),
+    )
+}
+
+/** 更新流程弹窗：按控制器状态渲染，宿主只需摆这一行。 */
+@Composable
+fun UpdateFlowDialog(flow: UpdateFlowController) {
+    if (!flow.dialogVisible) return
+    when (val state = flow.state) {
+        UpdateFlowState.Idle -> Unit
+        UpdateFlowState.Checking -> AlertDialog(
+            onDismissRequest = { flow.dismissDialog() },
+            title = { Text("检查更新") },
+            text = { Text("正在检查新版本…") },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { flow.dismissDialog() }) {
+                    Text("取消")
+                }
+            },
+        )
+        is UpdateFlowState.Available -> AlertDialog(
+            onDismissRequest = { flow.dismissDialog() },
+            title = { Text("发现新版本 ${state.update.version}") },
+            text = {
+                Column {
+                    Text(
+                        if (state.update.asset != null) {
+                            "下载安装包后点「立即安装」，在系统" +
+                                "安装器里确认一次即可覆盖更新。"
+                        } else {
+                            "发布里没有适合本设备的安装包，" +
+                                "可到发布页手动下载。"
+                        },
+                    )
+                    UpdateNotes(state.update)
+                }
+            },
+            confirmButton = {
+                if (state.update.asset != null) {
+                    TextButton(
+                        onClick = {
+                            flow.startDownload(state.update)
+                        },
+                    ) { Text("下载更新") }
+                } else {
+                    TextButton(
+                        onClick = {
+                            flow.openReleasePage(state.update)
+                        },
+                    ) { Text("去发布页") }
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = { flow.ignore(state.update) },
+                    ) { Text("忽略此版本") }
+                    TextButton(onClick = { flow.dismissDialog() }) {
+                        Text("以后再说")
+                    }
+                }
+            },
+        )
+        is UpdateFlowState.Downloading -> {
+            val percent = if (state.total > 0) {
+                (state.downloaded * 100 / state.total)
+                    .toInt().coerceIn(0, 100)
+            } else {
+                -1
+            }
+            AlertDialog(
+                onDismissRequest = { flow.dismissDialog() },
+                title = {
+                    Text("正在下载新版本 ${state.update.version}")
+                },
+                text = {
+                    Column {
+                        if (percent >= 0) {
+                            LinearProgressIndicator(
+                                progress = { percent / 100f },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "$percent% · " +
+                                    "${formatMb(state.downloaded)} / " +
+                                    formatMb(state.total),
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "已下载 ${formatMb(state.downloaded)}",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                        }
+                        UpdateNotes(state.update)
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { flow.dismissDialog() }) {
+                        Text("后台下载")
+                    }
+                },
+                dismissButton = {
+                    Row {
+                        TextButton(
+                            onClick = { flow.ignore(state.update) },
+                        ) { Text("忽略此版本") }
+                        TextButton(
+                            onClick = { flow.disableAutoUpdate() },
+                        ) { Text("关闭自动更新") }
+                    }
+                },
+            )
+        }
+        is UpdateFlowState.Ready -> AlertDialog(
+            onDismissRequest = { flow.dismissDialog() },
+            title = { Text("新版本 ${state.update.version} 已下载") },
+            text = {
+                Column {
+                    Text(
+                        "点「立即安装」后在系统安装器里确认一次，" +
+                            "即可覆盖更新，数据保留。",
+                    )
+                    UpdateNotes(state.update)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { flow.install() }) {
+                    Text("立即安装")
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = { flow.ignore(state.update) },
+                    ) { Text("忽略此版本") }
+                    TextButton(onClick = { flow.dismissDialog() }) {
+                        Text("以后再说")
+                    }
+                }
+            },
+        )
+        is UpdateFlowState.NeedPermission -> AlertDialog(
+            onDismissRequest = { flow.dismissDialog() },
+            title = { Text("需要安装许可") },
+            text = {
+                Text(
+                    "新版本 ${state.update.version} 已下载。安装前" +
+                        "需在系统设置里允许绿果视频「安装未知" +
+                        "应用」，开启后回来点「立即安装」。",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        flow.openInstallPermissionSettings()
+                    },
+                ) { Text("去开启许可") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { flow.install() }) {
+                        Text("已开启，立即安装")
+                    }
+                    TextButton(onClick = { flow.dismissDialog() }) {
+                        Text("以后再说")
+                    }
+                }
+            },
+        )
+        UpdateFlowState.UpToDate -> AlertDialog(
+            onDismissRequest = { flow.dismissDialog() },
+            title = { Text("已是最新版本") },
+            text = { Text("当前已是最新版本。") },
+            confirmButton = {
+                TextButton(onClick = { flow.dismissDialog() }) {
+                    Text("知道了")
+                }
+            },
+        )
+        is UpdateFlowState.Failed -> AlertDialog(
+            onDismissRequest = { flow.dismissDialog() },
+            title = { Text("更新失败") },
+            text = { Text(state.message) },
+            confirmButton = {
+                TextButton(onClick = { flow.retry() }) {
+                    Text("重试")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { flow.dismissDialog() }) {
+                    Text("关闭")
+                }
+            },
+        )
+    }
+}

@@ -1,6 +1,10 @@
 package com.lvguo.video.data
 
+import android.app.UiModeManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import com.lvguo.video.BuildConfig
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -18,6 +22,13 @@ import java.net.URL
  * 后缀只在三段相等时作 tie-break）；忽略此版本 /
  * 不再提醒两档持久化同 Flutter local_store 的
  * ignoredUpdate / checkUpdates。
+ *
+ * 自动更新（用户定：自动下载）：除 tag/发布页外再解析
+ * assets[] 与发布说明 body，按设备形态（tv flavor 或
+ * TV 设备 → 名字含 tv 的 .apk；手机 → 不含 tv 的 .apk）
+ * 选安装包资产，下载/校验/安装在 UpdateDownloader，
+ * 界面流程在 ui/UpdateFlow。资产下载地址只认本仓库
+ * releases/download 前缀，防发布数据被篡改时下到外站。
  */
 object UpdateChecker {
     private const val PREFS = "app_update"
@@ -28,8 +39,28 @@ object UpdateChecker {
             "/releases/latest"
     private const val RELEASE_PREFIX =
         "https://github.com/chengbut/lvguo-video/releases/"
+    private const val DOWNLOAD_PREFIX =
+        "https://github.com/chengbut/lvguo-video" +
+            "/releases/download/"
 
-    data class Update(val version: String, val url: String)
+    /** 发布资产里的一个安装包（GitHub assets[] 一项）。 */
+    data class Asset(
+        val name: String,
+        val downloadUrl: String,
+        val size: Long,
+        /** "sha256:<hex>" 解析出的小写 hex；无则 null。 */
+        val sha256: String?,
+    )
+
+    data class Update(
+        val version: String,
+        /** 发布页地址（无匹配安装包时的兜底入口）。 */
+        val url: String,
+        /** 发布说明（body 原文，截断防超长）。 */
+        val notes: String = "",
+        /** 按设备形态选中的安装包；无匹配资产时 null。 */
+        val asset: Asset? = null,
+    )
 
     sealed class Result {
         data class Available(val update: Update) : Result()
@@ -77,6 +108,15 @@ object UpdateChecker {
         }
         val body = try {
             fetchLatest()
+        } catch (e: HttpStatusException) {
+            return Result.Failed(
+                if (e.code == 403 || e.code == 429) {
+                    "检查更新被 GitHub 限流（HTTP ${e.code}），" +
+                        "稍后再试"
+                } else {
+                    "检查更新失败：HTTP ${e.code}"
+                },
+            )
         } catch (e: Exception) {
             return Result.Failed(
                 "检查更新失败：${e.message ?: "网络错误"}",
@@ -101,7 +141,107 @@ object UpdateChecker {
         if (!manual && version == ignoredVersion(context)) {
             return Result.UpToDate
         }
-        return Result.Available(Update(version, url))
+        val notes = json.optString("body").trim()
+            .take(MAX_NOTES_CHARS)
+        return Result.Available(
+            Update(
+                version = version,
+                url = url,
+                notes = notes,
+                asset = pickAsset(context, parseAssets(json)),
+            ),
+        )
+    }
+
+    private const val MAX_NOTES_CHARS = 4000
+
+    private class HttpStatusException(val code: Int) :
+        Exception("HTTP $code")
+
+    /** 解析 assets[]：只留 .apk 且下载地址属本仓库的项，坏项跳过不崩。 */
+    private fun parseAssets(json: JSONObject): List<Asset> {
+        val array = json.optJSONArray("assets") ?: return emptyList()
+        val assets = mutableListOf<Asset>()
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val name = item.optString("name").trim()
+            if (!name.lowercase().endsWith(".apk")) continue
+            val downloadUrl =
+                item.optString("browser_download_url").trim()
+            if (!isTrustedDownloadUrl(downloadUrl)) continue
+            val digest = item.optString("digest").trim()
+                .lowercase()
+                .removePrefix("sha256:")
+                .takeIf { it.matches(Regex("[0-9a-f]{64}")) }
+            assets += Asset(
+                name = name,
+                downloadUrl = downloadUrl,
+                size = item.optLong("size", 0L),
+                sha256 = digest,
+            )
+        }
+        return assets
+    }
+
+    /** 下载地址只认本仓库 releases/download 前缀（https + github.com）。 */
+    fun isTrustedDownloadUrl(url: String): Boolean {
+        if (!url.startsWith(DOWNLOAD_PREFIX)) return false
+        val parsed = runCatching { URL(url) }.getOrNull()
+            ?: return false
+        return parsed.protocol == "https" &&
+            parsed.host == "github.com" &&
+            parsed.path.startsWith(
+                "/chengbut/lvguo-video/releases/download/",
+            )
+    }
+
+    /**
+     * 按设备形态选包：TV（tv flavor 或 TV 设备）→ 名字含
+     * tv 的 .apk；手机 → 不含 tv 的 .apk（优先名字含
+     * phone、其次 android）。命名形如
+     * lvguo-<版本>-android-phone.apk / -android-tv.apk。
+     * 无匹配返回 null，界面回退到打开发布页。
+     */
+    private fun pickAsset(
+        context: Context,
+        assets: List<Asset>,
+    ): Asset? {
+        if (assets.isEmpty()) return null
+        return if (isTvFormFactor(context)) {
+            assets.filter { it.name.lowercase().contains("tv") }
+                .minByOrNull { it.name.length }
+        } else {
+            assets.filter { !it.name.lowercase().contains("tv") }
+                .minWithOrNull(
+                    compareBy<Asset>(
+                        { asset: Asset ->
+                            val lower = asset.name.lowercase()
+                            when {
+                                lower.contains("phone") -> 0
+                                lower.contains("android") -> 1
+                                else -> 2
+                            }
+                        },
+                        { it.name.length },
+                    ),
+                )
+        }
+    }
+
+    /** tv flavor 或 TV 设备（UiMode 电视模式 / leanback 特性，同 ui.isTvDevice 口径）。 */
+    private fun isTvFormFactor(context: Context): Boolean {
+        if (BuildConfig.FLAVOR == "tv") return true
+        val appContext = context.applicationContext
+        val uiMode = appContext
+            .getSystemService(Context.UI_MODE_SERVICE)
+            as? UiModeManager
+        if (uiMode?.currentModeType ==
+            Configuration.UI_MODE_TYPE_TELEVISION
+        ) {
+            return true
+        }
+        return appContext.packageManager
+            .hasSystemFeature(PackageManager.FEATURE_LEANBACK)
     }
 
     private fun fetchLatest(): String {
@@ -114,10 +254,11 @@ object UpdateChecker {
         try {
             val code = conn.responseCode
             if (code != HttpURLConnection.HTTP_OK) {
-                throw Exception("HTTP $code")
+                throw HttpStatusException(code)
             }
+            // 含发布说明 + assets 列表，64K 可能截断 JSON
             return conn.inputStream.use {
-                it.readBytes().take(64 * 1024)
+                it.readBytes().take(512 * 1024)
                     .toByteArray().toString(Charsets.UTF_8)
             }
         } finally {

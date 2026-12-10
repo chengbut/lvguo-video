@@ -1,9 +1,14 @@
 package com.lvguo.video.data
 
+import android.app.UiModeManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.lvguo.video.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -427,7 +432,7 @@ class DiaryUploader(
             val token = DiaryUploadTokenStore.readToken(appContext)
             var issueCreated = false
             try {
-                var firstBody = "触发来源：${source.logLabel}\n\n" + chunks[0]
+                var firstBody = platformHeader(source) + "\n\n" + chunks[0]
                 if (chunks.size > 1) {
                     firstBody += "\n\n（日记共 $lineCount 行，超过单条上限，其余在后续评论）"
                 }
@@ -503,7 +508,29 @@ class DiaryUploader(
 
     private fun issueTitle(source: Source): String {
         val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
-        return "播放日记 $stamp · 绿果 $versionName($versionCode) · ${source.titleLabel}"
+        return "播放日记 $stamp · 绿果 $versionName($versionCode) · Android · ${source.titleLabel}"
+    }
+
+    /**
+     * 正文头平台标记（与 iOS 日记区分）：平台 / 设备型号 /
+     * Android 版本 / flavor 形态（phone/tv）+ 实际 TV 设备判定
+     * （UiMode 电视模式 / leanback 特性，同 ui.isTvDevice 口径；
+     * data 层不反向依赖 ui 层，故在此就地判定）。
+     */
+    private fun platformHeader(source: Source): String {
+        val flavor = BuildConfig.FLAVOR.ifEmpty { "phone" }
+        val uiMode = appContext.getSystemService(Context.UI_MODE_SERVICE)
+            as? UiModeManager
+        val isTvDevice = uiMode?.currentModeType ==
+            Configuration.UI_MODE_TYPE_TELEVISION ||
+            appContext.packageManager
+                .hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        val formFactor = if (isTvDevice) "TV 设备" else "非 TV 设备"
+        return "平台：Android\n" +
+            "设备：${Build.MODEL}（Android ${Build.VERSION.RELEASE}，" +
+            "API ${Build.VERSION.SDK_INT}）\n" +
+            "形态：$flavor flavor（$formFactor）\n" +
+            "触发来源：${source.logLabel}"
     }
 
     // MARK: - 连接检测

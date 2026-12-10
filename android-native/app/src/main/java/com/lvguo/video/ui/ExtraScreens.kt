@@ -27,7 +27,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
@@ -36,7 +35,6 @@ import com.lvguo.video.data.DownloadDirSettings
 import com.lvguo.video.data.UpdateChecker
 import com.lvguo.video.playback.KernelMemory
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -106,11 +104,10 @@ fun DiagnosticsScreen(
     onBackup: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var kernelTick by remember { mutableStateOf(0) }
     var crashText by remember { mutableStateOf("") }
-    var updateStatus by remember { mutableStateOf("") }
-    var checking by remember { mutableStateOf(false) }
+    // 自动更新共享流程（同启动/「我的」）：手动查、查到即下
+    val updateFlow = rememberUpdateFlow()
     LaunchedEffect(Unit) {
         KernelMemory.init(context)
         kernelTick++
@@ -185,8 +182,8 @@ fun DiagnosticsScreen(
                         "当前版本 " +
                             UpdateChecker.currentVersion(context)
                                 .ifEmpty { "未知" } +
-                            if (updateStatus.isNotEmpty()) {
-                                " · $updateStatus"
+                            if (updateFlow.statusText.isNotEmpty()) {
+                                " · ${updateFlow.statusText}"
                             } else {
                                 ""
                             },
@@ -195,33 +192,13 @@ fun DiagnosticsScreen(
                     )
                     TextButton(
                         onClick = {
-                            if (checking) return@TextButton
-                            checking = true
-                            updateStatus = "正在检查…"
-                            scope.launch {
-                                val result = withContext(
-                                    Dispatchers.IO,
-                                ) {
-                                    UpdateChecker.check(
-                                        context, manual = true,
-                                    )
-                                }
-                                checking = false
-                                updateStatus = when (result) {
-                                    is UpdateChecker.Result.Available ->
-                                        "发现新版本 " +
-                                            result.update.version +
-                                            "，到「我的」检查更新" +
-                                            "可打开发布页"
-                                    UpdateChecker.Result.UpToDate ->
-                                        "已是最新版本"
-                                    is UpdateChecker.Result.Failed ->
-                                        result.message
-                                }
-                            }
+                            updateFlow.startCheck(
+                                manual = true,
+                                autoDownload = true,
+                            )
                         },
-                        enabled = !checking,
                     ) { Text("检查更新") }
+                    UpdateFlowDialog(updateFlow)
                 }
             }
             if (crashText.isNotEmpty()) {
