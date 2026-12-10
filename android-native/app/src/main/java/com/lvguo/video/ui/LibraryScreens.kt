@@ -44,11 +44,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.rememberCoroutineScope
+import com.lvguo.video.data.DownloadDirMode
+import com.lvguo.video.data.DownloadDirSettings
 import com.lvguo.video.data.FileSource
 import com.lvguo.video.data.StorageBreakdown
 import com.lvguo.video.data.StorageKit
+import com.lvguo.video.data.UpdateChecker
 import com.lvguo.video.playback.KernelMemory
 import com.lvguo.video.playback.KernelPreference
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /* 历史/收藏/下载/我的/资源模块占位模型，与 iOS Stores/Downloads/ModuleStore 对应。 */
 data class UiHistoryItem(
@@ -154,7 +163,9 @@ data class UiSettings(
     val downloadQuality: Int = 0, // 0/1080/720/480
     val includeVip: Boolean = false,
     val pureBlack: Boolean = false,
-    val themeColor: String = "orange",   // orange/green/blue/purple/pink
+    val themeColor: String = "orange",   // white/orange/rose/amber/teal/blue/violet（9.2 七色板同 iOS）
+    val displayMode: String = "auto",    // auto/television/phone/pad（11.2/9.3 同 iOS）
+    val followSystemColor: Boolean = false, // 系统取色（9.3，Android 12+）
     // 外观（对齐 iOS AppearanceStore 键名/默认值）
     val historyTab: Boolean = true,
     val launchOnFavorites: Boolean = false,
@@ -785,8 +796,33 @@ fun MineScreen(
     onRefreshStorage: () -> Unit = {},
     onClearCache: () -> Unit = {},
     onDeleteAllData: () -> Unit = {},
+    // 追剧（6.8）+ 老板键（12.6 安卓等价：快速隐藏）
+    follows: List<com.lvguo.video.data.FollowEntry> = emptyList(),
+    onCheckFollows: () -> Unit = {},
+    onUnfollow: (String) -> Unit = {},
+    onOpenFollow: (com.lvguo.video.data.FollowEntry) -> Unit = {},
+    onBossKey: () -> Unit = {},
 ) {
     var showDeleteAll by remember { mutableStateOf(false) }
+    var showTerms by remember { mutableStateOf(false) }
+    if (showTerms) {
+        AlertDialog(
+            onDismissRequest = { showTerms = false },
+            title = { Text("使用条款") },
+            text = {
+                Text(
+                    "本项目是开源软件，仅供个人学习与技术研究，不收费，" +
+                        "不提供任何付费服务。本项目与各站源的运营方无任何关联。" +
+                        "应用本身不存储、不上传、不分发任何影视内容，所有内容" +
+                        "均来自第三方站点。下载内容请于 24 小时内删除。" +
+                        "观看记录、追剧和下载等数据只保存在本设备。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showTerms = false }) { Text("知道了") }
+            },
+        )
+    }
     var proxyEditTarget by remember { mutableStateOf<String?>(null) }
     var proxyDraft by remember { mutableStateOf("") }
     if (showDeleteAll) {
@@ -874,6 +910,84 @@ fun MineScreen(
         )
     }
     var showDanmakuSettings by remember { mutableStateOf(false) }
+    // 下载目录三档（5.12）+ 检查更新（9.10）自包含状态：
+    // 经 DownloadDirSettings / UpdateChecker 直达数据层，
+    // 不经 AppState 中转；结果文案就地展示
+    val mineContext = LocalContext.current
+    val mineScope = rememberCoroutineScope()
+    var dirTick by remember { mutableStateOf(0) }
+    var dirStatus by remember { mutableStateOf("") }
+    var dirBusy by remember { mutableStateOf(false) }
+    fun switchDir(mode: DownloadDirMode, uri: android.net.Uri? = null) {
+        if (dirBusy) return
+        dirBusy = true
+        dirStatus = "正在迁移下载文件…"
+        mineScope.launch {
+            val message = withContext(Dispatchers.IO) {
+                DownloadDirSettings.switchTo(mineContext, mode, uri)
+            }
+            dirBusy = false
+            dirStatus = message
+            dirTick++
+            onRefreshStorage()
+        }
+    }
+    val dirPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri != null) switchDir(DownloadDirMode.CUSTOM, uri)
+    }
+    var updateBusy by remember { mutableStateOf(false) }
+    var updateStatus by remember { mutableStateOf("") }
+    var pendingUpdate by remember {
+        mutableStateOf<UpdateChecker.Update?>(null)
+    }
+    var autoUpdate by remember {
+        mutableStateOf(UpdateChecker.checkEnabled(mineContext))
+    }
+    pendingUpdate?.let { update ->
+        AlertDialog(
+            onDismissRequest = { pendingUpdate = null },
+            title = { Text("发现新版本 ${update.version}") },
+            text = {
+                Text(
+                    "当前版本 " +
+                        UpdateChecker.currentVersion(mineContext) +
+                        "。更新在项目发布页下载安装包完成。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingUpdate = null
+                    runCatching {
+                        mineContext.startActivity(
+                            android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(update.url),
+                            ),
+                        )
+                    }.onFailure {
+                        updateStatus = "无法打开浏览器，发布页：" +
+                            update.url
+                    }
+                }) { Text("更新") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        UpdateChecker.ignoreVersion(
+                            mineContext, update.version,
+                        )
+                        pendingUpdate = null
+                        updateStatus = "已忽略版本 ${update.version}"
+                    }) { Text("忽略此版本") }
+                    TextButton(onClick = { pendingUpdate = null }) {
+                        Text("以后再说")
+                    }
+                }
+            },
+        )
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         PageHeader("我的")
         val loginModules = modules.filter { it.hasLogin }
@@ -1064,7 +1178,7 @@ fun MineScreen(
                 )
             }
         }
-        SectionTitle("手势与显示")
+        SectionTitle("播放 · 手势与显示")
         SwitchRow("双击快进 / 快退", "双击画面外侧快进或快退 10 秒", settings.doubleTapSeek) {
             onSettingsChange(settings.copy(doubleTapSeek = it))
         }
@@ -1112,7 +1226,7 @@ fun MineScreen(
             onSettingsChange(settings.copy(
                 videoFit = opts[(opts.indexOf(settings.videoFit) + 1).mod(opts.size)]))
         }
-        SectionTitle("弹幕与外观")
+        SectionTitle("弹幕")
         SwitchRow("弹幕", "", settings.danmakuEnabled) {
             onSettingsChange(settings.copy(danmakuEnabled = it))
         }
@@ -1126,6 +1240,7 @@ fun MineScreen(
                 }
             }
         }
+        SectionTitle("外观")
         ValueRow("外观", settings.appearance) {
             val opts = listOf("跟随系统", "浅色", "深色")
             onSettingsChange(settings.copy(
@@ -1135,12 +1250,26 @@ fun MineScreen(
             onSettingsChange(settings.copy(pureBlack = it))
         }
         ValueRow("主题色", when (settings.themeColor) {
-            "green" -> "绿"; "blue" -> "蓝"; "purple" -> "紫"; "pink" -> "粉"
-            else -> "橙"
+            "white" -> "白色"; "rose" -> "玫红"; "amber" -> "琥珀"
+            "teal" -> "青绿"; "blue" -> "海蓝"; "violet" -> "蓝紫"
+            else -> "暖橙"
         }) {
-            val opts = listOf("orange", "green", "blue", "purple", "pink")
+            val opts = listOf("white", "orange", "rose", "amber", "teal", "blue", "violet")
+            val cur = if (settings.themeColor in opts) settings.themeColor else "orange"
             onSettingsChange(settings.copy(
-                themeColor = opts[(opts.indexOf(settings.themeColor) + 1).mod(opts.size)]))
+                themeColor = opts[(opts.indexOf(cur) + 1).mod(opts.size)]))
+        }
+        SwitchRow("跟随系统取色", "Android 12+ 跟随壁纸取色", settings.followSystemColor) {
+            onSettingsChange(settings.copy(followSystemColor = it))
+        }
+        ValueRow("界面模式", when (settings.displayMode) {
+            "television" -> "电视"; "phone" -> "手机"; "pad" -> "平板"
+            else -> "自动识别设备"
+        }) {
+            val opts = listOf("auto", "television", "phone", "pad")
+            val cur = if (settings.displayMode in opts) settings.displayMode else "auto"
+            onSettingsChange(settings.copy(
+                displayMode = opts[(opts.indexOf(cur) + 1).mod(opts.size)]))
         }
         // 外观三件套 + 封面模糊（对照 iOS AppearanceSettingsView 文案/顺序）
         SwitchRow(
@@ -1249,12 +1378,59 @@ fun MineScreen(
             ValueRow("模块", StorageKit.sizeText(storage.modulesBytes))
             ValueRow("缓存", StorageKit.sizeText(storage.cacheBytes))
             ValueRow("其他数据", StorageKit.sizeText(storage.otherBytes))
-            ValueRow("当前下载目录", storage.downloadDirPath)
+            ValueRow(
+                "当前下载目录",
+                storage.downloadDirMode.ifEmpty { "应用可见目录" },
+            )
+            Text(
+                storage.downloadDirPath,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
             ValueRow("刷新用量", "") { onRefreshStorage() }
         } else if (settings.storageText.isNotBlank()) {
             ValueRow("存储占用", settings.storageText) {
                 onRefreshStorage()
             }
+        }
+        // 下载目录三档（5.12/9.7）：切换即迁移已有文件；
+        // 自定义走 SAF 选文件夹（仅内部存储真实路径，
+        // 授权失效自动回落应用可见目录）
+        val currentDirMode = remember(dirTick) {
+            DownloadDirSettings.mode(mineContext)
+        }
+        ValueRow(
+            "下载目录 · 内部存储",
+            if (currentDirMode == DownloadDirMode.INTERNAL) {
+                "当前"
+            } else {
+                "卸载应用时一并删除"
+            },
+        ) { switchDir(DownloadDirMode.INTERNAL) }
+        ValueRow(
+            "下载目录 · 应用可见目录",
+            if (currentDirMode == DownloadDirMode.EXTERNAL) {
+                "当前"
+            } else {
+                "文件管理器可见，卸载时删除"
+            },
+        ) { switchDir(DownloadDirMode.EXTERNAL) }
+        ValueRow(
+            "下载目录 · 自定义文件夹",
+            if (currentDirMode == DownloadDirMode.CUSTOM) {
+                "当前，点选可更换"
+            } else {
+                "卸载保留，选内部存储里的文件夹"
+            },
+        ) { if (!dirBusy) dirPicker.launch(null) }
+        if (dirStatus.isNotEmpty()) {
+            Text(
+                dirStatus,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
         }
         ValueRow(
             "清理缓存",
@@ -1375,15 +1551,77 @@ fun MineScreen(
                 }
             }
         }
-        SectionTitle("其他")
-        // 底栏历史页签关闭时从这里打开观看记录（对照 iOS MineView）
-        if (!settings.historyTab) {
-            ValueRow("观看记录", "底栏历史页签已关闭，从这里打开") {
-                onOpenHistory()
+        SectionTitle("追剧")
+        if (follows.isEmpty()) {
+            ValueRow("还没有追剧", "在详情页点「追剧」关注，有新集会在这里提醒") {}
+        } else {
+            follows.forEach { entry ->
+                val hasUpdate = entry.latestEpisodes > entry.knownEpisodes
+                ValueRow(
+                    entry.title.ifBlank { "未命名" },
+                    when {
+                        hasUpdate ->
+                            "有更新：${entry.knownEpisodes} → ${entry.latestEpisodes} 集"
+                        entry.latestEpisodes > 0 ->
+                            "共 ${entry.latestEpisodes} 集，暂无更新"
+                        else -> "等待检查更新"
+                    },
+                ) { onOpenFollow(entry) }
+                ValueRow("取消追剧「${entry.title}」", "") {
+                    onUnfollow(entry.dramaId)
+                }
             }
         }
+        ValueRow("检查追剧更新", "立即检查全部追剧有没有新集") {
+            onCheckFollows()
+        }
+        SectionTitle("诊断与观看记录")
+        // 观看记录分组入口（9.1 对齐 iOS MineView）：恒显，
+        // 底栏历史页签关闭时这是唯一入口
+        ValueRow(
+            "观看记录",
+            if (settings.historyTab) "" else "底栏历史页签已关闭，从这里打开",
+        ) { onOpenHistory() }
         ValueRow("诊断", "") { onDiagnostics() }
-        ValueRow("检查更新", settings.versionText) { onCheckUpdate() }
+        ValueRow("老板键（快速隐藏）", "暂停播放并退到后台") { onBossKey() }
+        ValueRow("使用条款", "") { showTerms = true }
+        // 检查更新真实现（9.10）：查项目发布页最新版，
+        // 只取版本信息；忽略此版本/不再提醒同 Flutter
+        ValueRow(
+            "检查更新",
+            when {
+                updateBusy -> "正在检查…"
+                updateStatus.isNotEmpty() -> updateStatus
+                else -> settings.versionText
+            },
+        ) {
+            if (!updateBusy) {
+                updateBusy = true
+                updateStatus = ""
+                mineScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        UpdateChecker.check(mineContext, manual = true)
+                    }
+                    updateBusy = false
+                    when (result) {
+                        is UpdateChecker.Result.Available ->
+                            pendingUpdate = result.update
+                        UpdateChecker.Result.UpToDate ->
+                            updateStatus = "已是最新版本"
+                        is UpdateChecker.Result.Failed ->
+                            updateStatus = result.message
+                    }
+                }
+            }
+        }
+        SwitchRow(
+            "自动检查更新",
+            "启动时检查新版本（只取版本信息）；关掉即不再提醒",
+            autoUpdate,
+        ) {
+            autoUpdate = it
+            UpdateChecker.setCheckEnabled(mineContext, it)
+        }
         if (settings.versionText.isNotBlank()) {
             Box(Modifier.fillMaxWidth().padding(20.dp), Alignment.Center) {
                 Text("绿果视频 ${settings.versionText}", fontSize = 12.sp,

@@ -15,6 +15,7 @@ import com.lvguo.video.module.ModuleEngine
 import com.lvguo.video.module.ModuleException
 import com.lvguo.video.module.ModuleJson
 import com.lvguo.video.module.ModuleStore
+import com.lvguo.video.module.RankingBoard
 import com.lvguo.video.ui.CoverLoader
 import com.lvguo.video.ui.DanmakuPrefs
 import com.lvguo.video.ui.HomeMode
@@ -37,6 +38,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,6 +59,40 @@ data class AccountProfile(
     val loggedIn: Boolean = false,
     val name: String = "",
     val avatarUrl: String = "",
+    /** status 里模块内历史条数（historyCount，-1 = 模块没给）。 */
+    val historyCount: Int = -1,
+    /** status 原样状态文案（message/statusText，模块给了才有）。 */
+    val statusText: String = "",
+) {
+    /** 界面一行摘要（对齐 iOS accountStatusSummary 文案）。 */
+    val summaryText: String
+        get() = when {
+            statusText.isNotEmpty() -> statusText
+            loggedIn && name.isNotEmpty() -> "已登录（$name）"
+            loggedIn -> "已登录"
+            else -> "未登录"
+        }
+}
+
+/** 榜单一行（1.14）：名次 + 剧目 + 模块给的指标文案。 */
+data class UiRankingItem(
+    val rank: Int,
+    val drama: UiDrama,
+    val metric: String = "",
+)
+
+/**
+ * 应用内迷你播放器状态（4.29）：播放页退到后台层时登记当前集，
+ * MainActivity 在任意页右下角渲染小窗（集成钩子见批次报告；
+ * PiP 是系统小窗，这个是应用内悬浮，两者并存不冲突）。
+ */
+data class MiniPlayerState(
+    val drama: UiDrama,
+    val chapterIndex: Int,
+    val chapterTitle: String = "",
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val playing: Boolean = false,
 )
 
 /**
@@ -75,6 +111,7 @@ class AppState(context: Context) {
     private val fileSourceStore = FileSourceStore(appContext)
     val libraryStore = LibraryStore(appContext)
     private val accountProfiles = HashMap<String, AccountProfile>()
+    private val followStore = FollowStore(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     // MARK: - 界面状态（主线程读写）
@@ -109,6 +146,49 @@ class AppState(context: Context) {
     var searchError by mutableStateOf("")
         private set
     var searchHistory by mutableStateOf<List<String>>(emptyList())
+        private set
+    /** 模块搜索建议（2.6）：输入防抖后 suggestions(query) 的结果。 */
+    var searchSuggestions by mutableStateOf<List<String>>(emptyList())
+        private set
+    var searchSuggestionsLoading by mutableStateOf(false)
+        private set
+    /** 当前模块是否声明 suggestions 能力（搜索页据此决定要不要请求）。 */
+    var currentModuleSupportsSuggestions by mutableStateOf(false)
+        private set
+    /** 榜单（1.14）：当前模块清单声明的板 + 选中板的一页结果。 */
+    var rankingBoards by mutableStateOf<List<RankingBoard>>(emptyList())
+        private set
+    var selectedRankingBoardId by mutableStateOf("")
+        private set
+    var rankingItems by mutableStateOf<List<UiRankingItem>>(emptyList())
+        private set
+    var rankingLoading by mutableStateOf(false)
+        private set
+    var rankingLoadingMore by mutableStateOf(false)
+        private set
+    var rankingHasMore by mutableStateOf(false)
+        private set
+    var rankingWarning by mutableStateOf("")
+        private set
+    var rankingError by mutableStateOf("")
+        private set
+    /** 追剧（6.8）：全部关注 + 其中有更新的子集（更新列表页直接用）。 */
+    var follows by mutableStateOf<List<FollowEntry>>(emptyList())
+        private set
+    var followUpdates by mutableStateOf<List<FollowEntry>>(emptyList())
+        private set
+    var followChecking by mutableStateOf(false)
+        private set
+    /** 模块账号资料全量（8.7）：moduleId -> 资料，资源/我的页直接读。 */
+    var accountProfileStates by mutableStateOf<Map<String, AccountProfile>>(
+        emptyMap(),
+    )
+        private set
+    /** 每模块历史同步状态文案（6.6：拉取/推送结果一行）。 */
+    var moduleSyncStatus by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+    /** 应用内迷你播放器（4.29）：null = 没在小窗播。 */
+    var miniPlayer by mutableStateOf<MiniPlayerState?>(null)
         private set
     /** 封面模糊会话模式 off/adult/all（对齐 iOS CoverBlurState，眼睛按钮切换）。 */
     var coverBlurMode by mutableStateOf("off")
@@ -226,6 +306,13 @@ class AppState(context: Context) {
     private var searchGeneration = 0
     private var searchPage = 0
     private var detailRequestId = ""
+    private var suggestionsGeneration = 0
+    private var rankingGeneration = 0
+    private var rankingPage = 0
+    private var followCheckRunning = false
+    private var followPeriodicStarted = false
+    /** 历史推送防抖（6.6）：moduleId -> 待推送任务，进度连写只推最后一轮。 */
+    private val historyPushJobs = HashMap<String, kotlinx.coroutines.Job>()
     /** 当前条目所属模块（切源识别旧源条目残留，对齐 iOS itemsModuleId）。 */
     private var itemsModuleId = ""
     /**
@@ -249,6 +336,10 @@ class AppState(context: Context) {
         if (loaded) return
         loaded = true
         DiaryStore.init(appContext)
+        // 8.12：未知能力安装留痕（ModuleStore 不直接依赖 data 层）
+        moduleStore.diaryNote = { DiaryStore.add(it) }
+        publishFollows()
+        startFollowPeriodicCheck()
         CoverLoader.init(appContext)
         settings = readSettings()
         if (blurLegacyMigrated) {
@@ -358,6 +449,7 @@ class AppState(context: Context) {
             publishModules()
             downloadStore.pump()
             refreshHome()
+            refreshRankingBoards()
             refreshAccountStatuses()
             val storage = withContext(Dispatchers.IO) { storageSummary() }
             settings = settings.copy(storageText = storage)
@@ -375,6 +467,8 @@ class AppState(context: Context) {
     private fun publishModules() {
         currentModuleAdult = moduleStore.currentModule
             ?.manifest?.adult == true
+        currentModuleSupportsSuggestions = moduleStore.currentModule
+            ?.manifest?.capabilities?.contains("suggestions") == true
         modules = moduleStore.modules.map { m ->
             UiModuleItem(
                 id = m.id,
@@ -394,14 +488,7 @@ class AppState(context: Context) {
                     m.manifest?.capabilities?.any {
                         it == "history" || it == "login" || it == "account"
                     } == true,
-                loginStateText = accountProfiles[m.id]?.let { profile ->
-                    when {
-                        profile.loggedIn && profile.name.isNotEmpty() ->
-                            "已登录（${profile.name}）"
-                        profile.loggedIn -> "已登录"
-                        else -> "未登录"
-                    }
-                } ?: "",
+                loginStateText = accountProfiles[m.id]?.summaryText ?: "",
                 accountName = accountProfiles[m.id]?.name ?: "",
                 accountAvatarUrl = accountProfiles[m.id]?.avatarUrl ?: "",
             )
@@ -1028,6 +1115,7 @@ class AppState(context: Context) {
     /** 打开搜索时复位到最近搜索态（对齐 iOS 每次推入搜索页的初始态）。 */
     fun resetSearch() {
         searchGeneration++
+        clearSearchSuggestions()
         searchQuery = ""
         searchResults = emptyList()
         searchHasMore = false
@@ -1044,6 +1132,140 @@ class AppState(context: Context) {
             val array = JSONArray(text)
             (0 until array.length()).mapNotNull { array.optString(it).ifEmpty { null } }
         }.getOrDefault(emptyList())
+    }
+
+    // MARK: - 搜索建议（2.6，模块 suggestions 能力消费）
+
+    /**
+     * 输入变化时调用：250ms 防抖后问当前模块要建议词（同 Flutter
+     * search_page 的 generation 口径，旧请求结果不许覆盖新输入）。
+     * 模块未声明 suggestions 能力直接清空、不发请求。
+     */
+    fun requestSearchSuggestions(query: String) {
+        val q = query.trim()
+        val generation = ++suggestionsGeneration
+        if (q.isEmpty() || !currentModuleSupportsSuggestions) {
+            searchSuggestions = emptyList()
+            searchSuggestionsLoading = false
+            return
+        }
+        searchSuggestionsLoading = true
+        scope.launch {
+            delay(250)
+            if (generation != suggestionsGeneration) return@launch
+            val items = withContext(Dispatchers.IO) {
+                runCatching {
+                    moduleStore.currentEngine()?.suggestions(q).orEmpty()
+                }.getOrDefault(emptyList())
+            }
+            if (generation == suggestionsGeneration) {
+                searchSuggestions = items
+                searchSuggestionsLoading = false
+            }
+        }
+    }
+
+    fun clearSearchSuggestions() {
+        suggestionsGeneration++
+        searchSuggestions = emptyList()
+        searchSuggestionsLoading = false
+    }
+
+    // MARK: - 榜单（1.14，模块 rankings 能力消费）
+
+    /**
+     * 刷新当前模块的榜单板声明（只读清单、不发 JS 调用，启动/切源
+     * 时安全）；选中板默认第一块，内容由 loadSelectedRankings 在
+     * 榜单页出现时加载，避免冷启动白跑一次 rankingPage。
+     */
+    fun refreshRankingBoards() {
+        val engine = moduleStore.currentEngine()
+        rankingBoards = engine?.rankingBoards().orEmpty()
+        if (rankingBoards.isEmpty()) {
+            selectedRankingBoardId = ""
+            rankingItems = emptyList()
+            rankingHasMore = false
+            return
+        }
+        if (rankingBoards.none { it.id == selectedRankingBoardId }) {
+            selectedRankingBoardId = rankingBoards.first().id
+            rankingItems = emptyList()
+            rankingHasMore = false
+            rankingPage = 0
+        }
+    }
+
+    /** 榜单页出现时加载当前选中板第一页（已有内容不重复拉）。 */
+    fun loadSelectedRankings(force: Boolean = false) {
+        val boardId = selectedRankingBoardId
+        if (boardId.isEmpty() || rankingLoading) return
+        if (!force && rankingItems.isNotEmpty()) return
+        loadRankingPage(boardId, page = 1, append = false)
+    }
+
+    fun selectRankingBoard(boardId: String) {
+        if (rankingBoards.none { it.id == boardId }) return
+        selectedRankingBoardId = boardId
+        loadRankingPage(boardId, page = 1, append = false)
+    }
+
+    fun loadMoreRankings() {
+        val boardId = selectedRankingBoardId
+        if (boardId.isEmpty() || !rankingHasMore ||
+            rankingLoading || rankingLoadingMore
+        ) {
+            return
+        }
+        loadRankingPage(boardId, page = rankingPage + 1, append = true)
+    }
+
+    private fun loadRankingPage(boardId: String, page: Int, append: Boolean) {
+        val generation = ++rankingGeneration
+        if (append) rankingLoadingMore = true else rankingLoading = true
+        rankingError = ""
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val engine = moduleStore.currentEngine()
+                        ?: throw ModuleException("还没有可用的站源模块")
+                    engine.rankingPage(boardId, page)
+                }
+                if (generation != rankingGeneration ||
+                    boardId != selectedRankingBoardId
+                ) {
+                    return@launch
+                }
+                val mapped = result.items.map { item ->
+                    UiRankingItem(
+                        rank = item.rank,
+                        drama = cacheAndMap(item.drama),
+                        metric = item.metric,
+                    )
+                }
+                rankingItems = if (append) {
+                    val seen = rankingItems.map { it.drama.id }.toSet()
+                    rankingItems + mapped.filter { it.drama.id !in seen }
+                } else {
+                    mapped
+                }
+                rankingPage = result.page
+                rankingHasMore = result.hasMore
+                rankingWarning = result.warning
+                CoverLoader.prefetch(mapped.map { it.drama.coverUrl })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (generation == rankingGeneration) {
+                    rankingError = e.message ?: "榜单加载失败"
+                    if (!append) rankingItems = emptyList()
+                }
+            } finally {
+                if (generation == rankingGeneration) {
+                    rankingLoading = false
+                    rankingLoadingMore = false
+                }
+            }
+        }
     }
 
     // MARK: - 详情 / 章节
@@ -1343,6 +1565,9 @@ class AppState(context: Context) {
             )
         )
         publishHistory()
+        // 6.6：进度落盘后防抖推送给所属模块（模块未实现 pushHistory
+        // 时静默无-op，见 pushHistoryNow）
+        scheduleHistoryPush(drama.source.ifEmpty { moduleStore.currentSourceId })
         // 首页/搜索列表的「看过」标记即时跟上，不等下次刷新
         if (homeItems.any { it.id == drama.id && !it.watched }) {
             homeItems = homeItems.map {
@@ -1590,6 +1815,8 @@ class AppState(context: Context) {
         settingsStore.put("includeVip", next.includeVip)
         settingsStore.pureBlack = next.pureBlack
         settingsStore.themeColorName = next.themeColor
+        settingsStore.displayMode = next.displayMode
+        settingsStore.put("followSystemColor", next.followSystemColor)
         // 外观三件套 + 封面模糊（iOS AppearanceStore 键名/口径）
         settingsStore.put("historyTab", next.historyTab)
         settingsStore.put("launchOnFavorites", next.launchOnFavorites)
@@ -1808,6 +2035,8 @@ class AppState(context: Context) {
         includeVip = settingsStore.getBoolean("includeVip"),
         pureBlack = settingsStore.pureBlack,
         themeColor = settingsStore.themeColorName,
+        displayMode = settingsStore.displayMode,
+        followSystemColor = settingsStore.getBoolean("followSystemColor", false),
         historyTab = settingsStore.getBoolean("historyTab", true),
         launchOnFavorites = settingsStore.getBoolean(
             "launchOnFavorites", false,
@@ -1817,6 +2046,177 @@ class AppState(context: Context) {
         blurAllCovers = blurAll,
         versionText = APP_VERSION,
         )
+    }
+
+    // MARK: - 追剧（6.8/12.6）
+
+    private fun publishFollows() {
+        follows = followStore.entries
+        followUpdates = follows.filter { it.hasUpdate }
+    }
+
+    fun isFollowing(dramaId: String): Boolean = followStore.isFollowing(dramaId)
+
+    /** 关注/取关切换（详情页按钮）；关注时已知集数取当前条目集数。 */
+    fun toggleFollow(drama: UiDrama) {
+        if (followStore.isFollowing(drama.id)) {
+            followStore.unfollow(drama.id)
+            message = "已取消追剧「${drama.title}」"
+        } else {
+            val known = maxOf(
+                drama.totalEpisodes,
+                chaptersRaw[drama.id]?.size ?: 0,
+            )
+            followStore.follow(
+                FollowEntry(
+                    dramaId = drama.id,
+                    source = drama.source.ifEmpty { moduleStore.currentSourceId },
+                    sourceId = sourceIdOf(drama),
+                    title = drama.title,
+                    coverUrl = drama.coverUrl,
+                    knownEpisodes = known,
+                    latestEpisodes = known,
+                )
+            )
+            message = "已加入追剧「${drama.title}」，有新集会在更新列表里提醒"
+        }
+        publishFollows()
+    }
+
+    fun unfollow(dramaId: String) {
+        if (followStore.unfollow(dramaId)) publishFollows()
+    }
+
+    /** 打开更新条目后调用：已知集数追平最新，更新标记消失。 */
+    fun markFollowSeen(dramaId: String) {
+        if (followStore.markSeen(dramaId)) publishFollows()
+    }
+
+    /**
+     * 周期检查（同 Flutter FollowUpdater：启动 30 秒后首查、之后
+     * 每 30 分钟一轮；单条 6 小时复查间隔 + 失败退避在 FollowStore
+     * dueEntries 里判）。进程内只起一份，close() 随 scope 取消。
+     */
+    fun startFollowPeriodicCheck() {
+        if (followPeriodicStarted) return
+        followPeriodicStarted = true
+        scope.launch {
+            delay(30_000)
+            while (true) {
+                checkFollowUpdates()
+                delay(30L * 60 * 1000)
+            }
+        }
+    }
+
+    /**
+     * 立即检查一轮到期追剧（更新列表页下拉/手动刷新也走这里）：
+     * 逐条 detail 比对集数（章节数与 totalEpisodes 取大），多了
+     * 记 latestEpisodes 待用户确认；失败记 failures 退避。
+     * force=true 时无视到期判定、查全部未完结（手动刷新口径）。
+     */
+    fun checkFollowUpdates(force: Boolean = false) {
+        if (followCheckRunning) return
+        val due = if (force) {
+            followStore.entries.filter { !it.finished }
+                .take(FollowStore.DEFAULT_LIMIT)
+        } else {
+            followStore.dueEntries()
+        }
+        if (due.isEmpty()) return
+        followCheckRunning = true
+        followChecking = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    for (entry in due) {
+                        val now = System.currentTimeMillis()
+                        val drama = UiDrama(
+                            id = entry.dramaId,
+                            source = entry.source,
+                            sourceId = entry.sourceId,
+                            title = entry.title,
+                            coverUrl = entry.coverUrl,
+                            totalEpisodes = entry.knownEpisodes,
+                        )
+                        val checked = runCatching {
+                            val detail = fetchDetail(drama)
+                            Triple(
+                                maxOf(
+                                    detail.second.size,
+                                    detail.first.totalEpisodes,
+                                ),
+                                detail.first.title,
+                                detail.first.coverURL,
+                            )
+                        }.getOrNull()
+                        val latest = checked?.first
+                        if (checked != null && latest != null && latest > 0) {
+                            followStore.update(
+                                entry.copy(
+                                    latestEpisodes = maxOf(
+                                        latest, entry.latestEpisodes,
+                                    ),
+                                    title = checked.second
+                                        .ifEmpty { entry.title },
+                                    coverUrl = checked.third
+                                        .ifEmpty { entry.coverUrl },
+                                    lastCheckedAt = now,
+                                    failures = 0,
+                                )
+                            )
+                        } else {
+                            followStore.update(
+                                entry.copy(
+                                    lastCheckedAt = now,
+                                    failures = entry.failures + 1,
+                                )
+                            )
+                        }
+                    }
+                }
+                publishFollows()
+                val updated = followUpdates.size
+                if (updated > 0) {
+                    DiaryStore.add("追剧检查：$updated 部有新集")
+                }
+            } finally {
+                followCheckRunning = false
+                followChecking = false
+            }
+        }
+    }
+
+    // MARK: - 应用内迷你播放器（4.29）
+
+    /**
+     * 播放页退到应用内小窗时登记（PlayerScreen「小窗」的应用内版
+     * 入口或 MainActivity 退页时调用）；渲染与拖动吸附归
+     * MainActivity 集成钩子，状态只此一份。
+     */
+    fun showMiniPlayer(state: MiniPlayerState) {
+        miniPlayer = state
+    }
+
+    fun updateMiniPlayer(
+        positionMs: Long? = null,
+        durationMs: Long? = null,
+        playing: Boolean? = null,
+        chapterIndex: Int? = null,
+        chapterTitle: String? = null,
+    ) {
+        val current = miniPlayer ?: return
+        miniPlayer = current.copy(
+            positionMs = positionMs ?: current.positionMs,
+            durationMs = durationMs ?: current.durationMs,
+            playing = playing ?: current.playing,
+            chapterIndex = chapterIndex ?: current.chapterIndex,
+            chapterTitle = chapterTitle ?: current.chapterTitle,
+        )
+    }
+
+    fun dismissMiniPlayer() {
+        miniPlayer = null
     }
 
     // MARK: - 模块管理（安装 URL/文件、启停、设当前、删除）
@@ -1835,6 +2235,7 @@ class AppState(context: Context) {
             publishModules()
             clearHomeCaches()
             refreshHome()
+            refreshRankingBoards()
         }
     }
 
@@ -2111,8 +2512,12 @@ class AppState(context: Context) {
             message = "下载文件不存在，可能已被清理"
             return null
         }
+        // 分片形态（.ts/目录）走本地 HLS 服务（5.11，Range 可拖）；
+        // mp4 等单文件返回 null，仍 file:// 直播
+        val playUrl = com.lvguo.video.playback.LocalHlsServer
+            .urlFor(item.localPath) ?: "file://${item.localPath}"
         val variant = UiVariant(
-            id = "local", label = "本地", url = "file://${item.localPath}",
+            id = "local", label = "本地", url = playUrl,
             isDefault = true,
         )
         return PlayRequest(
@@ -2221,24 +2626,41 @@ class AppState(context: Context) {
                     } ?: ""
                     AccountProfile(
                         loggedIn = ModuleJson.bool(data.opt("loggedIn")),
-                        name = ModuleJson.str(data.opt("name")),
-                        avatarUrl = avatar,
+                        name = ModuleJson.str(data.opt("name"))
+                            .ifEmpty { ModuleJson.str(data.opt("nickname")) }
+                            .ifEmpty { ModuleJson.str(data.opt("nickName")) },
+                        // 头像只认 http(s) 直链（同 iOS accountProfile）
+                        avatarUrl = avatar.takeIf {
+                            it.startsWith("http://") || it.startsWith("https://")
+                        } ?: "",
+                        historyCount = if (data.has("historyCount")) {
+                            ModuleJson.int(data.opt("historyCount"))
+                        } else {
+                            -1
+                        },
+                        statusText = ModuleJson.str(data.opt("statusText"))
+                            .ifEmpty { ModuleJson.str(data.opt("message")) },
                     )
                 }.getOrNull()
             }
             if (profile != null) {
                 accountProfiles[moduleId] = profile
+                accountProfileStates = accountProfiles.toMap()
                 publishModules()
             }
         }
     }
 
-    /** 同步历史：historySyncEntry 命令优先，否则 accountEntry("history")。 */
+    /**
+     * 同步历史（6.6 双向）：historySyncEntry 命令优先，否则
+     * accountEntry("history") 拉取合并；合并后把本地全量经
+     * pushHistory 回推（对齐 iOS 2.2.22），推送失败不影响拉取结果。
+     */
     fun syncHistory(module: UiModuleItem) {
         message = "正在同步「${module.name}」历史…"
         scope.launch {
             try {
-                val count = withContext(Dispatchers.IO) {
+                val (count, pushed) = withContext(Dispatchers.IO) {
                     val engine = moduleStore.engineFor(module.id)
                         ?: throw ModuleException("模块不可用")
                     val manifest = engine.manifest
@@ -2249,20 +2671,103 @@ class AppState(context: Context) {
                             engine.accountEntry("history")
                         else -> throw ModuleException("该模块未声明历史同步")
                     }
-                    mergeSyncedHistory(unwrapAccountEnvelope(raw), module.id)
+                    val merged = mergeSyncedHistory(
+                        unwrapAccountEnvelope(raw), module.id,
+                    )
+                    merged to pushHistoryBlocking(module.id)
                 }
                 publishHistory()
-                message = if (count > 0) {
-                    "已同步 $count 条观看历史"
+                val pushText = if (pushed != null) "，已回推 $pushed 条" else ""
+                moduleSyncStatus = moduleSyncStatus + (module.id to
+                    "已同步 $count 条$pushText")
+                message = if (count > 0 || pushed != null) {
+                    "已同步 $count 条观看历史$pushText"
                 } else {
                     "没有可同步的观看历史（可能未登录）"
                 }
+                refreshAccountStatus(module.id)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                moduleSyncStatus = moduleSyncStatus + (module.id to
+                    "同步失败：${e.message ?: "未知错误"}")
                 message = "同步历史失败：${e.message ?: "未知错误"}"
             }
         }
+    }
+
+    /**
+     * 进度回写后的防抖推送（6.6）：同一模块 5 秒内连写只推一轮；
+     * 模块未声明历史能力/未实现 pushHistory 时 pushHistoryBlocking
+     * 返回 null 静默结束，不打扰播放。
+     */
+    private fun scheduleHistoryPush(moduleId: String) {
+        if (moduleId.isEmpty()) return
+        historyPushJobs[moduleId]?.cancel()
+        historyPushJobs[moduleId] = scope.launch {
+            delay(5_000)
+            val pushed = withContext(Dispatchers.IO) {
+                pushHistoryBlocking(moduleId)
+            }
+            if (pushed != null) {
+                moduleSyncStatus = moduleSyncStatus +
+                    (moduleId to "已推送 $pushed 条观看历史")
+            }
+        }
+    }
+
+    /** 立即推送某模块的本地历史全量（资源页手动入口用）。 */
+    fun pushHistoryNow(module: UiModuleItem) {
+        scope.launch {
+            val pushed = withContext(Dispatchers.IO) {
+                pushHistoryBlocking(module.id)
+            }
+            moduleSyncStatus = moduleSyncStatus + (module.id to
+                if (pushed != null) {
+                    "已推送 $pushed 条观看历史"
+                } else {
+                    "该模块未实现历史推送"
+                })
+            message = moduleSyncStatus[module.id]
+        }
+    }
+
+    /**
+     * 后台线程调用：本地该模块历史全量 → accountEntry pushHistory。
+     * 条目形状与 mergeSyncedHistory 的宽容读取互为镜像（sourceId/
+     * title/coverURL/totalEpisodes/episodeIndex/episodeLabel/
+     * positionSeconds/durationSeconds/updatedAt/favorite），模块
+     * 按同一形状回读即可。未实现返回 null。
+     */
+    private fun pushHistoryBlocking(moduleId: String): Int? {
+        val engine = moduleStore.engineFor(moduleId) ?: return null
+        val manifest = engine.manifest
+        if (!manifest.hasHistorySyncEntry &&
+            !manifest.capabilities.contains("history") &&
+            !manifest.capabilities.contains("account")
+        ) {
+            return null
+        }
+        val items = JSONArray()
+        for (entry in historyStore.entries) {
+            if (entry.source != moduleId) continue
+            items.put(
+                JSONObject()
+                    .put("id", entry.dramaId)
+                    .put("sourceId", entry.resolvedSourceId)
+                    .put("title", entry.title)
+                    .put("coverURL", entry.coverURL)
+                    .put("totalEpisodes", entry.totalEpisodes)
+                    .put("episodeIndex", entry.episodeIndex)
+                    .put("episodeLabel", entry.episodeLabel)
+                    .put("positionSeconds", entry.position)
+                    .put("durationSeconds", entry.duration)
+                    .put("updatedAt", entry.updatedAt)
+                    .put("favorite", entry.favorite)
+            )
+        }
+        if (items.length() == 0) return null
+        return engine.pushHistory(items)
     }
 
     /** {ok, data, error} 信封解包（同 iOS unwrapAccountEnvelope）。 */
@@ -3303,6 +3808,15 @@ class AppState(context: Context) {
         feedVariants = emptyMap()
         feedErrors = emptyMap()
         feedLoadingIds = emptySet()
+        clearSearchSuggestions()
+        rankingGeneration++
+        rankingBoards = emptyList()
+        selectedRankingBoardId = ""
+        rankingItems = emptyList()
+        rankingHasMore = false
+        rankingWarning = ""
+        rankingError = ""
+        rankingPage = 0
         variantCache.clear()
         chaptersRaw.clear()
     }

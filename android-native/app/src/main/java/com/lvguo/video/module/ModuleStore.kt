@@ -39,6 +39,13 @@ class ModuleStore(context: Context) {
     @Volatile var currentSourceId: String = ""
         private set
 
+    /**
+     * 日记钩子（8.12）：AppState 注入 DiaryStore.add；模块层不直接
+     * 依赖 data 层。安装时声明了未知能力经此留痕（对齐 iOS parse
+     * 后记日记），不拦安装。
+     */
+    @Volatile var diaryNote: ((String) -> Unit)? = null
+
     private var disabledIds: Set<String> = emptySet()
     private val engines = HashMap<String, ModuleEngine>()
     private val engineErrors = HashMap<String, String>()
@@ -159,6 +166,13 @@ class ModuleStore(context: Context) {
         File(directory, "main.js").writeBytes(codeData)
         closeEngine(manifest.id) // 覆盖安装后旧引擎作废，下次取用重建
         reload()
+        val unknown = manifest.unknownCapabilities
+        if (unknown.isNotEmpty()) {
+            diaryNote?.invoke(
+                "模块 ${manifest.id} 声明了宿主未知的能力 " +
+                    "[${unknown.joinToString(", ")}]，已忽略（不影响安装与使用）"
+            )
+        }
         return manifest
     }
 
@@ -210,8 +224,10 @@ class ModuleStore(context: Context) {
 
     /**
      * 任意已安装可用模块的调用入口（历史续播按条目自带模块 id 取，
-     * 不要求它就是当前模块）。同模块共用一个引擎实例、调用串行；
-     * iOS 为 4 实例池，Android 首版单实例（host.exclusive 因此天然成立）。
+     * 不要求它就是当前模块）。同模块共用一个 ModuleEngine 门面，
+     * 门面内部是至多 4 个 Rhino 实例的运行时池（8.5，对齐 iOS
+     * ModuleRuntimePool / Go moduleInstanceLimit），host.exclusive
+     * 靠共享可重入锁跨实例串行。
      */
     @Synchronized
     fun engineFor(id: String): ModuleEngine? {

@@ -282,6 +282,8 @@ data class StorageBreakdown(
     val freeBytes: Long = -1,
     val downloadFileCount: Int = 0,
     val downloadDirPath: String = "",
+    /** 下载目录档位文案（5.12：内部/应用可见/自定义）。 */
+    val downloadDirMode: String = "",
 ) {
     val usedBytes: Long
         get() = downloadsBytes + modulesBytes + cacheBytes + otherBytes
@@ -323,6 +325,8 @@ object StorageKit {
             freeBytes = free,
             downloadFileCount = count,
             downloadDirPath = downloadDir.absolutePath,
+            downloadDirMode =
+                DownloadDirSettings.mode(appContext).label,
         )
     }
 

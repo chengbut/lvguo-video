@@ -20,8 +20,24 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalContext
+import com.lvguo.video.data.CrashReporter
+import com.lvguo.video.data.DownloadDirSettings
+import com.lvguo.video.data.UpdateChecker
+import com.lvguo.video.playback.KernelMemory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
@@ -73,14 +89,35 @@ fun LoginWebViewScreen(
     }
 }
 
-/** 诊断页：版本/模块/存储占用，缓存清理真执行。 */
+/**
+ * 诊断页（10.5，对齐 iOS DiagnosticsView）：上半是数据层
+ * 统计文本（版本/模块状态/下载任务/存储/日记），下半
+ * 结构化区：内核记忆查看与清除、下载任务摘要、上次
+ * 崩溃取证（10.6）、检查更新（9.10）、备份入口。
+ * onBackup 由宿主接 AppState.exportBackup，未接时
+ * 不摆按钮（不摆假入口）。
+ */
 @Composable
 fun DiagnosticsScreen(
     text: String,
     onBack: () -> Unit = {},
     onRefresh: () -> Unit = {},
     onClearCache: () -> Unit = {},
+    onBackup: (() -> Unit)? = null,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var kernelTick by remember { mutableStateOf(0) }
+    var crashText by remember { mutableStateOf("") }
+    var updateStatus by remember { mutableStateOf("") }
+    var checking by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        KernelMemory.init(context)
+        kernelTick++
+        crashText = withContext(Dispatchers.IO) {
+            CrashReporter.pendingText(context)
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         Row(
             Modifier.fillMaxWidth().padding(8.dp),
@@ -90,21 +127,141 @@ fun DiagnosticsScreen(
             Spacer(Modifier.width(10.dp))
             Text("诊断", fontSize = 19.sp, fontWeight = FontWeight.Bold)
         }
-        GlassCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            Text(
-                text.ifEmpty { "正在统计…" },
-                fontSize = 13.sp,
-                lineHeight = 20.sp,
-                modifier = Modifier.padding(16.dp),
-            )
-        }
-        Spacer(Modifier.height(16.dp))
-        Row(
-            Modifier.padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        Column(
+            Modifier.fillMaxSize()
+                .verticalScroll(rememberScrollState()),
         ) {
-            OutlinedButton(onClick = onRefresh) { Text("重新统计") }
-            Button(onClick = onClearCache) { Text("清理缓存") }
+            GlassCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                Text(
+                    text.ifEmpty { "正在统计…" },
+                    fontSize = 13.sp,
+                    lineHeight = 20.sp,
+                    modifier = Modifier.padding(16.dp),
+                )
+            }
+            Spacer(Modifier.height(16.dp))
+            GlassCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                Column(Modifier.padding(16.dp)) {
+                    Text(
+                        "播放内核记忆",
+                        fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                    )
+                    val count = remember(kernelTick) {
+                        KernelMemory.entryCount()
+                    }
+                    Text(
+                        if (count > 0) {
+                            "已记住 $count 个来源上次播成功的内核，" +
+                                "自动档按此选核"
+                        } else {
+                            "暂无记忆，自动档按默认规则选核"
+                        },
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (count > 0) {
+                        TextButton(onClick = {
+                            KernelMemory.clear()
+                            kernelTick++
+                        }) { Text("清除内核记忆") }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "下载任务",
+                        fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                    )
+                    Text(
+                        DownloadDirSettings.store?.taskSummary()
+                            ?: "下载引擎尚未就绪",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "版本与更新",
+                        fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                    )
+                    Text(
+                        "当前版本 " +
+                            UpdateChecker.currentVersion(context)
+                                .ifEmpty { "未知" } +
+                            if (updateStatus.isNotEmpty()) {
+                                " · $updateStatus"
+                            } else {
+                                ""
+                            },
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    TextButton(
+                        onClick = {
+                            if (checking) return@TextButton
+                            checking = true
+                            updateStatus = "正在检查…"
+                            scope.launch {
+                                val result = withContext(
+                                    Dispatchers.IO,
+                                ) {
+                                    UpdateChecker.check(
+                                        context, manual = true,
+                                    )
+                                }
+                                checking = false
+                                updateStatus = when (result) {
+                                    is UpdateChecker.Result.Available ->
+                                        "发现新版本 " +
+                                            result.update.version +
+                                            "，到「我的」检查更新" +
+                                            "可打开发布页"
+                                    UpdateChecker.Result.UpToDate ->
+                                        "已是最新版本"
+                                    is UpdateChecker.Result.Failed ->
+                                        result.message
+                                }
+                            }
+                        },
+                        enabled = !checking,
+                    ) { Text("检查更新") }
+                }
+            }
+            if (crashText.isNotEmpty()) {
+                Spacer(Modifier.height(16.dp))
+                GlassCard(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                ) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text(
+                            "上次崩溃",
+                            fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                        )
+                        Text(
+                            crashText,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                        TextButton(onClick = {
+                            CrashReporter.clear(context)
+                            crashText = ""
+                        }) { Text("清除崩溃记录") }
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            Row(
+                Modifier.padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(onClick = onRefresh) { Text("重新统计") }
+                Button(onClick = onClearCache) { Text("清理缓存") }
+                if (onBackup != null) {
+                    OutlinedButton(onClick = onBackup) {
+                        Text("导出备份")
+                    }
+                }
+            }
+            Spacer(Modifier.height(32.dp))
         }
     }
 }

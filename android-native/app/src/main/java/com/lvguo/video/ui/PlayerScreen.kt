@@ -11,7 +11,9 @@ import android.graphics.Bitmap
 import android.graphics.drawable.Icon
 import android.os.Handler
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.PixelCopy
+import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -27,7 +29,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.core.content.ContextCompat
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import com.lvguo.video.BuildConfig
 import com.lvguo.video.R
+import com.lvguo.video.data.MiniPlayerState
 import com.lvguo.video.data.DiaryStore
 import com.lvguo.video.playback.KernelMemory
 import com.lvguo.video.playback.KernelPlayerFactory
@@ -51,6 +55,7 @@ import android.net.TrafficStats
 import android.os.Build
 import android.util.Rational
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -91,6 +96,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -213,6 +223,8 @@ fun PlayerScreen(
     // 与下一集变体窥探（影子预开用；只取址不切集，父级保证无副作用）
     kernelPreference: String = "auto",
     onPeekVariants: suspend (chapterIndex: Int) -> List<UiVariant> = { emptyList() },
+    // Batch 8：应用内迷你播放器登记（4.29；MainActivity 渲染小窗）
+    onMiniPlayer: (MiniPlayerState) -> Unit = {},
 ) {
     val context = LocalContext.current
     var chapterIndex by remember(request.drama.id) { mutableIntStateOf(request.chapterIndex) }
@@ -234,6 +246,19 @@ fun PlayerScreen(
     var trackTick by remember { mutableIntStateOf(0) }
     var showTracks by remember { mutableStateOf(false) }
     var showEq by remember { mutableStateOf(false) }
+    // Batch 8：投屏面板 / 音频模式 / 字幕延迟 / TV 数字键选集
+    var showCast by remember { mutableStateOf(false) }
+    var audioModeOverride by remember(request.drama.id) {
+        mutableStateOf<Boolean?>(null)
+    }
+    var hasVideoTrack by remember { mutableStateOf(true) }
+    var subtitleDelayMs by remember(request.drama.id) { mutableLongStateOf(0L) }
+    var cueEvents by remember(request.drama.id) {
+        mutableStateOf<List<Pair<Long, List<String>>>>(emptyList())
+    }
+    var tvNumberBuffer by remember { mutableStateOf("") }
+    val isTv = LocalIsTv.current
+    val tvFocusRequester = remember { FocusRequester() }
     var gestureText by remember { mutableStateOf("") }
     var clockText by remember { mutableStateOf("") }
     var netSpeedText by remember { mutableStateOf("") }
@@ -542,6 +567,23 @@ fun PlayerScreen(
                 tracks: androidx.media3.common.Tracks,
             ) {
                 trackTick++
+                // 音频模式判定（4.28）：有音轨无视频轨 = 纯音频源
+                hasVideoTrack = tracks.groups.any {
+                    it.type == C.TRACK_TYPE_VIDEO && it.length > 0
+                }
+            }
+            override fun onCues(
+                cueGroup: androidx.media3.common.text.CueGroup,
+            ) {
+                // 字幕延迟（4.5）：cue 到达时按当前延迟排队，叠加层
+                // 到点再显示；延迟为 0 时走 PlayerView 内置字幕视图，
+                // 这里只记队列不渲染。负延迟做不到（cue 未到无从
+                // 提前显示，Media3 只输出当前 cue），故 UI 只给正延迟。
+                val texts = cueGroup.cues.mapNotNull {
+                    it.text?.toString()?.takeIf { text -> text.isNotBlank() }
+                }
+                val showAt = player.currentPosition + subtitleDelayMs
+                cueEvents = (cueEvents + (showAt to texts)).takeLast(60)
             }
             override fun onPlayerError(error: PlaybackException) {
                 buffering = false
@@ -728,6 +770,7 @@ fun PlayerScreen(
         if (!canAdopt) releaseShadow()
         resetRecoveryBudget()
         failureText = ""; errorText = ""
+        cueEvents = emptyList()
         overrideVariant = null; overrideChapter = -1
         variantIndex = 0
         pendingStartMs = startMs
@@ -1265,7 +1308,7 @@ fun PlayerScreen(
             if (++ticks % 20 == 0 && positionMs > 0 && recordHistory) {
                 onProgress(chapterIndex, positionMs, durationMs)
             }
-            delay(if (abAMs != null && abBMs != null) 100L else 500L)
+            delay(if (abAMs != null && abBMs != null || subtitleDelayMs > 0) 100L else 500L)
         }
     }
     LaunchedEffect(player, speed) { player.setPlaybackParameters(PlaybackParameters(speed)) }
@@ -1324,7 +1367,34 @@ fun PlayerScreen(
         }
     }
 
+    // TV 数字键选集（11.6）：连按数字攒集号，1.2 秒无新键即跳集
+    LaunchedEffect(tvNumberBuffer) {
+        if (tvNumberBuffer.isEmpty()) return@LaunchedEffect
+        delay(1_200)
+        val target = tvNumberBuffer.toIntOrNull()?.minus(1)
+        tvNumberBuffer = ""
+        if (target != null && target in request.chapters.indices) {
+            switchChapter(target)
+        } else if (target != null) {
+            gestureText = "没有这一集"
+        }
+    }
+    LaunchedEffect(isTv) {
+        if (isTv) runCatching { tvFocusRequester.requestFocus() }
+    }
+
     val chapter = request.chapters.getOrNull(chapterIndex)
+    // 音频模式（4.28）：手动覆盖优先；自动 = 章节标 audio / 音频
+    // 扩展名 / 无视频轨（首帧前 hasVideoTrack 默认 true 防误判闪烁，
+    // 轨道到达后 onTracksChanged 纠正）
+    val audioOnly = audioModeOverride ?: run {
+        val mediaType = chapter?.mediaType?.lowercase().orEmpty()
+        val url = variant?.url?.substringBefore("?")?.lowercase().orEmpty()
+        mediaType.contains("audio") ||
+            listOf(".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg")
+                .any { url.endsWith(it) } ||
+            (!hasVideoTrack && firstFrameSeen)
+    }
     val aspect = ASPECT_OPTIONS[aspectIndex]
     val containerRatio = when (VIDEO_FIT_KEYS[aspectIndex]) {
         "auto", "original" -> if (videoAspect > 0f) videoAspect else 16f / 9f
@@ -1344,13 +1414,146 @@ fun PlayerScreen(
                 update = {
                     it.setResizeMode(aspect.resizeMode)
                     if (it.player !== player) it.player = player
+                    // 字幕延迟>0 时藏内置字幕视图，改走延迟叠加层（4.5）
+                    it.subtitleView?.visibility =
+                        if (subtitleDelayMs > 0) View.GONE else View.VISIBLE
                 },
                 modifier = Modifier.fillMaxSize(),
             )
         }
         return
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .then(
+                if (isTv) {
+                    Modifier.focusRequester(tvFocusRequester).focusable()
+                        .onPreviewKeyEvent { event ->
+                            // TV 遥控键位（11.6）：播放页整页吃键，方向键
+                            // 不再做焦点移动（选集走数字键/菜单，控件
+                            // 走媒体键），同 Flutter 电视播放页口径
+                            if (event.type != KeyEventType.KeyDown) {
+                                return@onPreviewKeyEvent false
+                            }
+                            val audioManager = context.getSystemService(
+                                Context.AUDIO_SERVICE,
+                            ) as? AudioManager
+                            fun adjustVolume(direction: Int): Boolean {
+                                audioManager?.adjustStreamVolume(
+                                    AudioManager.STREAM_MUSIC, direction, 0,
+                                )
+                                val max = audioManager?.getStreamMaxVolume(
+                                    AudioManager.STREAM_MUSIC,
+                                ) ?: 0
+                                val current = audioManager?.getStreamVolume(
+                                    AudioManager.STREAM_MUSIC,
+                                ) ?: 0
+                                if (max > 0) {
+                                    gestureText = "音量 ${current * 100 / max}%"
+                                }
+                                return true
+                            }
+                            when (event.nativeKeyEvent.keyCode) {
+                                KeyEvent.KEYCODE_DPAD_LEFT,
+                                KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                                    player.seekTo(
+                                        (player.currentPosition - 10_000)
+                                            .coerceAtLeast(0)
+                                    )
+                                    gestureText = "« 10秒"
+                                    true
+                                }
+                                KeyEvent.KEYCODE_DPAD_RIGHT,
+                                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                                    player.seekTo(player.currentPosition + 10_000)
+                                    gestureText = "10秒 »"
+                                    true
+                                }
+                                KeyEvent.KEYCODE_DPAD_UP,
+                                KeyEvent.KEYCODE_VOLUME_UP ->
+                                    adjustVolume(AudioManager.ADJUST_RAISE)
+                                KeyEvent.KEYCODE_DPAD_DOWN,
+                                KeyEvent.KEYCODE_VOLUME_DOWN ->
+                                    adjustVolume(AudioManager.ADJUST_LOWER)
+                                KeyEvent.KEYCODE_DPAD_CENTER,
+                                KeyEvent.KEYCODE_ENTER,
+                                KeyEvent.KEYCODE_SPACE,
+                                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                                    if (player.isPlaying) player.pause()
+                                    else player.play()
+                                    true
+                                }
+                                KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                                    player.play(); true
+                                }
+                                KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                                    player.pause(); true
+                                }
+                                KeyEvent.KEYCODE_MEDIA_NEXT,
+                                KeyEvent.KEYCODE_PAGE_DOWN,
+                                KeyEvent.KEYCODE_CHANNEL_UP -> {
+                                    if (chapterIndex <
+                                        request.chapters.lastIndex
+                                    ) {
+                                        switchChapter(chapterIndex + 1)
+                                    } else {
+                                        gestureText = "已经是最后一集"
+                                    }
+                                    true
+                                }
+                                KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                                KeyEvent.KEYCODE_PAGE_UP,
+                                KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                                    if (chapterIndex > 0) {
+                                        switchChapter(chapterIndex - 1)
+                                    } else {
+                                        gestureText = "已经是第一集"
+                                    }
+                                    true
+                                }
+                                KeyEvent.KEYCODE_MENU -> {
+                                    // 菜单键开/关字幕音轨面板（含字幕延迟）
+                                    showTracks = !showTracks
+                                    true
+                                }
+                                KeyEvent.KEYCODE_BACK -> {
+                                    when {
+                                        showCast -> showCast = false
+                                        showTracks -> showTracks = false
+                                        showEq -> showEq = false
+                                        locked -> locked = false
+                                        else -> {
+                                            PlaybackHolder.release(context)
+                                            onBack()
+                                        }
+                                    }
+                                    true
+                                }
+                                in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> {
+                                    val digit = event.nativeKeyEvent.keyCode -
+                                        KeyEvent.KEYCODE_0
+                                    tvNumberBuffer =
+                                        (tvNumberBuffer + digit).takeLast(4)
+                                    gestureText = "第 $tvNumberBuffer 集"
+                                    true
+                                }
+                                in KeyEvent.KEYCODE_NUMPAD_0..
+                                    KeyEvent.KEYCODE_NUMPAD_9 -> {
+                                    val digit = event.nativeKeyEvent.keyCode -
+                                        KeyEvent.KEYCODE_NUMPAD_0
+                                    tvNumberBuffer =
+                                        (tvNumberBuffer + digit).takeLast(4)
+                                    gestureText = "第 $tvNumberBuffer 集"
+                                    true
+                                }
+                                else -> false
+                            }
+                        }
+                } else {
+                    Modifier
+                }
+            )
+    ) {
         if (!locked) {
             Row(
                 Modifier.fillMaxWidth().padding(8.dp),
@@ -1409,6 +1612,9 @@ fun PlayerScreen(
                 update = {
                     it.setResizeMode(aspect.resizeMode)
                     if (it.player !== player) it.player = player
+                    // 字幕延迟>0 时藏内置字幕视图，改走延迟叠加层（4.5）
+                    it.subtitleView?.visibility =
+                        if (subtitleDelayMs > 0) View.GONE else View.VISIBLE
                 },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -1419,6 +1625,63 @@ fun PlayerScreen(
                     prefs = danmakuPrefs,
                     positionMsProvider = { player.currentPosition },
                 )
+            }
+            // 音频模式封面层（4.28）：纯音频源没有画面，封面+标题
+            // 居中呈现（控件仍在下方玻璃条，进度/倍速照常）
+            if (audioOnly) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.align(Alignment.Center).padding(16.dp),
+                ) {
+                    if (request.drama.coverUrl.isNotBlank()) {
+                        CoverImage(
+                            request.drama.coverUrl, request.drama.title,
+                            Modifier.size(150.dp)
+                                .clip(RoundedCornerShape(16.dp)),
+                        )
+                        Spacer(Modifier.height(12.dp))
+                    }
+                    Text(
+                        request.drama.title, color = Color.White,
+                        fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    if (chapter != null) {
+                        Text(
+                            chapter.title, color = Color.White.copy(alpha = 0.75f),
+                            fontSize = 13.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        if (playing) "音频播放中" else "已暂停",
+                        color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp,
+                    )
+                }
+            }
+            // 字幕延迟叠加层（4.5）：延迟>0 时按排队时刻显示当前 cue
+            if (subtitleDelayMs > 0) {
+                val currentCues = cueEvents
+                    .lastOrNull { it.first <= positionMs }?.second.orEmpty()
+                if (currentCues.isNotEmpty()) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                            .padding(bottom = 18.dp, start = 24.dp, end = 24.dp)
+                            .background(
+                                Color.Black.copy(alpha = 0.55f),
+                                RoundedCornerShape(8.dp),
+                            )
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        currentCues.forEach { text ->
+                            Text(
+                                text, color = Color.White, fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
             }
             // 手势层（对齐 iOS 仲裁）：双击外侧 1/4 快进退/中间播停，
             // 长按倍速（开关+区域），竖滑：竖屏多集恒切集、横屏中间带切集、
@@ -1779,6 +2042,12 @@ fun PlayerScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(failureText, color = Color.White, fontSize = 13.sp)
+                    Spacer(Modifier.height(6.dp))
+                    // 版本号透出失败页（10.7，同 iOS AppVersion 全场景）
+                    Text(
+                        "绿果视频 ${BuildConfig.VERSION_NAME}",
+                        color = Color.White.copy(alpha = 0.55f), fontSize = 11.sp,
+                    )
                     Spacer(Modifier.height(12.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = {
@@ -2154,6 +2423,43 @@ fun PlayerScreen(
                 Text("字幕/音轨")
             }
             OutlinedButton(onClick = { showEq = !showEq }) { Text("均衡器") }
+            OutlinedButton(
+                onClick = { showCast = !showCast },
+                enabled = variant != null,
+            ) { Text("投屏") }
+            OutlinedButton(onClick = {
+                audioModeOverride = !audioOnly
+            }) { Text(if (audioOnly) "视频模式" else "音频模式") }
+            OutlinedButton(onClick = {
+                // 应用内迷你窗（4.29）：不释放播放器，登记状态后退页，
+                // MainActivity 在其他页渲染小窗（PiP 是系统小窗，另一个）
+                onMiniPlayer(
+                    MiniPlayerState(
+                        drama = request.drama,
+                        chapterIndex = chapterIndex,
+                        chapterTitle = chapter?.title ?: "",
+                        positionMs = player.currentPosition.coerceAtLeast(0),
+                        durationMs = durationMs,
+                        playing = playing,
+                    )
+                )
+                onBack()
+            }) { Text("迷你窗") }
+        }
+        // 投屏面板（4.27 DLNA；带头流经回环代理局域网地址转发）
+        if (showCast && variant != null) {
+            CastSheet(
+                variantUrl = variant.url,
+                headers = variant.headers,
+                title = request.drama.title,
+                sourceId = request.drama.source.ifEmpty { null },
+                startPositionMs = player.currentPosition.coerceAtLeast(0),
+                onDismiss = { showCast = false },
+                onCastingStarted = { deviceName ->
+                    player.pause()
+                    noticeText = "已投到「$deviceName」，本机暂停"
+                },
+            )
         }
         Text(
             "定时停止", fontWeight = FontWeight.Bold,
@@ -2279,6 +2585,34 @@ fun PlayerScreen(
                             }
                         }
                     }
+                    // 字幕延迟（4.5）：0~5 秒正延迟（cue 排队到点显示；
+                    // 负延迟 Media3 拿不到未来 cue，做不到不假装）
+                    Spacer(Modifier.height(10.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "字幕延迟", fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            if (subtitleDelayMs == 0L) {
+                                "无"
+                            } else {
+                                "+${"%.1f".format(subtitleDelayMs / 1000.0)} 秒"
+                            },
+                            fontSize = 13.sp,
+                        )
+                        if (subtitleDelayMs > 0) {
+                            TextButton(onClick = { subtitleDelayMs = 0L }) {
+                                Text("重置")
+                            }
+                        }
+                    }
+                    Slider(
+                        value = subtitleDelayMs.toFloat(),
+                        onValueChange = { subtitleDelayMs = it.toLong() },
+                        valueRange = 0f..5_000f,
+                        steps = 49,
+                    )
                     // trackTick 参与重组，轨道变化后刷新选中态
                     if (trackTick < 0) Text("")
                 }

@@ -562,3 +562,86 @@ data class DanmakuPage(
     val nextMs: Long = 0,
     val total: Long = 0,
 )
+
+/**
+ * 榜单板（1.14，对齐 Go ModuleRanking + Flutter RankingBoard）：
+ * 清单 rankings 数组声明板，source 由宿主补模块 id（清单里没有）。
+ */
+data class RankingBoard(
+    val id: String = "",
+    val source: String = "",
+    val name: String = "",
+    val description: String = "",
+) {
+    companion object {
+        /** 清单 rankings 数组 → 板列表（无 id 的丢弃，上限 64 防塞满）。 */
+        fun parseManifest(value: Any?, source: String): List<RankingBoard> {
+            val array = value as? JSONArray ?: return emptyList()
+            val out = ArrayList<RankingBoard>()
+            for (i in 0 until minOf(array.length(), 64)) {
+                val dict = array.optJSONObject(i) ?: continue
+                val id = ModuleJson.str(dict.opt("id"))
+                if (id.isEmpty()) continue
+                out.add(
+                    RankingBoard(
+                        id = id,
+                        source = source,
+                        name = ModuleJson.str(dict.opt("name")).ifEmpty { id },
+                        description = ModuleJson.str(dict.opt("description")),
+                    )
+                )
+            }
+            return out
+        }
+    }
+}
+
+/** 榜单一行：名次 + 剧目 + 可选指标文案（热度/播放量等，模块原样给）。 */
+data class RankingItem(
+    val rank: Int,
+    val drama: DramaItem,
+    val metric: String = "",
+)
+
+/**
+ * rankingPage(boardId, page) 的一页（对齐 Go RankingPage /
+ * Flutter RankingPage；stale/updatedText 是 Go 缓存层字段，
+ * 模块直返时一般缺席，宽容读取）。
+ */
+data class RankingPage(
+    val items: List<RankingItem> = emptyList(),
+    val page: Int = 1,
+    val hasMore: Boolean = false,
+    val warning: String = "",
+    val updatedText: String = "",
+    val stale: Boolean = false,
+) {
+    companion object {
+        fun parse(value: Any?, fallbackSource: String, page: Int): RankingPage {
+            val dict = value as? JSONObject ?: return RankingPage(page = page)
+            val array = dict.optJSONArray("items") ?: JSONArray()
+            val items = ArrayList<RankingItem>()
+            for (i in 0 until minOf(array.length(), 1000)) {
+                val entry = array.optJSONObject(i) ?: continue
+                val dramaDict = entry.optJSONObject("drama") ?: continue
+                val rank = ModuleJson.int(entry.opt("rank"))
+                items.add(
+                    RankingItem(
+                        rank = if (rank > 0) rank else i + 1,
+                        drama = DramaItem.parse(dramaDict, fallbackSource),
+                        metric = ModuleJson.str(entry.opt("metric")),
+                    )
+                )
+            }
+            val parsedPage = ModuleJson.int(dict.opt("page"))
+            return RankingPage(
+                items = items,
+                page = if (parsedPage > 0) parsedPage else page,
+                hasMore = ModuleJson.bool(dict.opt("hasMore")),
+                warning = ModuleJson.str(dict.opt("warning")),
+                updatedText = ModuleJson.str(dict.opt("updatedText")),
+                stale = ModuleJson.bool(dict.opt("stale")),
+            )
+        }
+    }
+}

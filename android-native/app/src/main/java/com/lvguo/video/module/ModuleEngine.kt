@@ -31,6 +31,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import java.util.zip.GZIPOutputStream
 import java.util.zip.Inflater
 import javax.crypto.Cipher
@@ -50,10 +52,17 @@ import javax.crypto.spec.SecretKeySpec
  * 注意：Rhino 的 ES6 支持不完整（let/const/箭头函数/模板串可用，可选链 ?. 等
  * 新语法可能解析失败），模块代码须按 ES5/ES6 子集写，这点与 iOS JSC 有差距。
  *
- * 线程模型：每个引擎一条专用单线程执行器，JS 执行与桥里的阻塞网络请求都
- * 在该线程串行（同 goja 同步语义）；公开 API 全部同步阻塞，调用方须在后台
- * 线程调用（不要在主线程）。单次调用 60 秒超时（对齐 Go moduleCallTimeout）：
- * 靠 Rhino 指令计数观察器在 JS 层中断；卡在网络请求里的调用由请求自身超时收口。
+ * 线程模型（8.5 运行时池，对齐 iOS ModuleRuntimePool / Go
+ * moduleInstanceLimit=4）：同模块至多 4 个 Rhino 实例并行，每实例一条
+ * 专用单线程执行器、自己的 scope（模块顶层状态互不串扰，同 iOS 每
+ * 实例一份 JSContext）；provider 级状态（host 缓存/票据/日志/
+ * exclusive 锁/状态文件）由一份共享 HostBridge 持有（同 iOS
+ * ModuleSharedState）。公开 API 全部同步阻塞，调用方须在后台线程调用
+ * （不要在主线程）；借不到实例时排队等待至多 60 秒。单次调用 60 秒
+ * 超时（对齐 Go moduleCallTimeout）：靠 Rhino 指令计数观察器在 JS 层
+ * 中断（deadline 按线程隔离，见 DeadlineContextFactory）；超时实例
+ * 报废不回池、腾名额新建顶上（同 iOS），卡在网络请求里的线程靠请求
+ * 自身超时收口后自毁。
  */
 class ModuleEngine(
     val manifest: ModuleManifest,
@@ -61,13 +70,23 @@ class ModuleEngine(
     /** host.loadState/saveState 落盘目录（filesDir/module-state）。 */
     private val stateDirectory: File,
 ) {
+    /** provider 级共享状态：缓存/票据/日志/exclusive 锁（同 iOS ModuleSharedState）。 */
     private val bridge = HostBridge(manifest, stateDirectory)
-    private val executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "lvguo-module-${manifest.id}").apply { isDaemon = true }
+
+    /** 一个 Rhino 实例：自己的执行器线程 + scope，JS 执行只在该线程串行。 */
+    private inner class Instance {
+        val executor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "lvguo-module-${manifest.id}").apply { isDaemon = true }
+        }
+        @Volatile var loadError: String? = null
+        var scope: ScriptableObject? = null // 只在 executor 线程读写
     }
-    @Volatile private var loaded = false
-    @Volatile private var loadError: String? = null
-    private var scope: ScriptableObject? = null
+
+    private val poolLock = ReentrantLock()
+    private val poolChanged = poolLock.newCondition()
+    private val idleInstances = ArrayDeque<Instance>()
+    private var createdInstances = 0
+    @Volatile private var poolClosed = false
 
     val recentLogs: List<String> get() = bridge.logsSnapshot()
 
@@ -135,6 +154,72 @@ class ModuleEngine(
     /** accountEntry(action, payload)：单入口账号通道（status/history/pullSession）。 */
     fun accountEntry(action: String, payload: JSONObject = JSONObject()): Any? =
         call("accountEntry", JSONArray().put(action).put(payload))
+
+    /** 模块是否声明榜单能力（manifest capabilities 含 rankings）。 */
+    val supportsRankings: Boolean
+        get() = manifest.capabilities.contains("rankings")
+
+    /** 模块是否声明搜索建议能力（manifest capabilities 含 suggestions）。 */
+    val supportsSuggestions: Boolean
+        get() = manifest.capabilities.contains("suggestions")
+
+    /** 清单声明的榜单板（1.14；未声明 rankings 能力时为空，同 Go descriptor）。 */
+    fun rankingBoards(): List<RankingBoard> =
+        if (supportsRankings) manifest.rankings else emptyList()
+
+    /**
+     * rankingPage(boardId, page) → RankingPage（对齐 Go Ranker：
+     * 参数是板 id 字符串 + 页码）。未声明能力直接抛错，调用方先看
+     * supportsRankings / rankingBoards。
+     */
+    fun rankingPage(boardId: String, page: Int): RankingPage {
+        if (!supportsRankings) throw ModuleException("该模块未声明榜单能力")
+        return RankingPage.parse(
+            call("rankingPage", JSONArray().put(boardId).put(page)),
+            manifest.id, page,
+        )
+    }
+
+    /**
+     * suggestions(query) → 建议词数组（2.6，对齐 Go Suggester）。
+     * 未声明能力/空查询返回空表不抛错（同 Go app_suggestions 口径）；
+     * 模块返回非字符串项丢弃、上限 32 条。
+     */
+    fun suggestions(query: String): List<String> {
+        if (!supportsSuggestions || query.isBlank()) return emptyList()
+        val result = call("suggestions", JSONArray().put(query))
+        val array = when (result) {
+            is JSONArray -> result
+            is JSONObject -> result.optJSONArray("items") ?: return emptyList()
+            else -> return emptyList()
+        }
+        val out = ArrayList<String>()
+        for (i in 0 until minOf(array.length(), 32)) {
+            val text = ModuleJson.str(array.opt(i)).trim()
+            if (text.isNotEmpty() && text !in out) out.add(text)
+        }
+        return out
+    }
+
+    /**
+     * 历史回推（6.6，对齐 iOS ModuleProvider.pushHistory）：本地全量
+     * 经 accountEntry("pushHistory", {items}) 推给模块；模块未实现/
+     * 返回错误/缺 accepted 字段一律返回 null 不抛错，推送失败绝不
+     * 影响拉取结果。返回模块接受的条数。
+     */
+    fun pushHistory(items: JSONArray): Int? {
+        val raw = runCatching {
+            accountEntry("pushHistory", JSONObject().put("items", items))
+        }.getOrNull() ?: return null
+        val dict = raw as? JSONObject ?: return null
+        val ok = dict.opt("ok")
+        if (ok is Boolean && !ok) return null
+        val data = dict.optJSONObject("data") ?: dict
+        if (!data.has("accepted") || data.opt("accepted") === JSONObject.NULL) {
+            return null
+        }
+        return ModuleJson.int(data.opt("accepted"))
+    }
 
     /** 模块是否声明弹幕能力（manifest capabilities 含 danmaku）。 */
     val supportsDanmaku: Boolean
@@ -237,33 +322,92 @@ class ModuleEngine(
         .put("outPath", "")
         .put("releaseStatus", "")
 
+    /** 关闭运行时池：空闲实例立即停，忙碌实例在调用结束回池时自毁。 */
     fun close() {
-        executor.shutdownNow()
+        val toStop: List<Instance>
+        poolLock.withLock {
+            poolClosed = true
+            toStop = idleInstances.toList()
+            idleInstances.clear()
+            createdInstances -= toStop.size
+            poolChanged.signalAll()
+        }
+        toStop.forEach { it.executor.shutdownNow() }
     }
 
     // MARK: - 调用通道（参数/结果走 JSON，同 Go call / iOS invoker）
 
     private fun call(function: String, arguments: JSONArray): Any? {
-        val future = executor.submit<Any?> { invokeSync(function, arguments) }
+        val instance = acquireInstance()
+        val future = instance.executor.submit<Any?> {
+            invokeSync(instance, function, arguments)
+        }
         return try {
-            future.get(CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            val result = future.get(CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            releaseInstance(instance)
+            result
         } catch (e: TimeoutException) {
-            // JS 层靠指令观察器中断；这里超时说明卡在桥的阻塞 IO 里，
-            // 线程无法强杀，报超时让 UI 恢复（同 iOS 实例报废口径，引擎仍可继续排队）
+            // 超时实例报废不回池（同 iOS）：JS 层靠指令观察器中断，
+            // 卡在桥的阻塞 IO 里的线程无法强杀，腾名额让新建实例顶上，
+            // 迟到结果无人再用；报超时让 UI 恢复
+            retireInstance(instance)
             throw ModuleException("模块响应超时，请重试")
         } catch (e: Exception) {
-            throw (e.cause as? ModuleException) ?: ModuleException(e.cause?.message ?: "模块调用失败")
+            releaseInstance(instance)
+            throw (e.cause as? ModuleException)
+                ?: ModuleException(e.cause?.message ?: "模块调用失败")
         }
     }
 
-    private fun invokeSync(function: String, arguments: JSONArray): Any? {
+    /** 借实例：先空闲、未达上限新建、达上限排队（至多 60 秒，同 iOS 等待上限）。 */
+    private fun acquireInstance(): Instance {
+        val deadline = System.currentTimeMillis() + CALL_TIMEOUT_MS
+        poolLock.withLock {
+            while (true) {
+                if (poolClosed) throw ModuleException("模块已关闭")
+                idleInstances.removeLastOrNull()?.let { return it }
+                if (createdInstances < INSTANCE_LIMIT) {
+                    createdInstances++
+                    return Instance()
+                }
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0) throw ModuleException("模块响应超时，请重试")
+                poolChanged.await(remaining, TimeUnit.MILLISECONDS)
+            }
+        }
+    }
+
+    private fun releaseInstance(instance: Instance) {
+        var stop = false
+        poolLock.withLock {
+            if (poolClosed) {
+                createdInstances--
+                stop = true
+            } else {
+                idleInstances.addLast(instance)
+            }
+            poolChanged.signal()
+        }
+        if (stop) instance.executor.shutdownNow()
+    }
+
+    private fun retireInstance(instance: Instance) {
+        poolLock.withLock {
+            createdInstances--
+            poolChanged.signal()
+        }
+        instance.executor.shutdownNow()
+    }
+
+    private fun invokeSync(instance: Instance, function: String, arguments: JSONArray): Any? {
         val cx = DeadlineContextFactory.enterCx()
         try {
             cx.optimizationLevel = -1 // 解释模式：Android 不能生成 JVM 字节码
             cx.languageVersion = Context.VERSION_ES6
-            val sc = ensureLoaded(cx)
-            DeadlineContextFactory.deadlineMs =
+            val sc = ensureLoaded(instance, cx)
+            DeadlineContextFactory.deadlineMs.set(
                 System.currentTimeMillis() + CALL_TIMEOUT_MS
+            )
             val invoker = ScriptableObject.getProperty(sc, "__invoke")
             val result = try {
                 (invoker as org.mozilla.javascript.Function).call(
@@ -274,7 +418,7 @@ class ModuleEngine(
             } catch (e: ModuleTimeoutError) {
                 throw ModuleException("模块响应超时，请重试")
             } finally {
-                DeadlineContextFactory.deadlineMs = Long.MAX_VALUE
+                DeadlineContextFactory.deadlineMs.set(Long.MAX_VALUE)
             }
             val text = Context.toString(result)
             if (text == "null" || text == "undefined") return null
@@ -288,10 +432,10 @@ class ModuleEngine(
         }
     }
 
-    /** 首次调用时建上下文、注入 host shim、按 Go 方式包装加载模块代码。 */
-    private fun ensureLoaded(cx: Context): ScriptableObject {
-        scope?.let { return it }
-        loadError?.let { throw ModuleException(it) }
+    /** 实例首次调用时建上下文、注入 host shim、按 Go 方式包装加载模块代码。 */
+    private fun ensureLoaded(instance: Instance, cx: Context): ScriptableObject {
+        instance.scope?.let { return it }
+        instance.loadError?.let { throw ModuleException(it) }
         try {
             val sc = cx.initStandardObjects()
             // 模块代码不可信：封掉 LiveConnect 的 Java 入口，只放行桥对象本身
@@ -340,15 +484,14 @@ class ModuleEngine(
             ) as org.mozilla.javascript.Function
             val bound = factory.call(cx, sc, sc, arrayOf(liveExports))
             ScriptableObject.putProperty(sc, "__invoke", bound)
-            scope = sc
-            loaded = true
+            instance.scope = sc
             return sc
         } catch (e: ModuleException) {
-            loadError = e.message
+            instance.loadError = e.message
             throw e
         } catch (e: Exception) {
             val message = if (e is RhinoException) jsErrorMessage(e) else (e.message ?: "模块代码加载失败")
-            loadError = message
+            instance.loadError = message
             throw ModuleException(message)
         }
     }
@@ -364,6 +507,9 @@ class ModuleEngine(
 
     companion object {
         private const val CALL_TIMEOUT_MS = 60_000L
+
+        /** 同模块并行实例上限（对齐 Go moduleInstanceLimit / iOS 池 limit）。 */
+        private const val INSTANCE_LIMIT = 4
     }
 }
 
@@ -422,9 +568,13 @@ private fun downgradeConst(code: String): String {
 
 private class ModuleTimeoutError : Error("模块响应超时")
 
-/** 带指令计数观察器的 ContextFactory：JS 死循环到点中断（Go Interrupt 的对应物）。 */
+/**
+ * 带指令计数观察器的 ContextFactory：JS 死循环到点中断（Go Interrupt
+ * 的对应物）。deadline 必须按线程隔离——运行时池多实例并行时全局
+ * 一份会互相覆盖、误杀/放过（8.5）。
+ */
 private object DeadlineContextFactory : ContextFactory() {
-    @Volatile var deadlineMs: Long = Long.MAX_VALUE
+    val deadlineMs: ThreadLocal<Long> = ThreadLocal.withInitial { Long.MAX_VALUE }
 
     override fun makeContext(): Context = super.makeContext().apply {
         instructionObserverThreshold = 10_000
@@ -433,7 +583,7 @@ private object DeadlineContextFactory : ContextFactory() {
     fun enterCx(): Context = enterContext()
 
     override fun observeInstructionCount(cx: Context, instructionCount: Int) {
-        if (System.currentTimeMillis() > deadlineMs) throw ModuleTimeoutError()
+        if (System.currentTimeMillis() > deadlineMs.get()) throw ModuleTimeoutError()
     }
 }
 
@@ -451,6 +601,19 @@ class HostBridge(
     private val logs = ArrayDeque<String>()
     private val cache = ConcurrentHashMap<String, Pair<String, Long>>()
     private val ticketLock = Any()
+
+    /**
+     * host.exclusive 跨实例串行锁（8.5，对齐 iOS exclusiveLock）：
+     * 可重入——同一实例嵌套 exclusive 不自锁（Go 侧嵌套报错，iOS
+     * 递归锁放行，此处从 iOS）。桥被池内全部实例共享，锁因此跨实例。
+     */
+    private val exclusiveLock = ReentrantLock()
+
+    fun exclusiveBegin() = exclusiveLock.lock()
+    fun exclusiveEnd() = exclusiveLock.unlock()
+
+    /** 状态文件读写锁：多实例并发 load/save 同一文件不许交错写坏。 */
+    private val stateLock = Any()
     private var ticketCounter = 0
     private val issuedTickets = HashSet<Int>()
 
@@ -670,6 +833,162 @@ class HostBridge(
         return envelope("ticket" to ticket)
     }
 
+    // MARK: - host.fetchPlaylist（8.4，移植 iOS fetchPlaylistEnvelope）
+
+    /** 凭据头展开（cookie/userAgent/origin + referer 兜底，同 iOS）。 */
+    private fun credentialHeaders(
+        credentials: JSONObject?,
+        referer: String,
+    ): LinkedHashMap<String, String> {
+        val headers = LinkedHashMap<String, String>()
+        var effectiveReferer = referer
+        if (credentials != null) {
+            val cookie = ModuleJson.str(credentials.opt("cookie"))
+            if (cookie.isNotEmpty()) headers["Cookie"] = cookie
+            val userAgent = ModuleJson.str(credentials.opt("userAgent"))
+            if (userAgent.isNotEmpty()) headers["User-Agent"] = userAgent
+            val origin = ModuleJson.str(credentials.opt("origin"))
+            if (origin.isNotEmpty()) headers["Origin"] = origin
+            if (effectiveReferer.isEmpty()) {
+                effectiveReferer = ModuleJson.str(credentials.opt("referer"))
+            }
+        }
+        if (effectiveReferer.isNotEmpty()) headers["Referer"] = effectiveReferer
+        return headers
+    }
+
+    /** #EXTINF 秒数累加（同 Go M3u8Duration / iOS）。 */
+    private fun playlistDurationMs(playlist: String): Long {
+        var seconds = 0.0
+        for (line in playlist.split("\n")) {
+            if (line.startsWith("#EXTINF:")) {
+                val raw = line.removePrefix("#EXTINF:")
+                    .substringBefore(",").trim()
+                seconds += raw.toDoubleOrNull() ?: 0.0
+            }
+        }
+        return (seconds * 1000).toLong()
+    }
+
+    private fun isValidPlaylist(text: String): Boolean =
+        text.trimStart('\uFEFF').trim().startsWith("#EXTM3U")
+
+    /**
+     * 拉播放列表原文（带凭据头）：恰好 200、未被拦截、不超 4MB
+     * （同 iOS fetchPlaylistRaw / Go fetchMediaPlaylist 单地址直拉，
+     * 多候选轮换只在 fetchText）。返回 (原文, 最终地址, 错误)。
+     */
+    private fun fetchPlaylistRaw(
+        urlString: String,
+        referer: String,
+        credentials: JSONObject?,
+    ): Triple<String, String, String?> {
+        val url = try { URL(urlString) } catch (e: Exception) { null }
+            ?: return Triple("", "", "播放列表地址无效")
+        return when (val outcome = perform(
+            url, "GET", credentialHeaders(credentials, referer), null,
+            timeoutMs = 30_000, followRedirects = true, limit = 4 shl 20,
+        )) {
+            is Outcome.Oversized -> Triple("", "", "播放列表过大或读取失败")
+            is Outcome.Failure -> Triple("", "", outcome.message)
+            is Outcome.Success -> {
+                val reason = blockReason(outcome.headers, outcome.data)
+                if (outcome.status != 200 || reason.isNotEmpty()) {
+                    Triple(
+                        "", "",
+                        responseErrorText(url.host.orEmpty(), outcome.status, reason),
+                    )
+                } else {
+                    Triple(
+                        String(outcome.data, Charsets.UTF_8),
+                        outcome.finalUrl, null,
+                    )
+                }
+            }
+        }
+    }
+
+    fun fetchPlaylistEnvelope(json: Any?): String {
+        val payload = parsePayload(json) ?: return envelope("error" to "请求参数无效")
+        val urlString = ModuleJson.str(payload.opt("url"))
+        val url = try { URL(urlString) } catch (e: Exception) { null }
+            ?: return envelope("error" to "请求地址无效")
+        if (url.host.isNullOrEmpty()) return envelope("error" to "请求地址无效")
+        val (playlist, finalUrl, error) = fetchPlaylistRaw(
+            urlString,
+            ModuleJson.str(payload.opt("referer")),
+            payload.optJSONObject("credentials"),
+        )
+        if (error != null) return envelope("error" to error)
+        if (!isValidPlaylist(playlist)) {
+            return envelope("error" to "站源未返回有效的播放列表，链接可能已失效")
+        }
+        return envelope(
+            "playlist" to playlist,
+            "url" to finalUrl,
+            "durationMs" to playlistDurationMs(playlist),
+        )
+    }
+
+    // MARK: - host.prepareWebMedia / finishMedia（8.4，移植 iOS webMediaEnvelope）
+
+    /**
+     * 对齐 Go prepareWebProviderMedia / finishProviderMedia：地址须
+     * http(s) 且无 userinfo；.m3u8 时拉列表回填 playlist/url/
+     * durationMs 并校验 #EXTM3U。两者的报错文案在 Go 里不同（连
+     * 空格/标点都不一样），按 finish 标志分别用（同 iOS 原样）。
+     * sourceName 为空时 finish 用模块 id（shim 侧已传 __hostObject.source）。
+     */
+    fun webMediaEnvelope(json: Any?, sourceName: Any?, finish: Any?): String {
+        val isFinish = finish == true || finish.toString() == "finish"
+        val name = sourceName.toString().ifEmpty { manifest.id }
+        val media = parsePayload(json) ?: return envelope("error" to "播放信息无效")
+        val urlString = ModuleJson.str(media.opt("url"))
+        val url = try { URL(urlString) } catch (e: Exception) { null }
+        val isMediaUrl = url != null &&
+            (url.protocol == "http" || url.protocol == "https") &&
+            !url.host.isNullOrEmpty() && url.userInfo == null
+        if (!isMediaUrl || url == null) {
+            return envelope(
+                "error" to if (isFinish) {
+                    "$name 未返回有效播放地址，请刷新章节或确认站点访问权限"
+                } else {
+                    "${name}未返回有效播放地址，请刷新详情后重试"
+                }
+            )
+        }
+        if (url.path.lowercase().endsWith(".m3u8")) {
+            val (playlist, finalUrl, error) = fetchPlaylistRaw(
+                urlString,
+                ModuleJson.str(media.opt("referer")),
+                media.optJSONObject("credentials"),
+            )
+            if (error != null) {
+                return envelope(
+                    "error" to if (isFinish) {
+                        "获取播放列表失败: $error"
+                    } else {
+                        "获取${name}播放列表失败：$error"
+                    }
+                )
+            }
+            if (!isValidPlaylist(playlist)) {
+                return envelope(
+                    "error" to if (isFinish) {
+                        "站点未返回有效 M3U8，可能需要登录或链接已失效"
+                    } else {
+                        "${name}播放列表无效，请重新解析播放"
+                    }
+                )
+            }
+            media.put("playlist", playlist)
+            media.put("url", finalUrl)
+            val durationMs = playlistDurationMs(playlist)
+            if (durationMs > 0) media.put("durationMs", durationMs)
+        }
+        return JSONObject().put("media", media).toString()
+    }
+
     // MARK: - host.parseUrl / resolveUrl
 
     fun parseUrlEnvelope(raw: Any?): String {
@@ -704,28 +1023,32 @@ class HostBridge(
         return File(stateDirectory, "module-${manifest.id}-$safe")
     }
 
-    fun loadStateEnvelope(name: Any?): String {
+    fun loadStateEnvelope(name: Any?): String = synchronized(stateLock) {
         // 状态文件不存在返回空串、不报错（模块首次运行先读后写是常态）
         val file = stateFile(name.toString())
-        if (!file.isFile || file.length() > 16 shl 20) return envelope("value" to "")
+        if (!file.isFile || file.length() > 16 shl 20) {
+            return@synchronized envelope("value" to "")
+        }
         val text = try {
             file.readText(Charsets.UTF_8)
         } catch (e: Exception) {
             ""
         }
-        return envelope("value" to text)
+        envelope("value" to text)
     }
 
     /** 返回空串表示成功，否则是错误信息（shim 负责抛错）。 */
-    fun saveState(name: Any?, value: Any?): String {
+    fun saveState(name: Any?, value: Any?): String = synchronized(stateLock) {
         val text = value.toString()
         val file = stateFile(name.toString())
         if (text.isEmpty()) { // 空值 = 删除状态文件
             file.delete()
-            return ""
+            return@synchronized ""
         }
-        if (text.toByteArray(Charsets.UTF_8).size > 16 shl 20) return "状态保存失败"
-        return try {
+        if (text.toByteArray(Charsets.UTF_8).size > 16 shl 20) {
+            return@synchronized "状态保存失败"
+        }
+        try {
             stateDirectory.mkdirs()
             file.writeText(text, Charsets.UTF_8)
             ""
@@ -1214,8 +1537,8 @@ class HostBridge(
  * host 对象 shim：形状与 iOS moduleHostShim 对齐。parseHtml 为 iOS JS 实现
  * 移植（__HTML_ENTITIES/__decodeEntities/__parseHtml，仅 startsWith 与正则 $
  * 两处为 Rhino/Kotlin raw string 等价改写）；gzip/gunzip 走原生桥。
- * prepareWebMedia/finishMedia 在 Android 侧为恒等（iOS 侧做网页媒体预处理，
- * 现有模块只依赖其返回 media 本体）。
+ * fetchPlaylist/prepareWebMedia/finishMedia/exclusive 走原生桥真实现
+ * （8.4/8.5，移植 iOS ModuleRunner 同名函数）。
  */
 private val HOST_SHIM = """
 var __b64chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -1661,10 +1984,38 @@ var __hostObject = {
     if (!resolved) { throw new Error('地址无效'); }
     return resolved;
   },
+  fetchPlaylist: function (request) {
+    request = request || {};
+    var env = JSON.parse(__bridge.fetchPlaylistEnvelope(JSON.stringify({
+      url: String(request.url || ''),
+      referer: request.referer || '',
+      credentials: request.credentials || null
+    })));
+    if (env.error) { throw new Error(env.error); }
+    return {
+      playlist: env.playlist || '',
+      url: env.url || '',
+      durationMs: env.durationMs || 0
+    };
+  },
   preferredSite: function () { return ''; },
-  exclusive: function (fn) { return fn(); },
-  prepareWebMedia: function (media, sourceName) { return media; },
-  finishMedia: function (media) { return media; },
+  exclusive: function (fn) {
+    // 跨实例串行（桥侧共享可重入锁，同 iOS exclusiveLock）
+    __bridge.exclusiveBegin();
+    try { return fn(); } finally { __bridge.exclusiveEnd(); }
+  },
+  prepareWebMedia: function (media, sourceName) {
+    var env = JSON.parse(__bridge.webMediaEnvelope(
+      JSON.stringify(media || {}), String(sourceName || ''), 'prepare'));
+    if (env.error) { throw new Error(env.error); }
+    return env.media;
+  },
+  finishMedia: function (media) {
+    var env = JSON.parse(__bridge.webMediaEnvelope(
+      JSON.stringify(media || {}), __hostObject.source, 'finish'));
+    if (env.error) { throw new Error(env.error); }
+    return env.media;
+  },
   reserve: function (request) {
     request = request || {};
     var env = JSON.parse(__bridge.reserveEnvelope(JSON.stringify({

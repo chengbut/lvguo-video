@@ -91,7 +91,22 @@ fun DetailScreen(
     includeVipDownloads: Boolean = false,
     /** 详情封面模糊（非探索面判定，1.11）。 */
     blurCover: Boolean = false,
+    /**
+     * 续播校验（6.7，对齐 iOS HistoryView.resumeStation）：
+     * [sourceInstalled] false = 所属源模块未安装/已停用，页内明示
+     * 且不许播；[requestedSourceId] = 用户点开时条目的源内 id，
+     * 详情返回的 drama.sourceId 与之对不上则取消续播（宁可拦下，
+     * 不默默播成别的剧）。空 = 无从核对，不拦。
+     */
+    sourceInstalled: Boolean = true,
+    sourceName: String = "",
+    requestedSourceId: String = "",
+    requestedDramaId: String = "",
+    /** 追剧（6.8）：关注状态与切换。 */
+    isFollowing: Boolean = false,
+    onToggleFollow: () -> Unit = {},
 ) {
+    val isTv = LocalIsTv.current
     // 章节 season 字段分组（3.4）：UiChapter.season 未被映射层填充时
     // 从 rawJson 兜底读模块原始 season 字段
     val chapterSeasons = remember(chapters) {
@@ -124,13 +139,27 @@ fun DetailScreen(
             if (found.size >= 2) crossSeasons = found
         }
     }
+    // 详情对号校验（6.7）：返回条目的源内 id 与点开的条目明确
+    // 对不上（两边都有可核对 id 且不同）→ 取消续播定位与进度，
+    // 选集本身仍可手动点（用户在详情页内是主动选择）
+    // 双键任一对上即放行（同 iOS returnedKey 比 resolvedSourceId
+    // 与 dramaId 两处），防模块 id 规范化误拦正常续播
+    val detailMismatch = requestedSourceId.isNotBlank() &&
+        drama.sourceId.isNotBlank() &&
+        requestedSourceId != drama.sourceId &&
+        requestedDramaId != drama.sourceId &&
+        requestedDramaId != drama.id &&
+        chapters.isNotEmpty()
     // 续播定位（3.3）：按历史集号在最新选集里匹配（iOS HistoryResume）
-    val hasHistory = lastChapterIndex >= 0 || lastEpisodeLabel.isNotBlank()
+    val hasHistory = !detailMismatch &&
+        (lastChapterIndex >= 0 || lastEpisodeLabel.isNotBlank())
     val historyEpisodeNumber = lastEpisodeLabel.trim().toIntOrNull()
         ?: chapters.getOrNull(lastChapterIndex)?.episodeLabel?.trim()?.toIntOrNull()
     val finished = DetailText.isFinished(lastPositionMs, lastDurationMs)
     val resumeIndex = if (chapters.isEmpty()) {
         -1
+    } else if (detailMismatch) {
+        0
     } else if (hasHistory && historyEpisodeNumber != null) {
         DetailText.resumeChapterIndex(
             chapters.map { it.episodeLabel }, historyEpisodeNumber, finished,
@@ -152,15 +181,26 @@ fun DetailScreen(
             }
         }
     }
+    // 首播已推出标记（3.8）：点按即推播放页、取址在播放页内做，
+    // 这里只防连点重复推页/重复 beginPlay；返回详情页时组合重建自动清零
+    var playPushed by remember(drama.id) { mutableStateOf(false) }
     fun playAt(index: Int) {
+        if (playPushed) return
+        if (!sourceInstalled) {
+            localNotice = "源模块未安装或已停用，无法播放"
+            return
+        }
         // 续播点（iOS play）：只有正是历史里那一集（按集号比对）且
-        // 没看完才带进度，其余从头播
+        // 没看完才带进度，其余从头播；详情对不上时一律从头（6.7）
         val label = chapters.getOrNull(index)?.episodeLabel?.trim()?.toIntOrNull()
-        val start = if (!finished && label != null && label == historyEpisodeNumber) {
+        val start = if (!detailMismatch && !finished &&
+            label != null && label == historyEpisodeNumber
+        ) {
             lastPositionMs
         } else {
             0L
         }
+        playPushed = true
         onPlayAt(index, start)
     }
     fun enqueueDownload(index: Int) {
@@ -177,11 +217,34 @@ fun DetailScreen(
         .filter { chapterSeason.isBlank() || chapterSeasonOf(it.value) == chapterSeason }
         .let { if (descending) it.reversed() else it }
     val primary = MaterialTheme.colorScheme.primary
-    val notice = localNotice ?: noticeText
+    val notice = localNotice ?: noticeText ?: when {
+        detailMismatch -> "这部剧的详情对不上，已取消续播"
+        !sourceInstalled -> "源模块未安装或已停用" +
+            if (sourceName.isNotBlank()) {
+                "：「$sourceName」不在了，装回来才能接着看。"
+            } else {
+                "，装回来才能接着看。"
+            }
+        else -> null
+    }
 
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize()) {
             item {
+                if (isTv) {
+                    // 电视详情（11.5）：大图背景头图 + 大号遥控钮，
+                    // 选季/错误卡/选集与手机共用下方逻辑（格子放大）
+                    Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                        TvDetailHeader(
+                            drama = drama,
+                            isFavorite = isFavorite,
+                            blurCover = blurCover,
+                            onBack = onBack,
+                            onToggleFavorite = onToggleFavorite,
+                            onShare = onShare,
+                        )
+                    }
+                } else {
                 // 导航行：玻璃圆钮返回/分享（iOS inline 标题栏）
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -189,6 +252,7 @@ fun DetailScreen(
                 ) {
                     Box(
                         Modifier.size(36.dp)
+                            .tvFocusHighlight(RoundedCornerShape(50))
                             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                             .clickable { onBack() },
                         contentAlignment = Alignment.Center,
@@ -199,6 +263,7 @@ fun DetailScreen(
                     Spacer(Modifier.weight(1f))
                     Box(
                         Modifier.size(36.dp)
+                            .tvFocusHighlight(RoundedCornerShape(50))
                             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                             .clickable { onShare() },
                         contentAlignment = Alignment.Center,
@@ -230,7 +295,9 @@ fun DetailScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Box(
-                                Modifier.size(32.dp).clickable { onToggleFavorite() },
+                                Modifier.size(32.dp)
+                                    .tvFocusHighlight(RoundedCornerShape(50))
+                                    .clickable { onToggleFavorite() },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 LvIconView(
@@ -252,6 +319,13 @@ fun DetailScreen(
                             meta, fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        Spacer(Modifier.height(8.dp))
+                        Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
+                            GlassChip(
+                                if (isFollowing) "已追剧 · 有更新会提醒" else "追剧",
+                                selected = isFollowing,
+                            ) { onToggleFollow() }
+                        }
                         if (drama.tags.isNotEmpty()) {
                             Spacer(Modifier.height(8.dp))
                             FlowRow(
@@ -284,11 +358,14 @@ fun DetailScreen(
                                 if (expanded) "收起" else "展开",
                                 fontSize = 12.sp, fontWeight = FontWeight.Medium,
                                 color = primary,
-                                modifier = Modifier.clickable { expanded = !expanded }
+                                modifier = Modifier
+                                    .tvFocusHighlight(RoundedCornerShape(6.dp))
+                                    .clickable { expanded = !expanded }
                                     .padding(vertical = 4.dp),
                             )
                         }
                     }
+                }
                 }
                 Spacer(Modifier.height(16.dp))
                 // 跨条目选季行（iOS seasonPicker）：当前季按条目 id 对号高亮，
@@ -372,6 +449,7 @@ fun DetailScreen(
                                     fontSize = 12.sp, fontWeight = FontWeight.Medium,
                                     color = Color.Red.copy(alpha = 0.8f),
                                     modifier = Modifier
+                                        .tvFocusHighlight(RoundedCornerShape(6.dp))
                                         .clickable { errorExpanded = !errorExpanded }
                                         .padding(vertical = 4.dp),
                                 )
@@ -380,7 +458,9 @@ fun DetailScreen(
                                 "重试",
                                 fontSize = 12.sp, fontWeight = FontWeight.Medium,
                                 color = primary,
-                                modifier = Modifier.clickable { onRetryDetail() }
+                                modifier = Modifier
+                                    .tvFocusHighlight(RoundedCornerShape(6.dp))
+                                    .clickable { onRetryDetail() }
                                     .padding(vertical = 4.dp),
                             )
                         }
@@ -414,7 +494,9 @@ fun DetailScreen(
                     Text(
                         if (descending) "倒序" else "正序",
                         fontSize = 13.sp, color = primary,
-                        modifier = Modifier.clickable { descending = !descending }
+                        modifier = Modifier
+                            .tvFocusHighlight(RoundedCornerShape(6.dp))
+                            .clickable { descending = !descending }
                             .padding(6.dp),
                     )
                 }
@@ -448,7 +530,8 @@ fun DetailScreen(
                             val isLast = index == lastChapterIndex
                             val queued = index in queuedIndices
                             Box(
-                                Modifier.width(76.dp).height(38.dp)
+                                Modifier.width(if (isTv) 108.dp else 76.dp)
+                                    .height(if (isTv) 54.dp else 38.dp)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
                                     .then(
                                         if (isLast) {
@@ -493,7 +576,8 @@ fun DetailScreen(
                                     }
                                     Text(
                                         chapter.episodeLabel.ifBlank { "${index + 1}" },
-                                        fontSize = 13.sp, maxLines = 1,
+                                        fontSize = if (isTv) 16.sp else 13.sp,
+                                        maxLines = 1,
                                         fontWeight = if (isLast) FontWeight.SemiBold
                                             else FontWeight.Normal,
                                         color = if (isLast) {
@@ -519,16 +603,18 @@ fun DetailScreen(
                 Spacer(Modifier.height(110.dp))
             }
         }
-        // 底部悬浮双胶囊（iOS safeAreaInset）：左下载选集开关，右主播放钮
-        if (chapters.isNotEmpty()) {
-            Row(
+        // 底部悬浮双胶囊（iOS safeAreaInset）：左下载选集开关，右主播放钮。
+        // 详情未到/失败时主钮不消失（3.8）：加载中显进度、失败显页内重试，
+        // 源未装显原因——点按即推播放页取址的路径在有集数时不变
+        Row(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    Modifier.glassSurface(RoundedCornerShape(50), elevation = 6.dp)
+                if (chapters.isNotEmpty()) Row(
+                    Modifier.tvFocusHighlight(RoundedCornerShape(50))
+                        .glassSurface(RoundedCornerShape(50), elevation = 6.dp)
                         .combinedClickable(
                             onClick = {
                                 downloadMode = !downloadMode
@@ -557,18 +643,40 @@ fun DetailScreen(
                 }
                 Row(
                     Modifier.weight(1f)
+                        // TV 进详情焦点直落主播放钮（11.4 初始焦点）
+                        .tvInitialFocus(drama.id)
+                        .tvFocusHighlight(RoundedCornerShape(50))
                         .glassSurface(RoundedCornerShape(50), elevation = 6.dp)
                         .background(primary.copy(alpha = 0.30f), RoundedCornerShape(50))
-                        .clickable { if (resumeIndex in chapters.indices) playAt(resumeIndex) }
+                        .clickable {
+                            when {
+                                !sourceInstalled -> playAt(resumeIndex)
+                                resumeIndex in chapters.indices ->
+                                    playAt(resumeIndex)
+                                !loading -> onRetryDetail()
+                            }
+                        }
                         .padding(vertical = 11.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    LvIconView(LvIcon.PLAY, size = 15.dp,
-                        tint = MaterialTheme.colorScheme.onSurface)
+                    if (loading && chapters.isEmpty()) {
+                        CircularProgressIndicator(
+                            Modifier.size(15.dp), strokeWidth = 2.dp,
+                        )
+                    } else {
+                        LvIconView(LvIcon.PLAY, size = 15.dp,
+                            tint = MaterialTheme.colorScheme.onSurface)
+                    }
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        if (resumeIndex in chapters.indices) {
+                        if (!sourceInstalled) {
+                            "源模块未安装或已停用"
+                        } else if (loading && chapters.isEmpty()) {
+                            "正在加载详情…"
+                        } else if (chapters.isEmpty()) {
+                            "详情加载失败，点按重试"
+                        } else if (resumeIndex in chapters.indices) {
                             DetailText.mainPlayTitle(
                                 episodeLabel = chapters[resumeIndex].episodeLabel
                                     .ifBlank { "${resumeIndex + 1}" },
@@ -584,7 +692,6 @@ fun DetailScreen(
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
-            }
         }
     }
 }

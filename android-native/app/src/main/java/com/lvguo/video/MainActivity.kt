@@ -3,6 +3,7 @@ package com.lvguo.video
 import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
@@ -18,6 +19,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationRail
@@ -26,6 +29,8 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -53,6 +58,8 @@ import com.lvguo.video.ui.FileSourcesScreen
 import com.lvguo.video.ui.GlassBottomBar
 import com.lvguo.video.ui.HistoryScreen
 import com.lvguo.video.ui.HomeScreen
+import com.lvguo.video.data.SettingsStore
+import com.lvguo.video.ui.LocalIsPad
 import com.lvguo.video.ui.LocalIsTv
 import com.lvguo.video.ui.LibrarySettingsScreen
 import com.lvguo.video.ui.LibraryShowScreen
@@ -64,7 +71,8 @@ import com.lvguo.video.ui.PlayRequest
 import com.lvguo.video.ui.PlayerScreen
 import com.lvguo.video.ui.ResourcesScreen
 import com.lvguo.video.ui.UiDrama
-import com.lvguo.video.ui.rememberIsTv
+import com.lvguo.video.ui.rememberDisplayMode
+import com.lvguo.video.ui.tvFocusHighlight
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.delay
@@ -80,6 +88,7 @@ enum class Tab(val label: String, val icon: com.lvguo.video.ui.LvIcon) {
 
 class MainActivity : ComponentActivity() {
     private val appState by lazy { AppState(this) }
+    private var resumeNonce by mutableStateOf(0)
 
     private val installFileLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -140,6 +149,17 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         appState.load()
+        handleDeepLink(intent)
+        // 下载/媒体通知权限（API 33+）：不授则通知不展示，服务照常
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(
+                android.Manifest.permission.POST_NOTIFICATIONS,
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7,
+            )
+        }
         setContent {
             LvguoApp(
                 appState = appState,
@@ -153,7 +173,26 @@ class MainActivity : ComponentActivity() {
                 },
                 onShare = { drama -> shareDrama(drama) },
                 onShareFile = { path -> shareFile(path) },
+                onBossKey = {
+                    // 老板键安卓等价（12.6）：暂停并退到后台快速隐藏
+                    com.lvguo.video.playback.PlaybackHolder.peek()?.pause()
+                    moveTaskToBack(true)
+                },
+                resumeNonce = resumeNonce,
             )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLink(intent)
+    }
+
+    private fun handleDeepLink(intent: Intent?) {
+        val uri = intent?.data ?: return
+        if (uri.scheme == "lvguo" && uri.host == "now-playing") {
+            resumeNonce++
         }
     }
 
@@ -224,14 +263,22 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/** 主题种子色（设置 themeColor 生效点）。 */
-// 对照 iOS ThemeColorOption.seed：暖橙/玫红/琥珀/青/蓝/紫
+/**
+ * 主题种子色（设置 themeColor 生效点，9.2）：与 iOS
+ * ThemeColorOption / Flutter ThemeColor 七档逐项一致——
+ * white 白色 / orange 暖橙 / rose 玫红 / amber 琥珀 /
+ * teal 青绿 / blue 海蓝 / violet 蓝紫（默认 orange，同 iOS）。
+ * green/purple/pink 为旧版 Android 设置值，映射到对应新档不丢选择。
+ * white 档种子为纯白，不能直接作 primary（浅色下不可见），
+ * 由调用处走中性次级色逻辑。
+ */
 private fun seedColor(name: String): Color = when (name) {
-    "green", "teal" -> Color(0xFF009C85)
-    "blue" -> Color(0xFF008AD1)
-    "purple", "violet" -> Color(0xFF7870D6)
-    "pink", "rose" -> Color(0xFFC25485)
+    "white" -> Color(0xFFFFFFFF)
+    "rose", "pink" -> Color(0xFFC25485)
     "amber" -> Color(0xFFB37000)
+    "teal", "green" -> Color(0xFF009C84)
+    "blue" -> Color(0xFF0089D0)
+    "violet", "purple" -> Color(0xFF7970D5)
     else -> Color(0xFFFF664F)
 }
 
@@ -244,6 +291,8 @@ fun LvguoApp(
     onAddLocalFiles: () -> Unit = {},
     onShare: (UiDrama) -> Unit = {},
     onShareFile: (String) -> Unit = {},
+    onBossKey: () -> Unit = {},
+    resumeNonce: Int = 0,
 ) {
     // 初始页签：打开应用时显示收藏页开则进收藏（启动读一次，同 iOS）
     var tab by remember {
@@ -263,22 +312,66 @@ fun LvguoApp(
     var fileBrowserSourceId by remember { mutableStateOf<String?>(null) }
     var lastSharedBackup by remember { mutableStateOf("") }
 
-    val isTv = rememberIsTv()
     val context = LocalContext.current
     val settings = appState.settings
+    // UiSettings 尚无 displayMode/followSystemColor 字段，先经
+    // SettingsStore 直读同键（键名与 iOS/Flutter 一致）；settings
+    // 对象变化时重读，设置页补字段后此处换成 settings 字段即可
+    val appearanceKeys = remember(settings) {
+        val store = SettingsStore(context)
+        store.displayMode to store.getBoolean("followSystemColor", false)
+    }
+    // 界面模式手动覆盖（9.3/11.2）：television/phone/pad 直接定型，
+    // auto 才走设备判定（TV 特性/最小宽）
+    val (isTv, isPad) = rememberDisplayMode(appearanceKeys.first)
     val dark = when (settings.appearance) {
         "深色" -> true; "浅色" -> false
         else -> LocalConfiguration.current.uiMode and
             Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
     }
     val seed = seedColor(settings.themeColor)
-    val baseScheme = if (dark) darkColorScheme() else lightColorScheme()
+    val isWhiteTheme = settings.themeColor == "white"
+    // 系统取色（9.3）：Android 12+ 且 followSystemColor 开时 primary
+    // 一族取系统动态色；背景/面仍守 iOS 系统色（下方 copy 覆盖），
+    // 预设色板在开关关时照常生效。iOS 无此 API（开关禁用），
+    // Android 独有能力，默认关不改变现有外观
+    val dynamicScheme = if (appearanceKeys.second &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    ) {
+        if (dark) dynamicDarkColorScheme(context)
+        else dynamicLightColorScheme(context)
+    } else {
+        null
+    }
+    val baseScheme = dynamicScheme
+        ?: if (dark) darkColorScheme() else lightColorScheme()
+    // 白色档：种子纯白作 tint 在浅色下不可见，走中性次级色——
+    // 深色白 primary/黑字，浅色近黑 primary/白字（同 iOS 白色档
+    // 选中勾为黑、Flutter 白色种子生成中性配色的效果）
+    val primary = when {
+        dynamicScheme != null -> dynamicScheme.primary
+        isWhiteTheme -> if (dark) Color.White else Color(0xFF1C1C1E)
+        else -> seed
+    }
     // 对照 iOS 系统色：浅色分组底 #F2F2F7/白面，深色黑底/#1C1C1E 面
     val scheme = baseScheme.copy(
-        primary = seed,
-        onPrimary = Color.White,
-        primaryContainer = seed.copy(alpha = if (dark) 0.35f else 0.18f),
-        onPrimaryContainer = if (dark) Color.White else seed,
+        primary = primary,
+        onPrimary = when {
+            dynamicScheme != null -> dynamicScheme.onPrimary
+            isWhiteTheme && dark -> Color.Black
+            else -> Color.White
+        },
+        primaryContainer = when {
+            dynamicScheme != null -> dynamicScheme.primaryContainer
+            isWhiteTheme -> if (dark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA)
+            else -> seed.copy(alpha = if (dark) 0.35f else 0.18f)
+        },
+        onPrimaryContainer = when {
+            dynamicScheme != null -> dynamicScheme.onPrimaryContainer
+            isWhiteTheme -> if (dark) Color.White else Color(0xFF1C1C1E)
+            dark -> Color.White
+            else -> seed
+        },
         background = when {
             dark && settings.pureBlack -> Color.Black
             dark -> Color.Black
@@ -322,9 +415,10 @@ fun LvguoApp(
         labelMedium = androidx.compose.ui.text.TextStyle(fontSize = 12.sp, lineHeight = 16.sp),
         labelSmall = androidx.compose.ui.text.TextStyle(fontSize = 11.sp, lineHeight = 13.sp),
     )) {
-      CompositionLocalProvider(LocalIsTv provides isTv) {
+      CompositionLocalProvider(LocalIsTv provides isTv, LocalIsPad provides isPad) {
         fun openDrama(d: UiDrama) {
             detailDrama = d
+            appState.markFollowSeen(d.id)
             appState.openDrama(d)
         }
         fun play(d: UiDrama, chapters: List<com.lvguo.video.ui.UiChapter>,
@@ -335,6 +429,80 @@ fun LvguoApp(
                 variants = appState.playVariants,
                 variantsChapterIndex = appState.playVariantsChapter,
                 startPositionMs = pos,
+            )
+        }
+        // 深链 lvguo://now-playing（12.2）：回播放页续播最近一条
+        LaunchedEffect(resumeNonce) {
+            if (resumeNonce > 0 && playRequest == null) {
+                val mini = appState.miniPlayer
+                val last = appState.historyItems.firstOrNull()
+                when {
+                    mini != null -> {
+                        appState.dismissMiniPlayer()
+                        play(
+                            mini.drama,
+                            appState.chaptersFor(mini.drama.id),
+                            mini.chapterIndex, mini.positionMs,
+                        )
+                    }
+                    last != null -> play(
+                        last.drama,
+                        appState.chaptersFor(last.drama.id),
+                        last.chapterIndex, last.positionMs,
+                    )
+                }
+            }
+        }
+        // 启动自动检查更新（9.10）：只取版本信息，有新版弹窗
+        var pendingUpdate by remember {
+            mutableStateOf<com.lvguo.video.data.UpdateChecker.Update?>(null)
+        }
+        LaunchedEffect(Unit) {
+            val result = kotlinx.coroutines.withContext(
+                kotlinx.coroutines.Dispatchers.IO,
+            ) {
+                com.lvguo.video.data.UpdateChecker.check(
+                    context, manual = false,
+                )
+            }
+            if (result is
+                com.lvguo.video.data.UpdateChecker.Result.Available
+            ) {
+                pendingUpdate = result.update
+            }
+        }
+        pendingUpdate?.let { update ->
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { pendingUpdate = null },
+                title = { Text("有新版本 ${update.version}") },
+                text = { Text("去发布页下载最新版安装包，覆盖安装即可。") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        pendingUpdate = null
+                        runCatching {
+                            context.startActivity(
+                                Intent(
+                                    Intent.ACTION_VIEW,
+                                    Uri.parse(update.url),
+                                ),
+                            )
+                        }
+                    }) { Text("去下载") }
+                },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = {
+                            com.lvguo.video.data.UpdateChecker
+                                .ignoreVersion(context, update.version)
+                            pendingUpdate = null
+                        }) { Text("忽略此版本") }
+                        TextButton(onClick = {
+                            com.lvguo.video.data.UpdateChecker
+                                .setCheckEnabled(context, false)
+                            pendingUpdate = null
+                        }) { Text("不再提醒") }
+                    }
+                },
             )
         }
         val login = appState.loginRequest
@@ -376,7 +544,11 @@ fun LvguoApp(
           ) {
             if (isTv && playRequest == null && login == null) NavigationRail {
                 visibleTabs.forEach { t ->
-                    NavigationRailItem(selected = tab == t, onClick = {
+                    NavigationRailItem(
+                        modifier = Modifier.tvFocusHighlight(
+                            RoundedCornerShape(16.dp),
+                        ),
+                        selected = tab == t, onClick = {
                         tab = t; detailDrama = null; showResources = false
                         showFileSources = false; showDiagnostics = false
                         libraryShowId = null; rebindShowId = null
@@ -455,6 +627,7 @@ fun LvguoApp(
                             },
                             isFavorite = appState.isFavorite(req.drama.id),
                             onBack = { playRequest = null },
+                            onMiniPlayer = { appState.showMiniPlayer(it) },
                             onChapterChange = {
                                 when {
                                     req.fileRefs.isNotEmpty() ->
@@ -544,6 +717,7 @@ fun LvguoApp(
                         onBack = { showDiagnostics = false },
                         onRefresh = { appState.refreshDiagnostics() },
                         onClearCache = { appState.clearCache() },
+                        onBackup = { appState.exportBackup() },
                     )
                     rebindShowId != null -> {
                         val show = appState.libraryStore.shows
@@ -747,7 +921,22 @@ fun LvguoApp(
                                 appState.prefetchNeighbors(detail, index - 1, chapters.size)
                             },
                             onRetryDetail = { appState.openDrama(detail) },
+                            // 续播校验（6.7）：所属模块未装/停用明示不播；
+                            // 点开条目的源内 id 给详情对号，返回对不上取消续播
+                            sourceInstalled = detail.source.isEmpty() ||
+                                appState.modules.any {
+                                    it.id == detail.source && it.enabled
+                                },
+                            sourceName = appState.modules
+                                .firstOrNull { it.id == detail.source }
+                                ?.name ?: detail.source,
+                            requestedSourceId = detail.sourceId.ifEmpty {
+                                detail.id.substringAfter(':', detail.id)
+                            },
+                            requestedDramaId = detail.id,
                             onToggleFavorite = { appState.toggleFavorite(detail) },
+                            isFollowing = appState.isFollowing(detail.id),
+                            onToggleFollow = { appState.toggleFollow(detail) },
                             onDownloadAll = { appState.downloadAll(detail) },
                             onDownloadChapter = { idx ->
                                 appState.downloadChapter(detail, idx)
@@ -830,6 +1019,23 @@ fun LvguoApp(
                                 fileBrowserSourceId =
                                     appState.currentFileSource?.id
                                 showFileSources = true
+                            },
+                            rankingBoards = appState.rankingBoards,
+                            selectedRankingBoardId =
+                                appState.selectedRankingBoardId,
+                            rankingItems = appState.rankingItems,
+                            rankingLoading = appState.rankingLoading,
+                            rankingHasMore = appState.rankingHasMore,
+                            rankingError = appState.rankingError,
+                            onSelectRankingBoard = {
+                                appState.selectRankingBoard(it)
+                            },
+                            onLoadMoreRankings = {
+                                appState.loadMoreRankings()
+                            },
+                            searchSuggestions = appState.searchSuggestions,
+                            onQueryChange = {
+                                appState.requestSearchSuggestions(it)
                             },
                         )
                         Tab.HISTORY -> HistoryScreen(
@@ -983,7 +1189,100 @@ fun LvguoApp(
                             onDeleteAllData = {
                                 appState.deleteAllData()
                             },
+                            follows = appState.follows,
+                            onCheckFollows = {
+                                appState.checkFollowUpdates(force = true)
+                            },
+                            onUnfollow = { appState.unfollow(it) },
+                            onOpenFollow = { entry ->
+                                openDrama(
+                                    UiDrama(
+                                        id = entry.dramaId,
+                                        source = entry.source,
+                                        sourceId = entry.sourceId,
+                                        title = entry.title,
+                                        coverUrl = entry.coverUrl,
+                                        totalEpisodes =
+                                            entry.latestEpisodes,
+                                    ),
+                                )
+                            },
+                            onBossKey = { onBossKey() },
                         )
+                    }
+                }
+                // 应用内迷你播放器（4.29）：右下角小窗，点按回播放页
+                val mini = appState.miniPlayer
+                if (mini != null && playRequest == null) {
+                    LaunchedEffect(mini.drama.id) {
+                        while (true) {
+                            delay(1000)
+                            val p = com.lvguo.video.playback
+                                .PlaybackHolder.peek() ?: break
+                            appState.updateMiniPlayer(
+                                positionMs =
+                                    p.currentPosition.coerceAtLeast(0),
+                                playing = p.isPlaying,
+                            )
+                        }
+                    }
+                    Row(
+                        Modifier.align(Alignment.BottomEnd)
+                            .padding(end = 16.dp, bottom = 96.dp)
+                            .width(260.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(scheme.surface)
+                            .clickable {
+                                appState.dismissMiniPlayer()
+                                play(
+                                    mini.drama,
+                                    appState.chaptersFor(mini.drama.id),
+                                    mini.chapterIndex, mini.positionMs,
+                                )
+                            }
+                            .padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        com.lvguo.video.ui.CoverImage(
+                            mini.drama.coverUrl, mini.drama.title,
+                            Modifier.size(width = 44.dp, height = 62.dp)
+                                .clip(RoundedCornerShape(8.dp)),
+                        )
+                        Column(
+                            Modifier.weight(1f).padding(horizontal = 10.dp),
+                        ) {
+                            Text(
+                                mini.drama.title.ifBlank { "短剧" },
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                            Text(
+                                mini.chapterTitle.ifBlank {
+                                    "第 ${mini.chapterIndex + 1} 集"
+                                } + if (mini.playing) " · 播放中" else " · 已暂停",
+                                fontSize = 12.sp,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                        TextButton(onClick = {
+                            val p = com.lvguo.video.playback
+                                .PlaybackHolder.peek()
+                            if (p != null) {
+                                if (p.isPlaying) p.pause() else p.play()
+                                appState.updateMiniPlayer(
+                                    positionMs =
+                                        p.currentPosition.coerceAtLeast(0),
+                                    playing = p.isPlaying,
+                                )
+                            }
+                        }) { Text(if (mini.playing) "暂停" else "播放") }
+                        TextButton(onClick = {
+                            appState.dismissMiniPlayer()
+                            com.lvguo.video.playback.PlaybackHolder
+                                .release(context)
+                        }) { Text("关闭") }
                     }
                 }
                 if (message != null) {
@@ -991,7 +1290,12 @@ fun LvguoApp(
                         modifier = Modifier.align(Alignment.BottomCenter)
                             .padding(horizontal = 16.dp, vertical = 92.dp),
                         action = {
-                            TextButton(onClick = { appState.clearMessage() }) {
+                            TextButton(
+                                onClick = { appState.clearMessage() },
+                                modifier = Modifier.tvFocusHighlight(
+                                    RoundedCornerShape(50),
+                                ),
+                            ) {
                                 Text("知道了")
                             }
                         },
@@ -1012,7 +1316,8 @@ fun LvguoApp(
                               !showDiagnostics && libraryShowId == null &&
                               !showLibrarySettings
                           Column(
-                              Modifier.clip(RoundedCornerShape(50))
+                              Modifier.tvFocusHighlight(RoundedCornerShape(50))
+                                  .clip(RoundedCornerShape(50))
                                   .background(
                                       if (selected) {
                                           // 玻璃高亮亮面（对照 iOS 选中胶囊），非彩色填充

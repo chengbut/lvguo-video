@@ -216,11 +216,141 @@ class DownloadStore(context: Context) {
         ((DownloadRecord, File, (Long) -> Unit, () -> Boolean) -> Unit)? =
         null
 
-    val downloadDir: File =
-        File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "downloads")
-            .apply { mkdirs() }
+    /**
+     * 当前下载目录（5.12 三档选择，见 DownloadDirSettings）；
+     * 切换时经 migrateDownloadsTo 迁移已有文件后更新。
+     * 自定义档授权失效时 resolveDir 已回落外部目录，
+     * 这里拿到的恒是可写目录。
+     */
+    @Volatile var downloadDir: File =
+        DownloadDirSettings.resolveDir(appContext)
+        private set
+
     private val indexFile = File(appContext.filesDir, "downloads.json")
     private var records: MutableList<DownloadRecord> = load()
+
+    init {
+        // 自注册：设置页切目录、下载前台服务动作、诊断页
+        // 任务摘要都经注册表找引擎，不改 AppState 接线
+        DownloadDirSettings.store = this
+    }
+
+    /** 迁移结果（5.12）：ok=false 时原目录与文件不动。 */
+    data class MigrationResult(
+        val ok: Boolean,
+        val message: String,
+        val movedFiles: Int = 0,
+    )
+
+    /**
+     * 把已有下载文件迁到新目录并更新记录 localPath。
+     * 有任务在跑/排队/合并时拒绝（先暂停再切，避免写
+     * 一半的文件被搬走）；逐文件复制+大小校验后删源，
+     * 任一失败回滚已迁文件、保持原目录。按站源分类的
+     * 子目录结构原样保留（相对路径迁移）。
+     */
+    fun migrateDownloadsTo(targetDir: File): MigrationResult {
+        synchronized(lock) {
+            if (records.any {
+                    it.state == DownloadState.DOWNLOADING ||
+                        it.state == DownloadState.QUEUED ||
+                        it.state == DownloadState.CONVERTING
+                }
+            ) {
+                return MigrationResult(
+                    false,
+                    "有下载正在进行或排队，请先全部暂停再切换目录",
+                )
+            }
+            if (!DownloadDirSettings.isWritableDir(targetDir)) {
+                return MigrationResult(false, "目标目录不可写，未切换")
+            }
+            val oldDir = downloadDir
+            val moved = ArrayList<Pair<File, File>>()
+            val pathUpdates = ArrayList<Pair<DownloadRecord, String>>()
+            try {
+                for (record in records) {
+                    if (record.localPath.isEmpty()) continue
+                    val source = File(record.localPath)
+                    if (!source.isFile) continue
+                    val relative = runCatching {
+                        source.canonicalPath.removePrefix(
+                            oldDir.canonicalPath + File.separator,
+                        )
+                    }.getOrNull()
+                    val relPath = if (
+                        relative != null &&
+                        relative != source.canonicalPath
+                    ) {
+                        relative
+                    } else {
+                        source.name
+                    }
+                    var dest = File(targetDir, relPath)
+                    if (dest.exists() &&
+                        dest.canonicalPath != source.canonicalPath
+                    ) {
+                        dest = File(
+                            dest.parentFile ?: targetDir,
+                            "${dest.nameWithoutExtension}" +
+                                "-${sanitize(record.id).take(8)}" +
+                                ".${dest.extension}",
+                        )
+                    }
+                    dest.parentFile?.mkdirs()
+                    source.copyTo(dest, overwrite = true)
+                    if (dest.length() != source.length()) {
+                        throw Exception("文件复制不完整：${source.name}")
+                    }
+                    moved.add(source to dest)
+                    pathUpdates.add(record to dest.absolutePath)
+                }
+            } catch (e: Exception) {
+                // 回滚：删掉已复制到新目录的文件，源文件未动
+                moved.forEach { (_, dest) ->
+                    runCatching { dest.delete() }
+                }
+                return MigrationResult(
+                    false,
+                    "迁移失败（${e.message ?: "未知错误"}），" +
+                        "已保持原目录",
+                )
+            }
+            // 全部复制成功才删源、改记录、切目录
+            moved.forEach { (source, _) ->
+                runCatching { source.delete() }
+            }
+            pathUpdates.forEach { (record, path) ->
+                record.localPath = path
+            }
+            downloadDir = targetDir
+            saveLocked(); publishLocked()
+            return MigrationResult(
+                true,
+                "下载目录已切换，已迁移 ${moved.size} 个文件到 " +
+                    targetDir.absolutePath,
+                moved.size,
+            )
+        }
+    }
+
+    /** 诊断页任务摘要（10.5）：各状态计数一行。 */
+    fun taskSummary(): String = synchronized(lock) {
+        if (records.isEmpty()) return "下载任务：无"
+        val counts = records.groupingBy { it.state }.eachCount()
+        val labels = listOf(
+            DownloadState.DOWNLOADING to "下载中",
+            DownloadState.CONVERTING to "合并中",
+            DownloadState.QUEUED to "排队",
+            DownloadState.PAUSED to "已暂停",
+            DownloadState.FAILED to "失败",
+            DownloadState.DONE to "已完成",
+        )
+        "下载任务 ${records.size} 个：" + labels
+            .mapNotNull { (state, label) ->
+                counts[state]?.let { "$label $it" }
+            }.joinToString(" · ")
+    }
 
     fun items(): List<UiDownloadItem> = synchronized(lock) { records.map { it.toUi() } }
 
@@ -833,6 +963,8 @@ class DownloadStore(context: Context) {
     private fun publishLocked() {
         val snapshot = records.map { it.toUi() }
         onChange?.invoke(snapshot)
+        // 后台下载前台服务随状态启停/刷通知（5.13）
+        DownloadService.sync(appContext, snapshot)
     }
 
     private fun saveLocked() {

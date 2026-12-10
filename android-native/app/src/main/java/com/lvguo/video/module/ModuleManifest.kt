@@ -29,9 +29,15 @@ data class ModuleManifest(
     val loginEntry: String = "",
     /** 历史同步命令（可选）：非空表示模块能经 account 通道返回观看历史。 */
     val historySyncEntry: String = "",
+    /** 榜单板声明（1.14，对齐 Go manifest.rankings；能力含 rankings 才消费）。 */
+    val rankings: List<RankingBoard> = emptyList(),
 ) {
     val hasLoginEntry: Boolean get() = loginEntry.isNotEmpty()
     val hasHistorySyncEntry: Boolean get() = historySyncEntry.isNotEmpty()
+
+    /** 宿主不认识的能力（8.12：不拦安装，安装时记日记，见 ModuleStore）。 */
+    val unknownCapabilities: List<String>
+        get() = capabilities.filter { it !in KNOWN_CAPABILITIES }
 
     /** 与 Go allowsHost 对应：精确匹配或 `*.` 通配后缀。 */
     fun allowsHost(host: String): Boolean {
@@ -109,6 +115,10 @@ data class ModuleManifest(
                 mediaAuthPaths = ModuleJson.stringArray(dict.opt("mediaAuthPaths")).take(256),
                 loginEntry = ModuleJson.str(dict.opt("loginEntry")),
                 historySyncEntry = ModuleJson.str(dict.opt("historySyncEntry")),
+                rankings = RankingBoard.parseManifest(
+                    dict.opt("rankings"),
+                    ModuleJson.str(dict.opt("id")),
+                ),
             )
             manifest.validate()
             return manifest

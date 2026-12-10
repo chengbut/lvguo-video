@@ -1,1 +1,12 @@
-<resources><style name="Theme.Lvguo" parent="android:Theme.Material.NoActionBar" /></resources>
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 启动屏（12.3）：窗口底色与 Compose 首帧底色一致
+         （浅色 #F2F2F7 / 深色见 values-night），避免冷启动
+         白闪/黑闪；状态栏导航栏透明由 Compose 边到边接管。 -->
+    <style name="Theme.Lvguo" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#F2F2F7</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
