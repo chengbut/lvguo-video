@@ -5,6 +5,7 @@ import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
+import android.media.AudioManager
 import android.media.audiofx.Equalizer
 import android.net.TrafficStats
 import android.os.Build
@@ -12,6 +13,7 @@ import android.util.Rational
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -70,7 +72,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.lvguo.video.module.DanmakuItem
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -132,6 +137,11 @@ fun PlayerScreen(
     autoPip: Boolean = true,
     showClock: Boolean = false,
     showSpeedMeter: Boolean = false,
+    swipeLevels: Boolean = true,
+    danmakuEnabled: Boolean = true,
+    danmakuPrefs: DanmakuPrefs = DanmakuPrefs(),
+    onLoadDanmaku: (chapterIndex: Int, (List<DanmakuItem>) -> Unit) -> Unit =
+        { _, callback -> callback(emptyList()) },
     onBack: () -> Unit = {},
     onChapterChange: (Int) -> Unit = {},
     onNeedVariants: (chapterIndex: Int) -> Unit = {},
@@ -165,6 +175,32 @@ fun PlayerScreen(
     var clockText by remember { mutableStateOf("") }
     var netSpeedText by remember { mutableStateOf("") }
     var outroSkippedChapter by remember { mutableIntStateOf(-1) }
+    var danmakuItems by remember { mutableStateOf<List<DanmakuItem>>(emptyList()) }
+
+    // 切集/开关变化时加载本集弹幕（模块无弹幕能力时回调空表）
+    LaunchedEffect(chapterIndex, danmakuEnabled, danmakuPrefs.words, danmakuPrefs.merge) {
+        danmakuItems = emptyList()
+        if (danmakuEnabled && request.chapterVariants.isEmpty()) {
+            val loadChapter = chapterIndex
+            onLoadDanmaku(loadChapter) { items ->
+                // 切集后旧一集的弹幕回调不许串到新集
+                if (chapterIndex == loadChapter) danmakuItems = items
+            }
+        }
+    }
+
+    // 亮度手势只改本窗口亮度，退出播放页恢复系统亮度
+    DisposableEffect(Unit) {
+        val activity = context.findActivity()
+        val original = activity?.window?.attributes?.screenBrightness ?: -1f
+        onDispose {
+            activity?.window?.let { window ->
+                val attrs = window.attributes
+                attrs.screenBrightness = original
+                window.attributes = attrs
+            }
+        }
+    }
 
     val player = remember {
         ExoPlayer.Builder(context).build().apply {
@@ -417,43 +453,151 @@ fun PlayerScreen(
                 update = { it.setResizeMode(aspect.resizeMode) },
                 modifier = Modifier.fillMaxSize(),
             )
-            // 手势层：双击左右快退/快进，长按倍速（松手恢复），锁定后禁用
+            // 弹幕层（不拦截触摸，位于手势层之下）
+            if (danmakuEnabled && danmakuItems.isNotEmpty()) {
+                DanmakuOverlay(
+                    items = danmakuItems,
+                    prefs = danmakuPrefs,
+                    positionMsProvider = { player.currentPosition },
+                )
+            }
+            // 手势层：双击左右快退/快进，长按倍速（松手恢复），
+            // 竖滑左半屏亮度/右半屏音量（对齐 iOS swipeLevels），锁定后禁用
             if (!locked) {
                 Box(
-                    Modifier.fillMaxSize().pointerInput(longPressSpeed, speed) {
-                        var longPressed = false
-                        detectTapGestures(
-                            onDoubleTap = { offset ->
-                                if (offset.x < size.width / 2) {
-                                    player.seekTo(
-                                        (player.currentPosition - 10_000)
-                                            .coerceAtLeast(0)
+                    Modifier.fillMaxSize()
+                        .pointerInput(longPressSpeed, speed, swipeLevels) {
+                            coroutineScope {
+                                launch {
+                                    var longPressed = false
+                                    detectTapGestures(
+                                        onDoubleTap = { offset ->
+                                            if (offset.x < size.width / 2) {
+                                                player.seekTo(
+                                                    (player.currentPosition - 10_000)
+                                                        .coerceAtLeast(0)
+                                                )
+                                                gestureText = "« 10秒"
+                                            } else {
+                                                player.seekTo(
+                                                    player.currentPosition + 10_000,
+                                                )
+                                                gestureText = "10秒 »"
+                                            }
+                                        },
+                                        onLongPress = {
+                                            longPressed = true
+                                            player.setPlaybackParameters(
+                                                PlaybackParameters(longPressSpeed),
+                                            )
+                                            gestureText = "${longPressSpeed}x 倍速中"
+                                        },
+                                        onPress = {
+                                            tryAwaitRelease()
+                                            if (longPressed) {
+                                                longPressed = false
+                                                player.setPlaybackParameters(
+                                                    PlaybackParameters(speed),
+                                                )
+                                                gestureText = ""
+                                            }
+                                        },
                                     )
-                                    gestureText = "« 10秒"
-                                } else {
-                                    player.seekTo(player.currentPosition + 10_000)
-                                    gestureText = "10秒 »"
                                 }
-                            },
-                            onLongPress = {
-                                longPressed = true
-                                player.setPlaybackParameters(
-                                    PlaybackParameters(longPressSpeed)
-                                )
-                                gestureText = "${longPressSpeed}x 倍速中"
-                            },
-                            onPress = {
-                                tryAwaitRelease()
-                                if (longPressed) {
-                                    longPressed = false
-                                    player.setPlaybackParameters(
-                                        PlaybackParameters(speed)
-                                    )
-                                    gestureText = ""
+                                if (swipeLevels) {
+                                    launch {
+                                        val audioManager = context.getSystemService(
+                                            Context.AUDIO_SERVICE,
+                                        ) as? AudioManager
+                                        var brightnessSide = true
+                                        var startFraction = 0f
+                                        var totalDrag = 0f
+                                        detectVerticalDragGestures(
+                                            onDragStart = { offset ->
+                                                brightnessSide =
+                                                    offset.x < size.width / 2
+                                                totalDrag = 0f
+                                                startFraction = if (brightnessSide) {
+                                                    val current = context
+                                                        .findActivity()?.window
+                                                        ?.attributes
+                                                        ?.screenBrightness ?: -1f
+                                                    if (current >= 0f) {
+                                                        current
+                                                    } else {
+                                                        runCatching {
+                                                            android.provider.Settings
+                                                                .System.getInt(
+                                                                    context
+                                                                        .contentResolver,
+                                                                    android.provider
+                                                                        .Settings.System
+                                                                        .SCREEN_BRIGHTNESS,
+                                                                ) / 255f
+                                                        }.getOrDefault(0.5f)
+                                                    }
+                                                } else {
+                                                    val max = audioManager
+                                                        ?.getStreamMaxVolume(
+                                                            AudioManager.STREAM_MUSIC,
+                                                        ) ?: 1
+                                                    val current = audioManager
+                                                        ?.getStreamVolume(
+                                                            AudioManager.STREAM_MUSIC,
+                                                        ) ?: 0
+                                                    if (max > 0) {
+                                                        current.toFloat() / max
+                                                    } else {
+                                                        0f
+                                                    }
+                                                }
+                                            },
+                                            onVerticalDrag = { change, dragAmount ->
+                                                change.consume()
+                                                totalDrag += dragAmount
+                                                val fraction = (startFraction -
+                                                    totalDrag / size.height)
+                                                    .coerceIn(0f, 1f)
+                                                if (brightnessSide) {
+                                                    context.findActivity()
+                                                        ?.window?.let { window ->
+                                                            val attrs =
+                                                                window.attributes
+                                                            attrs.screenBrightness =
+                                                                fraction
+                                                                    .coerceIn(
+                                                                        0.01f, 1f,
+                                                                    )
+                                                            window.attributes =
+                                                                attrs
+                                                        }
+                                                    gestureText = "亮度 " +
+                                                        "${(fraction * 100).toInt()}%"
+                                                } else {
+                                                    val max = audioManager
+                                                        ?.getStreamMaxVolume(
+                                                            AudioManager.STREAM_MUSIC,
+                                                        ) ?: 0
+                                                    if (max > 0) {
+                                                        audioManager
+                                                            ?.setStreamVolume(
+                                                                AudioManager
+                                                                    .STREAM_MUSIC,
+                                                                (fraction * max)
+                                                                    .toInt()
+                                                                    .coerceIn(0, max),
+                                                                0,
+                                                            )
+                                                    }
+                                                    gestureText = "音量 " +
+                                                        "${(fraction * 100).toInt()}%"
+                                                }
+                                            },
+                                        )
+                                    }
                                 }
-                            },
-                        )
-                    }
+                            }
+                        }
                 )
             }
             if (buffering && errorText.isBlank()) {

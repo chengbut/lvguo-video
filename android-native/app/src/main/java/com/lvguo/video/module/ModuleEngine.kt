@@ -136,6 +136,65 @@ class ModuleEngine(
     fun accountEntry(action: String, payload: JSONObject = JSONObject()): Any? =
         call("accountEntry", JSONArray().put(action).put(payload))
 
+    /** 模块是否声明弹幕能力（manifest capabilities 含 danmaku）。 */
+    val supportsDanmaku: Boolean
+        get() = manifest.capabilities.contains("danmaku")
+
+    /**
+     * danmakuIds(task) → {series, video}（对齐 iOS ModuleProvider）：
+     * 任何失败都按「无弹幕」返回 null，不打断播放。
+     */
+    fun danmakuIds(task: JSONObject): Pair<String, String>? {
+        if (!supportsDanmaku) return null
+        val result = runCatching {
+            call("danmakuIds", JSONArray().put(task)) as? JSONObject
+        }.getOrNull() ?: return null
+        val series = ModuleJson.str(result.opt("series"))
+        val video = ModuleJson.str(result.opt("video"))
+        if (series.isEmpty() || video.isEmpty()) return null
+        return series to video
+    }
+
+    /**
+     * danmaku(series, video, startMs, durationMs) → DanmakuPage
+     * （{items[{id,text,timeMs}], nextMs, total}，对齐 iOS）。
+     */
+    fun danmaku(
+        series: String, video: String, startMs: Long, durationMs: Long,
+    ): DanmakuPage {
+        val result = call(
+            "danmaku",
+            JSONArray().put(series).put(video).put(startMs).put(durationMs),
+        ) as? JSONObject ?: throw ModuleException("模块弹幕格式无效")
+        val array = result.optJSONArray("items") ?: JSONArray()
+        val items = ArrayList<DanmakuItem>()
+        for (i in 0 until minOf(array.length(), 20000)) {
+            val entry = array.optJSONObject(i) ?: continue
+            val text = ModuleJson.str(entry.opt("text")).take(500)
+            if (text.isEmpty()) continue
+            val timeMs = ModuleJson.long(entry.opt("timeMs"))
+            val id = ModuleJson.str(entry.opt("id")).ifEmpty { "$timeMs-$text" }
+            items.add(DanmakuItem(id = id, text = text, timeMs = timeMs))
+        }
+        return DanmakuPage(
+            items = items,
+            nextMs = ModuleJson.long(result.opt("nextMs")),
+            total = ModuleJson.long(result.opt("total")),
+        )
+    }
+
+    /** 取流/弹幕共用任务（字段与 Go Task 一致）。 */
+    fun mediaTask(
+        drama: DramaItem, chapter: ChapterItem, index: Int, total: Int,
+    ): JSONObject = JSONObject()
+        .put("dramaId", drama.id)
+        .put("dramaTitle", drama.title)
+        .put("chapter", chapter.raw)
+        .put("index", index)
+        .put("total", total)
+        .put("outPath", "")
+        .put("releaseStatus", "")
+
     fun close() {
         executor.shutdownNow()
     }

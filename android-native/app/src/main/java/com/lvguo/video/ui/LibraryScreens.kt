@@ -90,7 +90,11 @@ data class UiSettings(
     val skipOutroSec: Int = 0,
     val showClock: Boolean = false,
     val showSpeedMeter: Boolean = false,
+    val swipeLevels: Boolean = true,
+    val diaryUploadEnabled: Boolean = false,
+    val diaryUploadRepo: String = "chengbut/lvguo-diary",
     val danmakuEnabled: Boolean = true,
+    val danmakuPrefs: DanmakuPrefs = DanmakuPrefs(),
     val appearance: String = "跟随系统",
     val proxyEnabled: Boolean = false,
     val proxyAddress: String = "",
@@ -325,8 +329,17 @@ fun MineScreen(
     onCheckUpdate: () -> Unit = {},
     onBackup: () -> Unit = {},
     onRestore: () -> Unit = {},
+    diaryTokenDraft: String = "",
+    diaryTokenSaveFailed: Boolean = false,
+    diaryConnStatusText: String = "尚未检测",
+    diaryUploadStatusText: String? = null,
+    diaryBusy: Boolean = false,
+    onDiaryTokenChange: (String) -> Unit = {},
+    onDiaryValidate: () -> Unit = {},
+    onDiaryManualUpload: () -> Unit = {},
 ) {
     var proxyDraft by remember(settings.proxyAddress) { mutableStateOf(settings.proxyAddress) }
+    var showDanmakuSettings by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         PageHeader("我的")
         val loginModules = modules.filter { it.hasLogin }
@@ -364,6 +377,89 @@ fun MineScreen(
         SwitchRow("自动小窗", "仅后台播放开启时生效", settings.autoPip) {
             onSettingsChange(settings.copy(autoPip = it))
         }
+        // 日记自动上报（对齐 iOS「我的→播放」同组位置）：默认关；
+        // 令牌只存本机加密存储，不进设置 JSON
+        SwitchRow(
+            "日记自动上报",
+            "播放失败后自动把全部调试日记发到上报仓库，也可手动上报，省去手动截图导出",
+            settings.diaryUploadEnabled,
+        ) {
+            onSettingsChange(settings.copy(diaryUploadEnabled = it))
+        }
+        if (settings.diaryUploadEnabled) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("上报仓库", fontSize = 16.sp, modifier = Modifier.width(84.dp))
+                OutlinedTextField(
+                    settings.diaryUploadRepo,
+                    { onSettingsChange(settings.copy(diaryUploadRepo = it)) },
+                    Modifier.weight(1f),
+                    placeholder = { Text("owner/repo") },
+                    singleLine = true,
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("上报令牌", fontSize = 16.sp, modifier = Modifier.width(84.dp))
+                OutlinedTextField(
+                    diaryTokenDraft,
+                    onDiaryTokenChange,
+                    Modifier.weight(1f),
+                    placeholder = { Text("GitHub 令牌") },
+                    singleLine = true,
+                    visualTransformation =
+                        androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                )
+            }
+            Text(
+                "令牌只存本机加密存储，只发日记原文，不带账号与设备信息；留空则不发送。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+            )
+            if (diaryTokenSaveFailed) {
+                Text(
+                    "令牌保存失败，请重新粘贴",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("连接状态", fontSize = 16.sp, modifier = Modifier.weight(1f))
+                Text(
+                    diaryConnStatusText, fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = onDiaryValidate, enabled = !diaryBusy) {
+                    Text("检测连接")
+                }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onDiaryManualUpload, enabled = !diaryBusy) {
+                    Text("立即上报全部日记")
+                }
+            }
+            if (diaryUploadStatusText != null) {
+                Text(
+                    diaryUploadStatusText,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                )
+            }
+        }
         ValueRow("默认倍速", "${settings.defaultSpeed}x") {
             val speeds = listOf(0.75f, 1f, 1.25f, 1.5f, 2f)
             val next = speeds[(speeds.indexOf(settings.defaultSpeed) + 1).mod(speeds.size)]
@@ -390,9 +486,23 @@ fun MineScreen(
         SwitchRow("显示网速", "", settings.showSpeedMeter) {
             onSettingsChange(settings.copy(showSpeedMeter = it))
         }
+        SectionTitle("手势与显示")
+        SwitchRow("滑动调节亮度 / 音量", "左半屏上下滑调亮度，右半屏调音量", settings.swipeLevels) {
+            onSettingsChange(settings.copy(swipeLevels = it))
+        }
         SectionTitle("弹幕与外观")
         SwitchRow("弹幕", "", settings.danmakuEnabled) {
             onSettingsChange(settings.copy(danmakuEnabled = it))
+        }
+        if (settings.danmakuEnabled) {
+            ValueRow("弹幕设置", "字号、颜色、显示区域与屏蔽词") {
+                showDanmakuSettings = !showDanmakuSettings
+            }
+            if (showDanmakuSettings) {
+                DanmakuSettingsForm(settings.danmakuPrefs) { prefs ->
+                    onSettingsChange(settings.copy(danmakuPrefs = prefs))
+                }
+            }
         }
         ValueRow("外观", settings.appearance) {
             val opts = listOf("跟随系统", "浅色", "深色")

@@ -431,3 +431,21 @@ data class DramaDetail(
     val drama: DramaItem,
     val chapters: List<ChapterItem>,
 )
+
+/** 弹幕条目（对齐 iOS DanmakuItem / Go DanmakuItem）。 */
+data class DanmakuItem(
+    val id: String,
+    val text: String,
+    val timeMs: Long,
+    var count: Int = 1,
+) {
+    val displayText: String
+        get() = if (count > 1) "$text ×$count" else text
+}
+
+/** danmaku(series, video, startMs, durationMs) 的一页结果。 */
+data class DanmakuPage(
+    val items: List<DanmakuItem> = emptyList(),
+    val nextMs: Long = 0,
+    val total: Long = 0,
+)

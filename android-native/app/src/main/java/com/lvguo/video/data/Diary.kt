@@ -1,0 +1,753 @@
+package com.lvguo.video.data
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
+import java.net.URL
+import java.net.UnknownHostException
+import java.security.KeyStore
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * 播放调试日记（对齐 iOS Diary.swift）：环形日志上限 500 条，
+ * 条目格式 [HH:mm:ss.S] 消息；即时追写 filesDir/diary-log.txt，
+ * 启动载回，强退也留得下现场。
+ */
+object DiaryStore {
+    const val LIMIT = 500
+    private const val MAX_ENTRY_LENGTH = 2_000
+    private const val MAX_LOAD_BYTES = 512 * 1024
+
+    private val lock = Any()
+    private val ring = ArrayList<String>()
+    private var logFile: File? = null
+    private var appendsSinceRewrite = 0
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * 落失败页钩子（对齐 iOS failurePageHook）：add 检出
+     * 「播放失败：」标记即回调；上报器自记行带「日记自动上报」
+     * 字样，显式排除，防自触发递归。
+     */
+    @Volatile var failurePageHook: (() -> Unit)? = null
+
+    fun init(context: Context) {
+        synchronized(lock) {
+            if (logFile != null) return
+            val file = File(context.applicationContext.filesDir, "diary-log.txt")
+            logFile = file
+            runCatching {
+                if (!file.exists()) file.createNewFile()
+                val size = file.length()
+                val start = if (size > MAX_LOAD_BYTES) size - MAX_LOAD_BYTES else 0L
+                val bytes = file.inputStream().use { input ->
+                    if (start > 0) input.skip(start)
+                    input.readBytes()
+                }
+                var lines = String(bytes, Charsets.UTF_8).split("\n")
+                if (start > 0 && lines.isNotEmpty()) lines = lines.drop(1)
+                ring.clear()
+                ring.addAll(lines.filter { it.isNotEmpty() }.takeLast(LIMIT))
+            }
+        }
+    }
+
+    val entries: List<String>
+        get() = synchronized(lock) { ring.toList() }
+
+    val fullText: String
+        get() = entries.joinToString("\n")
+
+    fun add(message: String) {
+        val isFailure = !message.contains("日记自动上报") &&
+            message.contains("播放失败：")
+        var line = message
+            .replace("\r\n", " ⏎ ").replace("\n", " ⏎ ").replace("\r", " ⏎ ")
+        if (line.length > MAX_ENTRY_LENGTH) {
+            line = line.take(MAX_ENTRY_LENGTH) + "…（截断，原 ${line.length} 字）"
+        }
+        val entry = "[${clock()}] $line"
+        var rewrite: List<String>? = null
+        synchronized(lock) {
+            ring.add(entry)
+            if (ring.size > LIMIT) {
+                ring.subList(0, ring.size - LIMIT).clear()
+            }
+            if (ring.size >= LIMIT) {
+                appendsSinceRewrite += 1
+                if (appendsSinceRewrite >= 100) {
+                    appendsSinceRewrite = 0
+                    rewrite = ring.toList()
+                }
+            }
+        }
+        val file = logFile
+        if (file != null) {
+            ioScope.launch {
+                runCatching {
+                    val snapshot = rewrite
+                    if (snapshot != null) {
+                        file.writeText(snapshot.joinToString("\n") + "\n")
+                    } else {
+                        file.appendText(entry + "\n")
+                    }
+                }
+            }
+        }
+        if (isFailure) failurePageHook?.invoke()
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            ring.clear()
+            appendsSinceRewrite = 0
+        }
+        val file = logFile ?: return
+        ioScope.launch { runCatching { file.writeText("") } }
+    }
+
+    private fun clock(): String {
+        val c = Calendar.getInstance()
+        return "%02d:%02d:%02d.%d".format(
+            c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE),
+            c.get(Calendar.SECOND), c.get(Calendar.MILLISECOND) / 100,
+        )
+    }
+}
+
+/**
+ * 日记上报令牌的加密存取（对齐 iOS Keychain）：AndroidKeyStore
+ * AES-GCM 加密后存独立 SharedPreferences，绝不进设置 JSON /
+ * 备份明文。写入后回读校验，结果带回调用方。
+ */
+object DiaryUploadTokenStore {
+    private const val PREFS = "diary-upload-secure"
+    private const val KEY_ALIAS = "com.lvguo.video.diary-upload"
+    private const val KEY_IV = "tokenIv"
+    private const val KEY_CIPHER = "tokenCipher"
+
+    @Volatile private var cached: String? = null
+
+    private fun secretKey(): SecretKey {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)
+            ?.let { return it.secretKey }
+        val generator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore",
+        )
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build(),
+        )
+        return generator.generateKey()
+    }
+
+    fun readToken(context: Context): String {
+        cached?.let { return it }
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val ivText = prefs.getString(KEY_IV, null) ?: return ""
+        val cipherText = prefs.getString(KEY_CIPHER, null) ?: return ""
+        val text = runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE, secretKey(),
+                GCMParameterSpec(128, Base64.decode(ivText, Base64.NO_WRAP)),
+            )
+            String(
+                cipher.doFinal(Base64.decode(cipherText, Base64.NO_WRAP)),
+                Charsets.UTF_8,
+            )
+        }.getOrDefault("")
+        if (text.isNotEmpty()) cached = text
+        return text
+    }
+
+    /** 返回是否写入并回读一致；空串 = 清空（删除即目标状态，算成功）。 */
+    fun writeToken(context: Context, token: String): Boolean {
+        val trimmed = token.trim()
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        cached = null
+        if (trimmed.isEmpty()) {
+            prefs.edit().remove(KEY_IV).remove(KEY_CIPHER).apply()
+            return true
+        }
+        val ok = runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+            val encrypted = cipher.doFinal(trimmed.toByteArray(Charsets.UTF_8))
+            prefs.edit()
+                .putString(KEY_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+                .putString(
+                    KEY_CIPHER,
+                    Base64.encodeToString(encrypted, Base64.NO_WRAP),
+                )
+                .apply()
+            true
+        }.getOrDefault(false)
+        if (!ok) return false
+        cached = null
+        return readToken(context) == trimmed
+    }
+}
+
+enum class DiaryConnectionState(val label: String, val storedForm: String) {
+    CONNECTED("已连通", "connected"),
+    INVALID_TOKEN("令牌无效", "invalidToken"),
+    REPO_INACCESSIBLE("仓库不存在或无权访问", "repoInaccessible"),
+    REPO_FORMAT_INVALID("仓库格式不对", "repoFormatInvalid"),
+    TOKEN_EMPTY("令牌为空", "tokenEmpty"),
+    NETWORK_FAILED("", "networkFailed");
+
+    companion object {
+        fun fromStoredForm(raw: String): Pair<DiaryConnectionState, String>? = when {
+            raw.startsWith("networkFailed|") ->
+                NETWORK_FAILED to raw.removePrefix("networkFailed|")
+            else -> entries.firstOrNull { it.storedForm == raw }?.let { it to "" }
+        }
+    }
+}
+
+sealed class DiaryUploadOutcome(val label: String) {
+    class Sent(lineCount: Int) : DiaryUploadOutcome("已上报（$lineCount 行）")
+    class Failed(reason: String) : DiaryUploadOutcome("上报失败：$reason")
+    class Skipped(reason: String) : DiaryUploadOutcome("未上报：$reason")
+    object AlreadyRunning : DiaryUploadOutcome("正在上报中，请稍候")
+}
+
+private class DiaryUploadException(
+    val status: Int = 0,
+    val retryAfterSec: Long? = null,
+    val transportReason: String? = null,
+) : Exception(transportReason ?: "HTTP $status")
+
+/**
+ * 日记自动上报器（对齐 iOS DiaryUploader.swift）：把播放日记
+ * 全量发到用户私有仓库的 issue。
+ * 触发：失败防抖 30 秒、冷启动补发待发/内容变化、回前台补发、
+ * 设置页手动上报。瞬时失败退避重试 30→60→120→240 秒至多 4 次；
+ * 配置类错误（401/403/404）不重试。令牌只进请求头，绝不进日记。
+ */
+class DiaryUploader(
+    context: Context,
+    private val versionName: String,
+    private val versionCode: Int,
+    private val settingsProvider: () -> Pair<Boolean, String>,
+) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext
+        .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private var debounceJob: Job? = null
+    private var retryJob: Job? = null
+    private var validationJob: Job? = null
+    @Volatile private var isUploading = false
+    private var triggerCount = 0
+    private var retryAttempt = 0
+    private var lastTriggerLogAt = 0L
+    private var lastSkipSignature = ""
+    private var lastSkipAt = 0L
+    private var lastValidationState: String? = null
+
+    private enum class Source(val titleLabel: String, val logLabel: String) {
+        FAILURE("失败自动", "失败自动"),
+        LAUNCH_PENDING("启动补发", "启动补发（待发标记）"),
+        LAUNCH_CHANGED("启动补发", "启动补发（内容有变化）"),
+        FOREGROUND("启动补发", "回前台补发"),
+        MANUAL("手动上报", "手动上报"),
+    }
+
+    /** App 启动装配：装日记钩子 + 延迟 5 秒启动检查（避开启动高峰）。 */
+    fun bootstrap() {
+        DiaryStore.failurePageHook = { noteFailurePage() }
+        scope.launch {
+            delay(5_000)
+            launchCheck()
+        }
+    }
+
+    private suspend fun launchCheck() {
+        if (hasPending) {
+            if (sendBlockers().isEmpty()) {
+                DiaryStore.add("日记自动上报：启动补发待发日记")
+            }
+            performUpload(Source.LAUNCH_PENDING)
+            return
+        }
+        if (sendBlockers().isNotEmpty() || !diaryChangedSinceLastUpload) return
+        DiaryStore.add("日记自动上报：启动检测到日记有新内容，自动上报")
+        performUpload(Source.LAUNCH_CHANGED)
+    }
+
+    fun noteForegroundActive() {
+        if (!hasPending || isUploading) return
+        scope.launch {
+            if (sendBlockers().isEmpty()) {
+                DiaryStore.add("日记自动上报：回前台检测到待发日记，立即补发")
+            }
+            performUpload(Source.FOREGROUND)
+        }
+    }
+
+    fun noteFailurePage() {
+        scope.launch {
+            val blockers = sendBlockers()
+            if (blockers.isNotEmpty()) {
+                logSkip(blockers)
+                return@launch
+            }
+            triggerCount += 1
+            retryJob?.cancel(); retryJob = null; retryAttempt = 0
+            setPending()
+            val now = System.currentTimeMillis()
+            if (now - lastTriggerLogAt > 30_000) {
+                lastTriggerLogAt = now
+                DiaryStore.add("日记自动上报：失败页触发，已排队（30 秒后全量上报）")
+            }
+            scheduleDebounce()
+        }
+    }
+
+    private fun scheduleDebounce() {
+        debounceJob?.cancel()
+        debounceJob = scope.launch {
+            delay(30_000)
+            performUpload(Source.FAILURE)
+        }
+    }
+
+    suspend fun manualUpload(): DiaryUploadOutcome {
+        retryJob?.cancel(); retryJob = null; retryAttempt = 0
+        return performUpload(Source.MANUAL)
+    }
+
+    // MARK: - 发送条件
+
+    private fun sendBlockers(): List<String> {
+        val (enabled, _) = settingsProvider()
+        val blockers = ArrayList<String>()
+        if (!enabled) blockers.add("开关未开")
+        if (DiaryUploadTokenStore.readToken(appContext).isEmpty()) {
+            blockers.add("令牌为空")
+        }
+        if (repoParts == null) blockers.add("仓库格式不对")
+        return blockers
+    }
+
+    private fun logSkip(blockers: List<String>) {
+        val signature = blockers.joinToString(",")
+        val now = System.currentTimeMillis()
+        if (signature == lastSkipSignature && now - lastSkipAt < 60_000) return
+        lastSkipSignature = signature
+        lastSkipAt = now
+        DiaryStore.add("日记自动上报：跳过（${blockers.joinToString("、")}）")
+    }
+
+    private val repoParts: Pair<String, String>?
+        get() {
+            val raw = settingsProvider().second.trim()
+            val parts = raw.split("/", limit = 2)
+            if (parts.size != 2) return null
+            val owner = parts[0].trim()
+            val repo = parts[1].trim()
+            val allowed = Regex("^[A-Za-z0-9._-]+$")
+            if (!allowed.matches(owner) || !allowed.matches(repo)) return null
+            return owner to repo
+        }
+
+    private val hasPending: Boolean
+        get() = prefs.getBoolean(PENDING_KEY, false)
+
+    private fun setPending() =
+        prefs.edit().putBoolean(PENDING_KEY, true).apply()
+
+    private fun clearPending() =
+        prefs.edit().putBoolean(PENDING_KEY, false).apply()
+
+    private val diaryChangedSinceLastUpload: Boolean
+        get() {
+            val stored = prefs.getString(LAST_HASH_KEY, null) ?: return true
+            return stored != fnvHash(DiaryStore.fullText)
+        }
+
+    private fun storeLastUploadedHash() {
+        prefs.edit().putString(LAST_HASH_KEY, fnvHash(DiaryStore.fullText)).apply()
+    }
+
+    // MARK: - 上传
+
+    private suspend fun performUpload(source: Source): DiaryUploadOutcome {
+        if (isUploading) return DiaryUploadOutcome.AlreadyRunning
+        val blockers = sendBlockers()
+        val parts = repoParts
+        if (blockers.isNotEmpty() || parts == null) {
+            val legs = blockers.ifEmpty { listOf("仓库格式不对") }
+            logSkip(legs)
+            return DiaryUploadOutcome.Skipped(legs.joinToString("、"))
+        }
+        isUploading = true
+        try {
+            val triggerSnapshot = triggerCount
+            val snapshot = DiaryStore.entries
+            val lineCount = snapshot.size
+            val chunks = withContext(Dispatchers.Default) {
+                chunkText(snapshot.joinToString("\n"))
+            }
+            if (chunks.isEmpty()) {
+                clearPending()
+                DiaryStore.add("日记自动上报：日记为空，无内容可上报")
+                return DiaryUploadOutcome.Skipped("日记为空")
+            }
+            val token = DiaryUploadTokenStore.readToken(appContext)
+            var issueCreated = false
+            try {
+                var firstBody = "触发来源：${source.logLabel}\n\n" + chunks[0]
+                if (chunks.size > 1) {
+                    firstBody += "\n\n（日记共 $lineCount 行，超过单条上限，其余在后续评论）"
+                }
+                val number = createIssue(
+                    parts, token, issueTitle(source), firstBody,
+                )
+                issueCreated = true
+                for (index in 1 until chunks.size) {
+                    addComment(
+                        parts, token, number,
+                        "（续 $index/${chunks.size - 1}）\n" + chunks[index],
+                    )
+                }
+                retryAttempt = 0
+                DiaryStore.add("日记自动上报：已发送（$lineCount 行）")
+                if (triggerCount == triggerSnapshot) {
+                    clearPending()
+                    storeLastUploadedHash()
+                } else {
+                    scheduleDebounce()
+                }
+                return DiaryUploadOutcome.Sent(lineCount)
+            } catch (e: Exception) {
+                setPending()
+                val reason = failureReason(e)
+                val delaySec = if (issueCreated) null else retryDelaySec(e)
+                if (delaySec != null) {
+                    retryAttempt += 1
+                    DiaryStore.add(
+                        "日记自动上报：发送失败（$reason），${delaySec} 秒后自动重试" +
+                            "（第 $retryAttempt/$MAX_RETRY 次）",
+                    )
+                    scheduleRetry(delaySec, source)
+                } else {
+                    DiaryStore.add("日记自动上报：发送失败（$reason），已置待发，下次补发")
+                }
+                return DiaryUploadOutcome.Failed(reason)
+            }
+        } finally {
+            isUploading = false
+        }
+    }
+
+    private fun failureReason(e: Exception): String {
+        val upload = e as? DiaryUploadException ?: return "未知错误"
+        upload.transportReason?.let { return it }
+        return when (upload.status) {
+            401 -> "HTTP 401，令牌无效"
+            403, 404 -> "HTTP ${upload.status}，仓库不存在或无权访问"
+            else -> "HTTP ${upload.status}"
+        }
+    }
+
+    private fun retryDelaySec(e: Exception): Long? {
+        if (retryAttempt >= MAX_RETRY) return null
+        val upload = e as? DiaryUploadException ?: return null
+        val base = 30L shl retryAttempt
+        return when {
+            upload.transportReason != null -> base
+            upload.status == 429 || upload.status in 500..599 ->
+                minOf(maxOf(base, upload.retryAfterSec ?: 0), 900)
+            else -> null
+        }
+    }
+
+    private fun scheduleRetry(delaySec: Long, source: Source) {
+        retryJob?.cancel()
+        retryJob = scope.launch {
+            delay(delaySec * 1000)
+            performUpload(source)
+        }
+    }
+
+    private fun issueTitle(source: Source): String {
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+        return "播放日记 $stamp · 绿果 $versionName($versionCode) · ${source.titleLabel}"
+    }
+
+    // MARK: - 连接检测
+
+    /** 最近一次检测记录：状态 + 失败原因 + 时间 + 是否对应当前令牌/仓库。 */
+    fun lastConnectionCheck(): Triple<DiaryConnectionState, String, Long>? {
+        val raw = prefs.getString(CHECK_STATE_KEY, null) ?: return null
+        val (state, reason) = DiaryConnectionState.fromStoredForm(raw) ?: return null
+        return Triple(state, reason, prefs.getLong(CHECK_AT_KEY, 0L))
+    }
+
+    fun connectionCheckMatches(token: String, repo: String): Boolean {
+        val stored = prefs.getString(CHECK_FINGERPRINT_KEY, null) ?: return false
+        return stored == fingerprint(token, repo)
+    }
+
+    suspend fun validateConnection(): DiaryConnectionState {
+        validationJob?.let { it.join() }
+        var result = DiaryConnectionState.NETWORK_FAILED
+        val job = scope.launch { result = runValidation() }
+        validationJob = job
+        job.join()
+        validationJob = null
+        return result
+    }
+
+    private suspend fun runValidation(): DiaryConnectionState {
+        val state = performValidation()
+        val stored = if (state == DiaryConnectionState.NETWORK_FAILED) {
+            "networkFailed|" + lastNetworkReason
+        } else {
+            state.storedForm
+        }
+        prefs.edit()
+            .putString(CHECK_STATE_KEY, stored)
+            .putLong(CHECK_AT_KEY, System.currentTimeMillis())
+            .putString(
+                CHECK_FINGERPRINT_KEY,
+                fingerprint(
+                    DiaryUploadTokenStore.readToken(appContext),
+                    settingsProvider().second,
+                ),
+            )
+            .apply()
+        if (stored != lastValidationState) {
+            lastValidationState = stored
+            DiaryStore.add("日记自动上报：连接检测——${connectionLabel(state)}")
+        }
+        return state
+    }
+
+    private var lastNetworkReason: String = "网络错误"
+
+    fun connectionLabel(state: DiaryConnectionState): String =
+        if (state == DiaryConnectionState.NETWORK_FAILED) {
+            "网络失败（$lastNetworkReason）"
+        } else {
+            state.label
+        }
+
+    private suspend fun performValidation(): DiaryConnectionState {
+        val token = DiaryUploadTokenStore.readToken(appContext)
+        if (token.isEmpty()) return DiaryConnectionState.TOKEN_EMPTY
+        val parts = repoParts ?: return DiaryConnectionState.REPO_FORMAT_INVALID
+        return try {
+            val repoStatus = getStatusCode(
+                "https://api.github.com/repos/${parts.first}/${parts.second}",
+                token,
+            )
+            stateForStatus(repoStatus)?.let { return it }
+            val issuesStatus = getStatusCode(
+                "https://api.github.com/repos/${parts.first}/${parts.second}" +
+                    "/issues?per_page=1",
+                token,
+            )
+            stateForStatus(issuesStatus)?.let { return it }
+            DiaryConnectionState.CONNECTED
+        } catch (e: DiaryUploadException) {
+            lastNetworkReason = e.transportReason ?: "网络错误"
+            DiaryConnectionState.NETWORK_FAILED
+        }
+    }
+
+    private fun stateForStatus(status: Int): DiaryConnectionState? = when (status) {
+        in 200..299 -> null
+        401 -> DiaryConnectionState.INVALID_TOKEN
+        403, 404 -> DiaryConnectionState.REPO_INACCESSIBLE
+        else -> {
+            lastNetworkReason = "HTTP $status"
+            DiaryConnectionState.NETWORK_FAILED
+        }
+    }
+
+    // MARK: - GitHub API
+
+    private suspend fun createIssue(
+        parts: Pair<String, String>, token: String,
+        title: String, body: String,
+    ): Int {
+        val object_ = postJson(
+            "https://api.github.com/repos/${parts.first}/${parts.second}/issues",
+            token,
+            JSONObject().put("title", title).put("body", body),
+        )
+        val number = object_.optInt("number", 0)
+        if (number <= 0) throw DiaryUploadException(transportReason = "服务器响应异常")
+        return number
+    }
+
+    private suspend fun addComment(
+        parts: Pair<String, String>, token: String,
+        number: Int, body: String,
+    ) {
+        postJson(
+            "https://api.github.com/repos/${parts.first}/${parts.second}" +
+                "/issues/$number/comments",
+            token,
+            JSONObject().put("body", body),
+        )
+    }
+
+    private suspend fun postJson(
+        url: String, token: String, payload: JSONObject,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val conn = openConnection(url, token)
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        try {
+            conn.outputStream.use {
+                it.write(payload.toString().toByteArray(Charsets.UTF_8))
+            }
+            val status = conn.responseCode
+            if (status !in 200..299) {
+                throw DiaryUploadException(
+                    status = status,
+                    retryAfterSec = conn.getHeaderField("Retry-After")
+                        ?.toLongOrNull(),
+                )
+            }
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8)
+                .use { it.readText() }
+            runCatching { JSONObject(text) }.getOrElse {
+                throw DiaryUploadException(transportReason = "服务器响应异常")
+            }
+        } catch (e: DiaryUploadException) {
+            throw e
+        } catch (e: Exception) {
+            throw DiaryUploadException(transportReason = networkReason(e))
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private suspend fun getStatusCode(url: String, token: String): Int =
+        withContext(Dispatchers.IO) {
+            val conn = openConnection(url, token)
+            try {
+                conn.responseCode
+            } catch (e: Exception) {
+                throw DiaryUploadException(transportReason = networkReason(e))
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+    private fun openConnection(url: String, token: String): HttpURLConnection {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 30_000
+        conn.readTimeout = 30_000
+        conn.setRequestProperty("Authorization", "Bearer $token")
+        conn.setRequestProperty("Accept", "application/vnd.github+json")
+        conn.setRequestProperty("User-Agent", "LvguoVideo/$versionName Android")
+        return conn
+    }
+
+    private fun networkReason(e: Exception): String = when (e) {
+        is UnknownHostException -> "网络错误（无法连接服务器）"
+        is SocketTimeoutException -> "网络错误（请求超时）"
+        else -> "网络错误"
+    }
+
+    companion object {
+        private const val PREFS = "diary-upload"
+        private const val PENDING_KEY = "diaryUploadPendingV1"
+        private const val LAST_HASH_KEY = "diaryUploadLastHashV1"
+        private const val CHECK_STATE_KEY = "diaryUploadCheckStateV1"
+        private const val CHECK_AT_KEY = "diaryUploadCheckAtV1"
+        private const val CHECK_FINGERPRINT_KEY = "diaryUploadCheckFingerprintV1"
+        private const val CHUNK_LIMIT = 60_000
+        private const val MAX_RETRY = 4
+
+        /** FNV-1a 64 位哈希（与 iOS 同口径，只比对变没变）。 */
+        fun fnvHash(text: String): String {
+            var hash = 0xcbf29ce484222325uL
+            for (byte in text.toByteArray(Charsets.UTF_8)) {
+                hash = hash xor (byte.toInt() and 0xFF).toULong()
+                hash *= 0x100000001b3uL
+            }
+            return hash.toString(16)
+        }
+
+        fun fingerprint(token: String, repo: String): String =
+            fnvHash(token + "\n" + repo.trim())
+
+        /** 按行切分正文为 ≤60000 字的片（单行超限硬切），顺序与原文一致。 */
+        fun chunkText(text: String): List<String> {
+            if (text.isEmpty()) return emptyList()
+            val chunks = ArrayList<String>()
+            var currentLines = ArrayList<String>()
+            var currentCount = 0
+            fun flush() {
+                if (currentLines.isEmpty()) return
+                val joined = currentLines.joinToString("\n")
+                if (joined.isNotEmpty()) chunks.add(joined)
+                currentLines = ArrayList()
+                currentCount = 0
+            }
+            for (piece in text.split("\n")) {
+                if (piece.length > CHUNK_LIMIT) {
+                    flush()
+                    var start = 0
+                    while (piece.length - start > CHUNK_LIMIT) {
+                        chunks.add(piece.substring(start, start + CHUNK_LIMIT))
+                        start += CHUNK_LIMIT
+                    }
+                    val rest = piece.substring(start)
+                    currentLines = arrayListOf(rest)
+                    currentCount = rest.length
+                    continue
+                }
+                val added = if (currentLines.isEmpty()) piece.length
+                else piece.length + 1
+                if (currentCount + added > CHUNK_LIMIT) {
+                    flush()
+                    currentLines = arrayListOf(piece)
+                    currentCount = piece.length
+                } else {
+                    currentLines.add(piece)
+                    currentCount += added
+                }
+            }
+            flush()
+            return chunks
+        }
+    }
+}

@@ -7,13 +7,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.lvguo.video.BuildConfig
 import com.lvguo.video.module.ChapterItem
+import com.lvguo.video.module.DanmakuItem
 import com.lvguo.video.module.DramaItem
 import com.lvguo.video.module.ModuleEngine
 import com.lvguo.video.module.ModuleException
 import com.lvguo.video.module.ModuleJson
 import com.lvguo.video.module.ModuleStore
+import com.lvguo.video.ui.DanmakuPrefs
 import com.lvguo.video.ui.HomeMode
 import com.lvguo.video.ui.PlayRequest
+import com.lvguo.video.ui.processDanmaku
 import com.lvguo.video.ui.UiCategory
 import com.lvguo.video.ui.UiChapter
 import com.lvguo.video.ui.UiDownloadItem
@@ -135,6 +138,26 @@ class AppState(context: Context) {
         private set
     var backupFilePath by mutableStateOf("")
         private set
+    // 日记自动上报（对齐 iOS MineView 状态行）
+    var diaryTokenDraft by mutableStateOf("")
+        private set
+    var diaryTokenSaveFailed by mutableStateOf(false)
+        private set
+    var diaryConnStatusText by mutableStateOf("尚未检测")
+        private set
+    var diaryUploadStatusText by mutableStateOf<String?>(null)
+        private set
+    var diaryBusy by mutableStateOf(false)
+        private set
+
+    private val diaryUploader = DiaryUploader(
+        context = appContext,
+        versionName = APP_VERSION,
+        versionCode = BuildConfig.VERSION_CODE,
+        settingsProvider = {
+            settings.diaryUploadEnabled to settings.diaryUploadRepo
+        },
+    )
 
     val currentSourceName: String
         get() = modules.firstOrNull { it.isCurrent }?.name ?: ""
@@ -161,7 +184,18 @@ class AppState(context: Context) {
     fun load() {
         if (loaded) return
         loaded = true
+        DiaryStore.init(appContext)
         settings = readSettings()
+        diaryTokenDraft = DiaryUploadTokenStore.readToken(appContext)
+        refreshDiaryConnDisplay()
+        DiaryStore.add("应用启动：绿果视频 $APP_VERSION（Android）")
+        diaryUploader.bootstrap()
+        if (settings.diaryUploadEnabled &&
+            diaryTokenDraft.isNotEmpty() &&
+            diaryUploader.lastConnectionCheck() == null
+        ) {
+            validateDiaryConnection()
+        }
         homeMode = if (settingsStore.getString("homeMode", "feed") == "grid") {
             HomeMode.GRID
         } else {
@@ -711,7 +745,25 @@ class AppState(context: Context) {
         settingsStore.put("skipOutroSec", next.skipOutroSec)
         settingsStore.put("showClock", next.showClock)
         settingsStore.put("showSpeedMeter", next.showSpeedMeter)
+        settingsStore.put("swipeLevels", next.swipeLevels)
+        settingsStore.put("diaryUploadEnabled", next.diaryUploadEnabled)
+        settingsStore.put("diaryUploadRepo", next.diaryUploadRepo)
         settingsStore.put("danmakuEnabled", next.danmakuEnabled)
+        val danmaku = next.danmakuPrefs
+        settingsStore.put("danmakuScale", danmaku.scale.toDouble())
+        settingsStore.put("danmakuColor", danmaku.colorValue)
+        settingsStore.put("danmakuOpacity", danmaku.opacity.toDouble())
+        settingsStore.put("danmakuBold", danmaku.bold)
+        settingsStore.put("danmakuStroke", danmaku.stroke.toDouble())
+        settingsStore.put("danmakuShadow", danmaku.shadow.toDouble())
+        settingsStore.put("danmakuCoverage", danmaku.coverage)
+        settingsStore.put("danmakuSpeed", danmaku.speed.toDouble())
+        settingsStore.put("danmakuMerge", danmaku.merge)
+        settingsStore.put(
+            "danmakuWords",
+            JSONArray(danmaku.words.take(60)).toString(),
+        )
+        refreshDiaryConnDisplay()
         settingsStore.put("proxyEnabled", next.proxyEnabled)
         settingsStore.put("proxyAddress", next.proxyAddress)
         settingsStore.put("downloadWifiOnly", next.downloadWifiOnly)
@@ -731,7 +783,42 @@ class AppState(context: Context) {
         skipOutroSec = settingsStore.getInt("skipOutroSec", 0),
         showClock = settingsStore.getBoolean("showClock"),
         showSpeedMeter = settingsStore.getBoolean("showSpeedMeter"),
+        swipeLevels = settingsStore.getBoolean("swipeLevels", true),
+        diaryUploadEnabled = settingsStore.getBoolean("diaryUploadEnabled"),
+        diaryUploadRepo = settingsStore.getString("diaryUploadRepo", "")
+            .trim().ifEmpty { "chengbut/lvguo-diary" },
         danmakuEnabled = settingsStore.getBoolean("danmakuEnabled", true),
+        danmakuPrefs = DanmakuPrefs(
+            scale = settingsStore.getDouble("danmakuScale", 1.0)
+                .toFloat().coerceIn(0.6f, 2.0f),
+            colorValue = if (settingsStore.getInt("danmakuColor", 0) != 0) {
+                settingsStore.getInt("danmakuColor", 0)
+            } else {
+                0xFFFFFFFF.toInt()
+            },
+            opacity = settingsStore.getDouble("danmakuOpacity", 1.0)
+                .toFloat().coerceIn(0.1f, 1.0f),
+            bold = settingsStore.getBoolean("danmakuBold", true),
+            stroke = settingsStore.getDouble("danmakuStroke", 0.0)
+                .toFloat().coerceIn(0f, 6f),
+            shadow = settingsStore.getDouble("danmakuShadow", 3.0)
+                .toFloat().coerceIn(0f, 12f),
+            coverage = settingsStore.getString("danmakuCoverage", "half")
+                .takeIf { it in listOf("quarter", "half", "full") } ?: "half",
+            speed = settingsStore.getDouble("danmakuSpeed", 1.0)
+                .toFloat().coerceIn(0.5f, 2.0f),
+            merge = settingsStore.getString("danmakuMerge", "ten")
+                .takeIf { it in listOf("off", "ten", "twenty", "thirty") }
+                ?: "ten",
+            words = runCatching {
+                val array = JSONArray(
+                    settingsStore.getString("danmakuWords", "[]"),
+                )
+                (0 until array.length()).mapNotNull {
+                    array.optString(it).takeIf { word -> word.isNotEmpty() }
+                }.take(60)
+            }.getOrDefault(emptyList()),
+        ),
         appearance = when (settingsStore.themeMode) {
             "light" -> "浅色"
             "dark" -> "深色"
@@ -1403,6 +1490,128 @@ class AppState(context: Context) {
         message = "已恢复备份（历史/收藏 $count 条，设置已还原）"
     }
 
+    // MARK: - 日记自动上报（对齐 iOS DiaryUploader + MineView）
+
+    fun onForeground() = diaryUploader.noteForegroundActive()
+
+    /** 播放失败落日记（触发自动上报钩子，与 iOS 同口径）。 */
+    fun notePlaybackFailure(reason: String) {
+        DiaryStore.add("播放失败：$reason")
+    }
+
+    fun updateDiaryToken(token: String) {
+        diaryTokenDraft = token
+        val ok = DiaryUploadTokenStore.writeToken(appContext, token)
+        if (!ok && !diaryTokenSaveFailed) {
+            DiaryStore.add("日记自动上报：令牌写入加密存储失败")
+        }
+        diaryTokenSaveFailed = !ok
+        refreshDiaryConnDisplay()
+    }
+
+    fun validateDiaryConnection() {
+        if (diaryBusy) return
+        diaryBusy = true
+        diaryConnStatusText = "检测中…"
+        scope.launch {
+            diaryUploader.validateConnection()
+            refreshDiaryConnDisplay()
+            diaryBusy = false
+        }
+    }
+
+    fun manualDiaryUpload() {
+        if (diaryBusy) return
+        diaryBusy = true
+        scope.launch {
+            val outcome = diaryUploader.manualUpload()
+            diaryUploadStatusText = outcome.label
+            diaryBusy = false
+        }
+    }
+
+    private fun refreshDiaryConnDisplay() {
+        val record = diaryUploader.lastConnectionCheck()
+        diaryConnStatusText = when {
+            record == null -> "尚未检测"
+            !diaryUploader.connectionCheckMatches(
+                DiaryUploadTokenStore.readToken(appContext),
+                settings.diaryUploadRepo,
+            ) -> "令牌或仓库已变更，待重新检测"
+            else -> {
+                val (state, reason, at) = record
+                val label = if (state == DiaryConnectionState.NETWORK_FAILED) {
+                    "网络失败（$reason）"
+                } else {
+                    state.label
+                }
+                val time = SimpleDateFormat("HH:mm", Locale.getDefault())
+                    .format(Date(at))
+                "$label · $time"
+            }
+        }
+    }
+
+    // MARK: - 弹幕（对齐 iOS DanmakuController.load）
+
+    /**
+     * 加载某集弹幕：模块声明 danmaku 能力才取；danmakuIds 失败
+     * 按无弹幕处理（回调空表），分页拉取至多 40 页/20000 条，
+     * 屏蔽词过滤 + 重复合并后回调。本地/文件源不走这里。
+     */
+    fun loadDanmaku(
+        drama: UiDrama, chapterIndex: Int,
+        onResult: (List<DanmakuItem>) -> Unit,
+    ) {
+        if (!settings.danmakuEnabled) {
+            onResult(emptyList())
+            return
+        }
+        val prefs = settings.danmakuPrefs
+        scope.launch {
+            val items = withContext(Dispatchers.IO) {
+                runCatching {
+                    val engine = engineFor(drama) ?: return@runCatching emptyList()
+                    if (!engine.supportsDanmaku) return@runCatching emptyList()
+                    val chapters = chaptersRaw[drama.id]
+                        ?: fetchDetail(drama).second
+                    val chapter = chapters.getOrNull(chapterIndex)
+                        ?: return@runCatching emptyList()
+                    val raw = dramaRaw[drama.id] ?: DramaItem(
+                        id = drama.id, source = drama.source,
+                        sourceId = sourceIdOf(drama), title = drama.title,
+                        desc = drama.desc, coverURL = drama.coverUrl,
+                        totalEpisodes = drama.totalEpisodes,
+                    )
+                    val task = engine.mediaTask(
+                        raw, chapter, chapterIndex, chapters.size,
+                    )
+                    val ids = engine.danmakuIds(task)
+                        ?: return@runCatching emptyList()
+                    val collected = ArrayList<DanmakuItem>()
+                    var startMs = 0L
+                    for (pageIndex in 0 until 40) {
+                        val page = runCatching {
+                            engine.danmaku(
+                                ids.first, ids.second,
+                                startMs, 10 * 60 * 1000L,
+                            )
+                        }.getOrNull() ?: break
+                        collected.addAll(page.items)
+                        if (collected.size >= 20000) break
+                        if (page.nextMs <= startMs || page.items.isEmpty()) break
+                        startMs = page.nextMs
+                        if (page.total > 0 && collected.size >= page.total) break
+                    }
+                    processDanmaku(
+                        collected.take(20000), prefs.words, prefs.mergeSeconds,
+                    )
+                }.getOrDefault(emptyList())
+            }
+            onResult(items)
+        }
+    }
+
     fun refreshDiagnostics() {
         scope.launch {
             diagnosticsText = withContext(Dispatchers.IO) { buildDiagnostics() }
@@ -1435,6 +1644,10 @@ class AppState(context: Context) {
                 "backup",
             ).absolutePath
         )
+        val diary = DiaryStore.entries
+        lines.add("")
+        lines.add("播放日记（${diary.size} 行）：")
+        lines.addAll(diary)
         return lines.joinToString("\n")
     }
 

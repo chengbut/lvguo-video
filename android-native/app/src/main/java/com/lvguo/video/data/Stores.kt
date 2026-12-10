@@ -255,6 +255,15 @@ class SettingsStore(context: Context) {
     @Synchronized
     fun put(key: String, value: Int) { dict.put(key, value); save() }
 
+    @Synchronized
+    fun getDouble(key: String, default: Double = 0.0): Double =
+        (dict.opt(key) as? Number)?.toDouble()
+            ?: dict.opt(key)?.toString()?.toDoubleOrNull()
+            ?: default
+
+    @Synchronized
+    fun put(key: String, value: Double) { dict.put(key, value); save() }
+
     // 外观（对齐 iOS AppearanceStore）
     var themeMode: String
         get() = getString("themeMode", "system")

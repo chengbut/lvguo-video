@@ -153,6 +153,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 回前台：日记待发标记立即补发（对齐 iOS scenePhase 回 active）。 */
+    override fun onResume() {
+        super.onResume()
+        appState.onForeground()
+    }
+
     /** 退后台：播放页登记了自动小窗动作时进 PiP。 */
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
@@ -352,6 +358,17 @@ fun LvguoApp(
                             autoPip = settings.autoPip,
                             showClock = settings.showClock,
                             showSpeedMeter = settings.showSpeedMeter,
+                            swipeLevels = settings.swipeLevels,
+                            danmakuEnabled = settings.danmakuEnabled,
+                            danmakuPrefs = settings.danmakuPrefs,
+                            onLoadDanmaku = { chapterIndex, callback ->
+                                appState.loadDanmaku(
+                                    req.drama, chapterIndex, callback,
+                                )
+                            },
+                            onError = { reason ->
+                                appState.notePlaybackFailure(reason)
+                            },
                             isFavorite = appState.isFavorite(req.drama.id),
                             onBack = { playRequest = null },
                             onChapterChange = {
@@ -525,6 +542,23 @@ fun LvguoApp(
                                 } else {
                                     onRestoreFromFile()
                                 }
+                            },
+                            diaryTokenDraft = appState.diaryTokenDraft,
+                            diaryTokenSaveFailed =
+                                appState.diaryTokenSaveFailed,
+                            diaryConnStatusText =
+                                appState.diaryConnStatusText,
+                            diaryUploadStatusText =
+                                appState.diaryUploadStatusText,
+                            diaryBusy = appState.diaryBusy,
+                            onDiaryTokenChange = {
+                                appState.updateDiaryToken(it)
+                            },
+                            onDiaryValidate = {
+                                appState.validateDiaryConnection()
+                            },
+                            onDiaryManualUpload = {
+                                appState.manualDiaryUpload()
                             },
                         )
                     }
