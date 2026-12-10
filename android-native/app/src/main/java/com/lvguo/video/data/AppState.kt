@@ -6,13 +6,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.lvguo.video.BuildConfig
+import com.lvguo.video.module.CatalogCategory
 import com.lvguo.video.module.ChapterItem
 import com.lvguo.video.module.DanmakuItem
 import com.lvguo.video.module.DramaItem
+import com.lvguo.video.module.DramaPage
 import com.lvguo.video.module.ModuleEngine
 import com.lvguo.video.module.ModuleException
 import com.lvguo.video.module.ModuleJson
 import com.lvguo.video.module.ModuleStore
+import com.lvguo.video.ui.CoverLoader
 import com.lvguo.video.ui.DanmakuPrefs
 import com.lvguo.video.ui.HomeMode
 import com.lvguo.video.ui.PlayRequest
@@ -31,7 +34,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -91,7 +96,28 @@ class AppState(context: Context) {
         private set
     var searchLoading by mutableStateOf(false)
         private set
+    var searchLoadingMore by mutableStateOf(false)
+        private set
+    var searchHasMore by mutableStateOf(false)
+        private set
+    /** 已提交的搜索词（空 = 还没搜，页面显示最近搜索；对齐 iOS submittedQuery）。 */
+    var searchQuery by mutableStateOf("")
+        private set
+    /** 页内搜索错误（失败/加载更多失败/模块 warning），页内展示+重试。 */
+    var searchError by mutableStateOf("")
+        private set
     var searchHistory by mutableStateOf<List<String>>(emptyList())
+        private set
+    /** 封面模糊会话模式 off/adult/all（对齐 iOS CoverBlurState，眼睛按钮切换）。 */
+    var coverBlurMode by mutableStateOf("off")
+        private set
+    /** 当前模块是否声明 adult（封面模糊「仅限制级」判定）。 */
+    var currentModuleAdult by mutableStateOf(false)
+        private set
+    /** 推荐流停留位置（切 tab/进详情返回后恢复，不回第一条）。 */
+    var feedPageIndex by mutableStateOf(0)
+        private set
+    var feedPageItemId by mutableStateOf("")
         private set
     var historyItems by mutableStateOf<List<UiHistoryItem>>(emptyList())
         private set
@@ -172,7 +198,18 @@ class AppState(context: Context) {
     private var homePage = 0
     private var homeGeneration = 0
     private var searchGeneration = 0
+    private var searchPage = 0
     private var detailRequestId = ""
+    /** 当前条目所属模块（切源识别旧源条目残留，对齐 iOS itemsModuleId）。 */
+    private var itemsModuleId = ""
+    /**
+     * 混排状态（对齐 iOS 2.2.14）：合成「推荐」选中时各成分分类各自的
+     * 下一页页码与 hasMore 分开记，成分进度不一致时不互相拖累。
+     */
+    private val mixedNextPages = HashMap<String, Int>()
+    private val mixedHasMore = HashMap<String, Boolean>()
+    /** 旧版单开关 blurCovers 迁移标记（load 时落盘新键，见 readSettings）。 */
+    private var blurLegacyMigrated = false
 
     fun close() = scope.cancel()
 
@@ -186,7 +223,21 @@ class AppState(context: Context) {
         if (loaded) return
         loaded = true
         DiaryStore.init(appContext)
+        CoverLoader.init(appContext)
         settings = readSettings()
+        if (blurLegacyMigrated) {
+            // 旧单开关迁移落盘新键，之后不再走迁移分支
+            settingsStore.put("blurCoversButton", settings.blurCoversButton)
+            settingsStore.put("blurCoversLaunch", settings.blurCoversLaunch)
+            settingsStore.put("blurAllCovers", settings.blurAllCovers)
+        }
+        // 封面模糊会话初值（对齐 iOS CoverBlurState.init）：
+        // 显示眼睛按钮时取「开屏自动模糊」模式，否则关闭
+        coverBlurMode = if (settings.blurCoversButton) {
+            settings.blurCoversLaunch
+        } else {
+            "off"
+        }
         diaryTokenDraft = DiaryUploadTokenStore.readToken(appContext)
         refreshDiaryConnDisplay()
         DiaryStore.add("应用启动：绿果视频 $APP_VERSION（Android）")
@@ -233,6 +284,8 @@ class AppState(context: Context) {
     }
 
     private fun publishModules() {
+        currentModuleAdult = moduleStore.currentModule
+            ?.manifest?.adult == true
         modules = moduleStore.modules.map { m ->
             UiModuleItem(
                 id = m.id,
@@ -267,101 +320,313 @@ class AppState(context: Context) {
 
     // MARK: - 首页 / 分类 / 分页
 
+    /**
+     * 首页刷新（对齐 iOS HomeView.reloadFromModule）：先读落盘缓存秒显
+     * （分类 + 选中 + 第一页），再后台刷新替换；无缓存才走骨架加载态。
+     * 刷新失败且已有缓存时静默保留缓存内容（只记日记），不拿错误打扰。
+     * 有缓存时分类刷新与第一页刷新并行（模块引擎单实例串行执行，
+     * 结构上并行、实际排队，见清单 8.5）。
+     */
     fun refreshHome() {
         val generation = ++homeGeneration
-        val wantedCategoryId = selectedCategoryId
-        homeLoading = true
         homeWarning = ""
         scope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    val engine = moduleStore.currentEngine()
-                        ?: throw ModuleException("还没有可用源模块，去「我的 → 资源模块管理」安装")
-                    val cats = runCatching { engine.categories() }.getOrDefault(emptyList())
-                    val categoryId = when {
-                        cats.any { it.id == wantedCategoryId } -> wantedCategoryId
-                        cats.isNotEmpty() -> cats.first().id
-                        else -> ""
-                    }
-                    Triple(cats, categoryId, engine.catalogPage(1, categoryId))
+            val moduleId = moduleStore.currentSourceId
+            var restoredFromCache = false
+            if (moduleId.isNotEmpty() &&
+                (homeItems.isEmpty() || itemsModuleId != moduleId)
+            ) {
+                val cached = withContext(Dispatchers.IO) {
+                    CatalogCache.load(appContext, moduleId)
                 }
                 if (generation != homeGeneration) return@launch
-                categories = result.first.map { UiCategory(it.id, it.name) }
-                selectedCategoryId = result.second
-                homePage = 1
-                homeItems = result.third.items.map { cacheAndMap(it) }
-                homeHasMore = result.third.hasMore
-                homeWarning = result.third.warning
+                if (cached != null) {
+                    restoredFromCache = true
+                    publishCachedCatalog(moduleId, cached)
+                }
+            }
+            val engine = moduleStore.currentEngine()
+            if (engine == null) {
+                if (generation != homeGeneration) return@launch
+                categories = emptyList()
+                homeItems = emptyList()
+                selectedCategoryId = ""
+                homeHasMore = false
+                homeWarning =
+                    "还没有可用源模块，去「我的 → 资源模块管理」安装"
+                homeLoading = false
+                return@launch
+            }
+            if (restoredFromCache && selectedCategoryId.isNotEmpty()) {
+                homeLoading = false
+                coroutineScope {
+                    val categoryTask = async {
+                        refreshCategories(generation)
+                    }
+                    loadFirstPage(
+                        generation = generation,
+                        keepItemsOnFailure = true,
+                    )
+                    categoryTask.await()
+                }
+                return@launch
+            }
+            homeLoading = !restoredFromCache
+            try {
+                val cats = withContext(Dispatchers.IO) { engine.categories() }
+                if (generation != homeGeneration) return@launch
+                val withMixed = applyMixedCategory(cats.map {
+                    UiCategory(it.id, it.name)
+                })
+                categories = withMixed
+                selectedCategoryId = when {
+                    withMixed.any { it.id == selectedCategoryId } ->
+                        selectedCategoryId
+                    withMixed.isNotEmpty() -> withMixed.first().id
+                    else -> ""
+                }
+                // 无分类的模块仍按空分类拉目录（保留 Android 既有兜底）；
+                // 已有内容时刷新失败保留旧内容（手动刷新同口径）
+                loadFirstPage(
+                    generation = generation,
+                    keepItemsOnFailure = restoredFromCache ||
+                        homeItems.isNotEmpty(),
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (generation != homeGeneration) return@launch
-                homeItems = emptyList()
-                homeHasMore = false
-                homeWarning = e.message ?: "首页加载失败"
+                if (!restoredFromCache) {
+                    homeWarning = e.message ?: "首页加载失败"
+                } else {
+                    DiaryStore.add(
+                        "首页后台刷新失败，保留缓存内容：${e.message}"
+                    )
+                }
             } finally {
                 if (generation == homeGeneration) homeLoading = false
             }
+        }
+    }
+
+    /** 缓存载荷上屏（含混排合成项维护与老版本缓存选中迁移，同 iOS）。 */
+    private fun publishCachedCatalog(
+        moduleId: String,
+        cached: CatalogCache.Payload,
+    ) {
+        val cachePredatesMixed = cached.categories.none {
+            it.id == MIXED_CATEGORY_ID
+        }
+        categories = applyMixedCategory(cached.categories.map {
+            UiCategory(it.id, it.name)
+        })
+        selectedCategoryId = cached.selectedCategory
+        // 老版本缓存（无合成项）默认选中是第一个真实分类，升级后改选
+        // 合成「推荐」；新版本缓存尊重用户原选中不动（同 iOS 2.2.14）
+        if (cachePredatesMixed &&
+            selectedCategoryId != MIXED_CATEGORY_ID &&
+            categories.any { it.id == MIXED_CATEGORY_ID }
+        ) {
+            val firstReal = categories.firstOrNull {
+                it.id != MIXED_CATEGORY_ID
+            }
+            if (firstReal != null && selectedCategoryId == firstReal.id) {
+                selectedCategoryId = MIXED_CATEGORY_ID
+            }
+        }
+        if (categories.none { it.id == selectedCategoryId }) {
+            selectedCategoryId = categories.firstOrNull()?.id ?: ""
+        }
+        homeItems = deduped(cached.items.map { cacheAndMap(it) })
+        itemsModuleId = moduleId
+        homePage = 1
+        homeHasMore = cached.hasMore
+        // 混排成分进度按缓存第一页重置：下一页从第 2 页起
+        mixedNextPages.clear()
+        mixedHasMore.clear()
+        mixedComponents().forEach { component ->
+            mixedNextPages[component.id] = 2
+            mixedHasMore[component.id] = cached.hasMore
+        }
+        prefetchHomeCovers()
+    }
+
+    /** 分类表单独刷新：只换分类表、不动已选分类；失败静默保留缓存分类。 */
+    private suspend fun refreshCategories(generation: Int) {
+        val engine = moduleStore.currentEngine() ?: return
+        try {
+            val fresh = withContext(Dispatchers.IO) { engine.categories() }
+            if (generation != homeGeneration || fresh.isEmpty()) return
+            categories = applyMixedCategory(fresh.map {
+                UiCategory(it.id, it.name)
+            })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            DiaryStore.add(
+                "首页分类刷新失败，保留缓存分类：${e.message}"
+            )
         }
     }
 
     fun selectCategory(category: UiCategory) {
         if (category.id == selectedCategoryId) return
         selectedCategoryId = category.id
-        refreshHomeKeepingCategory()
-    }
-
-    /** 切分类只重拉目录页，不再拉 categories（refreshHome 会把选中项校正回首个）。 */
-    private fun refreshHomeKeepingCategory() {
         val generation = ++homeGeneration
-        val categoryId = selectedCategoryId
-        homeLoading = true
         homeWarning = ""
         scope.launch {
-            try {
+            loadFirstPage(generation = generation, keepItemsOnFailure = false)
+        }
+    }
+
+    /**
+     * 第一页加载（单分类/混排分流）。成功落盘缓存 + 预取封面；
+     * 失败按 keepItemsOnFailure 决定保留旧内容还是报错清空（同 iOS）。
+     */
+    private suspend fun loadFirstPage(
+        generation: Int,
+        keepItemsOnFailure: Boolean,
+    ) {
+        val engine = moduleStore.currentEngine() ?: return
+        val moduleId = moduleStore.currentSourceId
+        val categoryId = selectedCategoryId
+        homeLoading = true
+        try {
+            val rawItems: List<DramaItem>
+            val hasMore: Boolean
+            val warning: String
+            if (categoryId == MIXED_CATEGORY_ID) {
+                val mixed = fetchFirstMixedPage(engine)
+                rawItems = mixed.first
+                hasMore = mixed.second
+                warning = mixed.third
+            } else {
                 val page = withContext(Dispatchers.IO) {
-                    val engine = moduleStore.currentEngine()
-                        ?: throw ModuleException("还没有可用源模块")
                     engine.catalogPage(1, categoryId)
                 }
-                if (generation != homeGeneration) return@launch
-                homePage = 1
-                homeItems = page.items.map { cacheAndMap(it) }
-                homeHasMore = page.hasMore
-                homeWarning = page.warning
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (generation != homeGeneration) return@launch
+                rawItems = page.items
+                hasMore = page.hasMore
+                warning = page.warning
+            }
+            if (generation != homeGeneration) return
+            homeItems = deduped(rawItems.map { cacheAndMap(it) })
+            itemsModuleId = moduleId
+            homePage = 1
+            homeHasMore = hasMore
+            homeWarning = warning
+            prefetchHomeCovers()
+            val snapshotCategories = categories.map {
+                CatalogCategory(it.id, it.name)
+            }
+            withContext(Dispatchers.IO) {
+                CatalogCache.save(
+                    appContext,
+                    moduleId,
+                    CatalogCache.Payload(
+                        categories = snapshotCategories,
+                        selectedCategory = categoryId,
+                        items = rawItems,
+                        hasMore = hasMore,
+                    ),
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (generation != homeGeneration) return
+            if (keepItemsOnFailure && homeItems.isNotEmpty()) {
+                DiaryStore.add(
+                    "首页第一页刷新失败，保留缓存内容：${e.message}"
+                )
+            } else {
+                homeWarning = e.message ?: "加载失败"
                 homeItems = emptyList()
                 homeHasMore = false
-                homeWarning = e.message ?: "加载失败"
-            } finally {
-                if (generation == homeGeneration) homeLoading = false
+            }
+        } finally {
+            if (generation == homeGeneration) homeLoading = false
+        }
+    }
+
+    /**
+     * 混排第一页（对齐 iOS loadFirstMixedPage）：各成分第 1 页并发拉、
+     * 按成分顺序交错合并。成分失败跳过并记日记（页码不前进、下轮
+     * 重试），其余照常出；全部失败抛第一个错误走统一失败口径。
+     * 返回 (交错条目, hasMore, 首个 warning)。
+     */
+    private suspend fun fetchFirstMixedPage(
+        engine: ModuleEngine,
+    ): Triple<List<DramaItem>, Boolean, String> {
+        val components = mixedComponents()
+        mixedNextPages.clear()
+        mixedHasMore.clear()
+        components.forEach {
+            mixedNextPages[it.id] = 1
+            mixedHasMore[it.id] = true
+        }
+        if (components.isEmpty()) return Triple(emptyList(), false, "")
+        val results = fetchMixedPages(
+            engine,
+            components.map { it.id to 1 },
+        )
+        val successPages = ArrayList<List<DramaItem>>()
+        var firstWarning = ""
+        var firstError: Exception? = null
+        for ((component, result) in results) {
+            result.onSuccess { fetched ->
+                successPages.add(fetched.items)
+                mixedNextPages[component] = 2
+                mixedHasMore[component] = fetched.hasMore
+                if (firstWarning.isEmpty()) firstWarning = fetched.warning
+            }.onFailure { error ->
+                if (firstError == null) {
+                    firstError = error as? Exception
+                        ?: ModuleException(error.message ?: "加载失败")
+                }
+                val name = categories.firstOrNull { it.id == component }
+                    ?.name ?: component
+                DiaryStore.add(
+                    "混排：分类 $name 第一页失败，本轮跳过：${error.message}"
+                )
             }
         }
+        if (successPages.isEmpty()) {
+            throw firstError ?: ModuleException("加载失败")
+        }
+        return Triple(
+            interleaved(successPages),
+            mixedHasMore.values.any { it },
+            firstWarning,
+        )
     }
 
     fun loadMoreHome() {
         if (homeLoading || !homeHasMore) return
         val generation = homeGeneration
-        val nextPage = homePage + 1
         val categoryId = selectedCategoryId
         homeLoading = true
         scope.launch {
             try {
-                val page = withContext(Dispatchers.IO) {
-                    val engine = moduleStore.currentEngine()
-                        ?: throw ModuleException("还没有可用源模块")
-                    engine.catalogPage(nextPage, categoryId)
+                val engine = moduleStore.currentEngine()
+                    ?: throw ModuleException("还没有可用源模块")
+                if (categoryId == MIXED_CATEGORY_ID) {
+                    loadNextMixedPage(engine, generation)
+                } else {
+                    val nextPage = homePage + 1
+                    val page = withContext(Dispatchers.IO) {
+                        engine.catalogPage(nextPage, categoryId)
+                    }
+                    if (generation != homeGeneration) return@launch
+                    homePage = nextPage
+                    homeItems = deduped(
+                        homeItems + page.items.map { cacheAndMap(it) }
+                    )
+                    homeHasMore = page.hasMore
+                    if (page.warning.isNotEmpty()) {
+                        homeWarning = page.warning
+                    }
+                    prefetchHomeCovers()
                 }
-                if (generation != homeGeneration) return@launch
-                homePage = nextPage
-                val known = homeItems.map { it.id }.toSet()
-                homeItems = homeItems + page.items.map { cacheAndMap(it) }
-                    .filter { it.id !in known }
-                homeHasMore = page.hasMore
-                if (page.warning.isNotEmpty()) homeWarning = page.warning
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -374,42 +639,280 @@ class AppState(context: Context) {
         }
     }
 
+    /**
+     * 混排加载更多（对齐 iOS loadNextMixedPage）：仍有下一页的成分各拉
+     * 其下一页，交错合并后追加。成分失败跳过（页码不前进，下轮重试）；
+     * 全部失败抛错写 warning，与单分类加载更多同一口径。
+     */
+    private suspend fun loadNextMixedPage(
+        engine: ModuleEngine,
+        generation: Int,
+    ) {
+        val pending = mixedComponents().filter {
+            mixedHasMore[it.id] == true
+        }
+        if (pending.isEmpty()) {
+            homeHasMore = false
+            return
+        }
+        val requests = pending.map {
+            it.id to (mixedNextPages[it.id] ?: 1)
+        }
+        val results = fetchMixedPages(engine, requests)
+        if (generation != homeGeneration) return
+        val successPages = ArrayList<List<DramaItem>>()
+        var firstError: Exception? = null
+        var highestPage = homePage
+        for ((component, result) in results) {
+            val requestedPage = requests.first { it.first == component }.second
+            result.onSuccess { fetched ->
+                successPages.add(fetched.items)
+                mixedNextPages[component] = requestedPage + 1
+                mixedHasMore[component] = fetched.hasMore
+                highestPage = maxOf(highestPage, requestedPage)
+            }.onFailure { error ->
+                if (firstError == null) {
+                    firstError = error as? Exception
+                        ?: ModuleException(error.message ?: "加载更多失败")
+                }
+                val name = categories.firstOrNull { it.id == component }
+                    ?.name ?: component
+                DiaryStore.add(
+                    "混排：分类 $name 第 $requestedPage 页失败，" +
+                        "本轮跳过：${error.message}"
+                )
+            }
+        }
+        if (successPages.isEmpty()) {
+            throw firstError ?: ModuleException("加载更多失败")
+        }
+        homeItems = deduped(
+            homeItems + interleaved(successPages).map { cacheAndMap(it) }
+        )
+        homePage = highestPage
+        homeHasMore = mixedHasMore.values.any { it }
+        prefetchHomeCovers()
+    }
+
+    /**
+     * 混排取页：给定的 (成分分类 id, 页码) 一起并发拉，逐个收成败，
+     * 按入参顺序返回。单成分失败不拖垮整轮（同 iOS fetchMixedPages）。
+     */
+    private suspend fun fetchMixedPages(
+        engine: ModuleEngine,
+        requests: List<Pair<String, Int>>,
+    ): List<Pair<String, Result<DramaPage>>> = coroutineScope {
+        requests.map { (categoryId, page) ->
+            async(Dispatchers.IO) {
+                categoryId to runCatching {
+                    engine.catalogPage(page, categoryId)
+                }
+            }
+        }.awaitAll()
+    }
+
+    /**
+     * 混排成分识别（对齐 iOS mixedComponents）：分类名含「漫剧」/
+     * 「真人」/「AI」（大小写不敏感）各算一个成分，同种只取分类表里
+     * 先出现的一个；返回顺序 = 分类表出现顺序。合成项本身不算成分。
+     */
+    private fun mixedComponents(
+        from: List<UiCategory> = categories,
+    ): List<UiCategory> {
+        val components = ArrayList<UiCategory>()
+        val seenKinds = HashSet<String>()
+        for (category in from) {
+            if (category.id == MIXED_CATEGORY_ID) continue
+            val kind = when {
+                category.name.contains("漫剧") -> "漫剧"
+                category.name.contains("真人") -> "真人"
+                category.name.contains("ai", ignoreCase = true) -> "AI"
+                else -> null
+            } ?: continue
+            if (!seenKinds.add(kind)) continue
+            components.add(category)
+        }
+        return components
+    }
+
+    /**
+     * 合成「推荐」分类维护（对齐 iOS applyMixedCategoryIfNeeded）：
+     * 成分 ≥2 个才启用混排，合成项插到分类表最前面；成分不足时摘掉
+     * 残留合成项。纯函数版（入参分类表 → 出参分类表），选中回落由
+     * 调用方按 selectedCategoryId 是否还在表里处理。
+     */
+    private fun applyMixedCategory(
+        cats: List<UiCategory>,
+    ): List<UiCategory> {
+        val componentCount = mixedComponents(cats).size
+        val hasSynthetic = cats.any { it.id == MIXED_CATEGORY_ID }
+        return when {
+            componentCount >= 2 && !hasSynthetic ->
+                listOf(UiCategory(MIXED_CATEGORY_ID, "推荐")) + cats
+            componentCount < 2 && hasSynthetic ->
+                cats.filter { it.id != MIXED_CATEGORY_ID }
+            else -> cats
+        }
+    }
+
+    /** 多页条目 1:1:1 轮流交错合并（对齐 iOS interleaved）。 */
+    private fun <T> interleaved(pages: List<List<T>>): List<T> {
+        val merged = ArrayList<T>(pages.sumOf { it.size })
+        var index = 0
+        while (true) {
+            var appended = false
+            for (pageItems in pages) {
+                if (index < pageItems.size) {
+                    merged.add(pageItems[index])
+                    appended = true
+                }
+            }
+            if (!appended) break
+            index++
+        }
+        return merged
+    }
+
+    /** 条目按 id 去重，只留第一条（分页重叠时防网格 key 身份错乱）。 */
+    private fun deduped(items: List<UiDrama>): List<UiDrama> {
+        val seen = HashSet<String>(items.size)
+        return items.filter { seen.add(it.id) }
+    }
+
+    /** 封面预取：已加载条目的封面先入缓存，快滑到时直接命中。 */
+    private fun prefetchHomeCovers() {
+        CoverLoader.prefetch(homeItems.map { it.coverUrl })
+    }
+
+    /** 首页眼睛按钮：会话模糊模式在 关闭 ↔ 全部 之间切换（同 iOS）。 */
+    fun toggleCoverBlur() {
+        coverBlurMode = if (coverBlurMode == "off") "all" else "off"
+    }
+
+    /**
+     * 封面是否模糊（对齐 iOS CoverBlurState.blurs）：显示眼睛按钮 &&
+     * (探索面 || 模糊所有界面) && (模式=全部 || (模式=仅限制级 &&
+     * 当前模块声明 adult))。explore=true 为首页/搜索/推荐流。
+     */
+    fun blursCover(explore: Boolean): Boolean {
+        if (!settings.blurCoversButton) return false
+        if (!explore && !settings.blurAllCovers) return false
+        return when (coverBlurMode) {
+            "all" -> true
+            "adult" -> currentModuleAdult
+            else -> false
+        }
+    }
+
     fun updateHomeMode(mode: HomeMode) {
         homeMode = mode
         settingsStore.put("homeMode", if (mode == HomeMode.FEED) "feed" else "grid")
         publishModules()
     }
 
-    // MARK: - 搜索
+    // MARK: - 搜索（对齐 iOS SearchView：分页/最近搜索/页内错误重试）
 
     fun search(query: String) {
         val q = query.trim()
         if (q.isEmpty()) return
+        searchQuery = q
         searchHistory = (listOf(q) + searchHistory.filter { it != q }).take(20)
         settingsStore.put("searchHistory", JSONArray(searchHistory).toString())
         val generation = ++searchGeneration
         searchLoading = true
+        searchError = ""
         scope.launch {
             try {
                 val page = withContext(Dispatchers.IO) {
                     val engine = moduleStore.currentEngine()
-                        ?: throw ModuleException("还没有可用源模块")
+                        ?: throw ModuleException(
+                            "还没有可用的站源模块，先去「资源」页安装。"
+                        )
                     engine.search(1, q)
                 }
                 if (generation != searchGeneration) return@launch
-                searchResults = page.items.map { cacheAndMap(it) }
-                if (page.warning.isNotEmpty()) message = page.warning
+                searchResults = deduped(page.items.map { cacheAndMap(it) })
+                searchPage = 1
+                searchHasMore = page.hasMore
+                searchError = page.warning
+                CoverLoader.prefetch(searchResults.map { it.coverUrl })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (generation == searchGeneration) {
                     searchResults = emptyList()
-                    message = e.message ?: "搜索失败"
+                    searchHasMore = false
+                    searchError = e.message ?: "搜索失败"
                 }
             } finally {
                 if (generation == searchGeneration) searchLoading = false
             }
         }
+    }
+
+    /** 搜索分页加载更多（对齐 iOS loadMore）：失败保留已有结果，页内报错可重试。 */
+    fun loadMoreSearch() {
+        if (!searchHasMore || searchLoadingMore || searchLoading) return
+        val generation = searchGeneration
+        val q = searchQuery
+        if (q.isEmpty()) return
+        searchLoadingMore = true
+        scope.launch {
+            try {
+                val nextPage = searchPage + 1
+                val page = withContext(Dispatchers.IO) {
+                    val engine = moduleStore.currentEngine()
+                        ?: throw ModuleException("还没有可用源模块")
+                    engine.search(nextPage, q)
+                }
+                if (generation != searchGeneration) return@launch
+                searchResults = deduped(
+                    searchResults + page.items.map { cacheAndMap(it) }
+                )
+                searchPage = nextPage
+                searchHasMore = page.hasMore
+                searchError = page.warning
+                // 只预取新一页（旧页封面已预取过，同 iOS 批次 B）
+                CoverLoader.prefetch(page.items.map { it.coverURL })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (generation == searchGeneration) {
+                    searchError = e.message ?: "加载更多失败"
+                }
+            } finally {
+                if (generation == searchGeneration) {
+                    searchLoadingMore = false
+                }
+            }
+        }
+    }
+
+    /** 页内重试：已有结果时重试加载更多，否则重搜第一页。 */
+    fun retrySearch() {
+        if (searchResults.isNotEmpty() && searchHasMore) {
+            loadMoreSearch()
+        } else if (searchQuery.isNotEmpty()) {
+            search(searchQuery)
+        }
+    }
+
+    /** 清除最近搜索（对齐 iOS「清除」按钮，落盘空数组）。 */
+    fun clearSearchHistory() {
+        searchHistory = emptyList()
+        settingsStore.put("searchHistory", JSONArray().toString())
+    }
+
+    /** 打开搜索时复位到最近搜索态（对齐 iOS 每次推入搜索页的初始态）。 */
+    fun resetSearch() {
+        searchGeneration++
+        searchQuery = ""
+        searchResults = emptyList()
+        searchHasMore = false
+        searchError = ""
+        searchLoading = false
+        searchLoadingMore = false
+        searchPage = 0
     }
 
     private fun readSearchHistory(): List<String> {
@@ -445,6 +948,14 @@ class AppState(context: Context) {
             }
         }
     }
+
+    /** 跨条目合季查找（3.6）：引擎在此私有层，状态机在 DetailSeasons。 */
+    suspend fun lookupSeasons(drama: UiDrama): List<UiSeasonEntry> =
+        withContext(Dispatchers.IO) {
+            val engine = engineFor(drama) ?: return@withContext emptyList()
+            val active = drama.copy(sourceId = sourceIdOf(drama)).toDramaItem()
+            DetailSeasons.lookup(engine, active).map { it.toUi() }
+        }
 
     /** 后台线程调用：detail 并缓存原始 drama/chapters。 */
     private fun fetchDetail(drama: UiDrama): Pair<DramaItem, List<ChapterItem>> {
@@ -633,8 +1144,13 @@ class AppState(context: Context) {
     fun onFeedPageChanged(index: Int) {
         val items = homeItems
         if (index !in items.indices) return
+        // 记停留位置：切 tab/进详情返回后恢复到这一条，不回第一条
+        feedPageIndex = index
+        feedPageItemId = items[index].id
         resolveFeed(items[index])
-        items.getOrNull(index + 1)?.let { resolveFeed(it) } // 预取下一条
+        // 预取下一条（影子预备播放器要用）与下下条地址（对齐 iOS +1/+2 预热）
+        items.getOrNull(index + 1)?.let { resolveFeed(it) }
+        items.getOrNull(index + 2)?.let { resolveFeed(it) }
         if (index >= items.size - 3) loadMoreHome()
     }
 
@@ -828,12 +1344,44 @@ class AppState(context: Context) {
         settingsStore.put("downloadWifiOnly", next.downloadWifiOnly)
         settingsStore.pureBlack = next.pureBlack
         settingsStore.themeColorName = next.themeColor
-        settingsStore.blurAllCovers = next.blurCovers
+        // 外观三件套 + 封面模糊（iOS AppearanceStore 键名/口径）
+        settingsStore.put("historyTab", next.historyTab)
+        settingsStore.put("launchOnFavorites", next.launchOnFavorites)
+        settingsStore.put("blurCoversButton", next.blurCoversButton)
+        settingsStore.put("blurCoversLaunch", next.blurCoversLaunch)
+        settingsStore.put("blurAllCovers", next.blurAllCovers)
         downloadStore.wifiOnly = next.downloadWifiOnly
         if (!next.downloadWifiOnly) downloadStore.pump()
     }
 
-    private fun readSettings(): UiSettings = UiSettings(
+    private fun readSettings(): UiSettings {
+        // 封面模糊读入（iOS AppearanceStore 口径）：historyTab 默认开、
+        // blurAllCovers 默认开、blurCoversLaunch 默认 off（旧键
+        // blurCoversOnLaunch=true 迁移为 all）。
+        // 旧版 Android 只有一个「模糊封面」总开关，写在 blurAllCovers
+        // 键上：它为 true 且新键从未写过 = 旧开关开着，迁移为
+        // 显示眼睛按钮 + 开屏全部模糊，保住原可见行为（load 时落盘）。
+        val storedLaunch = settingsStore.getString("blurCoversLaunch", "")
+        val legacyBlurOn = settingsStore.getBoolean("blurAllCovers", false) &&
+            !settingsStore.getBoolean("blurCoversButton", false) &&
+            storedLaunch.isEmpty()
+        blurLegacyMigrated = legacyBlurOn
+        val blurButton = legacyBlurOn ||
+            settingsStore.getBoolean("blurCoversButton", false)
+        val blurLaunch = when {
+            legacyBlurOn -> "all"
+            storedLaunch in listOf("off", "adult", "all") -> storedLaunch
+            settingsStore.getBoolean("blurCoversOnLaunch", false) -> "all"
+            else -> "off"
+        }
+        // 从未配置过新方案（按钮/开屏键都没写过）时 blurAllCovers
+        // 按 iOS 默认开，不被旧版默认写入的 false 误关
+        val blurAll = if (!blurButton && storedLaunch.isEmpty()) {
+            true
+        } else {
+            settingsStore.getBoolean("blurAllCovers", true)
+        }
+        return UiSettings(
         backgroundPlay = settingsStore.backgroundPlay,
         autoPip = settingsStore.autoPip,
         defaultSpeed = settingsStore.getString("defaultSpeed", "1.0").toFloatOrNull() ?: 1f,
@@ -908,9 +1456,16 @@ class AppState(context: Context) {
         downloadWifiOnly = settingsStore.getBoolean("downloadWifiOnly", true),
         pureBlack = settingsStore.pureBlack,
         themeColor = settingsStore.themeColorName,
-        blurCovers = settingsStore.blurAllCovers,
+        historyTab = settingsStore.getBoolean("historyTab", true),
+        launchOnFavorites = settingsStore.getBoolean(
+            "launchOnFavorites", false,
+        ),
+        blurCoversButton = blurButton,
+        blurCoversLaunch = blurLaunch,
+        blurAllCovers = blurAll,
         versionText = APP_VERSION,
-    )
+        )
+    }
 
     // MARK: - 模块管理（安装 URL/文件、启停、设当前、删除）
 
@@ -943,6 +1498,7 @@ class AppState(context: Context) {
             val wasCurrent = module.isCurrent
             withContext(Dispatchers.IO) {
                 moduleStore.uninstall(module.id)
+                CatalogCache.clear(appContext, module.id)
                 ensureCurrentModule()
             }
             publishModules()
@@ -1731,6 +2287,8 @@ class AppState(context: Context) {
     }
 
     fun clearCache() {
+        // 封面层连带清（内存 + 磁盘；磁盘在 cacheDir 下本就整目录清）
+        CoverLoader.clear()
         scope.launch {
             val freed = withContext(Dispatchers.IO) {
                 var total = 0L
@@ -1888,9 +2446,15 @@ class AppState(context: Context) {
         homeItems = emptyList()
         homeHasMore = false
         homeWarning = ""
-        searchResults = emptyList()
+        itemsModuleId = ""
+        mixedNextPages.clear()
+        mixedHasMore.clear()
+        feedPageIndex = 0
+        feedPageItemId = ""
+        resetSearch()
         feedVariants = emptyMap()
         feedErrors = emptyMap()
+        feedLoadingIds = emptySet()
         variantCache.clear()
         chaptersRaw.clear()
     }
@@ -1936,5 +2500,8 @@ class AppState(context: Context) {
 
     companion object {
         val APP_VERSION: String = BuildConfig.VERSION_NAME
+
+        /** 混排合成「推荐」分类固定 id（同 iOS mixedCategoryId）。 */
+        const val MIXED_CATEGORY_ID = "__mixed_recommend__"
     }
 }

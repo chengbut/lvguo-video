@@ -1,6 +1,13 @@
 package com.lvguo.video.ui
 
-import android.graphics.BitmapFactory
+import android.graphics.Bitmap
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -17,11 +24,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -45,11 +54,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asComposeRenderEffect
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -66,11 +79,7 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
 
 /*
  * UI 层占位模型：字段与 iOS ModuleModels（DramaItem/ChapterItem/MediaVariant/
@@ -112,37 +121,85 @@ data class PlayRequest(
 
 enum class HomeMode { FEED, GRID }
 
-/** 无 Coil 依赖的封面加载；失败/无图显示标题首字占位，横竖封面撑满裁切。 */
+/**
+ * 封面图（对齐 iOS CoverImageView + CoverLoader）：走 CoverLoader 双层
+ * 缓存 + 降采样 + 在途合并；命中内存缓存直接显示不淡入，网络载入
+ * 淡入 0.25 秒；格子复用到新 URL 先撤旧图不串图。失败/无图显示标题
+ * 首字占位。blur 为封面模糊判定结果（数据层 blursCover 算好传入）。
+ */
 @Composable
-fun CoverImage(url: String, title: String, modifier: Modifier = Modifier, blur: Boolean = false) {
-    var bitmap by remember(url) { mutableStateOf<android.graphics.Bitmap?>(null) }
+fun CoverImage(
+    url: String,
+    title: String,
+    modifier: Modifier = Modifier,
+    blur: Boolean = false,
+    maxPixelSize: Int = 512,
+) {
+    var bitmap by remember(url) { mutableStateOf(CoverLoader.cached(url)) }
+    var fadedIn by remember(url) {
+        mutableStateOf(CoverLoader.cached(url) != null)
+    }
     LaunchedEffect(url) {
         if (url.isBlank()) return@LaunchedEffect
-        bitmap = withContext(Dispatchers.IO) {
-            runCatching {
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.connectTimeout = 8000; conn.readTimeout = 8000
-                conn.inputStream.use { BitmapFactory.decodeStream(it) }
-            }.getOrNull()
+        if (bitmap != null) return@LaunchedEffect
+        val loaded = CoverLoader.load(url, maxPixelSize)
+        if (loaded != null) {
+            bitmap = loaded
+            fadedIn = true
+        }
+    }
+    val alpha by animateFloatAsState(
+        targetValue = if (fadedIn) 1f else 0f,
+        animationSpec = tween(250),
+        label = "coverFade",
+    )
+    // API 31 以下无 RenderEffect：先缩成小图再放大显示，
+    // 线性插值即毛玻璃效果，模糊判定不落空
+    val shown = remember(bitmap, blur) {
+        val bmp = bitmap
+        if (bmp != null && blur &&
+            android.os.Build.VERSION.SDK_INT < 31
+        ) {
+            Bitmap.createScaledBitmap(
+                bmp,
+                (bmp.width / 16).coerceAtLeast(1),
+                (bmp.height / 16).coerceAtLeast(1),
+                true,
+            )
+        } else {
+            bmp
         }
     }
     Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant), Alignment.Center) {
         val bmp = bitmap
-        if (bmp != null) Image(bmp.asImageBitmap(), title,
-            Modifier.fillMaxSize().then(
-                if (blur && android.os.Build.VERSION.SDK_INT >= 31) {
-                    Modifier.graphicsLayer {
-                        renderEffect = android.graphics.RenderEffect
-                            .createBlurEffect(24f, 24f, android.graphics.Shader.TileMode.CLAMP)
-                            .asComposeRenderEffect()
+        if (bmp != null && shown != null) {
+            Image(
+                shown.asImageBitmap(), title,
+                Modifier.fillMaxSize().alpha(alpha).then(
+                    if (blur &&
+                        android.os.Build.VERSION.SDK_INT >= 31
+                    ) {
+                        Modifier.graphicsLayer {
+                            renderEffect = android.graphics.RenderEffect
+                                .createBlurEffect(
+                                    24f, 24f,
+                                    android.graphics.Shader.TileMode.CLAMP,
+                                )
+                                .asComposeRenderEffect()
+                        }
+                    } else {
+                        Modifier
                     }
-                } else {
-                    Modifier
-                }
-            ),
-            contentScale = ContentScale.Crop)
-        else Text(title.take(2).ifBlank { "绿果" }, fontSize = 22.sp,
-            fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                ),
+                contentScale = ContentScale.Crop,
+            )
+        } else {
+            Text(
+                title.take(2).ifBlank { "绿果" }, fontSize = 22.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
@@ -172,7 +229,12 @@ fun DramaCard(drama: UiDrama, progress: Float = 0f, blurCover: Boolean = false, 
 }
 
 @Composable
-fun EmptyState(text: String, actionLabel: String? = null, onAction: (() -> Unit)? = null) {
+fun EmptyState(
+    text: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+    description: String = "",
+) {
     Column(Modifier.fillMaxSize().padding(32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center) {
@@ -181,6 +243,11 @@ fun EmptyState(text: String, actionLabel: String? = null, onAction: (() -> Unit)
         Spacer(Modifier.height(14.dp))
         Text(text, fontSize = 15.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (description.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(description, fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         if (actionLabel != null && onAction != null) {
             Spacer(Modifier.height(12.dp))
             Box(Modifier.glassSurface(RoundedCornerShape(50), elevation = 2.dp)
@@ -197,6 +264,80 @@ fun GlassIconButton(icon: LvIcon, onClick: () -> Unit) {
     Box(Modifier.size(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp)
         .clickable { onClick() }, contentAlignment = Alignment.Center) {
         LvIconView(icon, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+/** 封面模糊眼睛按钮（对照 iOS eye / eye.slash，Icons.kt 无此图标就地绘制）。 */
+@Composable
+private fun EyeGlassButton(blurred: Boolean, onClick: () -> Unit) {
+    val tint = MaterialTheme.colorScheme.onSurface
+    Box(Modifier.size(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+        .clickable { onClick() }, contentAlignment = Alignment.Center) {
+        Canvas(Modifier.size(20.dp)) {
+            val w = size.width
+            val h = size.height
+            val outline = Path().apply {
+                moveTo(w * 0.04f, h * 0.50f)
+                quadraticBezierTo(w * 0.50f, h * 0.02f, w * 0.96f, h * 0.50f)
+                quadraticBezierTo(w * 0.50f, h * 0.98f, w * 0.04f, h * 0.50f)
+                close()
+            }
+            drawPath(outline, tint, style = Stroke(width = w * 0.09f))
+            drawCircle(tint, radius = w * 0.16f, center = center)
+            if (!blurred) {
+                // eye.slash：未模糊时带斜杠（同 iOS mode == off 显示 eye.slash）
+                drawLine(
+                    tint,
+                    Offset(w * 0.14f, h * 0.88f),
+                    Offset(w * 0.86f, h * 0.12f),
+                    strokeWidth = w * 0.10f,
+                )
+            }
+        }
+    }
+}
+
+/** 首页加载骨架（对齐 iOS HomeSkeletonGrid）：无缓存冷启动时格子占位+呼吸透明度。 */
+@Composable
+private fun HomeSkeletonGrid(columns: Int) {
+    val transition = rememberInfiniteTransition(label = "skeleton")
+    val alpha by transition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.55f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "skeletonAlpha",
+    )
+    LazyVerticalGrid(
+        GridCells.Fixed(columns), Modifier.fillMaxSize().alpha(alpha),
+        contentPadding = PaddingValues(
+            start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp,
+        ),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        userScrollEnabled = false,
+    ) {
+        items(9) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    Modifier.fillMaxWidth().aspectRatio(2f / 3f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                )
+                Box(
+                    Modifier.fillMaxWidth().height(10.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                )
+                Box(
+                    Modifier.width(56.dp).height(10.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                )
+            }
+        }
     }
 }
 
@@ -231,13 +372,35 @@ fun HomeScreen(
     onFeedRetry: (UiDrama) -> Unit = {},
     onFeedProgress: (UiDrama, Long, Long) -> Unit = { _, _, _ -> },
     blurCovers: Boolean = false,
+    /** 封面模糊眼睛按钮（外观设置开启才显示；blurred = 会话模式非 off）。 */
+    showBlurButton: Boolean = false,
+    coverBlurred: Boolean = false,
+    onToggleBlur: () -> Unit = {},
+    /** 是否有可用当前源（无模块空态引导去资源页，对齐 iOS 1.13）。 */
+    hasModule: Boolean = true,
+    onOpenResources: () -> Unit = {},
+    /** 推荐流可见性仲裁：切 tab/开子页时为 false，当前条暂停（对齐 iOS gate）。 */
+    feedActive: Boolean = true,
+    /** 推荐流恢复位置（切 tab/进详情返回后回到这一条）。 */
+    initialFeedIndex: Int = 0,
+    initialFeedItemId: String = "",
+    // 搜索分页/状态（对齐 iOS SearchView）
+    searchQuery: String = "",
+    searchLoading: Boolean = false,
+    searchLoadingMore: Boolean = false,
+    searchHasMore: Boolean = false,
+    searchError: String = "",
+    onLoadMoreSearch: () -> Unit = {},
+    onRetrySearch: () -> Unit = {},
+    onClearSearchHistory: () -> Unit = {},
+    onResetSearch: () -> Unit = {},
 ) {
     var mode by remember(initialMode) { mutableStateOf(initialMode) }
     var searching by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     val columns = gridColumns() // span lambda 非 Composable，先捕获列数
     Column(Modifier.fillMaxSize()) {
-        // 对照 iOS 页头：源名玻璃胶囊 + 玻璃圆钮（搜索/模式/刷新），无文字按钮
+        // 对照 iOS 页头：源名玻璃胶囊 + 玻璃圆钮（眼睛/搜索/模式/刷新），无文字按钮
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             if (sourceName.isNotBlank()) {
@@ -250,7 +413,18 @@ fun HomeScreen(
                 Text("绿果视频", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.weight(1f))
-            GlassIconButton(if (searching) LvIcon.CLOSE else LvIcon.SEARCH) { searching = !searching }
+            if (showBlurButton) {
+                EyeGlassButton(coverBlurred) { onToggleBlur() }
+                Spacer(Modifier.size(8.dp))
+            }
+            GlassIconButton(if (searching) LvIcon.CLOSE else LvIcon.SEARCH) {
+                searching = !searching
+                if (searching) {
+                    // 每次打开搜索回到最近搜索态（对齐 iOS 推入搜索页）
+                    query = ""
+                    onResetSearch()
+                }
+            }
             Spacer(Modifier.size(8.dp))
             GlassIconButton(if (mode == HomeMode.FEED) LvIcon.GRID else LvIcon.PLAY) {
                 mode = if (mode == HomeMode.FEED) HomeMode.GRID else HomeMode.FEED
@@ -265,26 +439,134 @@ fun HomeScreen(
                 .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(query, { query = it }, Modifier.weight(1f),
-                    placeholder = { Text("搜剧名") }, singleLine = true)
+                    placeholder = {
+                        Text(
+                            if (sourceName.isNotBlank()) "在 $sourceName 中搜索"
+                            else "搜剧名"
+                        )
+                    }, singleLine = true)
                 Spacer(Modifier.size(8.dp))
                 Button(onClick = { if (query.isNotBlank()) onSearch(query.trim()) }) {
                     Text("搜")
                 }
             }
-            if (searchHistory.isNotEmpty()) {
-                LazyRow(Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(searchHistory) { h ->
-                        GlassChip(h) { query = h; onSearch(h) }
+            when {
+                !hasModule -> EmptyState(
+                    "还没有可用的站源模块，先去「资源」页安装。",
+                    "去资源页", onOpenResources,
+                )
+                searchQuery.isEmpty() -> {
+                    if (searchHistory.isEmpty()) {
+                        Text(
+                            "输入关键词搜索当前站源的内容",
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    } else {
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "最近搜索", fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = onClearSearchHistory) {
+                                Text("清除", fontSize = 12.sp)
+                            }
+                        }
+                        LazyRow(
+                            Modifier.padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(searchHistory) { h ->
+                                GlassChip(h) { query = h; onSearch(h) }
+                            }
+                        }
                     }
                 }
-            }
-            if (searchResults.isEmpty()) EmptyState(if (loading) "搜索中…" else "输入剧名搜索当前源")
-            else LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                items(searchResults, key = { it.id }) { DramaCard(it, blurCover = blurCovers) { onOpenDrama(it) } }
+                searchLoading && searchResults.isEmpty() -> Column(
+                    Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    CircularProgressIndicator()
+                    Spacer(Modifier.height(12.dp))
+                    Text("正在搜索…", fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                searchError.isNotBlank() && searchResults.isEmpty() -> Column(
+                    Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("搜索失败", fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold)
+                    Text(searchError, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.error)
+                    Box(Modifier.glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                        .clickable { onRetrySearch() }
+                        .padding(horizontal = 20.dp, vertical = 10.dp)) {
+                        Text("重试", fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium)
+                    }
+                }
+                searchResults.isEmpty() -> EmptyState(
+                    "没有找到相关内容",
+                    description = "换个关键词试试。",
+                )
+                else -> LazyVerticalGrid(
+                    GridCells.Fixed(columns), Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    if (searchError.isNotBlank()) {
+                        // 已有结果时加载更多失败也要看得见、能重试（同 iOS）
+                        item(span = { GridItemSpan(columns) }) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    searchError, fontSize = 13.sp, maxLines = 2,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = onRetrySearch) {
+                                    Text("重试")
+                                }
+                            }
+                        }
+                    }
+                    items(searchResults, key = { it.id }) {
+                        DramaCard(it, blurCover = blurCovers) { onOpenDrama(it) }
+                    }
+                    if (searchHasMore) {
+                        item(span = { GridItemSpan(columns) }) {
+                            Box(
+                                Modifier.fillMaxWidth().padding(8.dp),
+                                Alignment.Center,
+                            ) {
+                                if (searchLoadingMore) {
+                                    CircularProgressIndicator()
+                                } else {
+                                    Box(Modifier.fillMaxWidth()
+                                        .glassSurface(
+                                            RoundedCornerShape(50),
+                                            elevation = 2.dp,
+                                        )
+                                        .clickable { onLoadMoreSearch() }
+                                        .padding(vertical = 10.dp),
+                                        contentAlignment = Alignment.Center) {
+                                        Text("加载更多", fontSize = 15.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             return@Column
         }
@@ -299,27 +581,72 @@ fun HomeScreen(
             }
             Spacer(Modifier.height(8.dp))
         }
-        if (warning.isNotBlank()) Text(warning, fontSize = 13.sp,
-            color = MaterialTheme.colorScheme.error,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-        when {
-            loading && items.isEmpty() -> Box(Modifier.fillMaxSize(), Alignment.Center) {
-                CircularProgressIndicator()
+        if (warning.isNotBlank()) {
+            // 错误卡 + 重试（对照 iOS stationContent errorText 卡片）
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                    .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
+                    .background(
+                        MaterialTheme.colorScheme.error.copy(alpha = 0.08f),
+                        RoundedCornerShape(16.dp),
+                    )
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(warning, fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.weight(1f))
+                TextButton(onClick = onRefresh) { Text("重试") }
             }
-            items.isEmpty() -> EmptyState("当前源暂无内容，换个源或刷新试试", "刷新", onRefresh)
+        }
+        when {
+            !hasModule && items.isEmpty() && !loading -> EmptyState(
+                "还没有可用的站源模块",
+                "去资源页", onOpenResources,
+                description =
+                    "去「资源」页从 URL 安装一个模块，或先装内置示例模块验证链路。",
+            )
+            loading && items.isEmpty() -> HomeSkeletonGrid(columns)
+            items.isEmpty() -> EmptyState(
+                "这个分类暂时没有内容",
+                "刷新", onRefresh,
+                description = "换个分类看看。",
+            )
             mode == HomeMode.FEED -> {
-                // 首条变化（切分类/换源/刷新出新内容）时 pager 回到第一页
+                // 首条变化（切分类/换源/刷新出新内容）时 pager 重建；
+                // 恢复位置优先按条目 id 对位，其次按下标钳制
                 key(items.firstOrNull()?.id, selectedCategoryId) {
-                    val pager = rememberPagerState(pageCount = { items.size })
+                    val restoreIndex = remember {
+                        val byId = items.indexOfFirst {
+                            it.id == initialFeedItemId
+                        }
+                        when {
+                            byId >= 0 -> byId
+                            else -> initialFeedIndex.coerceIn(
+                                0, (items.size - 1).coerceAtLeast(0),
+                            )
+                        }
+                    }
+                    val pager = rememberPagerState(
+                        initialPage = restoreIndex,
+                        pageCount = { items.size },
+                    )
                     LaunchedEffect(pager.currentPage, items.size) {
                         onFeedPageChanged(pager.currentPage)
                     }
-                    VerticalPager(pager, Modifier.fillMaxSize()) { page ->
+                    VerticalPager(
+                        pager, Modifier.fillMaxSize(),
+                        // 下一页提前组合：影子预备播放器先 prepare，
+                        // 滑到即播（有界预备池，只预备下一条）
+                        beyondViewportPageCount = 1,
+                    ) { page ->
                         val drama = items[page]
-                        // 只播当前页：非当前页只显示封面，不建播放器
                         FeedPage(
                             drama = drama,
                             isCurrent = page == pager.currentPage,
+                            isNext = page == pager.currentPage + 1,
+                            feedActive = feedActive,
+                            blurCover = blurCovers,
                             variant = feedVariants[drama.id]
                                 ?.firstOrNull { it.isDefault }
                                 ?: feedVariants[drama.id]?.firstOrNull(),
@@ -337,7 +664,17 @@ fun HomeScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                items(items, key = { it.id }) { DramaCard(it, blurCover = blurCovers) { onOpenDrama(it) } }
+                itemsIndexed(items, key = { _, it -> it.id }) { index, drama ->
+                    // 分页提前量（对齐 iOS）：滚到距尾部约两行就预拉下一页
+                    LaunchedEffect(index, items.size) {
+                        if (hasMore && !loading &&
+                            index >= items.size - 6
+                        ) {
+                            onLoadMore()
+                        }
+                    }
+                    DramaCard(drama, blurCover = blurCovers) { onOpenDrama(drama) }
+                }
                 if (hasMore) item(span = { GridItemSpan(columns) }) {
                     Box(Modifier.fillMaxWidth().padding(8.dp), Alignment.Center) {
                         if (loading) CircularProgressIndicator()
@@ -356,15 +693,22 @@ fun HomeScreen(
 }
 
 /**
- * 推荐流一页：当前页自动 resolve（数据层）并 ExoPlayer 播放（正常声音、
- * 循环第 1 集），滑走即暂停释放；取流/播放失败显示封面 + 重试；
- * 点画面暂停/继续，点「播放」带进度进全屏续播。
+ * 推荐流一页：当前页自动播放（正常声音、循环第 1 集）；下一页影子
+ * 预备（prepare 但暂停静音，滑到即播，有界池=1）；滑走超过下一页
+ * 即释放。暂停仲裁（对齐 iOS gate）：只有 当前页 && feedActive
+ * （首页 tab 可见且无子页覆盖）&& 前台 && 非用户暂停 才出声播放，
+ * 任一不成立立即暂停——切 tab/进详情/退后台都不会双声道。
+ * 取流/播放失败显示封面 + 重试；点画面暂停/继续，点「播放」带进度
+ * 进全屏续播。
  */
 @OptIn(UnstableApi::class)
 @Composable
 private fun FeedPage(
     drama: UiDrama,
     isCurrent: Boolean,
+    isNext: Boolean = false,
+    feedActive: Boolean = true,
+    blurCover: Boolean = false,
     variant: UiVariant?,
     resolveError: String,
     resolving: Boolean,
@@ -377,17 +721,22 @@ private fun FeedPage(
     var playError by remember(drama.id) { mutableStateOf("") }
     var retryTick by remember(drama.id) { mutableIntStateOf(0) }
     var userPaused by remember(drama.id) { mutableStateOf(false) }
+    var lifecycleResumed by remember { mutableStateOf(true) }
     // 进度只在点「播放」/离开时读，不参与重组
     val positionMs = remember(drama.id) { mutableLongStateOf(0L) }
     val errorText = playError.ifEmpty { resolveError }
-    val showPlayer = isCurrent && variant != null && playError.isEmpty()
+    // 当前页播放、下一页影子预备；其余页只显示封面，不建播放器
+    val showPlayer = (isCurrent || isNext) &&
+        variant != null && playError.isEmpty()
+    val shouldPlay = isCurrent && feedActive &&
+        lifecycleResumed && !userPaused
 
     val player = if (showPlayer) {
         remember(drama.id, variant?.url, retryTick) {
             ExoPlayer.Builder(context).build().apply {
                 repeatMode = Player.REPEAT_MODE_ONE
-                volume = 1f
-                playWhenReady = true
+                volume = 0f
+                playWhenReady = false
             }
         }
     } else {
@@ -406,9 +755,8 @@ private fun FeedPage(
             player.prepare()
             // 滑回这一页/重试时从离开的进度续播，不从头播
             if (positionMs.longValue > 0) player.seekTo(positionMs.longValue)
-            player.playWhenReady = !userPaused
             onDispose {
-                // 滑走/进全屏/切 tab：记进度后暂停释放，只播当前页
+                // 滑走/进全屏/切 tab：记进度后暂停释放
                 val pos = player.currentPosition.coerceAtLeast(0)
                 val dur = player.duration.takeIf { it > 0 } ?: 0L
                 if (pos > 0) onProgress(pos, dur)
@@ -417,19 +765,26 @@ private fun FeedPage(
                 player.release()
             }
         }
-        LaunchedEffect(player) {
+        // 暂停仲裁单一出口：shouldPlay 变化即应用（影子页恒暂停静音）
+        LaunchedEffect(player, shouldPlay) {
+            player.volume = if (shouldPlay) 1f else 0f
+            player.playWhenReady = shouldPlay
+            if (!shouldPlay) player.pause()
+        }
+        LaunchedEffect(player, isCurrent) {
+            if (!isCurrent) return@LaunchedEffect
             while (true) {
                 positionMs.longValue = player.currentPosition.coerceAtLeast(0)
                 delay(500)
             }
         }
-        // 退后台暂停、回前台续播（用户手动暂停的不自动续）
+        // 退后台暂停、回前台按仲裁恢复（用户手动暂停的不自动续）
         val lifecycleOwner = LocalLifecycleOwner.current
-        DisposableEffect(lifecycleOwner, player) {
+        DisposableEffect(lifecycleOwner) {
             val observer = LifecycleEventObserver { _, event ->
                 when (event) {
-                    Lifecycle.Event.ON_PAUSE -> player.pause()
-                    Lifecycle.Event.ON_RESUME -> if (!userPaused) player.play()
+                    Lifecycle.Event.ON_PAUSE -> lifecycleResumed = false
+                    Lifecycle.Event.ON_RESUME -> lifecycleResumed = true
                     else -> Unit
                 }
             }
@@ -439,7 +794,7 @@ private fun FeedPage(
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        if (player != null) {
+        if (player != null && isCurrent) {
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
@@ -451,7 +806,6 @@ private fun FeedPage(
                 update = { it.player = player },
                 modifier = Modifier.fillMaxSize().clickable {
                     userPaused = !userPaused
-                    if (userPaused) player.pause() else player.play()
                 },
             )
             if (userPaused) {
@@ -462,7 +816,10 @@ private fun FeedPage(
                 }
             }
         } else {
-            CoverImage(drama.coverUrl, drama.title, Modifier.fillMaxSize())
+            CoverImage(
+                drama.coverUrl, drama.title, Modifier.fillMaxSize(),
+                blur = blurCover, maxPixelSize = 720,
+            )
             when {
                 isCurrent && errorText.isNotEmpty() -> Column(
                     Modifier.align(Alignment.Center).padding(24.dp),
@@ -481,9 +838,11 @@ private fun FeedPage(
                         onRetry()
                     }) { Text("重试") }
                 }
-                isCurrent && (resolving || variant == null) -> CircularProgressIndicator(
-                    color = Color.White, modifier = Modifier.align(Alignment.Center)
-                )
+                isCurrent && (resolving || variant == null) ->
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        modifier = Modifier.align(Alignment.Center),
+                    )
             }
         }
         Column(

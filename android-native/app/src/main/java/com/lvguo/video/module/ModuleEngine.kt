@@ -140,6 +140,48 @@ class ModuleEngine(
     val supportsDanmaku: Boolean
         get() = manifest.capabilities.contains("danmaku")
 
+    /** 模块是否声明分季能力（manifest capabilities 含 seasons）。 */
+    val supportsSeasons: Boolean
+        get() = manifest.capabilities.contains("seasons")
+
+    /**
+     * seasons(sourceId) → 季列表原始项（选季约定，移植 iOS
+     * ModuleProvider.fetchSeasons）：每项保留完整 drama 并补扁平
+     * 字段 id/dramaId/sourceId/title/cover/remark/totalEpisode，
+     * 建菜单见 Models.buildSeasonEntries。返回 null = 模块未声明
+     * 能力、调用失败或形状不对（调用方回退标题搜索）；返回空
+     * 列表 = 模块说无季（调用方同样回退，空本身不是错误）。
+     * 信封 {ok,data}、data.items 或直接数组都认。同步阻塞，
+     * 调用方须在后台线程调用（同本类其他 API）。
+     */
+    fun fetchSeasons(sourceId: String): List<JSONObject>? {
+        if (!supportsSeasons) return null
+        val result = runCatching { call("seasons", JSONArray().put(sourceId)) }
+        if (result.isFailure) return null
+        // 模块返回 null = 无季（空列表），与调用失败（null 返回）区分，同 iOS
+        val raw = result.getOrNull() ?: return emptyList()
+        var payload: Any? = raw
+        if (raw is JSONObject) {
+            val ok = raw.opt("ok")
+            if (ok is Boolean && !ok) return null
+            payload = if (raw.has("data") && raw.opt("data") !== JSONObject.NULL) {
+                raw.opt("data")
+            } else {
+                raw
+            }
+        }
+        val array = when (payload) {
+            is JSONObject -> payload.optJSONArray("items") ?: return null
+            is JSONArray -> payload
+            else -> return null
+        }
+        val out = ArrayList<JSONObject>()
+        for (i in 0 until minOf(array.length(), 256)) {
+            array.optJSONObject(i)?.let { out.add(it) }
+        }
+        return out
+    }
+
     /**
      * danmakuIds(task) → {series, video}（对齐 iOS ModuleProvider）：
      * 任何失败都按「无弹幕」返回 null，不打断播放。

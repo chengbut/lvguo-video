@@ -1,0 +1,225 @@
+package com.lvguo.video.ui
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.LruCache
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * 封面加载器（对齐 iOS CoverLoader.swift 的 CoverImageCache）：
+ * 内存 LRU（64MB）+ 自建磁盘层（cacheDir/cover-cache，上限约 200MB，
+ * 按最久未用淘汰）+ 按目标像素降采样解码 + 同一 URL 在途请求合并 +
+ * 预取（并发封顶 12 路）。磁盘层不看图床缓存头（no-store 的封面重开
+ * App 也不重下）。「清理缓存」连本层一并清（AppState.clearCache 调用
+ * clear()，且 cacheDir 本就被整目录清）。
+ *
+ * 键只用 URL（与 iOS 一致）：先按小尺寸入缓存的图，后续大尺寸请求
+ * 直接命中同一张（推荐流传 720、网格传 512，取先到者）。
+ * 任意屏可直接用：CoverLoader.load(url) / prefetch(urls) / cached(url)。
+ */
+object CoverLoader {
+
+    private const val MEMORY_LIMIT_BYTES = 64 shl 20
+    private const val DISK_LIMIT_BYTES = 200L shl 20
+    private const val PREFETCH_CONCURRENCY = 12
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val memory = object : LruCache<String, Bitmap>(MEMORY_LIMIT_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            value.byteCount.coerceAtLeast(1)
+    }
+
+    /**
+     * 在途合并表：同一 URL 并发只发一次请求。值带创建者身份——只有
+     * 创建者能清自己的登记（remove(key, value) 原子比对），后醒的
+     * 等待者不会误删后来新登记的请求（对齐 iOS 的 token 口径）。
+     */
+    private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
+
+    @Volatile
+    private var diskDir: File? = null
+
+    /** App 启动时调一次：定磁盘目录 + 后台清扫超限（对齐 iOS init）。 */
+    fun init(context: Context) {
+        if (diskDir != null) return
+        diskDir = File(context.applicationContext.cacheDir, "cover-cache")
+        scope.launch { trimDiskCache() }
+    }
+
+    /** 内存命中同步取（命中时调用方不淡入，避免滚动复用反复闪烁）。 */
+    fun cached(url: String): Bitmap? =
+        if (url.isBlank()) null else memory.get(url)
+
+    /**
+     * 取图：内存 → 自建磁盘层 → 网络（回填两层）。
+     * maxPixelSize 为解码目标长边像素（网格 512 / 推荐流 720，同 iOS）。
+     */
+    suspend fun load(url: String, maxPixelSize: Int = 512): Bitmap? {
+        if (url.isBlank()) return null
+        memory.get(url)?.let { return it }
+        val deferred = inFlight.computeIfAbsent(url) {
+            scope.async { loadUncached(url, maxPixelSize) }
+        }
+        return try {
+            deferred.await()
+        } finally {
+            // 只有创建者清得掉自己的登记；等待者 remove 比对失败无害
+            inFlight.remove(url, deferred)
+        }
+    }
+
+    private fun loadUncached(url: String, maxPixelSize: Int): Bitmap? =
+        runCatching {
+            val bytes = diskData(url)
+                ?: download(url)?.also { storeDiskData(url, it) }
+                ?: return@runCatching null
+            val bitmap = downsampled(bytes, maxPixelSize)
+                ?: return@runCatching null
+            // 回填内存缓存在任务内完成：等待者醒来前缓存已就绪
+            memory.put(url, bitmap)
+            bitmap
+        }.getOrNull()
+
+    /**
+     * 预取：可见区外的封面先入缓存，快滑时不再白格等网络。
+     * 去重 + 只取未缓存的；并发封顶 12 路（对齐 iOS prefetch）。
+     */
+    fun prefetch(urls: List<String>) {
+        val pending = urls.filter { it.isNotBlank() }
+            .distinct()
+            .filter { memory.get(it) == null }
+        if (pending.isEmpty()) return
+        scope.launch {
+            val semaphore = Semaphore(PREFETCH_CONCURRENCY)
+            pending.forEach { url ->
+                launch {
+                    semaphore.withPermit { load(url, 512) }
+                }
+            }
+        }
+    }
+
+    /** 清空缓存（「清理缓存」调用）：内存 + 自建磁盘层一并清。 */
+    fun clear() {
+        memory.evictAll()
+        val dir = diskDir ?: return
+        scope.launch { runCatching { dir.deleteRecursively() } }
+    }
+
+    // MARK: - 磁盘层
+
+    /** 键 = URL 的 FNV-1a 64 位哈希 + 长度，同 URL 恒同文件（同 iOS）。 */
+    private fun diskFile(url: String): File? {
+        val dir = diskDir ?: return null
+        var hash = 0xcbf29ce484222325uL
+        for (byte in url.toByteArray(Charsets.UTF_8)) {
+            hash = hash xor (byte.toInt() and 0xFF).toULong()
+            hash *= 0x100000001b3uL
+        }
+        val hex = hash.toString(16).padStart(16, '0')
+        return File(dir, "$hex-${url.length}")
+    }
+
+    private fun diskData(url: String): ByteArray? {
+        val file = diskFile(url) ?: return null
+        if (!file.isFile) return null
+        // 命中刷新修改时间供淘汰排序，但只在距上次刷新超过一天时写
+        // 元数据（整页封面滚动命中即整页写纯浪费 IO，同 iOS）
+        if (System.currentTimeMillis() - file.lastModified() > 86_400_000L) {
+            runCatching { file.setLastModified(System.currentTimeMillis()) }
+        }
+        return runCatching { file.readBytes() }.getOrNull()
+    }
+
+    private fun storeDiskData(url: String, data: ByteArray) {
+        val file = diskFile(url) ?: return
+        runCatching {
+            val dir = file.parentFile ?: return
+            if (!dir.exists()) dir.mkdirs()
+            val tmp = File(dir, file.name + ".tmp")
+            tmp.writeBytes(data)
+            if (!tmp.renameTo(file)) {
+                file.writeBytes(data)
+                tmp.delete()
+            }
+        }
+    }
+
+    /** 磁盘层上限约 200MB：超出时按修改时间删最旧（启动后台跑）。 */
+    private fun trimDiskCache() {
+        val dir = diskDir ?: return
+        val files = dir.listFiles()?.filter { it.isFile } ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= DISK_LIMIT_BYTES) return
+        for (file in files.sortedBy { it.lastModified() }) {
+            if (total <= DISK_LIMIT_BYTES) break
+            val size = file.length()
+            if (file.delete()) total -= size
+        }
+    }
+
+    // MARK: - 网络与解码
+
+    private fun download(url: String): ByteArray? = runCatching {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 8000
+        conn.readTimeout = 8000
+        conn.instanceFollowRedirects = true
+        // 部分图床拒绝 Java 默认 UA；用浏览器 UA 与 iOS URLSession 行为接近
+        conn.setRequestProperty(
+            "User-Agent",
+            "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+        )
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching null
+            conn.inputStream.use { it.readBytes() }
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrNull()
+
+    /** 降采样解码：先 inSampleSize 粗降，再精确缩到目标长边，不把原图全尺寸搬进内存。 */
+    private fun downsampled(data: ByteArray, maxPixelSize: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            return BitmapFactory.decodeByteArray(data, 0, data.size)
+        }
+        var sample = 1
+        var width = bounds.outWidth
+        var height = bounds.outHeight
+        while (maxOf(width, height) / 2 >= maxPixelSize) {
+            width /= 2
+            height /= 2
+            sample *= 2
+        }
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size, options)
+            ?: return null
+        val longest = maxOf(bitmap.width, bitmap.height)
+        if (longest <= maxPixelSize) return bitmap
+        val scale = maxPixelSize.toFloat() / longest
+        val scaled = Bitmap.createScaledBitmap(
+            bitmap,
+            (bitmap.width * scale).toInt().coerceAtLeast(1),
+            (bitmap.height * scale).toInt().coerceAtLeast(1),
+            true,
+        )
+        if (scaled !== bitmap) bitmap.recycle()
+        return scaled
+    }
+}

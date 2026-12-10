@@ -112,7 +112,12 @@ data class UiSettings(
     val downloadWifiOnly: Boolean = true,
     val pureBlack: Boolean = false,
     val themeColor: String = "orange",   // orange/green/blue/purple/pink
-    val blurCovers: Boolean = false,
+    // 外观（对齐 iOS AppearanceStore 键名/默认值）
+    val historyTab: Boolean = true,
+    val launchOnFavorites: Boolean = false,
+    val blurCoversButton: Boolean = false,
+    val blurCoversLaunch: String = "off", // off/adult/all
+    val blurAllCovers: Boolean = true,
     val storageText: String = "",
     val versionText: String = "",
 )
@@ -130,6 +135,7 @@ private fun PageHeader(title: String, action: String? = null, onAction: () -> Un
 fun HistoryScreen(
     items: List<UiHistoryItem>,
     sourceName: String = "",
+    blurCovers: Boolean = false,
     onOpen: (UiHistoryItem) -> Unit = {},
     onDelete: (UiHistoryItem) -> Unit = {},
     onClearAll: () -> Unit = {},
@@ -152,7 +158,8 @@ fun HistoryScreen(
                 GlassCard(Modifier.fillMaxWidth().tvFocusHighlight(), onClick = { onOpen(item) }) {
                     Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         CoverImage(item.drama.coverUrl, item.drama.title,
-                            Modifier.size(width = 52.dp, height = 78.dp).clip(RoundedCornerShape(10.dp)))
+                            Modifier.size(width = 52.dp, height = 78.dp).clip(RoundedCornerShape(10.dp)),
+                            blur = blurCovers)
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(item.drama.title, fontWeight = FontWeight.Medium, maxLines = 1,
@@ -181,6 +188,7 @@ fun HistoryScreen(
 fun FavoritesScreen(
     items: List<UiDrama>,
     sourceName: String = "",
+    blurCovers: Boolean = false,
     onOpen: (UiDrama) -> Unit = {},
     onRemove: (UiDrama) -> Unit = {},
     onClearAll: () -> Unit = {},
@@ -197,7 +205,7 @@ fun FavoritesScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(items, key = { it.id }) { drama ->
                 Column {
-                    DramaCard(drama) { onOpen(drama) }
+                    DramaCard(drama, blurCover = blurCovers) { onOpen(drama) }
                     TextButton(onClick = { onRemove(drama) }) { Text("取消收藏", fontSize = 12.sp) }
                 }
             }
@@ -208,6 +216,7 @@ fun FavoritesScreen(
 @Composable
 fun DownloadsScreen(
     items: List<UiDownloadItem>,
+    blurCovers: Boolean = false,
     onPlay: (UiDownloadItem) -> Unit = {},
     onPauseResume: (UiDownloadItem) -> Unit = {},
     onRetry: (UiDownloadItem) -> Unit = {},
@@ -240,7 +249,8 @@ fun DownloadsScreen(
                 GlassCard(Modifier.fillMaxWidth().tvFocusHighlight(), onClick = if (item.state == DownloadState.DONE) ({ onPlay(item) }) else null) {
                     Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         CoverImage(item.drama.coverUrl, item.drama.title,
-                            Modifier.size(width = 52.dp, height = 78.dp).clip(RoundedCornerShape(10.dp)))
+                            Modifier.size(width = 52.dp, height = 78.dp).clip(RoundedCornerShape(10.dp)),
+                            blur = blurCovers)
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(item.drama.title, fontWeight = FontWeight.Medium, maxLines = 1,
@@ -348,6 +358,7 @@ fun MineScreen(
     onDiaryTokenChange: (String) -> Unit = {},
     onDiaryValidate: () -> Unit = {},
     onDiaryManualUpload: () -> Unit = {},
+    onOpenHistory: () -> Unit = {},
 ) {
     var proxyDraft by remember(settings.proxyAddress) { mutableStateOf(settings.proxyAddress) }
     var showDanmakuSettings by remember { mutableStateOf(false) }
@@ -573,8 +584,60 @@ fun MineScreen(
             onSettingsChange(settings.copy(
                 themeColor = opts[(opts.indexOf(settings.themeColor) + 1).mod(opts.size)]))
         }
-        SwitchRow("模糊封面", "封面毛玻璃模糊", settings.blurCovers) {
-            onSettingsChange(settings.copy(blurCovers = it))
+        // 外观三件套 + 封面模糊（对照 iOS AppearanceSettingsView 文案/顺序）
+        SwitchRow(
+            "在主页底栏显示历史",
+            "关闭后仍可在「我的」里打开观看记录",
+            settings.historyTab,
+        ) {
+            onSettingsChange(settings.copy(historyTab = it))
+        }
+        SwitchRow(
+            "打开应用时显示收藏页",
+            "打开后进应用直接显示收藏页，关闭则显示首页",
+            settings.launchOnFavorites,
+        ) {
+            onSettingsChange(settings.copy(launchOnFavorites = it))
+        }
+        SwitchRow(
+            "在主页显示模糊封面按钮",
+            "首页站源按钮左边显示眼睛按钮，点一下模糊封面，再点恢复",
+            settings.blurCoversButton,
+        ) {
+            onSettingsChange(settings.copy(blurCoversButton = it))
+        }
+        SwitchRow(
+            "模糊所有界面的封面",
+            if (settings.blurCoversButton) {
+                "关闭后只模糊首页的封面"
+            } else {
+                "需先打开在主页显示模糊封面按钮"
+            },
+            settings.blurCoversButton && settings.blurAllCovers,
+        ) {
+            if (settings.blurCoversButton) {
+                onSettingsChange(settings.copy(blurAllCovers = it))
+            }
+        }
+        ValueRow(
+            "开屏自动模糊封面",
+            when {
+                !settings.blurCoversButton ->
+                    "需先打开在主页显示模糊封面按钮"
+                settings.blurCoversLaunch == "adult" -> "仅限制级"
+                settings.blurCoversLaunch == "all" -> "全部"
+                else -> "关闭"
+            },
+        ) {
+            if (settings.blurCoversButton) {
+                val opts = listOf("off", "adult", "all")
+                onSettingsChange(settings.copy(
+                    blurCoversLaunch = opts[
+                        (opts.indexOf(settings.blurCoversLaunch) + 1)
+                            .mod(opts.size)
+                    ],
+                ))
+            }
         }
         SectionTitle("下载与存储")
         SwitchRow("仅 Wi-Fi 下载", "", settings.downloadWifiOnly) {
@@ -597,6 +660,12 @@ fun MineScreen(
             }) { Text("保存") }
         }
         SectionTitle("其他")
+        // 底栏历史页签关闭时从这里打开观看记录（对照 iOS MineView）
+        if (!settings.historyTab) {
+            ValueRow("观看记录", "底栏历史页签已关闭，从这里打开") {
+                onOpenHistory()
+            }
+        }
         ValueRow("诊断", "") { onDiagnostics() }
         ValueRow("检查更新", settings.versionText) { onCheckUpdate() }
         if (settings.versionText.isNotBlank()) {

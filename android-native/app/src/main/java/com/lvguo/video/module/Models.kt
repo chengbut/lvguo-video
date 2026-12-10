@@ -1,6 +1,7 @@
 package com.lvguo.video.module
 
 import android.util.Base64
+import com.lvguo.video.data.SeriesSeason
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -156,6 +157,8 @@ data class ChapterItem(
     val episodeLabel: String = "",
     val referer: String = "",
     val mediaType: String = "",
+    /** 章节自带的季分组标记（模块 season 字段原样文本，空 = 无分组）。 */
+    val season: String = "",
     val raw: JSONObject = JSONObject(),
 ) {
     companion object {
@@ -167,6 +170,7 @@ data class ChapterItem(
                 episodeLabel = label,
                 referer = ModuleJson.str(dict.opt("referer")),
                 mediaType = ModuleJson.str(dict.opt("mediaType")),
+                season = ModuleJson.str(dict.opt("season")),
                 raw = dict,
             )
         }
@@ -431,6 +435,115 @@ data class DramaDetail(
     val drama: DramaItem,
     val chapters: List<ChapterItem>,
 )
+
+/** 跨条目合季的一季（对齐 iOS seasons 元组 season/label/entry）。 */
+data class SeasonEntry(
+    val season: Int,
+    val label: String,
+    val entry: DramaItem,
+)
+
+/**
+ * seasons() 结果建菜单（移植 iOS DramaDetailView.buildSeasons/seasonEntry）：
+ * 每项用扁平字段直建条目（完整 drama 为底，扁平 id/sourceId/title/cover/
+ * totalEpisode 覆盖），季号/标签从 remark/title 解析；同季多条时首条赢、
+ * 与当前条目同 id 的那条可替换；当前季不在列表里时补当前条目兜底
+ * （无标记的当前条目本身就是第一季）。返回按季号排好的全部可用季，
+ * 调用方数够两季才显示选季行。
+ */
+fun buildSeasonEntries(
+    items: List<JSONObject>,
+    active: DramaItem,
+    fallbackSource: String,
+): List<SeasonEntry> {
+    val seriesBase = SeriesSeason.parse(active.title)?.base
+        ?: SeriesSeason.normalizeBase(active.title).ifEmpty { null }
+    val found = LinkedHashMap<Int, SeasonEntry>()
+    for (item in items) {
+        val built = seasonEntryFrom(item, seriesBase, fallbackSource) ?: continue
+        val existing = found[built.season]
+        if (existing == null || built.entry.id == active.id) {
+            found[built.season] = built
+        }
+    }
+    val parsed = SeriesSeason.parse(active.title)
+    if (parsed != null) {
+        if (found[parsed.season] == null) {
+            found[parsed.season] = SeasonEntry(parsed.season, parsed.label, active)
+        }
+    } else if (seriesBase != null && found[1] == null) {
+        found[1] = SeasonEntry(1, "第 1 季", active)
+    }
+    return found.values.sortedBy { it.season }
+}
+
+/**
+ * 单条 seasons() 结果 → 菜单项：季号/标签从 title/remark 解析
+ * （remark 只有标记本身时用 seasonNumber），条目用扁平字段覆盖
+ * 完整 drama；id 与 sourceId 都拿不到时丢弃（切季要靠 sourceId 拉详情）。
+ */
+private fun seasonEntryFrom(
+    item: JSONObject,
+    seriesBase: String?,
+    fallbackSource: String,
+): SeasonEntry? {
+    val title = ModuleJson.str(item.opt("title"))
+    val remark = ModuleJson.str(item.opt("remark"))
+    val parsed = SeriesSeason.parse(title)
+    val season: Int
+    val label: String
+    when {
+        parsed != null -> {
+            season = parsed.season
+            label = parsed.label
+        }
+        SeriesSeason.seasonNumber(remark) != null -> {
+            season = SeriesSeason.seasonNumber(remark)!!
+            label = "第 $season 季"
+        }
+        SeriesSeason.seasonNumber(title) != null -> {
+            season = SeriesSeason.seasonNumber(title)!!
+            label = "第 $season 季"
+        }
+        seriesBase != null && SeriesSeason.isFirstSeasonTitle(title, seriesBase) -> {
+            season = 1
+            label = "第 1 季"
+        }
+        else -> return null
+    }
+    val merged = JSONObject()
+    item.optJSONObject("drama")?.let { drama ->
+        val keys = drama.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            merged.put(key, drama.opt(key))
+        }
+    }
+    for (key in listOf("id", "dramaId", "sourceId", "title", "cover", "totalEpisode")) {
+        val value = item.opt(key)
+        if (value != null && value !== JSONObject.NULL) merged.put(key, value)
+    }
+    var entry = DramaItem.parse(merged, fallbackSource)
+    // dramaId 是「模块id:源内id」复合键：sourceId 为空时从它拆源内 id；
+    // id 为空时直接用 dramaId
+    val dramaId = ModuleJson.str(item.opt("dramaId"))
+    if (entry.sourceId.isEmpty() && dramaId.isNotEmpty()) {
+        val cut = dramaId.lastIndexOf(':')
+        if (cut >= 0) {
+            val tail = dramaId.substring(cut + 1)
+            if (tail.isNotEmpty()) entry = entry.copy(sourceId = tail)
+        }
+    }
+    // DramaItem.parse 在 sourceId 为空时 id 兜底成「source:」，同样按空处理
+    if ((entry.id.isEmpty() || entry.id.endsWith(":")) && dramaId.isNotEmpty()) {
+        entry = entry.copy(id = dramaId)
+    }
+    if (entry.sourceId.isEmpty()) return null
+    if (entry.id.isEmpty() || entry.id == "${entry.source}:") {
+        entry = entry.copy(id = "${entry.source}:${entry.sourceId}")
+    }
+    return SeasonEntry(season, label, entry)
+}
 
 /** 弹幕条目（对齐 iOS DanmakuItem / Go DanmakuItem）。 */
 data class DanmakuItem(

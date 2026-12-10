@@ -235,7 +235,13 @@ fun LvguoApp(
     onShare: (UiDrama) -> Unit = {},
     onShareFile: (String) -> Unit = {},
 ) {
-    var tab by remember { mutableStateOf(Tab.HOME) }
+    // 初始页签：打开应用时显示收藏页开则进收藏（启动读一次，同 iOS）
+    var tab by remember {
+        mutableStateOf(
+            if (appState.settings.launchOnFavorites) Tab.FAVORITES
+            else Tab.HOME
+        )
+    }
     var detailDrama by remember { mutableStateOf<UiDrama?>(null) }
     var playRequest by remember { mutableStateOf<PlayRequest?>(null) }
     var showResources by remember { mutableStateOf(false) }
@@ -269,6 +275,12 @@ fun LvguoApp(
         onSurfaceVariant = if (dark) Color(0xFF98989F) else Color(0xFF6C6C70),
         surfaceVariant = if (dark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA),
     )
+    val visibleTabs = Tab.entries.filter {
+        it != Tab.HISTORY || settings.historyTab
+    }
+    LaunchedEffect(settings.historyTab) {
+        if (!settings.historyTab && tab == Tab.HISTORY) tab = Tab.HOME
+    }
     val message = appState.message
     LaunchedEffect(message) {
         if (message != null) {
@@ -341,7 +353,7 @@ fun LvguoApp(
             )
           ) {
             if (isTv && playRequest == null && login == null) NavigationRail {
-                Tab.entries.forEach { t ->
+                visibleTabs.forEach { t ->
                     NavigationRailItem(selected = tab == t, onClick = {
                         tab = t; detailDrama = null; showResources = false
                         showFileSources = false; showDiagnostics = false
@@ -495,9 +507,30 @@ fun LvguoApp(
                             isFavorite = appState.isFavorite(detail.id),
                             lastChapterIndex = last?.chapterIndex ?: -1,
                             lastPositionMs = last?.positionMs ?: 0L,
+                            lastDurationMs = last?.durationMs ?: 0L,
+                            // chapterTitle 形如「第 3 集」，抽集号给续播匹配
+                            lastEpisodeLabel = last?.chapterTitle
+                                ?.filter { it.isDigit() } ?: "",
+                            // 详情失败时错误进页内错误卡（摘要/分类/重试，3.9）
+                            errorText = if (!appState.detailLoading &&
+                                chapters.isEmpty()
+                            ) {
+                                appState.message
+                            } else {
+                                null
+                            },
                             onBack = { detailDrama = null },
-                            onPlay = { play(detail, chapters, it,
-                                if (last != null && it == last.chapterIndex) last.positionMs else 0L) },
+                            onPlayAt = { index, pos -> play(detail, chapters, index, pos) },
+                            onSwitchSeason = { openDrama(it) },
+                            onLookupSeasons = { appState.lookupSeasons(it) },
+                            blurCover = appState.blursCover(explore = false),
+                            // 入口预热（3.7）：prefetchNeighbors 预解析 index±1，
+                            // 传 resume-1 即预热续播集本身（缓存新鲜度去重、
+                            // 失败静默都在 AppState 内）
+                            onWarmStart = { index ->
+                                appState.prefetchNeighbors(detail, index - 1, chapters.size)
+                            },
+                            onRetryDetail = { appState.openDrama(detail) },
                             onToggleFavorite = { appState.toggleFavorite(detail) },
                             onDownloadAll = { appState.downloadAll(detail) },
                             onDownloadChapter = { idx ->
@@ -512,7 +545,7 @@ fun LvguoApp(
                             categories = appState.categories,
                             selectedCategoryId = appState.selectedCategoryId,
                             items = appState.homeItems,
-                            loading = appState.homeLoading || appState.searchLoading,
+                            loading = appState.homeLoading,
                             hasMore = appState.homeHasMore,
                             warning = appState.homeWarning,
                             initialMode = appState.homeMode,
@@ -521,7 +554,30 @@ fun LvguoApp(
                             feedVariants = appState.feedVariants,
                             feedErrors = appState.feedErrors,
                             feedLoadingIds = appState.feedLoadingIds,
-                            blurCovers = settings.blurCovers,
+                            blurCovers = appState.blursCover(explore = true),
+                            showBlurButton = settings.blurCoversButton,
+                            coverBlurred = appState.coverBlurMode != "off",
+                            onToggleBlur = { appState.toggleCoverBlur() },
+                            hasModule = appState.modules.any { it.isCurrent },
+                            onOpenResources = { showResources = true },
+                            // 推荐流暂停仲裁：首页 tab 且无子页覆盖才播
+                            feedActive = tab == Tab.HOME &&
+                                detailDrama == null && playRequest == null &&
+                                !showResources && !showFileSources &&
+                                !showDiagnostics && login == null,
+                            initialFeedIndex = appState.feedPageIndex,
+                            initialFeedItemId = appState.feedPageItemId,
+                            searchQuery = appState.searchQuery,
+                            searchLoading = appState.searchLoading,
+                            searchLoadingMore = appState.searchLoadingMore,
+                            searchHasMore = appState.searchHasMore,
+                            searchError = appState.searchError,
+                            onLoadMoreSearch = { appState.loadMoreSearch() },
+                            onRetrySearch = { appState.retrySearch() },
+                            onClearSearchHistory = {
+                                appState.clearSearchHistory()
+                            },
+                            onResetSearch = { appState.resetSearch() },
                             onCategory = { appState.selectCategory(it) },
                             onSearch = { appState.search(it) },
                             onOpenDrama = { openDrama(it) },
@@ -540,6 +596,7 @@ fun LvguoApp(
                         Tab.HISTORY -> HistoryScreen(
                             items = appState.historyItems,
                             sourceName = appState.currentSourceName,
+                            blurCovers = appState.blursCover(explore = false),
                             onOpen = { openDrama(it.drama) },
                             onDelete = { appState.deleteHistory(it) },
                             onClearAll = { appState.clearHistory() },
@@ -551,12 +608,14 @@ fun LvguoApp(
                         Tab.FAVORITES -> FavoritesScreen(
                             items = appState.favorites,
                             sourceName = appState.currentSourceName,
+                            blurCovers = appState.blursCover(explore = false),
                             onOpen = { openDrama(it) },
                             onRemove = { appState.toggleFavorite(it) },
                             onClearAll = { appState.clearFavorites() },
                         )
                         Tab.DOWNLOADS -> DownloadsScreen(
                             items = appState.downloads,
+                            blurCovers = appState.blursCover(explore = false),
                             onPlay = { d ->
                                 appState.localPlayRequest(d)?.let {
                                     playRequest = it
@@ -607,6 +666,7 @@ fun LvguoApp(
                             onDiaryManualUpload = {
                                 appState.manualDiaryUpload()
                             },
+                            onOpenHistory = { tab = Tab.HISTORY },
                         )
                     }
                 }
@@ -630,7 +690,7 @@ fun LvguoApp(
                   contentAlignment = Alignment.Center,
               ) {
                   GlassBottomBar(hazeState) {
-                      Tab.entries.forEach { t ->
+                      visibleTabs.forEach { t ->
                           val selected = tab == t && detailDrama == null &&
                               !showResources && !showFileSources &&
                               !showDiagnostics

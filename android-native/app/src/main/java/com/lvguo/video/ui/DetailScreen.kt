@@ -18,12 +18,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,12 +38,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lvguo.video.data.DetailText
+import com.lvguo.video.data.UiSeasonEntry
+import org.json.JSONObject
 
 /**
  * 详情页：逐项对照 iOS DramaDetailView——头部玻璃卡（圆角20、内边距14、
  * 封面100×150圆角14、标题headline+收藏星、简介caption最多5行）、
- * 选季胶囊（footnote、横12纵6）、选集网格（最小宽76、间距10、格高约38
- * 圆角12）、底部悬浮双胶囊（下载选集 + 主播放钮主题色tint 0.30）。
+ * 跨条目选季行（seasons() / 标题搜索合季，点季在本页换条目重拉）、
+ * 章节 season 分组胶囊、错误卡（摘要折叠+分类提示+重试）、
+ * 选集网格（最小宽76、间距10、格高约38圆角12、正倒序、长按单集下载、
+ * 下载选集模式点集入队）、底部悬浮双胶囊（下载选集/完成 + 主播放钮
+ * 主题色tint 0.30，续播文案带进度）。
+ *
+ * 合季查找经 [onLookupSeasons] 注入（引擎在 AppState 内，查找状态机
+ * 见 data/DetailSeasons.lookup）；切季经 [onSwitchSeason] 换条目，
+ * 本页状态（选季列表/查找已做标记）跨切季保留，只查一次（同 iOS）。
+ * 首集/续播集预热经 [onWarmStart] 在详情确定后触发，同键去重。
  */
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -52,23 +65,119 @@ fun DetailScreen(
     isFavorite: Boolean = false,
     lastChapterIndex: Int = -1,
     lastPositionMs: Long = 0L,
+    lastDurationMs: Long = 0L,
+    /** 历史集号标签（如 "3"）；空时按 [lastChapterIndex] 对应集推导。 */
+    lastEpisodeLabel: String = "",
+    errorText: String? = null,
+    noticeText: String? = null,
     onBack: () -> Unit = {},
     onPlay: (chapterIndex: Int) -> Unit = {},
+    /** 带续播点的播放（详情页按历史算好起始位置）；默认回落 [onPlay]。 */
+    onPlayAt: (chapterIndex: Int, startPositionMs: Long) -> Unit =
+        { index, _ -> onPlay(index) },
     onToggleFavorite: () -> Unit = {},
     onDownloadAll: () -> Unit = {},
     onDownloadChapter: (Int) -> Unit = {},
     onShare: () -> Unit = {},
+    /** 跨条目各季查找（挂起，内部切后台线程）；null = 不查（选季行不出现）。 */
+    onLookupSeasons: (suspend (UiDrama) -> List<UiSeasonEntry>)? = null,
+    /** 切季：换条目并重拉详情（调用方走 openDrama）。 */
+    onSwitchSeason: (UiDrama) -> Unit = {},
+    /** 首集/续播集预解析预热（去重在本页按 条目id|集下标 做）。 */
+    onWarmStart: (chapterIndex: Int) -> Unit = {},
+    /** 详情加载失败重试（错误卡按钮）。 */
+    onRetryDetail: () -> Unit = {},
+    /** 下载选集是否默认包含 VIP 集（iOS 下载偏好；Android 暂无此设置，默认不含）。 */
+    includeVipDownloads: Boolean = false,
+    /** 详情封面模糊（非探索面判定，1.11）。 */
+    blurCover: Boolean = false,
 ) {
-    val seasons = remember(chapters) {
-        chapters.map { it.season }.filter { it.isNotBlank() }.distinct()
+    // 章节 season 字段分组（3.4）：UiChapter.season 未被映射层填充时
+    // 从 rawJson 兜底读模块原始 season 字段
+    val chapterSeasons = remember(chapters) {
+        chapters.map { chapterSeasonOf(it) }.filter { it.isNotBlank() }.distinct()
     }
-    var season by remember(seasons) { mutableStateOf(seasons.firstOrNull() ?: "") }
+    var chapterSeason by remember(chapterSeasons) {
+        mutableStateOf(chapterSeasons.firstOrNull() ?: "")
+    }
     var expanded by remember { mutableStateOf(false) }
     var descending by remember { mutableStateOf(false) }
+    var downloadMode by remember { mutableStateOf(false) }
+    var queuedIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var localNotice by remember { mutableStateOf<String?>(null) }
+    var errorExpanded by remember(errorText) { mutableStateOf(false) }
+    // 跨条目合季（3.6）：选季列表与查找标记不随切季重置，只查一次；
+    // 离开详情页后组合销毁，下次进入重新查（同 iOS seasonLookupDone）
+    var crossSeasons by remember { mutableStateOf<List<UiSeasonEntry>>(emptyList()) }
+    var seasonLookupDone by remember { mutableStateOf(false) }
+    val initialDrama = remember { drama }
+    LaunchedEffect(Unit) {
+        if (!seasonLookupDone && onLookupSeasons != null) {
+            seasonLookupDone = true
+            val found = try {
+                onLookupSeasons.invoke(initialDrama)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                emptyList()
+            }
+            if (found.size >= 2) crossSeasons = found
+        }
+    }
+    // 续播定位（3.3）：按历史集号在最新选集里匹配（iOS HistoryResume）
+    val hasHistory = lastChapterIndex >= 0 || lastEpisodeLabel.isNotBlank()
+    val historyEpisodeNumber = lastEpisodeLabel.trim().toIntOrNull()
+        ?: chapters.getOrNull(lastChapterIndex)?.episodeLabel?.trim()?.toIntOrNull()
+    val finished = DetailText.isFinished(lastPositionMs, lastDurationMs)
+    val resumeIndex = if (chapters.isEmpty()) {
+        -1
+    } else if (hasHistory && historyEpisodeNumber != null) {
+        DetailText.resumeChapterIndex(
+            chapters.map { it.episodeLabel }, historyEpisodeNumber, finished,
+        )
+    } else if (lastChapterIndex in chapters.indices) {
+        lastChapterIndex
+    } else {
+        0
+    }
+    // 入口预热（3.7）：详情确定后后台预解析续播集，同键只热一次，
+    // 切季换条目后键变化会对新续播集再热一次（同 iOS warmedStartKey）
+    var warmedStartKey by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(drama.id, chapters.size, resumeIndex, loading) {
+        if (!loading && resumeIndex in chapters.indices) {
+            val key = "${drama.id}|$resumeIndex"
+            if (warmedStartKey != key) {
+                warmedStartKey = key
+                onWarmStart(resumeIndex)
+            }
+        }
+    }
+    fun playAt(index: Int) {
+        // 续播点（iOS play）：只有正是历史里那一集（按集号比对）且
+        // 没看完才带进度，其余从头播
+        val label = chapters.getOrNull(index)?.episodeLabel?.trim()?.toIntOrNull()
+        val start = if (!finished && label != null && label == historyEpisodeNumber) {
+            lastPositionMs
+        } else {
+            0L
+        }
+        onPlayAt(index, start)
+    }
+    fun enqueueDownload(index: Int) {
+        val chapter = chapters.getOrNull(index) ?: return
+        // VIP 集与「默认包含 VIP 集」偏好（iOS enqueueDownload 同语义）
+        if (chapterIsVip(chapter) && !includeVipDownloads) {
+            localNotice = "第 ${chapter.episodeLabel} 集是 VIP 集，未加入下载"
+            return
+        }
+        queuedIndices = queuedIndices + index
+        onDownloadChapter(index)
+    }
     val visible = chapters.withIndex()
-        .filter { season.isBlank() || it.value.season == season }
+        .filter { chapterSeason.isBlank() || chapterSeasonOf(it.value) == chapterSeason }
         .let { if (descending) it.reversed() else it }
     val primary = MaterialTheme.colorScheme.primary
+    val notice = localNotice ?: noticeText
 
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize()) {
@@ -109,6 +218,7 @@ fun DetailScreen(
                         drama.coverUrl, drama.title,
                         Modifier.size(width = 100.dp, height = 150.dp)
                             .clip(RoundedCornerShape(14.dp)),
+                        blur = blurCover,
                     )
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
@@ -181,7 +291,35 @@ fun DetailScreen(
                     }
                 }
                 Spacer(Modifier.height(16.dp))
-                if (seasons.size > 1) {
+                // 跨条目选季行（iOS seasonPicker）：当前季按条目 id 对号高亮，
+                // 点任意一季在本页内换季重拉，不退回列表
+                if (crossSeasons.size >= 2) {
+                    Column(Modifier.padding(horizontal = 16.dp)) {
+                        Text("选季", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(8.dp))
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(crossSeasons, key = { it.season }) { entry ->
+                                GlassChip(
+                                    entry.label,
+                                    selected = entry.drama.id == drama.id,
+                                    small = true,
+                                ) {
+                                    if (entry.drama.id != drama.id) {
+                                        // 切季清上一季的页内状态（iOS switchSeason）
+                                        downloadMode = false
+                                        queuedIndices = emptySet()
+                                        localNotice = null
+                                        descending = false
+                                        onSwitchSeason(entry.drama)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                }
+                // 章节 season 分组（单条目内多季，3.4 既有）
+                if (chapterSeasons.size > 1) {
                     Column(Modifier.padding(horizontal = 16.dp)) {
                         Text("选季", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(8.dp))
@@ -189,13 +327,75 @@ fun DetailScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            seasons.forEach { s ->
-                                GlassChip(s, selected = s == season, small = true) {
-                                    season = s
+                            chapterSeasons.forEach { s ->
+                                GlassChip(s, selected = s == chapterSeason, small = true) {
+                                    chapterSeason = s
                                 }
                             }
                         }
                     }
+                    Spacer(Modifier.height(16.dp))
+                }
+                // 错误卡（3.9）：摘要折叠 + 分类提示 + 展开全文 + 重试，
+                // 原文一字不删（iOS errorNotice）
+                if (!errorText.isNullOrBlank()) {
+                    val summary = DetailText.errorSummary(errorText)
+                    val collapsible = summary != errorText
+                    val hint = DetailText.classifyHint(errorText)
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                            .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
+                            .background(
+                                Color.Red.copy(alpha = 0.08f),
+                                RoundedCornerShape(16.dp),
+                            )
+                            .padding(12.dp),
+                    ) {
+                        Text(
+                            if (errorExpanded || !collapsible) errorText else summary,
+                            fontSize = 13.sp, color = Color.Red,
+                        )
+                        if (hint != null) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                hint, fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Row(
+                            Modifier.padding(top = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                        ) {
+                            if (collapsible) {
+                                Text(
+                                    if (errorExpanded) "收起" else "展开全文",
+                                    fontSize = 12.sp, fontWeight = FontWeight.Medium,
+                                    color = Color.Red.copy(alpha = 0.8f),
+                                    modifier = Modifier
+                                        .clickable { errorExpanded = !errorExpanded }
+                                        .padding(vertical = 4.dp),
+                                )
+                            }
+                            Text(
+                                "重试",
+                                fontSize = 12.sp, fontWeight = FontWeight.Medium,
+                                color = primary,
+                                modifier = Modifier.clickable { onRetryDetail() }
+                                    .padding(vertical = 4.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                }
+                if (!notice.isNullOrBlank()) {
+                    Text(
+                        notice, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                            .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
+                            .background(primary.copy(alpha = 0.08f), RoundedCornerShape(16.dp))
+                            .padding(12.dp),
+                    )
                     Spacer(Modifier.height(16.dp))
                 }
                 Row(
@@ -203,7 +403,11 @@ fun DetailScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "选集（${chapters.size}）",
+                        if (downloadMode) {
+                            "点选要下载的集数（${chapters.size}）"
+                        } else {
+                            "选集（${chapters.size}）"
+                        },
                         fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(Modifier.weight(1f))
@@ -218,11 +422,19 @@ fun DetailScreen(
             }
             item {
                 when {
-                    loading && chapters.isEmpty() -> Box(
-                        Modifier.fillMaxWidth().padding(32.dp), Alignment.Center,
-                    ) { CircularProgressIndicator() }
+                    loading && chapters.isEmpty() -> Column(
+                        Modifier.fillMaxWidth().padding(32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        CircularProgressIndicator()
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "正在加载详情…", fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     chapters.isEmpty() -> Text(
-                        "暂无剧集，源可能还没更新或加载失败",
+                        "模块没有返回集数",
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 16.dp),
@@ -234,6 +446,7 @@ fun DetailScreen(
                     ) {
                         visible.forEach { (index, chapter) ->
                             val isLast = index == lastChapterIndex
+                            val queued = index in queuedIndices
                             Box(
                                 Modifier.width(76.dp).height(38.dp)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
@@ -250,27 +463,51 @@ fun DetailScreen(
                                         }
                                     )
                                     .combinedClickable(
-                                        onClick = { onPlay(index) },
-                                        onLongClick = { onDownloadChapter(index) },
+                                        onClick = {
+                                            if (downloadMode) {
+                                                enqueueDownload(index)
+                                            } else {
+                                                playAt(index)
+                                            }
+                                        },
+                                        onLongClick = { enqueueDownload(index) },
                                     ),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Text(
-                                    chapter.episodeLabel.ifBlank { "${index + 1}" },
-                                    fontSize = 13.sp, maxLines = 1,
-                                    fontWeight = if (isLast) FontWeight.SemiBold
-                                        else FontWeight.Normal,
-                                    color = if (isLast) {
-                                        MaterialTheme.colorScheme.background
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    if (downloadMode) {
+                                        LvIconView(
+                                            if (queued) LvIcon.CHECK else LvIcon.DOWNLOAD,
+                                            size = 12.dp,
+                                            tint = if (isLast) {
+                                                MaterialTheme.colorScheme.background
+                                            } else if (queued) {
+                                                primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                        )
+                                    }
+                                    Text(
+                                        chapter.episodeLabel.ifBlank { "${index + 1}" },
+                                        fontSize = 13.sp, maxLines = 1,
+                                        fontWeight = if (isLast) FontWeight.SemiBold
+                                            else FontWeight.Normal,
+                                        color = if (isLast) {
+                                            MaterialTheme.colorScheme.background
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
                 }
-                if (chapters.isNotEmpty()) {
+                if (chapters.isNotEmpty() && !downloadMode) {
                     Spacer(Modifier.height(12.dp))
                     Text(
                         "长按集数可单集下载",
@@ -282,7 +519,7 @@ fun DetailScreen(
                 Spacer(Modifier.height(110.dp))
             }
         }
-        // 底部悬浮双胶囊（iOS safeAreaInset）
+        // 底部悬浮双胶囊（iOS safeAreaInset）：左下载选集开关，右主播放钮
         if (chapters.isNotEmpty()) {
             Row(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
@@ -292,28 +529,37 @@ fun DetailScreen(
             ) {
                 Row(
                     Modifier.glassSurface(RoundedCornerShape(50), elevation = 6.dp)
-                        .clickable { onDownloadAll() }
+                        .combinedClickable(
+                            onClick = {
+                                downloadMode = !downloadMode
+                                localNotice = if (downloadMode) {
+                                    "下载模式：点一集就下载这一集"
+                                } else {
+                                    null
+                                }
+                            },
+                            // 长按下载全集（既有能力保留，iOS 无此入口不占点按）
+                            onLongClick = { onDownloadAll() },
+                        )
                         .padding(horizontal = 14.dp, vertical = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    LvIconView(LvIcon.DOWNLOAD, size = 17.dp,
-                        tint = MaterialTheme.colorScheme.onSurface)
-                    Text("下载全集", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    LvIconView(
+                        if (downloadMode) LvIcon.CHECK else LvIcon.DOWNLOAD,
+                        size = 17.dp,
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        if (downloadMode) "完成" else "下载选集",
+                        fontSize = 15.sp, fontWeight = FontWeight.Medium,
+                    )
                 }
                 Row(
                     Modifier.weight(1f)
                         .glassSurface(RoundedCornerShape(50), elevation = 6.dp)
                         .background(primary.copy(alpha = 0.30f), RoundedCornerShape(50))
-                        .clickable {
-                            onPlay(
-                                if (lastChapterIndex in chapters.indices) {
-                                    lastChapterIndex
-                                } else {
-                                    0
-                                }
-                            )
-                        }
+                        .clickable { if (resumeIndex in chapters.indices) playAt(resumeIndex) }
                         .padding(vertical = 11.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
@@ -322,10 +568,17 @@ fun DetailScreen(
                         tint = MaterialTheme.colorScheme.onSurface)
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        when {
-                            lastChapterIndex in chapters.indices && lastPositionMs > 0 ->
-                                "继续播放 · ${chapters[lastChapterIndex].title}"
-                            else -> "播放 · 第 1 集"
+                        if (resumeIndex in chapters.indices) {
+                            DetailText.mainPlayTitle(
+                                episodeLabel = chapters[resumeIndex].episodeLabel
+                                    .ifBlank { "${resumeIndex + 1}" },
+                                hasHistory = hasHistory,
+                                finished = finished,
+                                positionMs = lastPositionMs,
+                                durationMs = lastDurationMs,
+                            )
+                        } else {
+                            "播放"
                         },
                         fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -334,4 +587,30 @@ fun DetailScreen(
             }
         }
     }
+}
+
+/** 章节季分组标记：优先 UiChapter.season，空时从模块原始 JSON 兜底。 */
+private fun chapterSeasonOf(chapter: UiChapter): String {
+    if (chapter.season.isNotBlank()) return chapter.season
+    if (chapter.rawJson.isBlank()) return ""
+    return runCatching {
+        val value = JSONObject(chapter.rawJson).opt("season")
+        when (value) {
+            is String -> value.trim()
+            is Number -> if (value.toDouble() % 1.0 == 0.0) {
+                value.toLong().toString()
+            } else {
+                value.toString()
+            }
+            else -> ""
+        }
+    }.getOrDefault("")
+}
+
+/** 章节是否 VIP 集（模块原始 JSON vip 标记，同 iOS chapter.raw["vip"]）。 */
+private fun chapterIsVip(chapter: UiChapter): Boolean {
+    if (chapter.rawJson.isBlank()) return false
+    return runCatching {
+        JSONObject(chapter.rawJson).opt("vip") == true
+    }.getOrDefault(false)
 }
