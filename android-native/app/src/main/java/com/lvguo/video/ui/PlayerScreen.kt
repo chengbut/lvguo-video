@@ -16,6 +16,11 @@ import android.view.PixelCopy
 import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -43,6 +48,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.ContextWrapper
@@ -64,12 +71,18 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -78,6 +91,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -99,7 +113,17 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Offset
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -254,6 +278,12 @@ fun PlayerScreen(
         mutableStateOf<List<Pair<Long, List<String>>>>(emptyList())
     }
     var tvNumberBuffer by remember { mutableStateOf("") }
+    // iOS 对齐：overlay chrome 显隐 + 二级面板（齿轮设置 / 选集）
+    var chromeVisible by remember { mutableStateOf(true) }
+    var showSettings by remember { mutableStateOf(false) }
+    var showEpisodes by remember { mutableStateOf(false) }
+    var interactionTick by remember { mutableIntStateOf(0) }
+    fun pokeChrome() { chromeVisible = true; interactionTick++ }
     val isTv = LocalIsTv.current
     val tvFocusRequester = remember { FocusRequester() }
     var gestureText by remember { mutableStateOf("") }
@@ -1379,6 +1409,22 @@ fun PlayerScreen(
     LaunchedEffect(isTv) {
         if (isTv) runCatching { tvFocusRequester.requestFocus() }
     }
+    // iOS 对齐：交互后 5 秒自动隐藏 chrome（220ms 淡出）；
+    // 仅播放中/就绪/未卡顿/无面板/未拖进度时隐藏，TV 不隐藏
+    LaunchedEffect(
+        chromeVisible, playing, buffering, scrubbing, locked,
+        showSettings, showEpisodes, showTracks, showEq, showCast,
+        failureText, recovering, interactionTick, isTv,
+    ) {
+        if (chromeVisible && playing && !buffering && !scrubbing &&
+            !locked && !showSettings && !showEpisodes && !showTracks &&
+            !showEq && !showCast && failureText.isBlank() &&
+            !recovering && !isTv
+        ) {
+            delay(5_000)
+            chromeVisible = false
+        }
+    }
 
     val chapter = request.chapters.getOrNull(chapterIndex)
     // 音频模式（4.28）：手动覆盖优先；自动 = 章节标 audio / 音频
@@ -1393,10 +1439,24 @@ fun PlayerScreen(
             (!hasVideoTrack && firstFrameSeen)
     }
     val aspect = ASPECT_OPTIONS[aspectIndex]
-    val containerRatio = when (VIDEO_FIT_KEYS[aspectIndex]) {
-        "auto", "original" -> if (videoAspect > 0f) videoAspect else 16f / 9f
-        else -> aspect.ratio
+    // iOS 对齐：全屏黑底 + overlay chrome，安全区取系统栏/刘海并集
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation ==
+        android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    val density = LocalDensity.current
+    val safeInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+    val safeTop = with(density) { safeInsets.getTop(this).toDp() }
+    val safeBottom = with(density) { safeInsets.getBottom(this).toDp() }
+    val safeLeft = with(density) {
+        safeInsets.getLeft(this, LayoutDirection.Ltr).toDp()
     }
+    val safeRight = with(density) {
+        safeInsets.getRight(this, LayoutDirection.Ltr).toDp()
+    }
+    // 横屏左右对称取大边（iOS 同口径），顶距 max(safeTop,10)
+    val sideStart = if (isLandscape) maxOf(safeLeft, safeRight) else safeLeft
+    val sideEnd = if (isLandscape) maxOf(safeLeft, safeRight) else safeRight
+    val topPad = if (isLandscape) maxOf(safeTop, 10.dp) else safeTop + 2.dp
     // PiP 内只渲染视频（隐藏标题/控件/选集/弹幕），回前台恢复全 UI
     if (isInPip) {
         Box(Modifier.fillMaxSize().background(Color.Black), Alignment.Center) {
@@ -1420,8 +1480,8 @@ fun PlayerScreen(
         }
         return
     }
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+    Box(
+        Modifier.fillMaxSize().background(Color.Black)
             .then(
                 if (isTv) {
                     Modifier.focusRequester(tvFocusRequester).focusable()
@@ -1509,13 +1569,16 @@ fun PlayerScreen(
                                     true
                                 }
                                 KeyEvent.KEYCODE_MENU -> {
-                                    // 菜单键开/关字幕音轨面板（含字幕延迟）
-                                    showTracks = !showTracks
+                                    // 菜单键开/关设置面板（含字幕音轨/延迟）
+                                    showSettings = !showSettings
+                                    pokeChrome()
                                     true
                                 }
                                 KeyEvent.KEYCODE_BACK -> {
                                     when {
                                         showCast -> showCast = false
+                                        showEpisodes -> showEpisodes = false
+                                        showSettings -> showSettings = false
                                         showTracks -> showTracks = false
                                         showEq -> showEq = false
                                         locked -> locked = false
@@ -1551,53 +1614,10 @@ fun PlayerScreen(
                 }
             )
     ) {
-        if (!locked) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(Modifier.size(44.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp).clickable { PlaybackHolder.release(context); onBack() }, contentAlignment = Alignment.Center) { LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface) }
-                Spacer(Modifier.size(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        request.drama.title, fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        // 长标题跑马灯滚动看全（4.26，对齐 iOS marquee）；
-                        // 不带 Ellipsis，否则省略号会把滚动截停
-                        modifier = Modifier.basicMarquee(),
-                    )
-                    if (chapter != null) Text(
-                        chapter.title, fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                    )
-                }
-                Box(Modifier.size(44.dp).clickable { onToggleFavorite() }, contentAlignment = Alignment.Center) {
-                    LvIconView(if (isFavorite) LvIcon.STAR_FILL else LvIcon.STAR, size = 20.dp,
-                        tint = if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Box(Modifier.size(44.dp).clickable { onDownloadChapter(chapterIndex) }, contentAlignment = Alignment.Center) {
-                    LvIconView(LvIcon.DOWNLOAD, size = 20.dp, tint = MaterialTheme.colorScheme.onSurface)
-                }
-            }
-        }
         Box(
-            Modifier.fillMaxWidth().aspectRatio(containerRatio)
-                .background(Color.Black),
+            Modifier.fillMaxSize().background(Color.Black),
             Alignment.Center,
         ) {
-            // 竖屏视频框毛玻璃封面底（4.26，对齐 iOS）：比例不合的
-            // 黑边区域透出模糊封面而非纯黑，压一层黑保证字幕/控件可读
-            if (request.drama.coverUrl.isNotBlank()) {
-                CoverImage(
-                    request.drama.coverUrl, request.drama.title,
-                    Modifier.fillMaxSize(), blur = true, maxPixelSize = 360,
-                )
-                Box(
-                    Modifier.fillMaxSize()
-                        .background(Color.Black.copy(alpha = 0.45f))
-                )
-            }
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
@@ -1664,7 +1684,7 @@ fun PlayerScreen(
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.align(Alignment.BottomCenter)
-                            .padding(bottom = 18.dp, start = 24.dp, end = 24.dp)
+                            .padding(bottom = (if (isLandscape) 118.dp else 172.dp) + safeBottom, start = 24.dp, end = 24.dp)
                             .background(
                                 Color.Black.copy(alpha = 0.55f),
                                 RoundedCornerShape(8.dp),
@@ -1683,12 +1703,8 @@ fun PlayerScreen(
             // 手势层（对齐 iOS 仲裁）：双击外侧 1/4 快进退/中间播停，
             // 长按倍速（开关+区域），竖滑：竖屏多集恒切集、横屏中间带切集、
             // 两侧亮度/音量，其余 swipeLevels 优先于 swipeEpisodes。锁定后禁用。
-            // 注：Android 播放页为滚动列+视频框，手势域只有视频框（iOS 全屏域）。
+            // 全屏手势域（对齐 iOS）；单击切换 chrome 显隐
             if (!locked) {
-                val configuration = LocalConfiguration.current
-                val isLandscape = configuration.orientation ==
-                    android.content.res.Configuration.ORIENTATION_LANDSCAPE
-                val density = LocalDensity.current
                 Box(
                     Modifier.fillMaxSize()
                         .pointerInput(
@@ -1700,6 +1716,10 @@ fun PlayerScreen(
                                 launch {
                                     var longPressed = false
                                     detectTapGestures(
+                                        onTap = {
+                                            chromeVisible = !chromeVisible
+                                            interactionTick++
+                                        },
                                         onDoubleTap = { offset ->
                                             val quarter = size.width / 4f
                                             when {
@@ -1977,7 +1997,7 @@ fun PlayerScreen(
                     noticeText, color = Color.White, fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.align(Alignment.TopCenter)
-                        .padding(top = 44.dp)
+                        .padding(top = topPad + 52.dp)
                         .background(
                             Color.Black.copy(alpha = 0.5f),
                             RoundedCornerShape(50),
@@ -1985,29 +2005,12 @@ fun PlayerScreen(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             }
-            // 清晰度常显（单档也显示）
-            if (variant != null && variant.label.isNotBlank()) {
+            // 清晰度常显（单档也显示），位于顶栏下方
+            if (!locked && variant != null && variant.label.isNotBlank()) {
                 Text(
                     variant.label, color = Color.White, fontSize = 11.sp,
                     modifier = Modifier.align(Alignment.TopStart)
-                        .padding(10.dp)
-                        .background(
-                            Color.Black.copy(alpha = 0.5f),
-                            RoundedCornerShape(50),
-                        )
-                        .padding(horizontal = 9.dp, vertical = 3.dp),
-                )
-            }
-            // 时钟 / 网速叠加
-            val overlay = listOf(
-                if (showClock) clockText else "",
-                if (showSpeedMeter) netSpeedText else "",
-            ).filter { it.isNotEmpty() }.joinToString(" · ")
-            if (overlay.isNotEmpty()) {
-                Text(
-                    overlay, color = Color.White, fontSize = 11.sp,
-                    modifier = Modifier.align(Alignment.TopEnd)
-                        .padding(10.dp)
+                        .padding(start = 12.dp + sideStart, top = topPad + 52.dp)
                         .background(
                             Color.Black.copy(alpha = 0.5f),
                             RoundedCornerShape(50),
@@ -2017,15 +2020,14 @@ fun PlayerScreen(
             }
             if (locked) {
                 Box(
-                    Modifier.align(Alignment.BottomEnd).padding(12.dp)
-                        .background(
-                            Color.Black.copy(alpha = 0.55f),
-                            RoundedCornerShape(50),
-                        )
-                        .clickable { locked = false }
-                        .padding(horizontal = 16.dp, vertical = 9.dp)
+                    Modifier.align(Alignment.CenterStart)
+                        .padding(start = sideStart + 10.dp)
+                        .size(44.dp)
+                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                        .clickable { locked = false; pokeChrome() },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) { LvIconView(LvIcon.LOCK, size = 15.dp, tint = Color.White); Spacer(Modifier.size(6.dp)); Text("解锁", color = Color.White, fontSize = 13.sp) }
+                    LvIconView(LvIcon.UNLOCK, size = 16.dp, tint = Color.White)
                 }
             }
             if (failureText.isNotBlank()) {
@@ -2126,78 +2128,450 @@ fun PlayerScreen(
                 Text("正在准备播放", color = Color.White, fontSize = 13.sp)
             }
         }
-        if (locked) {
-            Spacer(Modifier.height(24.dp))
-            return@Column
-        }
-        // 进度
-        Column(Modifier.padding(horizontal = 16.dp)) {
-            Slider(
-                value = if (scrubbing) {
-                    scrubValue
-                } else if (durationMs > 0) {
-                    positionMs.toFloat() / durationMs
-                } else {
-                    0f
-                },
-                onValueChange = { scrubbing = true; scrubValue = it },
-                onValueChangeFinished = {
-                    if (durationMs > 0) {
-                        player.seekTo((scrubValue * durationMs).toLong())
-                    }
-                    scrubbing = false
-                },
-            )
-            Row(Modifier.fillMaxWidth()) {
-                Text(
-                    formatTime(
-                        if (scrubbing) {
-                            (scrubValue * durationMs).toLong()
-                        } else {
-                            positionMs
-                        }
-                    ),
-                    fontSize = 12.sp,
-                )
-                Spacer(Modifier.weight(1f))
-                Text(formatTime(durationMs), fontSize = 12.sp)
-            }
-        }
-        // 主控件（玻璃条）
-        GlassBox(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(50),
+        // ===== iOS 对齐 overlay chrome（渐变+顶栏胶囊+底栏胶囊+锁定钮）=====
+        AnimatedVisibility(
+            visible = chromeVisible && !locked,
+            enter = fadeIn(tween(220)),
+            exit = fadeOut(tween(220)),
+            modifier = Modifier.fillMaxSize(),
         ) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(
-                    onClick = { switchChapter(chapterIndex - 1) },
-                    enabled = chapterIndex > 0,
-                ) { Text("上一集") }
-                TextButton(onClick = {
-                    player.seekTo((player.currentPosition - 10_000).coerceAtLeast(0))
-                }) { Text("-10秒") }
-                Button(onClick = { if (playing) player.pause() else player.play() }) {
-                    LvIconView(if (playing) LvIcon.PAUSE else LvIcon.PLAY, size = 15.dp, tint = Color.White)
-                    Spacer(Modifier.size(6.dp))
-                    Text(if (playing) "暂停" else "播放", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Box(Modifier.fillMaxSize()) {
+                // 顶/底渐变（iOS 原值：顶黑 .45→透，底透→黑 .78）
+                Box(
+                    Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                        .height(if (isLandscape) 110.dp else 130.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent)
+                            )
+                        )
+                )
+                Box(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .height(if (isLandscape) 150.dp else 220.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f))
+                            )
+                        )
+                )
+                // 顶栏：左右两枚高 44 玻璃胶囊，水平边距 12
+                Row(
+                    Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                        .padding(
+                            start = 12.dp + sideStart, end = 12.dp + sideEnd,
+                            top = topPad,
+                        ),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        Modifier.height(44.dp)
+                            .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                            .padding(start = 2.dp, end = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier.size(44.dp).clickable {
+                                PlaybackHolder.release(context); onBack()
+                            },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LvIconView(LvIcon.CHEVRON_LEFT, size = 16.dp, tint = Color.White)
+                        }
+                        Spacer(Modifier.size(2.dp))
+                        Text(
+                            request.drama.title, color = Color.White,
+                            fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            style = TextStyle(
+                                shadow = Shadow(
+                                    Color.Black.copy(alpha = 0.6f),
+                                    Offset(0f, 1f), 4f,
+                                )
+                            ),
+                            modifier = Modifier
+                                .widthIn(max = if (isLandscape) 200.dp else 240.dp)
+                                .basicMarquee(),
+                        )
+                    }
+                    Row(
+                        Modifier.height(44.dp)
+                            .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                            .padding(end = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val topInfo = listOf(
+                            if (speed != 1f) {
+                                if (speed % 1f == 0f) "${speed.toInt()}x" else "${speed}x"
+                            } else "",
+                            if (showClock) clockText else "",
+                            if (showSpeedMeter) netSpeedText else "",
+                        ).filter { it.isNotEmpty() }.joinToString(" · ")
+                        if (topInfo.isNotEmpty()) {
+                            Text(
+                                topInfo, color = Color.White.copy(alpha = 0.9f),
+                                fontSize = 12.sp, maxLines = 1,
+                                modifier = Modifier.padding(start = 10.dp),
+                            )
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            Box(
+                                Modifier.size(44.dp).clickable {
+                                    pokeChrome()
+                                    buildPipParams()?.let { params ->
+                                        context.findActivity()
+                                            ?.enterPictureInPictureMode(params)
+                                    }
+                                },
+                                contentAlignment = Alignment.Center,
+                            ) { PlayerGlyph(PlayerGlyphKind.PIP, 16.dp, Color.White) }
+                        }
+                        Box(
+                            Modifier.size(44.dp).clickable {
+                                pokeChrome(); showSettings = true
+                            },
+                            contentAlignment = Alignment.Center,
+                        ) { PlayerGlyph(PlayerGlyphKind.GEAR, 16.dp, Color.White) }
+                    }
                 }
-                TextButton(onClick = {
-                    player.seekTo(player.currentPosition + 10_000)
-                }) { Text("+10秒") }
-                TextButton(onClick = {
-                    muted = !muted
-                    player.volume = if (muted) 0f else 1f
-                }) { Text(if (muted) "恢复声音" else "静音") }
-                TextButton(
-                    onClick = { switchChapter(chapterIndex + 1) },
-                    enabled = chapterIndex < request.chapters.lastIndex,
-                ) { Text("下一集") }
+                // 锁定钮：左中，安全区 +10
+                Box(
+                    Modifier.align(Alignment.CenterStart)
+                        .padding(start = sideStart + 10.dp)
+                        .size(44.dp)
+                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                        .clickable { locked = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LvIconView(LvIcon.LOCK, size = 16.dp, tint = Color.White)
+                }
+                // 底栏胶囊：边距 12，内边距 h12/v6，圆角 24，底距 safe+2
+                Column(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .padding(
+                            start = 12.dp + sideStart, end = 12.dp + sideEnd,
+                            bottom = safeBottom + 2.dp,
+                        )
+                        .glassSurface(RoundedCornerShape(24.dp), elevation = 2.dp, specular = true)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    val toolbarHeight = if (isLandscape) 48.dp else 44.dp
+                    val playIcon = if (isLandscape) 30.dp else 28.dp
+                    val timeText = formatTime(
+                        if (scrubbing) (scrubValue * durationMs).toLong()
+                        else positionMs
+                    ) + " / " + formatTime(durationMs)
+                    val speedLabel =
+                        if (speed % 1f == 0f) "${speed.toInt()}x" else "${speed}x"
+                    @Composable
+                    fun PrevNextButtons() {
+                        Box(
+                            Modifier.size(width = 44.dp, height = toolbarHeight)
+                                .clickable(enabled = chapterIndex > 0) {
+                                    pokeChrome(); switchChapter(chapterIndex - 1)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            PlayerGlyph(
+                                PlayerGlyphKind.PREV, 20.dp,
+                                Color.White.copy(alpha = if (chapterIndex > 0) 1f else 0.35f),
+                            )
+                        }
+                        Spacer(Modifier.size(4.dp))
+                        Box(
+                            Modifier.size(width = 44.dp, height = toolbarHeight)
+                                .clickable(
+                                    enabled = chapterIndex < request.chapters.lastIndex
+                                ) {
+                                    pokeChrome(); switchChapter(chapterIndex + 1)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            PlayerGlyph(
+                                PlayerGlyphKind.NEXT, 20.dp,
+                                Color.White.copy(
+                                    alpha = if (chapterIndex < request.chapters.lastIndex) {
+                                        1f
+                                    } else 0.35f
+                                ),
+                            )
+                        }
+                        Spacer(Modifier.size(4.dp))
+                        Box(
+                            Modifier.size(width = 48.dp, height = toolbarHeight)
+                                .clickable {
+                                    pokeChrome()
+                                    if (playing) player.pause() else player.play()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LvIconView(
+                                if (playing) LvIcon.PAUSE else LvIcon.PLAY,
+                                size = playIcon, tint = Color.White,
+                            )
+                        }
+                        Text(
+                            timeText, color = Color.White.copy(alpha = 0.86f),
+                            fontSize = 13.sp, maxLines = 1,
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
+                    }
+                    @Composable
+                    fun SpeedButton() {
+                        Box(
+                            Modifier.heightIn(min = toolbarHeight)
+                                .widthIn(min = 44.dp)
+                                .clickable {
+                                    pokeChrome()
+                                    val speeds = listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
+                                    val next = speeds[(speeds.indexOf(speed) + 1) % speeds.size]
+                                    speed = next; onSpeedChange(next)
+                                }
+                                .padding(horizontal = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                speedLabel, color = Color.White, fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold, maxLines = 1,
+                            )
+                        }
+                    }
+                    @Composable
+                    fun FullscreenButton() {
+                        Box(
+                            Modifier.size(width = 44.dp, height = toolbarHeight)
+                                .clickable {
+                                    pokeChrome()
+                                    context.findActivity()?.requestedOrientation =
+                                        if (isLandscape) {
+                                            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                        } else {
+                                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                        }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) { PlayerGlyph(PlayerGlyphKind.FULLSCREEN, 18.dp, Color.White) }
+                    }
+                    @Composable
+                    fun SliderRow() {
+                        Box(
+                            Modifier.fillMaxWidth().height(44.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            // 轨道 h4 白 .22 / 缓冲白 .45 / 已播主题色
+                            Box(
+                                Modifier.fillMaxWidth().padding(horizontal = 10.dp)
+                                    .height(4.dp)
+                                    .background(
+                                        Color.White.copy(alpha = 0.22f),
+                                        RoundedCornerShape(50),
+                                    )
+                            )
+                            val bufferedFraction = if (durationMs > 0) {
+                                (player.bufferedPosition.toFloat() / durationMs)
+                                    .coerceIn(0f, 1f)
+                            } else 0f
+                            Box(
+                                Modifier.fillMaxWidth().padding(horizontal = 10.dp)
+                                    .height(4.dp),
+                            ) {
+                                Box(
+                                    Modifier.fillMaxWidth(bufferedFraction)
+                                        .height(4.dp)
+                                        .background(
+                                            Color.White.copy(alpha = 0.45f),
+                                            RoundedCornerShape(50),
+                                        )
+                                )
+                            }
+                            Slider(
+                                value = if (scrubbing) {
+                                    scrubValue
+                                } else if (durationMs > 0) {
+                                    positionMs.toFloat() / durationMs
+                                } else 0f,
+                                onValueChange = {
+                                    scrubbing = true; scrubValue = it
+                                    interactionTick++
+                                },
+                                onValueChangeFinished = {
+                                    if (durationMs > 0) {
+                                        player.seekTo((scrubValue * durationMs).toLong())
+                                    }
+                                    scrubbing = false; pokeChrome()
+                                },
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color.White,
+                                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                                    inactiveTrackColor = Color.Transparent,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                    if (isLandscape) {
+                        SliderRow()
+                        Row(
+                            Modifier.fillMaxWidth().height(48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            PrevNextButtons()
+                            Spacer(Modifier.weight(1f))
+                            Box(Modifier.padding(horizontal = 4.dp)) {
+                                Box(
+                                    Modifier.size(width = 1.dp, height = 24.dp)
+                                        .background(Color.White.copy(alpha = 0.25f))
+                                )
+                            }
+                            Box(
+                                Modifier.heightIn(min = 48.dp).widthIn(min = 44.dp)
+                                    .clickable { pokeChrome(); showSettings = true }
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    variant?.label?.ifBlank { "画质" } ?: "画质",
+                                    color = Color.White, fontSize = 15.sp,
+                                    fontWeight = FontWeight.Medium, maxLines = 1,
+                                )
+                            }
+                            Spacer(Modifier.size(4.dp))
+                            SpeedButton()
+                            Spacer(Modifier.size(4.dp))
+                            Box(
+                                Modifier.size(width = 44.dp, height = 48.dp)
+                                    .clickable {
+                                        pokeChrome()
+                                        aspectIndex = (aspectIndex + 1) % ASPECT_OPTIONS.size
+                                        gestureText = "画面比例 ${ASPECT_OPTIONS[aspectIndex].label}"
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) { PlayerGlyph(PlayerGlyphKind.ASPECT, 18.dp, Color.White) }
+                            Spacer(Modifier.size(4.dp))
+                            FullscreenButton()
+                            Spacer(Modifier.size(4.dp))
+                            Box(
+                                Modifier.size(width = 44.dp, height = 48.dp)
+                                    .clickable { pokeChrome(); showSettings = true },
+                                contentAlignment = Alignment.Center,
+                            ) { PlayerGlyph(PlayerGlyphKind.MOON, 18.dp, Color.White) }
+                            Spacer(Modifier.size(4.dp))
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                Box(
+                                    Modifier.size(width = 44.dp, height = 48.dp)
+                                        .clickable {
+                                            pokeChrome()
+                                            buildPipParams()?.let { params ->
+                                                context.findActivity()
+                                                    ?.enterPictureInPictureMode(params)
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) { PlayerGlyph(PlayerGlyphKind.PIP, 18.dp, Color.White) }
+                            }
+                        }
+                    } else {
+                        Row(
+                            Modifier.fillMaxWidth().height(44.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            PrevNextButtons()
+                            Spacer(Modifier.weight(1f))
+                            SpeedButton()
+                            Spacer(Modifier.size(4.dp))
+                            FullscreenButton()
+                        }
+                        SliderRow()
+                        Row(
+                            Modifier.fillMaxWidth().padding(top = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                Modifier.weight(1f).heightIn(min = 44.dp)
+                                    .clickable { pokeChrome(); showEpisodes = true },
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                Text(
+                                    chapter?.title?.ifBlank { "第 ${chapterIndex + 1} 集" }
+                                        ?: "第 ${chapterIndex + 1} 集",
+                                    color = Color.White, fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Box(
+                                Modifier.size(44.dp)
+                                    .clickable { pokeChrome(); showSettings = true },
+                                contentAlignment = Alignment.Center,
+                            ) { PlayerGlyph(PlayerGlyphKind.MOON, 18.dp, Color.White) }
+                        }
+                    }
+                }
             }
         }
+        // ===== 齿轮设置面板：复用原滚动列全部功能区 =====
+        if (showSettings) {
+            Box(
+                Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.4f))
+                    .clickable { showSettings = false }
+            )
+            Column(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .fillMaxHeight(0.82f)
+                    .glassSurface(
+                        RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                        elevation = 2.dp, specular = true,
+                    )
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = safeBottom + 16.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "播放设置", fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        Modifier.size(44.dp).clickable { showSettings = false },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        LvIconView(
+                            LvIcon.CLOSE, size = 16.dp,
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+                FlowRow(
+                    Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(onClick = { onToggleFavorite() }) {
+                        Text(if (isFavorite) "已收藏" else "收藏")
+                    }
+                    OutlinedButton(onClick = { onDownloadChapter(chapterIndex) }) {
+                        Text("下载本集")
+                    }
+                    OutlinedButton(onClick = {
+                        muted = !muted
+                        player.volume = if (muted) 0f else 1f
+                    }) { Text(if (muted) "恢复声音" else "静音") }
+                    OutlinedButton(onClick = {
+                        player.seekTo((player.currentPosition - 10_000).coerceAtLeast(0))
+                    }) { Text("-10秒") }
+                    OutlinedButton(onClick = {
+                        player.seekTo(player.currentPosition + 10_000)
+                    }) { Text("+10秒") }
+                    OutlinedButton(onClick = {
+                        showSettings = false; showEpisodes = true
+                    }) { Text("选集") }
+                }
         // 倍速
         Text(
             "倍速", fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
@@ -2415,7 +2789,7 @@ fun PlayerScreen(
                     }
                 }) { Text("小窗") }
             }
-            OutlinedButton(onClick = { locked = true }) { Text("锁定") }
+            OutlinedButton(onClick = { locked = true; showSettings = false }) { Text("锁定") }
             OutlinedButton(onClick = { showTracks = !showTracks }) {
                 Text("字幕/音轨")
             }
@@ -2732,6 +3106,172 @@ fun PlayerScreen(
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
         }
-        Spacer(Modifier.height(96.dp))
+        Spacer(Modifier.height(24.dp))
+            }
+        }
+        // ===== 选集面板（集名 caption 打开，复用选集 chips）=====
+        if (showEpisodes) {
+            Box(
+                Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.4f))
+                    .clickable { showEpisodes = false }
+            )
+            Column(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .fillMaxHeight(0.6f)
+                    .glassSurface(
+                        RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                        elevation = 2.dp, specular = true,
+                    )
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = safeBottom + 16.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "选集（${request.chapters.size}集）", fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        Modifier.size(44.dp).clickable { showEpisodes = false },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        LvIconView(
+                            LvIcon.CLOSE, size = 16.dp,
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+                FlowRow(
+                    Modifier.padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    request.chapters.forEachIndexed { i, ch ->
+                        Box(
+                            Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (i == chapterIndex) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant
+                                    }
+                                )
+                                .clickable {
+                                    showEpisodes = false; pokeChrome()
+                                    switchChapter(i)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            Text(
+                                ch.episodeLabel.ifBlank { "${i + 1}" },
+                                fontSize = 13.sp,
+                                color = if (i == chapterIndex) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                    }
+                }
+                if (request.drama.desc.isNotBlank()) {
+                    Text(
+                        request.drama.desc, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private enum class PlayerGlyphKind { PREV, NEXT, GEAR, PIP, MOON, FULLSCREEN, ASPECT }
+
+/** iOS SF Symbol 对应字形（Canvas 绘制，Icons.kt 无此几枚）。 */
+@Composable
+private fun PlayerGlyph(kind: PlayerGlyphKind, size: androidx.compose.ui.unit.Dp, tint: Color) {
+    Canvas(Modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
+        fun x(f: Float) = w * f
+        fun y(f: Float) = h * f
+        val stroke = Stroke(width = w * 0.09f, cap = StrokeCap.Round)
+        when (kind) {
+            PlayerGlyphKind.PREV -> {
+                drawRect(tint, Offset(x(0.14f), y(0.24f)), androidx.compose.ui.geometry.Size(x(0.09f), y(0.52f)))
+                drawPath(Path().apply {
+                    moveTo(x(0.82f), y(0.22f)); lineTo(x(0.82f), y(0.78f))
+                    lineTo(x(0.36f), y(0.50f)); close()
+                }, tint)
+            }
+            PlayerGlyphKind.NEXT -> {
+                drawRect(tint, Offset(x(0.77f), y(0.24f)), androidx.compose.ui.geometry.Size(x(0.09f), y(0.52f)))
+                drawPath(Path().apply {
+                    moveTo(x(0.18f), y(0.22f)); lineTo(x(0.18f), y(0.78f))
+                    lineTo(x(0.64f), y(0.50f)); close()
+                }, tint)
+            }
+            PlayerGlyphKind.GEAR -> {
+                for (i in 0 until 8) {
+                    val a = i * Math.PI / 4
+                    drawLine(
+                        tint,
+                        Offset(x(0.5f) + cos(a).toFloat() * x(0.27f),
+                            y(0.5f) + sin(a).toFloat() * y(0.27f)),
+                        Offset(x(0.5f) + cos(a).toFloat() * x(0.42f),
+                            y(0.5f) + sin(a).toFloat() * y(0.42f)),
+                        strokeWidth = w * 0.11f, cap = StrokeCap.Round,
+                    )
+                }
+                drawCircle(tint, radius = x(0.17f), style = stroke)
+            }
+            PlayerGlyphKind.PIP -> {
+                drawRect(
+                    tint, Offset(x(0.06f), y(0.18f)),
+                    androidx.compose.ui.geometry.Size(x(0.88f), y(0.64f)), style = stroke,
+                )
+                drawRect(
+                    tint, Offset(x(0.52f), y(0.46f)),
+                    androidx.compose.ui.geometry.Size(x(0.32f), y(0.26f)),
+                )
+            }
+            PlayerGlyphKind.MOON -> {
+                drawPath(Path().apply {
+                    fillType = PathFillType.EvenOdd
+                    addOval(Rect(x(0.10f), y(0.10f), x(0.90f), y(0.90f)))
+                    addOval(Rect(x(0.40f), y(0.00f), x(1.06f), y(0.76f)))
+                }, tint)
+            }
+            PlayerGlyphKind.FULLSCREEN -> {
+                val corners = listOf(
+                    listOf(0.38f to 0.12f, 0.12f to 0.12f, 0.12f to 0.38f),
+                    listOf(0.62f to 0.12f, 0.88f to 0.12f, 0.88f to 0.38f),
+                    listOf(0.88f to 0.62f, 0.88f to 0.88f, 0.62f to 0.88f),
+                    listOf(0.38f to 0.88f, 0.12f to 0.88f, 0.12f to 0.62f),
+                )
+                corners.forEach { pts ->
+                    drawPath(Path().apply {
+                        moveTo(x(pts[0].first), y(pts[0].second))
+                        lineTo(x(pts[1].first), y(pts[1].second))
+                        lineTo(x(pts[2].first), y(pts[2].second))
+                    }, tint, style = stroke)
+                }
+            }
+            PlayerGlyphKind.ASPECT -> {
+                drawRect(
+                    tint, Offset(x(0.06f), y(0.24f)),
+                    androidx.compose.ui.geometry.Size(x(0.88f), y(0.52f)), style = stroke,
+                )
+                drawLine(tint, Offset(x(0.06f), y(0.50f)), Offset(x(0.94f), y(0.50f)),
+                    strokeWidth = w * 0.07f)
+            }
+        }
     }
 }
