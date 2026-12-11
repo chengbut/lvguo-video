@@ -12,7 +12,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 252
+        versionCode = 253
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"
@@ -36,10 +36,46 @@ android {
             enableV2Signing = true
         }
     }
+    // 精简（2026-12-11）：FFmpeg（NextLib）四 ABI 压缩后约 9.9MB，
+    // x86/x86_64 两份约 5.1MB 对真机无用（仅模拟器），只留
+    // arm64-v8a + armeabi-v7a（TV 多为 32 位，不能砍 v7a）。
+    // 同时开 ABI splits：arm64 包再少一份 v7a FFmpeg（约 2.4MB），
+    // universal 包保留作兜底——发布时资产名带 ABI token
+    // （lvguo-<版本>-android-phone-arm64-v8a.apk 等），
+    // UpdateChecker.pickAsset 已按 SUPPORTED_ABIS 优先选匹配包、
+    // 无匹配退 universal；旧名 universal 包照常命中，老版本不受影响。
+    defaultConfig {
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+    }
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
+        }
+    }
+    packaging {
+        resources {
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/*.version",
+                "kotlin-tooling-metadata.json",
+            )
+        }
+    }
     buildTypes {
         debug { signingConfig = signingConfigs.getByName("fixed") }
         release {
-            isMinifyEnabled = false
+            // R8 混淆+资源收缩：此前关闭，Compose/Media3/Rhino 的
+            // 未用代码全量进包。JS 桥/Rhino/JNI 的 keep 规则见
+            // proguard-rules.pro，改桥方法名前先看那份文件。
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             signingConfig = signingConfigs.getByName("fixed")
         }
     }

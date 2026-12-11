@@ -119,6 +119,15 @@ class ModuleStore(context: Context) {
     fun uninstall(id: String) {
         closeEngine(id)
         File(modulesDirectory, id).deleteRecursively()
+        // 模块状态一并清掉：host.saveState/cache 落盘文件里有
+        // 账号会话与设备身份，只删模块目录的话重装同一模块会
+        // 直接恢复旧登录态——卸载就该抹干净（覆盖安装升级走
+        // installPackage，不动状态，会话保留）
+        stateDirectory.listFiles()
+            ?.filter {
+                it.name.startsWith("module-$id-")
+            }
+            ?.forEach { it.delete() }
         disabledIds = disabledIds - id
         if (currentSourceId == id) currentSourceId = ""
         saveLibraryState()

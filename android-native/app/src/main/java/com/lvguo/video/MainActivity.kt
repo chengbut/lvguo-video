@@ -71,6 +71,10 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.core.content.FileProvider
 import com.lvguo.video.data.AppState
 import com.lvguo.video.ui.DetailScreen
@@ -1449,6 +1453,10 @@ fun LvguoApp(
                           Modifier.weight(1f).fillMaxHeight()
                               .tvFocusHighlight(RoundedCornerShape(50))
                               .clip(RoundedCornerShape(50))
+                              .semantics {
+                                  role = Role.Tab
+                                  this.selected = selected
+                              }
                               .clickable {
                                   tab = t; detailDrama = null
                                   showResources = false

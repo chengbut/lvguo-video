@@ -282,6 +282,25 @@ object UpdateDownloader {
         if (info.packageName != appContext.packageName) {
             return false
         }
+        // versionCode 不许倒退：同 versionName 换包靠它递增
+        // （252→253），资产若是旧包/降级包直接拒绝，
+        // 不等系统安装器报错才发现。
+        val archiveCode = if (android.os.Build.VERSION.SDK_INT >= 28) {
+            info.longVersionCode
+        } else {
+            @Suppress("DEPRECATION") info.versionCode.toLong()
+        }
+        val installedCode = runCatching {
+            val installed = appContext.packageManager
+                .getPackageInfo(appContext.packageName, 0)
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                installed.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                installed.versionCode.toLong()
+            }
+        }.getOrDefault(0L)
+        if (archiveCode < installedCode) return false
         val apkVersion = info.versionName ?: return false
         val expected = UpdateChecker.parseVersion(version)
             ?: return false
@@ -450,6 +469,13 @@ object UpdateDownloader {
             }
         }
         if (isCancelled()) return DownloadResult.Cancelled
+        // 所有线路都下满却校验不过（坏包/降级包）：记下
+        // digest，自动检查不再反复自动下载同一坏包。
+        if (errors.isNotEmpty() &&
+            errors.all { it.kind == ErrorKind.VERIFY }
+        ) {
+            UpdateChecker.recordRejectedAsset(context, update)
+        }
         return DownloadResult.Failed(
             failureMessage(errors, part, asset),
         )
@@ -459,7 +485,18 @@ object UpdateDownloader {
     private fun finishPart(target: File, part: File): DownloadResult {
         runCatching { target.delete() }
         if (!part.renameTo(target)) {
-            part.copyTo(target, overwrite = true)
+            val copied = runCatching {
+                part.copyTo(target, overwrite = true)
+            }.isSuccess
+            if (!copied) {
+                // 拷贝失败（空间不足等）保留 .part 下次续用，
+                // 不抛异常崩调用方
+                runCatching { target.delete() }
+                return DownloadResult.Failed(
+                    "安装包保存失败（存储空间不足？），" +
+                        "已保留下载进度，点「重试」可继续",
+                )
+            }
             runCatching { part.delete() }
         }
         runCatching { metaFile(part).delete() }
@@ -669,7 +706,7 @@ object UpdateDownloader {
                 ifRange = ifRange.takeIf { resumeFrom > 0 },
                 connectTimeoutMs =
                     if (route.prefix.isEmpty()) 8_000 else 15_000,
-                readTimeoutMs = 30_000,
+                readTimeoutMs = 15_000,
             )
             conn = opened
             when {
@@ -680,11 +717,14 @@ object UpdateDownloader {
                     ) {
                         return true
                     }
-                    deletePart(part)
+                    // 同上不删 .part：416 可能只是这条线路
+                    // 不认 Range，换线路续传；数据真坏时
+                    // 下满后的哈希校验会删掉重下。
                     throw DownloadException(
                         ErrorKind.INCOMPLETE,
-                        "服务器拒绝续传（HTTP 416），重新下载",
+                        "服务器拒绝续传（HTTP 416），换线路重试",
                         retryable = true,
+                        preferSwitch = true,
                     )
                 }
                 code == 403 || code == 429 -> {
@@ -735,11 +775,15 @@ object UpdateDownloader {
                     (length > 0 &&
                         length != range.second - range.first + 1)
                 ) {
-                    deletePart(part)
+                    // 不删 .part：坏响应多半是这条镜像的问题，
+                    // 已续传数据本身没被证明有错，删了要从头
+                    // 下。换线路带着 .part 继续试；全线路都
+                    // 不认区间时最终哈希校验仍会兜底。
                     throw DownloadException(
                         ErrorKind.WRONG_FILE,
-                        "续传区间与资产不符，重新下载",
+                        "续传区间与资产不符，换线路重试",
                         retryable = true,
+                        preferSwitch = true,
                     )
                 }
                 append = resumeFrom > 0
@@ -1180,6 +1224,9 @@ object UpdateDownloader {
                 )
             }
             appContext.startActivity(intent)
+            // 记录已装资产指纹：同 versionName 检查靠它
+            // 判断「已是这一包」，防装完还反复提醒。
+            UpdateChecker.recordInstalledAsset(context, update)
             true
         }.getOrDefault(false)
     }

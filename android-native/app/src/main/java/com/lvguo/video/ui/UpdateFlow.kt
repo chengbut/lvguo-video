@@ -101,6 +101,11 @@ class UpdateFlowController(
 
     private var job: Job? = null
 
+    // 代次守卫：取消后旧任务的阻塞 IO（检查/下载）不会
+    // 立刻停，结果回来时若代次已变直接丢弃，防关掉弹窗
+    // 后旧结果又把弹窗顶回来、或新旧下载互相写状态。
+    private var generation = 0
+
     @Volatile
     private var downloadCancelled = false
 
@@ -131,10 +136,12 @@ class UpdateFlowController(
         state = UpdateFlowState.Checking
         statusText = "正在检查更新…"
         dialogVisible = !silent
+        val gen = ++generation
         job = scope.launch {
             val result = withContext(Dispatchers.IO) {
                 UpdateChecker.check(appContext, manual = manual)
             }
+            if (gen != generation) return@launch
             when (result) {
                 is UpdateChecker.Result.Available -> {
                     statusText = "发现新版本 ${result.update.version}"
@@ -166,6 +173,7 @@ class UpdateFlowController(
     /** 开始（或重试）下载指定版本；已下好校验通过的直接进 Ready。 */
     fun startDownload(update: UpdateChecker.Update) {
         if (state is UpdateFlowState.Downloading) return
+        val gen = ++generation
         downloadCancelled = false
         // 有可续传的 .part 时初始进度直接显示已下部分
         state = UpdateFlowState.Downloading(
@@ -183,7 +191,7 @@ class UpdateFlowController(
                     isCancelled = { downloadCancelled },
                     onProgress = { downloaded, total ->
                         // 下载线程回调；快照状态可跨线程写
-                        if (!downloadCancelled) {
+                        if (!downloadCancelled && gen == generation) {
                             state = UpdateFlowState.Downloading(
                                 update, downloaded, total,
                             )
@@ -191,6 +199,7 @@ class UpdateFlowController(
                     },
                 )
             }
+            if (gen != generation) return@launch
             when (result) {
                 is UpdateDownloader.DownloadResult.Success -> {
                     state = UpdateFlowState.Ready(
@@ -272,7 +281,7 @@ class UpdateFlowController(
     /** 忽略此版本：停下载、记 ignoredUpdate、关弹窗。 */
     fun ignore(update: UpdateChecker.Update) {
         cancelDownload()
-        UpdateChecker.ignoreVersion(appContext, update.version)
+        UpdateChecker.ignoreUpdate(appContext, update)
         state = UpdateFlowState.Idle
         statusText = "已忽略版本 ${update.version}"
         dialogVisible = false
@@ -318,6 +327,7 @@ class UpdateFlowController(
 
 
     private fun cancelDownload() {
+        generation++
         downloadCancelled = true
         job?.cancel()
         job = null

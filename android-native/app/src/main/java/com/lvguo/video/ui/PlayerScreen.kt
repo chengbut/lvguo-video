@@ -315,6 +315,10 @@ fun PlayerScreen(
     // 复位——否则重装源再报错会被 startRecovery 入口吞掉，恢复链
     // 死锁、永远黑屏转圈（日记 09:35 换到 403 变体后无下文即此）
     var recoveryInFlight by remember { mutableStateOf(false) }
+    // 恢复链代际：切集/重置/新一轮恢复都递增。旧恢复协程
+    // 在退避/重取址 await 后必须核对代际，否则切集后它
+    // 拿着旧集变体 reloadWith，把新集串播成旧集内容
+    var recoveryGeneration by remember { mutableIntStateOf(0) }
     var recoveryText by remember { mutableStateOf("") }
     var failureText by remember { mutableStateOf("") }
     var attempts by remember { mutableIntStateOf(0) }
@@ -782,6 +786,7 @@ fun PlayerScreen(
             .take(300)
 
     fun resetRecoveryBudget() {
+        recoveryGeneration++
         attempts = 0; refreshes = 0; chainStartedAt = 0L
         successCleared = false; formatConfirmUsed = false; reresolveUsed = 0
         // 换核预算随恢复预算重置；override 清掉后 load effect 回到正常路由
@@ -1026,11 +1031,18 @@ fun PlayerScreen(
         lastReason = reason
         recovering = true
         recoveryInFlight = true
+        val generation = ++recoveryGeneration
+        val recoveryChapter = chapterIndex
         scope.launch {
             var currentRaw = raw
             var current403 = is403
             var currentFormat = isFormat
+            // 代际/章节已变 = 本轮恢复作废，静默退出不碰状态
+            fun stale(): Boolean =
+                generation != recoveryGeneration ||
+                    recoveryChapter != chapterIndex
             while (recovering) {
+                if (stale()) break
                 attempts++
                 val elapsedSec =
                     (System.currentTimeMillis() - chainStartedAt) / 1000
@@ -1050,8 +1062,9 @@ fun PlayerScreen(
                     formatConfirmUsed = true
                     recoveryText = "正在重新获取播放地址确认"
                     val resolved = withTimeoutOrNull(20_000L) {
-                        runCatching { onRecoverResolve(chapterIndex) }.getOrNull()
+                        runCatching { onRecoverResolve(recoveryChapter) }.getOrNull()
                     }
+                    if (stale()) break
                     val chosen = resolved?.firstOrNull { it.isDefault }
                         ?: resolved?.firstOrNull()
                     if (chosen == null) {
@@ -1085,6 +1098,7 @@ fun PlayerScreen(
                 } else {
                     delay(backoffs[(attempts - 1).coerceIn(0, 5)])
                 }
+                if (stale()) break
                 DiaryStore.add(
                     "[Play] 自动恢复 原因=$lastReason " +
                         "处理=${if (attempts <= 3) "refresh" else "alternative"} " +
@@ -1116,8 +1130,9 @@ fun PlayerScreen(
                     break
                 }
                 val resolved = withTimeoutOrNull(20_000L) {
-                    runCatching { onRecoverResolve(chapterIndex) }.getOrNull()
+                    runCatching { onRecoverResolve(recoveryChapter) }.getOrNull()
                 }
+                if (stale()) break
                 if (resolved.isNullOrEmpty()) {
                     currentRaw = "重新取址未取到播放地址"
                     continue
@@ -1149,8 +1164,9 @@ fun PlayerScreen(
                             "（轮换无变体可换，经模块重新取址换新计划）"
                     )
                     val again = withTimeoutOrNull(20_000L) {
-                        runCatching { onRecoverResolve(chapterIndex) }.getOrNull()
+                        runCatching { onRecoverResolve(recoveryChapter) }.getOrNull()
                     }
+                    if (stale()) break
                     val againChosen = again?.let { chooseVariant(it, currentUrl) }
                     if (againChosen != null && againChosen.url !in excludedUrls) {
                         reloadWith(againChosen, keepPos)
@@ -1176,6 +1192,7 @@ fun PlayerScreen(
                         "（第 $attempts 次，等待 $waitSec 秒，预算剩余约 $remainingSec 秒）"
                 )
                 delay(waitSec * 1000L)
+                if (stale()) break
                 variant?.let { reloadWith(it, keepPos) }
                 break
             }

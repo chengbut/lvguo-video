@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -30,6 +31,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import com.lvguo.video.playback.CastDevice
 import com.lvguo.video.playback.DlnaCast
 import com.lvguo.video.playback.HeadedMediaProxy
@@ -167,6 +172,12 @@ fun CastSheet(
                 else -> devices.forEach { device ->
                     Row(
                         Modifier.fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .semantics {
+                                role = Role.Button
+                                selected =
+                                    active?.controlUrl == device.controlUrl
+                            }
                             .clickable { castTo(device) }
                             .padding(vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -179,7 +190,12 @@ fun CastSheet(
                             },
                             color = MaterialTheme.colorScheme.primary,
                         )
-                        Text(device.name, fontSize = 15.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                        Text(
+                            device.name, fontSize = 15.sp, maxLines = 1,
+                            overflow = androidx.compose.ui.text.style
+                                .TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
             }
@@ -200,20 +216,28 @@ fun CastSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    OutlinedButton(onClick = {
+                    OutlinedButton(
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        onClick = {
                         control({ DlnaCast.seek(it, (castPositionMs - 10_000).coerceAtLeast(0)) })
                     }) { Text("-10秒") }
-                    OutlinedButton(onClick = {
+                    OutlinedButton(
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        onClick = {
                         if (castPlaying) {
                             control({ DlnaCast.pause(it) }) { castPlaying = false }
                         } else {
                             control({ DlnaCast.resume(it) }) { castPlaying = true }
                         }
                     }) { Text(if (castPlaying) "暂停" else "继续") }
-                    OutlinedButton(onClick = {
+                    OutlinedButton(
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        onClick = {
                         control({ DlnaCast.seek(it, castPositionMs + 10_000) })
                     }) { Text("+10秒") }
-                    OutlinedButton(onClick = {
+                    OutlinedButton(
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        onClick = {
                         control({ DlnaCast.stop(it) }) {
                             active = null
                             castPlaying = false

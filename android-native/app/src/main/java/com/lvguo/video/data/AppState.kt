@@ -110,6 +110,13 @@ class AppState(context: Context) {
     private val fileSourceStore = FileSourceStore(appContext)
     val libraryStore = LibraryStore(appContext)
     private val accountProfiles = HashMap<String, AccountProfile>()
+    /** 账号状态查询代次：并发刷新时旧结果不许覆盖新结果
+     *  （退出登录后迟到的 status 把界面打回已登录）。 */
+    private val accountStatusGeneration = HashMap<String, Int>()
+    /** 登录入口唤起中标记：连点不重复发登录票据/开页。 */
+    private val accountActionRunning = HashSet<String>()
+    /** keepAlive 上次触发时刻（每模块 6 小时至多一次）。 */
+    private val accountKeepAliveAt = HashMap<String, Long>()
     private val followStore = FollowStore(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -2537,9 +2544,14 @@ class AppState(context: Context) {
             logoutModuleAccount(target)
             return
         }
+        if (!accountActionRunning.add(target.id)) {
+            message = "正在打开「${target.name}」登录…"
+            return
+        }
         val manifest = moduleStore.modules
             .firstOrNull { it.id == target.id }?.manifest
         if (manifest == null || !manifest.hasLoginEntry) {
+            accountActionRunning.remove(target.id)
             syncHistory(target)
             return
         }
@@ -2582,10 +2594,31 @@ class AppState(context: Context) {
                         "模块登录返回：非字典类型"
                     },
                 )
-                val url = ModuleJson.str(dict?.opt("url"))
+                val rawUrl = ModuleJson.str(dict?.opt("url"))
                 val text = ModuleJson.str(dict?.opt("message"))
                 when {
-                    url.startsWith("http://") || url.startsWith("https://") -> {
+                    rawUrl.startsWith("http://") ||
+                        rawUrl.startsWith("https://") -> {
+                        // 按模块清单 loginService 补齐访问校验
+                        // 参数：域名带校验时缺 sharecode 服务端
+                        // 直接 403「链接不完整」（真机网页无法
+                        // 打开 net::ERR_HTTP_RESPONSE_CODE_
+                        // FAILURE 即此）。模块 4.0.0 生成的地址
+                        // 自带，旧模块/配置被覆盖时宿主按清单补，
+                        // 令牌只进地址、不进日记
+                        val url = completeLoginUrl(rawUrl, manifest)
+                        DiaryStore.add(
+                            "登录页地址：host=" +
+                                (runCatching {
+                                    java.net.URI(url).host
+                                }.getOrNull() ?: "?") +
+                                " 参数=[" + loginUrlParamNames(url) +
+                                "]" + if (url != rawUrl) {
+                                    "（已按清单补 sharecode）"
+                                } else {
+                                    ""
+                                },
+                        )
                         message = null
                         loginRequest = LoginRequest(target.id, target.name, url)
                     }
@@ -2601,8 +2634,59 @@ class AppState(context: Context) {
             } catch (e: Exception) {
                 DiaryStore.add("模块登录入口失败：模块 ${target.id}（${e.message}）")
                 message = "登录入口失败：${e.message ?: "未知错误"}"
+            } finally {
+                accountActionRunning.remove(target.id)
             }
         }
+    }
+
+    /**
+     * 登录地址补齐 sharecode（见 moduleAccountAction 说明）：
+     * 仅当地址 host 与清单 loginService.base 的 host 一致、
+     * 地址里还没有 sharecode 参数、清单给了 shareToken 时
+     * 才补；其余原样返回，绝不改模块给的其它参数。
+     */
+    private fun completeLoginUrl(
+        url: String,
+        manifest: com.lvguo.video.module.ModuleManifest,
+    ): String {
+        val token = manifest.loginServiceShareToken
+        if (token.isEmpty() || manifest.loginServiceBase.isEmpty()) {
+            return url
+        }
+        val uri = runCatching { java.net.URI(url) }.getOrNull()
+            ?: return url
+        val baseHost = runCatching {
+            java.net.URI(manifest.loginServiceBase).host
+        }.getOrNull() ?: return url
+        val host = uri.host ?: return url
+        if (!host.equals(baseHost, ignoreCase = true)) return url
+        val query = uri.rawQuery ?: ""
+        val hasSharecode = query.split("&").any {
+            it.substringBefore("=") == "sharecode" &&
+                it.substringAfter("=", "").isNotEmpty()
+        }
+        if (hasSharecode) return url
+        val separator = if (query.isEmpty()) "?" else "&"
+        val encoded = java.net.URLEncoder.encode(token, "UTF-8")
+        val fragmentAt = url.indexOf('#')
+        return if (fragmentAt >= 0) {
+            url.substring(0, fragmentAt) + separator +
+                "sharecode=" + encoded + url.substring(fragmentAt)
+        } else {
+            url + separator + "sharecode=" + encoded
+        }
+    }
+
+    /** 登录地址参数名清单（只记名字不记值，供日记排查）。 */
+    private fun loginUrlParamNames(url: String): String {
+        val query = runCatching { java.net.URI(url).rawQuery }
+            .getOrNull() ?: return ""
+        return query.split("&")
+            .map { it.substringBefore("=") }
+            .filter { it.isNotEmpty() }
+            .sorted()
+            .joinToString(", ")
     }
 
     /** 退出登录：调模块 logout 后以 status 复查为准，不假报成功。 */
@@ -2627,6 +2711,14 @@ class AppState(context: Context) {
                     "退出登录未生效，模块仍显示已登录"
                 } else {
                     "已退出「${module.name}」登录"
+                }
+                if (!stillLoggedIn) {
+                    // 界面立刻落到未登录，不等 status 刷新回来
+                    // 才变（期间按钮文案/头像残留会误导）；保活
+                    // 计时清零，下次登录后重新探测
+                    accountProfiles[module.id] = AccountProfile()
+                    accountKeepAliveAt.remove(module.id)
+                    publishModules()
                 }
                 refreshAccountStatus(module.id)
             } catch (e: CancellationException) {
@@ -2776,6 +2868,8 @@ class AppState(context: Context) {
     }
 
     private fun refreshAccountStatus(moduleId: String) {
+        val generation = (accountStatusGeneration[moduleId] ?: 0) + 1
+        accountStatusGeneration[moduleId] = generation
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
@@ -2789,15 +2883,29 @@ class AppState(context: Context) {
                     ).firstNotNullOfOrNull { key ->
                         ModuleJson.str(data.opt(key)).ifEmpty { null }
                     } ?: ""
+                    val loggedIn = ModuleJson.bool(data.opt("loggedIn"))
                     AccountProfile(
-                        loggedIn = ModuleJson.bool(data.opt("loggedIn")),
-                        name = ModuleJson.str(data.opt("name"))
-                            .ifEmpty { ModuleJson.str(data.opt("nickname")) }
-                            .ifEmpty { ModuleJson.str(data.opt("nickName")) },
+                        loggedIn = loggedIn,
+                        // 未登录时不展示残留昵称/头像：模块退出
+                        // 登录只清会话字段，status 里旧昵称头像
+                        // 还在，照单全收会让账号卡看起来像还
+                        // 登录着（状态真实性）
+                        name = if (!loggedIn) {
+                            ""
+                        } else {
+                            ModuleJson.str(data.opt("name"))
+                                .ifEmpty { ModuleJson.str(data.opt("nickname")) }
+                                .ifEmpty { ModuleJson.str(data.opt("nickName")) }
+                        },
                         // 头像只认 http(s) 直链（同 iOS accountProfile）
-                        avatarUrl = avatar.takeIf {
-                            it.startsWith("http://") || it.startsWith("https://")
-                        } ?: "",
+                        avatarUrl = if (!loggedIn) {
+                            ""
+                        } else {
+                            avatar.takeIf {
+                                it.startsWith("http://") ||
+                                    it.startsWith("https://")
+                            } ?: ""
+                        },
                         historyCount = if (data.has("historyCount")) {
                             ModuleJson.int(data.opt("historyCount"))
                         } else {
@@ -2808,9 +2916,13 @@ class AppState(context: Context) {
                     )
                 }
             }
+            if (accountStatusGeneration[moduleId] != generation) {
+                return@launch
+            }
             result.onSuccess { profile ->
                 accountProfiles[moduleId] = profile
                 publishModules()
+                if (profile.loggedIn) maybeKeepAlive(moduleId)
             }.onFailure { e ->
                 // 查不到状态不许冒充「未登录」：有旧资料保留旧的，
                 // 没有就把失败原因摆到账号卡上，并记日记
@@ -2823,6 +2935,47 @@ class AppState(context: Context) {
                     )
                     publishModules()
                 }
+            }
+        }
+    }
+
+    /**
+     * 会话保活（模块 4.0.0 accountApi keepAlive）：status 只
+     * 看本地 cookie 在不在，会话在服务端过期了界面还显示已
+     * 登录，直到同步历史才报错。已登录时每 6 小时至多探一
+     * 次，模块内部会探测并在失效时经会话桥自动恢复；探完
+     * 若掉线立刻刷新状态，不让界面继续假报已登录。失败只
+     * 记日记，不打扰用户（网络抖动模块自己不会误踢）。
+     */
+    private fun maybeKeepAlive(moduleId: String) {
+        val now = System.currentTimeMillis()
+        val last = accountKeepAliveAt[moduleId] ?: 0L
+        if (now - last < 6 * 60 * 60 * 1000L) return
+        accountKeepAliveAt[moduleId] = now
+        scope.launch {
+            val stillLoggedIn = withContext(Dispatchers.IO) {
+                runCatching {
+                    val engine = moduleStore.engineFor(moduleId)
+                        ?: return@runCatching null
+                    val data = unwrapAccountEnvelope(
+                        engine.accountEntry("keepAlive"),
+                    ) as? JSONObject ?: return@runCatching null
+                    ModuleJson.bool(data.opt("loggedIn"))
+                }.getOrNull()
+            }
+            when (stillLoggedIn) {
+                false -> {
+                    DiaryStore.add(
+                        "会话保活：模块 $moduleId 会话已失效且未能恢复",
+                    )
+                    refreshAccountStatus(moduleId)
+                }
+                true -> DiaryStore.add(
+                    "会话保活：模块 $moduleId 会话有效",
+                )
+                null -> DiaryStore.add(
+                    "会话保活：模块 $moduleId 探测未完成（不影响当前状态）",
+                )
             }
         }
     }
@@ -2865,17 +3018,19 @@ class AppState(context: Context) {
                         when {
                             pushed == null -> "，本地无可回推条目"
                             pushed < 0 -> "，回推失败"
-                            else -> "，回推接受 $pushed 条"
+                            // 模块 accepted 是合并后总条数
+                            // （含账号侧已有），不是本次接受数
+                            else -> "，回推后模块合并共 $pushed 条"
                         },
                 )
                 message = when {
                     pushed != null && pushed < 0 ->
                         "已同步 $count 条观看历史，回推失败（下次同步重试）"
                     count > 0 && pushed != null ->
-                        "已同步 $count 条观看历史，已回推 $pushed 条"
+                        "已同步 $count 条观看历史，已回推本机历史"
                     count > 0 -> "已同步 $count 条观看历史"
                     pushed != null && pushed > 0 ->
-                        "没有新的观看历史，已回推 $pushed 条"
+                        "没有新的观看历史，已回推本机历史"
                     else -> "没有新的观看历史"
                 }
                 refreshAccountStatus(module.id)
@@ -2916,6 +3071,10 @@ class AppState(context: Context) {
      * 能力返回 null；推了但模块未接受返回 -1（调用方明示）。
      */
     private fun pushHistoryBlocking(moduleId: String): Int? {
+        // 已知未登录就不推：模块 pushHistory 必抛「尚未登录」，
+        // 每次进度防抖都白跑一趟引擎还刷一条失败日记。状态
+        // 未知（还没查过）时照常尝试，不因没查过就漏推
+        if (accountProfiles[moduleId]?.loggedIn == false) return null
         val engine = moduleStore.engineFor(moduleId) ?: return null
         val manifest = engine.manifest
         if (!manifest.hasHistorySyncEntry &&
@@ -3000,18 +3159,24 @@ class AppState(context: Context) {
             else -> return 0
         }
         var merged = 0
-        for (i in 0 until rows.length()) {
+        // 条数封顶：模块合并结果含本地缓存全量，异常膨胀时
+        // 不许把本机历史表冲爆（本机上限 300，取 1000 余量）
+        for (i in 0 until minOf(rows.length(), 1000)) {
             val dict = rows.optJSONObject(i) ?: continue
-            val title = ModuleJson.str(dict.opt("title"))
-            if (title.isEmpty()) continue
             var sourceId = ModuleJson.str(dict.opt("sourceId"))
             if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("seriesId"))
             if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("id"))
             if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("dramaId"))
             sourceId = sourceId.removePrefix("$moduleId:")
-            if (sourceId.isEmpty()) sourceId = "title:$title"
+            val rawTitle = ModuleJson.str(dict.opt("title"))
+            if (sourceId.isEmpty() && rawTitle.isEmpty()) continue
+            if (sourceId.isEmpty()) sourceId = "title:$rawTitle"
             val dramaId = "$moduleId:$sourceId"
             val existing = historyStore.entryFor(dramaId)
+            // 标题为空但本机有旧条目时保留旧标题，不整条丢弃
+            // （进度/收藏更新照常并入）
+            val title = rawTitle.ifEmpty { existing?.title ?: "" }
+            if (title.isEmpty()) continue
             val label = ModuleJson.str(dict.opt("episodeLabel"))
             val episode = ModuleJson.int(dict.opt("episode"))
             val episodeIndex: Int
@@ -3041,7 +3206,9 @@ class AppState(context: Context) {
                 }
             }
             val updatedAt = syncedTimeMillis(dict)
-            // 本地更新的进度不被旧同步覆盖
+            // 本地更新的进度不被旧同步覆盖；时间相同且关键
+            // 字段一致视为无变化跳过——重复同步不许把条目
+            // 反复置顶、计数虚高（幂等）
             if (existing != null && updatedAt > 0 &&
                 existing.updatedAt > updatedAt
             ) {
@@ -3070,6 +3237,26 @@ class AppState(context: Context) {
             val duration = syncedSeconds(
                 dict, "durationMs", "durationSeconds", "duration",
             )
+            val effectivePosition = if (position > 0) {
+                position
+            } else {
+                existing?.position ?: 0.0
+            }
+            val effectiveDuration = if (duration > 0) {
+                duration
+            } else {
+                existing?.duration ?: 0.0
+            }
+            if (existing != null && updatedAt > 0 &&
+                existing.updatedAt == updatedAt &&
+                existing.episodeIndex == episodeIndex &&
+                existing.position == effectivePosition &&
+                existing.duration == effectiveDuration &&
+                existing.favorite == favoriteValue &&
+                existing.title == title
+            ) {
+                continue
+            }
             historyStore.record(
                 HistoryEntry(
                     dramaId = dramaId,
@@ -3084,20 +3271,16 @@ class AppState(context: Context) {
                     },
                     episodeIndex = episodeIndex,
                     episodeLabel = episodeLabel,
-                    position = if (position > 0) {
-                        position
-                    } else {
-                        existing?.position ?: 0.0
-                    },
-                    duration = if (duration > 0) {
-                        duration
-                    } else {
-                        existing?.duration ?: 0.0
-                    },
+                    position = effectivePosition,
+                    duration = effectiveDuration,
+                    // 模块没给时间（updatedAt=0）时不许打上同步
+                    // 时刻冒充最新：保留本机旧时间，新条目记 0
+                    // 排在最后，下次回推也不会拿假时间赢过账号
+                    // 侧真实进度
                     updatedAt = if (updatedAt > 0) {
                         updatedAt
                     } else {
-                        System.currentTimeMillis()
+                        existing?.updatedAt ?: 0L
                     },
                     favorite = favoriteValue,
                 )

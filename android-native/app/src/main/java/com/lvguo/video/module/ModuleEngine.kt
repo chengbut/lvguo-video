@@ -107,6 +107,7 @@ class ModuleEngine(
             Thread(r, "lvguo-module-${manifest.id}").apply { isDaemon = true }
         }
         @Volatile var loadError: String? = null
+        @Volatile var loadErrorAt: Long = 0L
         var scope: ScriptableObject? = null // Rhino 通道，只在 executor 线程读写
         @Volatile var webView: WebView? = null // WebView 通道，主线程建/毁
         val consoleErrors = ArrayDeque<String>()
@@ -432,7 +433,7 @@ class ModuleEngine(
         arguments: JSONArray,
         timeoutMs: Long = CALL_TIMEOUT_MS,
     ): Any? {
-        val instance = acquireInstance()
+        val instance = acquireInstance(timeoutMs)
         val future = instance.executor.submit<Any?> {
             invokeSync(instance, function, arguments, timeoutMs)
         }
@@ -453,9 +454,16 @@ class ModuleEngine(
         }
     }
 
-    /** 借实例：先空闲、未达上限新建、达上限排队（至多 60 秒，同 iOS 等待上限）。 */
-    private fun acquireInstance(): Instance {
-        val deadline = System.currentTimeMillis() + CALL_TIMEOUT_MS
+    /**
+     * 借实例：先空闲、未达上限新建、达上限排队。排队上限跟
+     * 本次调用超时走——账号慢动作有 180 秒预算，排队却只给
+     * 60 秒的话，4 个实例忙时 pullSession 还没轮到就先报
+     * 超时，会话明明能取回却被误判失败。
+     */
+    private fun acquireInstance(
+        timeoutMs: Long = CALL_TIMEOUT_MS,
+    ): Instance {
+        val deadline = System.currentTimeMillis() + timeoutMs
         poolLock.withLock {
             while (true) {
                 if (poolClosed) throw ModuleException("模块已关闭")
@@ -566,7 +574,18 @@ class ModuleEngine(
      */
     private fun ensureLoaded(instance: Instance) {
         if (instance.scope != null || instance.webView != null) return
-        instance.loadError?.let { throw ModuleException(it) }
+        // 加载失败不永久毒化实例：WebView 初始化超时这类瞬时
+        // 失败若一直缓存，池里这个名额就永远废了。60 秒后
+        // 允许重试一次（真坏的模块每分钟至多重解析一遍，
+        // 不会每次调用都付全量加载代价）
+        instance.loadError?.let {
+            if (System.currentTimeMillis() - instance.loadErrorAt <
+                LOAD_RETRY_MS
+            ) {
+                throw ModuleException(it)
+            }
+            instance.loadError = null
+        }
         if (!rhinoLoadFailed) {
             try {
                 loadRhino(instance)
@@ -589,6 +608,7 @@ class ModuleEngine(
                     ""
                 }
             instance.loadError = message
+            instance.loadErrorAt = System.currentTimeMillis()
             throw ModuleException(message)
         }
     }
@@ -599,7 +619,17 @@ class ModuleEngine(
         try {
             cx.optimizationLevel = -1
             cx.languageVersion = Context.VERSION_ES6
-            loadRhinoInContext(instance, cx)
+            // 顶层代码也要有 deadline：此前加载期 deadline 是
+            // 无限，模块顶层死循环会把实例线程永久烧在 CPU 上，
+            // 外层超时报废也停不掉它
+            DeadlineContextFactory.deadlineMs.set(
+                System.currentTimeMillis() + CALL_TIMEOUT_MS
+            )
+            try {
+                loadRhinoInContext(instance, cx)
+            } finally {
+                DeadlineContextFactory.deadlineMs.set(Long.MAX_VALUE)
+            }
         } finally {
             Context.exit()
         }
@@ -801,6 +831,11 @@ class ModuleEngine(
         arguments: JSONArray,
         timeoutMs: Long = CALL_TIMEOUT_MS,
     ): String {
+        // 先清旧 console 错误：不清的话本次调用无响应时会把
+        // 上一次调用的错误张冠李戴报出来，误导排查
+        synchronized(instance.consoleErrors) {
+            instance.consoleErrors.clear()
+        }
         val script = "window.__invokeJson(" +
             JSONObject.quote(function) + "," +
             JSONObject.quote(arguments.toString()) + ")"
@@ -867,10 +902,21 @@ class ModuleEngine(
 
         private val SLOW_ACCOUNT_ACTIONS = setOf(
             "pullSession", "loginPage", "history", "pushHistory",
+            // 模块 4.0.0 accountApi 里同样要出网的动作：保活探测
+            // + 会话桥恢复、每日同步、收藏/资料拉取、进度上报、
+            // 发码/验码/导入 cookie，60 秒会在正常路径上误报超时
+            "keepAlive", "dailySync", "favorites", "profile",
+            // status 读类动作会触发模块惰性每日同步（出网拉
+            // 历史），同样按慢动作给预算
+            "status",
+            "progress", "sendCode", "login", "importCookie",
         )
 
         /** 同模块并行实例上限（对齐 Go moduleInstanceLimit / iOS 池 limit）。 */
         private const val INSTANCE_LIMIT = 4
+
+        /** 加载失败实例的重试间隔，见 ensureLoaded。 */
+        private const val LOAD_RETRY_MS = 60_000L
     }
 }
 
@@ -970,7 +1016,21 @@ class HostBridge(
      */
     private val exclusiveLock = ReentrantLock()
 
-    fun exclusiveBegin() = exclusiveLock.lock()
+    fun exclusiveBegin() {
+        // 带超时等锁：持锁实例若被超时报废且线程卡死在阻塞
+        // IO 里，锁永远不释放，后续所有 exclusive 调用会全
+        // 部挂死。180 秒（账号慢动作上限）还等不到就报错，
+        // 让调用方看到失败而不是无限转圈
+        val locked = try {
+            exclusiveLock.tryLock(180, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!locked) {
+            throw ModuleException("模块忙碌，请稍后重试")
+        }
+    }
     fun exclusiveEnd() = exclusiveLock.unlock()
 
     /** 状态文件读写锁：多实例并发 load/save 同一文件不许交错写坏。 */
@@ -1009,7 +1069,11 @@ class HostBridge(
             val consumed = synchronized(ticketLock) { issuedTickets.remove(ticket) }
             if (!consumed) return envelope("error" to "站源请求名额已失效")
         }
-        val timeoutMs = ModuleJson.int(payload.opt("timeoutMs"))
+        // 超时封顶 120 秒：模块传天文数字会让实例线程卡在
+        // 网络里远超调用超时，报废后线程与连接还长期占着
+        val timeoutMs = minOf(
+            ModuleJson.int(payload.opt("timeoutMs")), 120_000,
+        )
         val limitValue = ModuleJson.int(payload.opt("limit"))
         val limit = if (limitValue > 0) minOf(limitValue, 64 shl 20) else 4 shl 20
         val binary = ModuleJson.bool(payload.opt("binary"))
@@ -1021,6 +1085,12 @@ class HostBridge(
         val headers = LinkedHashMap<String, String>()
         payload.optJSONObject("headers")?.let { obj ->
             for (key in obj.keys()) headers[key] = ModuleJson.str(obj.opt(key))
+        }
+        // 模块没给 UA 时补浏览器 UA（与模块 webUserAgent /
+        // fetchText 默认同串）：不补的话 HttpURLConnection 发
+        // Dalvik UA，部分站源直接按非浏览器请求拦截
+        if (headers.keys.none { it.equals("User-Agent", true) }) {
+            headers["User-Agent"] = DEFAULT_USER_AGENT
         }
         val body: ByteArray? = when {
             payload.has("bodyText") -> ModuleJson.str(payload.opt("bodyText"))
@@ -1064,7 +1134,18 @@ class HostBridge(
                         .put("status", outcome.status)
                         .put("blocked", blocked)
                     val headerObj = JSONObject()
-                    for ((k, v) in outcome.headers) headerObj.put(k, JSONArray(v))
+                    // 响应头键名统一小写：模块按 headers["set-cookie"]
+                    // 数组读登录 cookie，服务端原样大小写
+                    // （Set-Cookie）时它退化成 String(数组) 只取到
+                    // 第一个 cookie，sessionid 不在首位就丢会话
+                    val mergedHeaders = LinkedHashMap<String, JSONArray>()
+                    for ((k, v) in outcome.headers) {
+                        val arr = mergedHeaders.getOrPut(k.lowercase()) {
+                            JSONArray()
+                        }
+                        for (value in v) arr.put(value)
+                    }
+                    for ((k, v) in mergedHeaders) headerObj.put(k, v)
                     result.put("headers", headerObj)
                     if (binary) {
                         result.put("bodyB64", Base64.encodeToString(outcome.data, Base64.NO_WRAP))
@@ -1444,6 +1525,11 @@ class HostBridge(
         if (entry != null) {
             if (entry.second in 1 until System.currentTimeMillis()) {
                 cache.remove(k)
+                // 过期条目对应的持久文件是更旧的值，不许复活
+                cacheFile(k)?.let { file ->
+                    synchronized(stateLock) { file.delete() }
+                }
+                return JSONObject().put("value", JSONObject.NULL).toString()
             } else {
                 return envelope("value" to entry.first)
             }
@@ -1475,16 +1561,26 @@ class HostBridge(
         val expires = if (ttl > 0) System.currentTimeMillis() + ttl else 0L
         cache[k] = v to expires
         // 无过期时间的持久键同步落盘（见 cacheFile 说明）；
-        // 带 TTL 的是临时缓存，不落盘
-        if (ttl <= 0 && v.toByteArray(Charsets.UTF_8).size <= 512 shl 10) {
-            cacheFile(k)?.let { file ->
+        // 带 TTL 的是临时缓存，不落盘。注意不落盘时必须删掉
+        // 旧持久文件：否则内存条目过期/进程重启后 cacheGet
+        // 会把旧值从文件里复活（会话已作废却又读回来）。
+        // 文件操作与 saveState 共用 stateLock，多实例并发写
+        // 同一 tmp 文件会交错写坏
+        val persist = ttl <= 0 &&
+            v.toByteArray(Charsets.UTF_8).size <= 512 shl 10
+        cacheFile(k)?.let { file ->
+            synchronized(stateLock) {
                 try {
-                    stateDirectory.mkdirs()
-                    val tmp = File(stateDirectory, file.name + ".tmp")
-                    tmp.writeText(v, Charsets.UTF_8)
-                    if (!tmp.renameTo(file)) {
-                        file.writeText(v, Charsets.UTF_8)
-                        tmp.delete()
+                    if (!persist) {
+                        file.delete()
+                    } else {
+                        stateDirectory.mkdirs()
+                        val tmp = File(stateDirectory, file.name + ".tmp")
+                        tmp.writeText(v, Charsets.UTF_8)
+                        if (!tmp.renameTo(file)) {
+                            file.writeText(v, Charsets.UTF_8)
+                            tmp.delete()
+                        }
                     }
                 } catch (e: Exception) {
                     // 落盘失败不打断模块，内存缓存仍在
@@ -1499,6 +1595,10 @@ class HostBridge(
         }
         for (cacheKey in cache.keys.sorted()) {
             if (cacheKey == k) continue
+            // 持久键（无冒号：账号会话/设备身份）不参与淘汰：
+            // 只删内存条目而文件还在，下次读又复活，淘汰等于
+            // 没淘汰还多一次磁盘读；真删文件又会丢登录态
+            if (cacheFile(cacheKey) != null) continue
             if (cache.size <= 512 &&
                 cache.values.sumOf { it.first.length } <= 16 shl 20
             ) break
@@ -1865,10 +1965,17 @@ class HostBridge(
             }
             val status = connection.responseCode
             val stream = if (status >= 400) connection.errorStream else connection.inputStream
+            // 总时长封顶：readTimeout 是「两次读之间」的间隔，
+            // 服务端细水长流滴数据能把单请求拖到远超 timeoutMs
+            val readDeadline = System.currentTimeMillis() +
+                timeoutMs * 2L + 5_000L
             val data = stream?.use { input ->
                 val buffer = ByteArray(64 * 1024)
                 val out = java.io.ByteArrayOutputStream()
                 while (true) {
+                    if (System.currentTimeMillis() > readDeadline) {
+                        throw java.io.IOException("请求超时")
+                    }
                     val read = input.read(buffer)
                     if (read < 0) break
                     out.write(buffer, 0, read)

@@ -79,11 +79,18 @@ data class HistoryEntry(
                 totalEpisodes = ModuleJson.int(dict.opt("totalEpisodes")),
                 episodeIndex = ModuleJson.int(dict.opt("episodeIndex")),
                 episodeLabel = ModuleJson.str(dict.opt("episodeLabel")),
-                position = (dict.opt("position") as? Number)?.toDouble() ?: 0.0,
-                duration = (dict.opt("duration") as? Number)?.toDouble() ?: 0.0,
+                position = doubleValue(dict.opt("position")),
+                duration = doubleValue(dict.opt("duration")),
                 updatedAt = parseIso(dict.opt("updatedAt")) ?: 0L,
                 favorite = ModuleJson.bool(dict.opt("favorite")),
             )
+        }
+
+        /** 数字或数字字符串都认（备份/旧版本可能存成字符串）。 */
+        private fun doubleValue(value: Any?): Double = when (value) {
+            is Number -> value.toDouble()
+            is String -> value.trim().toDoubleOrNull() ?: 0.0
+            else -> 0.0
         }
 
         internal fun isoString(millis: Long): String {
@@ -99,6 +106,9 @@ data class HistoryEntry(
                 "yyyy-MM-dd'T'HH:mm:ss'Z'",
                 "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
                 "yyyy-MM-dd'T'HH:mm:ssXXX",
+                // 无冒号时区（+0800）
+                "yyyy-MM-dd'T'HH:mm:ss.SSSXX",
+                "yyyy-MM-dd'T'HH:mm:ssXX",
             )) {
                 try {
                     val format = SimpleDateFormat(pattern, Locale.US)
@@ -166,17 +176,21 @@ class HistoryStore(context: Context) {
     @Synchronized
     fun favoriteEntry(entry: HistoryEntry) {
         if (entryFor(entry.dramaId) != null) {
-            setFavorite(entry.dramaId, true)
+            // 本机收藏动作刷新 updatedAt，同步合并时才赢得了
+            // 账号侧旧状态（同 toggle 路径的 touch 口径）
+            setFavorite(entry.dramaId, true, touch = true)
             return
         }
         entries = capped(listOf(entry.normalized().copy(favorite = true)) + entries)
         save()
     }
 
-    /** 恢复备份：整表替换。 */
+    /** 恢复备份：整表替换（同 dramaId 去重，保留靠前一条）。 */
     @Synchronized
     fun replaceAll(next: List<HistoryEntry>) {
-        entries = capped(next.map { it.normalized() })
+        entries = capped(
+            next.map { it.normalized() }.distinctBy { it.dramaId }
+        )
         save()
     }
 
@@ -216,7 +230,9 @@ class HistoryStore(context: Context) {
             val dict = array.optJSONObject(i) ?: continue
             HistoryEntry.fromJSON(dict)?.let { out.add(it) }
         }
-        return out
+        // 历史文件若被旧版本写出重复 dramaId，读时去重，
+        // 免得界面重复行、capped 按 id 集合截断时误伤
+        return out.distinctBy { it.dramaId }
     }
 
     private fun save() {

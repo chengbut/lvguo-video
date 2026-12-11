@@ -27,10 +27,21 @@ import java.security.MessageDigest
 class CencDecryptDataSourceFactory(
     private val upstreamFactory: DataSource.Factory,
     private val key: ByteArray,
+    /**
+     * 缓存区分符（请求头/站源/代理的哈希，调用方算好传入，
+     * 绝不传原文）：同 URL 不同 headers 可能回不同文件
+     * （Cookie 绑画质/线路），只按 URL+密钥缓存会把别家的
+     * moov/样本索引套到这条流上。
+     */
+    private val cacheDiscriminator: String = "",
 ) : DataSource.Factory {
 
+    init {
+        require(key.size == 16) { "CENC 密钥必须 16 字节" }
+    }
+
     override fun createDataSource(): DataSource =
-        CencDecryptDataSource(upstreamFactory, key)
+        CencDecryptDataSource(upstreamFactory, key, cacheDiscriminator)
 
     companion object {
 
@@ -43,11 +54,15 @@ class CencDecryptDataSourceFactory(
             ): Boolean = size > MAX_CACHED_ENTRIES
         }
 
-        internal fun entryFor(uri: Uri, key: ByteArray): Entry {
+        internal fun entryFor(
+            uri: Uri,
+            key: ByteArray,
+            discriminator: String,
+        ): Entry {
             val keyHash = MessageDigest.getInstance("SHA-256")
                 .digest(key)
                 .joinToString("") { "%02x".format(it) }
-            val cacheKey = "$uri#$keyHash"
+            val cacheKey = "$uri#$keyHash#$discriminator"
             return synchronized(entries) {
                 entries.getOrPut(cacheKey) { Entry() }
             }
@@ -56,26 +71,70 @@ class CencDecryptDataSourceFactory(
 
     internal class Entry {
         val lock = Any()
-        /** 窗口取数串行锁：主/影子两个 DataSource 共用 Entry，
-         * 不串行会把同一窗口重复拉两遍。 */
-        val fetchLock = Any()
+        /**
+         * 窗口取数锁按窗口分片：同窗口并发只拉一遍，不同
+         * 窗口（主播放 + 影子预开/拖动 seek 到远处）可并行，
+         * 旧全局串行锁会让 seek 排队等影子的整窗下载。
+         * 锁表随访问过的窗口数增长（文件长/2MiB 量级），
+         * Entry 本身 LRU 至多 4 条，可接受。
+         */
+        private val windowLocks =
+            java.util.concurrent.ConcurrentHashMap<Long, Any>()
+
+        fun windowLock(windowStart: Long): Any =
+            windowLocks.putIfAbsent(windowStart, Any())
+                ?: windowLocks.getValue(windowStart)
+
         @Volatile var index: CencMp4Index? = null
         @Volatile var wholeFile: ByteArray? = null
         @Volatile var fileLength: Long = -1L
         @Volatile var diaryLogged: Boolean = false
         @Volatile var windowDiaryLogged: Boolean = false
         @Volatile var lastFailureDiaryAt: Long = 0L
+        @Volatile var lastWindowFailureDiaryAt: Long = 0L
+        /** 解析失败负缓存：feed 当前页+影子页+详情同 URL 并发
+         * open 时，失败结论短时复用，免每个实例都重跑一遍
+         * 探针+moov 拉取把恢复链拖慢；TTL 短，节点恢复后
+         * 下一轮重试不受影响。 */
+        @Volatile var parseFailureAt: Long = 0L
+        @Volatile var parseFailureMessage: String? = null
 
-        private val sampleCache = LinkedHashMap<Long, ByteArray>(16, 0.75f, true)
+        /**
+         * 样本缓存键不能只用 offset：同偏移可有不同样本
+         * （双轨共享/重叠样本、不同 IV/scheme），只按 offset
+         * 会把别样本的明文喂给解码器。键含偏移+大小+scheme+
+         * IV 哈希+子样本表哈希。
+         */
+        data class SampleKey(
+            val offset: Long,
+            val size: Long,
+            val scheme: String,
+            val ivHash: Int,
+            val subsampleHash: Int,
+        ) {
+            companion object {
+                fun of(sample: CencSample): SampleKey = SampleKey(
+                    offset = sample.offset,
+                    size = sample.size,
+                    scheme = sample.scheme,
+                    ivHash = sample.iv.contentHashCode(),
+                    subsampleHash = sample.subsamples.hashCode(),
+                )
+            }
+        }
+
+        private val sampleCache =
+            LinkedHashMap<SampleKey, ByteArray>(16, 0.75f, true)
         private var sampleCacheBytes = 0L
 
-        fun cachedSample(offset: Long): ByteArray? =
-            synchronized(sampleCache) { sampleCache[offset] }
+        fun cachedSample(sample: CencSample): ByteArray? =
+            synchronized(sampleCache) { sampleCache[SampleKey.of(sample)] }
 
-        fun cacheSample(offset: Long, bytes: ByteArray) {
+        fun cacheSample(sample: CencSample, bytes: ByteArray) {
+            val key = SampleKey.of(sample)
             synchronized(sampleCache) {
-                sampleCache.remove(offset)?.let { sampleCacheBytes -= it.size }
-                sampleCache[offset] = bytes
+                sampleCache.remove(key)?.let { sampleCacheBytes -= it.size }
+                sampleCache[key] = bytes
                 sampleCacheBytes += bytes.size
                 val iterator = sampleCache.entries.iterator()
                 while (sampleCacheBytes > SAMPLE_CACHE_BYTES &&
@@ -93,6 +152,7 @@ class CencDecryptDataSourceFactory(
     private class CencDecryptDataSource(
         private val upstreamFactory: DataSource.Factory,
         private val key: ByteArray,
+        private val cacheDiscriminator: String,
     ) : BaseDataSource(false) {
 
         private var entry: Entry? = null
@@ -107,9 +167,12 @@ class CencDecryptDataSourceFactory(
         private var passthroughEnd = 0L
 
         override fun open(dataSpec: DataSpec): Long {
+            // 未 close 就重开（契约外但发生过）：先关旧直通流，
+            // 免连接泄漏与 transfer 回调错位
+            closePassthrough()
             uri = dataSpec.uri
             transferInitializing(dataSpec)
-            val resolvedEntry = entryFor(dataSpec.uri, key)
+            val resolvedEntry = entryFor(dataSpec.uri, key, cacheDiscriminator)
             entry = resolvedEntry
             val resolvedIndex = ensureParsed(resolvedEntry, dataSpec.uri)
             index = resolvedIndex
@@ -247,7 +310,7 @@ class CencDecryptDataSourceFactory(
 
         private fun decryptedSample(sample: CencSample): ByteArray {
             val resolvedEntry = entry ?: throw IOException("CENC 解密层未打开")
-            resolvedEntry.cachedSample(sample.offset)?.let { return it }
+            resolvedEntry.cachedSample(sample)?.let { return it }
             if (sample.size > MAX_SAMPLE_BYTES) {
                 throw IOException("CENC 样本过大（${sample.size} 字节）")
             }
@@ -260,14 +323,36 @@ class CencDecryptDataSourceFactory(
                     whole.copyOfRange(sample.offset.toInt(), sample.end.toInt()),
                     key,
                 )
-                resolvedEntry.cacheSample(sample.offset, plain)
+                resolvedEntry.cacheSample(sample, plain)
                 return plain
             }
-            // 窗口取数串行 + 锁内复查缓存：并发实例等到锁时
-            // 样本多半已被先行者整窗解密入缓存，直接复用
-            synchronized(resolvedEntry.fetchLock) {
-                resolvedEntry.cachedSample(sample.offset)?.let { return it }
-                return fetchWindowDecrypting(resolvedEntry, sample)
+            // 同窗口取数串行 + 锁内复查缓存：并发实例等到锁时
+            // 样本多半已被先行者整窗解密入缓存，直接复用；
+            // 不同窗口并行，seek 不排队等影子整窗下载
+            val lockKey = if (sample.size > WINDOW_BYTES) {
+                sample.offset
+            } else {
+                sample.offset - sample.offset % WINDOW_BYTES
+            }
+            try {
+                synchronized(resolvedEntry.windowLock(lockKey)) {
+                    resolvedEntry.cachedSample(sample)?.let { return it }
+                    return fetchWindowDecrypting(resolvedEntry, sample)
+                }
+            } catch (e: IOException) {
+                // 窗口取数失败落日记（节流）：feed 侧只记
+                // errorCodeName，没有这行分不清是网络截断/
+                // Content-Range 错位/样本越界哪一层挂的
+                val now = System.currentTimeMillis()
+                if (now - resolvedEntry.lastWindowFailureDiaryAt > 30_000) {
+                    resolvedEntry.lastWindowFailureDiaryAt = now
+                    DiaryStore.add(
+                        "CENC解密层窗口取数失败：偏移 ${sample.offset} " +
+                            "${e.javaClass.simpleName} ${e.message ?: ""} " +
+                            "主机 ${uri?.host ?: "?"}",
+                    )
+                }
+                throw e
             }
         }
 
@@ -277,7 +362,7 @@ class CencDecryptDataSourceFactory(
          * 解密入 LRU 缓存，后续样本命中缓存零请求。样本跨窗口
          * 边界时窗口尾延长到样本尾，仍只发一次请求；样本本身
          * 大于窗口时退回整样本精确取数（内存有界，不整窗缓存）。
-         * 调用方须持 entry.fetchLock。
+         * 调用方须持该窗口的 entry.windowLock。
          */
         private fun fetchWindowDecrypting(
             resolvedEntry: Entry,
@@ -291,7 +376,7 @@ class CencDecryptDataSourceFactory(
                     fetchRangeExact(target, sample.offset, sample.size.toInt()).bytes,
                     key,
                 )
-                resolvedEntry.cacheSample(sample.offset, plain)
+                resolvedEntry.cacheSample(sample, plain)
                 return plain
             }
             val windowStart = sample.offset - sample.offset % WINDOW_BYTES
@@ -332,8 +417,8 @@ class CencDecryptDataSourceFactory(
                 ) {
                     continue
                 }
-                if (candidate.offset != sample.offset &&
-                    resolvedEntry.cachedSample(candidate.offset) != null
+                if (candidate !== sample &&
+                    resolvedEntry.cachedSample(candidate) != null
                 ) {
                     continue // 已在缓存，不重复解密
                 }
@@ -345,8 +430,8 @@ class CencDecryptDataSourceFactory(
                 )
                 // cacheSample 内部按 12MB 上限 LRU 淘汰；请求样本
                 // 明文另持引用返回，纵被后续入缓存淘汰也不丢
-                resolvedEntry.cacheSample(candidate.offset, plain)
-                if (candidate.offset == sample.offset) requested = plain
+                resolvedEntry.cacheSample(candidate, plain)
+                if (candidate === sample) requested = plain
             }
             return requested
                 ?: throw IOException("CENC 窗口未覆盖请求样本（偏移 ${sample.offset}）")
@@ -375,8 +460,20 @@ class CencDecryptDataSourceFactory(
             resolvedEntry.index?.let { return it }
             synchronized(resolvedEntry.lock) {
                 resolvedEntry.index?.let { return it }
+                val failureAt = resolvedEntry.parseFailureAt
+                if (failureAt > 0 &&
+                    System.currentTimeMillis() - failureAt <
+                    PARSE_FAILURE_CACHE_MS
+                ) {
+                    throw IOException(
+                        resolvedEntry.parseFailureMessage
+                            ?: "CENC 解析失败（负缓存）",
+                    )
+                }
                 try {
                     val parsed = parse(resolvedEntry, target)
+                    resolvedEntry.parseFailureAt = 0L
+                    resolvedEntry.parseFailureMessage = null
                     resolvedEntry.index = parsed
                     if (!resolvedEntry.diaryLogged) {
                         resolvedEntry.diaryLogged = true
@@ -404,6 +501,9 @@ class CencDecryptDataSourceFactory(
                     }
                     return parsed
                 } catch (e: IOException) {
+                    resolvedEntry.parseFailureAt =
+                        System.currentTimeMillis()
+                    resolvedEntry.parseFailureMessage = e.message
                     val now = System.currentTimeMillis()
                     if (now - resolvedEntry.lastFailureDiaryAt > 60_000) {
                         resolvedEntry.lastFailureDiaryAt = now
@@ -502,6 +602,11 @@ class CencDecryptDataSourceFactory(
                 while (total < cap) {
                     val read = upstream.read(buffer, total, cap - total)
                     if (read == C.RESULT_END_OF_INPUT) break
+                    if (read == 0) {
+                        // length>0 返回 0 违反契约，不拦会死循环
+                        // 挂死加载线程（黑屏无报错）
+                        throw IOException("CENC 整文件兜底上游返回 0 字节")
+                    }
                     total += read
                 }
                 if (total == cap && totalLength <= 0) {
@@ -620,6 +725,9 @@ class CencDecryptDataSourceFactory(
                 while (total < length) {
                     val read = upstream.read(buffer, total, length - total)
                     if (read == C.RESULT_END_OF_INPUT) break
+                    if (read == 0) {
+                        throw IOException("CENC Range 取数上游返回 0 字节")
+                    }
                     total += read
                 }
                 if (exact && total < length) {
@@ -667,3 +775,4 @@ private const val WINDOW_BYTES = 2L * 1024 * 1024
 private const val MAX_WHOLE_FILE_BYTES = 128L * 1024 * 1024
 private const val MAX_SAMPLE_BYTES = 64L * 1024 * 1024
 private const val MAX_TOP_BOXES = 64
+private const val PARSE_FAILURE_CACHE_MS = 5_000L

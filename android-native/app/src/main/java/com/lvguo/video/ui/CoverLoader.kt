@@ -11,6 +11,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.net.HttpURLConnection
@@ -31,9 +32,19 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object CoverLoader {
 
-    private const val MEMORY_LIMIT_BYTES = 64 shl 20
+    // 内存上限按堆缩放：大内存手机 64MB，低内存 TV 堆小，
+    // 固定 64MB 会挤爆。取 maxMemory 的 1/8，夹在 16~64MB。
+    private val MEMORY_LIMIT_BYTES: Int =
+        (Runtime.getRuntime().maxMemory() / 8)
+            .coerceIn(16L shl 20, 64L shl 20).toInt()
     private const val DISK_LIMIT_BYTES = 200L shl 20
     private const val PREFETCH_CONCURRENCY = 12
+    // 单图下载/落盘封顶：封面正常几百 KB，超限多半是
+    // 图床返回了原图/错误页，无界 readBytes 会 OOM。
+    private const val MAX_IMAGE_BYTES = 24 shl 20
+    // 全局下载并发封顶（可见加载+预取共用），防快滑时
+    // 几十路连接同时打图床与解码线程池。
+    private const val DOWNLOAD_CONCURRENCY = 16
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -51,6 +62,9 @@ object CoverLoader {
 
     @Volatile
     private var diskDir: File? = null
+
+    private val downloadSemaphore = Semaphore(DOWNLOAD_CONCURRENCY)
+    private val storesSinceTrim = AtomicInteger(0)
 
     /** App 启动时调一次：定磁盘目录 + 后台清扫超限（对齐 iOS init）。 */
     fun init(context: Context) {
@@ -81,10 +95,14 @@ object CoverLoader {
         }
     }
 
-    private fun loadUncached(url: String, maxPixelSize: Int): Bitmap? =
+    private suspend fun loadUncached(
+        url: String,
+        maxPixelSize: Int,
+    ): Bitmap? =
         runCatching {
             val bytes = diskData(url)
-                ?: download(url)?.also { storeDiskData(url, it) }
+                ?: downloadSemaphore.withPermit { download(url) }
+                    ?.also { storeDiskData(url, it) }
                 ?: return@runCatching null
             val bitmap = downsampled(bytes, maxPixelSize)
                 ?: return@runCatching null
@@ -135,7 +153,9 @@ object CoverLoader {
 
     private fun diskData(url: String): ByteArray? {
         val file = diskFile(url) ?: return null
-        if (!file.isFile) return null
+        if (!file.isFile || file.length() > MAX_IMAGE_BYTES) {
+            return null
+        }
         // 命中刷新修改时间供淘汰排序，但只在距上次刷新超过一天时写
         // 元数据（整页封面滚动命中即整页写纯浪费 IO，同 iOS）
         if (System.currentTimeMillis() - file.lastModified() > 86_400_000L) {
@@ -155,6 +175,12 @@ object CoverLoader {
                 file.writeBytes(data)
                 tmp.delete()
             }
+        }
+        // 此前只在 init 清扫，长时间刷封面磁盘层可远超
+        // 200MB 上限；每落 64 张后台清扫一次。
+        if (storesSinceTrim.incrementAndGet() >= 64) {
+            storesSinceTrim.set(0)
+            scope.launch { trimDiskCache() }
         }
     }
 
@@ -186,7 +212,24 @@ object CoverLoader {
         )
         try {
             if (conn.responseCode !in 200..299) return@runCatching null
-            conn.inputStream.use { it.readBytes() }
+            if (conn.contentLengthLong > MAX_IMAGE_BYTES) {
+                return@runCatching null
+            }
+            conn.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(64 * 1024)
+                var total = 0
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > MAX_IMAGE_BYTES) {
+                        return@runCatching null
+                    }
+                    out.write(buffer, 0, read)
+                }
+                out.toByteArray()
+            }
         } finally {
             conn.disconnect()
         }
@@ -197,7 +240,8 @@ object CoverLoader {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-            return BitmapFactory.decodeByteArray(data, 0, data.size)
+            // 尺寸都读不出的数据不全尺寸硬解（可能 OOM），放弃
+            return null
         }
         var sample = 1
         var width = bounds.outWidth

@@ -31,6 +31,18 @@ data class ModuleManifest(
     val historySyncEntry: String = "",
     /** 榜单板声明（1.14，对齐 Go manifest.rankings；能力含 rankings 才消费）。 */
     val rankings: List<RankingBoard> = emptyList(),
+    /**
+     * 登录服务声明（模块 4.0.0 manifest.loginService）：模块自有
+     * 域名登录页的 base 与访问令牌。域名带访问校验时每次请求
+     * 必须带 sharecode 参数，缺了服务端直接 403「链接不完整」
+     * （真机实测：其余参数/UA/请求头都不影响，唯独 sharecode
+     * 缺失或错误必 403）。模块正常生成的登录地址自带该参数；
+     * 宿主留这份声明是为了在地址缺参数时按清单补齐，而不是
+     * 把令牌写死在宿主代码里。shareToken 只用于拼地址，绝不
+     * 进日记/界面。
+     */
+    val loginServiceBase: String = "",
+    val loginServiceShareToken: String = "",
 ) {
     val hasLoginEntry: Boolean get() = loginEntry.isNotEmpty()
     val hasHistorySyncEntry: Boolean get() = historySyncEntry.isNotEmpty()
@@ -84,6 +96,11 @@ data class ModuleManifest(
             "search", "account", "suggestions", "recommendations", "danmaku",
             "devices", "rankings", "seasons", "cover", "metadata", "catalogState",
             "mediaAuth", "login", "historySync", "history",
+            // 模块 4.0.0 实际声明的能力名（accountApi 自描述清单
+            // 对应动作 loginPage/dailySync 等），认下来免得安装
+            // 日记误报「未知能力」
+            "loginPage", "qualityCheck", "dailySync",
+            "syncBidirectional", "officialQuality",
         )
 
         private val ID_PATTERN = Regex("^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -118,6 +135,12 @@ data class ModuleManifest(
                 rankings = RankingBoard.parseManifest(
                     dict.opt("rankings"),
                     ModuleJson.str(dict.opt("id")),
+                ),
+                loginServiceBase = ModuleJson.str(
+                    dict.optJSONObject("loginService")?.opt("base"),
+                ),
+                loginServiceShareToken = ModuleJson.str(
+                    dict.optJSONObject("loginService")?.opt("shareToken"),
                 ),
             )
             manifest.validate()

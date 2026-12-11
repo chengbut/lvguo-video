@@ -38,6 +38,16 @@ fun LvIconView(
     Canvas(modifier.size(size)) {
         val w = this.size.width
         val h = this.size.height
+        // DOWNLOAD/PERSON 的镂空字形旧版写死白色：深色下选中
+        // tint 本就是白色（底栏 onSurface），白圈+白字形整颗
+        // 图标糊成白点。tint 接近白色时镂空改黑，其余保持白
+        val cutout = if (0.299f * tint.red + 0.587f * tint.green +
+            0.114f * tint.blue > 0.8f
+        ) {
+            Color.Black
+        } else {
+            Color.White
+        }
         fun x(f: Float) = w * f
         fun y(f: Float) = h * f
         val stroke = Stroke(width = w * 0.09f, cap = StrokeCap.Round)
@@ -69,10 +79,8 @@ fun LvIconView(
             LvIcon.STAR, LvIcon.STAR_FILL -> {
                 val p = Path()
                 for (i in 0 until 10) {
-                    val r = if (i % 2 == 0) 0.46f else 0.19f
-                    val a = Math.toRadians(-90.0 + i * 36.0)
-                    val px = 0.5f + r * kotlin.math.cos(a).toFloat()
-                    val py = 0.52f + r * kotlin.math.sin(a).toFloat()
+                    val px = STAR_POINTS[i * 2]
+                    val py = STAR_POINTS[i * 2 + 1]
                     if (i == 0) p.moveTo(x(px), y(py)) else p.lineTo(x(px), y(py))
                 }
                 p.close()
@@ -81,19 +89,19 @@ fun LvIconView(
             }
             LvIcon.DOWNLOAD -> {
                 drawCircle(tint, radius = x(0.44f), center = Offset(x(0.5f), y(0.5f)))
-                drawLine(Color.White, Offset(x(0.5f), y(0.26f)), Offset(x(0.5f), y(0.62f)), w * 0.11f, StrokeCap.Round)
+                drawLine(cutout, Offset(x(0.5f), y(0.26f)), Offset(x(0.5f), y(0.62f)), w * 0.11f, StrokeCap.Round)
                 val p = Path().apply {
                     moveTo(x(0.34f), y(0.50f)); lineTo(x(0.5f), y(0.68f))
                     lineTo(x(0.66f), y(0.50f)); lineTo(x(0.58f), y(0.50f))
                     lineTo(x(0.5f), y(0.59f)); lineTo(x(0.42f), y(0.50f)); close()
                 }
-                drawPath(p, Color.White)
-                drawLine(Color.White, Offset(x(0.34f), y(0.76f)), Offset(x(0.66f), y(0.76f)), w * 0.09f, StrokeCap.Round)
+                drawPath(p, cutout)
+                drawLine(cutout, Offset(x(0.34f), y(0.76f)), Offset(x(0.66f), y(0.76f)), w * 0.09f, StrokeCap.Round)
             }
             LvIcon.PERSON -> {
                 drawCircle(tint, radius = x(0.44f), center = Offset(x(0.5f), y(0.5f)))
-                drawCircle(Color.White, radius = x(0.16f), center = Offset(x(0.5f), y(0.40f)))
-                drawArc(Color.White, 180f, 180f, true,
+                drawCircle(cutout, radius = x(0.16f), center = Offset(x(0.5f), y(0.40f)))
+                drawArc(cutout, 180f, 180f, true,
                     topLeft = Offset(x(0.22f), y(0.52f)),
                     size = Size(x(0.56f), y(0.56f)))
             }
@@ -103,11 +111,15 @@ fun LvIconView(
                 drawLine(tint, Offset(x(0.64f), y(0.64f)), Offset(x(0.88f), y(0.88f)), w * 0.11f, StrokeCap.Round)
             }
             LvIcon.GRID -> {
-                listOf(0.10f to 0.10f, 0.54f to 0.10f, 0.10f to 0.54f, 0.54f to 0.54f)
-                    .forEach { (lx, ty) ->
-                        drawRoundRect(tint, Offset(x(lx), y(ty)),
-                            Size(x(0.36f), y(0.36f)), CornerRadius(x(0.08f), y(0.08f)))
-                    }
+                // 展开四格，不在 draw 里分配 list/Pair
+                drawRoundRect(tint, Offset(x(0.10f), y(0.10f)),
+                    Size(x(0.36f), y(0.36f)), CornerRadius(x(0.08f), y(0.08f)))
+                drawRoundRect(tint, Offset(x(0.54f), y(0.10f)),
+                    Size(x(0.36f), y(0.36f)), CornerRadius(x(0.08f), y(0.08f)))
+                drawRoundRect(tint, Offset(x(0.10f), y(0.54f)),
+                    Size(x(0.36f), y(0.36f)), CornerRadius(x(0.08f), y(0.08f)))
+                drawRoundRect(tint, Offset(x(0.54f), y(0.54f)),
+                    Size(x(0.36f), y(0.36f)), CornerRadius(x(0.08f), y(0.08f)))
             }
             LvIcon.PLAY -> {
                 val p = Path().apply {
@@ -222,3 +234,10 @@ fun LvIconView(
         }
     }
 }
+
+/** 五角星单位坐标（预计算，draw 时不再跑三角函数）：外径 .46/内径 .19、圆心 (.5,.52)。 */
+private val STAR_POINTS = floatArrayOf(
+    0.5f, 0.06f, 0.6117f, 0.3663f, 0.9375f, 0.3779f, 0.6807f, 0.5787f,
+    0.7704f, 0.8921f, 0.5f, 0.71f, 0.2296f, 0.8921f, 0.3193f, 0.5787f,
+    0.0625f, 0.3779f, 0.3883f, 0.3663f,
+)

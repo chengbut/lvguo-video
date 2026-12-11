@@ -1,6 +1,12 @@
 package com.lvguo.video.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,7 +18,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,7 +40,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -44,9 +48,15 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
 import com.lvguo.video.module.DanmakuItem
 import kotlin.math.roundToInt
 
@@ -150,14 +160,17 @@ fun DanmakuOverlay(
     positionMsProvider: () -> Long,
     modifier: Modifier = Modifier,
 ) {
-    if (items.isEmpty()) return
-    var nowMs by remember { mutableLongStateOf(0L) }
+    // 帧时钟只写状态、只在 Canvas 绘制相位读：旧版 nowMs 在
+    // 组合相位读，每帧整层重组+最多 80 个 Text 重新排版。
+    // 现在每帧只重绘 Canvas，文字排版结果按内容缓存复用。
+    val nowMsState = remember { mutableLongStateOf(0L) }
     LaunchedEffect(items) {
         while (true) {
             withFrameMillis { }
-            nowMs = positionMsProvider()
+            nowMsState.longValue = positionMsProvider()
         }
     }
+    if (items.isEmpty()) return
     BoxWithConstraints(modifier.fillMaxSize()) {
         val density = LocalDensity.current
         val widthPx = with(density) { maxWidth.toPx() }
@@ -173,40 +186,99 @@ fun DanmakuOverlay(
         val lanes = remember(items, laneCount, widthPx, prefs.scale, prefs.speed) {
             computeDanmakuLanes(items, laneCount, widthPx, prefs.scale, travelSec)
         }
-        val windowStart = nowMs - (travelSec * 1000).toLong()
-        // 二分定位可见窗口
-        var low = 0
-        var high = items.size
-        while (low < high) {
-            val mid = (low + high) / 2
-            if (items[mid].timeMs < windowStart) low = mid + 1 else high = mid
-        }
-        var shown = 0
-        for (index in low until items.size) {
-            val item = items[index]
-            if (item.timeMs > nowMs) break
-            if (shown >= 80) break
-            shown++
-            val ageSec = (nowMs - item.timeMs) / 1000.0
-            val textWidthPx = with(density) {
-                (item.displayText.length * fontSize * 0.98f + 8f).dp.toPx()
-            }
-            val progress = ageSec / travelSec
-            val x = widthPx + textWidthPx / 2 -
-                progress * (widthPx + textWidthPx)
-            val lane = lanes.getOrElse(index) { 0 }.coerceIn(0, laneCount - 1)
-            val y = laneHeightPx * (lane + 0.5f)
-            DanmakuText(
-                item = item,
-                prefs = prefs,
-                fontSize = fontSize,
-                modifier = Modifier.offset {
-                    IntOffset(
-                        (x - textWidthPx / 2).roundToInt(),
-                        (y - laneHeightPx / 2).roundToInt(),
+        val textMeasurer = rememberTextMeasurer()
+        // 排版缓存：同文（含合并计数）只排一次；样式变化整表失效
+        val layoutCache = remember(
+            items, prefs.scale, prefs.bold, prefs.colorValue,
+            prefs.opacity, prefs.stroke, prefs.shadow,
+        ) { HashMap<String, TextLayoutResult>() }
+        val strokeCache = remember(
+            items, prefs.scale, prefs.bold, prefs.opacity, prefs.stroke,
+        ) { HashMap<String, TextLayoutResult>() }
+        val fillStyle = remember(prefs) {
+            TextStyle(
+                color = Color(prefs.colorValue).copy(alpha = prefs.opacity),
+                fontSize = fontSize.sp,
+                fontWeight = if (prefs.bold) {
+                    FontWeight.Bold
+                } else {
+                    FontWeight.Normal
+                },
+                shadow = if (prefs.shadow > 0f) {
+                    Shadow(
+                        color = Color.Black.copy(alpha = 0.55f),
+                        offset = Offset(1f, 1f),
+                        blurRadius = prefs.shadow / 2,
                     )
+                } else {
+                    null
                 },
             )
+        }
+        val strokeStyle = remember(prefs) {
+            if (prefs.stroke > 0f) {
+                TextStyle(
+                    color = Color.Black.copy(alpha = prefs.opacity),
+                    fontSize = fontSize.sp,
+                    fontWeight = if (prefs.bold) {
+                        FontWeight.Bold
+                    } else {
+                        FontWeight.Normal
+                    },
+                    drawStyle = Stroke(width = prefs.stroke),
+                )
+            } else {
+                null
+            }
+        }
+        Canvas(Modifier.fillMaxSize()) {
+            val nowMs = nowMsState.longValue
+            val windowStart = nowMs - (travelSec * 1000).toLong()
+            // 二分定位可见窗口
+            var low = 0
+            var high = items.size
+            while (low < high) {
+                val mid = (low + high) / 2
+                if (items[mid].timeMs < windowStart) low = mid + 1 else high = mid
+            }
+            var shown = 0
+            for (index in low until items.size) {
+                val item = items[index]
+                if (item.timeMs > nowMs) break
+                if (shown >= 80) break
+                shown++
+                val text = item.displayText
+                if (layoutCache.size > 400) layoutCache.clear()
+                val layout = layoutCache.getOrPut(text) {
+                    textMeasurer.measure(
+                        text, fillStyle, maxLines = 1, softWrap = false,
+                    )
+                }
+                val textWidthPx = layout.size.width.toFloat()
+                val ageSec = (nowMs - item.timeMs) / 1000.0
+                val progress = ageSec / travelSec
+                // 与旧版同轨迹：中心点从右外侧划到左外侧
+                val centerX = widthPx + textWidthPx / 2 -
+                    progress * (widthPx + textWidthPx)
+                val lane = lanes.getOrElse(index) { 0 }
+                    .coerceIn(0, laneCount - 1)
+                val topLeft = Offset(
+                    (centerX - textWidthPx / 2).toFloat(),
+                    laneHeightPx * lane +
+                        (laneHeightPx - layout.size.height) / 2f,
+                )
+                if (strokeStyle != null) {
+                    if (strokeCache.size > 400) strokeCache.clear()
+                    val strokeLayout = strokeCache.getOrPut(text) {
+                        textMeasurer.measure(
+                            text, strokeStyle,
+                            maxLines = 1, softWrap = false,
+                        )
+                    }
+                    drawText(strokeLayout, topLeft = topLeft)
+                }
+                drawText(layout, topLeft = topLeft)
+            }
         }
     }
 }
@@ -236,53 +308,12 @@ private fun computeDanmakuLanes(
     return lanes
 }
 
-@Composable
-private fun DanmakuText(
-    item: DanmakuItem, prefs: DanmakuPrefs,
-    fontSize: Float, modifier: Modifier = Modifier,
-) {
-    val weight = if (prefs.bold) FontWeight.Bold else FontWeight.Normal
-    Box(modifier.alpha(prefs.opacity)) {
-        if (prefs.stroke > 0f) {
-            Text(
-                item.displayText,
-                style = TextStyle(
-                    color = Color.Black,
-                    fontSize = fontSize.sp,
-                    fontWeight = weight,
-                    drawStyle = Stroke(width = prefs.stroke),
-                ),
-                maxLines = 1,
-                softWrap = false,
-            )
-        }
-        Text(
-            item.displayText,
-            style = TextStyle(
-                color = Color(prefs.colorValue),
-                fontSize = fontSize.sp,
-                fontWeight = weight,
-                shadow = if (prefs.shadow > 0f) {
-                    Shadow(
-                        color = Color.Black.copy(alpha = 0.55f),
-                        offset = Offset(1f, 1f),
-                        blurRadius = prefs.shadow / 2,
-                    )
-                } else {
-                    null
-                },
-            ),
-            maxLines = 1,
-            softWrap = false,
-        )
-    }
-}
-
 /**
  * 弹幕设置表单（对齐 iOS DanmakuSettingsForm）：外观（字号/
  * 颜色/透明度/加粗/描边/阴影）、滚动速度、合并重复、
  * 显示区域、屏蔽词。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DanmakuSettingsForm(
     prefs: DanmakuPrefs,
@@ -296,14 +327,16 @@ fun DanmakuSettingsForm(
             prefs.scale, 0.6f..2.0f, 13,
             { "${(it * 100).roundToInt()}%" },
         ) { onChange(prefs.copy(scale = it)) }
-        Row(
+        FlowRow(
             Modifier.fillMaxWidth().padding(vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             DANMAKU_COLORS.forEachIndexed { index, value ->
                 val selected = prefs.colorValue == value
                 Row(
-                    Modifier.clip(RoundedCornerShape(50))
+                    Modifier.heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(50))
                         .background(MaterialTheme.colorScheme.surface)
                         .border(
                             if (selected) 1.5.dp else 0.dp,
@@ -311,6 +344,10 @@ fun DanmakuSettingsForm(
                             else Color.Transparent,
                             RoundedCornerShape(50),
                         )
+                        .semantics {
+                            role = Role.Button
+                            selected = prefs.colorValue == value
+                        }
                         .clickable { onChange(prefs.copy(colorValue = value)) }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -440,21 +477,24 @@ private fun DanmakuSliderRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DanmakuChipRow(
     options: List<Pair<String, String>>,
     selection: String,
     onSelect: (String) -> Unit,
 ) {
-    Row(
+    FlowRow(
         Modifier.fillMaxWidth().padding(vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         options.forEach { (value, label) ->
             val selected = selection == value
             Text(
                 label, fontSize = 14.sp,
-                modifier = Modifier.clip(RoundedCornerShape(50))
+                modifier = Modifier.heightIn(min = 44.dp)
+                    .clip(RoundedCornerShape(50))
                     .background(MaterialTheme.colorScheme.surface)
                     .border(
                         if (selected) 1.5.dp else 0.dp,
@@ -462,6 +502,10 @@ private fun DanmakuChipRow(
                         else Color.Transparent,
                         RoundedCornerShape(50),
                     )
+                    .semantics {
+                        role = Role.Button
+                        this.selected = selected
+                    }
                     .clickable { onSelect(value) }
                     .padding(horizontal = 14.dp, vertical = 10.dp),
             )
@@ -525,6 +569,10 @@ private fun DanmakuWordsDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 } else {
+                    Column(
+                        Modifier.heightIn(max = 320.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
                     draft.forEach { word ->
                         Row(
                             Modifier.fillMaxWidth().padding(vertical = 2.dp),
@@ -535,6 +583,7 @@ private fun DanmakuWordsDialog(
                                 draft = draft.filter { it != word }
                             }) { Text("删除") }
                         }
+                    }
                     }
                 }
             }

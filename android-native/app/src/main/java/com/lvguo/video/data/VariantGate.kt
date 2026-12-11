@@ -82,9 +82,28 @@ object VariantGate {
         val scheme: String = "",
     )
 
-    // 预热缓存：url -> (写入时刻, 原始探测结论)。decryptionKeyHex
-    // 的加密覆盖在取用时叠加，不进缓存（同 URL 不同密钥不串扰）。
+    // 预热缓存：缓存键 -> (写入时刻, 原始探测结论)。键含
+    // URL+站源+请求头哈希：同 URL 不同 Cookie/UA/代理可能
+    // 回不同文件/不同可达结论，只按 URL 缓存会串扰。
+    // decryptionKeyHex 的加密覆盖在取用时叠加，不进缓存。
     private val cache = ConcurrentHashMap<String, Pair<Long, ProbeResult>>()
+    // 同键探针进行中锁：feed 当前页/下一页/详情同变体并发
+    // 探测时只发一遍请求，后来者等结论进缓存直接复用
+    private val probeLocks = ConcurrentHashMap<String, Any>()
+
+    private fun cacheKeyOf(variant: UiVariant, url: String, sourceId: String?): String {
+        val material = buildString {
+            append(url).append('|').append(sourceId ?: "")
+            for ((k, v) in variant.headers.entries
+                .sortedBy { it.key.lowercase() }) {
+                append('|').append(k.lowercase()).append('=').append(v)
+            }
+        }
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(material.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return hash
+    }
 
     /**
      * 对 variants 探测并重排，返回新列表（首项 isDefault=true，
@@ -244,24 +263,34 @@ object VariantGate {
                 host = hostOf(url),
             )
         }
-        val now = System.currentTimeMillis()
-        val cached = cache[url]?.takeIf { (at, result) ->
-            val ttl = if (result.reachable == false) {
-                UNREACHABLE_CACHE_TTL_MS
-            } else {
-                CACHE_TTL_MS
-            }
-            now - at < ttl
-        }
-        val raw = cached?.second ?: probeHttp(variant, url, sourceId).also {
-            // 未知结论不缓存，下次给它重新探测的机会
-            if (it.reachable != null) {
-                if (cache.size > 256) {
-                    cache.entries.removeIf { e ->
-                        now - e.value.first >= CACHE_TTL_MS
-                    }
+        val cacheKey = cacheKeyOf(variant, url, sourceId)
+        fun cachedResult(): ProbeResult? {
+            val now = System.currentTimeMillis()
+            return cache[cacheKey]?.takeIf { (at, result) ->
+                val ttl = if (result.reachable == false) {
+                    UNREACHABLE_CACHE_TTL_MS
+                } else {
+                    CACHE_TTL_MS
                 }
-                cache[url] = now to it
+                now - at < ttl
+            }?.second
+        }
+        val raw = cachedResult() ?: synchronized(
+            probeLocks.putIfAbsent(cacheKey, Any()) ?: probeLocks.getValue(cacheKey),
+        ) {
+            // 锁内复查：等锁期间先行者多半已把结论入缓存
+            cachedResult() ?: probeHttp(variant, url, sourceId).also {
+                // 未知结论不缓存，下次给它重新探测的机会
+                if (it.reachable != null) {
+                    val now = System.currentTimeMillis()
+                    if (cache.size > 256) {
+                        cache.entries.removeIf { e ->
+                            now - e.value.first >= CACHE_TTL_MS
+                        }
+                        if (probeLocks.size > 512) probeLocks.clear()
+                    }
+                    cache[cacheKey] = now to it
+                }
             }
         }
         // 模块给了 CENC 密钥 = 加密流，无条件覆盖探测结论
@@ -359,10 +388,13 @@ object VariantGate {
                 val sameHost = hostOf(currentUrl) == originalHost
                 headers.forEach { (name, value) ->
                     // Range 由探测自己定，Host/Content-Length 交给连接层
-                    if (name.isNotBlank() &&
+                    if (name.isNotBlank() && value.isNotBlank() &&
                         !name.equals("Range", true) &&
                         !name.equals("Host", true) &&
                         !name.equals("Content-Length", true) &&
+                        !name.equals("Accept-Encoding", true) &&
+                        !name.equals("Connection", true) &&
+                        !name.equals("Transfer-Encoding", true) &&
                         (sameHost ||
                             (!name.equals("Cookie", true) &&
                                 !name.equals("Authorization", true)))
@@ -426,10 +458,15 @@ object VariantGate {
         }
         // ISO-8859-1 一字节一字符，子串搜索不丢字节
         val text = String(bytes, Charsets.ISO_8859_1)
-        val isHls = text.trimStart().startsWith("#EXTM3U") ||
+        // UTF-8 BOM 在 ISO-8859-1 下是 ï»¿ 三字符，trimStart
+        // 去不掉，带 BOM 的播放列表会被漏判
+        val head = text.removePrefix("\u00EF\u00BB\u00BF").trimStart()
+        val isHls = head.startsWith("#EXTM3U") ||
             contentType?.contains("mpegurl", ignoreCase = true) == true
         if (isHls) return classifyHls(text, baseUrl)
-        if (text.contains("<MPD") ||
+        // <MPD 只在文件头附近认（XML 声明之后）：MP4 二进制
+        // 64KB 内偶然出现 "<MPD" 字节串不许误判 DASH 定错源
+        if (head.take(1024).contains("<MPD") ||
             contentType?.contains("dash+xml", ignoreCase = true) == true
         ) {
             // DASH：ContentProtection 出现 = CENC 加密（走 ClearKey）
@@ -449,7 +486,14 @@ object VariantGate {
                 scheme = schmScheme(text),
             )
         }
-        if (bytes[0] == 0x47.toByte()) {
+        // TS 同步字节 0x47 须在 188/192/204 间隔上复现，
+        // 单首字节 'G'（错误页/文本）不许误判 TS 定错源
+        if (bytes[0] == 0x47.toByte() &&
+            (bytes.size <= 188 ||
+                bytes.getOrNull(188) == 0x47.toByte() ||
+                bytes.getOrNull(192) == 0x47.toByte() ||
+                bytes.getOrNull(204) == 0x47.toByte())
+        ) {
             return Classification(Container.TS, encrypted = false)
         }
         return Classification(Container.UNKNOWN, encrypted = null)
@@ -467,8 +511,30 @@ object VariantGate {
         while (true) {
             val idx = indexOfAscii(bytes, "tenc", from)
             if (idx < 0) return ""
+            // 校验盒形态，防 mdat 里偶然出现的 "tenc" 字节串
+            // 产出垃圾 KID 覆盖真值：盒大小合理、version 0/1、
+            // isProtected 0/1、IVSize 0/8/16
+            val boxSize = if (idx >= 4) {
+                ((bytes[idx - 4].toInt() and 0xFF) shl 24) or
+                    ((bytes[idx - 3].toInt() and 0xFF) shl 16) or
+                    ((bytes[idx - 2].toInt() and 0xFF) shl 8) or
+                    (bytes[idx - 1].toInt() and 0xFF)
+            } else {
+                0
+            }
             val version = bytes.getOrNull(idx + 4)?.toInt()?.and(0xFF) ?: -1
-            val kidStart = idx + 4 + 4 + if (version == 1) 4 else 3
+            val fieldsStart = idx + 4 + 4 + if (version == 1) 2 else 1
+            val isProtected = bytes.getOrNull(fieldsStart)
+                ?.toInt()?.and(0xFF) ?: -1
+            val ivSize = bytes.getOrNull(fieldsStart + 1)
+                ?.toInt()?.and(0xFF) ?: -1
+            if (boxSize < 32 || version !in 0..1 ||
+                isProtected !in 0..1 || ivSize !in setOf(0, 8, 16)
+            ) {
+                from = idx + 4
+                continue
+            }
+            val kidStart = fieldsStart + 2
             if (kidStart + 16 <= bytes.size) {
                 val kid = bytes.copyOfRange(kidStart, kidStart + 16)
                 if (kid.any { it != 0.toByte() }) {

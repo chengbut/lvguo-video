@@ -46,7 +46,12 @@ object DiaryStore {
     private val ring = ArrayList<String>()
     private var logFile: File? = null
     private var appendsSinceRewrite = 0
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // 单线程串行写：Dispatchers.IO 并行 append 会乱序，
+    // rewrite 快照还可能盖掉快照后 append 的行。
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val ioScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO.limitedParallelism(1),
+    )
 
     /**
      * 落失败页钩子（对齐 iOS failurePageHook）：add 检出
@@ -291,6 +296,13 @@ class DiaryUploader(
     /** App 启动装配：装日记钩子 + 延迟 5 秒启动检查（避开启动高峰）。 */
     fun bootstrap() {
         DiaryStore.failurePageHook = { noteFailurePage() }
+        // 令牌首次解密走 AndroidKeyStore（慢），后台预热，
+        // 免得 sendBlockers 在主线程第一次读时卡帧。
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                DiaryUploadTokenStore.readToken(appContext)
+            }
+        }
         scope.launch {
             delay(5_000)
             launchCheck()
@@ -298,6 +310,10 @@ class DiaryUploader(
     }
 
     private suspend fun launchCheck() {
+        // 全文哈希放 Default，不在主线程算
+        val changed = withContext(Dispatchers.Default) {
+            diaryChangedSinceLastUpload
+        }
         if (hasPending) {
             if (sendBlockers().isEmpty()) {
                 DiaryStore.add("日记自动上报：启动补发待发日记")
@@ -305,7 +321,7 @@ class DiaryUploader(
             performUpload(Source.LAUNCH_PENDING)
             return
         }
-        if (sendBlockers().isNotEmpty() || !diaryChangedSinceLastUpload) return
+        if (sendBlockers().isNotEmpty() || !changed) return
         DiaryStore.add("日记自动上报：启动检测到日记有新内容，自动上报")
         performUpload(Source.LAUNCH_CHANGED)
     }
@@ -450,7 +466,9 @@ class DiaryUploader(
                 DiaryStore.add("日记自动上报：已发送（$lineCount 行）")
                 if (triggerCount == triggerSnapshot) {
                     clearPending()
-                    storeLastUploadedHash()
+                    withContext(Dispatchers.Default) {
+                        storeLastUploadedHash()
+                    }
                 } else {
                     scheduleDebounce()
                 }
@@ -671,8 +689,19 @@ class DiaryUploader(
                         ?.toLongOrNull(),
                 )
             }
-            val text = conn.inputStream.bufferedReader(Charsets.UTF_8)
-                .use { it.readText() }
+            // 响应只需 issue number，封顶读取防异常大响应
+            val text = conn.inputStream.use { input ->
+                val buffer = ByteArray(256 * 1024)
+                var total = 0
+                while (total < buffer.size) {
+                    val read = input.read(
+                        buffer, total, buffer.size - total,
+                    )
+                    if (read < 0) break
+                    total += read
+                }
+                String(buffer, 0, total, Charsets.UTF_8)
+            }
             runCatching { JSONObject(text) }.getOrElse {
                 throw DiaryUploadException(transportReason = "服务器响应异常")
             }

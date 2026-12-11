@@ -39,9 +39,18 @@ object CrashReporter {
     @Synchronized
     fun install(context: Context) {
         val app = context.applicationContext
-        deliverPending(app)
         if (installed) return
         installed = true
+        // 上次崩溃送达要读文件+初始化日记，放后台线程，
+        // 不堵 provider onCreate（主线程、Application 之前）；
+        // 处理器本身先同步装好，送达慢一点不影响取证。
+        Thread {
+            runCatching { deliverPending(app) }
+        }.apply {
+            name = "crash-deliver"
+            isDaemon = true
+            start()
+        }
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             runCatching { persist(app, thread, error) }

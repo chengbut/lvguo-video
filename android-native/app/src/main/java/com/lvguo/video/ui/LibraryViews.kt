@@ -49,6 +49,10 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import com.lvguo.video.data.FileSource
 import com.lvguo.video.data.LibraryStore
 import com.lvguo.video.data.MetaCandidate
@@ -76,6 +80,10 @@ private fun LibTopBar(
         Box(
             Modifier.size(44.dp)
                 .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                .semantics {
+                    role = Role.Button
+                    contentDescription = "返回"
+                }
                 .clickable { onBack() },
             contentAlignment = Alignment.Center,
         ) {
@@ -182,8 +190,10 @@ fun LibrarySection(
                 )
             }
         }
-        val left = shows.filterIndexed { index, _ -> index % 2 == 0 }
-        val right = shows.filterIndexed { index, _ -> index % 2 == 1 }
+        val (left, right) = remember(shows) {
+            shows.filterIndexed { index, _ -> index % 2 == 0 } to
+                shows.filterIndexed { index, _ -> index % 2 == 1 }
+        }
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -215,12 +225,11 @@ private fun LibraryPosterCell(show: ScrapedShow, onClick: () -> Unit) {
     // iOS VariableCoverFrame：真实比例撑高，未载入 2:3 占位，
     // 钳制 2:3～16:9，圆角 10
     var coverAspect by remember(show.coverURL) { mutableStateOf(2f / 3f) }
-    LaunchedEffect(show.coverURL) {
-        val bitmap = CoverLoader.cached(show.coverURL)
-            ?: CoverLoader.load(show.coverURL)
-        if (bitmap != null && bitmap.height > 0) {
-            coverAspect = (bitmap.width.toFloat() / bitmap.height)
-                .coerceIn(2f / 3f, 16f / 9f)
+    // 比例走 CoverImage 的 onBitmapRatio 回报：旧版这里自己再
+    // load 一次与 CoverImage 内部加载重复（靠在途合并才没双下）
+    val ratioCallback = remember(show.coverURL) {
+        { ratio: Float ->
+            coverAspect = ratio.coerceIn(2f / 3f, 16f / 9f)
         }
     }
     Column(
@@ -231,6 +240,7 @@ private fun LibraryPosterCell(show: ScrapedShow, onClick: () -> Unit) {
             show.coverURL, show.title,
             Modifier.fillMaxWidth().aspectRatio(coverAspect)
                 .clip(RoundedCornerShape(10.dp)),
+            onBitmapRatio = ratioCallback,
         )
         Text(
             show.title, fontSize = 15.sp,
@@ -317,10 +327,12 @@ fun LibraryShowScreen(
             )
             return@Column
         }
-        val grouped = show.seasons.map { season ->
-            season to show.episodesInSeason(season)
+        val grouped = remember(show) {
+            show.seasons.map { season ->
+                season to show.episodesInSeason(season)
+            }
         }
-        val flat = grouped.flatMap { it.second }
+        val flat = remember(grouped) { grouped.flatMap { it.second } }
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                 .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp),
@@ -348,6 +360,7 @@ fun LibraryShowScreen(
                         show.coverURL, show.title,
                         Modifier.size(width = 100.dp, height = 150.dp)
                             .clip(RoundedCornerShape(14.dp)),
+                        maxPixelSize = 384,
                     )
                     Column(
                         Modifier.weight(1f),
@@ -503,7 +516,8 @@ fun RebindShowScreen(
             ) { Text("取消", fontSize = 17.sp) }
         }
         Column(
-            Modifier.fillMaxSize().padding(16.dp),
+            Modifier.fillMaxSize()
+                .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
@@ -594,6 +608,8 @@ fun RebindShowScreen(
                             candidate.coverURL, candidate.title,
                             Modifier.size(width = 40.dp, height = 60.dp)
                                 .clip(RoundedCornerShape(6.dp)),
+                            // 40×60dp 显示位不解 512px 大图
+                            maxPixelSize = 192,
                         )
                         Column(
                             Modifier.weight(1f),

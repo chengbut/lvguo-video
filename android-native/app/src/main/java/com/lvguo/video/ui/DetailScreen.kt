@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -40,6 +41,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import com.lvguo.video.data.DetailText
 import com.lvguo.video.data.UiSeasonEntry
 import org.json.JSONObject
@@ -215,9 +222,16 @@ fun DetailScreen(
         queuedIndices = queuedIndices + index
         onDownloadChapter(index)
     }
-    val visible = chapters.withIndex()
-        .filter { chapterSeason.isBlank() || chapterSeasonOf(it.value) == chapterSeason }
-        .let { if (descending) it.reversed() else it }
+    // chapterSeasonOf 会解析每集 rawJson，必须缓存：旧版每次
+    // 重组全量过滤+解析，集数多时展开简介/切倒序都卡一帧
+    val visible = remember(chapters, chapterSeason, descending) {
+        chapters.withIndex()
+            .filter {
+                chapterSeason.isBlank() ||
+                    chapterSeasonOf(it.value) == chapterSeason
+            }
+            .let { if (descending) it.reversed() else it }
+    }
     val primary = MaterialTheme.colorScheme.primary
     val notice = localNotice ?: noticeText ?: when {
         detailMismatch -> "这部剧的详情对不上，已取消续播"
@@ -231,6 +245,19 @@ fun DetailScreen(
     }
 
     Box(Modifier.fillMaxSize()) {
+      BoxWithConstraints(Modifier.fillMaxSize()) {
+        // iOS LazyVGrid adaptive(minimum: 76) spacing 10：列数按
+        // 可用宽算（TV 最小宽 108）。选集按行进 LazyColumn，
+        // 百集剧不再一帧全量组合所有玻璃格（旧 FlowRow 在单个
+        // item 内，滚动到选集区即全量 measure/draw）
+        val minCell = if (isTv) 108.dp else 76.dp
+        val episodeColumns = maxOf(
+            1,
+            ((maxWidth - 32.dp + 10.dp) / (minCell + 10.dp)).toInt(),
+        )
+        val episodeRows = remember(visible, episodeColumns) {
+            visible.chunked(episodeColumns)
+        }
         LazyColumn(Modifier.fillMaxSize()) {
             item {
                 if (isTv) {
@@ -256,6 +283,10 @@ fun DetailScreen(
                         Modifier.size(44.dp)
                             .tvFocusHighlight(RoundedCornerShape(50))
                             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                            .semantics {
+                                role = Role.Button
+                                contentDescription = "返回"
+                            }
                             .clickable { onBack() },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -267,6 +298,10 @@ fun DetailScreen(
                         Modifier.size(44.dp)
                             .tvFocusHighlight(RoundedCornerShape(50))
                             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                            .semantics {
+                                role = Role.Button
+                                contentDescription = "分享"
+                            }
                             .clickable { onShare() },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -286,6 +321,7 @@ fun DetailScreen(
                         Modifier.size(width = 100.dp, height = 150.dp)
                             .clip(RoundedCornerShape(14.dp)),
                         blur = blurCover,
+                        maxPixelSize = 384,
                     )
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
@@ -299,6 +335,15 @@ fun DetailScreen(
                             Box(
                                 Modifier.size(44.dp)
                                     .tvFocusHighlight(RoundedCornerShape(50))
+                                    .semantics {
+                                        role = Role.Button
+                                        contentDescription = if (isFavorite) {
+                                            "取消收藏"
+                                        } else {
+                                            "收藏"
+                                        }
+                                        selected = isFavorite
+                                    }
                                     .clickable { onToggleFavorite() },
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -362,6 +407,7 @@ fun DetailScreen(
                                 color = primary,
                                 modifier = Modifier
                                     .tvFocusHighlight(RoundedCornerShape(6.dp))
+                                    .heightIn(min = 44.dp)
                                     .clickable { expanded = !expanded }
                                     .padding(horizontal = 4.dp, vertical = 8.dp),
                             )
@@ -454,6 +500,7 @@ fun DetailScreen(
                                     color = Color.Red.copy(alpha = 0.8f),
                                     modifier = Modifier
                                         .tvFocusHighlight(RoundedCornerShape(6.dp))
+                                        .heightIn(min = 44.dp)
                                         .clickable { errorExpanded = !errorExpanded }
                                         .padding(horizontal = 4.dp, vertical = 8.dp),
                                 )
@@ -464,6 +511,7 @@ fun DetailScreen(
                                 color = primary,
                                 modifier = Modifier
                                     .tvFocusHighlight(RoundedCornerShape(6.dp))
+                                    .heightIn(min = 44.dp)
                                     .clickable { onRetryDetail() }
                                     .padding(horizontal = 4.dp, vertical = 8.dp),
                             )
@@ -500,15 +548,16 @@ fun DetailScreen(
                         fontSize = 13.sp, color = primary,
                         modifier = Modifier
                             .tvFocusHighlight(RoundedCornerShape(6.dp))
+                            .heightIn(min = 44.dp)
                             .clickable { descending = !descending }
                             .padding(horizontal = 8.dp, vertical = 10.dp),
                     )
                 }
                 Spacer(Modifier.height(10.dp))
             }
-            item {
-                when {
-                    loading && chapters.isEmpty() -> Column(
+            if (loading && chapters.isEmpty()) {
+                item {
+                    Column(
                         Modifier.fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 32.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -520,35 +569,37 @@ fun DetailScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    chapters.isEmpty() -> Text(
+                }
+            } else if (chapters.isEmpty()) {
+                item {
+                    Text(
                         "模块没有返回集数",
                         fontSize = 15.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 16.dp),
                     )
-                    else -> BoxWithConstraints(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                }
+            } else {
+                itemsIndexed(
+                    episodeRows,
+                    key = { _, row -> row.first().index },
+                ) { rowIndex, row ->
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(
+                                start = 16.dp, end = 16.dp,
+                                top = if (rowIndex == 0) 0.dp else 10.dp,
+                            ),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        // iOS LazyVGrid adaptive(minimum: 76) spacing 10：
-                        // 列数按可用宽算，格宽均分撑满（TV 最小宽 108）
-                        val minCell = if (isTv) 108.dp else 76.dp
-                        val columns = maxOf(
-                            1,
-                            ((maxWidth + 10.dp) / (minCell + 10.dp)).toInt(),
-                        )
-                        val cellWidth =
-                            (maxWidth - 10.dp * (columns - 1)) / columns
-                        FlowRow(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                        visible.forEach { (index, chapter) ->
+                        row.forEach { (index, chapter) ->
                             val isLast = index == lastChapterIndex
                             val queued = index in queuedIndices
                             Box(
-                                Modifier.width(cellWidth)
-                                    .height(if (isTv) 56.dp else 38.dp)
+                                Modifier.weight(1f)
+                                    // 触控高 44（iOS 格高约 38，安卓
+                                    // 按 44 下限，格宽/间距不变）
+                                    .height(if (isTv) 56.dp else 44.dp)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
                                     .then(
                                         if (isLast) {
@@ -562,6 +613,12 @@ fun DetailScreen(
                                                 RoundedCornerShape(12.dp), elevation = 2.dp)
                                         }
                                     )
+                                    .semantics {
+                                        role = Role.Button
+                                        contentDescription =
+                                            "第 ${chapter.episodeLabel.ifBlank { "${index + 1}" }} 集"
+                                        selected = isLast
+                                    }
                                     .combinedClickable(
                                         onClick = {
                                             if (downloadMode) {
@@ -606,9 +663,14 @@ fun DetailScreen(
                                 }
                             }
                         }
+                        // 末行不满列时占位，格宽与满行一致
+                        repeat(episodeColumns - row.size) {
+                            Spacer(Modifier.weight(1f))
                         }
                     }
                 }
+            }
+            item {
                 if (chapters.isNotEmpty() && !downloadMode) {
                     Spacer(Modifier.height(12.dp))
                     Text(
@@ -621,6 +683,7 @@ fun DetailScreen(
                 Spacer(Modifier.height(110.dp))
             }
         }
+      }
         // 底部悬浮双胶囊（iOS safeAreaInset）：左下载选集开关，右主播放钮。
         // 详情未到/失败时主钮不消失（3.8）：加载中显进度、失败显页内重试，
         // 源未装显原因——点按即推播放页取址的路径在有集数时不变
@@ -725,7 +788,8 @@ private fun DetailGlassChip(
     onClick: () -> Unit,
 ) {
     Box(
-        Modifier.tvFocusHighlight(RoundedCornerShape(50))
+        Modifier.heightIn(min = 44.dp)
+            .tvFocusHighlight(RoundedCornerShape(50))
             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
             .then(
                 if (selected) {
@@ -734,6 +798,10 @@ private fun DetailGlassChip(
                     Modifier
                 }
             )
+            .semantics {
+                role = Role.Button
+                this.selected = selected
+            }
             .clickable { onClick() }
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,

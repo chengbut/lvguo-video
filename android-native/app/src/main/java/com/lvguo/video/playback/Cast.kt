@@ -313,6 +313,8 @@ object HeadedMediaProxy {
     )
 
     private val entries = ConcurrentHashMap<String, Entry>()
+    private const val MAX_ENTRIES = 2048
+    private const val MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
     private val executor = Executors.newCachedThreadPool { r ->
         Thread(r, "lvguo-media-proxy").apply { isDaemon = true }
     }
@@ -328,6 +330,12 @@ object HeadedMediaProxy {
         ensureStarted()
         for ((token, entry) in entries) {
             if (entry.url == url && entry.headers == headers) return token
+        }
+        // 登记表封顶：每集分片逐个登记、从不回收会随投屏
+        // 集数无界增长（且上方复用扫描 O(n) 越来越慢）
+        while (entries.size >= MAX_ENTRIES) {
+            val eldest = entries.keys.firstOrNull() ?: break
+            entries.remove(eldest)
         }
         val token = UUID.randomUUID().toString().replace("-", "")
         entries[token] = Entry(url, headers, sourceId)
@@ -466,8 +474,21 @@ object HeadedMediaProxy {
             if (isPlaylist && method == "GET" && status in 200..299) {
                 // HLS：子列表/分片/密钥地址逐行登记改写回代理，
                 // 否则电视/播放器直拉子资源又丢请求头
-                val text = conn.inputStream.use {
-                    String(it.readBytes(), Charsets.UTF_8)
+                // 播放列表封顶读：URL 伪装 .m3u8 实为大文件时
+                // readBytes 无界读会 OOM
+                val text = conn.inputStream.use { input ->
+                    val buffer = ByteArray(MAX_PLAYLIST_BYTES + 1)
+                    var total = 0
+                    while (total < buffer.size) {
+                        val read = input.read(buffer, total, buffer.size - total)
+                        if (read < 0) break
+                        if (read == 0) throw java.io.IOException("playlist read 0")
+                        total += read
+                    }
+                    if (total > MAX_PLAYLIST_BYTES) {
+                        throw java.io.IOException("playlist too large")
+                    }
+                    String(buffer, 0, total, Charsets.UTF_8)
                 }
                 val rewritten = rewritePlaylist(text, entry)
                 val bytes = rewritten.toByteArray(Charsets.UTF_8)

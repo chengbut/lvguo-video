@@ -1,9 +1,12 @@
 package com.lvguo.video.playback
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import com.lvguo.video.data.AppData
@@ -273,7 +276,25 @@ object KernelRouter {
  */
 @UnstableApi
 object KernelPlayerFactory {
-    fun build(context: Context, kernel: PlaybackKernel): ExoPlayer {
+    /**
+     * 缓冲口径（feed 当前页/影子页/详情/影子预开共用）：
+     * Media3 默认起播门槛 2.5s、重缓冲门槛 5s，feed 短剧
+     * 首帧要等满门槛才出画，黑屏体感长；降到 1.5s/3s。
+     * min/max 20s/60s：影子预开与当前页并行拉流时，影子
+     * 不必囤满默认 50s 抢当前页带宽。prioritizeTime 让
+     * 高码率流按时长而非字节数判缓冲充足。
+     */
+    private fun loadControl(): DefaultLoadControl =
+        DefaultLoadControl.Builder()
+            .setBufferDurationsMs(20_000, 60_000, 1_500, 3_000)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
+    fun build(
+        context: Context,
+        kernel: PlaybackKernel,
+        logFirstFrame: Boolean = true,
+    ): ExoPlayer {
         val appContext = context.applicationContext
         val renderersFactory = when (kernel) {
             PlaybackKernel.SYSTEM -> DefaultRenderersFactory(appContext)
@@ -287,10 +308,30 @@ object KernelPlayerFactory {
                 )
                 .setEnableDecoderFallback(true)
         }
+        val builtAt = SystemClock.elapsedRealtime()
+        DiaryStore.add("播放器创建：${kernel.displayName}")
         return ExoPlayer.Builder(appContext)
             .setRenderersFactory(renderersFactory)
+            .setLoadControl(loadControl())
             .build()
             .apply {
+                if (logFirstFrame) {
+                    // 首帧日记：feed 黑屏时日记有「播放器创建/
+                    // 媒体源创建」无「首帧」= 卡在拉流/解码；
+                    // 有首帧仍黑 = surface/布局层问题。监听
+                    // 触发一次即自摘，不留泄漏
+                    val self = this
+                    addListener(object : Player.Listener {
+                        override fun onRenderedFirstFrame() {
+                            DiaryStore.add(
+                                "播放器首帧：${kernel.displayName} " +
+                                    "创建后 " +
+                                    "${SystemClock.elapsedRealtime() - builtAt}ms",
+                            )
+                            self.removeListener(this)
+                        }
+                    })
+                }
                 setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(C.USAGE_MEDIA)
@@ -307,7 +348,8 @@ object KernelPlayerFactory {
      * 播放，预开到首帧就绪后由 PlaybackHolder.adopt
      * 整体接管。 */
     fun buildShadow(context: Context, kernel: PlaybackKernel): ExoPlayer =
-        build(context, kernel).apply {
+        // 影子无 surface 永不出首帧，不挂首帧日记免误读缺失
+        build(context, kernel, logFirstFrame = false).apply {
             volume = 0f
             playWhenReady = false
         }

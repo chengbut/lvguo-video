@@ -68,6 +68,10 @@ fun LoginWebViewScreen(
     onClose: () -> Unit = {},
 ) {
     var loadError by remember { mutableStateOf("") }
+    var loginWebViewRef by remember { mutableStateOf<WebView?>(null) }
+    var autoRetried by remember { mutableStateOf(false) }
+    // 主框架出错后紧跟的 onPageFinished 不许把错误文案清掉
+    var httpErrorPending by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -91,11 +95,34 @@ fun LoginWebViewScreen(
                 )
             }
         }
+        if (loadError.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "页面没打开时先点重新加载；仍不行请退出后重新点登录",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = {
+                    loadError = ""
+                    autoRetried = false
+                    loginWebViewRef?.reload()
+                }) { Text("重新加载") }
+            }
+        }
         AndroidView(
             factory = { ctx ->
                 WebView(ctx).apply {
+                    loginWebViewRef = this
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
+                    // 登录地址带一次性票据，每次都是新地址；不走
+                    // 缓存，免得上次 403/错误页被缓存顶回来
+                    settings.cacheMode = WebSettings.LOAD_NO_CACHE
                     settings.mixedContentMode =
                         WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     // 登录页多为移动端宽视口页面：不开 wide viewport
@@ -201,6 +228,7 @@ fun LoginWebViewScreen(
                             error: WebResourceError?,
                         ) {
                             if (request?.isForMainFrame == true) {
+                                httpErrorPending = true
                                 DiaryStore.add(
                                     "登录页主框架加载失败：" +
                                         "code=${error?.errorCode} " +
@@ -220,11 +248,33 @@ fun LoginWebViewScreen(
                             errorResponse: WebResourceResponse?,
                         ) {
                             if (request?.isForMainFrame == true) {
+                                httpErrorPending = true
+                                val status = errorResponse?.statusCode ?: 0
                                 DiaryStore.add(
                                     "登录页主框架 HTTP 错误：" +
-                                        "status=${errorResponse?.statusCode} " +
+                                        "status=$status " +
                                         "path=${request.url?.path ?: "/"}",
                                 )
+                                // 以前只记日记，界面停在浏览器
+                                // 「网页无法打开」错误页，用户无从
+                                // 下手。现在把状态摆出来并给重载；
+                                // 403/5xx 多为网关瞬时拒绝，先自
+                                // 动重载一次（票据 30 分钟有效，
+                                // 重载不消费票据）
+                                loadError = "登录页被服务端拒绝" +
+                                    "（HTTP $status），正在自动重试…"
+                                if ((status == 403 || status >= 500) &&
+                                    !autoRetried
+                                ) {
+                                    autoRetried = true
+                                    view?.postDelayed(
+                                        { view.reload() }, 1500,
+                                    )
+                                } else {
+                                    loadError = "登录页打开失败" +
+                                        "（HTTP $status），请点重新加载，" +
+                                        "或退出后重新点登录"
+                                }
                             }
                         }
 
@@ -232,7 +282,11 @@ fun LoginWebViewScreen(
                             view: WebView?,
                             finishedUrl: String?,
                         ) {
-                            loadError = ""
+                            if (httpErrorPending) {
+                                httpErrorPending = false
+                            } else {
+                                loadError = ""
+                            }
                             CookieManager.getInstance().flush()
                             logFinalPath(finishedUrl)
                         }

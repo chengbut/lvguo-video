@@ -22,13 +22,17 @@ object ModuleJson {
 
     fun int(value: Any?): Int = when (value) {
         is Number -> value.toInt()
-        is String -> value.trim().toIntOrNull() ?: 0
+        // 模块/站源偶尔把整数写成 "12.0"，toIntOrNull 会整
+        // 个丢掉变成 0（集数/总数清零），浮点兜底再截断
+        is String -> value.trim().toIntOrNull()
+            ?: value.trim().toDoubleOrNull()?.toInt() ?: 0
         else -> 0
     }
 
     fun long(value: Any?): Long = when (value) {
         is Number -> value.toLong()
-        is String -> value.trim().toLongOrNull() ?: 0L
+        is String -> value.trim().toLongOrNull()
+            ?: value.trim().toDoubleOrNull()?.toLong() ?: 0L
         else -> 0L
     }
 

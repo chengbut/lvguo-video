@@ -39,6 +39,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed as lazyItemsIndexed
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed as staggeredItemsIndexed
@@ -74,7 +75,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -89,8 +89,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.ImeAction
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
@@ -98,6 +96,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -198,9 +200,20 @@ fun CoverImage(
     var fadedIn by remember(url) {
         mutableStateOf(CoverLoader.cached(url) != null)
     }
-    LaunchedEffect(url) {
+    // 已按哪个尺寸请求过：格子复用到更大尺寸（网格 512→feed 720）
+    // 时缓存里的小图不够清晰要补拉大图，但源图本身小于目标时
+    // 不许反复请求，故记下已请求尺寸只补拉一次
+    var requestedSize by remember(url) { mutableIntStateOf(0) }
+    LaunchedEffect(url, maxPixelSize) {
         if (url.isBlank()) return@LaunchedEffect
-        if (bitmap != null) return@LaunchedEffect
+        val current = bitmap
+        val longEdge = current?.let { maxOf(it.width, it.height) } ?: 0
+        if (current != null &&
+            (longEdge >= maxPixelSize || requestedSize >= maxPixelSize)
+        ) {
+            return@LaunchedEffect
+        }
+        requestedSize = maxPixelSize
         val loaded = CoverLoader.load(url, maxPixelSize)
         if (loaded != null) {
             bitmap = loaded
@@ -235,27 +248,27 @@ fun CoverImage(
             bmp
         }
     }
+    val imageBitmap = remember(shown) { shown?.asImageBitmap() }
+    val blurEffect = remember(blur) {
+        if (blur && android.os.Build.VERSION.SDK_INT >= 31) {
+            android.graphics.RenderEffect.createBlurEffect(
+                24f, 24f, android.graphics.Shader.TileMode.CLAMP,
+            ).asComposeRenderEffect()
+        } else {
+            null
+        }
+    }
     Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant), Alignment.Center) {
         val bmp = bitmap
-        if (bmp != null && shown != null) {
+        if (bmp != null && imageBitmap != null) {
             Image(
-                shown.asImageBitmap(), title,
-                Modifier.fillMaxSize().alpha(alpha).then(
-                    if (blur &&
-                        android.os.Build.VERSION.SDK_INT >= 31
-                    ) {
-                        Modifier.graphicsLayer {
-                            renderEffect = android.graphics.RenderEffect
-                                .createBlurEffect(
-                                    24f, 24f,
-                                    android.graphics.Shader.TileMode.CLAMP,
-                                )
-                                .asComposeRenderEffect()
-                        }
-                    } else {
-                        Modifier
-                    }
-                ),
+                // 封面是装饰图：剧名在相邻文本/胶囊里，读屏不重复念
+                imageBitmap, null,
+                Modifier.fillMaxSize().graphicsLayer {
+                    // alpha 在绘制相位读，淡入不逐帧重组整格
+                    this.alpha = alpha
+                    renderEffect = blurEffect
+                },
                 contentScale = ContentScale.Crop,
             )
         } else {
@@ -286,18 +299,21 @@ fun DramaCard(
     val coverRadius = if (variableRatio) 10.dp else 14.dp
     Column(Modifier.tvFocusHighlight(RoundedCornerShape(14.dp)).clickable { onClick() }) {
         Box {
+            val ratioCallback = remember(variableRatio) {
+                if (variableRatio) {
+                    { ratio: Float ->
+                        coverAspect = ratio.coerceIn(2f / 3f, 16f / 9f)
+                    }
+                } else {
+                    null
+                }
+            }
             CoverImage(drama.coverUrl, drama.title,
                 Modifier.fillMaxWidth()
                     .aspectRatio(if (variableRatio) coverAspect else 2f / 3f)
                     .clip(RoundedCornerShape(coverRadius)),
                 blur = blurCover,
-                onBitmapRatio = if (variableRatio) {
-                    { ratio ->
-                        coverAspect = ratio.coerceIn(2f / 3f, 16f / 9f)
-                    }
-                } else {
-                    null
-                })
+                onBitmapRatio = ratioCallback)
             if (progress > 0f) Box(Modifier.align(Alignment.BottomStart)
                 .clip(RoundedCornerShape(
                     bottomStart = coverRadius, bottomEnd = coverRadius,
@@ -309,10 +325,12 @@ fun DramaCard(
         Text(drama.title.ifBlank { "短剧" }, maxLines = 2, minLines = 2,
             fontSize = 13.sp, lineHeight = 18.sp,
             overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
-        val sub = listOf(
-            if (drama.totalEpisodes > 0) "共 ${drama.totalEpisodes} 集" else "",
-            drama.score, drama.year,
-        ).filter { it.isNotBlank() }.joinToString(" · ")
+        val sub = remember(drama.totalEpisodes, drama.score, drama.year) {
+            listOf(
+                if (drama.totalEpisodes > 0) "共 ${drama.totalEpisodes} 集" else "",
+                drama.score, drama.year,
+            ).filter { it.isNotBlank() }.joinToString(" · ")
+        }
         if (sub.isNotBlank()) Text(sub, fontSize = 11.sp, lineHeight = 14.sp,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -357,12 +375,30 @@ fun EmptyState(
 fun GlassIconButton(
     icon: LvIcon,
     size: androidx.compose.ui.unit.Dp = 44.dp,
+    contentDescription: String? = null,
     onClick: () -> Unit,
 ) {
-    Box(Modifier.size(size).tvFocusHighlight(RoundedCornerShape(50))
-        .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-        .clickable { onClick() }, contentAlignment = Alignment.Center) {
-        LvIconView(icon, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface)
+    // 视觉圆钮按 iOS 36/38，触控区补到 44（外层透明可点，
+    // 玻璃圆居中不变大），读屏带名称+按钮角色
+    Box(
+        Modifier.size(maxOf(size, LvSpace.touch))
+            .tvFocusHighlight(RoundedCornerShape(50))
+            .semantics {
+                role = Role.Button
+                if (contentDescription != null) {
+                    this.contentDescription = contentDescription
+                }
+            }
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier.size(size)
+                .glassSurface(RoundedCornerShape(50), elevation = 2.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            LvIconView(icon, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface)
+        }
     }
 }
 
@@ -374,9 +410,21 @@ private fun EyeGlassButton(
     onClick: () -> Unit,
 ) {
     val tint = MaterialTheme.colorScheme.onSurface
-    Box(Modifier.size(size).tvFocusHighlight(RoundedCornerShape(50))
-        .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-        .clickable { onClick() }, contentAlignment = Alignment.Center) {
+    Box(
+        Modifier.size(maxOf(size, LvSpace.touch))
+            .tvFocusHighlight(RoundedCornerShape(50))
+            .semantics {
+                role = Role.Button
+                contentDescription = if (blurred) "显示封面" else "模糊封面"
+            }
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center,
+    ) {
+      Box(
+        Modifier.size(size)
+            .glassSurface(RoundedCornerShape(50), elevation = 2.dp),
+        contentAlignment = Alignment.Center,
+      ) {
         Canvas(Modifier.size(20.dp)) {
             val w = this.size.width
             val h = this.size.height
@@ -398,6 +446,7 @@ private fun EyeGlassButton(
                 )
             }
         }
+      }
     }
 }
 
@@ -419,7 +468,8 @@ private fun HomeSkeletonGrid(columns: Int) {
         label = "skeletonAlpha",
     )
     LazyVerticalGrid(
-        GridCells.Fixed(columns), Modifier.fillMaxSize().alpha(alpha),
+        GridCells.Fixed(columns),
+        Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha },
         contentPadding = PaddingValues(
             start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
         ),
@@ -569,14 +619,20 @@ fun HomeScreen(
                 EyeGlassButton(coverBlurred, size = headerButtonSize) { onToggleBlur() }
                 Spacer(Modifier.size(8.dp))
             }
-            if (!fileMode) GlassIconButton(LvIcon.SEARCH, size = headerButtonSize) {
+            if (!fileMode) GlassIconButton(
+                LvIcon.SEARCH, size = headerButtonSize,
+                contentDescription = "搜索",
+            ) {
                 // 推入独立搜索页，每次打开回到最近搜索态（对齐 iOS SearchView）
                 query = ""
                 onResetSearch()
                 searching = true
             }
             if (!fileMode && !feedOverlay) Spacer(Modifier.size(8.dp))
-            if (!fileMode && !feedOverlay) GlassIconButton(LvIcon.REFRESH, size = headerButtonSize) { onRefresh() }
+            if (!fileMode && !feedOverlay) GlassIconButton(
+                LvIcon.REFRESH, size = headerButtonSize,
+                contentDescription = "刷新",
+            ) { onRefresh() }
         }
         }
         @Composable
@@ -585,7 +641,7 @@ fun HomeScreen(
             // 分类胶囊横排 spacing 8（iOS LazyHStack）；选中项自动
             // 滚到可见（Flutter CategoryTabs ensureVisible 同意）
             val categoryListState = rememberLazyListState()
-            LaunchedEffect(selectedCategoryId, categories) {
+            LaunchedEffect(selectedCategoryId) {
                 val idx = categories.indexOfFirst {
                     it.id == selectedCategoryId
                 }
@@ -708,7 +764,10 @@ fun HomeScreen(
             Row(Modifier.fillMaxWidth().padding(
                 start = 16.dp, end = 16.dp, top = 16.dp, bottom = 16.dp,
             ), verticalAlignment = Alignment.CenterVertically) {
-                GlassIconButton(LvIcon.CHEVRON_LEFT, size = 38.dp) {
+                GlassIconButton(
+                    LvIcon.CHEVRON_LEFT, size = 38.dp,
+                    contentDescription = "返回",
+                ) {
                     searching = false
                 }
                 Spacer(Modifier.size(10.dp))
@@ -801,7 +860,7 @@ fun HomeScreen(
                     Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(searchSuggestions) { s ->
+                    lazyItemsIndexed(searchSuggestions, key = { i, s -> "$i:$s" }) { _, s ->
                         Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
                             GlassChip(s) { query = s; onSearch(s) }
                         }
@@ -1077,46 +1136,18 @@ fun HomeScreen(
                     LaunchedEffect(pager.currentPage, items.size) {
                         onFeedPageChanged(pager.currentPage)
                     }
-                    // 页高恒等于窗口高，不随父级 insets 垫/撤变化：
-                    // 边到边后主界面靠 onFeedOverlayChange 回调切
-                    // 沉浸态（LaunchedEffect 滞后一帧），进出搜索/
-                    // 榜单/空列表也会垫/撤状态栏+导航栏 inset，
-                    // pager 视口高度随之增减。旧写法页高是隐式
-                    // PageSize.Fill（= 当帧视口高），视口一变页高
-                    // 就变，而 pager 只保留像素滚动偏移、不因
-                    // resize 重新吸附，偏移不再是新页高的整数倍，
-                    // 底部就露出下一条（露高 ≈ inset 差）。改法：
-                    // 页高固定为宿主 View 的窗口高（边到边下含
-                    // 状态栏/导航栏区，视频铺到双栏下；父级还垫
-                    // 着 insets 的过渡帧里视口矮于页高，当前页
-                    // 底部被裁、下一页起点在视口外，同样不露），
-                    // 再加一道吸附校正兜住任何高度变化（旋转/
-                    // 分屏/insets 动画）后的残余偏移。
-                    val hostView = LocalView.current
-                    val windowHeightPxState = remember(hostView) {
-                        mutableIntStateOf(hostView.height)
-                    }
-                    DisposableEffect(hostView) {
-                        val listener =
-                            android.view.View.OnLayoutChangeListener {
-                                    _, _, top, _, bottom, _, _, _, _ ->
-                                val h = bottom - top
-                                if (h > 0) {
-                                    windowHeightPxState.intValue = h
-                                }
-                            }
-                        hostView.addOnLayoutChangeListener(listener)
-                        onDispose {
-                            hostView.removeOnLayoutChangeListener(listener)
-                        }
-                    }
-                    val density = LocalDensity.current
-                    // 吸附校正：视口高度变化或滚动结束时，若停在
-                    // 非整页位置（偏移分数非 0）且不在滚动中，
-                    // 立即吸附回已停稳的那一页（settledPage，
-                    // 不用 currentPage——高度变化后最近页可能
-                    // 已错位到相邻条）。正常滑动停稳时偏移分数
-                    // 本就为 0，不触发、不打架
+                    // 页高 = 视口高 + 2dp 超高，下一页起点恒在
+                    // 视口底边之外。旧写法页高取宿主 View 高度再
+                    // px→dp→px 往返：ComposeView 高度在沉浸切换/
+                    // 导航栏形态下与 pager 实际视口并不恒等，
+                    // 往返取整还可能差 1-2px，页高只要比视口矮
+                    // 一点，底部就露出下一条（2.5.2 真机照片）。
+                    // 改为只认 BoxWithConstraints 实测视口并超高
+                    // 2dp：当前页底部 2dp 被裁（信息胶囊/渐变
+                    // 同步下移 2dp，无感），取整误差与 insets
+                    // 过渡帧的视口增减都吃得掉。再加吸附校正兜住
+                    // 任何高度变化（旋转/分屏/insets 动画）后的
+                    // 残余偏移。
                     LaunchedEffect(pager) {
                         snapshotFlow {
                             Triple(
@@ -1126,7 +1157,9 @@ fun HomeScreen(
                             )
                         }.collect { (scrolling, _, _) ->
                             if (!scrolling &&
-                                pager.currentPageOffsetFraction != 0f &&
+                                kotlin.math.abs(
+                                    pager.currentPageOffsetFraction,
+                                ) > 0.001f &&
                                 pager.pageCount > 0
                             ) {
                                 pager.scrollToPage(
@@ -1138,26 +1171,10 @@ fun HomeScreen(
                         }
                     }
                     BoxWithConstraints(Modifier.fillMaxSize()) {
-                        val windowHeight =
-                            if (windowHeightPxState.intValue > 0) {
-                                with(density) {
-                                    windowHeightPxState.intValue.toDp()
-                                }
-                            } else {
-                                maxHeight
-                            }
-                        // 真全屏：一页 = 整个窗口高（不小于视口，
-                        // 防窗口高读数偏小再露条）；非全屏（页头/
-                        // 分类行在流内）一页 = 视口高，同样不露
-                        val pageHeight = if (feedOverlay) {
-                            maxOf(windowHeight, maxHeight)
-                        } else {
-                            maxHeight
-                        }
+                        val pageHeight = maxHeight + 2.dp
                         VerticalPager(
                             state = pager,
-                            modifier = Modifier.fillMaxWidth()
-                                .height(pageHeight),
+                            modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(0.dp),
                             pageSize = PageSize.Fixed(pageHeight),
                             // 下一页提前组合：影子预备播放器先
@@ -1316,8 +1333,9 @@ private fun FeedPage(
     // （重取址）时归零。探针明确不可达的变体跳过不试
     var variantIndex by remember(drama.id) { mutableIntStateOf(0) }
     LaunchedEffect(variants) { variantIndex = 0 }
-    val playableVariants = variants.filter { it.probeReachable != false }
-        .ifEmpty { variants }
+    val playableVariants = remember(variants) {
+        variants.filter { it.probeReachable != false }.ifEmpty { variants }
+    }
     val variant = playableVariants.getOrNull(variantIndex)
     var firstFrameSeen by remember(drama.id, variant?.url) {
         mutableStateOf(false)
@@ -1385,6 +1403,16 @@ private fun FeedPage(
                 override fun onRenderedFirstFrame() {
                     firstFrameSeen = true
                 }
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    // 影子池复用的播放器换 surface 后首帧回调未必
+                    // 再触发（播放页同款教训）；已在播且进度推进
+                    // 即视为有画面，撤海报覆盖层
+                    if (isPlaying && player.currentPosition > 0 &&
+                        player.videoSize.width > 0
+                    ) {
+                        firstFrameSeen = true
+                    }
+                }
             }
             player.addListener(listener)
             // 媒体源已在 acquire 时注入并 prepare（池中复用的更是
@@ -1430,6 +1458,12 @@ private fun FeedPage(
             if (!isCurrent) return@LaunchedEffect
             while (true) {
                 positionMs.longValue = player.currentPosition.coerceAtLeast(0)
+                if (!firstFrameSeen && player.isPlaying &&
+                    positionMs.longValue > 0 &&
+                    player.videoSize.width > 0
+                ) {
+                    firstFrameSeen = true
+                }
                 // 实际看了 3 秒以上记入 watched 集（1.7）
                 if (positionMs.longValue > 3_000) {
                 }
@@ -1455,12 +1489,28 @@ private fun FeedPage(
         Modifier.fillMaxWidth().height(pageHeight)
             .background(Color.Black)
     ) {
+        // 海报恒为底层（2.5.2 真机纯黑屏根源：旧版只要借到
+        // 播放器就撤掉海报只剩 PlayerView，首帧没出来/起播
+        // 失败/被仲裁暂停时 surface 是纯黑，用户只看到黑屏+
+        // 胶囊）。现在：海报打底 → 播放器 → 首帧前海报覆盖层
+        // 压在 surface 之上（SurfaceView 的黑洞在窗口之下，
+        // Compose 覆盖层画在其上），首帧到才撤覆盖层露视频。
+        // 封面本身载入失败时 CoverImage 占位底+图标，也不纯黑。
+        CoverImage(
+            drama.coverUrl, drama.title, Modifier.fillMaxSize(),
+            blur = blurCover, maxPixelSize = 720,
+        )
         if (player != null && isCurrent) {
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
                         this.player = player
                         useController = false
+                        // shutter 透明：首帧前不许 PlayerView 自带
+                        // 黑幕盖住海报（surface 黑洞由覆盖层挡）
+                        setShutterBackgroundColor(
+                            android.graphics.Color.TRANSPARENT,
+                        )
                         setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM) // feed 全屏裁切填满（iOS 同口径，无黑边）
                     }
                 },
@@ -1469,6 +1519,28 @@ private fun FeedPage(
                     userPaused = !userPaused
                 },
             )
+            if (!firstFrameSeen) {
+                // 首帧前海报覆盖层：挡住 surface 黑洞；点按同样
+                // 暂停/继续，不吞手势。起播中叠转圈明示在加载，
+                // 不是黑屏卡死
+                Box(
+                    Modifier.fillMaxSize().clickable {
+                        userPaused = !userPaused
+                    },
+                ) {
+                    CoverImage(
+                        drama.coverUrl, drama.title,
+                        Modifier.fillMaxSize(),
+                        blur = blurCover, maxPixelSize = 720,
+                    )
+                    if (!userPaused && errorText.isEmpty()) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            modifier = Modifier.align(Alignment.Center),
+                        )
+                    }
+                }
+            }
             if (userPaused) {
                 // iOS flashSymbol：40 semibold、white .95、padding 20、
                 // black .35 圆底（直径 80）
@@ -1481,45 +1553,43 @@ private fun FeedPage(
                     )
                 }
             }
-        } else {
-            CoverImage(
-                drama.coverUrl, drama.title, Modifier.fillMaxSize(),
-                blur = blurCover, maxPixelSize = 720,
-            )
-            when {
-                isCurrent && errorText.isNotEmpty() -> Column(
-                    Modifier.align(Alignment.Center).padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text(
-                        "播放失败：$errorText", color = Color.White, fontSize = 13.sp,
-                        modifier = Modifier.background(
-                            Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp)
-                        ).padding(10.dp),
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Button(
-                        modifier = Modifier.tvFocusHighlight(
-                            RoundedCornerShape(50),
-                        ),
-                        onClick = {
-                        // 重试不许复用失败的池中播放器（出错时已
-                        // evict，这里再兜一层同 key 残留）
-                        variant?.let {
-                            FeedShadowRegistry.evict(drama.id, it.url)
-                        }
-                        playError = ""
-                        variantIndex = 0
-                        retryTick++
-                        onRetry()
-                    }) { Text("重试") }
-                }
-                isCurrent && (resolving || variant == null) ->
-                    CircularProgressIndicator(
-                        color = Color.White,
-                        modifier = Modifier.align(Alignment.Center),
-                    )
+        }
+        // 错误/取流态叠在海报（及覆盖层）之上，任何分支都看得见：
+        // 旧版只在「无播放器」分支显示，借到播放器后失败即黑屏
+        when {
+            isCurrent && errorText.isNotEmpty() -> Column(
+                Modifier.align(Alignment.Center).padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    "播放失败：$errorText", color = Color.White, fontSize = 13.sp,
+                    modifier = Modifier.background(
+                        Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp)
+                    ).padding(10.dp),
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    modifier = Modifier.tvFocusHighlight(
+                        RoundedCornerShape(50),
+                    ),
+                    onClick = {
+                    // 重试不许复用失败的池中播放器（出错时已
+                    // evict，这里再兜一层同 key 残留）
+                    variant?.let {
+                        FeedShadowRegistry.evict(drama.id, it.url)
+                    }
+                    playError = ""
+                    variantIndex = 0
+                    retryTick++
+                    onRetry()
+                }) { Text("重试") }
             }
+            isCurrent && player == null &&
+                (resolving || variant == null) ->
+                CircularProgressIndicator(
+                    color = Color.White,
+                    modifier = Modifier.align(Alignment.Center),
+                )
         }
         // 底部渐变罩（iOS FeedCellView）：高 160、clear→black .65
         Box(

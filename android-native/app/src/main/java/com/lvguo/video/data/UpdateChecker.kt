@@ -7,8 +7,12 @@ import android.content.res.Configuration
 import android.os.Build
 import com.lvguo.video.BuildConfig
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 
 /**
  * 检查更新真实现（9.10/12.6，对齐 Flutter
@@ -34,7 +38,18 @@ import java.net.URL
 object UpdateChecker {
     private const val PREFS = "app_update"
     private const val KEY_IGNORED = "ignoredUpdate"
+    private const val KEY_IGNORED_DIGEST = "ignoredUpdateDigest"
     private const val KEY_ENABLED = "checkUpdates"
+    // 同 versionName 更新（tag 不变、资产换包，如 2.5.2/252→253）：
+    // 已安装资产的 sha256 指纹，安装拉起时由 UpdateDownloader 写入；
+    // 无记录时用本机已装 APK 自哈希比对（见 ownApkDigest）。
+    private const val KEY_INSTALLED_DIGEST = "installedAssetDigest"
+    private const val KEY_INSTALLED_VERSION = "installedAssetVersion"
+    private const val KEY_OWN_DIGEST = "ownApkDigest"
+    private const val KEY_OWN_STAMP = "ownApkStamp"
+    // 全线路校验都不过的资产 digest：自动检查不再反复
+    // 自动下载同一坏包（手动检查仍可重试）。
+    private const val KEY_REJECTED_DIGEST = "rejectedAssetDigest"
     private const val LATEST_URL =
         "https://api.github.com/repos/chengbut/lvguo-video" +
             "/releases/latest"
@@ -107,6 +122,41 @@ object UpdateChecker {
         prefs(context).edit().putString(KEY_IGNORED, version).apply()
     }
 
+    /**
+     * 忽略一个具体更新：带资产时按 sha256 记（同 versionName
+     * 换包后 digest 变了还会再提醒，不会被旧忽略误杀）；
+     * 无资产时退回按版本号记。
+     */
+    fun ignoreUpdate(context: Context, update: Update) {
+        val digest = update.asset?.sha256
+        if (digest != null) {
+            prefs(context).edit()
+                .putString(KEY_IGNORED_DIGEST, digest).apply()
+        } else {
+            ignoreVersion(context, update.version)
+        }
+    }
+
+    /**
+     * 记录「这个资产已拉起安装」（UpdateDownloader.installApk
+     * 校验通过并拉起系统安装器后调用）。装完后同 versionName
+     * 检查比对到同一 digest 即不再提醒，防同版本 nag 循环。
+     * 只下载未安装不记——否则用户取消安装后就再也收不到提醒。
+     */
+    fun recordRejectedAsset(context: Context, update: Update) {
+        val digest = update.asset?.sha256 ?: return
+        prefs(context).edit()
+            .putString(KEY_REJECTED_DIGEST, digest).apply()
+    }
+
+    fun recordInstalledAsset(context: Context, update: Update) {
+        val digest = update.asset?.sha256 ?: return
+        prefs(context).edit()
+            .putString(KEY_INSTALLED_DIGEST, digest)
+            .putString(KEY_INSTALLED_VERSION, update.version)
+            .apply()
+    }
+
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(
             PREFS, Context.MODE_PRIVATE,
@@ -146,16 +196,36 @@ object UpdateChecker {
         if (parseVersion(version) == null) {
             return Result.Failed("更新服务器没有返回有效的版本号")
         }
-        if (compareVersions(version, current) <= 0) {
-            return Result.UpToDate
-        }
+        val cmp = compareVersions(version, current)
+        if (cmp < 0) return Result.UpToDate
         val url = json.optString("html_url").trim()
         if (!url.startsWith(RELEASE_PREFIX)) {
             return Result.Failed(
                 "更新服务器返回的发布页不属于本项目，已忽略",
             )
         }
-        if (!manual && version == ignoredVersion(context)) {
+        val asset = pickAsset(context, parseAssets(json), version)
+        if (!manual && asset?.sha256 != null &&
+            prefs(context).getString(KEY_REJECTED_DIGEST, null) ==
+            asset.sha256
+        ) {
+            return Result.UpToDate
+        }
+        if (cmp == 0) {
+            // 同 versionName：tag 不变但资产可能已换包
+            // （versionCode 递增，如 2.5.2 的 252→253）。
+            // 按资产 sha256 指纹与已装包比对判定，见
+            // sameVersionUpdateAvailable；判定不了时
+            // 自动检查不打扰、手动检查给一次重装机会。
+            if (!sameVersionUpdateAvailable(
+                    context, version, asset, manual,
+                )
+            ) {
+                return Result.UpToDate
+            }
+        } else if (!manual && version == ignoredVersion(context)) {
+            // 按版本号的忽略只管更高版本；同 versionName
+            // 换包走 digest 忽略，旧忽略记录不误杀。
             return Result.UpToDate
         }
         val notes = json.optString("body").trim()
@@ -165,11 +235,106 @@ object UpdateChecker {
                 version = version,
                 url = url,
                 notes = notes,
-                asset = pickAsset(
-                    context, parseAssets(json), version,
-                ),
+                asset = asset,
             ),
         )
+    }
+
+
+    /**
+     * 同 versionName 是否有换包更新。判定链（fail-closed）：
+     * - 无匹配资产或资产无 sha256 → 无法校验，不报更新；
+     * - 用户忽略过这个 digest → 自动检查不报（手动仍报）；
+     * - 已装指纹 == 资产 digest → 就是这一包，不报；
+     * - 已装指纹 != 资产 digest → 换包了，报更新（自动/手动都报）；
+     * - 指纹取不到（自哈希失败等）→ 自动不报防 nag 循环，
+     *   手动报一次给重装机会（装完 recordInstalledAsset 落指纹）。
+     */
+    private fun sameVersionUpdateAvailable(
+        context: Context,
+        version: String,
+        asset: Asset?,
+        manual: Boolean,
+    ): Boolean {
+        val digest = asset?.sha256 ?: return false
+        if (!manual &&
+            prefs(context).getString(KEY_IGNORED_DIGEST, null) ==
+            digest
+        ) {
+            return false
+        }
+        // 任一指纹与资产一致即已是这一包（记录指纹可能
+        // 落后于手动安装，自哈希可纠正）；两个都取不到
+        // 才走手动兜底。
+        val recorded = recordedFingerprint(context, version)
+        if (recorded == digest) return false
+        val own = ownApkDigest(context)
+        if (own == digest) return false
+        if (recorded == null && own == null) return manual
+        return true
+    }
+
+    private fun recordedFingerprint(
+        context: Context,
+        version: String,
+    ): String? {
+        val store = prefs(context)
+        val recorded = store.getString(KEY_INSTALLED_DIGEST, null)
+            ?: return null
+        return recorded.takeIf {
+            store.getString(KEY_INSTALLED_VERSION, null) == version
+        }
+    }
+
+    /**
+     * 已装包指纹：优先安装时记录的资产 digest（版本须与
+     * 当前 tag 一致）；无记录（手动装的/老版本升上来的）
+     * 则哈希本机已装 APK 本体——侧载 universal 包的
+     * base.apk 与发布资产逐字节相同，哈希可直接比。
+     * 结果按 versionCode+lastUpdateTime+大小缓存，只算一次。
+     * split 安装（sourceDir 只是 base 分片）时自哈希无意义，
+     * 返回 null 走手动兜底。
+     */
+    private fun ownApkDigest(context: Context): String? {
+        val store = prefs(context)
+        val app = context.applicationContext
+        val info = runCatching {
+            app.packageManager.getPackageInfo(app.packageName, 0)
+        }.getOrNull() ?: return null
+        val appInfo = info.applicationInfo ?: return null
+        if (!appInfo.splitSourceDirs.isNullOrEmpty()) return null
+        val apk = File(appInfo.sourceDir ?: return null)
+        if (!apk.isFile) return null
+        val code = if (Build.VERSION.SDK_INT >= 28) {
+            info.longVersionCode
+        } else {
+            @Suppress("DEPRECATION") info.versionCode.toLong()
+        }
+        val stamp = "$code:${info.lastUpdateTime}:${apk.length()}"
+        if (store.getString(KEY_OWN_STAMP, null) == stamp) {
+            store.getString(KEY_OWN_DIGEST, null)?.let { return it }
+        }
+        val digest = runCatching { sha256Hex(apk) }.getOrNull()
+            ?: return null
+        store.edit()
+            .putString(KEY_OWN_DIGEST, digest)
+            .putString(KEY_OWN_STAMP, stamp)
+            .apply()
+        return digest
+    }
+
+    private fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered(256 * 1024).use { input ->
+            val buffer = ByteArray(256 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest()
+            .joinToString("") { "%02x".format(it) }
     }
 
     private const val MAX_NOTES_CHARS = 4000
@@ -346,17 +511,49 @@ object UpdateChecker {
      * size+sha256+包信息校验。
      */
     private fun fetchLatest(): String {
+        // 直连与镜像并行竞速、首个有效响应胜出：此前串行
+        // 逐条试，直连超时 8s + 镜像各 15s，最坏近一分钟
+        // 才报错/出结果。内容校验（tag/白名单）在各路内
+        // 与 check() 里照旧，竞速不放松校验。
         val urls = listOf(LATEST_URL) +
             MIRROR_PREFIXES.map { it + LATEST_URL }
-        var lastError: Exception? = null
-        for ((index, url) in urls.withIndex()) {
-            try {
-                return fetchLatestFrom(url, direct = index == 0)
-            } catch (e: Exception) {
-                lastError = e
+        val executor = Executors.newFixedThreadPool(urls.size)
+        try {
+            val futures = urls.mapIndexed { index, url ->
+                executor.submit(
+                    Callable {
+                        fetchLatestFrom(url, direct = index == 0)
+                    },
+                )
             }
+            val deadline = System.currentTimeMillis() + 20_000
+            var lastError: Exception? = null
+            val pending = futures.toMutableList()
+            while (pending.isNotEmpty() &&
+                System.currentTimeMillis() < deadline
+            ) {
+                val iterator = pending.iterator()
+                var progressed = false
+                while (iterator.hasNext()) {
+                    val future = iterator.next()
+                    if (!future.isDone) continue
+                    progressed = true
+                    iterator.remove()
+                    try {
+                        return future.get()
+                    } catch (e: Exception) {
+                        lastError =
+                            e.cause as? Exception ?: e
+                    }
+                }
+                if (pending.isNotEmpty() && !progressed) {
+                    Thread.sleep(50)
+                }
+            }
+            throw lastError ?: Exception("网络错误")
+        } finally {
+            executor.shutdownNow()
         }
-        throw lastError ?: Exception("网络错误")
     }
 
     private fun fetchLatestFrom(
@@ -396,10 +593,11 @@ object UpdateChecker {
     fun parseVersion(raw: String): List<Int>? {
         val match = Regex("""^(\d+)\.(\d+)\.(\d+)(?:\+(\d+))?$""")
             .matchEntire(raw.trim()) ?: return null
+        // toIntOrNull：镜像返回超大数字段时判无效，不抛异常崩检查
         return listOf(
-            match.groupValues[1].toInt(),
-            match.groupValues[2].toInt(),
-            match.groupValues[3].toInt(),
+            match.groupValues[1].toIntOrNull() ?: return null,
+            match.groupValues[2].toIntOrNull() ?: return null,
+            match.groupValues[3].toIntOrNull() ?: return null,
             match.groupValues[4].toIntOrNull() ?: 0,
         )
     }
@@ -408,7 +606,7 @@ object UpdateChecker {
         val left = parseVersion(a) ?: return -1
         val right = parseVersion(b) ?: return 1
         for (i in left.indices) {
-            if (left[i] != right[i]) return left[i] - right[i]
+            if (left[i] != right[i]) return left[i].compareTo(right[i])
         }
         return 0
     }

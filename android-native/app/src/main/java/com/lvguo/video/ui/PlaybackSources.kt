@@ -53,7 +53,7 @@ fun mediaSourceFor(
     coverUrl: String = "",
     sourceId: String? = null,
 ): MediaSource {
-    val headers = variant.headers.filterKeys { it.isNotBlank() }
+    val headers = sanitizeHeaders(variant.headers)
     val userAgent = headers.entries.firstOrNull {
         it.key.equals("User-Agent", ignoreCase = true)
     }?.value
@@ -100,8 +100,19 @@ fun mediaSourceFor(
                 .build()
         )
 
-    val keyBytes = CencMp4.hexToBytes(variant.decryptionKeyHex)
-        ?.takeIf { it.size == 16 }
+    // 模块 4.0.0 契约：cencKey/decryptionKey 在 Models 层
+    // 已归一为 32 位 hex；这里再兼容 0x 前缀/UUID 连字符/
+    // base64（本地/下载等非模块路径可能带），非空但解不出
+    // 16 字节必须落日记——旧逻辑静默当无密钥，加密流直通
+    // 黑屏且日记无任何线索
+    val keyBytes = keyBytesFor(variant.decryptionKeyHex)
+    if (variant.decryptionKeyHex.isNotBlank() && keyBytes == null) {
+        DiaryStore.add(
+            "CENC密钥格式非法（长度 ${variant.decryptionKeyHex.trim().length}），" +
+                "按无密钥播放，主机 ${hostOf(variant.url)}",
+        )
+    }
+    logMediaSourceCreated(variant, keyBytes != null)
     var drmSessionManagerProvider: DrmSessionManagerProvider? = null
     if (keyBytes != null) {
         if (isHlsOrDash(variant)) {
@@ -140,6 +151,9 @@ fun mediaSourceFor(
             )
             dataSourceFactory = CencDecryptDataSourceFactory(
                 dataSourceFactory, keyBytes,
+                cacheDiscriminator = headerDiscriminator(
+                    headers, sourceId, effective.mode,
+                ),
             )
         }
     }
@@ -147,6 +161,92 @@ fun mediaSourceFor(
         .setDataSourceFactory(dataSourceFactory)
     drmSessionManagerProvider?.let { factory.setDrmSessionManagerProvider(it) }
     return factory.createMediaSource(builder.build())
+}
+
+/**
+ * 请求头净化（模块 4.0.0 契约：credentials 展开的
+ * Cookie/Origin/Referer/User-Agent + headers 字典）：
+ * 丢空白键值与连接层自管头（Host/Content-Length/Range/
+ * Accept-Encoding/Connection/Transfer-Encoding——模块
+ * 若带 Range 会与 DataSpec 定位读打架、解密层错位）；
+ * 大小写重复键后者胜（Cookie/cookie 双份只发一份）。
+ */
+private fun sanitizeHeaders(
+    raw: Map<String, String>,
+): Map<String, String> {
+    val banned = setOf(
+        "host", "content-length", "range", "accept-encoding",
+        "connection", "transfer-encoding",
+    )
+    val result = LinkedHashMap<String, String>()
+    for ((name, value) in raw) {
+        val key = name.trim()
+        if (key.isEmpty() || value.isBlank()) continue
+        if (key.lowercase() in banned) continue
+        result.keys.firstOrNull { it.equals(key, ignoreCase = true) }
+            ?.let { result.remove(it) }
+        result[key] = value
+    }
+    return result
+}
+
+/** 请求头/站源/代理模式哈希作 CENC 缓存区分符（只进内存
+ * 缓存键，绝不落日志；原文含 Cookie 等凭证）。 */
+private fun headerDiscriminator(
+    headers: Map<String, String>,
+    sourceId: String?,
+    proxyMode: String,
+): String {
+    val material = buildString {
+        append(sourceId ?: "").append('|').append(proxyMode)
+        for ((k, v) in headers.entries.sortedBy { it.key.lowercase() }) {
+            append('|').append(k.lowercase()).append('=').append(v)
+        }
+    }
+    return java.security.MessageDigest.getInstance("SHA-256")
+        .digest(material.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+}
+
+/** 密钥/KID 字节解析：hex（可带 0x/连字符/空格）或
+ * base64，严格 16 字节才认，其余 null。 */
+private fun keyBytesFor(raw: String): ByteArray? {
+    val text = raw.trim()
+    if (text.isEmpty()) return null
+    val hex = text.removePrefix("0x").removePrefix("0X")
+        .replace("-", "").replace(" ", "")
+    CencMp4.hexToBytes(hex)?.takeIf { it.size == 16 }?.let { return it }
+    return runCatching {
+        Base64.decode(text, Base64.DEFAULT)
+    }.getOrNull()?.takeIf { it.size == 16 }
+}
+
+// 媒体源创建日记节流：同主机+容器+密钥有无 30 秒内只记
+// 一行（feed 滑动/影子预开高频创建不刷爆日记 500 条上限）
+private val mediaSourceLogAt = HashMap<String, Long>()
+
+/**
+ * 媒体源创建落日记（无 URL/密钥/请求头值）：feed 黑屏
+ * 排查时确认变体真走到建源这一步、容器结论与密钥有无；
+ * 无此行 = 卡在取址/门控，有此行无首帧 = 拉流/解码层。
+ */
+private fun logMediaSourceCreated(variant: UiVariant, hasKey: Boolean) {
+    val host = hostOf(variant.url)
+    val container = containerOf(variant)
+    val logKey = "$host|$container|$hasKey"
+    val now = System.currentTimeMillis()
+    synchronized(mediaSourceLogAt) {
+        if (now - (mediaSourceLogAt[logKey] ?: 0L) < 30_000) return
+        if (mediaSourceLogAt.size > 128) mediaSourceLogAt.clear()
+        mediaSourceLogAt[logKey] = now
+    }
+    DiaryStore.add(
+        "媒体源创建：容器=$container 主机 $host " +
+            (if (hasKey) "带密钥" else "无密钥") +
+            (variant.decryptionScheme.takeIf { it.isNotBlank() }
+                ?.let { " scheme=$it" } ?: "") +
+            " 探针可达=${variant.probeReachable} 画质=${variant.quality}",
+    )
 }
 
 /**
@@ -197,8 +297,7 @@ private fun hostOf(url: String): String =
 
 /** 密钥 -> ClearKey JWK license 字节（LocalMediaDrmCallback 用）。 */
 private fun clearKeyLicense(keyBytes: ByteArray, kidHex: String): ByteArray {
-    val kidBytes = CencMp4.hexToBytes(kidHex)
-        ?.takeIf { it.size == 16 } ?: ByteArray(16)
+    val kidBytes = keyBytesFor(kidHex) ?: ByteArray(16)
     fun b64Url(bytes: ByteArray): String = Base64.encodeToString(
         bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
     )
@@ -226,8 +325,11 @@ private class ProxyHttpDataSource(
     private var uri: android.net.Uri? = null
     private var bytesRemaining: Long = 0L
     private var responseHeaders: Map<String, List<String>> = emptyMap()
+    private var opened = false
 
     override fun open(dataSpec: DataSpec): Long {
+        // 未 close 重开：先关旧连接免泄漏
+        close()
         transferInitializing(dataSpec)
         var currentUrl = dataSpec.uri.toString()
         val originalHost = runCatching { URL(currentUrl).host }.getOrNull()
@@ -251,7 +353,13 @@ private class ProxyHttpDataSource(
                 }
             }
             dataSpec.httpRequestHeaders.forEach { (k, v) ->
-                conn.setRequestProperty(k, v)
+                // 同默认头口径：跨主机不带 Cookie/Authorization
+                if (sameHost ||
+                    (!k.equals("Cookie", true) &&
+                        !k.equals("Authorization", true))
+                ) {
+                    conn.setRequestProperty(k, v)
+                }
             }
             if (!userAgent.isNullOrBlank()) {
                 conn.setRequestProperty("User-Agent", userAgent)
@@ -279,6 +387,8 @@ private class ProxyHttpDataSource(
                 continue
             }
             if (code !in 200..299) {
+                conn.disconnect()
+                connection = null
                 throw IOException("HTTP $code")
             }
             uri = android.net.Uri.parse(currentUrl)
@@ -291,18 +401,23 @@ private class ProxyHttpDataSource(
             if (code == 200 && dataSpec.position > 0) {
                 // 服务器忽略 Range：跳过 position 字节对齐语义
                 skipFully(stream, dataSpec.position)
-                if (available > 0) available -= dataSpec.position
+                if (available >= 0) {
+                    available = maxOf(0L, available - dataSpec.position)
+                }
             }
+            // available=0 是真 EOF（Content-Length: 0 或跳过
+            // 后恰好到尾），不能当未知长度多报
             bytesRemaining = when {
                 dataSpec.length != C.LENGTH_UNSET.toLong() ->
-                    if (available > 0) {
+                    if (available >= 0) {
                         minOf(dataSpec.length, available)
                     } else {
                         dataSpec.length
                     }
-                available > 0 -> available
+                available >= 0 -> available
                 else -> C.LENGTH_UNSET.toLong()
             }
+            opened = true
             transferStarted(dataSpec)
             return bytesRemaining
         }
@@ -321,6 +436,7 @@ private class ProxyHttpDataSource(
                 buffer, 0, minOf(buffer.size.toLong(), remaining).toInt(),
             )
             if (read < 0) throw IOException("Range 跳过时 EOF")
+            if (read == 0) throw IOException("Range 跳过时上游返回 0 字节")
             remaining -= read
         }
     }
@@ -339,6 +455,11 @@ private class ProxyHttpDataSource(
             minOf(length.toLong(), bytesRemaining).toInt()
         }
         val read = stream.read(buffer, offset, toRead)
+        if (read == 0) {
+            // length>0 返回 0 违反 DataSource 契约，Extractor
+            // 会忙等；转 IOException 进恢复链
+            throw IOException("代理数据源上游返回 0 字节")
+        }
         if (read > 0) {
             if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
                 bytesRemaining -= read
@@ -359,7 +480,9 @@ private class ProxyHttpDataSource(
         connection?.disconnect()
         connection = null
         uri = null
-        transferEnded()
+        // open 失败/未 open/重复 close 不许重复 transferEnded
+        if (opened) transferEnded()
+        opened = false
     }
 
     private companion object {
