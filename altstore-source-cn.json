@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "76",
+          "date": "2026-12-11",
+          "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v2.5.1/lvguo-2.5.1-ios-unsigned.ipa",
+          "localizedDescription": "2.5.1",
+          "size": 15157920,
+          "version": "2.5.1"
+        },
+        {
           "buildVersion": "75",
           "date": "2026-12-11",
           "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v2.5.0/lvguo-2.5.0-ios-unsigned.ipa",
