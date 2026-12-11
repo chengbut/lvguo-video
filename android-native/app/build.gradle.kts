@@ -12,8 +12,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 249
-        versionName = "2.4.9"
+        versionCode = 250
+        versionName = "2.5.0"
     }
     flavorDimensions += "formFactor"
     productFlavors {
