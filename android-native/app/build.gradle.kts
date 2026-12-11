@@ -17,14 +17,20 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 255
+        versionCode = 256
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"
     productFlavors {
-        create("phone") { dimension = "formFactor" }
+        create("phone") {
+            dimension = "formFactor"
+            // 256 瘦身：手机只留 arm64（libmpv 双 ABI 占包
+            // 一半，255 包 60MB）；TV 多 32 位保留双 ABI
+            ndk { abiFilters += listOf("arm64-v8a") }
+        }
         create("tv") {
             dimension = "formFactor"
+            ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }
     // 固定签名：CI 每轮随机 debug 签名会导致覆盖安装失败，keystore 以 base64 文本随仓保存、构建时解码
@@ -49,9 +55,6 @@ android {
     // （lvguo-<版本>-android-phone-arm64-v8a.apk 等），
     // UpdateChecker.pickAsset 已按 SUPPORTED_ABIS 优先选匹配包、
     // 无匹配退 universal；旧名 universal 包照常命中，老版本不受影响。
-    defaultConfig {
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
-    }
     packaging {
         resources {
             excludes += setOf(

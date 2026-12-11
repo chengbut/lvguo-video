@@ -28,6 +28,8 @@ fun MpvSurface(
                 holder.addCallback(object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         engine.attachSurface(holder.surface)
+                        val f = holder.surfaceFrame
+                        engine.setSurfaceSize(f.width(), f.height())
                     }
 
                     override fun surfaceChanged(
@@ -36,9 +38,10 @@ fun MpvSurface(
                         width: Int,
                         height: Int,
                     ) {
-                        // 尺寸变化（横竖屏/PiP）mpv vo 自己跟
-                        // surface 走，这里只需确保仍挂着
+                        // 尺寸变化（横竖屏/PiP）必须告知 mpv，
+                        // 否则 vo 按旧尺寸渲染比例全错
                         engine.attachSurface(holder.surface)
+                        engine.setSurfaceSize(width, height)
                     }
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {

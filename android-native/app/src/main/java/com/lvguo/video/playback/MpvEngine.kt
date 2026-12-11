@@ -26,7 +26,7 @@ import java.util.Locale
  */
 class MpvEngine private constructor(
     private val mpv: MPVLib,
-    private val listener: Listener,
+    @Volatile private var listener: Listener,
 ) {
     interface Listener {
         fun onFirstFrame() {}
@@ -86,7 +86,10 @@ class MpvEngine private constructor(
                         DiaryStore.add(
                             "mpv首帧：主机 ${hostOf(currentLoad?.url)} " +
                                 "载入后 ${SystemClock.elapsedRealtime() - loadStartedAt}ms " +
-                                "hwdec=${HWDEC_CHAIN[hwdecIndex]}",
+                                "hwdec请求=${HWDEC_CHAIN[hwdecIndex]} " +
+                                "hwdec实际=${propString(\"hwdec-current\")} " +
+                                "vo=${propString(\"current-vo\")} " +
+                                "丢帧=${propString(\"frame-drop-count\")}",
                         )
                         post { listener.onFirstFrame() }
                     }
@@ -168,18 +171,43 @@ class MpvEngine private constructor(
         // logObserver 里只收 error/fatal 进日记。
         // 选项必须在 init 前定（vo/gpu-context/hwdec/ao 是
         // 初始化期选项，init 后改不生效或需重建 vo）
+        // 256 流畅/起播（学习 iOS/Flutter 策略）：255 用
+        // vo=gpu+hwdec=mediacodec——mediacodec 直出只配
+        // mediacodec_embed vo，配 gpu 极可能回落软解/拷贝
+        // 异常，HEVC 不流畅。Flutter 默认 optimized 在
+        // Android 即 auto-safe（mediacodec-copy）+gpu，
+        // 且下发 hwdec-codecs=all、skiploopfilter=nonkey、
+        // vd-lavc-fast、threads=4、video-sync=audio、
+        // framedrop=vo、readahead=20、cache-secs=60、
+        // bufferSize=64MB——256 原样对齐，再加 fast 档
+        // 缩放（bilinear/无抖动/无去带）减 GPU 负担。
         setOption("vo", "gpu")
         setOption("gpu-context", "android")
+        setOption("profile", "fast")
         setOption("hwdec", HWDEC_CHAIN[0])
+        setOption("hwdec-codecs", "all")
+        setOption("vd-lavc-skiploopfilter", "nonkey")
+        setOption("vd-lavc-fast", "yes")
+        setOption("vd-lavc-threads", "4")
+        setOption("video-sync", "audio")
+        setOption("framedrop", "vo")
+        setOption("interpolation", "no")
         setOption("ao", "audiotrack")
+        setOption("audio-buffer", "0.5")
         // 不走 curl 流：其 TLS CA 包在 Android 上不可靠，
         // FFmpeg lavf 的 http/https 已够用
         setOption("curl-enabled", "no")
         setOption("cache", "yes")
+        setOption("cache-secs", "60")
         setOption("demuxer-max-bytes", "64MiB")
-        setOption("demuxer-max-back-bytes", "32MiB")
+        setOption("demuxer-max-back-bytes", "16MiB")
         setOption("demuxer-readahead-secs", "20")
+        // 起播不等缓存攒够：首帧尽快，卡顿时只等 1 秒
         setOption("cache-pause-initial", "no")
+        setOption("cache-pause-wait", "1")
+        setOption("stream-buffer-size", "1MiB")
+        setOption("network-timeout", "20")
+        setOption("hr-seek", "no")
         // 不让 mpv 自己抢音频焦点策略/音量键，UI 层管
         setOption("keep-open", "no")
         setOption("idle", "yes")
@@ -210,6 +238,9 @@ class MpvEngine private constructor(
         if (released) return
         main.post { if (!released) block() }
     }
+
+    private fun propString(name: String): String =
+        runCatching { mpv.getPropertyString(name) }.getOrNull() ?: "?"
 
     private fun reportVideoSize() {
         val w = runCatching { mpv.getPropertyInt("video-params/w") }
@@ -304,6 +335,9 @@ class MpvEngine private constructor(
         setOption(
             "demuxer-lavf-o",
             "seg_max_retry=3,strict=experimental," +
+                "buffer_size=1048576,reconnect=1," +
+                "reconnect_streamed=1,reconnect_delay_max=5," +
+                "probesize=2097152,analyzeduration=1000000," +
                 "allowed_extensions=ALL," +
                 "protocol_whitelist=[http,https,tcp,tls,crypto,data,file]," +
                 "decryption_key=${request.keyHex}",
@@ -362,6 +396,16 @@ class MpvEngine private constructor(
         pendingLoad?.let { pending ->
             pendingLoad = null
             executeLoad(pending)
+        }
+    }
+
+    /** surface 尺寸必须告知 mpv（256 布局修复）：不设
+     * android-surface-size，vo 按默认/旧尺寸渲染，比例、
+     * 黑边、横竖屏、PiP 全错且缩放浪费。 */
+    fun setSurfaceSize(width: Int, height: Int) {
+        if (released || width <= 0 || height <= 0) return
+        runCatching {
+            mpv.setPropertyString("android-surface-size", "${width}x$height")
         }
     }
 
@@ -451,6 +495,13 @@ class MpvEngine private constructor(
     private fun applyAspectMode() {
         if (released) return
         runCatching {
+            // 固定比例档走 video-aspect-override（-1=不覆盖）
+            val override = when (aspectMode) {
+                "4:3" -> 4.0 / 3.0
+                "16:9" -> 16.0 / 9.0
+                else -> -1.0
+            }
+            mpv.setPropertyDouble("video-aspect-override", override)
             when (aspectMode) {
                 "fill" -> {
                     mpv.setPropertyBoolean("keepaspect", true)
@@ -484,30 +535,65 @@ class MpvEngine private constructor(
         }
     }
 
+    /**
+     * 释放回单例池（256 起播优化）：libmpv 创建+init 是
+     * 起播大头，feed 每滑一页/进详情都重建太慢。停播摘
+     * surface 后停放复用，下次 create 换 listener 直接
+     * load；池满（已有停放）才真销毁。
+     */
     fun release() {
         if (released) return
-        released = true
         pendingLoad = null
         currentLoad = null
-        runCatching { mpv.removeObserver(observer) }
-        runCatching { mpv.removeLogObserver(logObserver) }
+        surfaceAttached = false
         runCatching { mpv.command(arrayOf("stop")) }
         runCatching { mpv.detachSurface() }
+        synchronized(poolLock) {
+            if (parked == null) {
+                parked = this
+                return
+            }
+        }
+        released = true
+        runCatching { mpv.removeObserver(observer) }
+        runCatching { mpv.removeLogObserver(logObserver) }
         runCatching { mpv.destroy() }
     }
 
     companion object {
-        private val HWDEC_CHAIN = listOf("mediacodec", "mediacodec-copy", "no")
-        private val OPTIONAL_OPTIONS = setOf("curl-enabled", "cache-pause-initial")
+        private val HWDEC_CHAIN = listOf("mediacodec,mediacodec-copy", "no")
+        private val OPTIONAL_OPTIONS = setOf("curl-enabled", "cache-pause-initial", "profile", "stream-buffer-size", "hr-seek")
         private const val MAX_LOG_DIARY = 6
         private const val SURFACE_WAIT_MS = 3_000L
         private const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
 
+        private val poolLock = Any()
+        @Volatile private var parked: MpvEngine? = null
+
+        /** 应用启动后后台预热一个引擎进池，首播免 init 等待。 */
+        fun prewarm(context: Context) {
+            Thread {
+                synchronized(poolLock) { if (parked != null) return@Thread }
+                create(context, object : Listener {})?.release()
+            }.apply { isDaemon = true; name = "mpv-prewarm" }.start()
+        }
+
         /** 创建失败（.so 缺失/ABI 不符）返回 null，UI 走恢复链。 */
-        fun create(context: Context, listener: Listener): MpvEngine? =
-            runCatching {
+        fun create(context: Context, listener: Listener): MpvEngine? {
+            synchronized(poolLock) {
+                parked?.let { engine ->
+                    parked = null
+                    engine.listener = listener
+                    engine.hwdecIndex = 0
+                    engine.firstFrameSeen = false
+                    engine.currentLoad = null
+                    engine.pendingLoad = null
+                    return engine
+                }
+            }
+            return runCatching {
                 MPVLib.create(context.applicationContext)?.let {
                     MpvEngine(it, listener)
                 }
@@ -517,6 +603,7 @@ class MpvEngine private constructor(
                         sanitizeLog(it.message ?: ""),
                 )
             }.getOrNull()
+        }
 
         private fun hostOf(url: String?): String =
             url?.let { runCatching { URI(it).host }.getOrNull() }

@@ -1625,6 +1625,8 @@ fun PlayerScreen(
                     aspectMode = when (aspectIndex) {
                         1 -> "stretch"
                         2 -> "fill"
+                        6 -> "4:3"
+                        7 -> "16:9"
                         else -> "fit"
                     },
                     modifier = Modifier.fillMaxSize(),
@@ -1796,6 +1798,8 @@ fun PlayerScreen(
                     aspectMode = when (aspectIndex) {
                         1 -> "stretch"
                         2 -> "fill"
+                        6 -> "4:3"
+                        7 -> "16:9"
                         else -> "fit"
                     },
                     modifier = Modifier.fillMaxSize(),

@@ -199,6 +199,8 @@ class MainActivity : ComponentActivity() {
             window.isNavigationBarContrastEnforced = false
         }
         appState.load()
+        // libmpv 后台预热进池（256）：首播免引擎 init 等待
+        com.lvguo.video.playback.MpvEngine.prewarm(this)
         handleDeepLink(intent)
         // 下载/媒体通知权限（API 33+）：不授则通知不展示，服务照常
         if (android.os.Build.VERSION.SDK_INT >= 33 &&
@@ -1406,7 +1408,7 @@ fun LvguoApp(
           // 减动效时时长归零）。选中指示胶囊在 GlassBottomBar 内
           // 滑动（350ms easeOutBack），此处只报选中下标。
           AnimatedVisibility(
-              visible = !isTv && playRequest == null && login == null,
+              visible = !isTv && playRequest == null && login == null && noSubPage, // 256: 进详情等子页藏底栏，免盖详情底部播放胶囊（iOS push 藏 tab bar）
               modifier = Modifier.align(Alignment.BottomCenter),
               enter = slideInVertically(
                   tween(lvMotionDuration(LvMotion.INDICATOR),
