@@ -44,13 +44,8 @@ android {
     // （lvguo-<版本>-android-phone-arm64-v8a.apk 等），
     // UpdateChecker.pickAsset 已按 SUPPORTED_ABIS 优先选匹配包、
     // 无匹配退 universal；旧名 universal 包照常命中，老版本不受影响。
-    splits {
-        abi {
-            isEnable = true
-            reset()
-            include("arm64-v8a", "armeabi-v7a")
-            isUniversalApk = true
-        }
+    defaultConfig {
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
     packaging {
         resources {
