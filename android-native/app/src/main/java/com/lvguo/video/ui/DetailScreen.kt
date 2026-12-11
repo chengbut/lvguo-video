@@ -127,7 +127,6 @@ fun DetailScreen(
     }
     var expanded by remember { mutableStateOf(false) }
     var descending by remember { mutableStateOf(false) }
-    var rangeIndex by remember { mutableStateOf(0) }
     var downloadMode by remember { mutableStateOf(false) }
     var queuedIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var localNotice by remember { mutableStateOf<String?>(null) }
@@ -256,20 +255,13 @@ fun DetailScreen(
         // 可用宽算（TV 最小宽 108）。选集按行进 LazyColumn，
         // 百集剧不再一帧全量组合所有玻璃格（旧 FlowRow 在单个
         // item 内，滚动到选集区即全量 measure/draw）
-        // iOS 截图：手机 4 列；按设备宽自适应（窄屏 3、平板 6、宽屏/TV 8）
-        val episodeColumns = when {
-            isTv -> if (maxWidth >= 1000.dp) 8 else 6
-            maxWidth >= 840.dp -> 8
-            maxWidth >= 600.dp -> 6
-            maxWidth >= 340.dp -> 4
-            else -> 3
-        }
-        // 选集分段（iOS 1-30 / 31-60 …）：每段 30 集
-        val ranges = remember(visible) { visible.chunked(30) }
-        val safeRange = rangeIndex.coerceIn(0, maxOf(0, ranges.lastIndex))
-        val rangedVisible = ranges.getOrElse(safeRange) { emptyList() }
-        val episodeRows = remember(rangedVisible, episodeColumns) {
-            rangedVisible.chunked(episodeColumns)
+        val minCell = if (isTv) 108.dp else 76.dp
+        val episodeColumns = maxOf(
+            1,
+            ((maxWidth - 32.dp + 10.dp) / (minCell + 10.dp)).toInt(),
+        )
+        val episodeRows = remember(visible, episodeColumns) {
+            visible.chunked(episodeColumns)
         }
         // 响应式（256）：宽屏/横屏/平板内容限宽居中，不按
         // 固定数值拉满；窄屏占满。边距随宽度分档。
@@ -316,13 +308,7 @@ fun DetailScreen(
                         LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp,
                             tint = MaterialTheme.colorScheme.onSurface)
                     }
-                    Text(
-                        drama.title.ifBlank { "短剧" },
-                        fontSize = 19.sp, fontWeight = FontWeight.Bold,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-                    )
+                    Spacer(Modifier.weight(1f))
                     Box(
                         Modifier.size(44.dp)
                             .tvFocusHighlight(RoundedCornerShape(50))
@@ -341,14 +327,14 @@ fun DetailScreen(
                 // 头部卡
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 16.dp)
-                        .glassSurface(RoundedCornerShape(24.dp), elevation = 4.dp)
-                        .padding(16.dp),
+                        .glassSurface(RoundedCornerShape(20.dp), elevation = 4.dp)
+                        .background(primary.copy(alpha = 0.08f), RoundedCornerShape(20.dp))
+                        .padding(14.dp),
                 ) {
-                    val posterW = (maxWidth * 0.27f).coerceIn(92.dp, 132.dp)
                     CoverImage(
                         drama.coverUrl, drama.title,
-                        Modifier.size(width = posterW, height = posterW * 1.42f)
-                            .clip(RoundedCornerShape(16.dp)),
+                        Modifier.size(width = 100.dp, height = 150.dp)
+                            .clip(RoundedCornerShape(14.dp)),
                         blur = blurCover,
                         maxPixelSize = 384,
                     )
@@ -357,7 +343,7 @@ fun DetailScreen(
                         Row(verticalAlignment = Alignment.Top) {
                             Text(
                                 drama.title.ifBlank { "短剧" },
-                                fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                                fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.weight(1f),
                             )
                             Spacer(Modifier.width(8.dp))
@@ -392,7 +378,7 @@ fun DetailScreen(
                             drama.source,
                         ).filter { it.isNotBlank() }.joinToString(" · ")
                         if (meta.isNotBlank()) Text(
-                            meta, fontSize = 14.sp,
+                            meta, fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(Modifier.height(8.dp))
@@ -425,9 +411,9 @@ fun DetailScreen(
                         if (drama.desc.isNotBlank()) {
                             Spacer(Modifier.height(8.dp))
                             Text(
-                                drama.desc, fontSize = 14.sp, lineHeight = 20.sp,
+                                drama.desc, fontSize = 12.sp, lineHeight = 16.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = if (expanded) Int.MAX_VALUE else 4,
+                                maxLines = if (expanded) Int.MAX_VALUE else 5,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
@@ -569,7 +555,7 @@ fun DetailScreen(
                         } else {
                             "选集（${chapters.size}）"
                         },
-                        fontSize = 19.sp, fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(Modifier.weight(1f))
                     Text(
@@ -578,54 +564,11 @@ fun DetailScreen(
                         modifier = Modifier
                             .tvFocusHighlight(RoundedCornerShape(6.dp))
                             .heightIn(min = 44.dp)
-                            .clickable { descending = !descending; rangeIndex = 0 }
+                            .clickable { descending = !descending }
                             .padding(horizontal = 8.dp, vertical = 10.dp),
                     )
                 }
-                if (ranges.size > 1) {
-                    LazyRow(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        itemsIndexed(ranges) { i, range ->
-                            val first = range.first().value.episodeLabel
-                                .ifBlank { "${range.first().index + 1}" }
-                            val last = range.last().value.episodeLabel
-                                .ifBlank { "${range.last().index + 1}" }
-                            Box(
-                                Modifier.heightIn(min = 44.dp)
-                                    .tvFocusHighlight(RoundedCornerShape(50))
-                                    .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                                    .then(
-                                        if (i == safeRange) Modifier.background(
-                                            MaterialTheme.colorScheme.onSurface
-                                                .copy(alpha = 0.10f),
-                                            RoundedCornerShape(50),
-                                        ) else Modifier
-                                    )
-                                    .semantics {
-                                        role = Role.Button
-                                        selected = i == safeRange
-                                        contentDescription = "选集 $first 到 $last"
-                                    }
-                                    .clickable { rangeIndex = i }
-                                    .padding(horizontal = 18.dp, vertical = 10.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    "$first-$last", fontSize = 15.sp,
-                                    fontWeight = if (i == safeRange) {
-                                        FontWeight.SemiBold
-                                    } else FontWeight.Normal,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(14.dp))
-                } else {
-                    Spacer(Modifier.height(10.dp))
-                }
+                Spacer(Modifier.height(10.dp))
             }
             if (loading && chapters.isEmpty()) {
                 item {
@@ -671,18 +614,18 @@ fun DetailScreen(
                                 Modifier.weight(1f)
                                     // 触控高 44（iOS 格高约 38，安卓
                                     // 按 44 下限，格宽/间距不变）
-                                    .height(if (isTv) 60.dp else 52.dp)
-                                    .tvFocusHighlight(RoundedCornerShape(16.dp))
+                                    .height(if (isTv) 56.dp else 44.dp)
+                                    .tvFocusHighlight(RoundedCornerShape(12.dp))
                                     .then(
                                         if (isLast) {
-                                            Modifier.clip(RoundedCornerShape(16.dp))
+                                            Modifier.clip(RoundedCornerShape(12.dp))
                                                 .background(
                                                     MaterialTheme.colorScheme.onSurface
-                                                        .copy(alpha = 0.12f)
+                                                        .copy(alpha = 0.88f)
                                                 )
                                         } else {
                                             Modifier.glassSurface(
-                                                RoundedCornerShape(16.dp), elevation = 2.dp)
+                                                RoundedCornerShape(12.dp), elevation = 2.dp)
                                         }
                                     )
                                     .semantics {
@@ -712,7 +655,7 @@ fun DetailScreen(
                                             if (queued) LvIcon.CHECK else LvIcon.DOWNLOAD,
                                             size = 11.dp,
                                             tint = if (isLast) {
-                                                MaterialTheme.colorScheme.onSurface
+                                                MaterialTheme.colorScheme.background
                                             } else if (queued) {
                                                 primary
                                             } else {
@@ -722,12 +665,12 @@ fun DetailScreen(
                                     }
                                     Text(
                                         chapter.episodeLabel.ifBlank { "${index + 1}" },
-                                        fontSize = if (isTv) 17.sp else 15.sp,
+                                        fontSize = if (isTv) 16.sp else 13.sp,
                                         maxLines = 1,
                                         fontWeight = if (isLast) FontWeight.SemiBold
                                             else FontWeight.Normal,
                                         color = if (isLast) {
-                                            MaterialTheme.colorScheme.onSurface
+                                            MaterialTheme.colorScheme.background
                                         } else {
                                             MaterialTheme.colorScheme.onSurface
                                         },
@@ -781,7 +724,7 @@ fun DetailScreen(
                             // 长按下载全集（既有能力保留，iOS 无此入口不占点按）
                             onLongClick = { onDownloadAll() },
                         )
-                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
@@ -792,7 +735,7 @@ fun DetailScreen(
                     )
                     Text(
                         if (downloadMode) "完成" else "下载选集",
-                        fontSize = 16.sp, fontWeight = FontWeight.Medium,
+                        fontSize = 15.sp, fontWeight = FontWeight.Medium,
                     )
                 }
                 Row(
@@ -801,6 +744,7 @@ fun DetailScreen(
                         .tvInitialFocus(drama.id)
                         .tvFocusHighlight(RoundedCornerShape(50))
                         .glassSurface(RoundedCornerShape(50), elevation = 6.dp)
+                        .background(primary.copy(alpha = 0.30f), RoundedCornerShape(50))
                         .clickable {
                             when {
                                 !sourceInstalled -> playAt(resumeIndex)
@@ -809,7 +753,7 @@ fun DetailScreen(
                                 !loading -> onRetryDetail()
                             }
                         }
-                        .padding(vertical = 14.dp),
+                        .padding(vertical = 11.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -841,7 +785,7 @@ fun DetailScreen(
                         } else {
                             "播放"
                         },
-                        fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
