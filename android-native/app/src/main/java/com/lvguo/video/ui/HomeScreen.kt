@@ -2,7 +2,7 @@ package com.lvguo.video.ui
 
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.EaseInOut
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -388,7 +388,11 @@ private fun HomeSkeletonGrid(columns: Int) {
         initialValue = 1f,
         targetValue = 0.55f,
         animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = EaseInOut),
+            // EaseInOut 在 animation-core 1.7.2 还不存在（BOM
+            // 2024.09.02），用等价的 CSS ease-in-out 贝塞尔代替
+            animation = tween(
+                900, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f),
+            ),
             repeatMode = RepeatMode.Reverse,
         ),
         label = "skeletonAlpha",
