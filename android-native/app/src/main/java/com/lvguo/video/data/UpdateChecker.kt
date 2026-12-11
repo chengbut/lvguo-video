@@ -244,11 +244,39 @@ object UpdateChecker {
             .hasSystemFeature(PackageManager.FEATURE_LEANBACK)
     }
 
+    /**
+     * 取最新发布 JSON。直连 api.github.com 在部分网络
+     * 下超时（用户实测 github.com 直连超时），直连短
+     * 超时失败后自动换公共镜像（与 UpdateDownloader
+     * 同批，2026-12-11 实测 gh-proxy.com / gh.noki.icu
+     * 可代理 API）。镜像返回内容仍走下方 tag/资产
+     * 地址白名单校验，安装包另有 size+sha256 校验。
+     */
     private fun fetchLatest(): String {
+        val urls = listOf(LATEST_URL) + listOf(
+            "https://gh-proxy.com/",
+            "https://gh.noki.icu/",
+            "https://ghproxy.vip/",
+        ).map { it + LATEST_URL }
+        var lastError: Exception? = null
+        for ((index, url) in urls.withIndex()) {
+            try {
+                return fetchLatestFrom(url, direct = index == 0)
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: Exception("网络错误")
+    }
+
+    private fun fetchLatestFrom(
+        url: String,
+        direct: Boolean,
+    ): String {
         // 走全局代理设置（9.8 同口径）；只 GET 版本信息
-        val conn = ProxySettings.openHttp(LATEST_URL)
-        conn.connectTimeout = 10_000
-        conn.readTimeout = 10_000
+        val conn = ProxySettings.openHttp(url)
+        conn.connectTimeout = if (direct) 8_000 else 15_000
+        conn.readTimeout = 15_000
         conn.setRequestProperty("Accept", "application/vnd.github+json")
         conn.setRequestProperty("User-Agent", "LvguoVideo Android")
         try {
@@ -257,10 +285,18 @@ object UpdateChecker {
                 throw HttpStatusException(code)
             }
             // 含发布说明 + assets 列表，64K 可能截断 JSON
-            return conn.inputStream.use {
+            val body = conn.inputStream.use {
                 it.readBytes().take(512 * 1024)
                     .toByteArray().toString(Charsets.UTF_8)
             }
+            // 镜像限流时可能 200 回错误 JSON，验 tag 再认
+            val tag = runCatching {
+                JSONObject(body).optString("tag_name")
+            }.getOrDefault("")
+            if (tag.isBlank()) {
+                throw Exception("更新服务器没有返回有效数据")
+            }
+            return body
         } finally {
             conn.disconnect()
         }

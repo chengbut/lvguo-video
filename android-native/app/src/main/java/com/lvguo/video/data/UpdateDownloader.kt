@@ -42,6 +42,22 @@ object UpdateDownloader {
 
     private const val MAX_REDIRECTS = 5
 
+    /**
+     * GitHub 直连在部分网络下会超时（用户实测
+     * github.com:443 连接 15s 超时），下载按序自动换
+     * 线路：直连 → 公共 GitHub 镜像。镜像只作传输，
+     * 落盘后仍按资产 size + sha256 校验，镜像篡改/
+     * 截断会被校验拦下。镜像 2026-12-11 实测可用：
+     * gh-proxy.com、gh.noki.icu、ghproxy.vip、
+     * ghproxy.net。
+     */
+    private val MIRROR_PREFIXES = listOf(
+        "https://gh-proxy.com/",
+        "https://gh.noki.icu/",
+        "https://ghproxy.vip/",
+        "https://ghproxy.net/",
+    )
+
     // 进程内单飞锁：启动流程与「我的」/诊断各有一份控制器，
     // 防两边同时下同一 .part 互相写坏
     private val downloadLock = Any()
@@ -171,32 +187,46 @@ object UpdateDownloader {
     ): DownloadResult {
         val target = targetFile(context, asset)
         val part = File(target.parentFile, target.name + ".part")
-        return try {
-            downloadTo(asset, part, isCancelled, onProgress)
-                ?: return DownloadResult.Cancelled.also {
+        // 线路顺序：直连优先（快且可信），失败自动换镜像；
+        // .part 跨线路保留做断点续传（Range），不从头下。
+        val sources = listOf("" to "直连 GitHub") +
+            MIRROR_PREFIXES.map { prefix ->
+                prefix to "镜像 " +
+                    prefix.removePrefix("https://")
+                        .removeSuffix("/")
+            }
+        val errors = mutableListOf<String>()
+        for ((prefix, label) in sources) {
+            if (isCancelled()) {
+                return DownloadResult.Cancelled
+            }
+            try {
+                downloadTo(
+                    asset, prefix, part, isCancelled, onProgress,
+                ) ?: return DownloadResult.Cancelled
+                if (!verify(part, asset)) {
+                    // 校验不过说明这条线路给的数据坏了，
+                    // 删掉换下一条线路重下
+                    runCatching { part.delete() }
+                    errors += "$label：校验不通过"
+                    continue
+                }
+                runCatching { target.delete() }
+                if (!part.renameTo(target)) {
+                    part.copyTo(target, overwrite = true)
                     runCatching { part.delete() }
                 }
-            if (!verify(part, asset)) {
-                runCatching { part.delete() }
-                return DownloadResult.Failed(
-                    "下载完成但校验不通过（大小或哈希不一致），" +
-                        "请重试",
-                )
+                pruneOldApks(target)
+                return DownloadResult.Success(target)
+            } catch (e: Exception) {
+                errors += "$label：${e.message ?: "网络错误"}"
             }
-            runCatching { target.delete() }
-            if (!part.renameTo(target)) {
-                // 跨文件系统等极端情况：复制兜底
-                part.copyTo(target, overwrite = true)
-                runCatching { part.delete() }
-            }
-            pruneOldApks(target)
-            DownloadResult.Success(target)
-        } catch (e: Exception) {
-            runCatching { part.delete() }
-            DownloadResult.Failed(
-                "下载更新失败：${e.message ?: "网络错误"}",
-            )
         }
+        return DownloadResult.Failed(
+            "下载更新失败（已自动尝试直连与镜像线路）：" +
+                errors.joinToString("；") +
+                "。可点「浏览器下载」手动下载安装。",
+        )
     }
 
     /** 成功后清掉 updates/ 里其它旧版本 .apk 与 .part，省空间。 */
@@ -219,20 +249,34 @@ object UpdateDownloader {
      */
     private fun downloadTo(
         asset: UpdateChecker.Asset,
+        mirrorPrefix: String,
         part: File,
         isCancelled: () -> Boolean,
         onProgress: (Long, Long) -> Unit,
     ): File? {
-        var url = asset.downloadUrl
+        var url = mirrorPrefix + asset.downloadUrl
         var redirects = 0
+        // 断点续传起点：已有 .part 且未超资产大小才续
+        var resumeFrom = if (part.isFile) part.length() else 0L
+        if (asset.size > 0 && resumeFrom >= asset.size) {
+            runCatching { part.delete() }
+            resumeFrom = 0L
+        }
         while (true) {
             val conn = ProxySettings.openHttp(url)
-            conn.connectTimeout = 15_000
-            conn.readTimeout = 30_000
+            // 直连线路短超时快速失败换镜像；镜像给足时间
+            conn.connectTimeout =
+                if (mirrorPrefix.isEmpty()) 8_000 else 20_000
+            conn.readTimeout = 60_000
             conn.instanceFollowRedirects = false
             conn.setRequestProperty(
                 "User-Agent", "LvguoVideo Android",
             )
+            if (resumeFrom > 0) {
+                conn.setRequestProperty(
+                    "Range", "bytes=$resumeFrom-",
+                )
+            }
             try {
                 val code = conn.responseCode
                 if (code in intArrayOf(301, 302, 303, 307, 308)) {
@@ -249,19 +293,28 @@ object UpdateDownloader {
                         "GitHub 限流（HTTP $code），稍后再试",
                     )
                 }
-                if (code != HttpURLConnection.HTTP_OK) {
+                if (code != HttpURLConnection.HTTP_OK &&
+                    code != HttpURLConnection.HTTP_PARTIAL
+                ) {
                     throw Exception("HTTP $code")
                 }
+                // 服务器没理 Range（回 200）就从头覆盖写；
+                // 回 206 才在 .part 后面续写
+                val append = code ==
+                    HttpURLConnection.HTTP_PARTIAL &&
+                    resumeFrom > 0
                 val total = when {
                     asset.size > 0 -> asset.size
                     conn.contentLengthLong > 0 ->
-                        conn.contentLengthLong
+                        conn.contentLengthLong +
+                            if (append) resumeFrom else 0L
                     else -> -1L
                 }
-                var downloaded = 0L
+                var downloaded = if (append) resumeFrom else 0L
                 var lastPercent = -1
                 conn.inputStream.use { input ->
-                    part.outputStream().buffered().use { output ->
+                    java.io.FileOutputStream(part, append)
+                        .buffered().use { output ->
                         val buffer = ByteArray(64 * 1024)
                         while (true) {
                             if (isCancelled()) return null
@@ -300,9 +353,13 @@ object UpdateDownloader {
             URL(URL(currentUrl), location)
         }.getOrNull() ?: throw Exception("下载跳转地址无效")
         val host = resolved.host?.lowercase() ?: ""
+        val mirrorHosts = MIRROR_PREFIXES.mapNotNull {
+            runCatching { URL(it).host }.getOrNull()
+        }
         val trusted = resolved.protocol == "https" &&
             (host == "github.com" ||
-                host.endsWith(".githubusercontent.com"))
+                host.endsWith(".githubusercontent.com") ||
+                host in mirrorHosts)
         if (!trusted) {
             throw Exception("下载跳转到非 GitHub 地址，已拒绝")
         }

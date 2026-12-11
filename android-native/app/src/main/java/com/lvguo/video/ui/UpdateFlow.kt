@@ -542,8 +542,17 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
             title = { Text("更新失败") },
             text = { Text(state.message) },
             confirmButton = {
-                TextButton(onClick = { flow.retry() }) {
-                    Text("重试")
+                Row {
+                    if (state.update != null) {
+                        TextButton(
+                            onClick = {
+                                flow.openReleasePage(state.update)
+                            },
+                        ) { Text("浏览器下载") }
+                    }
+                    TextButton(onClick = { flow.retry() }) {
+                        Text("重试")
+                    }
                 }
             },
             dismissButton = {
