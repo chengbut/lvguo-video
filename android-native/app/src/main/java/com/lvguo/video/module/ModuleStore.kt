@@ -243,7 +243,7 @@ class ModuleStore(context: Context) {
             return null
         }
         // 模块代码惰性加载：加载错误在首次调用时以原始错误透出
-        val engine = ModuleEngine(manifest, code, stateDirectory)
+        val engine = ModuleEngine(manifest, code, stateDirectory, appContext)
         engines[manifest.id] = engine
         engineErrors.remove(manifest.id)
         return engine

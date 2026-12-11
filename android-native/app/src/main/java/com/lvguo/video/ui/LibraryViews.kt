@@ -66,11 +66,11 @@ private fun LibTopBar(
     trailing: @Composable () -> Unit = {},
 ) {
     Row(
-        Modifier.fillMaxWidth().padding(8.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
-            Modifier.size(36.dp)
+            Modifier.size(44.dp)
                 .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                 .clickable { onBack() },
             contentAlignment = Alignment.Center,
@@ -162,7 +162,7 @@ fun LibrarySection(
         ) {
             Column(
                 Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
                 left.forEach { show ->
                     LibraryPosterCell(show) { onOpenShow(show) }
@@ -170,7 +170,7 @@ fun LibrarySection(
             }
             Column(
                 Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
                 right.forEach { show ->
                     LibraryPosterCell(show) { onOpenShow(show) }
@@ -190,11 +190,13 @@ private fun LibraryPosterCell(show: ScrapedShow, onClick: () -> Unit) {
         CoverImage(
             show.coverURL, show.title,
             Modifier.fillMaxWidth().aspectRatio(2f / 3f)
-                .clip(RoundedCornerShape(10.dp)),
+                .clip(RoundedCornerShape(14.dp)),
         )
         Text(
-            show.title, fontSize = 14.sp, fontWeight = FontWeight.Medium,
-            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            show.title, fontSize = 14.sp, lineHeight = 18.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 2.dp),
         )
         Text(
             if (show.metaSource.isEmpty()) {
@@ -279,7 +281,7 @@ fun LibraryShowScreen(
         val flat = grouped.flatMap { it.second }
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                .padding(16.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             // 封面头（同 iOS header）
@@ -324,7 +326,7 @@ fun LibraryShowScreen(
                         )
                         if (show.overview.isNotEmpty()) {
                             Text(
-                                show.overview, fontSize = 12.sp,
+                                show.overview, fontSize = 13.sp, lineHeight = 19.sp,
                                 color = MaterialTheme.colorScheme
                                     .onSurfaceVariant,
                                 maxLines = 6,
@@ -363,7 +365,7 @@ fun LibraryShowScreen(
                                     it.id == episode.id
                                 }
                                 if (index >= 0) onPlay(show, flat, index)
-                            }.padding(vertical = 6.dp),
+                            }.padding(vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
@@ -492,7 +494,7 @@ fun RebindShowScreen(
                                 applying = false
                                 onBack()
                             }
-                        }.padding(vertical = 6.dp),
+                        }.padding(vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
@@ -556,7 +558,7 @@ fun LibrarySettingsScreen(
         }
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                .padding(16.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -251,7 +252,7 @@ fun DetailScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(
-                        Modifier.size(36.dp)
+                        Modifier.size(44.dp)
                             .tvFocusHighlight(RoundedCornerShape(50))
                             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                             .clickable { onBack() },
@@ -262,7 +263,7 @@ fun DetailScreen(
                     }
                     Spacer(Modifier.weight(1f))
                     Box(
-                        Modifier.size(36.dp)
+                        Modifier.size(44.dp)
                             .tvFocusHighlight(RoundedCornerShape(50))
                             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                             .clickable { onShare() },
@@ -295,7 +296,7 @@ fun DetailScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             Box(
-                                Modifier.size(32.dp)
+                                Modifier.size(44.dp)
                                     .tvFocusHighlight(RoundedCornerShape(50))
                                     .clickable { onToggleFavorite() },
                                 contentAlignment = Alignment.Center,
@@ -349,7 +350,7 @@ fun DetailScreen(
                         if (drama.desc.isNotBlank()) {
                             Spacer(Modifier.height(8.dp))
                             Text(
-                                drama.desc, fontSize = 12.sp, lineHeight = 17.sp,
+                                drama.desc, fontSize = 13.sp, lineHeight = 19.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = if (expanded) Int.MAX_VALUE else 5,
                                 overflow = TextOverflow.Ellipsis,
@@ -361,7 +362,7 @@ fun DetailScreen(
                                 modifier = Modifier
                                     .tvFocusHighlight(RoundedCornerShape(6.dp))
                                     .clickable { expanded = !expanded }
-                                    .padding(vertical = 4.dp),
+                                    .padding(horizontal = 4.dp, vertical = 8.dp),
                             )
                         }
                     }
@@ -372,7 +373,7 @@ fun DetailScreen(
                 // 点任意一季在本页内换季重拉，不退回列表
                 if (crossSeasons.size >= 2) {
                     Column(Modifier.padding(horizontal = 16.dp)) {
-                        Text("选季", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text("选季", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(8.dp))
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(crossSeasons, key = { it.season }) { entry ->
@@ -398,7 +399,7 @@ fun DetailScreen(
                 // 章节 season 分组（单条目内多季，3.4 既有）
                 if (chapterSeasons.size > 1) {
                     Column(Modifier.padding(horizontal = 16.dp)) {
-                        Text("选季", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text("选季", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(8.dp))
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -451,7 +452,7 @@ fun DetailScreen(
                                     modifier = Modifier
                                         .tvFocusHighlight(RoundedCornerShape(6.dp))
                                         .clickable { errorExpanded = !errorExpanded }
-                                        .padding(vertical = 4.dp),
+                                        .padding(horizontal = 4.dp, vertical = 8.dp),
                                 )
                             }
                             Text(
@@ -461,7 +462,7 @@ fun DetailScreen(
                                 modifier = Modifier
                                     .tvFocusHighlight(RoundedCornerShape(6.dp))
                                     .clickable { onRetryDetail() }
-                                    .padding(vertical = 4.dp),
+                                    .padding(horizontal = 4.dp, vertical = 8.dp),
                             )
                         }
                     }
@@ -488,7 +489,7 @@ fun DetailScreen(
                         } else {
                             "选集（${chapters.size}）"
                         },
-                        fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(Modifier.weight(1f))
                     Text(
@@ -497,7 +498,7 @@ fun DetailScreen(
                         modifier = Modifier
                             .tvFocusHighlight(RoundedCornerShape(6.dp))
                             .clickable { descending = !descending }
-                            .padding(6.dp),
+                            .padding(horizontal = 8.dp, vertical = 10.dp),
                     )
                 }
                 Spacer(Modifier.height(10.dp))
@@ -531,7 +532,7 @@ fun DetailScreen(
                             val queued = index in queuedIndices
                             Box(
                                 Modifier.width(if (isTv) 108.dp else 76.dp)
-                                    .height(if (isTv) 54.dp else 38.dp)
+                                    .height(if (isTv) 56.dp else 44.dp)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
                                     .then(
                                         if (isLast) {
@@ -608,6 +609,7 @@ fun DetailScreen(
         // 源未装显原因——点按即推播放页取址的路径在有集数时不变
         Row(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .navigationBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -627,7 +629,7 @@ fun DetailScreen(
                             // 长按下载全集（既有能力保留，iOS 无此入口不占点按）
                             onLongClick = { onDownloadAll() },
                         )
-                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
@@ -656,7 +658,7 @@ fun DetailScreen(
                                 !loading -> onRetryDetail()
                             }
                         }
-                        .padding(vertical = 11.dp),
+                        .padding(vertical = 13.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

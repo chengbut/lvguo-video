@@ -70,6 +70,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -1556,10 +1557,10 @@ fun PlayerScreen(
     ) {
         if (!locked) {
             Row(
-                Modifier.fillMaxWidth().padding(8.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.size(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp).clickable { PlaybackHolder.release(context); onBack() }, contentAlignment = Alignment.Center) { LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface) }
+                Box(Modifier.size(44.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp).clickable { PlaybackHolder.release(context); onBack() }, contentAlignment = Alignment.Center) { LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface) }
                 Spacer(Modifier.size(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -1575,17 +1576,20 @@ fun PlayerScreen(
                         maxLines = 1,
                     )
                 }
-                Box(Modifier.size(36.dp).clickable { onToggleFavorite() }, contentAlignment = Alignment.Center) {
+                Box(Modifier.size(44.dp).clickable { onToggleFavorite() }, contentAlignment = Alignment.Center) {
                     LvIconView(if (isFavorite) LvIcon.STAR_FILL else LvIcon.STAR, size = 20.dp,
                         tint = if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Box(Modifier.size(36.dp).clickable { onDownloadChapter(chapterIndex) }, contentAlignment = Alignment.Center) {
+                Box(Modifier.size(44.dp).clickable { onDownloadChapter(chapterIndex) }, contentAlignment = Alignment.Center) {
                     LvIconView(LvIcon.DOWNLOAD, size = 20.dp, tint = MaterialTheme.colorScheme.onSurface)
                 }
             }
         }
+        val screenHeightDp = LocalConfiguration.current.screenHeightDp
         Box(
-            Modifier.fillMaxWidth().aspectRatio(containerRatio)
+            Modifier.fillMaxWidth()
+                .heightIn(max = (screenHeightDp * 0.68f).dp)
+                .aspectRatio(containerRatio)
                 .background(Color.Black),
             Alignment.Center,
         ) {
@@ -2168,11 +2172,11 @@ fun PlayerScreen(
         }
         // 主控件（玻璃条）
         GlassBox(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             shape = RoundedCornerShape(50),
         ) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {

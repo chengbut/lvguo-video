@@ -196,11 +196,11 @@ private fun FsTopBar(
     trailing: @Composable () -> Unit = {},
 ) {
     Row(
-        Modifier.fillMaxWidth().padding(8.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
-            Modifier.size(36.dp)
+            Modifier.size(44.dp)
                 .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                 .clickable { onBack() },
             contentAlignment = Alignment.Center,
@@ -254,7 +254,7 @@ private fun SourceListScreen(
         }
         LazyColumn(
             Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(12.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             items(sources, key = { it.id }) { source ->
@@ -367,7 +367,7 @@ private fun FileSourceTypePickerScreen(
         FsTopBar("添加文件源", onBack)
         LazyColumn(
             Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(12.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             items(FileSourceType.pickerOrder, key = { it.rawValue }) { type ->
@@ -786,7 +786,7 @@ private fun FileBrowserScreen(
                 val list = entries ?: emptyList()
                 LazyColumn(
                     Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(12.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (source.type == FileSourceType.MOBILE &&
@@ -889,7 +889,7 @@ private fun FileBrowserScreen(
                                 }
                                 if (entry.isVideo && !source.isLocal) {
                                     Box(
-                                        Modifier.size(36.dp)
+                                        Modifier.size(44.dp)
                                             .clickable {
                                                 onDownload(source, entry)
                                             },

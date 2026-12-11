@@ -1,7 +1,17 @@
 package com.lvguo.video.module
 
+import android.content.Context as AndroidContext
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.webkit.ConsoleMessage
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mozilla.javascript.Context
@@ -28,6 +38,7 @@ import java.security.spec.ECPoint
 import java.security.spec.ECPrivateKeySpec
 import java.security.spec.ECPublicKeySpec
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -53,33 +64,51 @@ import javax.crypto.spec.SecretKeySpec
  * 新语法可能解析失败），模块代码须按 ES5/ES6 子集写，这点与 iOS JSC 有差距。
  *
  * 线程模型（8.5 运行时池，对齐 iOS ModuleRuntimePool / Go
- * moduleInstanceLimit=4）：同模块至多 4 个 Rhino 实例并行，每实例一条
- * 专用单线程执行器、自己的 scope（模块顶层状态互不串扰，同 iOS 每
- * 实例一份 JSContext）；provider 级状态（host 缓存/票据/日志/
+ * moduleInstanceLimit=4）：同模块至多 4 个实例并行，每实例一条
+ * 专用单线程执行器、自己的 JS 上下文（模块顶层状态互不串扰，同
+ * iOS 每实例一份 JSContext）；provider 级状态（host 缓存/票据/日志/
  * exclusive 锁/状态文件）由一份共享 HostBridge 持有（同 iOS
  * ModuleSharedState）。公开 API 全部同步阻塞，调用方须在后台线程调用
  * （不要在主线程）；借不到实例时排队等待至多 60 秒。单次调用 60 秒
- * 超时（对齐 Go moduleCallTimeout）：靠 Rhino 指令计数观察器在 JS 层
+ * 超时（对齐 Go moduleCallTimeout）：Rhino 靠指令计数观察器在 JS 层
  * 中断（deadline 按线程隔离，见 DeadlineContextFactory）；超时实例
  * 报废不回池、腾名额新建顶上（同 iOS），卡在网络请求里的线程靠请求
  * 自身超时收口后自毁。
+ *
+ * 引擎双通道：先 Rhino 加载；加载失败（语法/顶层运行错误）自动改走
+ * WebView 的 V8 引擎——Rhino 任何版本都不支持 class，1.7.15 也不
+ * 支持可选链/空合并/展开/默认参数/正则 u 标志，现代模块（如绿果
+ * 4.0.0）在 Rhino 里整份解析失败、分类都出不来；iOS 的 JSC 无此
+ * 问题。WebView 通道里 host.* 经 @JavascriptInterface 同步桥直达同一
+ * 份 HostBridge（桥方法在 JavaBridge 线程阻塞跑网络，与 Rhino 通道
+ * 语义一致）；页面自身网络被封死（blockNetworkLoads + 拦截 +
+ * 删除 window.fetch/XHR/WebSocket），模块只能经 host.* 出网、仍受
+ * 清单 hosts 声明约束。Rhino 能加载的模块不走 WebView，行为不变。
  */
 class ModuleEngine(
     val manifest: ModuleManifest,
     private val code: String,
     /** host.loadState/saveState 落盘目录（filesDir/module-state）。 */
     private val stateDirectory: File,
+    /** WebView 后备引擎用（applicationContext 即可，WebView 在主线程建）。 */
+    private val appContext: AndroidContext,
 ) {
     /** provider 级共享状态：缓存/票据/日志/exclusive 锁（同 iOS ModuleSharedState）。 */
     private val bridge = HostBridge(manifest, stateDirectory)
 
-    /** 一个 Rhino 实例：自己的执行器线程 + scope，JS 执行只在该线程串行。 */
+    /** Rhino 加载已确认失败：后续实例直接走 WebView，不再重复解析报错。 */
+    @Volatile private var rhinoLoadFailed = false
+    @Volatile private var rhinoLoadError = ""
+
+    /** 一个实例：自己的执行器线程 + JS 上下文，JS 执行只在该线程串行。 */
     private inner class Instance {
         val executor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "lvguo-module-${manifest.id}").apply { isDaemon = true }
         }
         @Volatile var loadError: String? = null
-        var scope: ScriptableObject? = null // 只在 executor 线程读写
+        var scope: ScriptableObject? = null // Rhino 通道，只在 executor 线程读写
+        @Volatile var webView: WebView? = null // WebView 通道，主线程建/毁
+        val consoleErrors = ArrayDeque<String>()
     }
 
     private val poolLock = ReentrantLock()
@@ -332,7 +361,42 @@ class ModuleEngine(
             createdInstances -= toStop.size
             poolChanged.signalAll()
         }
-        toStop.forEach { it.executor.shutdownNow() }
+        toStop.forEach {
+            it.executor.shutdownNow()
+            destroyWebView(it)
+        }
+    }
+
+    /**
+     * 安装后探活：借一个实例把模块代码真正加载一遍（Rhino 失败自动
+     * 转 WebView），返回失败原因、成功返回 null。让「装上了但用不
+     * 了」在安装当场就报出原因，而不是进首页才看到空分类。
+     */
+    fun probeLoad(): String? {
+        val instance = try {
+            acquireInstance()
+        } catch (e: Exception) {
+            return e.message ?: "模块引擎不可用"
+        }
+        val future = instance.executor.submit<String?> {
+            try {
+                ensureLoaded(instance)
+                null
+            } catch (e: Exception) {
+                e.message ?: "模块代码加载失败"
+            }
+        }
+        return try {
+            val error = future.get(CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            releaseInstance(instance)
+            error
+        } catch (e: TimeoutException) {
+            retireInstance(instance)
+            "模块加载超时"
+        } catch (e: Exception) {
+            releaseInstance(instance)
+            e.cause?.message ?: "模块代码加载失败"
+        }
     }
 
     // MARK: - 调用通道（参数/结果走 JSON，同 Go call / iOS invoker）
@@ -397,14 +461,44 @@ class ModuleEngine(
             poolChanged.signal()
         }
         instance.executor.shutdownNow()
+        destroyWebView(instance)
+    }
+
+    /** WebView 只能在主线程销毁；报废/关闭时投递过去，不阻塞调用方。 */
+    private fun destroyWebView(instance: Instance) {
+        val webView = instance.webView ?: return
+        instance.webView = null
+        Handler(Looper.getMainLooper()).post {
+            runCatching {
+                webView.stopLoading()
+                webView.removeJavascriptInterface("__bridge")
+                webView.destroy()
+            }
+        }
     }
 
     private fun invokeSync(instance: Instance, function: String, arguments: JSONArray): Any? {
+        ensureLoaded(instance)
+        val text = if (instance.webView != null) {
+            invokeWeb(instance, function, arguments)
+        } else {
+            invokeRhino(instance, function, arguments)
+        }
+        if (text == "null" || text == "undefined") return null
+        return when {
+            text.startsWith("{") -> JSONObject(text)
+            text.startsWith("[") -> JSONArray(text)
+            else -> JSONObject("{\"v\":$text}").opt("v")
+        }
+    }
+
+    private fun invokeRhino(instance: Instance, function: String, arguments: JSONArray): String {
         val cx = DeadlineContextFactory.enterCx()
         try {
             cx.optimizationLevel = -1 // 解释模式：Android 不能生成 JVM 字节码
             cx.languageVersion = Context.VERSION_ES6
-            val sc = ensureLoaded(instance, cx)
+            val sc = instance.scope
+                ?: throw ModuleException(instance.loadError ?: "模块代码加载失败")
             DeadlineContextFactory.deadlineMs.set(
                 System.currentTimeMillis() + CALL_TIMEOUT_MS
             )
@@ -420,20 +514,58 @@ class ModuleEngine(
             } finally {
                 DeadlineContextFactory.deadlineMs.set(Long.MAX_VALUE)
             }
-            val text = Context.toString(result)
-            if (text == "null" || text == "undefined") return null
-            return when {
-                text.startsWith("{") -> JSONObject(text)
-                text.startsWith("[") -> JSONArray(text)
-                else -> JSONObject("{\"v\":$text}").opt("v")
-            }
+            return Context.toString(result)
         } finally {
             Context.exit()
         }
     }
 
-    /** 实例首次调用时建上下文、注入 host shim、按 Go 方式包装加载模块代码。 */
-    private fun ensureLoaded(instance: Instance, cx: Context): ScriptableObject {
+    /**
+     * 实例首次调用时加载模块代码：先 Rhino，加载失败改走 WebView
+     * （见类注释）。两边都失败时把两个原因一起报出，不静默空转。
+     */
+    private fun ensureLoaded(instance: Instance) {
+        if (instance.scope != null || instance.webView != null) return
+        instance.loadError?.let { throw ModuleException(it) }
+        if (!rhinoLoadFailed) {
+            try {
+                loadRhino(instance)
+                return
+            } catch (e: Exception) {
+                rhinoLoadFailed = true
+                rhinoLoadError = e.message ?: "模块代码加载失败"
+                bridge.log(
+                    "Rhino 引擎加载模块失败（${rhinoLoadError}），改用 WebView 引擎"
+                )
+            }
+        }
+        try {
+            loadWeb(instance)
+        } catch (e: Exception) {
+            val message = "模块代码加载失败：${e.message ?: "未知错误"}" +
+                if (rhinoLoadError.isNotEmpty()) {
+                    "（Rhino 引擎同样失败：$rhinoLoadError）"
+                } else {
+                    ""
+                }
+            instance.loadError = message
+            throw ModuleException(message)
+        }
+    }
+
+    /** Rhino 通道加载：建上下文、注入 host shim、按 Go 方式包装模块代码。 */
+    private fun loadRhino(instance: Instance) {
+        val cx = DeadlineContextFactory.enterCx()
+        try {
+            cx.optimizationLevel = -1
+            cx.languageVersion = Context.VERSION_ES6
+            loadRhinoInContext(instance, cx)
+        } finally {
+            Context.exit()
+        }
+    }
+
+    private fun loadRhinoInContext(instance: Instance, cx: Context): ScriptableObject {
         instance.scope?.let { return it }
         instance.loadError?.let { throw ModuleException(it) }
         try {
@@ -487,13 +619,194 @@ class ModuleEngine(
             instance.scope = sc
             return sc
         } catch (e: ModuleException) {
-            instance.loadError = e.message
             throw e
         } catch (e: Exception) {
             val message = if (e is RhinoException) jsErrorMessage(e) else (e.message ?: "模块代码加载失败")
-            instance.loadError = message
             throw ModuleException(message)
         }
+    }
+
+    // MARK: - WebView 通道（V8 后备引擎，见类注释）
+
+    /**
+     * 在主线程建 WebView、封死页面网络、注入同步桥，再一次性求值
+     * 「shim + 模块代码 + 调用器」。模块顶层若抛错，脚本回
+     * {ok:0,error}；语法错误则整段不执行、结果为 null，原因从
+     * console 错误里取。阻塞等待，调用方在实例执行器线程。
+     */
+    private fun loadWeb(instance: Instance) {
+        val mainHandler = Handler(Looper.getMainLooper())
+        val ready = CountDownLatch(1)
+        var createError: String? = null
+        mainHandler.post {
+            try {
+                val webView = WebView(appContext)
+                webView.settings.javaScriptEnabled = true
+                webView.settings.domStorageEnabled = false
+                webView.settings.allowFileAccess = false
+                webView.settings.allowContentAccess = false
+                webView.settings.blockNetworkLoads = true
+                webView.addJavascriptInterface(WebBridge(bridge), "__bridge")
+                webView.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): WebResourceResponse = WebResourceResponse(
+                        "text/plain", "utf-8",
+                        java.io.ByteArrayInputStream(ByteArray(0)),
+                    )
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        ready.countDown()
+                    }
+                }
+                webView.webChromeClient = object : WebChromeClient() {
+                    override fun onConsoleMessage(
+                        message: ConsoleMessage?,
+                    ): Boolean {
+                        if (message?.messageLevel() ==
+                            ConsoleMessage.MessageLevel.ERROR
+                        ) {
+                            synchronized(instance.consoleErrors) {
+                                instance.consoleErrors.addLast(
+                                    message.message().take(500)
+                                )
+                                while (instance.consoleErrors.size > 8) {
+                                    instance.consoleErrors.removeFirst()
+                                }
+                            }
+                        }
+                        return true
+                    }
+                }
+                instance.webView = webView
+                webView.loadDataWithBaseURL(
+                    null, "<html><body></body></html>", "text/html", "utf-8", null,
+                )
+            } catch (e: Exception) {
+                createError = e.message ?: e.javaClass.simpleName
+                ready.countDown()
+            }
+        }
+        if (!ready.await(15, TimeUnit.SECONDS)) {
+            destroyWebView(instance)
+            throw ModuleException("WebView 引擎初始化超时")
+        }
+        createError?.let {
+            destroyWebView(instance)
+            throw ModuleException("WebView 引擎初始化失败：$it")
+        }
+        val setup = """
+            (function() {
+              try {
+                window.fetch = undefined;
+                window.XMLHttpRequest = undefined;
+                window.WebSocket = undefined;
+                window.EventSource = undefined;
+            $HOST_SHIM
+                __hostObject.source = '${manifest.id}';
+                var module = { exports: {} };
+                (function(module, exports, host) {
+            $code
+                })(module, module.exports, __hostObject);
+                var __exports = module.exports;
+                window.__invokeJson = function(name, encoded) {
+                  try {
+                    var target = __exports[name];
+                    if (typeof target !== 'function') {
+                      throw new Error('模块未导出函数 ' + name);
+                    }
+                    var result = target.apply(__exports, JSON.parse(encoded));
+                    if (result && typeof result.then === 'function') {
+                      throw new Error('模块函数 ' + name + ' 不能是异步函数');
+                    }
+                    return JSON.stringify({
+                      ok: 1,
+                      text: JSON.stringify(result === undefined ? null : result)
+                    });
+                  } catch (e) {
+                    return JSON.stringify({
+                      ok: 0, error: String((e && e.message) || e)
+                    });
+                  }
+                };
+                return JSON.stringify({ ok: 1 });
+              } catch (e) {
+                return JSON.stringify({
+                  ok: 0, error: String((e && e.message) || e)
+                });
+              }
+            })()
+        """.trimIndent()
+        val raw = evaluateWeb(instance, setup, CALL_TIMEOUT_MS)
+        val envelope = raw?.let {
+            runCatching { JSONObject(it) }.getOrNull()
+        }
+        if (envelope == null || envelope.optInt("ok") != 1) {
+            val reason = envelope?.optString("error")?.ifEmpty { null }
+                ?: synchronized(instance.consoleErrors) {
+                    instance.consoleErrors.lastOrNull()
+                }
+                ?: "脚本未执行（可能是语法错误）"
+            destroyWebView(instance)
+            throw ModuleException("WebView 引擎加载失败：$reason")
+        }
+        bridge.log("模块已改用 WebView 引擎加载")
+    }
+
+    /** WebView 通道调用：求值 __invokeJson，解信封，错误原样抛出。 */
+    private fun invokeWeb(
+        instance: Instance,
+        function: String,
+        arguments: JSONArray,
+    ): String {
+        val script = "window.__invokeJson(" +
+            JSONObject.quote(function) + "," +
+            JSONObject.quote(arguments.toString()) + ")"
+        val raw = evaluateWeb(instance, script, CALL_TIMEOUT_MS)
+            ?: throw ModuleException(
+                synchronized(instance.consoleErrors) {
+                    instance.consoleErrors.lastOrNull()
+                } ?: "模块调用无响应"
+            )
+        val envelope = runCatching { JSONObject(raw) }.getOrNull()
+            ?: throw ModuleException("模块调用结果无效")
+        if (envelope.optInt("ok") != 1) {
+            throw ModuleException(
+                envelope.optString("error").ifEmpty { "模块调用失败" }
+            )
+        }
+        return envelope.optString("text").ifEmpty { "null" }
+    }
+
+    /**
+     * 主线程 evaluateJavascript 并阻塞等回调。返回值是脚本返回的
+     * 字符串（evaluateJavascript 的 JSON 编码在此解开）；脚本抛错/
+     * 语法错误时回调给 "null"，这里返回 null 由调用方结合 console
+     * 错误报错。超时返回 null（外层 call 的 60 秒超时负责报废实例）。
+     */
+    private fun evaluateWeb(
+        instance: Instance,
+        script: String,
+        timeoutMs: Long,
+    ): String? {
+        val webView = instance.webView ?: return null
+        val latch = CountDownLatch(1)
+        var result: String? = null
+        Handler(Looper.getMainLooper()).post {
+            runCatching {
+                webView.evaluateJavascript(script) { value ->
+                    result = value
+                    latch.countDown()
+                }
+            }.onFailure { latch.countDown() }
+        }
+        if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) return null
+        val encoded = result ?: return null
+        if (encoded == "null") return null
+        return runCatching {
+            JSONArray("[$encoded]").optString(0)
+        }.getOrNull()
     }
 
     private fun jsErrorMessage(e: RhinoException): String {
@@ -1534,6 +1847,50 @@ class HostBridge(
 }
 
 /**
+ * WebView 通道的同步桥：@JavascriptInterface 方法在 JavaBridge 线程
+ * 被 JS 同步调用（阻塞等返回），与 Rhino 通道直调 HostBridge 语义
+ * 一致。参数/返回值只用 String（JavascriptInterface 支持的类型），
+ * shim 侧已把数字参数转成字符串，HostBridge 本就按字符串解析。
+ * 只暴露 shim 用到的方法，不把 HostBridge 整体挂出去。
+ */
+class WebBridge(private val bridge: HostBridge) {
+    @JavascriptInterface fun fetchEnvelope(json: String): String =
+        bridge.fetchEnvelope(json)
+    @JavascriptInterface fun fetchTextEnvelope(json: String): String =
+        bridge.fetchTextEnvelope(json)
+    @JavascriptInterface fun fetchPlaylistEnvelope(json: String): String =
+        bridge.fetchPlaylistEnvelope(json)
+    @JavascriptInterface fun webMediaEnvelope(
+        json: String, sourceName: String, finish: String,
+    ): String = bridge.webMediaEnvelope(json, sourceName, finish)
+    @JavascriptInterface fun parseUrlEnvelope(raw: String): String =
+        bridge.parseUrlEnvelope(raw)
+    @JavascriptInterface fun resolveUrl(base: String, ref: String): String =
+        bridge.resolveUrl(base, ref)
+    @JavascriptInterface fun loadStateEnvelope(name: String): String =
+        bridge.loadStateEnvelope(name)
+    @JavascriptInterface fun saveState(name: String, value: String): String =
+        bridge.saveState(name, value)
+    @JavascriptInterface fun cacheGetEnvelope(key: String): String =
+        bridge.cacheGetEnvelope(key)
+    @JavascriptInterface fun cacheSet(key: String, value: String, ttlMs: String) =
+        bridge.cacheSet(key, value, ttlMs)
+    @JavascriptInterface fun cryptoEnvelope(
+        op: String, a: String, b: String, c: String, d: String,
+    ): String = bridge.cryptoEnvelope(op, a, b, c, d)
+    @JavascriptInterface fun ecdhKeyPairEnvelope(): String =
+        bridge.ecdhKeyPairEnvelope()
+    @JavascriptInterface fun randomBytesEnvelope(count: String): String =
+        bridge.randomBytesEnvelope(count)
+    @JavascriptInterface fun reserveEnvelope(json: String): String =
+        bridge.reserveEnvelope(json)
+    @JavascriptInterface fun exclusiveBegin() = bridge.exclusiveBegin()
+    @JavascriptInterface fun exclusiveEnd() = bridge.exclusiveEnd()
+    @JavascriptInterface fun log(message: String) = bridge.log(message)
+    @JavascriptInterface fun sleep(ms: String) = bridge.sleep(ms)
+}
+
+/**
  * host 对象 shim：形状与 iOS moduleHostShim 对齐。parseHtml 为 iOS JS 实现
  * 移植（__HTML_ENTITIES/__decodeEntities/__parseHtml，仅 startsWith 与正则 $
  * 两处为 Rhino/Kotlin raw string 等价改写）；gzip/gunzip 走原生桥。
@@ -1541,6 +1898,37 @@ class HostBridge(
  * （8.4/8.5，移植 iOS ModuleRunner 同名函数）。
  */
 private val HOST_SHIM = """
+var __global = (function () { return this; })();
+// Rhino 缺 atob/btoa/TextEncoder/TextDecoder，模块常用；缺了才补，
+// WebView/JSC 原生有就不覆盖。实现走下方 utf8/base64 助手（函数声明提升）。
+if (typeof __global.atob !== 'function') {
+  __global.atob = function (text) {
+    var bytes = __b64decode(String(text));
+    var out = '';
+    for (var i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+    return out;
+  };
+}
+if (typeof __global.btoa !== 'function') {
+  __global.btoa = function (text) {
+    var s = String(text);
+    var bytes = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i) & 255;
+    return __b64encode(bytes);
+  };
+}
+if (typeof __global.TextEncoder !== 'function') {
+  __global.TextEncoder = function () {};
+  __global.TextEncoder.prototype.encode = function (text) {
+    return __utf8Encode(String(text === undefined ? '' : text));
+  };
+}
+if (typeof __global.TextDecoder !== 'function') {
+  __global.TextDecoder = function () {};
+  __global.TextDecoder.prototype.decode = function (data) {
+    return data === undefined ? '' : __utf8Decode(__toBytes(data));
+  };
+}
 var __b64chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 function __b64encode(u8) {
   var out = '';
@@ -1614,6 +2002,50 @@ function __crypto(op, a, b, c, d) {
   var env = JSON.parse(__bridge.cryptoEnvelope(op, a || '', b || '', c || '', d || ''));
   if (env.error) throw new Error(env.error);
   return __b64decode(env.result || '');
+}
+// 对齐 iOS __preserveIntegers / Go preserveIntegers：JSON 文本里超出
+// JS 安全整数范围的整数包成字符串再给模块 JSON.parse，19 位剧集 ID
+// 不被舍入。安卓此前缺这个 host 函数（模块有自带兜底才没爆）。
+function __preserveIntegers(text) {
+  text = String(text);
+  var out = '';
+  var inString = false;
+  var escaped = false;
+  var i = 0;
+  while (i < text.length) {
+    var ch = text.charAt(i);
+    if (inString) {
+      out += ch;
+      if (escaped) { escaped = false; }
+      else if (ch === '\\') { escaped = true; }
+      else if (ch === '"') { inString = false; }
+      i += 1;
+      continue;
+    }
+    if (ch === '"') { inString = true; out += ch; i += 1; continue; }
+    if (ch === '-' || (ch >= '0' && ch <= '9')) {
+      var end = i + 1;
+      while (end < text.length && '0123456789+-.eE'.indexOf(text.charAt(end)) >= 0) { end += 1; }
+      var token = text.substring(i, end);
+      var plain = token.indexOf('.') < 0 && token.indexOf('e') < 0
+        && token.indexOf('E') < 0 && token.indexOf('+') < 0;
+      if (plain) {
+        var big = null;
+        try { big = BigInt(token); } catch (err) { big = null; }
+        if (big === null || big > 9007199254740991n || big < -9007199254740991n) {
+          out += '"' + token + '"';
+          i = end;
+          continue;
+        }
+      }
+      out += token;
+      i = end;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
 }
 var __HTML_ENTITIES = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
@@ -2049,7 +2481,7 @@ var __hostObject = {
     __bridge.cacheSet(
       String(key),
       value === null || value === undefined ? '' : String(value),
-      ttl || 0
+      String(ttl || 0)
     );
   },
   utf8Encode: function (text) { return __utf8Encode(String(text)); },
@@ -2062,7 +2494,7 @@ var __hostObject = {
   sha256: function (data) { return __crypto('sha256', __b64encode(__toBytes(data))); },
   sha512: function (data) { return __crypto('sha512', __b64encode(__toBytes(data))); },
   randomBytes: function (size) {
-    var env = JSON.parse(__bridge.randomBytesEnvelope(size));
+    var env = JSON.parse(__bridge.randomBytesEnvelope(String(size)));
     if (env.error) { throw new Error(env.error); }
     return __b64decode(env.result || '');
   },
@@ -2109,7 +2541,8 @@ var __hostObject = {
   gunzip: function (data) {
     return __crypto('gunzip', __b64encode(__toBytes(data)));
   },
+  preserveIntegers: __preserveIntegers,
   parseHtml: function (text) { return __parseHtml(String(text)); },
-  sleep: function (milliseconds) { __bridge.sleep(milliseconds || 0); }
+  sleep: function (milliseconds) { __bridge.sleep(String(milliseconds || 0)); }
 };
 """.trimIndent()

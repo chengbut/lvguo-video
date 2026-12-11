@@ -99,7 +99,7 @@ private fun TvKey(
 ) {
     val primary = MaterialTheme.colorScheme.primary
     Box(
-        modifier.height(52.dp)
+        modifier.height(56.dp)
             .tvFocusHighlight(RoundedCornerShape(10.dp))
             .then(
                 if (emphasized) {

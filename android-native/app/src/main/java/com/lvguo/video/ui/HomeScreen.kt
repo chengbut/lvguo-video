@@ -50,6 +50,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -266,19 +268,23 @@ fun DramaCard(
                     null
                 })
             if (progress > 0f) Box(Modifier.align(Alignment.BottomStart)
+                .clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
                 .fillMaxWidth(progress.coerceIn(0f, 1f)).height(3.dp)
                 .background(MaterialTheme.colorScheme.primary))
         }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
         Text(drama.title.ifBlank { "短剧" }, maxLines = 2, minLines = 2,
-            fontSize = 13.sp, lineHeight = 16.sp,
-            overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+            fontSize = 14.sp, lineHeight = 18.sp,
+            overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 2.dp))
         val sub = listOf(
             if (drama.totalEpisodes > 0) "共 ${drama.totalEpisodes} 集" else "",
             drama.score, drama.year,
         ).filter { it.isNotBlank() }.joinToString(" · ")
-        if (sub.isNotBlank()) Text(sub, fontSize = 11.sp, maxLines = 1,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (sub.isNotBlank()) Text(sub, fontSize = 12.sp, lineHeight = 16.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 2.dp))
     }
 }
 
@@ -289,25 +295,27 @@ fun EmptyState(
     onAction: (() -> Unit)? = null,
     description: String = "",
 ) {
-    Column(Modifier.fillMaxSize().padding(32.dp),
+    Column(Modifier.fillMaxSize().padding(28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center) {
-        LvIconView(LvIcon.GRID, size = 44.dp,
+        LvIconView(LvIcon.GRID, size = 52.dp,
             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
-        Spacer(Modifier.height(14.dp))
-        Text(text, fontSize = 15.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(16.dp))
+        Text(text, fontSize = 16.sp, fontWeight = FontWeight.Medium,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            color = MaterialTheme.colorScheme.onSurface)
         if (description.isNotBlank()) {
-            Spacer(Modifier.height(6.dp))
-            Text(description, fontSize = 13.sp,
+            Spacer(Modifier.height(8.dp))
+            Text(description, fontSize = 13.sp, lineHeight = 18.sp,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (actionLabel != null && onAction != null) {
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(20.dp))
             Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))
                 .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                 .clickable { onAction() }
-                .padding(horizontal = 20.dp, vertical = 10.dp)) {
+                .padding(horizontal = 20.dp, vertical = 12.dp)) {
                 Text(actionLabel, fontSize = 15.sp, fontWeight = FontWeight.Medium)
             }
         }
@@ -316,7 +324,7 @@ fun EmptyState(
 
 @Composable
 fun GlassIconButton(icon: LvIcon, onClick: () -> Unit) {
-    Box(Modifier.size(36.dp).tvFocusHighlight(RoundedCornerShape(50))
+    Box(Modifier.size(44.dp).tvFocusHighlight(RoundedCornerShape(50))
         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
         .clickable { onClick() }, contentAlignment = Alignment.Center) {
         LvIconView(icon, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface)
@@ -327,7 +335,7 @@ fun GlassIconButton(icon: LvIcon, onClick: () -> Unit) {
 @Composable
 private fun EyeGlassButton(blurred: Boolean, onClick: () -> Unit) {
     val tint = MaterialTheme.colorScheme.onSurface
-    Box(Modifier.size(36.dp).tvFocusHighlight(RoundedCornerShape(50))
+    Box(Modifier.size(44.dp).tvFocusHighlight(RoundedCornerShape(50))
         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
         .clickable { onClick() }, contentAlignment = Alignment.Center) {
         Canvas(Modifier.size(20.dp)) {
@@ -373,7 +381,7 @@ private fun HomeSkeletonGrid(columns: Int) {
             start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp,
         ),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
         userScrollEnabled = false,
     ) {
         items(9) {
@@ -485,7 +493,7 @@ fun HomeScreen(
         if (!searching) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             if (sourceName.isNotBlank()) {
-                Box(Modifier.height(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                Box(Modifier.height(40.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                     .padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
                     Text(sourceName, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, color = MaterialTheme.colorScheme.onSurface)
@@ -605,11 +613,19 @@ fun HomeScreen(
                     runCatching { searchFocus.requestFocus() }
                 }
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)
-                    .glassSurface(RoundedCornerShape(24.dp), elevation = 3.dp)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .glassSurface(RoundedCornerShape(28.dp), elevation = 3.dp, specular = true)
+                    .padding(start = 8.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(query, { query = it; onQueryChange(it) },
-                        Modifier.weight(1f).focusRequester(searchFocus),
+                        Modifier.weight(1f).heightIn(min = 44.dp)
+                            .focusRequester(searchFocus),
+                        shape = RoundedCornerShape(50),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color.Transparent,
+                            unfocusedBorderColor = Color.Transparent,
+                            focusedContainerColor = Color.Transparent,
+                            unfocusedContainerColor = Color.Transparent,
+                        ),
                         placeholder = {
                             Text(
                                 if (sourceName.isNotBlank()) {
@@ -634,9 +650,8 @@ fun HomeScreen(
                         onClick = {
                             if (query.isNotBlank()) onSearch(query.trim())
                         },
-                        modifier = Modifier.tvFocusHighlight(
-                            RoundedCornerShape(50),
-                        ),
+                        modifier = Modifier.heightIn(min = 44.dp)
+                            .tvFocusHighlight(RoundedCornerShape(50)),
                     ) {
                         Text("搜")
                     }
@@ -733,7 +748,7 @@ fun HomeScreen(
                         start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp,
                     ),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalItemSpacing = 14.dp,
+                    verticalItemSpacing = 18.dp,
                 ) {
                     if (searchError.isNotBlank()) {
                         // 已有结果时加载更多失败也要看得见、能重试（同 iOS）
@@ -775,7 +790,7 @@ fun HomeScreen(
                                             elevation = 2.dp,
                                         )
                                         .clickable { onLoadMoreSearch() }
-                                        .padding(vertical = 10.dp),
+                                        .padding(vertical = 12.dp),
                                         contentAlignment = Alignment.Center) {
                                         Text("加载更多", fontSize = 15.sp)
                                     }
@@ -788,7 +803,7 @@ fun HomeScreen(
             return@Column
         }
         if (categories.isNotEmpty()) {
-            LazyRow(Modifier.padding(horizontal = 16.dp),
+            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(categories, key = { it.id }) { c ->
                     Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
@@ -802,7 +817,7 @@ fun HomeScreen(
             Spacer(Modifier.height(8.dp))
         }
         if (rankingBoards.isNotEmpty()) {
-            LazyRow(Modifier.padding(horizontal = 16.dp),
+            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(rankingBoards, key = { it.id }) { b ->
                     Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
@@ -861,7 +876,7 @@ fun HomeScreen(
                     StaggeredGridCells.Fixed(columns), Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalItemSpacing = 14.dp) {
+                    verticalItemSpacing = 18.dp) {
                     staggeredItemsIndexed(rankingItems, key = { _, it -> it.drama.id }) { index, item ->
                         LaunchedEffect(index, rankingItems.size) {
                             if (rankingHasMore && !rankingLoading &&
@@ -952,7 +967,7 @@ fun HomeScreen(
                 StaggeredGridCells.Fixed(columns), Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalItemSpacing = 14.dp) {
+                verticalItemSpacing = 18.dp) {
                 staggeredItemsIndexed(items, key = { _, it -> it.id }) { index, drama ->
                     // 分页提前量（对齐 iOS）：滚到距尾部约两行就预拉下一页
                     LaunchedEffect(index, items.size) {
@@ -972,7 +987,7 @@ fun HomeScreen(
                             .tvFocusHighlight(RoundedCornerShape(50))
                             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                             .clickable { onLoadMore() }
-                            .padding(vertical = 10.dp),
+                            .padding(vertical = 12.dp),
                             contentAlignment = Alignment.Center) {
                             Text("加载更多", fontSize = 15.sp)
                         }
@@ -1176,20 +1191,26 @@ private fun FeedPage(
         }
         Column(
             Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 84.dp)
-                .glassSurface(RoundedCornerShape(22.dp))
-                .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(22.dp))
+                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp)
+                .glassSurface(RoundedCornerShape(24.dp), specular = true)
+                .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(24.dp))
                 .padding(16.dp)
         ) {
             Text(
-                drama.title, color = Color.White, fontSize = 19.sp,
+                drama.title, color = Color.White, fontSize = 20.sp,
+                lineHeight = 25.sp,
                 fontWeight = FontWeight.Bold, maxLines = 2,
-            )
-            if (drama.desc.isNotBlank()) Text(
-                drama.desc, color = Color.White, fontSize = 13.sp, maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(10.dp))
+            if (drama.desc.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    drama.desc, color = Color.White.copy(alpha = 0.85f),
+                    fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
                     onClick = { onPlayFeed(drama, positionMs.longValue) },

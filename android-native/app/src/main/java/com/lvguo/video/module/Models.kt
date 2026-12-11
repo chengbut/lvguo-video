@@ -321,7 +321,31 @@ data class MediaPlan(
                 if (cred.origin.isNotEmpty()) headers["Origin"] = cred.origin
                 if (cred.referer.isNotEmpty()) referer = cred.referer
             }
+            // 模块也会把凭据平铺在变体顶层（绿果 officialTiers 每档带
+            // userAgent）或直接给 headers 字典：此前只认 credentials，
+            // 顶层 UA 被丢、CDN 按 UA 绑定的线路直接 403。顶层补缺、
+            // headers 字典最后覆盖（模块显式给的最权威）。
+            val topUserAgent = ModuleJson.str(field("userAgent"))
+            if (topUserAgent.isNotEmpty() && "User-Agent" !in headers) {
+                headers["User-Agent"] = topUserAgent
+            }
+            val topCookie = ModuleJson.str(field("cookie"))
+            if (topCookie.isNotEmpty() && "Cookie" !in headers) {
+                headers["Cookie"] = topCookie
+            }
+            val topOrigin = ModuleJson.str(field("origin"))
+            if (topOrigin.isNotEmpty() && "Origin" !in headers) {
+                headers["Origin"] = topOrigin
+            }
             if (referer.isNotEmpty()) headers["Referer"] = referer
+            (field("headers") as? JSONObject)?.let { dict ->
+                for (key in dict.keys()) {
+                    val value = ModuleJson.str(dict.opt(key))
+                    if (key.isNotBlank() && value.isNotEmpty()) {
+                        headers[key] = value
+                    }
+                }
+            }
             var keyHex = cencKeyHex(field("cencKey"))
             if (keyHex.isEmpty()) keyHex = cencKeyHex(field("decryptionKey"))
             return MediaVariant(

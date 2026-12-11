@@ -2315,7 +2315,22 @@ class AppState(context: Context) {
             !hadCurrent
         }
         publishModules()
-        message = "已安装模块「$moduleName」" + if (becameCurrent) "，已设为当前源" else ""
+        // 安装后探活：把模块代码真正加载一遍，加载不了当场报原因
+        // （此前只报「已安装」，进首页才看到空分类/取流失败）。
+        val loadError = withContext(Dispatchers.IO) {
+            runCatching { moduleStore.engineFor(moduleId)?.probeLoad() }
+                .getOrElse { it.message }
+        }
+        if (loadError != null) {
+            DiaryStore.add("模块「$moduleName」安装后加载失败：$loadError")
+            message = "已安装模块「$moduleName」，但加载失败：$loadError"
+            return
+        }
+        message = "已安装模块「$moduleName」" + if (becameCurrent) {
+            "，已设为当前源"
+        } else {
+            "，在资源模块管理里点选它设为当前源"
+        }
         if (becameCurrent) {
             clearHomeCaches()
             refreshHome()

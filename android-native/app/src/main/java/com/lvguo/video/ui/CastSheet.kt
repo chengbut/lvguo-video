@@ -141,7 +141,7 @@ fun CastSheet(
     }
 
     GlassCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        Column(Modifier.padding(14.dp)) {
+        Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     "投屏（DLNA）", fontWeight = FontWeight.Bold,
@@ -168,7 +168,7 @@ fun CastSheet(
                     Row(
                         Modifier.fillMaxWidth()
                             .clickable { castTo(device) }
-                            .padding(vertical = 8.dp),
+                            .padding(vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
@@ -179,7 +179,7 @@ fun CastSheet(
                             },
                             color = MaterialTheme.colorScheme.primary,
                         )
-                        Text(device.name, fontSize = 14.sp)
+                        Text(device.name, fontSize = 15.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                     }
                 }
             }
