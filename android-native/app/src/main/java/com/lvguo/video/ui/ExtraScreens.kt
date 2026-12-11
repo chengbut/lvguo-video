@@ -267,8 +267,9 @@ fun LoginWebViewScreen(
                                     !autoRetried
                                 ) {
                                     autoRetried = true
-                                    view?.postDelayed(
-                                        { view.reload() }, 1500,
+                                    val webView = view
+                                    webView?.postDelayed(
+                                        { webView.reload() }, 1500,
                                     )
                                 } else {
                                     loadError = "登录页打开失败" +
