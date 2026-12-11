@@ -33,6 +33,7 @@ import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -216,6 +217,40 @@ class UpdateFlowController(
                     )
                     statusText = result.message
                     dialogVisible = true
+                }
+                UpdateDownloader.DownloadResult.Busy -> {
+                    // 另一控制器(启动自动更新)正在下：跟随其进度，
+                    // 绝不显示「更新失败」。等它下完进 Ready，
+                    // 失败则本控制器接手重试一次下载。
+                    statusText = "正在下载新版本 ${update.version}…"
+                    dialogVisible = true
+                    while (UpdateDownloader.isDownloading &&
+                        gen == generation && !downloadCancelled
+                    ) {
+                        state = UpdateFlowState.Downloading(
+                            update,
+                            UpdateDownloader.activeDownloaded,
+                            UpdateDownloader.activeTotal,
+                        )
+                        delay(400)
+                    }
+                    if (gen != generation || downloadCancelled) {
+                        return@launch
+                    }
+                    val existing = withContext(Dispatchers.IO) {
+                        UpdateDownloader.downloadedFile(
+                            appContext, update,
+                        )
+                    }
+                    if (existing != null) {
+                        state = UpdateFlowState.Ready(update, existing)
+                        statusText = "新版本 ${update.version} 已下载，可立即安装"
+                        dialogVisible = true
+                    } else {
+                        // 对方失败/取消：自己接手（.part 续传）
+                        state = UpdateFlowState.Idle
+                        startDownload(update)
+                    }
                 }
                 UpdateDownloader.DownloadResult.Cancelled -> {
                     state = UpdateFlowState.Idle

@@ -283,9 +283,9 @@ private fun SearchCapsule(query: String, onQueryChange: (String) -> Unit) {
 
 /** 海报右下「继续播放」深色胶囊（iOS 截图同款）。 */
 @Composable
-private fun ContinueCapsule() {
+private fun ContinueCapsule(onClick: () -> Unit) {
     Box(
-        Modifier.clip(RoundedCornerShape(50))
+        Modifier.clip(RoundedCornerShape(50)).clickable { onClick() }
             .background(Color.Black.copy(alpha = 0.72f))
             .padding(horizontal = 9.dp, vertical = 4.dp),
     ) {
@@ -387,7 +387,7 @@ private fun PosterGridCell(
             Box(
                 Modifier.align(Alignment.BottomEnd)
                     .padding(end = 6.dp, bottom = 6.dp),
-            ) { ContinueCapsule() }
+            ) { ContinueCapsule(onOpen) }
             if (progress != null && progress > 0f) {
                 LinearProgressIndicator(
                     progress = { progress.coerceIn(0f, 1f) },

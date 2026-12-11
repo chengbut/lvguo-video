@@ -64,6 +64,8 @@ object UpdateDownloader {
         data class Success(val file: File) : DownloadResult()
         data class Failed(val message: String) : DownloadResult()
         object Cancelled : DownloadResult()
+        /** 另一控制器正在下同一更新：不是失败，调用方应跟随进度。 */
+        object Busy : DownloadResult()
     }
 
     private const val MAX_REDIRECTS = 5
@@ -136,6 +138,9 @@ object UpdateDownloader {
     // 防两边同时下同一 .part 互相写坏
     private val downloadLock = Any()
     private var activeDownloadUrl: String? = null
+    @Volatile var activeDownloaded: Long = 0L; private set
+    @Volatile var activeTotal: Long = -1L; private set
+    val isDownloading: Boolean get() = synchronized(downloadLock) { activeDownloadUrl != null }
 
     /** 更新包目录：应用专属外部目录优先，无则内部 filesDir。 */
     private fun updatesDir(context: Context): File {
@@ -368,18 +373,22 @@ object UpdateDownloader {
         }
         synchronized(downloadLock) {
             if (activeDownloadUrl != null) {
-                return DownloadResult.Failed(
-                    "更新正在下载中，请稍候",
-                )
+                return DownloadResult.Busy
             }
             activeDownloadUrl = asset.downloadUrl
+            activeDownloaded = partialBytes(context, update)
+            activeTotal = asset.size
         }
         try {
             return downloadLocked(
-                context, update, asset, isCancelled, onProgress,
+                context, update, asset, isCancelled,
+                onProgress = { d, t ->
+                    activeDownloaded = d; activeTotal = t
+                    onProgress(d, t)
+                },
             )
         } finally {
-            synchronized(downloadLock) { activeDownloadUrl = null }
+            synchronized(downloadLock) { activeDownloadUrl = null; activeDownloaded = 0L; activeTotal = -1L }
         }
     }
 
