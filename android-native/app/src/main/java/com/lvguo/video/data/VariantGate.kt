@@ -15,8 +15,11 @@ import java.util.concurrent.TimeoutException
  * MP4StructureProbe / 明文优先重选）：模块给的默认变体不一定能播——
  * 可能是加密流（HLS AES-128 / SAMPLE-AES、CENC sinf/tenc）或死链。
  * 播放前对每个变体做一次轻量探测（Range 取头 64KB），按
- * 「明文可达 > 探测未知 > 加密可达 > 不可达」稳定重排，原顺序
- * （模块的清晰度/默认偏好）在同分内保留；胜者标 isDefault。
+ * 评分重排（见 scoreOf）；同分先尊重所选（isDefault），
+ * 再比清晰度高低，最后才看原顺序；胜者标 isDefault。
+ * 所选变体自带密钥且未判不可达时不改选（对齐 iOS
+ * runVariantGate：明文优先只服务所选无密钥的情况，
+ * 带钥加密流按原计划打开、解密层/ClearKey 可解）。
  *
  * 阻塞调用，调用方须在 IO 线程。探测失败绝不阻断播放：异常一律
  * 降级为「未知」参与排序。日志只记主机名，不记完整 URL/请求头
@@ -98,11 +101,32 @@ object VariantGate {
             return variants
         }
         val probes = probeAll(variants, sourceId)
-        // 稳定排序：同分保持模块给的原顺序（清晰度/默认偏好）
-        val ranked = variants.indices.sortedBy { scoreOf(variants[it], probes[it]) }
-        val winnerIndex = ranked.first()
         val oldIndex = variants.indexOfFirst { it.isDefault }
             .takeIf { it >= 0 } ?: 0
+        // 同分 tie-break：所选（isDefault）优先，其次清晰度高
+        // 者优先，最后原顺序——旧口径只看列表顺序，模块把低
+        // 清晰度排前面就会压过所选/高清同分变体
+        val byRank = compareBy<Int>(
+            { scoreOf(variants[it], probes[it]) },
+            { if (variants[it].isDefault) 0 else 1 },
+            { -variants[it].quality },
+            { it },
+        )
+        // 所选自带密钥且未明确不可达：钉住不改选（对齐 iOS
+        // 「所选自带密钥排在明文优先之前」）。明文变体评分
+        // 更低也不许把带钥所选换掉——模块选它自有原因
+        // （清晰度/线路），且解密层可解；只有探针明确判死
+        // （403 等 reachable=false）才放行改选
+        val chosenPinned = variants[oldIndex].decryptionKeyHex.isNotBlank() &&
+            probes[oldIndex].reachable != false
+        val ranked = if (chosenPinned) {
+            listOf(oldIndex) + variants.indices
+                .filter { it != oldIndex }
+                .sortedWith(byRank)
+        } else {
+            variants.indices.sortedWith(byRank)
+        }
+        val winnerIndex = ranked.first()
         DiaryStore.add(
             "变体门控探测：" + variants.indices.joinToString("；") { i ->
                 val p = probes[i]
@@ -123,6 +147,18 @@ object VariantGate {
                     } else "") + "]"
             }
         )
+        if (chosenPinned && variants.indices.any { i ->
+                i != oldIndex &&
+                    scoreOf(variants[i], probes[i]) <
+                    scoreOf(variants[oldIndex], probes[oldIndex])
+            }
+        ) {
+            DiaryStore.add(
+                "变体门控：所选 " +
+                    "${variants[oldIndex].label.ifBlank { "变体${oldIndex + 1}" }}" +
+                    " 自带密钥，按原计划打开，不改选明文变体"
+            )
+        }
         if (winnerIndex != oldIndex) {
             val old = probes[oldIndex]
             val reason = when {

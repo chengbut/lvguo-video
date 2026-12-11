@@ -1,11 +1,21 @@
 package com.lvguo.video.ui
 
+import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.os.Message
 import android.webkit.CookieManager
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.EditText
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import com.lvguo.video.data.CrashReporter
+import com.lvguo.video.data.DiaryStore
 import com.lvguo.video.data.DownloadDirSettings
 import com.lvguo.video.data.UpdateChecker
 import com.lvguo.video.playback.KernelMemory
@@ -87,6 +98,18 @@ fun LoginWebViewScreen(
                     settings.domStorageEnabled = true
                     settings.mixedContentMode =
                         WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    // 登录页多为移动端宽视口页面：不开 wide viewport
+                    // 会被按桌面宽度排版、验证码控件错位点不到
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                    settings.setSupportZoom(true)
+                    settings.builtInZoomControls = true
+                    settings.displayZoomControls = false
+                    // window.open / target=_blank 走 onCreateWindow
+                    // 接回本 WebView（见下），不开多窗口支持页面
+                    // 点了新窗口链接会毫无反应、登录流程直接断掉
+                    settings.setSupportMultipleWindows(true)
+                    settings.javaScriptCanOpenWindowsAutomatically = true
                     // 去掉 WebView 的 "; wv" 标记：部分登录服务
                     // 对内嵌 WebView UA 直接拒绝发码/验码
                     settings.userAgentString = settings.userAgentString
@@ -96,17 +119,112 @@ fun LoginWebViewScreen(
                         setAcceptCookie(true)
                         setAcceptThirdPartyCookies(loginWebView, true)
                     }
+                    // 日记只记最终 URL 的 path（不记 query，里面
+                    // 可能带票据）；path 没变不重复记，防 SPA 刷屏
+                    var lastLoggedPath = ""
+                    fun logFinalPath(finishedUrl: String?) {
+                        val path = finishedUrl
+                            ?.let { runCatching { Uri.parse(it).path }.getOrNull() }
+                            ?.ifEmpty { "/" } ?: return
+                        if (path == lastLoggedPath) return
+                        lastLoggedPath = path
+                        DiaryStore.add("登录页到达：path=$path")
+                    }
+                    // 非 http(s) scheme（sms/tel/intent 等）：尝试
+                    // 唤起外部应用，唤不起就忽略；绝不让 WebView
+                    // 自己加载报 ERR_UNKNOWN_URL_SCHEME 冲掉登录页。
+                    // 日记只记 scheme（tel/sms 后面是手机号，不记值）
+                    fun handleExternalScheme(uri: Uri): Boolean {
+                        val scheme = uri.scheme?.lowercase() ?: return true
+                        if (scheme in setOf(
+                                "http", "https", "about", "data",
+                                "blob", "javascript",
+                            )
+                        ) {
+                            return false
+                        }
+                        val intent = try {
+                            if (scheme == "intent") {
+                                Intent.parseUri(
+                                    uri.toString(),
+                                    Intent.URI_INTENT_SCHEME,
+                                )
+                            } else {
+                                Intent(Intent.ACTION_VIEW, uri)
+                            }
+                        } catch (e: Exception) {
+                            null
+                        }
+                        val fallback = intent
+                            ?.getStringExtra("browser_fallback_url")
+                        val launched = intent != null && try {
+                            ctx.startActivity(
+                                intent.addFlags(
+                                    Intent.FLAG_ACTIVITY_NEW_TASK,
+                                ),
+                            )
+                            true
+                        } catch (e: ActivityNotFoundException) {
+                            false
+                        } catch (e: Exception) {
+                            false
+                        }
+                        when {
+                            launched -> DiaryStore.add(
+                                "登录页外链：scheme=$scheme 已唤起外部应用",
+                            )
+                            !fallback.isNullOrEmpty() -> {
+                                DiaryStore.add(
+                                    "登录页外链：scheme=$scheme 无应用处理，" +
+                                        "改走 fallback 地址",
+                                )
+                                loginWebView.loadUrl(fallback)
+                            }
+                            else -> DiaryStore.add(
+                                "登录页外链：scheme=$scheme 无应用处理，已忽略",
+                            )
+                        }
+                        return true
+                    }
                     webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): Boolean {
+                            val uri = request?.url ?: return false
+                            return handleExternalScheme(uri)
+                        }
+
                         override fun onReceivedError(
                             view: WebView?,
                             request: WebResourceRequest?,
                             error: WebResourceError?,
                         ) {
                             if (request?.isForMainFrame == true) {
+                                DiaryStore.add(
+                                    "登录页主框架加载失败：" +
+                                        "code=${error?.errorCode} " +
+                                        "desc=${error?.description} " +
+                                        "path=${request.url?.path ?: "/"}",
+                                )
                                 loadError = "登录页加载失败：" +
                                     (error?.description?.toString()
                                         ?: "网络错误") +
                                     "，请检查网络后重新打开"
+                            }
+                        }
+
+                        override fun onReceivedHttpError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            errorResponse: WebResourceResponse?,
+                        ) {
+                            if (request?.isForMainFrame == true) {
+                                DiaryStore.add(
+                                    "登录页主框架 HTTP 错误：" +
+                                        "status=${errorResponse?.statusCode} " +
+                                        "path=${request.url?.path ?: "/"}",
+                                )
                             }
                         }
 
@@ -116,6 +234,132 @@ fun LoginWebViewScreen(
                         ) {
                             loadError = ""
                             CookieManager.getInstance().flush()
+                            logFinalPath(finishedUrl)
+                        }
+                    }
+                    // JS alert/confirm/prompt 与 window.open：
+                    // 没有 WebChromeClient 时 alert 被吞、confirm
+                    // 直接返回 false，验码页的确认框点了没反应、
+                    // 流程卡死且无任何报错
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onJsAlert(
+                            view: WebView?,
+                            pageUrl: String?,
+                            message: String?,
+                            result: JsResult?,
+                        ): Boolean {
+                            val shown = runCatching {
+                                AlertDialog.Builder(ctx)
+                                    .setMessage(message ?: "")
+                                    .setPositiveButton("确定") { _, _ ->
+                                        result?.confirm()
+                                    }
+                                    .setOnCancelListener {
+                                        result?.confirm()
+                                    }
+                                    .show()
+                            }.isSuccess
+                            if (!shown) result?.confirm()
+                            return true
+                        }
+
+                        override fun onJsConfirm(
+                            view: WebView?,
+                            pageUrl: String?,
+                            message: String?,
+                            result: JsResult?,
+                        ): Boolean {
+                            val shown = runCatching {
+                                AlertDialog.Builder(ctx)
+                                    .setMessage(message ?: "")
+                                    .setPositiveButton("确定") { _, _ ->
+                                        result?.confirm()
+                                    }
+                                    .setNegativeButton("取消") { _, _ ->
+                                        result?.cancel()
+                                    }
+                                    .setOnCancelListener {
+                                        result?.cancel()
+                                    }
+                                    .show()
+                            }.isSuccess
+                            if (!shown) result?.cancel()
+                            return true
+                        }
+
+                        override fun onJsPrompt(
+                            view: WebView?,
+                            pageUrl: String?,
+                            message: String?,
+                            defaultValue: String?,
+                            result: JsPromptResult?,
+                        ): Boolean {
+                            val input = EditText(ctx).apply {
+                                setText(defaultValue ?: "")
+                                setSelection(text.length)
+                            }
+                            val shown = runCatching {
+                                AlertDialog.Builder(ctx)
+                                    .setMessage(message ?: "")
+                                    .setView(input)
+                                    .setPositiveButton("确定") { _, _ ->
+                                        result?.confirm(
+                                            input.text.toString(),
+                                        )
+                                    }
+                                    .setNegativeButton("取消") { _, _ ->
+                                        result?.cancel()
+                                    }
+                                    .setOnCancelListener {
+                                        result?.cancel()
+                                    }
+                                    .show()
+                            }.isSuccess
+                            if (!shown) result?.cancel()
+                            return true
+                        }
+
+                        override fun onCreateWindow(
+                            view: WebView?,
+                            isDialog: Boolean,
+                            isUserGesture: Boolean,
+                            resultMsg: Message?,
+                        ): Boolean {
+                            // 临时 WebView 只为接住新窗口的首个
+                            // URL，再加载回登录 WebView 本身，
+                            // 不真开第二个窗口
+                            val transport = resultMsg?.obj
+                                as? WebView.WebViewTransport
+                                ?: return false
+                            val popup = WebView(ctx)
+                            popup.webViewClient =
+                                object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        popupView: WebView?,
+                                        request: WebResourceRequest?,
+                                    ): Boolean {
+                                        val uri = request?.url
+                                            ?: return true
+                                        // about:blank 等占位导航不
+                                        // 许加载回主视图冲掉登录页
+                                        val scheme =
+                                            uri.scheme?.lowercase()
+                                        if (scheme == "http" ||
+                                            scheme == "https"
+                                        ) {
+                                            loginWebView.loadUrl(
+                                                uri.toString(),
+                                            )
+                                        } else {
+                                            handleExternalScheme(uri)
+                                        }
+                                        popup.post { popup.destroy() }
+                                        return true
+                                    }
+                                }
+                            transport.webView = popup
+                            resultMsg.sendToTarget()
+                            return true
                         }
                     }
                     tag = url

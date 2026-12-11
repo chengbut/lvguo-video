@@ -5,6 +5,7 @@ import android.util.Base64
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
@@ -82,6 +83,13 @@ fun mediaSourceFor(
         DefaultDataSource.Factory(context, httpFactory)
 
     val builder = MediaItem.Builder().setUri(variant.url)
+        // 显式 MIME 定提取器/源类型，与 VariantGate 探针容器
+        // 结论一致：不设时 DefaultMediaSourceFactory 按 URL
+        // 扩展名猜，无扩展名/伪装扩展名的直链（progressive
+        // MP4 挂 .bin、HLS 挂 .mp4）会选错源类型直接报错
+        .also { itemBuilder ->
+            mimeTypeFor(variant)?.let { itemBuilder.setMimeType(it) }
+        }
         .setMediaMetadata(
             MediaMetadata.Builder()
                 .setTitle(title.ifBlank { null })
@@ -124,6 +132,12 @@ fun mediaSourceFor(
                     " 主机 ${hostOf(variant.url)}",
             )
         } else {
+            // 与 ClearKey 行对称：解密层路由成功落日记，
+            // 日记无此行 = 根本没进解密层（选流/密钥问题），
+            // 有此行无「CENC解密层开启」= 卡在解析/取数
+            DiaryStore.add(
+                "CENC解密层路由（${containerOf(variant)}）：主机 ${hostOf(variant.url)}",
+            )
             dataSourceFactory = CencDecryptDataSourceFactory(
                 dataSourceFactory, keyBytes,
             )
@@ -136,21 +150,47 @@ fun mediaSourceFor(
 }
 
 /**
- * 带密钥变体是否 HLS/DASH（走 ClearKey）而非 MP4（走解密层）。
- * VariantGate 探针容器结论优先；未探到时按 URL 路径扩展名判。
- * 两者都判不出时按 MP4 处理——解密层解析失败会明确报错进
- * 恢复链，好过 ClearKey 对 progressive MP4 静默黑屏。
+ * 变体容器判定：VariantGate 探针结论优先（字节头/Content-Type
+ * 实测），未探到才按 URL 路径扩展名。返回
+ * HLS/DASH/MP4/TS/UNKNOWN，与探针容器名同口径。
  */
-private fun isHlsOrDash(variant: UiVariant): Boolean {
-    when (variant.probeContainer.uppercase()) {
-        "HLS", "DASH" -> return true
-        "MP4", "TS" -> return false
+private fun containerOf(variant: UiVariant): String {
+    when (val probed = variant.probeContainer.uppercase()) {
+        "HLS", "DASH", "MP4", "TS" -> return probed
     }
     val path = variant.url.substringBefore('?').substringBefore('#')
         .lowercase()
-    return path.endsWith(".m3u8") || path.endsWith(".m3u") ||
-        path.endsWith(".mpd")
+    return when {
+        path.endsWith(".m3u8") || path.endsWith(".m3u") -> "HLS"
+        path.endsWith(".mpd") -> "DASH"
+        path.endsWith(".mp4") || path.endsWith(".m4v") ||
+            path.endsWith(".mov") -> "MP4"
+        path.endsWith(".ts") -> "TS"
+        else -> "UNKNOWN"
+    }
 }
+
+/**
+ * 带密钥变体是否 HLS/DASH（走 ClearKey）而非 MP4（走解密层）。
+ * 两者都判不出时按 MP4 处理——解密层解析失败会明确报错进
+ * 恢复链，好过 ClearKey 对 progressive MP4 静默黑屏。
+ */
+private fun isHlsOrDash(variant: UiVariant): Boolean =
+    containerOf(variant) in setOf("HLS", "DASH")
+
+/**
+ * MediaItem 显式 MIME：探针容器 -> MIME，提取器选择与探针
+ * 结论一致、不受 URL 扩展名摆布。容器判不出返回 null 不设，
+ * 交 Media3 按扩展名/嗅探兜底（乱设比不设更糟）。
+ */
+private fun mimeTypeFor(variant: UiVariant): String? =
+    when (containerOf(variant)) {
+        "MP4" -> MimeTypes.VIDEO_MP4
+        "HLS" -> MimeTypes.APPLICATION_M3U8
+        "DASH" -> MimeTypes.APPLICATION_MPD
+        "TS" -> MimeTypes.VIDEO_MP2T
+        else -> null
+    }
 
 private fun hostOf(url: String): String =
     runCatching { URL(url).host }.getOrNull()?.ifBlank { null } ?: "?"

@@ -17,7 +17,10 @@ import java.security.MessageDigest
  *
  * 解析结果按 URL+密钥哈希缓存（密钥本身绝不进日志/落盘，
  * 缓存键只用 SHA-256 哈希）；解密样本 LRU 上限 12MB。
- * 服务器不支持 Range 时整文件下载兜底（上限 128MB，超限报错）。
+ * 样本取数走 2MiB 对齐窗口：一次 Range 把窗口内全部样本
+ * 解密入缓存（整集约 5200 个样本逐个取数 = 5200 次请求，
+ * 窗口化后只剩文件大小/2MiB 次）。服务器不支持 Range 时
+ * 整文件下载兜底（上限 128MB，超限报错）。
  * 解析失败抛 IOException 进恢复链，绝不把密文喂解码器黑屏。
  */
 @OptIn(UnstableApi::class)
@@ -53,10 +56,14 @@ class CencDecryptDataSourceFactory(
 
     internal class Entry {
         val lock = Any()
+        /** 窗口取数串行锁：主/影子两个 DataSource 共用 Entry，
+         * 不串行会把同一窗口重复拉两遍。 */
+        val fetchLock = Any()
         @Volatile var index: CencMp4Index? = null
         @Volatile var wholeFile: ByteArray? = null
         @Volatile var fileLength: Long = -1L
         @Volatile var diaryLogged: Boolean = false
+        @Volatile var windowDiaryLogged: Boolean = false
         @Volatile var lastFailureDiaryAt: Long = 0L
 
         private val sampleCache = LinkedHashMap<Long, ByteArray>(16, 0.75f, true)
@@ -244,19 +251,105 @@ class CencDecryptDataSourceFactory(
             if (sample.size > MAX_SAMPLE_BYTES) {
                 throw IOException("CENC 样本过大（${sample.size} 字节）")
             }
-            val cipherBytes = resolvedEntry.wholeFile?.let { whole ->
+            resolvedEntry.wholeFile?.let { whole ->
                 if (sample.end > whole.size) {
                     throw IOException("CENC 样本越界（整文件兜底）")
                 }
-                whole.copyOfRange(sample.offset.toInt(), sample.end.toInt())
-            } ?: fetchRangeExact(
-                uri ?: throw IOException("CENC 解密层未打开"),
-                sample.offset,
-                sample.size.toInt(),
-            ).bytes
-            val plain = index!!.decryptSample(sample, cipherBytes, key)
-            resolvedEntry.cacheSample(sample.offset, plain)
-            return plain
+                val plain = index!!.decryptSample(
+                    sample,
+                    whole.copyOfRange(sample.offset.toInt(), sample.end.toInt()),
+                    key,
+                )
+                resolvedEntry.cacheSample(sample.offset, plain)
+                return plain
+            }
+            // 窗口取数串行 + 锁内复查缓存：并发实例等到锁时
+            // 样本多半已被先行者整窗解密入缓存，直接复用
+            synchronized(resolvedEntry.fetchLock) {
+                resolvedEntry.cachedSample(sample.offset)?.let { return it }
+                return fetchWindowDecrypting(resolvedEntry, sample)
+            }
+        }
+
+        /**
+         * 2MiB 对齐窗口取数：一次 Range 拉下覆盖 [sample] 的窗口，
+         * 把窗口内完整落入的全部样本（音视频交错都在内）逐个
+         * 解密入 LRU 缓存，后续样本命中缓存零请求。样本跨窗口
+         * 边界时窗口尾延长到样本尾，仍只发一次请求；样本本身
+         * 大于窗口时退回整样本精确取数（内存有界，不整窗缓存）。
+         * 调用方须持 entry.fetchLock。
+         */
+        private fun fetchWindowDecrypting(
+            resolvedEntry: Entry,
+            sample: CencSample,
+        ): ByteArray {
+            val idx = index ?: throw IOException("CENC 解密层未打开")
+            val target = uri ?: throw IOException("CENC 解密层未打开")
+            if (sample.size > WINDOW_BYTES) {
+                val plain = idx.decryptSample(
+                    sample,
+                    fetchRangeExact(target, sample.offset, sample.size.toInt()).bytes,
+                    key,
+                )
+                resolvedEntry.cacheSample(sample.offset, plain)
+                return plain
+            }
+            val windowStart = sample.offset - sample.offset % WINDOW_BYTES
+            var windowEnd = maxOf(windowStart + WINDOW_BYTES, sample.end)
+            val knownLength = resolvedEntry.fileLength
+            if (knownLength > 0) windowEnd = minOf(windowEnd, knownLength)
+            if (windowEnd < sample.end) {
+                throw IOException("CENC 样本越界（文件长 $knownLength）")
+            }
+            val want = (windowEnd - windowStart).toInt()
+            // 文件长未知时窗口可能越过 EOF：非 exact 取数、EOF 截断，
+            // 再校验请求样本被完整覆盖，截断到样本内才报错
+            val fetched = fetchRange(target, windowStart, want, exact = false)
+            if (fetched.totalLength > 0) {
+                resolvedEntry.fileLength = fetched.totalLength
+            } else if (fetched.bytes.size < want) {
+                // 读不满 = 撞到 EOF，文件长就此定版，后续窗口钳尾
+                resolvedEntry.fileLength = windowStart + fetched.bytes.size
+            }
+            val fetchedEnd = windowStart + fetched.bytes.size
+            if (fetchedEnd < sample.end) {
+                throw IOException(
+                    "CENC 窗口取数截断：样本尾 ${sample.end} 只取到 $fetchedEnd",
+                )
+            }
+            if (!resolvedEntry.windowDiaryLogged) {
+                resolvedEntry.windowDiaryLogged = true
+                DiaryStore.add(
+                    "CENC解密层窗口取数开启：${WINDOW_BYTES / 1024 / 1024}MiB 窗口" +
+                        "批量解密入缓存 主机 ${target.host ?: "?"}",
+                )
+            }
+            var requested: ByteArray? = null
+            for (candidate in idx.samplesIntersecting(windowStart, fetchedEnd)) {
+                if (candidate.offset < windowStart ||
+                    candidate.end > fetchedEnd ||
+                    candidate.size > MAX_SAMPLE_BYTES
+                ) {
+                    continue
+                }
+                if (candidate.offset != sample.offset &&
+                    resolvedEntry.cachedSample(candidate.offset) != null
+                ) {
+                    continue // 已在缓存，不重复解密
+                }
+                val from = (candidate.offset - windowStart).toInt()
+                val plain = idx.decryptSample(
+                    candidate,
+                    fetched.bytes.copyOfRange(from, from + candidate.size.toInt()),
+                    key,
+                )
+                // cacheSample 内部按 12MB 上限 LRU 淘汰；请求样本
+                // 明文另持引用返回，纵被后续入缓存淘汰也不丢
+                resolvedEntry.cacheSample(candidate.offset, plain)
+                if (candidate.offset == sample.offset) requested = plain
+            }
+            return requested
+                ?: throw IOException("CENC 窗口未覆盖请求样本（偏移 ${sample.offset}）")
         }
 
         override fun getUri(): Uri? = uri
@@ -298,6 +391,9 @@ class CencDecryptDataSourceFactory(
                                         ""
                                     }) +
                                     " 加密轨 ${parsed.encryptedTrackCount} 样本 ${parsed.samples.size}" +
+                                    // 成功路径同样落轨诊断：与失败/
+                                    // 无加密轨行同口径对照定位结构
+                                    "（${parsed.diagnostics}）" +
                                     " 主机 ${target.host ?: "?"}"
                             } else {
                                 "CENC解密层：无加密轨，按明文 MP4 直通" +
@@ -494,6 +590,19 @@ class CencDecryptDataSourceFactory(
                 )
                 val headers = upstream.responseHeaders
                 val contentRange = headerValue(headers, "Content-Range")
+                // Content-Range 起点必须与请求 position 一致：
+                // 服务器/CDN 回错位区间时字节整体错位，解密出
+                // 垃圾喂解码器只会报 Invalid NAL——明确报错进
+                // 恢复链，好过黑屏。无此头（本地文件/200 整文件
+                // 由上游跳字节对齐）不判。
+                parseContentRangeStart(contentRange)?.let { rangeStart ->
+                    if (rangeStart != position) {
+                        throw IOException(
+                            "CENC Content-Range 起点不符：" +
+                                "请求 $position 服务器回 $rangeStart",
+                        )
+                    }
+                }
                 val contentLength = headerValue(headers, "Content-Length")
                     ?.toLongOrNull() ?: -1L
                 val totalLength = parseContentRangeTotal(contentRange)
@@ -540,11 +649,21 @@ class CencDecryptDataSourceFactory(
             val total = contentRange.substringAfterLast('/', "")
             return total.toLongOrNull()?.takeIf { it > 0 }
         }
+
+        /** "bytes 123-456/789" -> 123；形态不符返回 null 不判。 */
+        private fun parseContentRangeStart(contentRange: String?): Long? {
+            if (contentRange.isNullOrBlank()) return null
+            val range = contentRange.substringAfter(' ', "").trim()
+            val start = range.substringBefore('-', "")
+            return start.toLongOrNull()?.takeIf { it >= 0 }
+        }
     }
 }
 
 private const val MAX_CACHED_ENTRIES = 4
 private const val SAMPLE_CACHE_BYTES = 12 * 1024 * 1024
+/** 样本窗口取数大小：2MiB 对齐，一窗解密入缓存约数百样本。 */
+private const val WINDOW_BYTES = 2L * 1024 * 1024
 private const val MAX_WHOLE_FILE_BYTES = 128L * 1024 * 1024
 private const val MAX_SAMPLE_BYTES = 64L * 1024 * 1024
 private const val MAX_TOP_BOXES = 64

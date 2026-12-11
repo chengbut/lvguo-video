@@ -2556,6 +2556,10 @@ class AppState(context: Context) {
                     val raw = try {
                         engine.account(manifest.loginEntry, null)
                     } catch (e: Exception) {
+                        // 超时换通道重试只会把等待翻倍，直接报
+                        if (e.message?.contains("超时") == true) {
+                            throw e
+                        }
                         engine.accountEntry(manifest.loginEntry)
                     }
                     unwrapAccountEnvelope(raw)
@@ -2645,8 +2649,23 @@ class AppState(context: Context) {
         loginRequest = null
         message = "正在确认登录状态…"
         scope.launch {
-            val outcome = withContext(Dispatchers.IO) {
+            var outcome = withContext(Dispatchers.IO) {
                 pullSessionBlocking(request.moduleId)
+            }
+            // 会话可能在关页后几秒才落到模块服务端：reason=
+            // no-session 时隔 2 秒、5 秒各重试一次，只问一次
+            // 就报未登录会把已验完码的用户误判成登录失败
+            for (retryDelayMs in listOf(2_000L, 5_000L)) {
+                if (outcome.loggedIn ||
+                    outcome.reason != "no-session"
+                ) {
+                    break
+                }
+                message = "正在确认登录状态…（会话可能还在路上，自动重试）"
+                delay(retryDelayMs)
+                outcome = withContext(Dispatchers.IO) {
+                    pullSessionBlocking(request.moduleId)
+                }
             }
             refreshAccountStatus(request.moduleId)
             when {
@@ -2655,6 +2674,10 @@ class AppState(context: Context) {
                     modules.firstOrNull { it.id == request.moduleId }
                         ?.let { syncHistory(it) }
                 }
+                outcome.reason == "no-session" ->
+                    message = "未完成验证：模块还没收到登录会话。" +
+                        "若已在页面里登录成功，稍后点「同步历史」" +
+                        "即可接回；也可以重新打开登录页再试"
                 outcome.error.isNotEmpty() ->
                     message = "未完成登录：${outcome.error}"
                 else -> message = "未完成登录，模块仍显示未登录"
@@ -2665,12 +2688,19 @@ class AppState(context: Context) {
     private data class PullSessionOutcome(
         val loggedIn: Boolean,
         val error: String = "",
+        /** 模块给的失败分类（no-session 等），无此字段为空。 */
+        val reason: String = "",
+        val serviceVersion: String = "",
     )
 
     /**
      * 后台线程调用：account("pullSession")，缺失时退
-     * accountEntry。模块返回 {ok,data:{ok,loggedIn,error}}，
-     * 内层 ok=false 是「还没收到会话」等真实原因，原样带回。
+     * accountEntry。模块返回 {ok,data:{loggedIn,reason,error,
+     * serviceVersion}}，reason 是失败分类枚举（no-session=
+     * 会话还没到）。先直接读嵌套 data 再走信封解包：外层
+     * ok=false 时解包会抛错把 reason 一起丢掉，日记和重试
+     * 判断就都拿不到分类。日记只记 reason/error/
+     * serviceVersion，绝不记票据/会话值。
      */
     private fun pullSessionBlocking(moduleId: String): PullSessionOutcome {
         val engine = moduleStore.engineFor(moduleId)
@@ -2679,37 +2709,65 @@ class AppState(context: Context) {
             try {
                 engine.account("pullSession", null)
             } catch (e: Exception) {
+                // 超时不是「没导出 account」，换通道重试只会
+                // 把等待翻倍，直接报超时
+                if (e.message?.contains("超时") == true) throw e
                 engine.accountEntry("pullSession")
             }
         } catch (e: Exception) {
             DiaryStore.add("登录会话取回失败：模块 $moduleId（${e.message}）")
             return PullSessionOutcome(false, e.message ?: "取回登录会话失败")
         }
-        val data = try {
-            unwrapAccountEnvelope(raw)
-        } catch (e: Exception) {
-            DiaryStore.add("登录会话取回失败：模块 $moduleId（${e.message}）")
-            return PullSessionOutcome(false, e.message ?: "取回登录会话失败")
-        } as? JSONObject
-            ?: return PullSessionOutcome(false, "模块未返回登录会话结果")
+        val nested = (raw as? JSONObject)?.optJSONObject("data")
+        val data = when {
+            nested != null &&
+                (nested.has("loggedIn") || nested.has("reason")) -> nested
+            else -> try {
+                unwrapAccountEnvelope(raw)
+            } catch (e: Exception) {
+                // 解包抛错但嵌套 data 里有分类时仍以分类为准
+                if (nested == null) {
+                    DiaryStore.add(
+                        "登录会话取回失败：模块 $moduleId（${e.message}）",
+                    )
+                    return PullSessionOutcome(
+                        false, e.message ?: "取回登录会话失败",
+                    )
+                }
+                nested
+            } as? JSONObject
+                ?: return PullSessionOutcome(false, "模块未返回登录会话结果")
+        }
         val loggedIn = ModuleJson.bool(data.opt("loggedIn"))
         val count = ModuleJson.int(data.opt("historyCount"))
+        val reason = ModuleJson.str(data.opt("reason"))
+        val error = ModuleJson.str(data.opt("error"))
+            .ifEmpty { ModuleJson.str(data.opt("message")) }
+        val serviceVersion = ModuleJson.str(data.opt("serviceVersion"))
         DiaryStore.add(
             "登录会话取回：模块 $moduleId " +
                 if (loggedIn) {
                     "已登录（模块内历史 $count 条）"
                 } else {
                     "未登录"
-                },
+                } +
+                (if (reason.isNotEmpty()) " reason=$reason" else "") +
+                (if (!loggedIn && error.isNotEmpty()) {
+                    " error=$error"
+                } else {
+                    ""
+                }) +
+                (if (serviceVersion.isNotEmpty()) {
+                    " serviceVersion=$serviceVersion"
+                } else {
+                    ""
+                }),
         )
         return PullSessionOutcome(
             loggedIn = loggedIn,
-            error = if (loggedIn) {
-                ""
-            } else {
-                ModuleJson.str(data.opt("error"))
-                    .ifEmpty { ModuleJson.str(data.opt("message")) }
-            },
+            error = if (loggedIn) "" else error,
+            reason = reason,
+            serviceVersion = serviceVersion,
         )
     }
 

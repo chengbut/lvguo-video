@@ -70,7 +70,8 @@ import javax.crypto.spec.SecretKeySpec
  * exclusive 锁/状态文件）由一份共享 HostBridge 持有（同 iOS
  * ModuleSharedState）。公开 API 全部同步阻塞，调用方须在后台线程调用
  * （不要在主线程）；借不到实例时排队等待至多 60 秒。单次调用 60 秒
- * 超时（对齐 Go moduleCallTimeout）：Rhino 靠指令计数观察器在 JS 层
+ * 超时（对齐 Go moduleCallTimeout；账号慢动作 180 秒，见
+ * accountTimeoutMs）：Rhino 靠指令计数观察器在 JS 层
  * 中断（deadline 按线程隔离，见 DeadlineContextFactory）；超时实例
  * 报废不回池、腾名额新建顶上（同 iOS），卡在网络请求里的线程靠请求
  * 自身超时收口后自毁。
@@ -176,12 +177,38 @@ class ModuleEngine(
     }
 
     /** account(command, payload) → 账号命令（登录入口/历史同步走这里）。 */
-    fun account(command: String, payload: Any?): Any? =
-        call("account", JSONArray().put(command).put(payload ?: JSONObject.NULL))
+    fun account(command: String, payload: Any?): Any? = call(
+        "account",
+        JSONArray().put(command).put(payload ?: JSONObject.NULL),
+        accountTimeoutMs(command),
+    )
 
     /** accountEntry(action, payload)：单入口账号通道（status/history/pullSession）。 */
     fun accountEntry(action: String, payload: JSONObject = JSONObject()): Any? =
-        call("accountEntry", JSONArray().put(action).put(payload))
+        call(
+            "accountEntry",
+            JSONArray().put(action).put(payload),
+            accountTimeoutMs(action),
+        )
+
+    /**
+     * 账号慢动作超时：pullSession/loginPage/history 等在模块
+     * 内部还要拉会话+同步历史，60 秒会在会话已落地的路上
+     * 误报超时；放宽到 180 秒。status/logout 等快查保持
+     * 60 秒，模块真卡死时不拖住状态刷新。loginEntry/
+     * historySyncEntry 是清单自报的命令名，一并认。
+     */
+    private fun accountTimeoutMs(action: String): Long =
+        if (action in SLOW_ACCOUNT_ACTIONS ||
+            (manifest.loginEntry.isNotEmpty() &&
+                action == manifest.loginEntry) ||
+            (manifest.historySyncEntry.isNotEmpty() &&
+                action == manifest.historySyncEntry)
+        ) {
+            ACCOUNT_CALL_TIMEOUT_MS
+        } else {
+            CALL_TIMEOUT_MS
+        }
 
     /** 模块是否声明榜单能力（manifest capabilities 含 rankings）。 */
     val supportsRankings: Boolean
@@ -400,13 +427,17 @@ class ModuleEngine(
 
     // MARK: - 调用通道（参数/结果走 JSON，同 Go call / iOS invoker）
 
-    private fun call(function: String, arguments: JSONArray): Any? {
+    private fun call(
+        function: String,
+        arguments: JSONArray,
+        timeoutMs: Long = CALL_TIMEOUT_MS,
+    ): Any? {
         val instance = acquireInstance()
         val future = instance.executor.submit<Any?> {
-            invokeSync(instance, function, arguments)
+            invokeSync(instance, function, arguments, timeoutMs)
         }
         return try {
-            val result = future.get(CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            val result = future.get(timeoutMs, TimeUnit.MILLISECONDS)
             releaseInstance(instance)
             result
         } catch (e: TimeoutException) {
@@ -476,12 +507,17 @@ class ModuleEngine(
         }
     }
 
-    private fun invokeSync(instance: Instance, function: String, arguments: JSONArray): Any? {
+    private fun invokeSync(
+        instance: Instance,
+        function: String,
+        arguments: JSONArray,
+        timeoutMs: Long = CALL_TIMEOUT_MS,
+    ): Any? {
         ensureLoaded(instance)
         val text = if (instance.webView != null) {
-            invokeWeb(instance, function, arguments)
+            invokeWeb(instance, function, arguments, timeoutMs)
         } else {
-            invokeRhino(instance, function, arguments)
+            invokeRhino(instance, function, arguments, timeoutMs)
         }
         if (text == "null" || text == "undefined") return null
         return when {
@@ -491,7 +527,12 @@ class ModuleEngine(
         }
     }
 
-    private fun invokeRhino(instance: Instance, function: String, arguments: JSONArray): String {
+    private fun invokeRhino(
+        instance: Instance,
+        function: String,
+        arguments: JSONArray,
+        timeoutMs: Long = CALL_TIMEOUT_MS,
+    ): String {
         val cx = DeadlineContextFactory.enterCx()
         try {
             cx.optimizationLevel = -1 // 解释模式：Android 不能生成 JVM 字节码
@@ -499,7 +540,7 @@ class ModuleEngine(
             val sc = instance.scope
                 ?: throw ModuleException(instance.loadError ?: "模块代码加载失败")
             DeadlineContextFactory.deadlineMs.set(
-                System.currentTimeMillis() + CALL_TIMEOUT_MS
+                System.currentTimeMillis() + timeoutMs
             )
             val invoker = ScriptableObject.getProperty(sc, "__invoke")
             val result = try {
@@ -758,11 +799,12 @@ class ModuleEngine(
         instance: Instance,
         function: String,
         arguments: JSONArray,
+        timeoutMs: Long = CALL_TIMEOUT_MS,
     ): String {
         val script = "window.__invokeJson(" +
             JSONObject.quote(function) + "," +
             JSONObject.quote(arguments.toString()) + ")"
-        val raw = evaluateWeb(instance, script, CALL_TIMEOUT_MS)
+        val raw = evaluateWeb(instance, script, timeoutMs)
             ?: throw ModuleException(
                 synchronized(instance.consoleErrors) {
                     instance.consoleErrors.lastOrNull()
@@ -782,7 +824,7 @@ class ModuleEngine(
      * 主线程 evaluateJavascript 并阻塞等回调。返回值是脚本返回的
      * 字符串（evaluateJavascript 的 JSON 编码在此解开）；脚本抛错/
      * 语法错误时回调给 "null"，这里返回 null 由调用方结合 console
-     * 错误报错。超时返回 null（外层 call 的 60 秒超时负责报废实例）。
+     * 错误报错。超时返回 null（外层 call 的超时负责报废实例）。
      */
     private fun evaluateWeb(
         instance: Instance,
@@ -819,6 +861,13 @@ class ModuleEngine(
 
     companion object {
         private const val CALL_TIMEOUT_MS = 60_000L
+
+        /** 账号慢动作（取会话/登录页/历史同步）超时，见 accountTimeoutMs。 */
+        private const val ACCOUNT_CALL_TIMEOUT_MS = 180_000L
+
+        private val SLOW_ACCOUNT_ACTIONS = setOf(
+            "pullSession", "loginPage", "history", "pushHistory",
+        )
 
         /** 同模块并行实例上限（对齐 Go moduleInstanceLimit / iOS 池 limit）。 */
         private const val INSTANCE_LIMIT = 4

@@ -331,6 +331,10 @@ fun PlayerScreen(
     // Batch 7：内核路由 / 失败换核 / 路由提示（对齐 iOS 双内核语义）
     var kernel by remember { mutableStateOf(PlaybackHolder.currentKernel) }
     var kernelOverride by remember { mutableStateOf<PlaybackKernel?>(null) }
+    // 换核钉住只对失败的那个地址生效：恢复链换到别的变体
+    // （尤其带钥 HLS/DASH 必须系统内核 ClearKey）时旧钉住
+    // 不许继续压过路由，否则新变体被钉死在错的核上空转
+    var kernelOverrideUrl by remember { mutableStateOf("") }
     var kernelSwitchUsed by remember { mutableStateOf(false) }
     var noticeText by remember { mutableStateOf("") }
     // ticker 是长驻 effect，variant 是每帧重算的 val 会被冻住；
@@ -781,7 +785,7 @@ fun PlayerScreen(
         attempts = 0; refreshes = 0; chainStartedAt = 0L
         successCleared = false; formatConfirmUsed = false; reresolveUsed = 0
         // 换核预算随恢复预算重置；override 清掉后 load effect 回到正常路由
-        kernelSwitchUsed = false; kernelOverride = null
+        kernelSwitchUsed = false; kernelOverride = null; kernelOverrideUrl = ""
         shadow.adoptedChapter = -1; shadow.adoptedUrl = ""
         excludedUrls = emptySet(); deadHosts = emptySet(); hostFailCounts = emptyMap()
         recovering = false; recoveryText = ""; recoveryInFlight = false
@@ -819,7 +823,7 @@ fun PlayerScreen(
             shadow.listener = null
             player = PlaybackHolder.adopt(context, shadowPlayer, adoptedKernel)
             kernel = adoptedKernel
-            kernelOverride = null
+            kernelOverride = null; kernelOverrideUrl = ""
             // 影子无 surface 出不了首帧，STATE_READY 即首帧等价就绪门槛
             firstFrameSeen = true
             loadStartedAt = System.currentTimeMillis()
@@ -941,24 +945,40 @@ fun PlayerScreen(
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
         )
+        // 解析类（3001 Invalid NAL 等）挂在 Extractor 层：
+        // 两核共用同一套 Media3 Extractor，软件核只是换解码
+        // 渲染器——换核重试必然同错空转（加密流尤其：两核
+        // 拿到的是解密层同一份字节）。只有解码类失败换核
+        // 才真正「重试与上次不同」
+        val isParsing = error != null && error.errorCode in setOf(
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+        )
         val isDecoder = error != null && error.errorCode in setOf(
             PlaybackException.ERROR_CODE_DECODING_FAILED,
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
             PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
         )
-        // 格式/解码类失败先自动换核重试一次（对齐 iOS 双内核兜底）：
+        // 解码类失败先自动换核重试一次（对齐 iOS 双内核兜底）：
         // 换地址治不了的确定性失败，换内核才有意义。带密钥的
         // HLS/DASH 不换——ClearKey DRM 只在系统内核路径；带密钥
         // MP4 走 DataSource 解密层，两核看到的都是明文，可以换。
         // 放在排除集记账之前，
         // 免得同变体换核成功后还背着排除标记毒化后续恢复链。
-        // kernelOverride 钉住目标核，否则 reload 触发的 load effect
-        // 重新路由会把刚换的核又换回去。
+        // kernelOverride 钉住目标核（只对失败地址），否则 reload
+        // 触发的 load effect 重新路由会把刚换的核又换回去。
         val failedVariant = variant
         val drmBound = failedVariant != null &&
             failedVariant.decryptionKeyHex.isNotBlank() &&
             failedVariant.probeContainer.uppercase() in setOf("HLS", "DASH")
-        if ((isFormat || isDecoder) && !kernelSwitchUsed &&
+        if (isParsing && failedVariant != null) {
+            DiaryStore.add(
+                "解析类失败不换核：两核共用同一 Extractor，" +
+                    "换核只会同错重试，走重取址确认/干净终止"
+            )
+        }
+        if (isDecoder && !kernelSwitchUsed &&
             failedVariant != null && !drmBound
         ) {
             kernelSwitchUsed = true
@@ -977,6 +997,7 @@ fun PlayerScreen(
             player = PlaybackHolder.acquire(context, target)
             kernel = target
             kernelOverride = target
+            kernelOverrideUrl = failedVariant.url
             recovering = false; recoveryText = ""
             player.volume = if (muted) 0f else 1f
             player.setPlaybackParameters(PlaybackParameters(speed))
@@ -1034,6 +1055,23 @@ fun PlayerScreen(
                     val chosen = resolved?.firstOrNull { it.isDefault }
                         ?: resolved?.firstOrNull()
                     if (chosen == null) {
+                        terminalFailure(lastReason, currentRaw, current403)
+                        break
+                    }
+                    if (chosen.url == failedVariant?.url &&
+                        chosen.decryptionKeyHex ==
+                        failedVariant.decryptionKeyHex &&
+                        chosen.probeContainer == failedVariant.probeContainer
+                    ) {
+                        // 重取址还是同一地址同一密钥：格式类确定性
+                        // 失败重装同流只会同错空转，干净终止（用户
+                        // 可手动重试/换清晰度），不烧恢复预算。
+                        // 同址但补了密钥/容器结论变了是真不同的
+                        // 重试，放行
+                        DiaryStore.add(
+                            "恢复链：重取址仍是同一地址，格式类失败" +
+                                "不再同错重试，停止恢复"
+                        )
                         terminalFailure(lastReason, currentRaw, current403)
                         break
                     }
@@ -1239,15 +1277,39 @@ fun PlayerScreen(
             .takeIf { pendingStartMs > 1000L || skipIntroSec > 0 } ?: 0L
         loadStartPosMs = start
         // 内核路由（Batch 7）：偏好/源记忆/加密约束由 KernelRouter 定核，
-        // 失败换核的 kernelOverride 优先于路由结论。定核与现任不同
-        // （或 holder 里的播放器已被换掉）才整机重建并重套音量/倍速。
+        // 失败换核的 kernelOverride 优先于路由结论——但只对换核时
+        // 失败的那个地址：换了变体（恢复链改选/手动切清晰度）旧
+        // 钉住作废回路由，尤其带钥 HLS/DASH 必须回系统内核走
+        // ClearKey，不许被钉在软件核上。钉住生效时路由不落日记，
+        // 免得日记写「加密流固定走系统内核」实际却在软件核重试，
+        // 看着像路由把核换回去空转。定核与现任不同（或 holder
+        // 里的播放器已被换掉）才整机重建并重套音量/倍速。
+        val overrideApplies = kernelOverride != null &&
+            kernelOverrideUrl == variant.url
+        if (kernelOverride != null && !overrideApplies) {
+            DiaryStore.add(
+                "失败换核钉住作废：已换地址，回正常路由定核"
+            )
+            kernelOverride = null; kernelOverrideUrl = ""
+        }
         val decision = KernelRouter.decide(
             KernelPreference.fromRaw(kernelPreference),
             request.drama.source.ifEmpty { null },
             variant.url,
             variant.decryptionKeyHex.isNotBlank(),
+            log = !overrideApplies,
         )
-        val routedKernel = kernelOverride ?: decision.kernel
+        val routedKernel = if (overrideApplies) {
+            kernelOverride!!
+        } else {
+            decision.kernel
+        }
+        if (overrideApplies && routedKernel != decision.kernel) {
+            DiaryStore.add(
+                "失败换核钉住${routedKernel.displayName}重试" +
+                    "（路由结论 ${decision.kernel.displayName} 不覆盖）"
+            )
+        }
         if (routedKernel != PlaybackHolder.currentKernel ||
             player !== PlaybackHolder.peek()
         ) {
@@ -1257,7 +1319,7 @@ fun PlayerScreen(
             player.playWhenReady = true
         }
         kernel = routedKernel
-        if (kernelOverride == null) {
+        if (!overrideApplies) {
             decision.notice?.let {
                 noticeText = it
                 DiaryStore.add("路由：$it")
