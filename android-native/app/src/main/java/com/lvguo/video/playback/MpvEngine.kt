@@ -198,14 +198,14 @@ class MpvEngine private constructor(
         // FFmpeg lavf 的 http/https 已够用
         setOption("curl-enabled", "no")
         setOption("cache", "yes")
-        setOption("cache-secs", "60")
-        setOption("demuxer-max-bytes", "64MiB")
+        setOption("cache-secs", "120")
+        setOption("demuxer-max-bytes", "128MiB")
         setOption("demuxer-max-back-bytes", "16MiB")
-        setOption("demuxer-readahead-secs", "20")
+        setOption("demuxer-readahead-secs", "30")
         // 起播不等缓存攒够：首帧尽快，卡顿时只等 1 秒
         setOption("cache-pause-initial", "no")
-        setOption("cache-pause-wait", "1")
-        setOption("stream-buffer-size", "1MiB")
+        setOption("cache-pause-wait", "2")
+        setOption("stream-buffer-size", "4MiB")
         setOption("network-timeout", "20")
         setOption("hr-seek", "no")
         // 不让 mpv 自己抢音频焦点策略/音量键，UI 层管
@@ -561,7 +561,7 @@ class MpvEngine private constructor(
     }
 
     companion object {
-        private val HWDEC_CHAIN = listOf("mediacodec,mediacodec-copy", "no")
+        private val HWDEC_CHAIN = listOf("mediacodec-copy", "mediacodec", "no")
         private val OPTIONAL_OPTIONS = setOf("curl-enabled", "cache-pause-initial", "profile", "stream-buffer-size", "hr-seek")
         private const val MAX_LOG_DIARY = 6
         private const val SURFACE_WAIT_MS = 3_000L

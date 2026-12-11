@@ -1471,7 +1471,7 @@ private fun FeedPage(
                 // 实际看了 3 秒以上记入 watched 集（1.7）
                 if (positionMs.longValue > 3_000) {
                 }
-                delay(500)
+                delay(1000)
             }
         }
     }
@@ -1521,8 +1521,8 @@ private fun FeedPage(
                     keyHex = mpvKeyHex(mpvVariant) ?: "",
                     startMs = positionMs.longValue,
                     loop = true,
-                    autoplay = false,
-                    muted = true,
+                    autoplay = true,
+                    muted = false,
                     proxyUrl = mpvProxyFor(
                         drama.source.ifBlank { null },
                     ),
@@ -1561,7 +1561,7 @@ private fun FeedPage(
                 ) {
                     firstFrameSeen = true
                 }
-                delay(500)
+                delay(1000)
             }
         }
     }

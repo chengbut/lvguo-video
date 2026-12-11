@@ -1244,11 +1244,32 @@ class AppState(context: Context) {
 
     // MARK: - 详情 / 章节
 
+    private val detailPrefetching = mutableSetOf<String>()
+    /** 首页预取详情/选集：进详情直接展示，不等网络。 */
+    fun prefetchDetail(drama: UiDrama) {
+        if (chaptersRaw[drama.id]?.isNotEmpty() == true) return
+        synchronized(detailPrefetching) {
+            if (!detailPrefetching.add(drama.id)) return
+        }
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { fetchDetail(drama) }
+            } catch (e: Exception) {
+                // 预取失败静默，进详情时正常加载
+            } finally {
+                synchronized(detailPrefetching) {
+                    detailPrefetching.remove(drama.id)
+                }
+            }
+        }
+    }
+
     fun openDrama(drama: UiDrama) {
         detailRequestId = drama.id
         detailDrama = drama
         detailChapters = chaptersRaw[drama.id]?.map { it.toUi() } ?: emptyList()
-        detailLoading = true
+        // 已预取到选集：立即展示，后台静默刷新，不转圈
+        detailLoading = detailChapters.isEmpty()
         scope.launch {
             try {
                 val detail = withContext(Dispatchers.IO) { fetchDetail(drama) }
@@ -1479,6 +1500,8 @@ class AppState(context: Context) {
         feedPageIndex = index
         feedPageItemId = items[index].id
         resolveFeed(items[index])
+        prefetchDetail(items[index])
+        items.getOrNull(index + 1)?.let { prefetchDetail(it) }
         // 预取下一条（影子预备播放器要用）与下下条地址（对齐 iOS +1/+2 预热）
         items.getOrNull(index + 1)?.let { resolveFeed(it) }
         items.getOrNull(index + 2)?.let { resolveFeed(it) }
