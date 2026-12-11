@@ -12,7 +12,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 254
+        versionCode = 255
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"
@@ -36,10 +36,10 @@ android {
             enableV2Signing = true
         }
     }
-    // 精简（2026-12-11）：FFmpeg（NextLib）四 ABI 压缩后约 9.9MB，
-    // x86/x86_64 两份约 5.1MB 对真机无用（仅模拟器），只留
-    // arm64-v8a + armeabi-v7a（TV 多为 32 位，不能砍 v7a）。
-    // 同时开 ABI splits：arm64 包再少一份 v7a FFmpeg（约 2.4MB），
+    // 精简（2026-12-11）：native 库四 ABI 对真机无用的是
+    // x86/x86_64（仅模拟器），只留 arm64-v8a + armeabi-v7a
+    // （TV 多为 32 位，不能砍 v7a）。libmpv 单 ABI native
+    // 约 26MB（未压缩），ABI splits 让 arm64 包不背 v7a 一份，
     // universal 包保留作兜底——发布时资产名带 ABI token
     // （lvguo-<版本>-android-phone-arm64-v8a.apk 等），
     // UpdateChecker.pickAsset 已按 SUPPORTED_ABIS 优先选匹配包、
@@ -88,9 +88,12 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.7.1")
     implementation("androidx.media3:media3-session:1.7.1")
     implementation("androidx.media3:media3-effect:1.7.1")
-    // 软件内核（双内核，对齐 iOS FFmpeg 内核）：NextLib 的 FFmpeg
-    // 视频+音频解码渲染器，版本与 media3 1.7.1 对齐（Maven Central）
-    implementation("io.github.anilbeesetti:nextlib-media3ext:1.7.1-0.9.0")
+    // libmpv 内核（255 起）：带密钥 progressive MP4 专用，
+    // FFmpeg mov demuxer 原生 CENC 解密（decryption_key）。
+    // Maven Central，minSdk 26，arm64+v7a+x86+x86_64
+    // （abiFilters 只留 arm 两份）。旧 NextLib 软件内核与
+    // 手写 CENC 解密层已删。
+    implementation("dev.jdtech.mpv:libmpv:1.1.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.mozilla:rhino:1.7.15")
     implementation("dev.chrisbanes.haze:haze:1.5.3")

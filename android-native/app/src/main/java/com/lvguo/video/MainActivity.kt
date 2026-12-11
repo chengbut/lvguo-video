@@ -686,7 +686,6 @@ fun LvguoApp(
                             autoAdvance = settings.autoAdvance,
                             danmakuEnabled = settings.danmakuEnabled,
                             danmakuPrefs = settings.danmakuPrefs,
-                            kernelPreference = settings.kernelPreference,
                             onPeekVariants = {
                                 if (req.fileRefs.isEmpty() &&
                                     req.chapterVariants.isEmpty()

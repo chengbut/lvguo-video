@@ -1,0 +1,526 @@
+package com.lvguo.video.playback
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Surface
+import com.lvguo.video.data.DiaryStore
+import dev.jdtech.mpv.MPVLib
+import java.net.URI
+import java.util.Locale
+
+/**
+ * libmpv 内核（255 起）：带密钥的 progressive MP4 专用。
+ *
+ * 背景：手写 CENC 解密层（CencMp4/CencDecryptDataSource）
+ * 在真机上因 tenc IV 布局差异整线失败，已删除；ExoPlayer
+ * 对 progressive MP4 又不触发 ClearKey。mpv/FFmpeg 的
+ * mov demuxer 原生支持 CENC（demuxer-lavf-o 的
+ * decryption_key），与 iOS 软件内核同源，是唯一现成通路。
+ * 无密钥 / HLS / DASH（ClearKey）仍走系统内核 ExoPlayer，
+ * 两核按流分工、不可互换，不再有用户选核/失败换核。
+ *
+ * 密钥只进 mpv 选项内存，绝不落盘、不进日记（日志脱敏
+ * 见 sanitizeLog）。回调统一切主线程。
+ */
+class MpvEngine private constructor(
+    private val mpv: MPVLib,
+    private val listener: Listener,
+) {
+    interface Listener {
+        fun onFirstFrame() {}
+        fun onPlayingChanged(playing: Boolean) {}
+        fun onBufferingChanged(buffering: Boolean) {}
+        fun onVideoSize(width: Int, height: Int) {}
+        fun onEnded() {}
+        fun onError(message: String) {}
+    }
+
+    private data class LoadRequest(
+        val url: String,
+        val headers: Map<String, String>,
+        val keyHex: String,
+        val startMs: Long,
+        val loop: Boolean,
+        val autoplay: Boolean,
+        val muted: Boolean,
+        val speed: Float,
+        val proxyUrl: String?,
+    )
+
+    private val main = Handler(Looper.getMainLooper())
+    @Volatile private var released = false
+    @Volatile private var surfaceAttached = false
+    @Volatile private var pendingLoad: LoadRequest? = null
+    @Volatile private var currentLoad: LoadRequest? = null
+    @Volatile private var firstFrameSeen = false
+    @Volatile private var fileLoaded = false
+    @Volatile private var loadStartedAt = 0L
+    @Volatile private var hwdecIndex = 0
+    @Volatile private var decoderHintSeen = false
+    @Volatile private var lastErrorLog = ""
+    @Volatile private var aspectMode = "fit"
+    private var logDiaryCount = 0
+
+    private val observer = object : MPVLib.EventObserver {
+        override fun event(eventId: Int) {
+            when (eventId) {
+                MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
+                    fileLoaded = true
+                    DiaryStore.add(
+                        "mpv文件已载入：主机 ${hostOf(currentLoad?.url)} " +
+                            "耗时 ${SystemClock.elapsedRealtime() - loadStartedAt}ms",
+                    )
+                    reportVideoSize()
+                }
+                MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
+                    // load/seek 后首帧真正上屏的信号（mpv 语义）
+                    if (!firstFrameSeen && currentLoad != null) {
+                        firstFrameSeen = true
+                        DiaryStore.add(
+                            "mpv首帧：主机 ${hostOf(currentLoad?.url)} " +
+                                "载入后 ${SystemClock.elapsedRealtime() - loadStartedAt}ms " +
+                                "hwdec=${HWDEC_CHAIN[hwdecIndex]}",
+                        )
+                        post { listener.onFirstFrame() }
+                    }
+                    post { listener.onBufferingChanged(false) }
+                }
+                MPVLib.MpvEvent.MPV_EVENT_VIDEO_RECONFIG -> reportVideoSize()
+            }
+        }
+
+        override fun eventEndFile(reason: Int, error: Int) {
+            if (released || currentLoad == null) return
+            when (reason) {
+                MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_EOF ->
+                    post { listener.onEnded() }
+                MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR ->
+                    handleLoadError(error)
+                // STOP/QUIT/REDIRECT：主动 stop 或重定向内部
+                // 处理，不算失败，不进恢复链
+                else -> Unit
+            }
+        }
+
+        override fun eventProperty(property: String) = Unit
+
+        override fun eventProperty(property: String, value: Long) {
+            if (property == "video-params/w" || property == "video-params/h") {
+                reportVideoSize()
+            }
+        }
+
+        override fun eventProperty(property: String, value: Double) = Unit
+
+        override fun eventProperty(property: String, value: Boolean) {
+            when (property) {
+                "pause" -> post { listener.onPlayingChanged(!value) }
+                "paused-for-cache" ->
+                    post { listener.onBufferingChanged(value) }
+            }
+        }
+
+        override fun eventProperty(property: String, value: String) = Unit
+    }
+
+    private val logObserver = object : MPVLib.LogObserver {
+        override fun logMessage(prefix: String, level: Int, text: String) {
+            val clean = sanitizeLog(text)
+            if (clean.isBlank()) return
+            val lower = clean.lowercase(Locale.US)
+            if ("mediacodec" in lower || "hwdec" in lower ||
+                "decoder" in lower || "codec" in lower
+            ) {
+                decoderHintSeen = true
+            }
+            // 只收 error/fatal 进日记且限量：mpv warn 刷屏会
+            // 把 500 条日记上限冲掉，排查反而没线索
+            if (level <= MPVLib.MpvLogLevel.MPV_LOG_LEVEL_ERROR) {
+                lastErrorLog = clean
+                synchronized(this@MpvEngine) {
+                    if (logDiaryCount < MAX_LOG_DIARY) {
+                        logDiaryCount++
+                        DiaryStore.add("mpv日志[$prefix] $clean")
+                    }
+                }
+            }
+        }
+    }
+
+    init {
+        mpv.addObserver(observer)
+        mpv.addLogObserver(logObserver)
+        runCatching { mpv.requestLogMessages("warn") }
+        // 选项必须在 init 前定（vo/gpu-context/hwdec/ao 是
+        // 初始化期选项，init 后改不生效或需重建 vo）
+        setOption("vo", "gpu")
+        setOption("gpu-context", "android")
+        setOption("hwdec", HWDEC_CHAIN[0])
+        setOption("ao", "audiotrack")
+        // 不走 curl 流：其 TLS CA 包在 Android 上不可靠，
+        // FFmpeg lavf 的 http/https 已够用
+        setOption("curl-enabled", "no")
+        setOption("cache", "yes")
+        setOption("demuxer-max-bytes", "64MiB")
+        setOption("demuxer-max-back-bytes", "32MiB")
+        setOption("demuxer-readahead-secs", "20")
+        setOption("cache-pause-initial", "no")
+        // 不让 mpv 自己抢音频焦点策略/音量键，UI 层管
+        setOption("keep-open", "no")
+        setOption("idle", "yes")
+        mpv.init()
+        observe("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+        observe("paused-for-cache", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+        observe("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+        observe("video-params/w", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+        observe("video-params/h", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+        DiaryStore.add("mpv内核创建（libmpv，加密MP4专用）")
+    }
+
+    private fun setOption(name: String, value: String) {
+        // setOptionString 返回 mpv error code，个别选项在
+        // 本构建不存在（如 curl-enabled）只记一行不阻断
+        val code = runCatching { mpv.setOptionString(name, value) }
+            .getOrDefault(-1)
+        if (code != 0 && name !in OPTIONAL_OPTIONS) {
+            DiaryStore.add("mpv选项设置失败：$name code=$code")
+        }
+    }
+
+    private fun observe(name: String, format: Int) {
+        runCatching { mpv.observeProperty(name, format) }
+    }
+
+    private fun post(block: () -> Unit) {
+        if (released) return
+        main.post { if (!released) block() }
+    }
+
+    private fun reportVideoSize() {
+        val w = runCatching { mpv.getPropertyInt("video-params/w") }
+            .getOrNull() ?: 0
+        val h = runCatching { mpv.getPropertyInt("video-params/h") }
+            .getOrNull() ?: 0
+        if (w > 0 && h > 0) post { listener.onVideoSize(w, h) }
+    }
+
+    /**
+     * 装载一条加密 MP4。surface 未就绪时先挂起，attach 后
+     * 立即执行（vo=gpu 无 surface 时 loadfile 会起不来或
+     * 黑屏）；3 秒仍无 surface 则照样载入（至少出声，
+     * surface 到达后 mpv 会补画面）。
+     */
+    fun load(
+        url: String,
+        headers: Map<String, String>,
+        keyHex: String,
+        startMs: Long = 0L,
+        loop: Boolean = false,
+        autoplay: Boolean = true,
+        muted: Boolean = false,
+        speed: Float = 1f,
+        proxyUrl: String? = null,
+    ) {
+        if (released) return
+        hwdecIndex = 0
+        val request = LoadRequest(
+            url, headers, keyHex, startMs, loop, autoplay,
+            muted, speed, proxyUrl,
+        )
+        DiaryStore.add(
+            "mpv路由：加密MP4走libmpv 主机 ${hostOf(url)} " +
+                "循环=$loop 起播=${startMs}ms",
+        )
+        if (surfaceAttached) {
+            executeLoad(request)
+        } else {
+            pendingLoad = request
+            main.postDelayed({
+                val pending = pendingLoad
+                if (!released && pending != null && !surfaceAttached) {
+                    DiaryStore.add("mpv等待surface超时，先行载入（画面后补）")
+                    pendingLoad = null
+                    executeLoad(pending)
+                }
+            }, SURFACE_WAIT_MS)
+        }
+    }
+
+    private fun executeLoad(request: LoadRequest) {
+        if (released) return
+        currentLoad = request
+        firstFrameSeen = false
+        fileLoaded = false
+        decoderHintSeen = false
+        lastErrorLog = ""
+        logDiaryCount = 0
+        loadStartedAt = SystemClock.elapsedRealtime()
+        // 每条流独立选项：解密密钥/请求头/代理/循环/起播点
+        // 都在 loadfile 前重设，上一条的绝不串到下一条
+        setOption("hwdec", HWDEC_CHAIN[hwdecIndex])
+        setOption("loop-file", if (request.loop) "inf" else "no")
+        setOption(
+            "start",
+            if (request.startMs > 0) {
+                (request.startMs / 1000.0).toString()
+            } else {
+                "none"
+            },
+        )
+        val userAgent = request.headers.entries.firstOrNull {
+            it.key.equals("User-Agent", ignoreCase = true)
+        }?.value
+        setOption("user-agent", userAgent ?: DEFAULT_USER_AGENT)
+        val headerFields = request.headers.entries
+            .filter { !it.key.equals("User-Agent", ignoreCase = true) }
+            .joinToString(",") { (name, value) ->
+                // mpv 字符串列表以逗号分隔，Cookie 值常含逗号/
+                // 分号：用 %字节数% 长度引用整条，防拆错位
+                mpvQuote("$name: $value")
+            }
+        setOption("http-header-fields", headerFields)
+        // 手动代理透传（http-proxy）；直连显式清空防环境
+        // 变量残留；auto 不设（mpv 不读 Android 系统代理，
+        // 与 ExoPlayer auto 的差异记入已知边界）
+        if (request.proxyUrl != null) {
+            setOption("http-proxy", request.proxyUrl)
+        }
+        setOption(
+            "demuxer-lavf-o",
+            "seg_max_retry=3,strict=experimental," +
+                "allowed_extensions=ALL," +
+                "protocol_whitelist=[http,https,tcp,tls,crypto,data,file]," +
+                "decryption_key=${request.keyHex}",
+        )
+        applyAspectMode()
+        runCatching {
+            mpv.setPropertyBoolean("pause", !request.autoplay)
+            mpv.setPropertyDouble("volume", if (request.muted) 0.0 else 100.0)
+            mpv.setPropertyDouble("speed", request.speed.toDouble())
+        }
+        runCatching { mpv.command(arrayOf("loadfile", request.url, "replace")) }
+            .onFailure {
+                DiaryStore.add("mpv loadfile异常：${sanitizeLog(it.message ?: "")}")
+                post { listener.onError("mpv载入失败") }
+            }
+    }
+
+    /**
+     * 首帧前失败且疑似硬解问题：mediacodec ->
+     * mediacodec-copy -> no 逐档重载同一条（位置保留），
+     * 全档失败才上报 UI 进恢复链。纯网络错误（文件没载
+     * 入且日志无解码线索）不烧 hwdec 档位、直接上报。
+     */
+    private fun handleLoadError(error: Int) {
+        val request = currentLoad ?: return
+        val decoderSuspect = decoderHintSeen || fileLoaded
+        if (!firstFrameSeen && decoderSuspect &&
+            hwdecIndex < HWDEC_CHAIN.lastIndex
+        ) {
+            val failed = HWDEC_CHAIN[hwdecIndex]
+            hwdecIndex++
+            DiaryStore.add(
+                "mpv硬解回退：$failed 失败（error=$error），" +
+                    "改 ${HWDEC_CHAIN[hwdecIndex]} 重载 主机 ${hostOf(request.url)}",
+            )
+            val resumeMs = positionMs()
+            main.post {
+                if (!released && currentLoad === request) {
+                    executeLoad(request.copy(startMs = resumeMs))
+                }
+            }
+            return
+        }
+        val detail = lastErrorLog.ifBlank { "mpv播放失败（error=$error）" }
+        DiaryStore.add(
+            "mpv播放失败：主机 ${hostOf(request.url)} error=$error $detail",
+        )
+        post { listener.onError(detail) }
+    }
+
+    fun attachSurface(surface: Surface) {
+        if (released) return
+        runCatching { mpv.attachSurface(surface) }
+        surfaceAttached = true
+        applyAspectMode()
+        pendingLoad?.let { pending ->
+            pendingLoad = null
+            executeLoad(pending)
+        }
+    }
+
+    fun detachSurface() {
+        if (released) return
+        surfaceAttached = false
+        runCatching { mpv.detachSurface() }
+    }
+
+    fun play() {
+        if (!released) runCatching { mpv.setPropertyBoolean("pause", false) }
+    }
+
+    fun pause() {
+        if (!released) runCatching { mpv.setPropertyBoolean("pause", true) }
+    }
+
+    val isPlaying: Boolean
+        get() = !released &&
+            runCatching { mpv.getPropertyBoolean("pause") }.getOrNull() == false
+
+    val isBuffering: Boolean
+        get() = !released &&
+            runCatching { mpv.getPropertyBoolean("paused-for-cache") }
+                .getOrNull() == true
+
+    fun positionMs(): Long {
+        if (released) return 0L
+        val sec = runCatching { mpv.getPropertyDouble("time-pos") }
+            .getOrNull() ?: return 0L
+        return (sec * 1000).toLong().coerceAtLeast(0L)
+    }
+
+    fun durationMs(): Long {
+        if (released) return 0L
+        val sec = runCatching { mpv.getPropertyDouble("duration") }
+            .getOrNull() ?: return 0L
+        return (sec * 1000).toLong().coerceAtLeast(0L)
+    }
+
+    /** 已缓冲到的位置（demuxer-cache-time），进度条缓冲段用。 */
+    fun bufferedMs(): Long {
+        if (released) return 0L
+        val sec = runCatching { mpv.getPropertyDouble("demuxer-cache-time") }
+            .getOrNull() ?: return positionMs()
+        return (sec * 1000).toLong().coerceAtLeast(positionMs())
+    }
+
+    fun seekTo(ms: Long) {
+        if (released) return
+        runCatching {
+            mpv.command(
+                arrayOf("seek", (ms.coerceAtLeast(0L) / 1000.0).toString(), "absolute"),
+            )
+        }
+    }
+
+    fun seekBy(deltaMs: Long) {
+        if (released) return
+        runCatching {
+            mpv.command(
+                arrayOf("seek", (deltaMs / 1000.0).toString(), "relative"),
+            )
+        }
+    }
+
+    fun setSpeed(speed: Float) {
+        if (!released) {
+            runCatching { mpv.setPropertyDouble("speed", speed.toDouble()) }
+        }
+    }
+
+    fun setMuted(muted: Boolean) {
+        if (!released) {
+            runCatching {
+                mpv.setPropertyDouble("volume", if (muted) 0.0 else 100.0)
+            }
+        }
+    }
+
+    /** fit=等比留黑边 / fill=裁切填满(panscan) / stretch=拉伸。 */
+    fun setAspectMode(mode: String) {
+        aspectMode = mode
+        applyAspectMode()
+    }
+
+    private fun applyAspectMode() {
+        if (released) return
+        runCatching {
+            when (aspectMode) {
+                "fill" -> {
+                    mpv.setPropertyBoolean("keepaspect", true)
+                    mpv.setPropertyDouble("panscan", 1.0)
+                }
+                "stretch" -> {
+                    mpv.setPropertyBoolean("keepaspect", false)
+                    mpv.setPropertyDouble("panscan", 0.0)
+                }
+                else -> {
+                    mpv.setPropertyBoolean("keepaspect", true)
+                    mpv.setPropertyDouble("panscan", 0.0)
+                }
+            }
+        }
+    }
+
+    /** 画面 EQ：mpv brightness/contrast/saturation 同为 -100..100。 */
+    fun setPictureEq(brightness: Int, contrast: Int, saturation: Int) {
+        if (released) return
+        runCatching {
+            mpv.setPropertyInt("brightness", brightness)
+            mpv.setPropertyInt("contrast", contrast)
+            mpv.setPropertyInt("saturation", saturation)
+        }
+    }
+
+    fun setSubtitleDelayMs(ms: Long) {
+        if (!released) {
+            runCatching { mpv.setPropertyDouble("sub-delay", ms / 1000.0) }
+        }
+    }
+
+    fun release() {
+        if (released) return
+        released = true
+        pendingLoad = null
+        currentLoad = null
+        runCatching { mpv.removeObserver(observer) }
+        runCatching { mpv.removeLogObserver(logObserver) }
+        runCatching { mpv.command(arrayOf("stop")) }
+        runCatching { mpv.detachSurface() }
+        runCatching { mpv.destroy() }
+    }
+
+    companion object {
+        private val HWDEC_CHAIN = listOf("mediacodec", "mediacodec-copy", "no")
+        private val OPTIONAL_OPTIONS = setOf("curl-enabled", "cache-pause-initial")
+        private const val MAX_LOG_DIARY = 6
+        private const val SURFACE_WAIT_MS = 3_000L
+        private const val DEFAULT_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+
+        /** 创建失败（.so 缺失/ABI 不符）返回 null，UI 走恢复链。 */
+        fun create(context: Context, listener: Listener): MpvEngine? =
+            runCatching {
+                MPVLib.create(context.applicationContext)?.let {
+                    MpvEngine(it, listener)
+                }
+            }.onFailure {
+                DiaryStore.add(
+                    "mpv内核创建失败：${it.javaClass.simpleName} " +
+                        sanitizeLog(it.message ?: ""),
+                )
+            }.getOrNull()
+
+        private fun hostOf(url: String?): String =
+            url?.let { runCatching { URI(it).host }.getOrNull() }
+                ?.ifBlank { null } ?: "?"
+
+        /** mpv 选项字符串长度引用：%字节数%原文。 */
+        private fun mpvQuote(text: String): String =
+            "%${text.toByteArray(Charsets.UTF_8).size}%$text"
+
+        /** 日记脱敏：地址/密钥/凭证头值一律不进日志。 */
+        fun sanitizeLog(raw: String): String = raw
+            .replace(Regex("https?://\\S+"), "<地址>")
+            .replace(Regex("(?i)decryption_key=[0-9a-fx]+"), "decryption_key=<已隐藏>")
+            .replace(
+                Regex("(?i)(cookie|authorization|token|key)[:=]\\s*[^\\s,;]+"),
+                "$1=<已隐藏>",
+            )
+            .trim()
+            .take(300)
+    }
+}

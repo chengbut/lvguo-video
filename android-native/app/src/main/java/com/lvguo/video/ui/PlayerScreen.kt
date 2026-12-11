@@ -36,13 +36,10 @@ import com.lvguo.video.BuildConfig
 import com.lvguo.video.R
 import com.lvguo.video.data.MiniPlayerState
 import com.lvguo.video.data.DiaryStore
-import com.lvguo.video.playback.KernelMemory
 import com.lvguo.video.playback.KernelPlayerFactory
-import com.lvguo.video.playback.KernelPreference
-import com.lvguo.video.playback.KernelRouter
+import com.lvguo.video.playback.MpvEngine
 import com.lvguo.video.playback.PictureEqEffect
 import com.lvguo.video.playback.PlaybackHolder
-import com.lvguo.video.playback.PlaybackKernel
 import com.lvguo.video.playback.PlaybackService
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -239,9 +236,8 @@ fun PlayerScreen(
     isFavorite: Boolean = false,
     onDownloadChapter: (Int) -> Unit = {},
     onError: (String) -> Unit = {},
-    // Batch 7：内核偏好（auto/system/software，设置页原样透传，路由层解析）
-    // 与下一集变体窥探（影子预开用；只取址不切集，父级保证无副作用）
-    kernelPreference: String = "auto",
+    // 下一集变体窥探（影子预开用；只取址不切集，父级保证无副作用）。
+    // 内核按流自动分工：带密钥 MP4 走 libmpv，其余系统内核，无偏好项
     onPeekVariants: suspend (chapterIndex: Int) -> List<UiVariant> = { emptyList() },
     // Batch 8：应用内迷你播放器登记（4.29；MainActivity 渲染小窗）
     onMiniPlayer: (MiniPlayerState) -> Unit = {},
@@ -332,21 +328,21 @@ fun PlayerScreen(
     var hostFailCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     var lastReason by remember { mutableStateOf("") }
     var prefetchedChapter by remember { mutableIntStateOf(-1) }
-    // Batch 7：内核路由 / 失败换核 / 路由提示（对齐 iOS 双内核语义）
-    var kernel by remember { mutableStateOf(PlaybackHolder.currentKernel) }
-    var kernelOverride by remember { mutableStateOf<PlaybackKernel?>(null) }
-    // 换核钉住只对失败的那个地址生效：恢复链换到别的变体
-    // （尤其带钥 HLS/DASH 必须系统内核 ClearKey）时旧钉住
-    // 不许继续压过路由，否则新变体被钉死在错的核上空转
-    var kernelOverrideUrl by remember { mutableStateOf("") }
-    var kernelSwitchUsed by remember { mutableStateOf(false) }
+    // libmpv 内核（带密钥 MP4）：非空即当前流在 mpv 上播，
+    // 系统内核 ExoPlayer 停住让位；控件经下方 do* 助手分发，
+    // 状态（playing/buffering/首帧/进度）由引擎回调+轮询同步
+    var mpvEngine by remember { mutableStateOf<MpvEngine?>(null) }
+    var mpvSurfaceView by remember {
+        mutableStateOf<android.view.SurfaceView?>(null)
+    }
     var noticeText by remember { mutableStateOf("") }
-    // ticker 是长驻 effect，variant 是每帧重算的 val 会被冻住；
-    // 成功记内核记忆要读当前源/地址，经 holder 读最新值
-    val playbackIdentity = remember {
+    // mpv 事件桥：引擎监听长驻、闭包会冻住旧章节状态，
+    // 经 trigger 每帧刷新到最新一版（同 recoveryTrigger 口径）
+    val mpvEventTrigger = remember {
         object {
-            var sourceId: String? = null
-            var variantUrl: String? = null
+            var onFirstFrame: (() -> Unit)? = null
+            var onEnded: (() -> Unit)? = null
+            var onError: ((String) -> Unit)? = null
         }
     }
     var episodeDragPx by remember { mutableFloatStateOf(0f) }
@@ -369,7 +365,6 @@ fun PlayerScreen(
             var player: ExoPlayer? = null
             var chapter: Int = -1
             var url: String = ""
-            var kernel: PlaybackKernel = PlaybackKernel.SYSTEM
             var ready: Boolean = false
             var generation: Int = 0
             var listener: Player.Listener? = null
@@ -405,18 +400,16 @@ fun PlayerScreen(
             ) {
                 return@launch // 同集同址已预开，不重复建
             }
-            // 影子内核按正式路由预测，切集接管后 load effect 不会再换核重装
-            val decision = KernelRouter.decide(
-                KernelPreference.fromRaw(kernelPreference),
-                request.drama.source.ifEmpty { null },
-                v.url,
-                v.decryptionKeyHex.isNotBlank(),
-                log = false,
-            )
+            // 带密钥 MP4 走 libmpv、无影子接管：不预开，
+            // 切集时 load effect 正常装载 mpv
+            if (usesMpvKernel(v)) {
+                DiaryStore.add("影子预开跳过：第${chapter + 1}集为加密MP4（libmpv）")
+                return@launch
+            }
             releaseShadow()
-            val sp = KernelPlayerFactory.buildShadow(context, decision.kernel)
+            val sp = KernelPlayerFactory.buildShadow(context)
             shadow.player = sp; shadow.chapter = chapter; shadow.url = v.url
-            shadow.kernel = decision.kernel; shadow.ready = false
+            shadow.ready = false
             val shadowListener = object : Player.Listener {
                 override fun onPlaybackStateChanged(state: Int) {
                     if (shadow.player === sp && state == Player.STATE_READY) {
@@ -517,6 +510,56 @@ fun PlayerScreen(
             }
         )
     }
+    // 双核控件分发：mpvEngine 非空时一切播控走 mpv，
+    // 否则系统内核。UI/手势/恢复链只认这组助手，不直摸 player
+    fun curPosMs(): Long =
+        mpvEngine?.positionMs() ?: player.currentPosition.coerceAtLeast(0)
+    fun curBufferedMs(): Long =
+        mpvEngine?.bufferedMs() ?: player.bufferedPosition
+    fun doPlay() {
+        val engine = mpvEngine
+        if (engine != null) engine.play() else player.play()
+    }
+    fun doPause() {
+        val engine = mpvEngine
+        if (engine != null) engine.pause() else player.pause()
+    }
+    fun doToggle() {
+        if (playing) doPause() else doPlay()
+    }
+    fun doSeek(ms: Long) {
+        val engine = mpvEngine
+        if (engine != null) {
+            engine.seekTo(ms)
+        } else {
+            player.seekTo(ms.coerceAtLeast(0))
+        }
+    }
+    fun doSeekBy(deltaMs: Long) {
+        val engine = mpvEngine
+        if (engine != null) {
+            engine.seekBy(deltaMs)
+        } else {
+            player.seekTo((player.currentPosition + deltaMs).coerceAtLeast(0))
+        }
+    }
+    fun applyMuted(value: Boolean) {
+        mpvEngine?.setMuted(value)
+        player.volume = if (value) 0f else 1f
+    }
+    fun applySpeed(value: Float) {
+        mpvEngine?.setSpeed(value)
+        player.setPlaybackParameters(PlaybackParameters(value))
+    }
+    fun releaseMpv() {
+        mpvEngine?.release()
+        mpvEngine = null
+    }
+    // 退页释放 mpv（不进 holder/迷你窗：引擎随页生随页死；
+    // 系统内核的后台/小窗续播不受影响）
+    DisposableEffect(Unit) {
+        onDispose { releaseMpv() }
+    }
     // 后台播放：绑定 MediaSession 服务（媒体通知/锁屏播控）；关后台播放不绑
     DisposableEffect(backgroundPlay) {
         var future: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
@@ -577,12 +620,18 @@ fun PlayerScreen(
 
     DisposableEffect(player) {
         val listener = object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
+            // mpv 播时系统内核已停住让位，其回调一律不许
+            // 覆盖 mpv 同步过来的状态
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (mpvEngine == null) playing = isPlaying
+            }
             override fun onPlaybackStateChanged(state: Int) {
+                if (mpvEngine != null) return
                 buffering = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_ENDED) endedTrigger.fn?.invoke()
             }
             override fun onRenderedFirstFrame() {
+                if (mpvEngine != null) return
                 firstFrameSeen = true
                 if (prefetchedChapter != chapterIndex &&
                     request.chapterVariants.isEmpty()
@@ -620,10 +669,11 @@ fun PlayerScreen(
                 val texts = cueGroup.cues.mapNotNull {
                     it.text?.toString()?.takeIf { text -> text.isNotBlank() }
                 }
-                val showAt = player.currentPosition + subtitleDelayMs
+                val showAt = curPosMs() + subtitleDelayMs
                 cueEvents = (cueEvents + (showAt to texts)).takeLast(60)
             }
             override fun onPlayerError(error: PlaybackException) {
+                if (mpvEngine != null) return
                 buffering = false
                 recoveryTrigger.fn?.invoke(
                     "open_exception", error.message ?: "播放器报错", error,
@@ -633,10 +683,7 @@ fun PlayerScreen(
         player.addListener(listener)
         onDispose {
             if (recordHistory) {
-                onProgress(
-                    chapterIndex, player.currentPosition,
-                    player.duration.coerceAtLeast(0),
-                )
+                onProgress(chapterIndex, curPosMs(), durationMs)
             }
             player.removeListener(listener)
             runCatching { equalizer?.release() }
@@ -649,7 +696,7 @@ fun PlayerScreen(
     DisposableEffect(player, backgroundPlay, autoPip) {
         val action: () -> Boolean = {
             val activity = context.findActivity()
-            if (backgroundPlay && autoPip && player.isPlaying &&
+            if (backgroundPlay && autoPip && playing &&
                 activity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                 !activity.isInPictureInPictureMode
             ) {
@@ -741,7 +788,7 @@ fun PlayerScreen(
                         ?.isInPictureInPictureMode == true
                     when {
                         inPip -> Unit // 小窗中继续播
-                        !backgroundPlay -> player.pause()
+                        !backgroundPlay -> doPause()
                         autoPip -> PipController.enterPip?.invoke()
                         else -> Unit // 后台继续出声
                     }
@@ -749,7 +796,7 @@ fun PlayerScreen(
                 Lifecycle.Event.ON_STOP -> {
                     val inPip = context.findActivity()
                         ?.isInPictureInPictureMode == true
-                    if (!backgroundPlay && !inPip) player.pause()
+                    if (!backgroundPlay && !inPip) doPause()
                 }
                 else -> Unit
             }
@@ -774,8 +821,6 @@ fun PlayerScreen(
     // 文件源（fileRefs 非空）切集要现取址，不算纯本地直达
     val isLocalSource = request.chapterVariants.isNotEmpty() &&
         request.fileRefs.isEmpty()
-    playbackIdentity.sourceId = request.drama.source.ifEmpty { null }
-    playbackIdentity.variantUrl = variant?.url
 
     fun hostOf(url: String): String =
         runCatching { java.net.URI(url).host ?: "" }.getOrDefault("")
@@ -789,8 +834,6 @@ fun PlayerScreen(
         recoveryGeneration++
         attempts = 0; refreshes = 0; chainStartedAt = 0L
         successCleared = false; formatConfirmUsed = false; reresolveUsed = 0
-        // 换核预算随恢复预算重置；override 清掉后 load effect 回到正常路由
-        kernelSwitchUsed = false; kernelOverride = null; kernelOverrideUrl = ""
         shadow.adoptedChapter = -1; shadow.adoptedUrl = ""
         excludedUrls = emptySet(); deadHosts = emptySet(); hostFailCounts = emptyMap()
         recovering = false; recoveryText = ""; recoveryInFlight = false
@@ -799,9 +842,9 @@ fun PlayerScreen(
     fun switchChapter(target: Int, startMs: Long = 0L) {
         if (target !in request.chapters.indices || target == chapterIndex) return
         if (recordHistory) {
-            onProgress(chapterIndex, player.currentPosition, durationMs)
+            onProgress(chapterIndex, curPosMs(), durationMs)
         }
-        // 影子接管判定先于 reset（reset 会清 kernelOverride 等）；
+        // 影子接管判定先于 reset；
         // 非接管目标的影子直接释放，不留投机占用
         val shadowPlayer = shadow.player
         val canAdopt = shadowPlayer != null && shadow.chapter == target &&
@@ -815,7 +858,8 @@ fun PlayerScreen(
         pendingStartMs = startMs
         positionMs = startMs
         if (canAdopt && shadowPlayer != null) {
-            val adoptedKernel = shadow.kernel
+            // 接管系统内核影子前先放掉 mpv，免双声道
+            releaseMpv()
             shadow.adoptedChapter = target
             shadow.adoptedUrl = shadow.url
             // 先摘登记再 adopt：影子从此是主播放器，
@@ -826,9 +870,7 @@ fun PlayerScreen(
                 runCatching { shadowPlayer.removeListener(it) }
             }
             shadow.listener = null
-            player = PlaybackHolder.adopt(context, shadowPlayer, adoptedKernel)
-            kernel = adoptedKernel
-            kernelOverride = null; kernelOverrideUrl = ""
+            player = PlaybackHolder.adopt(shadowPlayer)
             // 影子无 surface 出不了首帧，STATE_READY 即首帧等价就绪门槛
             firstFrameSeen = true
             loadStartedAt = System.currentTimeMillis()
@@ -871,7 +913,7 @@ fun PlayerScreen(
             else ->
                 "$symptom，自动恢复未成功。可重试、换一集或选择其他清晰度。"
         } + "\n原始错误：${sanitizeRaw(raw)}"
-        player.pause()
+        doPause()
         // 终局行是日记上报触发键（MainActivity 写「播放失败：」前缀）
         onError(failureText)
     }
@@ -934,7 +976,7 @@ fun PlayerScreen(
                     }
             )
         }
-        val keepPos = player.currentPosition.coerceAtLeast(0)
+        val keepPos = curPosMs()
         if (isLocalSource) {
             // 本地/文件源无重取址可用，直接落失败页（Flutter 口径）
             terminalFailure(reason, raw)
@@ -950,65 +992,10 @@ fun PlayerScreen(
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
         )
-        // 解析类（3001 Invalid NAL 等）挂在 Extractor 层：
-        // 两核共用同一套 Media3 Extractor，软件核只是换解码
-        // 渲染器——换核重试必然同错空转（加密流尤其：两核
-        // 拿到的是解密层同一份字节）。只有解码类失败换核
-        // 才真正「重试与上次不同」
-        val isParsing = error != null && error.errorCode in setOf(
-            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
-            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
-        )
-        val isDecoder = error != null && error.errorCode in setOf(
-            PlaybackException.ERROR_CODE_DECODING_FAILED,
-            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
-            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
-        )
-        // 解码类失败先自动换核重试一次（对齐 iOS 双内核兜底）：
-        // 换地址治不了的确定性失败，换内核才有意义。带密钥的
-        // HLS/DASH 不换——ClearKey DRM 只在系统内核路径；带密钥
-        // MP4 走 DataSource 解密层，两核看到的都是明文，可以换。
-        // 放在排除集记账之前，
-        // 免得同变体换核成功后还背着排除标记毒化后续恢复链。
-        // kernelOverride 钉住目标核（只对失败地址），否则 reload
-        // 触发的 load effect 重新路由会把刚换的核又换回去。
+        // 失败不再换核：两核按流分工不可互换（加密 MP4
+        // 只有 mpv 能解、其余只有系统内核的 ClearKey/硬解
+        // 通路），解码/解析类失败直接走重取址/换变体恢复链
         val failedVariant = variant
-        val drmBound = failedVariant != null &&
-            failedVariant.decryptionKeyHex.isNotBlank() &&
-            failedVariant.probeContainer.uppercase() in setOf("HLS", "DASH")
-        if (isParsing && failedVariant != null) {
-            DiaryStore.add(
-                "解析类失败不换核：两核共用同一 Extractor，" +
-                    "换核只会同错重试，走重取址确认/干净终止"
-            )
-        }
-        if (isDecoder && !kernelSwitchUsed &&
-            failedVariant != null && !drmBound
-        ) {
-            kernelSwitchUsed = true
-            val target = if (kernel == PlaybackKernel.SYSTEM) {
-                PlaybackKernel.SOFTWARE
-            } else {
-                PlaybackKernel.SYSTEM
-            }
-            DiaryStore.add(
-                "失败自动换核：${kernel.displayName} 播不了，" +
-                    "改用${target.displayName}重试"
-            )
-            noticeText = "已自动换到${target.displayName}重试"
-            releaseShadow()
-            shadow.adoptedChapter = -1; shadow.adoptedUrl = ""
-            player = PlaybackHolder.acquire(context, target)
-            kernel = target
-            kernelOverride = target
-            kernelOverrideUrl = failedVariant.url
-            recovering = false; recoveryText = ""
-            player.volume = if (muted) 0f else 1f
-            player.setPlaybackParameters(PlaybackParameters(speed))
-            reloadWith(failedVariant, keepPos)
-            return
-        }
         // 首帧前失败的变体记入排除集；同主机 ≥2 或实播 403 整台判死
         if (!firstFrameSeen && failedVariant != null) {
             excludedUrls = excludedUrls + failedVariant.url
@@ -1201,7 +1188,7 @@ fun PlayerScreen(
     recoveryTrigger.fn = { reason, raw, error -> startRecovery(reason, raw, error) }
     pipActionTrigger.fn = { act ->
         when (act) {
-            "toggle" -> if (player.isPlaying) player.pause() else player.play()
+            "toggle" -> doToggle()
             "next" -> switchChapter(chapterIndex + 1)
             "prev" -> switchChapter(chapterIndex - 1)
         }
@@ -1232,14 +1219,14 @@ fun PlayerScreen(
         when {
             sleepEndEpisode -> {
                 sleepEndEpisode = false
-                player.pause()
+                doPause()
             }
-            durationMs > 0 && durationMs - player.currentPosition > 30_000L &&
+            durationMs > 0 && durationMs - curPosMs() > 30_000L &&
                 !isLocalSource ->
                 startRecovery("early_completion", "视频提前结束", null)
             autoAdvance && chapterIndex < request.chapters.lastIndex ->
                 switchChapter(chapterIndex + 1)
-            else -> player.pause()
+            else -> doPause()
         }
     }
 
@@ -1264,6 +1251,25 @@ fun PlayerScreen(
         if (!ok && variant == null) {
             terminalFailure("open_exception", "取播放地址失败")
         }
+    }
+
+    // mpv 事件处理（每帧刷新闭包）：首帧续预取/影子链，
+    // 播完走与系统内核相同的 endedTrigger，报错进恢复链
+    mpvEventTrigger.onFirstFrame = {
+        firstFrameSeen = true
+        buffering = false
+        if (prefetchedChapter != chapterIndex &&
+            request.chapterVariants.isEmpty()
+        ) {
+            prefetchedChapter = chapterIndex
+            onPrefetchNeighbors(chapterIndex)
+            shadowTrigger.fn?.invoke(chapterIndex + 1)
+        }
+    }
+    mpvEventTrigger.onEnded = { endedTrigger.fn?.invoke() }
+    mpvEventTrigger.onError = { message ->
+        buffering = false
+        recoveryTrigger.fn?.invoke("open_exception", message, null)
     }
 
     LaunchedEffect(chapterIndex, variant?.url, loadTick) {
@@ -1293,54 +1299,70 @@ fun PlayerScreen(
         val start = maxOf(pendingStartMs, skipIntroSec * 1000L)
             .takeIf { pendingStartMs > 1000L || skipIntroSec > 0 } ?: 0L
         loadStartPosMs = start
-        // 内核路由（Batch 7）：偏好/源记忆/加密约束由 KernelRouter 定核，
-        // 失败换核的 kernelOverride 优先于路由结论——但只对换核时
-        // 失败的那个地址：换了变体（恢复链改选/手动切清晰度）旧
-        // 钉住作废回路由，尤其带钥 HLS/DASH 必须回系统内核走
-        // ClearKey，不许被钉在软件核上。钉住生效时路由不落日记，
-        // 免得日记写「加密流固定走系统内核」实际却在软件核重试，
-        // 看着像路由把核换回去空转。定核与现任不同（或 holder
-        // 里的播放器已被换掉）才整机重建并重套音量/倍速。
-        val overrideApplies = kernelOverride != null &&
-            kernelOverrideUrl == variant.url
-        if (kernelOverride != null && !overrideApplies) {
-            DiaryStore.add(
-                "失败换核钉住作废：已换地址，回正常路由定核"
+        // 双核分工（255 起）：带密钥 MP4 走 libmpv（FFmpeg
+        // 原生 CENC 解密），其余走系统内核（无密钥直通 /
+        // HLS·DASH ClearKey）。两核不可互换、无用户选核
+        if (usesMpvKernel(variant)) {
+            // 系统内核停住让位，免双声道/抢 surface
+            player.pause()
+            player.clearMediaItems()
+            val engine = mpvEngine ?: MpvEngine.create(
+                context,
+                object : MpvEngine.Listener {
+                    override fun onFirstFrame() {
+                        mpvEventTrigger.onFirstFrame?.invoke()
+                    }
+                    override fun onPlayingChanged(isPlaying: Boolean) {
+                        playing = isPlaying
+                    }
+                    override fun onBufferingChanged(isBuffering: Boolean) {
+                        buffering = isBuffering
+                    }
+                    override fun onVideoSize(width: Int, height: Int) {
+                        if (height > 0) {
+                            videoAspect = width.toFloat() / height
+                        }
+                    }
+                    override fun onEnded() {
+                        mpvEventTrigger.onEnded?.invoke()
+                    }
+                    override fun onError(message: String) {
+                        mpvEventTrigger.onError?.invoke(message)
+                    }
+                },
+            )?.also { mpvEngine = it }
+            if (engine == null) {
+                // .so 载入失败：明确进恢复链换变体/终止，
+                // 不许静默黑屏
+                recoveryTrigger.fn?.invoke(
+                    "open_exception", "libmpv内核创建失败", null,
+                )
+                return@LaunchedEffect
+            }
+            buffering = true
+            engine.load(
+                url = variant.url,
+                headers = sanitizeHeaders(variant.headers),
+                keyHex = mpvKeyHex(variant) ?: "",
+                startMs = start,
+                loop = false,
+                autoplay = true,
+                muted = muted,
+                speed = speed,
+                proxyUrl = mpvProxyFor(
+                    request.drama.source.ifEmpty { null },
+                ),
             )
-            kernelOverride = null; kernelOverrideUrl = ""
+            engine.setSubtitleDelayMs(subtitleDelayMs)
+            return@LaunchedEffect
         }
-        val decision = KernelRouter.decide(
-            KernelPreference.fromRaw(kernelPreference),
-            request.drama.source.ifEmpty { null },
-            variant.url,
-            variant.decryptionKeyHex.isNotBlank(),
-            log = !overrideApplies,
-        )
-        val routedKernel = if (overrideApplies) {
-            kernelOverride!!
-        } else {
-            decision.kernel
-        }
-        if (overrideApplies && routedKernel != decision.kernel) {
-            DiaryStore.add(
-                "失败换核钉住${routedKernel.displayName}重试" +
-                    "（路由结论 ${decision.kernel.displayName} 不覆盖）"
-            )
-        }
-        if (routedKernel != PlaybackHolder.currentKernel ||
-            player !== PlaybackHolder.peek()
-        ) {
-            player = PlaybackHolder.acquire(context, routedKernel)
+        // 系统内核路径：先放掉 mpv（切集/换清晰度跨核时）
+        releaseMpv()
+        if (player !== PlaybackHolder.peek()) {
+            player = PlaybackHolder.acquire(context)
             player.volume = if (muted) 0f else 1f
             player.setPlaybackParameters(PlaybackParameters(speed))
             player.playWhenReady = true
-        }
-        kernel = routedKernel
-        if (!overrideApplies) {
-            decision.notice?.let {
-                noticeText = it
-                DiaryStore.add("路由：$it")
-            }
         }
         player.setMediaSource(
             mediaSourceFor(
@@ -1358,7 +1380,8 @@ fun PlayerScreen(
         player.playWhenReady = true
     }
     // 画面 EQ：全零摘除滤镜走直通（对齐 iOS）
-    LaunchedEffect(player, eqBrightness, eqContrast, eqSaturation) {
+    LaunchedEffect(player, mpvEngine, eqBrightness, eqContrast, eqSaturation) {
+        mpvEngine?.setPictureEq(eqBrightness, eqContrast, eqSaturation)
         runCatching {
             if (eqBrightness == 0 && eqContrast == 0 && eqSaturation == 0) {
                 player.setVideoEffects(emptyList())
@@ -1381,15 +1404,22 @@ fun PlayerScreen(
         var watchdogForLoad = 0L
         while (true) {
             if (!scrubbing) {
-                positionMs = player.currentPosition.coerceAtLeast(0)
-                durationMs = player.duration.takeIf { it != C.TIME_UNSET }
-                    ?.coerceAtLeast(0) ?: 0L
+                positionMs = curPosMs()
+                val engine = mpvEngine
+                durationMs = if (engine != null) {
+                    engine.durationMs()
+                } else {
+                    player.duration.takeIf { it != C.TIME_UNSET }
+                        ?.coerceAtLeast(0) ?: 0L
+                }
+                // mpv 播放态轮询兜底（pause 属性回调为主）
+                if (engine != null) playing = engine.isPlaying
             }
             val now = System.currentTimeMillis()
             if (watchdogForLoad != loadStartedAt) {
                 watchdogForLoad = loadStartedAt
                 watchdogExtensions = 0
-                lastBuffered = player.bufferedPosition
+                lastBuffered = curBufferedMs()
                 lastAdvancePos = positionMs
                 lastAdvanceAt = now
             }
@@ -1400,10 +1430,7 @@ fun PlayerScreen(
                 successCleared = true
                 attempts = 0; refreshes = 0; chainStartedAt = 0L
                 recovering = false; recoveryText = ""
-                // 实播越过起始点才算这个内核对这个源真能播，记进内核记忆
-                KernelMemory.record(
-                    playbackIdentity.sourceId, playbackIdentity.variantUrl, kernel,
-                )
+
             }
             if (positionMs - lastAdvancePos > 250L) {
                 lastAdvancePos = positionMs
@@ -1416,18 +1443,25 @@ fun PlayerScreen(
                 failureText.isBlank() &&
                 now - loadStartedAt > 8000L * (watchdogExtensions + 1)
             ) {
-                val buffered = player.bufferedPosition
+                val buffered = curBufferedMs()
                 if (buffered > lastBuffered && watchdogExtensions < 3) {
                     watchdogExtensions++
                     lastBuffered = buffered
-                } else if (player.playbackState != Player.STATE_ENDED) {
-                    DiaryStore.add("起播首帧超时 8 秒（ExoPlayer），进入恢复链")
+                } else if (mpvEngine != null ||
+                    player.playbackState != Player.STATE_ENDED
+                ) {
+                    DiaryStore.add(
+                        "起播首帧超时 8 秒（" +
+                            (if (mpvEngine != null) "libmpv" else "ExoPlayer") +
+                            "），进入恢复链",
+                    )
                     startRecovery("swap_no_start", "起播首帧超时", null)
                 }
             }
             // 位置停滞 10s（意图播放 + ready + 未播完）
-            if (player.playWhenReady &&
-                player.playbackState == Player.STATE_READY &&
+            if ((mpvEngine?.isPlaying == true ||
+                    (mpvEngine == null && player.playWhenReady &&
+                        player.playbackState == Player.STATE_READY)) &&
                 firstFrameSeen && !recovering && failureText.isBlank() &&
                 now - lastAdvanceAt > 10_000L && durationMs > 0 &&
                 positionMs < durationMs - 1000L
@@ -1439,7 +1473,7 @@ fun PlayerScreen(
             val abA = abAMs
             val abB = abBMs
             if (abA != null && abB != null && abB > abA && positionMs >= abB) {
-                player.seekTo(abA)
+                doSeek(abA)
                 positionMs = abA
             } else if (autoAdvance && skipOutroSec > 0 &&
                 durationMs > skipOutroSec * 1000L &&
@@ -1456,13 +1490,16 @@ fun PlayerScreen(
             delay(if (abAMs != null && abBMs != null || subtitleDelayMs > 0) 100L else 500L)
         }
     }
-    LaunchedEffect(player, speed) { player.setPlaybackParameters(PlaybackParameters(speed)) }
+    LaunchedEffect(player, mpvEngine, speed) { applySpeed(speed) }
+    LaunchedEffect(mpvEngine, subtitleDelayMs) {
+        mpvEngine?.setSubtitleDelayMs(subtitleDelayMs)
+    }
 
     // 定时停止
     LaunchedEffect(sleepMinutes) {
         if (sleepMinutes > 0) {
             delay(sleepMinutes * 60_000L)
-            player.pause()
+            doPause()
             sleepMinutes = 0
         }
     }
@@ -1578,23 +1615,40 @@ fun PlayerScreen(
     // PiP 内只渲染视频（隐藏标题/控件/选集/弹幕），回前台恢复全 UI
     if (isInPip) {
         Box(Modifier.fillMaxSize().background(Color.Black), Alignment.Center) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        this.player = player; useController = false
-                        setResizeMode(aspect.resizeMode)
-                        playerViewRef = this
-                    }
-                },
-                update = {
-                    it.setResizeMode(aspect.resizeMode)
-                    if (it.player !== player) it.player = player
-                    // 字幕延迟>0 时藏内置字幕视图，改走延迟叠加层（4.5）
-                    it.subtitleView?.visibility =
-                        if (subtitleDelayMs > 0) View.GONE else View.VISIBLE
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
+            // 画面层双核分工：mpv 走裸 SurfaceView（比例
+            // 档映射 fit/fill/stretch，固定宽高/原始/4:3/
+            // 16:9 在 mpv 上近似 fit），系统内核走 PlayerView
+            val surfaceEngine = mpvEngine
+            if (surfaceEngine != null) {
+                MpvSurface(
+                    engine = surfaceEngine,
+                    aspectMode = when (aspectIndex) {
+                        1 -> "stretch"
+                        2 -> "fill"
+                        else -> "fit"
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                    onView = { mpvSurfaceView = it },
+                )
+            } else {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            this.player = player; useController = false
+                            setResizeMode(aspect.resizeMode)
+                            playerViewRef = this
+                        }
+                    },
+                    update = {
+                        it.setResizeMode(aspect.resizeMode)
+                        if (it.player !== player) it.player = player
+                        // 字幕延迟>0 时藏内置字幕视图，改走延迟叠加层（4.5）
+                        it.subtitleView?.visibility =
+                            if (subtitleDelayMs > 0) View.GONE else View.VISIBLE
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
         return
     }
@@ -1631,16 +1685,13 @@ fun PlayerScreen(
                             when (event.nativeKeyEvent.keyCode) {
                                 KeyEvent.KEYCODE_DPAD_LEFT,
                                 KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                                    player.seekTo(
-                                        (player.currentPosition - 10_000)
-                                            .coerceAtLeast(0)
-                                    )
+                                    doSeekBy(-10_000)
                                     gestureText = "« 10秒"
                                     true
                                 }
                                 KeyEvent.KEYCODE_DPAD_RIGHT,
                                 KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                                    player.seekTo(player.currentPosition + 10_000)
+                                    doSeekBy(10_000)
                                     gestureText = "10秒 »"
                                     true
                                 }
@@ -1654,15 +1705,14 @@ fun PlayerScreen(
                                 KeyEvent.KEYCODE_ENTER,
                                 KeyEvent.KEYCODE_SPACE,
                                 KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                                    if (player.isPlaying) player.pause()
-                                    else player.play()
+                                    doToggle()
                                     true
                                 }
                                 KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                                    player.play(); true
+                                    doPlay(); true
                                 }
                                 KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                                    player.pause(); true
+                                    doPause(); true
                                 }
                                 KeyEvent.KEYCODE_MEDIA_NEXT,
                                 KeyEvent.KEYCODE_PAGE_DOWN,
@@ -1701,7 +1751,7 @@ fun PlayerScreen(
                                         showEq -> showEq = false
                                         locked -> locked = false
                                         else -> {
-                                            PlaybackHolder.release(context)
+                                            releaseMpv(); PlaybackHolder.release(context)
                                             onBack()
                                         }
                                     }
@@ -1736,29 +1786,46 @@ fun PlayerScreen(
             Modifier.fillMaxSize().background(Color.Black),
             Alignment.Center,
         ) {
-            AndroidView(
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        this.player = player; useController = false
-                        setResizeMode(aspect.resizeMode)
-                        playerViewRef = this
-                    }
-                },
-                update = {
-                    it.setResizeMode(aspect.resizeMode)
-                    if (it.player !== player) it.player = player
-                    // 字幕延迟>0 时藏内置字幕视图，改走延迟叠加层（4.5）
-                    it.subtitleView?.visibility =
-                        if (subtitleDelayMs > 0) View.GONE else View.VISIBLE
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
+            // 画面层双核分工：mpv 走裸 SurfaceView（比例
+            // 档映射 fit/fill/stretch，固定宽高/原始/4:3/
+            // 16:9 在 mpv 上近似 fit），系统内核走 PlayerView
+            val surfaceEngine = mpvEngine
+            if (surfaceEngine != null) {
+                MpvSurface(
+                    engine = surfaceEngine,
+                    aspectMode = when (aspectIndex) {
+                        1 -> "stretch"
+                        2 -> "fill"
+                        else -> "fit"
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                    onView = { mpvSurfaceView = it },
+                )
+            } else {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            this.player = player; useController = false
+                            setResizeMode(aspect.resizeMode)
+                            playerViewRef = this
+                        }
+                    },
+                    update = {
+                        it.setResizeMode(aspect.resizeMode)
+                        if (it.player !== player) it.player = player
+                        // 字幕延迟>0 时藏内置字幕视图，改走延迟叠加层（4.5）
+                        it.subtitleView?.visibility =
+                            if (subtitleDelayMs > 0) View.GONE else View.VISIBLE
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
             // 弹幕层（不拦截触摸，位于手势层之下）
             if (danmakuEnabled && danmakuItems.isNotEmpty()) {
                 DanmakuOverlay(
                     items = danmakuItems,
                     prefs = danmakuPrefs,
-                    positionMsProvider = { player.currentPosition },
+                    positionMsProvider = { curPosMs() },
                 )
             }
             // 音频模式封面层（4.28）：纯音频源没有画面，封面+标题
@@ -1843,24 +1910,15 @@ fun PlayerScreen(
                                             when {
                                                 !doubleTapSeek -> Unit
                                                 offset.x < quarter -> {
-                                                    player.seekTo(
-                                                        (player.currentPosition - 10_000)
-                                                            .coerceAtLeast(0)
-                                                    )
+                                                    doSeekBy(-10_000)
                                                     gestureText = "« 10秒"
                                                 }
                                                 offset.x > size.width - quarter -> {
-                                                    player.seekTo(
-                                                        player.currentPosition + 10_000,
-                                                    )
+                                                    doSeekBy(10_000)
                                                     gestureText = "10秒 »"
                                                 }
                                                 else -> {
-                                                    if (player.isPlaying) {
-                                                        player.pause()
-                                                    } else {
-                                                        player.play()
-                                                    }
+                                                    doToggle()
                                                 }
                                             }
                                         },
@@ -1881,9 +1939,7 @@ fun PlayerScreen(
                                             }
                                             if (longPressBoostEnabled && inZone) {
                                                 longPressed = true
-                                                player.setPlaybackParameters(
-                                                    PlaybackParameters(longPressSpeed),
-                                                )
+                                                applySpeed(longPressSpeed)
                                                 gestureText = "${longPressSpeed}x 倍速中"
                                             }
                                         },
@@ -1891,9 +1947,7 @@ fun PlayerScreen(
                                             tryAwaitRelease()
                                             if (longPressed) {
                                                 longPressed = false
-                                                player.setPlaybackParameters(
-                                                    PlaybackParameters(speed),
-                                                )
+                                                applySpeed(speed)
                                                 gestureText = ""
                                             }
                                         },
@@ -2027,7 +2081,7 @@ fun PlayerScreen(
                                                     }
                                                     if (fraction > 0f && muted) {
                                                         muted = false
-                                                        player.volume = 1f
+                                                        applyMuted(false)
                                                     }
                                                     gestureText =
                                                         "音量 ${(fraction * 100).toInt()}%"
@@ -2169,7 +2223,7 @@ fun PlayerScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = {
                             // 手动重试：清预算，走重新取址
-                            val keepPos = player.currentPosition.coerceAtLeast(0)
+                            val keepPos = curPosMs()
                             resetRecoveryBudget()
                             failureText = ""
                             pendingStartMs = keepPos
@@ -2195,7 +2249,7 @@ fun PlayerScreen(
                                 }
                             }
                         }) { Text("重试") }
-                        if (player.currentPosition > 0) {
+                        if (curPosMs() > 0) {
                             OutlinedButton(onClick = {
                                 resetRecoveryBudget()
                                 failureText = ""
@@ -2225,7 +2279,7 @@ fun PlayerScreen(
                             }) { Text("从头播放") }
                         }
                         OutlinedButton(onClick = {
-                            PlaybackHolder.release(context)
+                            releaseMpv(); PlaybackHolder.release(context)
                             onBack()
                         }) { Text("返回") }
                     }
@@ -2291,7 +2345,7 @@ fun PlayerScreen(
                     ) {
                         Box(
                             Modifier.size(44.dp).clickable {
-                                PlaybackHolder.release(context); onBack()
+                                releaseMpv(); PlaybackHolder.release(context); onBack()
                             },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -2420,7 +2474,7 @@ fun PlayerScreen(
                             Modifier.size(width = 48.dp, height = toolbarHeight)
                                 .clickable {
                                     pokeChrome()
-                                    if (playing) player.pause() else player.play()
+                                    doToggle()
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -2487,7 +2541,7 @@ fun PlayerScreen(
                                     )
                             )
                             val bufferedFraction = if (durationMs > 0) {
-                                (player.bufferedPosition.toFloat() / durationMs)
+                                (curBufferedMs().toFloat() / durationMs)
                                     .coerceIn(0f, 1f)
                             } else 0f
                             Box(
@@ -2515,7 +2569,7 @@ fun PlayerScreen(
                                 },
                                 onValueChangeFinished = {
                                     if (durationMs > 0) {
-                                        player.seekTo((scrubValue * durationMs).toLong())
+                                        doSeek((scrubValue * durationMs).toLong())
                                     }
                                     scrubbing = false; pokeChrome()
                                 },
@@ -2678,13 +2732,13 @@ fun PlayerScreen(
                     }
                     OutlinedButton(onClick = {
                         muted = !muted
-                        player.volume = if (muted) 0f else 1f
+                        applyMuted(muted)
                     }) { Text(if (muted) "恢复声音" else "静音") }
                     OutlinedButton(onClick = {
-                        player.seekTo((player.currentPosition - 10_000).coerceAtLeast(0))
+                        doSeekBy(-10_000)
                     }) { Text("-10秒") }
                     OutlinedButton(onClick = {
-                        player.seekTo(player.currentPosition + 10_000)
+                        doSeekBy(10_000)
                     }) { Text("+10秒") }
                     OutlinedButton(onClick = {
                         showSettings = false; showEpisodes = true
@@ -2723,7 +2777,7 @@ fun PlayerScreen(
                             v.label.ifBlank { "线路${i + 1}" },
                             selected = i == variantIndex,
                         ) {
-                            pendingStartMs = player.currentPosition
+                            pendingStartMs = curPosMs()
                             overrideVariant = null; overrideChapter = -1
                             variantIndex = i
                             loadTick++
@@ -2791,7 +2845,7 @@ fun PlayerScreen(
                 abAMs?.let { "A ${formatTime(it)}" } ?: "设 A 点",
                 selected = abAMs != null,
             ) {
-                abAMs = player.currentPosition
+                abAMs = curPosMs()
                 if (abBMs != null && abBMs!! <= abAMs!!) abBMs = null
             }
             GlassChip(
@@ -2799,8 +2853,8 @@ fun PlayerScreen(
                 selected = abBMs != null,
             ) {
                 val a = abAMs
-                if (a != null && player.currentPosition > a) {
-                    abBMs = player.currentPosition
+                if (a != null && curPosMs() > a) {
+                    abBMs = curPosMs()
                 }
             }
             if (abAMs != null || abBMs != null) {
@@ -2815,8 +2869,9 @@ fun PlayerScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             OutlinedButton(onClick = {
-                val view = playerViewRef
-                val surfaceView = view?.videoSurfaceView as? android.view.SurfaceView
+                val surfaceView = mpvSurfaceView
+                    ?: playerViewRef?.videoSurfaceView
+                        as? android.view.SurfaceView
                 if (surfaceView == null || surfaceView.width <= 0) {
                     Toast.makeText(context, "截图失败", Toast.LENGTH_SHORT).show()
                     return@OutlinedButton
@@ -2919,7 +2974,10 @@ fun PlayerScreen(
             OutlinedButton(onClick = {
                 audioModeOverride = !audioOnly
             }) { Text(if (audioOnly) "视频模式" else "音频模式") }
-            OutlinedButton(onClick = {
+            OutlinedButton(
+                // libmpv 引擎随页释放、不进迷你窗（系统小窗 PiP 可用）
+                enabled = mpvEngine == null,
+                onClick = {
                 // 应用内迷你窗（4.29）：不释放播放器，登记状态后退页，
                 // MainActivity 在其他页渲染小窗（PiP 是系统小窗，另一个）
                 onMiniPlayer(
@@ -2927,7 +2985,7 @@ fun PlayerScreen(
                         drama = request.drama,
                         chapterIndex = chapterIndex,
                         chapterTitle = chapter?.title ?: "",
-                        positionMs = player.currentPosition.coerceAtLeast(0),
+                        positionMs = curPosMs(),
                         durationMs = durationMs,
                         playing = playing,
                     )
@@ -2942,10 +3000,10 @@ fun PlayerScreen(
                 headers = variant.headers,
                 title = request.drama.title,
                 sourceId = request.drama.source.ifEmpty { null },
-                startPositionMs = player.currentPosition.coerceAtLeast(0),
+                startPositionMs = curPosMs(),
                 onDismiss = { showCast = false },
                 onCastingStarted = { deviceName ->
-                    player.pause()
+                    doPause()
                     noticeText = "已投到「$deviceName」，本机暂停"
                 },
             )
@@ -2979,7 +3037,12 @@ fun PlayerScreen(
                         .filter { it.type == C.TRACK_TYPE_AUDIO }
                     if (audioGroups.isEmpty()) {
                         Text(
-                            "无可选音轨", fontSize = 12.sp,
+                            if (mpvEngine != null) {
+                                "libmpv 内核暂不支持音轨/字幕切换"
+                            } else {
+                                "无可选音轨"
+                            },
+                            fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }

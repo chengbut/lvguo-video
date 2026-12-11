@@ -110,6 +110,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
+import com.lvguo.video.playback.MpvEngine
 import com.lvguo.video.data.FileSource
 import com.lvguo.video.data.LibraryStore
 import com.lvguo.video.data.ScrapedShow
@@ -153,7 +154,7 @@ data class UiVariant(
      *  恢复链/推荐流换源时绝不许再选它；null = 未探/未知。 */
     val probeReachable: Boolean? = null,
     /** VariantGate 探针容器结论（HLS/DASH/MP4/TS/UNKNOWN，空=未探）：
-     *  带密钥时决定走 ClearKey（HLS/DASH）还是 CENC 解密层（MP4）。 */
+     *  带密钥时决定走 ClearKey（HLS/DASH）还是 libmpv（MP4）。 */
     val probeContainer: String = "",
     /** schm scheme_type（如 cenc/cbcs，空=未探到；只记方案名）。 */
     val decryptionScheme: String = "",
@@ -1360,9 +1361,12 @@ private fun FeedPage(
         mutableStateOf<ExoPlayer?>(null)
     }
     val errorText = playError.ifEmpty { resolveError }
-    // 当前页播放、下一页影子预备；其余页只显示封面，不借播放器
+    // 当前页播放、下一页影子预备；其余页只显示封面，不借播放器。
+    // 带密钥 MP4 走 libmpv（下方 mpvEngine），不借系统内核、
+    // 也不做影子预备（mpv 实例重，只给当前页建）
+    val mpvVariant = variant?.takeIf { usesMpvKernel(it) }
     val showPlayer = (isCurrent || isNext) &&
-        variant != null && playError.isEmpty()
+        variant != null && mpvVariant == null && playError.isEmpty()
     val shouldPlay = isCurrent && feedActive &&
         lifecycleResumed && !userPaused
 
@@ -1470,18 +1474,104 @@ private fun FeedPage(
                 delay(500)
             }
         }
-        // 退后台暂停、回前台按仲裁恢复（用户手动暂停的不自动续）
-        val lifecycleOwner = LocalLifecycleOwner.current
-        DisposableEffect(lifecycleOwner) {
-            val observer = LifecycleEventObserver { _, event ->
-                when (event) {
-                    Lifecycle.Event.ON_PAUSE -> lifecycleResumed = false
-                    Lifecycle.Event.ON_RESUME -> lifecycleResumed = true
-                    else -> Unit
-                }
+    }
+
+    // 退后台暂停、回前台按仲裁恢复（用户手动暂停的不自动续）；
+    // 双核共用，恒注册（旧版只在系统内核分支里，mpv 页会漏）
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> lifecycleResumed = false
+                Lifecycle.Event.ON_RESUME -> lifecycleResumed = true
+                else -> Unit
             }
-            lifecycleOwner.lifecycle.addObserver(observer)
-            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // libmpv feed 页（带密钥 MP4）：只当前页建引擎，循环播、
+    // 先静音暂停等仲裁；滑走/换源/出错即释放（不进影子池，
+    // mpv 实例重且 surface 绑定强，池化收益不抵风险）
+    val mpvEngine = if (isCurrent && mpvVariant != null &&
+        playError.isEmpty()
+    ) {
+        remember(drama.id, mpvVariant.url, variantIndex, retryTick) {
+            MpvEngine.create(
+                context,
+                object : MpvEngine.Listener {
+                    override fun onFirstFrame() {
+                        firstFrameSeen = true
+                    }
+                    override fun onEnded() {
+                        // loop-file=inf 本不应播完；真播完手动回头
+                    }
+                    override fun onError(message: String) {
+                        com.lvguo.video.data.DiaryStore.add(
+                            "推荐流mpv播放报错：《${drama.title}》$message",
+                        )
+                        advanceOrFail(message)
+                    }
+                },
+            )?.also { engine ->
+                engine.load(
+                    url = mpvVariant.url,
+                    headers = sanitizeHeaders(mpvVariant.headers),
+                    keyHex = mpvKeyHex(mpvVariant) ?: "",
+                    startMs = positionMs.longValue,
+                    loop = true,
+                    autoplay = false,
+                    muted = true,
+                    proxyUrl = mpvProxyFor(
+                        drama.source.ifBlank { null },
+                    ),
+                )
+            }
+        }
+    } else {
+        null
+    }
+    if (mpvEngine != null) {
+        DisposableEffect(mpvEngine) {
+            onDispose {
+                val pos = mpvEngine.positionMs()
+                if (pos > 0) onProgress(pos, mpvEngine.durationMs())
+                mpvEngine.release()
+            }
+        }
+        // 暂停仲裁单一出口（同系统内核口径）
+        LaunchedEffect(mpvEngine, shouldPlay) {
+            mpvEngine.setMuted(!shouldPlay)
+            if (shouldPlay) mpvEngine.play() else mpvEngine.pause()
+        }
+        // 首帧看门狗 12 秒（同系统内核）：不出首帧换源/报错
+        LaunchedEffect(mpvEngine, shouldPlay) {
+            if (!shouldPlay) return@LaunchedEffect
+            delay(12_000)
+            if (!firstFrameSeen && playError.isEmpty()) {
+                advanceOrFail("起播超时")
+            }
+        }
+        LaunchedEffect(mpvEngine) {
+            while (true) {
+                positionMs.longValue = mpvEngine.positionMs()
+                if (!firstFrameSeen && mpvEngine.isPlaying &&
+                    positionMs.longValue > 0
+                ) {
+                    firstFrameSeen = true
+                }
+                delay(500)
+            }
+        }
+    }
+    // mpv 引擎创建失败（.so 载入不了）：换下一条线路，
+    // 不许停在海报+转圈
+    LaunchedEffect(isCurrent, mpvVariant?.url, variantIndex, retryTick) {
+        if (isCurrent && mpvVariant != null && mpvEngine == null &&
+            playError.isEmpty()
+        ) {
+            advanceOrFail("libmpv内核创建失败")
         }
     }
 
@@ -1500,7 +1590,16 @@ private fun FeedPage(
             drama.coverUrl, drama.title, Modifier.fillMaxSize(),
             blur = blurCover, maxPixelSize = 720,
         )
-        if (player != null && isCurrent) {
+        if ((player != null || mpvEngine != null) && isCurrent) {
+            if (mpvEngine != null) {
+                MpvSurface(
+                    engine = mpvEngine,
+                    aspectMode = "fill",
+                    modifier = Modifier.fillMaxSize().clickable {
+                        userPaused = !userPaused
+                    },
+                )
+            } else if (player != null) {
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
@@ -1519,6 +1618,7 @@ private fun FeedPage(
                     userPaused = !userPaused
                 },
             )
+            }
             if (!firstFrameSeen) {
                 // 首帧前海报覆盖层：挡住 surface 黑洞；点按同样
                 // 暂停/继续，不吞手势。起播中叠转圈明示在加载，
@@ -1584,7 +1684,7 @@ private fun FeedPage(
                     onRetry()
                 }) { Text("重试") }
             }
-            isCurrent && player == null &&
+            isCurrent && player == null && mpvEngine == null &&
                 (resolving || variant == null) ->
                 CircularProgressIndicator(
                     color = Color.White,

@@ -79,8 +79,6 @@ import com.lvguo.video.data.FileSource
 import com.lvguo.video.data.StorageBreakdown
 import com.lvguo.video.data.StorageKit
 import com.lvguo.video.data.UpdateChecker
-import com.lvguo.video.playback.KernelMemory
-import com.lvguo.video.playback.KernelPreference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -148,9 +146,6 @@ data class UiModuleItem(
 data class UiSettings(
     val backgroundPlay: Boolean = true,
     val autoPip: Boolean = true,
-    // 播放内核偏好（对齐 iOS settings.json 的 kernelPreference 键）：
-    // auto 自动（按来源记忆+失败换核）/ system 系统内核 / software 软件内核
-    val kernelPreference: String = "auto",
     val defaultSpeed: Float = 1f,
     val longPressSpeed: Float = 2f,
     val skipIntroSec: Int = 0,
@@ -1672,51 +1667,16 @@ fun MineScreen(
                     if (expandedSection == "播放") null else "播放"
             },
         ) {
-            // 播放内核（对齐 iOS「我的」播放组首行）：自动 = 按来源
-            // 记忆与失败自动换核；系统 / 软件 = 强制先走所选内核，
-            // 结构上播不了的组合明确提示后回退，不静默换核
-            val kernelContext = LocalContext.current
-            remember { KernelMemory.init(kernelContext) }
-            var kernelMemoryTick by remember { mutableStateOf(0) }
-            val kernelPreference = KernelPreference.fromRaw(settings.kernelPreference)
-            ValueRow("播放内核", kernelPreference.label) {
-                val next = when (kernelPreference) {
-                    KernelPreference.AUTO -> KernelPreference.SYSTEM
-                    KernelPreference.SYSTEM -> KernelPreference.SOFTWARE
-                    KernelPreference.SOFTWARE -> KernelPreference.AUTO
-                }
-                onSettingsChange(settings.copy(kernelPreference = next.raw))
-            }
+            // 播放内核按流自动分工、不可选（255 起）：带密钥
+            // MP4 走 libmpv 解密，其余走系统内核。旧内核偏好/
+            // 记忆/失败换核已删，这里只摆说明不摆假开关
+            ValueRow("播放内核", "自动") {}
             Text(
-                "自动：按来源记忆选内核、播不了自动换。系统 / 软件：所有内容先走所选内核；" +
-                    "加密流只能用系统内核（软件内核没有解密口），遇到时会提示后回退。",
+                "加密 MP4 自动用 libmpv 内核解密播放，其余内容用系统内核，无需手动切换。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
             )
-            // 内核记忆条数（对齐 iOS 诊断页可查看与清除）：有记忆
-            // 才摆行，清除后 tick 触发重组把行收掉
-            val kernelMemoryCount = remember(kernelMemoryTick) {
-                KernelMemory.entryCount()
-            }
-            if (kernelMemoryCount > 0) {
-                MineDivider()
-                Row(
-                    Modifier.fillMaxWidth()
-                        .padding(start = 20.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "已记住 $kernelMemoryCount 个来源的内核",
-                        fontSize = 17.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = {
-                        KernelMemory.clear()
-                        kernelMemoryTick++
-                    }) { Text("清除") }
-                }
-            }
             ValueRow("默认倍速", "${settings.defaultSpeed}x") {
                 val speeds = listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
                 val next = speeds[(speeds.indexOf(settings.defaultSpeed) + 1).mod(speeds.size)]

@@ -76,12 +76,12 @@ object FeedShadowRegistry {
             return pooled
         }
         // 池中播放器跨页存活，用 applicationContext 免攥住旧 Activity。
-        // 固定系统内核：feed 变体常带 CENC 密钥，ClearKey 解密只在
-        // 系统内核路径（同 KernelRouter 口径）；工厂同时套音频属性/
-        // 网络唤醒，与播放页一致（旧裸 Builder 缺这些）
+        // 只服务系统内核变体：带密钥 MP4 走 libmpv、不进影子池
+        // （HomeScreen 分流）；工厂同时套音频属性/网络唤醒，
+        // 与播放页一致（旧裸 Builder 缺这些）
         val appContext = context.applicationContext
         return com.lvguo.video.playback.KernelPlayerFactory
-            .build(appContext, com.lvguo.video.playback.PlaybackKernel.SYSTEM)
+            .build(appContext)
             .apply {
             repeatMode = Player.REPEAT_MODE_ONE
             volume = 0f

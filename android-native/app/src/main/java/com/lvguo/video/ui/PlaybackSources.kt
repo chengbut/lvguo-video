@@ -21,8 +21,6 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import com.lvguo.video.data.DiaryStore
 import com.lvguo.video.data.ProxySettings
-import com.lvguo.video.playback.CencDecryptDataSourceFactory
-import com.lvguo.video.playback.CencMp4
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -36,9 +34,11 @@ import java.net.URL
  * 推荐流与全屏播放页共用，避免两处注入方式不一致。
  *
  * CENC 分流（密钥/KID 只在内存流转，不落盘、不进日志）：
- * - 带密钥的 MP4（progressive）：Media3 Mp4Extractor 不触发
- *   ClearKey DRM，加密样本直喂解码器必黑屏——改走
- *   [CencDecryptDataSourceFactory] 等长解密变换，不注入 DRM。
+ * - 带密钥的 MP4（progressive，含容器未探明的 UNKNOWN）：
+ *   不走本函数——调用方先用 [usesMpvKernel] 分流到 libmpv
+ *   内核（FFmpeg 原生解密）。Media3 Mp4Extractor 不触发
+ *   ClearKey，加密样本直喂解码器必黑屏；手写解密层已删。
+ *   本函数若被误调用只落日记并按无密钥建源，不静默假装。
  * - 带密钥的 HLS/DASH：ClearKey DRM，license 经
  *   LocalMediaDrmCallback 本地供给（不再拼 data URI），
  *   kid 必须与流里 tenc 的 default_KID 一致（VariantGate 探针
@@ -79,7 +79,7 @@ fun mediaSourceFor(
             ProxyHttpDataSource(properties, userAgent, sourceId)
         }
     }
-    var dataSourceFactory: DataSource.Factory =
+    val dataSourceFactory: DataSource.Factory =
         DefaultDataSource.Factory(context, httpFactory)
 
     val builder = MediaItem.Builder().setUri(variant.url)
@@ -143,17 +143,13 @@ fun mediaSourceFor(
                     " 主机 ${hostOf(variant.url)}",
             )
         } else {
-            // 与 ClearKey 行对称：解密层路由成功落日记，
-            // 日记无此行 = 根本没进解密层（选流/密钥问题），
-            // 有此行无「CENC解密层开启」= 卡在解析/取数
+            // 正常路径到不了这里：带密钥 MP4 已在调用方
+            // 分流 libmpv。走到这里 = 某条路径漏分流，
+            // 落日记明示，按无密钥建源让恢复链接手，
+            // 不许再有手写解密层兜底假装能播
             DiaryStore.add(
-                "CENC解密层路由（${containerOf(variant)}）：主机 ${hostOf(variant.url)}",
-            )
-            dataSourceFactory = CencDecryptDataSourceFactory(
-                dataSourceFactory, keyBytes,
-                cacheDiscriminator = headerDiscriminator(
-                    headers, sourceId, effective.mode,
-                ),
+                "带密钥MP4未分流libmpv（${containerOf(variant)}）：" +
+                    "主机 ${hostOf(variant.url)}，按无密钥建源",
             )
         }
     }
@@ -170,8 +166,9 @@ fun mediaSourceFor(
  * Accept-Encoding/Connection/Transfer-Encoding——模块
  * 若带 Range 会与 DataSpec 定位读打架、解密层错位）；
  * 大小写重复键后者胜（Cookie/cookie 双份只发一份）。
+ * libmpv 路径共用同一净化口径（http-header-fields）。
  */
-private fun sanitizeHeaders(
+fun sanitizeHeaders(
     raw: Map<String, String>,
 ): Map<String, String> {
     val banned = setOf(
@@ -190,22 +187,39 @@ private fun sanitizeHeaders(
     return result
 }
 
-/** 请求头/站源/代理模式哈希作 CENC 缓存区分符（只进内存
- * 缓存键，绝不落日志；原文含 Cookie 等凭证）。 */
-private fun headerDiscriminator(
-    headers: Map<String, String>,
-    sourceId: String?,
-    proxyMode: String,
-): String {
-    val material = buildString {
-        append(sourceId ?: "").append('|').append(proxyMode)
-        for ((k, v) in headers.entries.sortedBy { it.key.lowercase() }) {
-            append('|').append(k.lowercase()).append('=').append(v)
+/**
+ * libmpv 路由谓词（与旧 CENC 解密层同一口径）：带密钥且
+ * 不是 HLS/DASH（含容器未探明的 UNKNOWN/TS）走 libmpv；
+ * HLS/DASH 带密钥走系统内核 ClearKey；无密钥走系统内核。
+ * 密钥格式非法（解不出 16 字节）不进 mpv——mpv 拿到坏
+ * 密钥只会报晦涩的 demux 错误，落日记走系统内核恢复链。
+ */
+fun usesMpvKernel(variant: UiVariant): Boolean =
+    variant.decryptionKeyHex.isNotBlank() &&
+        !isHlsOrDash(variant) &&
+        mpvKeyHex(variant) != null
+
+/** 变体密钥归一为 32 位小写 hex（mpv decryption_key 用）；
+ * 非法返回 null。密钥只在内存流转，不落盘不进日志。 */
+fun mpvKeyHex(variant: UiVariant): String? =
+    keyBytesFor(variant.decryptionKeyHex)
+        ?.joinToString("") { "%02x".format(it) }
+
+/**
+ * libmpv 代理透传：手动代理给 http-proxy 地址（scheme
+ * 缺省补 http，mpv 不认无 scheme 写法）；直连给空串显式
+ * 清空；auto 给 null 不设（mpv 不读 Android 系统代理，
+ * 与 ExoPlayer auto 跟随系统的差异是已知边界）。
+ */
+fun mpvProxyFor(sourceId: String?): String? {
+    val effective = ProxySettings.effective(sourceId)
+    return when (effective.mode) {
+        "manual" -> effective.url.takeIf { it.isNotBlank() }?.let {
+            if (it.contains("://")) it else "http://$it"
         }
+        "direct" -> ""
+        else -> null
     }
-    return java.security.MessageDigest.getInstance("SHA-256")
-        .digest(material.toByteArray(Charsets.UTF_8))
-        .joinToString("") { "%02x".format(it) }
 }
 
 /** 密钥/KID 字节解析：hex（可带 0x/连字符/空格）或
@@ -215,7 +229,14 @@ private fun keyBytesFor(raw: String): ByteArray? {
     if (text.isEmpty()) return null
     val hex = text.removePrefix("0x").removePrefix("0X")
         .replace("-", "").replace(" ", "")
-    CencMp4.hexToBytes(hex)?.takeIf { it.size == 16 }?.let { return it }
+    if (hex.length == 32 && hex.all {
+            it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F'
+        }
+    ) {
+        return ByteArray(16) { i ->
+            hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+    }
     return runCatching {
         Base64.decode(text, Base64.DEFAULT)
     }.getOrNull()?.takeIf { it.size == 16 }
@@ -271,8 +292,8 @@ private fun containerOf(variant: UiVariant): String {
 }
 
 /**
- * 带密钥变体是否 HLS/DASH（走 ClearKey）而非 MP4（走解密层）。
- * 两者都判不出时按 MP4 处理——解密层解析失败会明确报错进
+ * 带密钥变体是否 HLS/DASH（走 ClearKey）而非 MP4（走 libmpv）。
+ * 两者都判不出时按 MP4 处理——mpv 解析失败会明确报错进
  * 恢复链，好过 ClearKey 对 progressive MP4 静默黑屏。
  */
 private fun isHlsOrDash(variant: UiVariant): Boolean =

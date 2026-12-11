@@ -48,7 +48,6 @@ import com.lvguo.video.data.CrashReporter
 import com.lvguo.video.data.DiaryStore
 import com.lvguo.video.data.DownloadDirSettings
 import com.lvguo.video.data.UpdateChecker
-import com.lvguo.video.playback.KernelMemory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
@@ -449,13 +448,10 @@ fun DiagnosticsScreen(
     onBackup: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
-    var kernelTick by remember { mutableStateOf(0) }
     var crashText by remember { mutableStateOf("") }
     // 自动更新共享流程（同启动/「我的」）：手动查、查到即下
     val updateFlow = rememberUpdateFlow()
     LaunchedEffect(Unit) {
-        KernelMemory.init(context)
-        kernelTick++
         crashText = withContext(Dispatchers.IO) {
             CrashReporter.pendingText(context)
         }
@@ -484,30 +480,6 @@ fun DiagnosticsScreen(
             Spacer(Modifier.height(16.dp))
             GlassCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                 Column(Modifier.padding(16.dp)) {
-                    Text(
-                        "播放内核记忆",
-                        fontWeight = FontWeight.Bold, fontSize = 15.sp,
-                    )
-                    val count = remember(kernelTick) {
-                        KernelMemory.entryCount()
-                    }
-                    Text(
-                        if (count > 0) {
-                            "已记住 $count 个来源上次播成功的内核，" +
-                                "自动档按此选核"
-                        } else {
-                            "暂无记忆，自动档按默认规则选核"
-                        },
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (count > 0) {
-                        TextButton(onClick = {
-                            KernelMemory.clear()
-                            kernelTick++
-                        }) { Text("清除内核记忆") }
-                    }
-                    Spacer(Modifier.height(8.dp))
                     Text(
                         "下载任务",
                         fontWeight = FontWeight.Bold, fontSize = 15.sp,

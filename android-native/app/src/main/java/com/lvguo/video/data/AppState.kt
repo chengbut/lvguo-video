@@ -1733,7 +1733,6 @@ class AppState(context: Context) {
         settingsStore.put("boostZone", next.boostZone)
         settingsStore.put("boostZoneWidth", next.boostZoneWidth.toDouble())
         settingsStore.put("videoFit", next.videoFit)
-        settingsStore.put("kernelPreference", next.kernelPreference)
         settingsStore.put("autoAdvance", next.autoAdvance)
         settingsStore.put("diaryUploadEnabled", next.diaryUploadEnabled)
         settingsStore.put("diaryUploadRepo", next.diaryUploadRepo)
@@ -1941,8 +1940,6 @@ class AppState(context: Context) {
                 )
             } ?: "auto",
         autoAdvance = settingsStore.getBoolean("autoAdvance", true),
-        kernelPreference = settingsStore.getString("kernelPreference", "auto")
-            .takeIf { it in listOf("auto", "system", "software") } ?: "auto",
         diaryUploadEnabled = settingsStore.getBoolean("diaryUploadEnabled"),
         diaryUploadRepo = settingsStore.getString("diaryUploadRepo", "")
             .trim().ifEmpty { "chengbut/lvguo-diary" },

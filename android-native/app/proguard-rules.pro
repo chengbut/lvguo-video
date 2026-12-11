@@ -19,9 +19,10 @@
 -keep class org.mozilla.javascript.** { *; }
 -dontwarn org.mozilla.javascript.**
 
-# NextLib FFmpeg JNI：native 方法名与 .so 符号绑定
+# libmpv JNI：native 方法名与 libplayer.so 符号绑定，
+# EventObserver/LogObserver 回调由 native 按名调用
 # （其 AAR 自带 consumer 规则，这里再兜一层）。
 -keepclasseswithmembernames class * {
     native <methods>;
 }
--keep class io.github.anilbeesetti.nextlib.** { *; }
+-keep class dev.jdtech.mpv.** { *; }
