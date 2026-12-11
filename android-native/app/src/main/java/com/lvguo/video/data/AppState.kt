@@ -149,8 +149,6 @@ class AppState(context: Context) {
     /** 模块搜索建议（2.6）：输入防抖后 suggestions(query) 的结果。 */
     var searchSuggestions by mutableStateOf<List<String>>(emptyList())
         private set
-    var searchSuggestionsLoading by mutableStateOf(false)
-        private set
     /** 当前模块是否声明 suggestions 能力（搜索页据此决定要不要请求）。 */
     var currentModuleSupportsSuggestions by mutableStateOf(false)
         private set
@@ -167,24 +165,12 @@ class AppState(context: Context) {
         private set
     var rankingHasMore by mutableStateOf(false)
         private set
-    var rankingWarning by mutableStateOf("")
-        private set
     var rankingError by mutableStateOf("")
         private set
     /** 追剧（6.8）：全部关注 + 其中有更新的子集（更新列表页直接用）。 */
     var follows by mutableStateOf<List<FollowEntry>>(emptyList())
         private set
     var followUpdates by mutableStateOf<List<FollowEntry>>(emptyList())
-        private set
-    var followChecking by mutableStateOf(false)
-        private set
-    /** 模块账号资料全量（8.7）：moduleId -> 资料，资源/我的页直接读。 */
-    var accountProfileStates by mutableStateOf<Map<String, AccountProfile>>(
-        emptyMap(),
-    )
-        private set
-    /** 每模块历史同步状态文案（6.6：拉取/推送结果一行）。 */
-    var moduleSyncStatus by mutableStateOf<Map<String, String>>(emptyMap())
         private set
     /** 应用内迷你播放器（4.29）：null = 没在小窗播。 */
     var miniPlayer by mutableStateOf<MiniPlayerState?>(null)
@@ -1139,10 +1125,8 @@ class AppState(context: Context) {
         val generation = ++suggestionsGeneration
         if (q.isEmpty() || !currentModuleSupportsSuggestions) {
             searchSuggestions = emptyList()
-            searchSuggestionsLoading = false
             return
         }
-        searchSuggestionsLoading = true
         scope.launch {
             delay(250)
             if (generation != suggestionsGeneration) return@launch
@@ -1153,7 +1137,6 @@ class AppState(context: Context) {
             }
             if (generation == suggestionsGeneration) {
                 searchSuggestions = items
-                searchSuggestionsLoading = false
             }
         }
     }
@@ -1161,15 +1144,14 @@ class AppState(context: Context) {
     fun clearSearchSuggestions() {
         suggestionsGeneration++
         searchSuggestions = emptyList()
-        searchSuggestionsLoading = false
     }
 
     // MARK: - 榜单（1.14，模块 rankings 能力消费）
 
     /**
      * 刷新当前模块的榜单板声明（只读清单、不发 JS 调用，启动/切源
-     * 时安全）；选中板默认第一块，内容由 loadSelectedRankings 在
-     * 榜单页出现时加载，避免冷启动白跑一次 rankingPage。
+     * 时安全）；选中板默认第一块，内容在榜单页点选板时加载，
+     * 避免冷启动白跑一次 rankingPage。
      */
     fun refreshRankingBoards() {
         val engine = moduleStore.currentEngine()
@@ -1186,14 +1168,6 @@ class AppState(context: Context) {
             rankingHasMore = false
             rankingPage = 0
         }
-    }
-
-    /** 榜单页出现时加载当前选中板第一页（已有内容不重复拉）。 */
-    fun loadSelectedRankings(force: Boolean = false) {
-        val boardId = selectedRankingBoardId
-        if (boardId.isEmpty() || rankingLoading) return
-        if (!force && rankingItems.isNotEmpty()) return
-        loadRankingPage(boardId, page = 1, append = false)
     }
 
     fun selectRankingBoard(boardId: String) {
@@ -1243,7 +1217,6 @@ class AppState(context: Context) {
                 }
                 rankingPage = result.page
                 rankingHasMore = result.hasMore
-                rankingWarning = result.warning
                 CoverLoader.prefetch(mapped.map { it.drama.coverUrl })
             } catch (e: CancellationException) {
                 throw e
@@ -1559,7 +1532,7 @@ class AppState(context: Context) {
         )
         publishHistory()
         // 6.6：进度落盘后防抖推送给所属模块（模块未实现 pushHistory
-        // 时静默无-op，见 pushHistoryNow）
+        // 时静默无-op，见 pushHistoryBlocking）
         scheduleHistoryPush(drama.source.ifEmpty { moduleStore.currentSourceId })
         // 首页/搜索列表的「看过」标记即时跟上，不等下次刷新
         if (homeItems.any { it.id == drama.id && !it.watched }) {
@@ -2113,7 +2086,6 @@ class AppState(context: Context) {
         }
         if (due.isEmpty()) return
         followCheckRunning = true
-        followChecking = true
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
@@ -2170,7 +2142,6 @@ class AppState(context: Context) {
                 }
             } finally {
                 followCheckRunning = false
-                followChecking = false
             }
         }
     }
@@ -2648,7 +2619,6 @@ class AppState(context: Context) {
             }
             if (profile != null) {
                 accountProfiles[moduleId] = profile
-                accountProfileStates = accountProfiles.toMap()
                 publishModules()
             }
         }
@@ -2681,8 +2651,6 @@ class AppState(context: Context) {
                 }
                 publishHistory()
                 val pushText = if (pushed != null) "，已回推 $pushed 条" else ""
-                moduleSyncStatus = moduleSyncStatus + (module.id to
-                    "已同步 $count 条$pushText")
                 message = if (count > 0 || pushed != null) {
                     "已同步 $count 条观看历史$pushText"
                 } else {
@@ -2692,8 +2660,6 @@ class AppState(context: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                moduleSyncStatus = moduleSyncStatus + (module.id to
-                    "同步失败：${e.message ?: "未知错误"}")
                 message = "同步历史失败：${e.message ?: "未知错误"}"
             }
         }
@@ -2709,29 +2675,9 @@ class AppState(context: Context) {
         historyPushJobs[moduleId]?.cancel()
         historyPushJobs[moduleId] = scope.launch {
             delay(5_000)
-            val pushed = withContext(Dispatchers.IO) {
+            withContext(Dispatchers.IO) {
                 pushHistoryBlocking(moduleId)
             }
-            if (pushed != null) {
-                moduleSyncStatus = moduleSyncStatus +
-                    (moduleId to "已推送 $pushed 条观看历史")
-            }
-        }
-    }
-
-    /** 立即推送某模块的本地历史全量（资源页手动入口用）。 */
-    fun pushHistoryNow(module: UiModuleItem) {
-        scope.launch {
-            val pushed = withContext(Dispatchers.IO) {
-                pushHistoryBlocking(module.id)
-            }
-            moduleSyncStatus = moduleSyncStatus + (module.id to
-                if (pushed != null) {
-                    "已推送 $pushed 条观看历史"
-                } else {
-                    "该模块未实现历史推送"
-                })
-            message = moduleSyncStatus[module.id]
         }
     }
 
@@ -3783,7 +3729,6 @@ class AppState(context: Context) {
         selectedRankingBoardId = ""
         rankingItems = emptyList()
         rankingHasMore = false
-        rankingWarning = ""
         rankingError = ""
         rankingPage = 0
         variantCache.clear()

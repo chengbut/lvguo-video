@@ -31,7 +31,6 @@ data class CastDevice(
     val name: String,
     val location: String,          // 设备描述 XML 地址
     val controlUrl: String,        // AVTransport controlURL（绝对地址）
-    val udn: String = "",
 )
 
 object DlnaCast {
@@ -155,7 +154,6 @@ object DlnaCast {
             name = xmlTag(xml, "friendlyName")?.ifBlank { null } ?: "电视",
             location = location,
             controlUrl = controlUrl,
-            udn = xmlTag(xml, "UDN") ?: "",
         )
     }
 
@@ -301,10 +299,8 @@ object DlnaCast {
  * 带头资源回环媒体代理（4.24 剩余部分）：把「需要 Referer/Cookie
  * 等请求头才能拉的流」登记成本机地址，请求进来时带头转发上游
  * （Range 透传、状态/关键响应头回传、HLS 播放列表内相对地址改写
- * 回代理）。两个消费方：
- *  1. 投屏——电视拉不了带头地址，经局域网地址（lanUrl）拉代理；
- *  2. 本机播放兜底——ExoPlayer 带头直连被拒时可改走 loopbackUrl
- *     （PlayerScreen 恢复链未自动切换，见批次报告集成钩子）。
+ * 回代理）。消费方：投屏——电视拉不了带头地址，经局域网
+ * 地址（lanUrl）拉代理。
  * 安全口径：登记令牌随机 UUID、只认登记过的令牌（不做开放代理）、
  * 上游只许 http(s)；绑定通配地址是为了电视能拉，令牌即门禁。
  * 进程内单例，首次登记时起服务，stop() 全停并清登记。
@@ -337,14 +333,6 @@ object HeadedMediaProxy {
         entries[token] = Entry(url, headers, sourceId)
         return token
     }
-
-    fun unregister(token: String) {
-        entries.remove(token)
-    }
-
-    /** 本机回环地址（ExoPlayer 兜底用）。 */
-    fun loopbackUrl(token: String): String? =
-        server?.let { "http://127.0.0.1:${it.localPort}/$token" }
 
     /** 局域网地址（投屏给电视拉）；拿不到局域网 IP 返回 null。 */
     fun lanUrl(token: String): String? {
