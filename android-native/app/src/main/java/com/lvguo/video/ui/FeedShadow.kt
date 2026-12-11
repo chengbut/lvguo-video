@@ -128,5 +128,4 @@ object FeedShadowRegistry {
         pool.clear()
     }
 
-    /** 记看过（进度 >3s 或服务端已标 watched）；上限 500，超了淘汰最旧。 */
-
+}
