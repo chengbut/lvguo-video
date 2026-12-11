@@ -98,18 +98,23 @@ object CoverLoader {
     private suspend fun loadUncached(
         url: String,
         maxPixelSize: Int,
-    ): Bitmap? =
-        runCatching {
+    ): Bitmap? {
+        return try {
             val bytes = diskData(url)
                 ?: downloadSemaphore.withPermit { download(url) }
                     ?.also { storeDiskData(url, it) }
-                ?: return@runCatching null
+                ?: return null
             val bitmap = downsampled(bytes, maxPixelSize)
-                ?: return@runCatching null
+                ?: return null
             // 回填内存缓存在任务内完成：等待者醒来前缓存已就绪
             memory.put(url, bitmap)
             bitmap
-        }.getOrNull()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+    }
 
     /**
      * 预取：可见区外的封面先入缓存，快滑时不再白格等网络。

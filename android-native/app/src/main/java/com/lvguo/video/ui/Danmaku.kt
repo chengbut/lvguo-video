@@ -346,7 +346,7 @@ fun DanmakuSettingsForm(
                         )
                         .semantics {
                             role = Role.Button
-                            selected = prefs.colorValue == value
+                            this.selected = selected
                         }
                         .clickable { onChange(prefs.copy(colorValue = value)) }
                         .padding(horizontal = 12.dp, vertical = 10.dp),
