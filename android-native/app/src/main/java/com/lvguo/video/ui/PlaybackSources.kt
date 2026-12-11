@@ -26,9 +26,11 @@ import androidx.media3.exoplayer.source.MediaSource
  * 推荐流与全屏播放页共用，避免两处注入方式不一致。
  *
  * CENC：variant 带 decryptionKeyHex 时以 ClearKey DRM 注入密钥
- * （JWK license data URI，kid 用全零——模块只给 key 不给 kid，
- * 部分流的 tenc kid 非零时系统可能拒，播放页会明确提示加密流）。
- * 密钥只在内存流转，不落盘、不进日志。
+ * （JWK license data URI）。kid 必须与流里 tenc 的 default_KID
+ * 一致——VariantGate 探针已从 MP4 头解析真实 KID 随变体传入；
+ * 全零 kid 时 MediaDrm 按 KID 查不到密钥、解密直接失败黑屏，
+ * 只有探不到 KID 时才回落全零。密钥/KID 只在内存流转，
+ * 不落盘、不进日志。
  */
 @OptIn(UnstableApi::class)
 fun mediaSourceFor(
@@ -79,7 +81,7 @@ fun mediaSourceFor(
         )
     val keyHex = variant.decryptionKeyHex.trim()
     if (keyHex.length == 32) {
-        clearKeyLicenseUri(keyHex)?.let { licenseUri ->
+        clearKeyLicenseUri(keyHex, variant.decryptionKidHex)?.let { licenseUri ->
             builder.setDrmConfiguration(
                 MediaItem.DrmConfiguration.Builder(C.CLEARKEY_UUID)
                     .setLicenseUri(licenseUri)
@@ -93,18 +95,24 @@ fun mediaSourceFor(
 }
 
 /** hex key -> ClearKey JWK license 的 data URI；解析失败返回 null。 */
-private fun clearKeyLicenseUri(keyHex: String): String? {
-    val keyBytes = ByteArray(16)
-    for (i in 0 until 16) {
-        val value = keyHex.substring(i * 2, i * 2 + 2).toIntOrNull(16)
-            ?: return null
-        keyBytes[i] = value.toByte()
+private fun clearKeyLicenseUri(keyHex: String, kidHex: String = ""): String? {
+    fun hexBytes(hex: String): ByteArray? {
+        if (hex.length != 32) return null
+        val bytes = ByteArray(16)
+        for (i in 0 until 16) {
+            val value = hex.substring(i * 2, i * 2 + 2).toIntOrNull(16)
+                ?: return null
+            bytes[i] = value.toByte()
+        }
+        return bytes
     }
+    val keyBytes = hexBytes(keyHex) ?: return null
+    val kidBytes = hexBytes(kidHex.trim()) ?: ByteArray(16)
     fun b64Url(bytes: ByteArray): String = Base64.encodeToString(
         bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
     )
     val jwk = "{\"keys\":[{\"kty\":\"oct\",\"k\":\"${b64Url(keyBytes)}\"," +
-        "\"kid\":\"${b64Url(ByteArray(16))}\"}],\"type\":\"temporary\"}"
+        "\"kid\":\"${b64Url(kidBytes)}\"}],\"type\":\"temporary\"}"
     val encoded = Base64.encodeToString(
         jwk.toByteArray(Charsets.UTF_8), Base64.NO_WRAP,
     )

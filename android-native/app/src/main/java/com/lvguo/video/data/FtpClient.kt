@@ -65,22 +65,6 @@ class FtpSourceClient(private val source: FileSource) : FileSourceClient {
         "src:${source.id}:ftp:${entry.href}"
 
     /** ftp:// 形式地址（iOS 同款拼装；Android 播放走代理，此处供展示/兜底）。 */
-    fun playUrl(path: String): String {
-        val auth = if (source.username.isNotEmpty()) {
-            val user = URLEncoder.encode(source.username, "UTF-8")
-                .replace("+", "%20")
-            val pass = URLEncoder.encode(source.password, "UTF-8")
-                .replace("+", "%20")
-            "$user:$pass@"
-        } else {
-            ""
-        }
-        val portPart = if (port == 21) "" else ":$port"
-        val encodedPath = "/" + path.split("/")
-            .filter { it.isNotEmpty() }
-            .joinToString("/") { WebDavClient.encodePathSegment(it) }
-        return "ftp://$auth${source.server.trim()}$portPart$encodedPath"
-    }
 
     /** 把文件下载到本地（PASV + RETR；供下载模块用，同 iOS download）。 */
     fun download(

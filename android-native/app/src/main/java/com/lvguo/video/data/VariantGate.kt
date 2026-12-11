@@ -44,14 +44,25 @@ object VariantGate {
         val reachable: Boolean? = null,
         val status: Int = 0,
         val host: String = "?",
-    ) {
-        /**
-         * 评分（越小越优先）：明文可达 0，未知 +1，加密 +2，
-         * 不可达 +4，可叠加（如加密且不可达 6、加密但可达未知 3）。
-         */
-        val score: Int
-            get() = (if (reachable == false) 4 else if (reachable == null) 1 else 0) +
-                (if (encrypted == true) 2 else 0)
+        /** MP4 tenc 默认 KID hex（只在内存流转，绝不进日志）。 */
+        val kidHex: String = "",
+        /** schm scheme_type（如 cenc/cbc1），只记方案名进日记。 */
+        val scheme: String = "",
+    )
+
+    /**
+     * 评分（越小越优先）。旧口径「未知 1 < 加密可达 2」会让没探明
+     * 的死链压过已确认可达、且带 CENC 密钥能解的流——改成：
+     * 明文可达 0 < 加密可达带密钥 1（ClearKey 可解）< 加密可达
+     * 无密钥 2（HLS AES-128 尚可播，CENC 无钥必挂）< 未知 3 <
+     * 不可达 4（403 等明确拒绝，恢复链也不许再选）。
+     */
+    private fun scoreOf(variant: UiVariant, probe: ProbeResult): Int = when {
+        probe.reachable == false -> 4
+        probe.reachable == null -> 3
+        probe.encrypted == true ->
+            if (variant.decryptionKeyHex.isNotBlank()) 1 else 2
+        else -> 0
     }
 
     /** 纯分类结果：childUrl 仅主播放列表时给出（待下钻一层）。 */
@@ -59,6 +70,8 @@ object VariantGate {
         val container: Container,
         val encrypted: Boolean?,
         val childUrl: String? = null,
+        val kidHex: String = "",
+        val scheme: String = "",
     )
 
     // 预热缓存：url -> (写入时刻, 原始探测结论)。decryptionKeyHex
@@ -70,10 +83,18 @@ object VariantGate {
      * 其余 false）。单变体/空列表原样返回、不探测。
      */
     fun order(variants: List<UiVariant>, sourceId: String?): List<UiVariant> {
-        if (variants.size <= 1) return variants
+        if (variants.isEmpty()) return variants
+        // 单变体也要探一次：带 CENC 密钥时必须拿到 tenc 真实 KID，
+        // 否则 ClearKey 全零 kid 解密必挂；无密钥单变体无从改选，
+        // 省掉探测直接播
+        if (variants.size == 1 &&
+            variants[0].decryptionKeyHex.isBlank()
+        ) {
+            return variants
+        }
         val probes = probeAll(variants, sourceId)
         // 稳定排序：同分保持模块给的原顺序（清晰度/默认偏好）
-        val ranked = variants.indices.sortedBy { probes[it].score }
+        val ranked = variants.indices.sortedBy { scoreOf(variants[it], probes[it]) }
         val winnerIndex = ranked.first()
         val oldIndex = variants.indexOfFirst { it.isDefault }
             .takeIf { it >= 0 } ?: 0
@@ -89,7 +110,12 @@ object VariantGate {
                     null -> "可达未知"
                 }
                 "${variants[i].label.ifBlank { "变体${i + 1}" }}" +
-                    "[${p.container}/$enc/$reach 主机 ${p.host}]"
+                    "[${p.container}/$enc/$reach 主机 ${p.host}" +
+                    (if (p.scheme.isNotBlank()) " ${p.scheme}" else "") +
+                    // 只记 KID 有无，绝不记值（ClearKey 注入成败关键）
+                    (if (p.container == Container.MP4 && p.encrypted == true) {
+                        if (p.kidHex.isNotBlank()) " KID有" else " KID无"
+                    } else "") + "]"
             }
         )
         if (winnerIndex != oldIndex) {
@@ -100,7 +126,7 @@ object VariantGate {
                 else -> "探测未知"
             }
             DiaryStore.add(
-                "变体门控：明文优先改选 " +
+                "变体门控：改选 " +
                     "${variants[winnerIndex].label.ifBlank { "变体${winnerIndex + 1}" }}" +
                     "（主机 ${probes[winnerIndex].host}），原默认 " +
                     "${variants[oldIndex].label.ifBlank { "变体${oldIndex + 1}" }}" +
@@ -108,7 +134,13 @@ object VariantGate {
             )
         }
         return ranked.mapIndexed { rank, i ->
-            variants[i].copy(isDefault = rank == 0)
+            variants[i].copy(
+                isDefault = rank == 0,
+                // 探到的真实 KID 随变体走，ClearKey JWK 用它而非全零
+                decryptionKidHex = probes[i].kidHex
+                    .ifBlank { variants[i].decryptionKidHex },
+                probeReachable = probes[i].reachable,
+            )
         }
     }
 
@@ -229,6 +261,8 @@ object VariantGate {
                 reachable = true,
                 status = fetched.status,
                 host = host,
+                kidHex = classification.kidHex,
+                scheme = classification.scheme,
             )
         } catch (e: SocketTimeoutException) {
             // 连接/读超时按不可达计（同 iOS 门控口径）
@@ -320,12 +354,66 @@ object VariantGate {
         ) {
             // MP4：sinf/tenc 盒名出现 = CENC 加密（同 iOS 结构探测）
             val encrypted = text.contains("sinf") || text.contains("tenc")
-            return Classification(Container.MP4, encrypted = encrypted)
+            return Classification(
+                Container.MP4, encrypted = encrypted,
+                kidHex = if (encrypted) tencKidHex(bytes) else "",
+                scheme = schmScheme(text),
+            )
         }
         if (bytes[0] == 0x47.toByte()) {
             return Classification(Container.TS, encrypted = false)
         }
         return Classification(Container.UNKNOWN, encrypted = null)
+    }
+
+    /**
+     * 从 MP4 头字节里解析 tenc 的 default_KID（16 字节 hex）。
+     * tenc 盒：size(4)+type(4)+version/flags(4)+reserved(1)+
+     * [v1 多 1 字节 crypt/skip]+isProtected(1)+IVSize(1)+KID(16)。
+     * 多轨多个 tenc 取第一个非全零；解析不到回空串（注入回落全零）。
+     * KID 只在内存流转，调用方绝不许记日志。
+     */
+    internal fun tencKidHex(bytes: ByteArray): String {
+        var from = 0
+        while (true) {
+            val idx = indexOfAscii(bytes, "tenc", from)
+            if (idx < 0) return ""
+            val version = bytes.getOrNull(idx + 4)?.toInt()?.and(0xFF) ?: -1
+            val kidStart = idx + 4 + 4 + if (version == 1) 4 else 3
+            if (kidStart + 16 <= bytes.size) {
+                val kid = bytes.copyOfRange(kidStart, kidStart + 16)
+                if (kid.any { it != 0.toByte() }) {
+                    return kid.joinToString("") { "%02x".format(it) }
+                }
+            }
+            from = idx + 4
+        }
+    }
+
+    /** schm 盒的 scheme_type（4 字符，如 cenc/cbc1）；无则空串。 */
+    private fun schmScheme(text: String): String {
+        val idx = text.indexOf("schm")
+        if (idx < 0 || idx + 12 > text.length) return ""
+        // type(4)+version/flags(4)+scheme_type(4)
+        val scheme = text.substring(idx + 8, idx + 12)
+        return scheme.takeIf { s -> s.all { it.isLetterOrDigit() } } ?: ""
+    }
+
+    private fun indexOfAscii(bytes: ByteArray, needle: String, from: Int): Int {
+        if (needle.isEmpty() || bytes.size < needle.length) return -1
+        var i = maxOf(from, 0)
+        while (i <= bytes.size - needle.length) {
+            var matched = true
+            for (j in needle.indices) {
+                if (bytes[i + j] != needle[j].code.toByte()) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) return i
+            i++
+        }
+        return -1
     }
 
     private val keyMethodRegex = Regex(

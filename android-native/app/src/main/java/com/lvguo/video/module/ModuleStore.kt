@@ -48,7 +48,6 @@ class ModuleStore(context: Context) {
 
     private var disabledIds: Set<String> = emptySet()
     private val engines = HashMap<String, ModuleEngine>()
-    private val engineErrors = HashMap<String, String>()
 
     init {
         modulesDirectory.mkdirs()
@@ -239,18 +238,15 @@ class ModuleStore(context: Context) {
         val code = try {
             codeFile.readText(Charsets.UTF_8)
         } catch (e: Exception) {
-            engineErrors[manifest.id] = "模块缺少 main.js"
             return null
         }
         // 模块代码惰性加载：加载错误在首次调用时以原始错误透出
         val engine = ModuleEngine(manifest, code, stateDirectory, appContext)
         engines[manifest.id] = engine
-        engineErrors.remove(manifest.id)
         return engine
     }
 
     /** 最近一次创建当前模块引擎失败的原因（供首页展示诊断）。 */
-    fun engineError(): String? = currentModule?.let { engineErrors[it.id] }
 
     @Synchronized
     private fun closeEngine(id: String) {

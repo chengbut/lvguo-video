@@ -107,10 +107,6 @@ object ProxySettings {
         }
     }
 
-    fun isManualInvalid(sourceId: String?): Boolean {
-        val entry = effective(sourceId)
-        return entry.mode == "manual" && parseProxy(entry.url) == null
-    }
 
     /** 解析同 iOS：scheme 缺省 http；端口缺省 https=443、其余 1080。 */
     fun parseProxy(raw: String): Proxy? {

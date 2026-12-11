@@ -233,12 +233,6 @@ object SeriesSeason {
     }
 
     /** 两个标题是否同系列头（归一化比较）：头太短（不足 2 字）不认，防误合。 */
-    fun sameHead(lhs: String, rhs: String): Boolean {
-        val a = headQuery(lhs) ?: return false
-        val b = headQuery(rhs) ?: return false
-        val normalizedA = normalizeBase(a)
-        return normalizedA.length >= 2 && normalizedA == normalizeBase(b)
-    }
 
     /**
      * 搜索查询词：归一化前的系列名（标题去掉标记后的原始文本，

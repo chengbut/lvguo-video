@@ -360,9 +360,6 @@ class SettingsStore(context: Context) {
     fun moduleHomeMode(id: String): String =
         if (moduleHomeModes[id] == "grid") "grid" else "feed"
 
-    fun fileHomeMode(id: String): String =
-        if (fileHomeModes[id] == "list") "list" else "grid"
-
     @Synchronized
     private fun stringMap(key: String): Map<String, String> {
         val obj = dict.optJSONObject(key) ?: return emptyMap()

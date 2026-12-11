@@ -40,8 +40,6 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
-import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
-import androidx.compose.foundation.lazy.staggeredgrid.items as staggeredItems
 import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed as staggeredItemsIndexed
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -134,6 +132,16 @@ data class UiVariant(
     /** CENC 解密密钥 hex（只在内存流转，不落盘不进日志；空 = 无加密）。 */
     val decryptionKeyHex: String = "",
     val quality: Int = 0,
+    /**
+     * CENC tenc 默认 KID hex（VariantGate 探针从 MP4 头解析，只在
+     * 内存流转、不进日志）。ClearKey JWK 的 kid 必须与流里 tenc
+     * 的 KID 一致，全零 kid 会被 MediaDrm 拒解密（黑屏无声）。
+     * 空 = 未探到，注入时回落全零。
+     */
+    val decryptionKidHex: String = "",
+    /** VariantGate 探针可达结论：false = 明确不可达（如 403），
+     *  恢复链/推荐流换源时绝不许再选它；null = 未探/未知。 */
+    val probeReachable: Boolean? = null,
 )
 
 data class PlayRequest(
@@ -511,10 +519,10 @@ fun HomeScreen(
     // 独立搜索页（2.1）：推入式全屏，返回键先退搜索页不退首页
     BackHandler(enabled = searching) { searching = false }
     Column(Modifier.fillMaxSize()) {
-        // 推荐流真全屏（对齐 iOS HomeView showsFeed）：流独占整屏，
-        // 页头+分类胶囊改悬浮层叠在画面顶部、不占布局高度；网格/
-        // 文件/搜索模式恢复流内页头。分类胶囊 iOS 流模式不显示，
-        // 安卓保留悬浮（不丢切分类功能），玻璃胶囊压在画面上
+        // 推荐流真全屏（对齐 iOS 截图）：流独占整屏，顶部只悬浮
+        // 一行——左源名胶囊、右搜索圆钮；分类胶囊行（推荐/真人剧
+        // 等）流模式不显示（切分类走网格模式/资源页），不占布局
+        // 高度。网格/文件/搜索模式恢复流内页头+分类行
         val feedOverlay = !fileMode && !searching && !showRankings &&
             mode == HomeMode.FEED && !isTv && hasModule &&
             items.isNotEmpty()
@@ -538,7 +546,9 @@ fun HomeScreen(
                 Text("绿果视频", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.weight(1f))
-            if (!fileMode && showBlurButton) {
+            // feed 真全屏顶行只留源胶囊+搜索圆钮（iOS 截图口径），
+            // 眼睛/刷新钮只在非 feed 页头出现
+            if (!fileMode && !feedOverlay && showBlurButton) {
                 EyeGlassButton(coverBlurred, size = headerButtonSize) { onToggleBlur() }
                 Spacer(Modifier.size(8.dp))
             }
@@ -548,8 +558,8 @@ fun HomeScreen(
                 onResetSearch()
                 searching = true
             }
-            if (!fileMode) Spacer(Modifier.size(8.dp))
-            if (!fileMode) GlassIconButton(LvIcon.REFRESH, size = headerButtonSize) { onRefresh() }
+            if (!fileMode && !feedOverlay) Spacer(Modifier.size(8.dp))
+            if (!fileMode && !feedOverlay) GlassIconButton(LvIcon.REFRESH, size = headerButtonSize) { onRefresh() }
         }
         }
         @Composable
@@ -1063,9 +1073,7 @@ fun HomeScreen(
                             isNext = page == pager.currentPage + 1,
                             feedActive = feedActive,
                             blurCover = blurCovers,
-                            variant = feedVariants[drama.id]
-                                ?.firstOrNull { it.isDefault }
-                                ?: feedVariants[drama.id]?.firstOrNull(),
+                            variants = feedVariants[drama.id].orEmpty(),
                             resolveError = feedErrors[drama.id] ?: "",
                             resolving = drama.id in feedLoadingIds,
                             onPlayFeed = onPlayFeed,
@@ -1127,10 +1135,33 @@ fun HomeScreen(
         }
     }
     if (feedOverlay) {
+        // 真全屏悬浮层：只有顶行（源胶囊+搜索）；分类/榜单胶囊
+        // 行不进 feed。warning 错误卡仍要看得见，单独悬浮在顶行下
         Column(Modifier.align(Alignment.TopStart).fillMaxWidth()) {
             HomeHeader()
-            Spacer(Modifier.height(8.dp))
-            HomeChips()
+            if (warning.isNotBlank()) {
+                Row(
+                    Modifier.fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+                        .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
+                        .background(
+                            MaterialTheme.colorScheme.error
+                                .copy(alpha = 0.08f),
+                            RoundedCornerShape(16.dp),
+                        )
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(warning, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f))
+                    TextButton(onClick = onRefresh,
+                        modifier = Modifier
+                            .tvFocusHighlight(RoundedCornerShape(50))) {
+                        Text("重试")
+                    }
+                }
+            }
         }
     }
     }
@@ -1156,7 +1187,9 @@ private fun FeedPage(
     isNext: Boolean = false,
     feedActive: Boolean = true,
     blurCover: Boolean = false,
-    variant: UiVariant?,
+    /** 本条全部变体（VariantGate 探测排序，首项默认）；播放失败
+     *  自动顺位换下一条可达变体，全挂才显示错误+重试。 */
+    variants: List<UiVariant>,
     resolveError: String,
     resolving: Boolean,
     onPlayFeed: (UiDrama, Long) -> Unit,
@@ -1167,6 +1200,27 @@ private fun FeedPage(
     val context = LocalContext.current
     var playError by remember(drama.id) { mutableStateOf("") }
     var retryTick by remember(drama.id) { mutableIntStateOf(0) }
+    // 当前尝试的变体下标（失败自动 +1 换源）；变体列表换新
+    // （重取址）时归零。探针明确不可达的变体跳过不试
+    var variantIndex by remember(drama.id) { mutableIntStateOf(0) }
+    LaunchedEffect(variants) { variantIndex = 0 }
+    val playableVariants = variants.filter { it.probeReachable != false }
+        .ifEmpty { variants }
+    val variant = playableVariants.getOrNull(variantIndex)
+    var firstFrameSeen by remember(drama.id, variant?.url) {
+        mutableStateOf(false)
+    }
+    fun advanceOrFail(message: String) {
+        if (variantIndex + 1 < playableVariants.size) {
+            com.lvguo.video.data.DiaryStore.add(
+                "推荐流换源：《${drama.title}》当前变体失败" +
+                    "（$message），改试下一条线路"
+            )
+            variantIndex++
+        } else {
+            playError = message
+        }
+    }
     var userPaused by remember(drama.id) { mutableStateOf(false) }
     var lifecycleResumed by remember { mutableStateOf(true) }
     // 进度只在点「播放」/离开时读，不参与重组
@@ -1184,7 +1238,6 @@ private fun FeedPage(
 
     // 服务端已标看过的同步进影子池 watched 集（1.7）
     LaunchedEffect(drama.id, drama.watched) {
-        if (drama.watched) FeedShadowRegistry.markWatched(drama.id)
     }
 
     // 所有权：acquire 从影子池借出（或新建并 prepare），本页持有；
@@ -1193,7 +1246,9 @@ private fun FeedPage(
         remember(drama.id, variant.url, retryTick) {
             FeedShadowRegistry.acquire(
                 context, drama.id, variant,
-                drama.sourceId.ifBlank { null },
+                // 代理按站源（模块）id 取设置，与播放页同口径；
+                // drama.sourceId 是剧目 id，传错会取不到代理配置
+                drama.source.ifBlank { null },
             )
         }
     } else {
@@ -1208,7 +1263,15 @@ private fun FeedPage(
                     // 重试走 acquire 必然拿到新建的
                     failedPlayer.value = player
                     FeedShadowRegistry.evict(drama.id, variant.url)
-                    playError = error.message ?: "播放失败"
+                    com.lvguo.video.data.DiaryStore.add(
+                        "推荐流播放报错：《${drama.title}》" +
+                            error.errorCodeName
+                    )
+                    // 有下一条可达变体就自动换源，不黑屏等用户点重试
+                    advanceOrFail(error.message ?: "播放失败")
+                }
+                override fun onRenderedFirstFrame() {
+                    firstFrameSeen = true
                 }
             }
             player.addListener(listener)
@@ -1225,7 +1288,6 @@ private fun FeedPage(
                 val pos = player.currentPosition.coerceAtLeast(0)
                 val dur = player.duration.takeIf { it > 0 } ?: 0L
                 if (pos > 0) onProgress(pos, dur)
-                if (pos > 3_000) FeedShadowRegistry.markWatched(drama.id)
                 player.removeListener(listener)
                 if (failedPlayer.value === player) {
                     player.pause()
@@ -1233,6 +1295,17 @@ private fun FeedPage(
                 } else {
                     FeedShadowRegistry.park(drama.id, variant.url, player)
                 }
+            }
+        }
+        // 首帧看门狗：当前页 12 秒不出首帧（黑屏无声）按失败换源/
+        // 显示错误，不许无限转圈。影子页不计（无 surface 本就无帧）
+        LaunchedEffect(player, isCurrent, variant.url, shouldPlay) {
+            if (!isCurrent || !shouldPlay) return@LaunchedEffect
+            delay(12_000)
+            if (!firstFrameSeen && playError.isEmpty()) {
+                failedPlayer.value = player
+                FeedShadowRegistry.evict(drama.id, variant.url)
+                advanceOrFail("起播超时")
             }
         }
         // 暂停仲裁单一出口：shouldPlay 变化即应用（影子页恒暂停静音）
@@ -1247,7 +1320,6 @@ private fun FeedPage(
                 positionMs.longValue = player.currentPosition.coerceAtLeast(0)
                 // 实际看了 3 秒以上记入 watched 集（1.7）
                 if (positionMs.longValue > 3_000) {
-                    FeedShadowRegistry.markWatched(drama.id)
                 }
                 delay(500)
             }
@@ -1322,6 +1394,7 @@ private fun FeedPage(
                             FeedShadowRegistry.evict(drama.id, it.url)
                         }
                         playError = ""
+                        variantIndex = 0
                         retryTick++
                         onRetry()
                     }) { Text("重试") }
@@ -1350,12 +1423,11 @@ private fun FeedPage(
                     )
                 }
         )
-        // 信息胶囊（对齐 iOS 修复轮 29）：剧名+集数+箭头合并一个
+        // 信息胶囊（对齐 iOS 截图）：剧名+第1集+箭头合并一个
         // white .22 胶囊，h12/v8、spacing 8、剧名 headline 17
         // semibold、集数 caption semibold 12 white .9、箭头 12 bold；
         // 容器 h16、底距 96（安全区 34 + 标签栏区 62）。简介整段
-        // 不显示（iOS 已删）。点胶囊进全屏播放；详情入口保留为
-        // 胶囊右侧小圆钮（安卓原有功能不丢，iOS 无此钮）
+        // 不显示（iOS 已删）。点胶囊进全屏播放（详情走网格/搜索）
         Row(
             Modifier.align(Alignment.BottomStart).fillMaxWidth()
                 .padding(start = 16.dp, end = 16.dp, bottom = 96.dp),
@@ -1396,9 +1468,11 @@ private fun FeedPage(
                         "打开失败，重试", color = Color(0xFFFF9500),
                         fontSize = 12.sp, maxLines = 1,
                     )
-                } else if (drama.totalEpisodes > 0) {
+                } else {
+                    // iOS 截图口径：胶囊内「第1集」+ 箭头（feed 播的
+                    // 就是第 1 集），不再显示总集数
                     Text(
-                        "共 ${drama.totalEpisodes} 集",
+                        "第1集",
                         color = Color.White.copy(alpha = 0.9f),
                         fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -1407,19 +1481,6 @@ private fun FeedPage(
                 LvIconView(
                     LvIcon.CHEVRON_RIGHT, size = 12.dp, tint = Color.White,
                 )
-            }
-            Box(
-                Modifier.size(36.dp)
-                    .tvFocusHighlight(RoundedCornerShape(50))
-                    .clip(RoundedCornerShape(50))
-                    .background(
-                        Color.White.copy(alpha = 0.22f),
-                        RoundedCornerShape(50),
-                    )
-                    .clickable { onOpenDrama(drama) },
-                contentAlignment = Alignment.Center,
-            ) {
-                LvIconView(LvIcon.GRID, size = 16.dp, tint = Color.White)
             }
         }
     }

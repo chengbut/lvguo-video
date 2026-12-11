@@ -4,6 +4,7 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.res.Configuration
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 
 /**
@@ -24,11 +25,9 @@ import androidx.media3.exoplayer.ExoPlayer
 object FeedShadowRegistry {
 
     private const val MAX_POOL = 2
-    private const val MAX_WATCHED = 500
 
     // accessOrder=true：迭代序即 LRU 序，队首最久未用
     private val pool = LinkedHashMap<String, ExoPlayer>(4, 0.75f, true)
-    private val watchedIds = LinkedHashSet<String>()
     private var callbacksRegistered = false
 
     private fun key(dramaId: String, url: String): String =
@@ -63,6 +62,7 @@ object FeedShadowRegistry {
      * 暂停静音、保留进度）；没有则新建、注入媒体源并 prepare
      * （同样暂停静音）。返回后所有权归调用方。
      */
+    @OptIn(UnstableApi::class)
     fun acquire(
         context: Context,
         dramaId: String,
@@ -75,9 +75,14 @@ object FeedShadowRegistry {
             pooled.playWhenReady = false
             return pooled
         }
-        // 池中播放器跨页存活，用 applicationContext 免攥住旧 Activity
+        // 池中播放器跨页存活，用 applicationContext 免攥住旧 Activity。
+        // 固定系统内核：feed 变体常带 CENC 密钥，ClearKey 解密只在
+        // 系统内核路径（同 KernelRouter 口径）；工厂同时套音频属性/
+        // 网络唤醒，与播放页一致（旧裸 Builder 缺这些）
         val appContext = context.applicationContext
-        return ExoPlayer.Builder(appContext).build().apply {
+        return com.lvguo.video.playback.KernelPlayerFactory
+            .build(appContext, com.lvguo.video.playback.PlaybackKernel.SYSTEM)
+            .apply {
             repeatMode = Player.REPEAT_MODE_ONE
             volume = 0f
             playWhenReady = false
@@ -94,6 +99,11 @@ object FeedShadowRegistry {
      * 释放旧的，只留刚停回的这个。
      */
     fun park(dramaId: String, url: String, player: ExoPlayer) {
+        // 已报错的播放器绝不回池（复用必再挂、还占池位）
+        if (player.playerError != null) {
+            runCatching { player.release() }
+            return
+        }
         player.pause()
         player.playWhenReady = false
         player.volume = 0f
@@ -119,14 +129,4 @@ object FeedShadowRegistry {
     }
 
     /** 记看过（进度 >3s 或服务端已标 watched）；上限 500，超了淘汰最旧。 */
-    fun markWatched(dramaId: String) {
-        if (dramaId.isBlank()) return
-        watchedIds.remove(dramaId)
-        watchedIds.add(dramaId)
-        while (watchedIds.size > MAX_WATCHED) {
-            watchedIds.remove(watchedIds.first())
-        }
-    }
 
-    fun isWatched(dramaId: String): Boolean = dramaId in watchedIds
-}

@@ -66,12 +66,6 @@ import dev.chrisbanes.haze.hazeEffect
  * 悬浮底栏避让 96（底栏高约 64 + 上下留白，网格/列表底部统一）。
  */
 object LvSpace {
-    val page = 16.dp
-    val section = 24.dp
-    val block = 16.dp
-    val gap = 12.dp
-    val tight = 8.dp
-    val bottomBarClearance = 96.dp
     /** 玻璃圆钮/胶囊最小触控高（老版 LiquidGlassIconButton 44）。 */
     val touch = 44.dp
 }
@@ -153,11 +147,6 @@ fun glassGradientColors(): List<Color> =
     }
 
 /** 玻璃表面三色：顶面、底面、高光描边（兼容旧调用）。 */
-@Composable
-fun glassColors(): Triple<Color, Color, Color> {
-    val g = glassGradientColors()
-    return Triple(g[0], g[2], Color.White.copy(alpha = if (glassDark()) 0.28f else 0.50f))
-}
 
 /**
  * specular 边缘层（恢复 Flutter GlassEdgeOverlay 全套，安卓此前只
@@ -319,19 +308,6 @@ fun Modifier.glassSurface(
 }
 
 /** 玻璃容器（浮层/控件条）：玻璃面 + specular 边缘。 */
-@Composable
-fun GlassBox(
-    modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(20.dp),
-    contentAlignment: Alignment = Alignment.TopStart,
-    content: @Composable BoxScope.() -> Unit,
-) {
-    Box(
-        modifier.glassSurface(shape, specular = true),
-        contentAlignment = contentAlignment,
-        content = content,
-    )
-}
 
 /**
  * 玻璃胶囊：选中 = 玻璃高亮亮面（带顶部高光渐变，老版分段开关
@@ -453,7 +429,7 @@ fun GlassCard(
  * 浓度抬高保文字对比，不让底栏在老系统上变成一片透明。
  *
  * 选中指示（恢复 Flutter _CapsuleBar 动画，安卓移植时丢了）：
- * 一块 secondaryContainer .8 的高亮胶囊（段宽-8 × 48、圆角 24、
+ * 一块浅色高亮药丸（段宽-10 × 52、圆角 26、亮近白/暗白 .18、
  * 顶部高光渐变 white 暗 .25/亮 .5→0 stop .55、细白边
  * 暗 .22/亮 .45）在段间滑动，350ms easeOutBack 带回弹；
  * 玻璃上沿另压一条高光带（左右收 28、高 26、white 暗 .22/
@@ -472,7 +448,7 @@ fun GlassBottomBar(
     val bg = MaterialTheme.colorScheme.background
     val realBlur = Build.VERSION.SDK_INT >= 31
     var m = Modifier.navigationBarsPadding()
-        .padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
+        .padding(start = 18.dp, end = 18.dp, bottom = 10.dp)
         .shadow(
             12.dp, shape, clip = false,
             ambientColor = Color.Black.copy(alpha = if (dark) 0.35f else 0.18f),
@@ -518,9 +494,9 @@ fun GlassBottomBar(
             val segment = maxWidth / tabCount
             val indicatorX by animateDpAsState(
                 targetValue = if (selectedIndex >= 0) {
-                    segment * selectedIndex + 4.dp
+                    segment * selectedIndex + 5.dp
                 } else {
-                    4.dp
+                    5.dp
                 },
                 animationSpec = tween(
                     lvMotionDuration(LvMotion.INDICATOR),
@@ -536,17 +512,27 @@ fun GlassBottomBar(
                 ),
                 label = "tabIndicatorAlpha",
             )
-            val indicatorShape = RoundedCornerShape(24.dp)
+            // 选中药丸（iOS 截图同款）：图标+标签背后的浅色
+            // 胶囊（亮色近白、暗色白 18%），段间 easeOutBack 滑动
+            val indicatorShape = RoundedCornerShape(26.dp)
             Box(
                 Modifier.align(Alignment.CenterStart)
                     .offset(x = indicatorX)
-                    .width(segment - 8.dp)
-                    .height(48.dp)
+                    .width(segment - 10.dp)
+                    .height(52.dp)
                     .alpha(indicatorAlpha)
+                    .shadow(
+                        4.dp, indicatorShape, clip = false,
+                        ambientColor = Color.Black.copy(alpha = 0.10f),
+                        spotColor = Color.Black.copy(alpha = 0.10f),
+                    )
                     .clip(indicatorShape)
                     .background(
-                        MaterialTheme.colorScheme.secondaryContainer
-                            .copy(alpha = 0.8f),
+                        if (dark) {
+                            Color.White.copy(alpha = 0.18f)
+                        } else {
+                            Color.White.copy(alpha = 0.78f)
+                        },
                         indicatorShape,
                     )
                     .drawBehind {
@@ -586,7 +572,7 @@ fun GlassBottomBar(
             )
         }
         Row(
-            Modifier.height(64.dp),
+            Modifier.height(66.dp),
             verticalAlignment = Alignment.CenterVertically,
             content = content,
         )

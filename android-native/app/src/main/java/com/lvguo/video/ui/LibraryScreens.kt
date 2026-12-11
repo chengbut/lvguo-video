@@ -1,27 +1,43 @@
 package com.lvguo.video.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -38,18 +54,25 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.rememberCoroutineScope
 import com.lvguo.video.data.DownloadDirMode
 import com.lvguo.video.data.DownloadDirSettings
 import com.lvguo.video.data.FileSource
@@ -69,7 +92,6 @@ data class UiHistoryItem(
     val chapterIndex: Int = 0,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
-    val updatedAtText: String = "",
     val updatedAt: Long = 0L,
     val favorite: Boolean = false,
     val source: String = "",
@@ -115,7 +137,6 @@ data class UiModuleItem(
     val desc: String = "",
     val enabled: Boolean = true,
     val isCurrent: Boolean = false,
-    val homeModeText: String = "",       // 首页展示：推荐流/网格/片库网格/文件列表
     val hasLogin: Boolean = false,
     val loginStateText: String = "",     // 未登录/已登录/检测中…
     val accountName: String = "",
@@ -179,14 +200,220 @@ data class UiSettings(
     val versionText: String = "",
 )
 
+/** iOS 截图同款浅灰大卡底色（亮 #E9E9EE 量级、暗提一档保层次）。 */
+@Composable
+private fun iosCardColor(): Color =
+    MaterialTheme.colorScheme.onSurface.copy(
+        alpha = if (glassDark()) 0.10f else 0.055f,
+    )
+
+/**
+ * 居中导航标题（对齐 iOS 截图：17 半粗居中，非大标题）；
+ * 右侧动作（清空等）绝对定位，不挤偏标题。
+ */
 @Composable
 private fun PageHeader(title: String, action: String? = null, onAction: () -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Text(title, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold,
-            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f))
-        if (action != null) TextButton(onClick = onAction) { Text(action) }
+    Box(
+        Modifier.fillMaxWidth().height(54.dp)
+            .padding(horizontal = 16.dp),
+    ) {
+        Text(
+            title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.align(Alignment.Center),
+        )
+        if (action != null) {
+            TextButton(
+                onClick = onAction,
+                modifier = Modifier.align(Alignment.CenterEnd)
+                    .offset(x = 12.dp),
+            ) {
+                Text(
+                    action, fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+/** 搜索胶囊（iOS 同款：全圆角浅灰底、放大镜 + 占位文案）。 */
+@Composable
+private fun SearchCapsule(query: String, onQueryChange: (String) -> Unit) {
+    OutlinedTextField(
+        query, onQueryChange,
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        placeholder = {
+            Text(
+                "搜片名、来源", fontSize = 15.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        },
+        singleLine = true,
+        shape = RoundedCornerShape(50),
+        colors = OutlinedTextFieldDefaults.colors(
+            unfocusedContainerColor = iosCardColor(),
+            focusedContainerColor = iosCardColor(),
+            unfocusedBorderColor = Color.Transparent,
+            focusedBorderColor = Color.Transparent,
+        ),
+        leadingIcon = {
+            LvIconView(
+                LvIcon.SEARCH, size = 17.dp,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        },
+        trailingIcon = if (query.isNotEmpty()) {
+            {
+                Box(
+                    Modifier.size(28.dp).clip(CircleShape)
+                        .background(
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                                .copy(alpha = 0.35f),
+                        )
+                        .clickable { onQueryChange("") },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LvIconView(
+                        LvIcon.CLOSE, size = 11.dp, tint = Color.White,
+                    )
+                }
+            }
+        } else {
+            null
+        },
+    )
+}
+
+/** 海报右下「继续播放」深色胶囊（iOS 截图同款）。 */
+@Composable
+private fun ContinueCapsule() {
+    Box(
+        Modifier.clip(RoundedCornerShape(50))
+            .background(Color.Black.copy(alpha = 0.72f))
+            .padding(horizontal = 9.dp, vertical = 4.dp),
+    ) {
+        Text(
+            "继续播放", fontSize = 11.sp, color = Color.White,
+            fontWeight = FontWeight.Medium, maxLines = 1,
+        )
+    }
+}
+
+/** 来源胶囊（标题下方浅灰小胶囊，如「绿果视频」）。 */
+@Composable
+private fun SourceCapsule(text: String) {
+    Box(
+        Modifier.clip(RoundedCornerShape(50))
+            .background(iosCardColor())
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        Text(
+            text, fontSize = 11.sp, maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** 海报角标圆钮（星标收藏 / 删除，半透明深底保海报上可读）。 */
+@Composable
+private fun PosterBadge(
+    icon: LvIcon,
+    tint: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier.size(28.dp).clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.45f))
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center,
+    ) {
+        LvIconView(icon, size = 15.dp, tint = tint)
+    }
+}
+
+/**
+ * 历史/收藏海报格（3 列网格一格）：海报圆角 16、右下继续播放
+ * 深胶囊、左上星标（收藏金星 / 未藏白星，点按切换）、右上删除；
+ * 下方标题单行省略、看到第 X 集灰字、来源胶囊。
+ */
+@Composable
+private fun PosterGridCell(
+    title: String,
+    coverUrl: String?,
+    status: String,
+    source: String,
+    favorite: Boolean,
+    progress: Float?,
+    blurCovers: Boolean,
+    onOpen: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Column(
+        Modifier.tvFocusHighlight(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(16.dp))
+            .clickable { onOpen() },
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(2f / 3f)
+                .clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+        ) {
+            if (coverUrl != null) {
+                CoverImage(
+                    coverUrl, title, Modifier.fillMaxSize(),
+                    blur = blurCovers,
+                )
+            } else {
+                Box(Modifier.fillMaxSize(), Alignment.Center) {
+                    LvIconView(
+                        LvIcon.FOLDER, size = 40.dp,
+                        tint = MaterialTheme.colorScheme
+                            .onSurfaceVariant.copy(alpha = 0.55f),
+                    )
+                }
+            }
+            PosterBadge(
+                if (favorite) LvIcon.STAR_FILL else LvIcon.STAR,
+                if (favorite) Color(0xFFFFC02E) else Color.White,
+                Modifier.align(Alignment.TopStart)
+                    .padding(start = 6.dp, top = 6.dp),
+            ) { onToggleFavorite() }
+            PosterBadge(
+                LvIcon.CLOSE, Color.White,
+                Modifier.align(Alignment.TopEnd)
+                    .padding(end = 6.dp, top = 6.dp),
+            ) { onDelete() }
+            Box(
+                Modifier.align(Alignment.BottomEnd)
+                    .padding(end = 6.dp, bottom = 6.dp),
+            ) { ContinueCapsule() }
+            if (progress != null && progress > 0f) {
+                LinearProgressIndicator(
+                    progress = { progress.coerceIn(0f, 1f) },
+                    modifier = Modifier.align(Alignment.BottomStart)
+                        .fillMaxWidth().height(3.dp),
+                    color = Color.White,
+                    trackColor = Color.Black.copy(alpha = 0.35f),
+                )
+            }
+        }
+        Text(
+            title, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        if (status.isNotBlank()) {
+            Text(
+                status, fontSize = 12.sp, maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        SourceCapsule(source.ifBlank { "绿果视频" })
     }
 }
 
@@ -216,60 +443,35 @@ fun HistoryScreen(
 ) {
     var query by remember { mutableStateOf("") }
     val title = if (favoritesOnly) "收藏" else "历史"
+    val hasItems = if (followFile) fileItems.isNotEmpty() else items.isNotEmpty()
     Column(Modifier.fillMaxSize()) {
-        PageHeader(
-            title,
-            when {
-                followFile && fileItems.isNotEmpty() ->
-                    if (favoritesOnly) "清空当前源收藏" else "清空当前文件源记录"
-                !followFile && items.isNotEmpty() ->
-                    if (favoritesOnly) "清空当前源收藏" else "清空当前源历史"
-                else -> null
-            },
-        ) { if (followFile) onClearFile() else onClearAll() }
-        if (sourceName.isNotBlank() || onSyncHistory != null) {
+        PageHeader(title, if (hasItems) "清空" else null) {
+            if (followFile) onClearFile() else onClearAll()
+        }
+        SearchCapsule(query) { query = it }
+        if (sourceName.isNotBlank() || (onSyncHistory != null && !followFile)) {
             Row(
-                Modifier.padding(horizontal = 16.dp),
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (sourceName.isNotBlank()) Text(
-                    "当前源：$sourceName", fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
+                if (sourceName.isNotBlank()) {
+                    Text(
+                        "当前源：$sourceName", fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
                 if (onSyncHistory != null && !followFile) {
-                    TextButton(onClick = onSyncHistory) { Text("同步历史") }
+                    TextButton(onClick = onSyncHistory) {
+                        Text("同步历史", fontSize = 13.sp)
+                    }
                 }
             }
         }
-        OutlinedTextField(
-            query, { query = it },
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-            placeholder = { Text("搜片名、来源") },
-            singleLine = true,
-            shape = RoundedCornerShape(12.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                unfocusedContainerColor = MaterialTheme.colorScheme
-                    .onSurface.copy(alpha = 0.06f),
-                focusedContainerColor = MaterialTheme.colorScheme
-                    .onSurface.copy(alpha = 0.06f),
-                unfocusedBorderColor = MaterialTheme.colorScheme
-                    .onSurface.copy(alpha = 0.08f),
-                focusedBorderColor = MaterialTheme.colorScheme
-                    .onSurface.copy(alpha = 0.08f),
-            ),
-            leadingIcon = {
-                LvIconView(
-                    LvIcon.SEARCH, size = 17.dp,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            },
-            trailingIcon = if (query.isNotEmpty()) {
-                { TextButton(onClick = { query = "" }) { Text("清除") } }
-            } else {
-                null
-            },
-        )
         val keyword = query.trim().lowercase()
         if (followFile) {
             val shown = fileItems.filter { item ->
@@ -283,81 +485,62 @@ fun HistoryScreen(
                 EmptyState(
                     when {
                         keyword.isNotEmpty() -> "没有匹配的记录"
-                        favoritesOnly ->
-                            "这个文件源还没有收藏"
+                        favoritesOnly -> "这个文件源还没有收藏"
                         else -> "这个文件源还没有播放记录"
                     },
                 )
                 return@Column
             }
-            LazyColumn(
-                Modifier.fillMaxSize(),
+            val todayStart = startOfDayOffset(0)
+            val groups = listOf(
+                "今天" to shown.filter { it.updatedAt >= todayStart },
+                "更早" to shown.filter { it.updatedAt < todayStart },
+            ).filter { it.second.isNotEmpty() }
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    start = 16.dp, end = 16.dp, top = 6.dp, bottom = 96.dp,
+                    start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
-                items(shown, key = { it.key }) { item ->
-                    GlassCard(
-                        Modifier.fillMaxWidth().tvFocusHighlight(),
-                        onClick = { onOpenFile(item) },
+                groups.forEach { (groupTitle, groupItems) ->
+                    item(
+                        key = "group-$groupTitle",
+                        span = { GridItemSpan(maxLineSpan) },
                     ) {
-                        Row(
-                            Modifier.padding(
-                                horizontal = 16.dp, vertical = 10.dp,
-                            ),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(
-                                Modifier.weight(1f),
-                                verticalArrangement =
-                                    Arrangement.spacedBy(3.dp),
-                            ) {
-                                Text(
-                                    item.title.ifBlank { "文件" },
-                                    fontSize = 17.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val status = when {
-                                    item.finished -> "已看完"
-                                    item.positionSec > 0 -> "看到 " +
-                                        formatTime(
-                                            (item.positionSec * 1000).toLong(),
-                                        )
-                                    else -> "未开始"
-                                }
-                                Text(
-                                    listOf(item.sourceName, status)
-                                        .filter { it.isNotBlank() }
-                                        .joinToString(" · "),
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                )
-                                if (item.durationSec > 0) {
-                                    LinearProgressIndicator(
-                                        progress = {
-                                            (item.positionSec /
-                                                item.durationSec)
-                                                .toFloat().coerceIn(0f, 1f)
-                                        },
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
-                            }
-                            TextButton(
-                                onClick = { onToggleFileFavorite(item) },
-                            ) {
-                                Text(
-                                    if (item.favorite) "取消收藏" else "收藏",
-                                )
-                            }
-                            TextButton(onClick = { onDeleteFile(item) }) {
-                                Text("删除")
-                            }
+                        Text(
+                            groupTitle, fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                    items(groupItems, key = { it.key }) { item ->
+                        val status = when {
+                            item.finished -> "已看完"
+                            item.positionSec > 0 -> "看到 " +
+                                formatTime((item.positionSec * 1000).toLong())
+                            else -> "未开始"
                         }
+                        PosterGridCell(
+                            title = item.title.ifBlank { "文件" },
+                            coverUrl = null,
+                            status = status,
+                            source = item.sourceName,
+                            favorite = item.favorite,
+                            progress = if (item.durationSec > 0) {
+                                (item.positionSec / item.durationSec).toFloat()
+                            } else {
+                                null
+                            },
+                            blurCovers = blurCovers,
+                            onOpen = { onOpenFile(item) },
+                            onToggleFavorite = {
+                                onToggleFileFavorite(item)
+                            },
+                            onDelete = { onDeleteFile(item) },
+                        )
                     }
                 }
             }
@@ -382,112 +565,62 @@ fun HistoryScreen(
             return@Column
         }
         val todayStart = startOfDayOffset(0)
-        val yesterdayStart = startOfDayOffset(-1)
         val groups = listOf(
             "今天" to shown.filter { it.updatedAt >= todayStart },
-            "昨天" to shown.filter {
-                it.updatedAt in yesterdayStart until todayStart
-            },
-            "更早" to shown.filter { it.updatedAt < yesterdayStart },
+            "更早" to shown.filter { it.updatedAt < todayStart },
         ).filter { it.second.isNotEmpty() }
-        LazyColumn(
-            Modifier.fillMaxSize(),
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(3),
+            modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp, top = 6.dp, bottom = 96.dp,
+                start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
             ),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
             groups.forEach { (groupTitle, groupItems) ->
-                item(key = "group-$groupTitle") {
+                item(
+                    key = "group-$groupTitle",
+                    span = { GridItemSpan(maxLineSpan) },
+                ) {
                     Text(
-                        groupTitle, fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(top = 8.dp),
+                        groupTitle, fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(top = 6.dp),
                     )
                 }
                 items(
                     groupItems,
-                    key = { it.drama.id + it.chapterIndex },
+                    key = { it.drama.id + "-" + it.chapterIndex },
                 ) { item ->
-                    GlassCard(
-                        Modifier.fillMaxWidth().tvFocusHighlight(),
-                        onClick = { onOpen(item) },
-                    ) {
-                        Row(
-                            Modifier.padding(
-                                horizontal = 16.dp, vertical = 10.dp,
-                            ),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            CoverImage(
-                                item.drama.coverUrl, item.drama.title,
-                                Modifier.size(width = 52.dp, height = 78.dp)
-                                    .clip(RoundedCornerShape(10.dp)),
-                                blur = blurCovers,
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(
-                                Modifier.weight(1f),
-                                verticalArrangement =
-                                    Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    (if (item.favorite) "★ " else "") +
-                                        item.drama.title,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val status = when {
-                                    item.finished &&
-                                        (item.totalEpisodes <= 0 ||
-                                            item.episodeNumber >=
-                                            item.totalEpisodes) -> "已看完"
-                                    item.totalEpisodes > 0 ->
-                                        "看到第 ${item.episodeNumber} 集" +
-                                            " / 共 ${item.totalEpisodes} 集"
-                                    item.episodeNumber > 0 ->
-                                        "看到第 ${item.episodeNumber} 集"
-                                    else -> item.chapterTitle
-                                }
-                                Text(
-                                    listOf(status, item.sourceName)
-                                        .filter { it.isNotBlank() }
-                                        .joinToString(" · "),
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                )
-                                if (item.durationMs > 0) {
-                                    LinearProgressIndicator(
-                                        progress = {
-                                            (item.positionMs.toFloat() /
-                                                item.durationMs)
-                                                .coerceIn(0f, 1f)
-                                        },
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
-                            }
-                            Column(horizontalAlignment = Alignment.End) {
-                                TextButton(
-                                    onClick = { onToggleFavorite(item) },
-                                ) {
-                                    Text(
-                                        if (item.favorite) {
-                                            "取消收藏"
-                                        } else {
-                                            "收藏"
-                                        },
-                                    )
-                                }
-                                TextButton(onClick = { onDelete(item) }) {
-                                    Text("删除")
-                                }
-                            }
-                        }
+                    val status = when {
+                        item.finished &&
+                            (item.totalEpisodes <= 0 ||
+                                item.episodeNumber >= item.totalEpisodes) ->
+                            "已看完"
+                        item.totalEpisodes > 0 && item.episodeNumber > 0 ->
+                            "看到第${item.episodeNumber}集" +
+                                "/共${item.totalEpisodes}集"
+                        item.episodeNumber > 0 ->
+                            "看到第${item.episodeNumber}集"
+                        else -> item.chapterTitle
                     }
+                    PosterGridCell(
+                        title = item.drama.title,
+                        coverUrl = item.drama.coverUrl,
+                        status = status,
+                        source = item.sourceName,
+                        favorite = item.favorite,
+                        progress = if (item.durationMs > 0) {
+                            item.positionMs.toFloat() / item.durationMs
+                        } else {
+                            null
+                        },
+                        blurCovers = blurCovers,
+                        onOpen = { onOpen(item) },
+                        onToggleFavorite = { onToggleFavorite(item) },
+                        onDelete = { onDelete(item) },
+                    )
                 }
             }
         }
@@ -536,6 +669,8 @@ fun DownloadsScreen(
             },
         )
     }
+    val activeCount = items.count { it.state != DownloadState.DONE }
+    val doneCount = items.count { it.state == DownloadState.DONE }
     val shown = items.filter {
         if (segment == 0) it.state != DownloadState.DONE
         else it.state == DownloadState.DONE
@@ -543,56 +678,128 @@ fun DownloadsScreen(
     Column(Modifier.fillMaxSize()) {
         PageHeader(
             "下载",
-            if (items.any { it.state == DownloadState.DONE }) {
-                "清已完成"
-            } else {
-                null
-            },
+            if (doneCount > 0) "清已完成" else null,
             onClearDone,
         )
-        Row(
-            Modifier.padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        // 分段胶囊（iOS 截图同款：浅灰轨道、选中白胶囊滑动）
+        BoxWithConstraints(
+            Modifier.fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .clip(RoundedCornerShape(50))
+                .background(iosCardColor())
+                .padding(4.dp),
         ) {
-            GlassChip(
-                "下载中 ${items.count { it.state != DownloadState.DONE }}",
-                selected = segment == 0,
-            ) { segment = 0 }
-            GlassChip(
-                "已下载 ${items.count { it.state == DownloadState.DONE }}",
-                selected = segment == 1,
-            ) { segment = 1 }
-            Spacer(Modifier.weight(1f))
-            if (items.any {
-                    it.state == DownloadState.QUEUED ||
-                        it.state == DownloadState.DOWNLOADING
+            val segWidth = maxWidth / 2
+            val indicatorX by animateDpAsState(
+                targetValue = segWidth * segment,
+                animationSpec = tween(
+                    lvMotionDuration(LvMotion.MEDIUM),
+                    easing = LvMotion.easeOutBack,
+                ),
+                label = "downloadSegmentX",
+            )
+            Box(
+                Modifier.offset(x = indicatorX)
+                    .width(segWidth).height(40.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        if (glassDark()) {
+                            Color.White.copy(alpha = 0.22f)
+                        } else {
+                            Color.White
+                        },
+                    )
+                    .border(
+                        1.dp,
+                        MaterialTheme.colorScheme.onSurface
+                            .copy(alpha = 0.06f),
+                        RoundedCornerShape(50),
+                    ),
+            )
+            Row(Modifier.fillMaxWidth()) {
+                listOf(
+                    "下载中 $activeCount", "已下载 $doneCount",
+                ).forEachIndexed { index, label ->
+                    Box(
+                        Modifier.weight(1f).height(40.dp)
+                            .clip(RoundedCornerShape(50))
+                            .clickable { segment = index },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            label, fontSize = 15.sp,
+                            fontWeight = if (segment == index) {
+                                FontWeight.SemiBold
+                            } else {
+                                FontWeight.Normal
+                            },
+                            color = if (segment == index) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
                 }
-            ) {
-                TextButton(onClick = onPauseAll) { Text("全部暂停") }
             }
-            if (items.any {
-                    it.state == DownloadState.PAUSED ||
-                        it.state == DownloadState.FAILED
-                }
+        }
+        val canPauseAll = items.any {
+            it.state == DownloadState.QUEUED ||
+                it.state == DownloadState.DOWNLOADING
+        }
+        val canResumeAll = items.any {
+            it.state == DownloadState.PAUSED ||
+                it.state == DownloadState.FAILED
+        }
+        if (canPauseAll || canResumeAll) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.End,
             ) {
-                TextButton(onClick = onResumeAll) { Text("全部继续") }
+                if (canPauseAll) {
+                    TextButton(onClick = onPauseAll) {
+                        Text("全部暂停", fontSize = 14.sp)
+                    }
+                }
+                if (canResumeAll) {
+                    TextButton(onClick = onResumeAll) {
+                        Text("全部继续", fontSize = 14.sp)
+                    }
+                }
             }
         }
         if (shown.isEmpty()) {
-            EmptyState(
-                if (segment == 0) {
-                    "暂无下载中的任务"
-                } else {
-                    "暂无已下载"
-                },
-            )
-            Text(
-                "在详情页点『下载选集』选集数，或在文件浏览页点下载按钮。",
-                fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
+            Column(
+                Modifier.fillMaxSize()
+                    .padding(start = 32.dp, end = 32.dp, bottom = 96.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Box(
+                    Modifier.size(84.dp).clip(CircleShape)
+                        .background(iosCardColor()),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LvIconView(
+                        LvIcon.DOWNLOAD, size = 42.dp,
+                        tint = MaterialTheme.colorScheme
+                            .onSurfaceVariant.copy(alpha = 0.65f),
+                    )
+                }
+                Spacer(Modifier.height(18.dp))
+                Text(
+                    if (segment == 0) "暂无下载中的任务" else "暂无已下载",
+                    fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "在详情页点『下载选集』选集数，或在文件浏览页点下载按钮。",
+                    fontSize = 14.sp, lineHeight = 20.sp,
+                    textAlign = TextAlign.Center,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             return@Column
         }
         LazyColumn(
@@ -600,39 +807,41 @@ fun DownloadsScreen(
             contentPadding = PaddingValues(
                 start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
             ),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             items(shown, key = { it.id }) { item ->
-                GlassCard(
-                    Modifier.fillMaxWidth().tvFocusHighlight(),
-                    onClick = if (item.state == DownloadState.DONE) {
-                        { onPlay(item) }
-                    } else {
-                        null
-                    },
+                Box(
+                    Modifier.fillMaxWidth()
+                        .tvFocusHighlight(RoundedCornerShape(28.dp))
+                        .clip(RoundedCornerShape(28.dp))
+                        .background(iosCardColor())
+                        .then(
+                            if (item.state == DownloadState.DONE) {
+                                Modifier.clickable { onPlay(item) }
+                            } else {
+                                Modifier
+                            },
+                        ),
                 ) {
                     Row(
-                        Modifier.padding(
-                            horizontal = 16.dp, vertical = 10.dp,
-                        ),
+                        Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         CoverImage(
                             item.drama.coverUrl, item.drama.title,
-                            Modifier.size(width = 52.dp, height = 78.dp)
-                                .clip(RoundedCornerShape(10.dp)),
+                            Modifier.size(width = 54.dp, height = 81.dp)
+                                .clip(RoundedCornerShape(14.dp)),
                             blur = blurCovers,
                         )
-                        Spacer(Modifier.width(12.dp))
+                        Spacer(Modifier.width(14.dp))
                         Column(
                             Modifier.weight(1f),
-                            verticalArrangement =
-                                Arrangement.spacedBy(3.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
                                 item.drama.title,
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Medium,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -679,7 +888,8 @@ fun DownloadsScreen(
                                             item.progress.coerceIn(0f, 1f)
                                         }
                                     },
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.fillMaxWidth()
+                                        .padding(top = 4.dp),
                                 )
                             }
                         }
@@ -723,53 +933,329 @@ fun DownloadsScreen(
     }
 }
 
+/** 我的页展开区内的行间分隔线（左缩进对齐标题）。 */
+@Composable
+private fun MineDivider() {
+    Box(
+        Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp)
+            .height(1.dp)
+            .background(
+                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+            ),
+    )
+}
+
 @Composable
 private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
                       onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
-        .clip(RoundedCornerShape(20.dp))
-        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
-        .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
-            RoundedCornerShape(20.dp))
-        .heightIn(min = 44.dp)
-        .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, fontSize = 17.sp)
-            if (desc.isNotBlank()) Text(desc, fontSize = 12.sp, lineHeight = 16.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Column {
+        MineDivider()
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(title, fontSize = 16.sp)
+                if (desc.isNotBlank()) {
+                    Text(
+                        desc, fontSize = 12.sp, lineHeight = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(checked, onChange)
         }
-        Spacer(Modifier.width(12.dp))
-        Switch(checked, onChange)
     }
 }
 
 @Composable
 private fun ValueRow(title: String, value: String, onClick: () -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
-        .clip(RoundedCornerShape(20.dp))
-        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
-        .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
-            RoundedCornerShape(20.dp))
-        .clickable { onClick() }
-        .heightIn(min = 44.dp)
-        .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f), fontSize = 17.sp)
-        Text(value, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 16.sp,
-            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-        Spacer(Modifier.width(4.dp))
-        LvIconView(LvIcon.CHEVRON_RIGHT, size = 12.dp,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    // 长文案当副标题排（备份/删除等说明），短值右对齐（当前选择）
+    val longValue = value.length > 14
+    Column {
+        MineDivider()
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                .clickable { onClick() }
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(title, fontSize = 16.sp)
+                if (longValue) {
+                    Text(
+                        value, fontSize = 12.sp, lineHeight = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (!longValue && value.isNotBlank()) {
+                Text(
+                    value,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 15.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.width(6.dp))
+            }
+            LvIconView(
+                LvIcon.CHEVRON_RIGHT, size = 13.dp,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    .copy(alpha = 0.7f),
+            )
+        }
     }
 }
 
 @Composable
 private fun SectionTitle(text: String) {
-    Text(text, fontSize = 13.sp,
+    Text(
+        text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 8.dp))
+        modifier = Modifier.padding(
+            start = 20.dp, top = 14.dp, bottom = 2.dp,
+        ),
+    )
+}
+
+/** 我的页入口图标（Canvas 手绘 SF 风格线条图，圆底内居中）。 */
+@Composable
+private fun MineEntryIcon(kind: String) {
+    val tint = MaterialTheme.colorScheme.onSurface
+    Box(
+        Modifier.size(46.dp).clip(CircleShape)
+            .background(
+                MaterialTheme.colorScheme.onSurface.copy(
+                    alpha = if (glassDark()) 0.14f else 0.07f,
+                ),
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(24.dp)) {
+            val w = size.width
+            val h = size.height
+            fun x(f: Float) = w * f
+            fun y(f: Float) = h * f
+            val stroke = Stroke(width = w * 0.085f, cap = StrokeCap.Round)
+            when (kind) {
+                "resources" -> { // 文件夹
+                    val path = Path().apply {
+                        moveTo(x(0.08f), y(0.28f))
+                        lineTo(x(0.38f), y(0.28f)); lineTo(x(0.48f), y(0.40f))
+                        lineTo(x(0.92f), y(0.40f)); lineTo(x(0.92f), y(0.78f))
+                        lineTo(x(0.08f), y(0.78f)); close()
+                    }
+                    drawPath(path, tint, style = stroke)
+                }
+                "appearance" -> { // 半明半暗圆
+                    drawCircle(tint, x(0.40f), Offset(x(0.5f), y(0.5f)), style = stroke)
+                    drawArc(
+                        tint, -90f, 180f, true,
+                        topLeft = Offset(x(0.10f), y(0.10f)),
+                        size = Size(x(0.80f), y(0.80f)),
+                    )
+                }
+                "playback" -> { // 播放三角
+                    val path = Path().apply {
+                        moveTo(x(0.32f), y(0.18f)); lineTo(x(0.84f), y(0.50f))
+                        lineTo(x(0.32f), y(0.82f)); close()
+                    }
+                    drawPath(path, tint)
+                }
+                "danmaku" -> { // 气泡 + 横线
+                    drawRoundRect(
+                        tint, Offset(x(0.08f), y(0.14f)),
+                        Size(x(0.84f), y(0.56f)),
+                        CornerRadius(x(0.16f), y(0.16f)), style = stroke,
+                    )
+                    val tail = Path().apply {
+                        moveTo(x(0.30f), y(0.70f)); lineTo(x(0.30f), y(0.90f))
+                        lineTo(x(0.52f), y(0.70f))
+                    }
+                    drawPath(tail, tint, style = stroke)
+                    drawLine(tint, Offset(x(0.24f), y(0.34f)), Offset(x(0.76f), y(0.34f)), w * 0.08f, StrokeCap.Round)
+                    drawLine(tint, Offset(x(0.24f), y(0.52f)), Offset(x(0.60f), y(0.52f)), w * 0.08f, StrokeCap.Round)
+                }
+                "download" -> {
+                    drawLine(tint, Offset(x(0.5f), y(0.10f)), Offset(x(0.5f), y(0.62f)), w * 0.10f, StrokeCap.Round)
+                    val path = Path().apply {
+                        moveTo(x(0.28f), y(0.44f)); lineTo(x(0.5f), y(0.68f))
+                        lineTo(x(0.72f), y(0.44f))
+                    }
+                    drawPath(path, tint, style = stroke)
+                    drawLine(tint, Offset(x(0.16f), y(0.86f)), Offset(x(0.84f), y(0.86f)), w * 0.10f, StrokeCap.Round)
+                }
+                "storage" -> { // 硬盘层叠
+                    drawRoundRect(
+                        tint, Offset(x(0.10f), y(0.18f)),
+                        Size(x(0.80f), y(0.28f)),
+                        CornerRadius(x(0.10f), y(0.10f)), style = stroke,
+                    )
+                    drawRoundRect(
+                        tint, Offset(x(0.10f), y(0.56f)),
+                        Size(x(0.80f), y(0.28f)),
+                        CornerRadius(x(0.10f), y(0.10f)), style = stroke,
+                    )
+                    drawCircle(tint, x(0.045f), Offset(x(0.78f), y(0.32f)))
+                    drawCircle(tint, x(0.045f), Offset(x(0.78f), y(0.70f)))
+                }
+                "proxy" -> { // 地球经纬
+                    drawCircle(tint, x(0.42f), Offset(x(0.5f), y(0.5f)), style = stroke)
+                    drawLine(tint, Offset(x(0.08f), y(0.5f)), Offset(x(0.92f), y(0.5f)), w * 0.07f, StrokeCap.Round)
+                    drawArc(
+                        tint, -90f, 360f, false,
+                        topLeft = Offset(x(0.30f), y(0.08f)),
+                        size = Size(x(0.40f), y(0.84f)), style = stroke,
+                    )
+                }
+                "backup" -> { // 循环箭头
+                    drawArc(
+                        tint, -40f, 290f, false,
+                        topLeft = Offset(x(0.14f), y(0.14f)),
+                        size = Size(x(0.72f), y(0.72f)), style = stroke,
+                    )
+                    val path = Path().apply {
+                        moveTo(x(0.90f), y(0.06f)); lineTo(x(0.90f), y(0.34f))
+                        lineTo(x(0.62f), y(0.34f)); close()
+                    }
+                    drawPath(path, tint)
+                }
+                "follow" -> { // 星
+                    val path = Path()
+                    for (i in 0 until 10) {
+                        val r = if (i % 2 == 0) 0.46f else 0.20f
+                        val a = Math.toRadians(-90.0 + i * 36.0)
+                        val px = 0.5f + r * kotlin.math.cos(a).toFloat()
+                        val py = 0.52f + r * kotlin.math.sin(a).toFloat()
+                        if (i == 0) path.moveTo(x(px), y(py))
+                        else path.lineTo(x(px), y(py))
+                    }
+                    path.close()
+                    drawPath(path, tint, style = stroke)
+                }
+                else -> { // 诊断脉冲线
+                    val path = Path().apply {
+                        moveTo(x(0.06f), y(0.52f)); lineTo(x(0.34f), y(0.52f))
+                        lineTo(x(0.46f), y(0.22f)); lineTo(x(0.60f), y(0.80f))
+                        lineTo(x(0.70f), y(0.52f)); lineTo(x(0.94f), y(0.52f))
+                    }
+                    drawPath(path, tint, style = stroke)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 我的页大卡入口（iOS 截图同款：圆角 28 浅灰卡、左图标、
+ * 粗标题 + 灰副标题、右 chevron）；点按展开原设置区，
+ * 一次只展开一张（手风琴），设置项与键全部保留在卡内。
+ */
+@Composable
+private fun MineEntryCard(
+    kind: String,
+    title: String,
+    subtitle: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = tween(
+            lvMotionDuration(LvMotion.MEDIUM), easing = LvMotion.standard,
+        ),
+        label = "mineChevron",
+    )
+    Column(
+        Modifier.fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(28.dp))
+            .background(iosCardColor())
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
+                RoundedCornerShape(28.dp),
+            ),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(28.dp))
+                .clickable { onToggle() }
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            MineEntryIcon(kind)
+            Spacer(Modifier.width(16.dp))
+            Column(
+                Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Text(title, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    subtitle, fontSize = 13.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            LvIconView(
+                LvIcon.CHEVRON_RIGHT, size = 15.dp,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.rotate(chevronRotation),
+            )
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(
+                tween(lvMotionDuration(LvMotion.MEDIUM), easing = LvMotion.enter),
+            ) + fadeIn(tween(lvMotionDuration(LvMotion.MEDIUM))),
+            exit = shrinkVertically(
+                tween(lvMotionDuration(LvMotion.MEDIUM), easing = LvMotion.exit),
+            ) + fadeOut(tween(lvMotionDuration(LvMotion.SHORT))),
+        ) {
+            Column(Modifier.padding(bottom = 10.dp)) { content() }
+        }
+    }
+}
+
+/** 账号卡胶囊钮：浅色（同步历史）/ 深色（登录）。 */
+@Composable
+private fun AccountCapsule(
+    text: String,
+    dark: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier.clip(RoundedCornerShape(50))
+            .background(
+                if (dark) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                        .copy(alpha = if (glassDark()) 0.16f else 0.08f)
+                },
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp, vertical = 9.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            color = if (dark) {
+                MaterialTheme.colorScheme.background
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+        )
+    }
 }
 
 /**
@@ -917,6 +1403,8 @@ fun MineScreen(
         )
     }
     var showDanmakuSettings by remember { mutableStateOf(false) }
+    // 我的页大卡手风琴：一次展开一张，null = 全部收起（截图态）
+    var expandedSection by remember { mutableStateOf<String?>(null) }
     // 下载目录三档（5.12）+ 检查更新（9.10）自包含状态：
     // 经 DownloadDirSettings / UpdateChecker 直达数据层，
     // 不经 AppState 中转；结果文案就地展示
@@ -954,638 +1442,789 @@ fun MineScreen(
     UpdateFlowDialog(updateFlow)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         PageHeader("我的")
+        // 账号卡（iOS 截图同款）：左「绿果视频」+ 账号状态，
+        // 右「同步历史」浅胶囊 +「登录」深胶囊；多登录模块
+        // 其余账号在卡内逐行保留同一组按钮
         val loginModules = modules.filter { it.hasLogin }
-        if (loginModules.isNotEmpty() || accountName.isNotBlank()) {
-            SectionTitle("账号")
-            if (accountName.isNotBlank()) ValueRow(accountName, "已登录")
-            loginModules.forEach { m ->
-                GlassCard(Modifier.fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp)) {
-                Row(Modifier.fillMaxWidth().padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    if (m.accountAvatarUrl.isNotBlank()) {
-                        CoverImage(m.accountAvatarUrl, m.accountName.ifBlank { m.name },
-                            Modifier.size(24.dp).clip(androidx.compose.foundation.shape.CircleShape))
-                        Spacer(Modifier.width(14.dp))
-                    }
-                    Column(Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(m.accountName.ifBlank { m.name },
-                            fontSize = 17.sp, fontWeight = FontWeight.Medium)
-                        Text(m.loginStateText.ifBlank { "未登录" }, fontSize = 15.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    TextButton(onClick = { onSyncHistory(m) }) {
-                        Text("同步历史", fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium)
-                    }
-                    OutlinedButton(onClick = { onModuleLogin(m) }) {
-                        Text("登录", fontSize = 15.sp,
-                            fontWeight = FontWeight.Medium)
-                    }
-                }
-                }
-            }
-        }
-        SectionTitle("资源")
-        ValueRow("资源模块管理", "${modules.size} 个") { onOpenResources() }
-        ValueRow("文件源 / 片库", "云盘 · WebDAV · FTP · 本地") { onOpenFileSources() }
-        modules.firstOrNull { it.isCurrent }?.let {
-            ValueRow("当前源", it.name) { onOpenResources() }
-        }
-        SectionTitle("播放")
-        // 播放内核（对齐 iOS「我的」播放组首行）：自动 = 按来源
-        // 记忆与失败自动换核；系统 / 软件 = 强制先走所选内核，
-        // 结构上播不了的组合明确提示后回退，不静默换核
-        val kernelContext = LocalContext.current
-        remember { KernelMemory.init(kernelContext) }
-        var kernelMemoryTick by remember { mutableStateOf(0) }
-        val kernelPreference = KernelPreference.fromRaw(settings.kernelPreference)
-        ValueRow("播放内核", kernelPreference.label) {
-            val next = when (kernelPreference) {
-                KernelPreference.AUTO -> KernelPreference.SYSTEM
-                KernelPreference.SYSTEM -> KernelPreference.SOFTWARE
-                KernelPreference.SOFTWARE -> KernelPreference.AUTO
-            }
-            onSettingsChange(settings.copy(kernelPreference = next.raw))
-        }
-        Text(
-            "自动：按来源记忆选内核、播不了自动换。系统 / 软件：所有内容先走所选内核；" +
-                "加密流只能用系统内核（软件内核没有解密口），遇到时会提示后回退。",
-            fontSize = 12.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
-        )
-        // 内核记忆条数（对齐 iOS 诊断页可查看与清除）：有记忆
-        // 才摆行，清除后 tick 触发重组把行收掉
-        val kernelMemoryCount = remember(kernelMemoryTick) {
-            KernelMemory.entryCount()
-        }
-        if (kernelMemoryCount > 0) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(MaterialTheme.colorScheme.onSurface
-                        .copy(alpha = 0.05f))
-                    .border(1.dp, MaterialTheme.colorScheme.onSurface
-                        .copy(alpha = 0.06f), RoundedCornerShape(20.dp))
-                    .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "已记住 $kernelMemoryCount 个来源的内核",
-                    fontSize = 17.sp,
-                    modifier = Modifier.weight(1f),
+        Column(
+            Modifier.fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .clip(RoundedCornerShape(28.dp))
+                .background(iosCardColor())
+                .border(
+                    1.dp,
+                    MaterialTheme.colorScheme.onSurface
+                        .copy(alpha = 0.05f),
+                    RoundedCornerShape(28.dp),
                 )
-                TextButton(onClick = {
-                    KernelMemory.clear()
-                    kernelMemoryTick++
-                }) { Text("清除") }
-            }
-        }
-        ValueRow("默认倍速", "${settings.defaultSpeed}x") {
-            val speeds = listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
-            val next = speeds[(speeds.indexOf(settings.defaultSpeed) + 1).mod(speeds.size)]
-            onSettingsChange(settings.copy(defaultSpeed = next))
-        }
-        SwitchRow("默认静音播放", "打开后每次进播放先静音，点音量按钮恢复声音", settings.startMuted) {
-            onSettingsChange(settings.copy(startMuted = it))
-        }
-        ValueRow("跳过片头", if (settings.skipIntroSec == 0) "关闭" else "${settings.skipIntroSec} 秒") {
-            val opts = listOf(0, 5, 10, 15, 30)
-            onSettingsChange(settings.copy(
-                skipIntroSec = opts[(opts.indexOf(settings.skipIntroSec) + 1).mod(opts.size)]))
-        }
-        ValueRow("跳过片尾", if (settings.skipOutroSec == 0) "关闭" else "${settings.skipOutroSec} 秒") {
-            val opts = listOf(0, 10, 30, 60, 90)
-            onSettingsChange(settings.copy(
-                skipOutroSec = opts[(opts.indexOf(settings.skipOutroSec) + 1).mod(opts.size)]))
-        }
-        SwitchRow("播放时保持屏幕常亮", "", settings.keepScreenAwake) {
-            onSettingsChange(settings.copy(keepScreenAwake = it))
-        }
-        SwitchRow("记录观看历史", "", settings.recordHistory) {
-            onSettingsChange(settings.copy(recordHistory = it))
-        }
-        SwitchRow("后台播放", "退到后台继续出声", settings.backgroundPlay) {
-            onSettingsChange(settings.copy(backgroundPlay = it))
-        }
-        SwitchRow("自动画中画", "仅后台播放开启时生效", settings.autoPip) {
-            onSettingsChange(settings.copy(autoPip = it))
-        }
-        // 日记自动上报（对齐 iOS「我的→播放」同组位置）：默认关；
-        // 令牌只存本机加密存储，不进设置 JSON
-        SwitchRow(
-            "日记自动上报",
-            "播放失败后自动把全部调试日记发到上报仓库，也可手动上报，省去手动截图导出",
-            settings.diaryUploadEnabled,
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            onSettingsChange(settings.copy(diaryUploadEnabled = it))
-        }
-        if (settings.diaryUploadEnabled) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("上报仓库", fontSize = 17.sp, modifier = Modifier.width(84.dp))
-                OutlinedTextField(
-                    settings.diaryUploadRepo,
-                    { onSettingsChange(settings.copy(diaryUploadRepo = it)) },
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val first = loginModules.firstOrNull()
+                Column(
                     Modifier.weight(1f),
-                    placeholder = { Text("owner/repo") },
-                    singleLine = true,
-                )
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        "绿果视频", fontSize = 19.sp,
+                        fontWeight = FontWeight.Bold, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        when {
+                            accountName.isNotBlank() -> "$accountName · 已登录"
+                            first != null ->
+                                first.accountName.ifBlank { first.name } +
+                                    " · " +
+                                    first.loginStateText.ifBlank { "未登录" }
+                            else -> "未登录"
+                        },
+                        fontSize = 13.sp, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (first != null) {
+                    AccountCapsule("同步历史", dark = false) {
+                        onSyncHistory(first)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    AccountCapsule("登录", dark = true) {
+                        onModuleLogin(first)
+                    }
+                }
             }
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            loginModules.drop(1).forEach { m ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (m.accountAvatarUrl.isNotBlank()) {
+                        CoverImage(
+                            m.accountAvatarUrl,
+                            m.accountName.ifBlank { m.name },
+                            Modifier.size(34.dp).clip(CircleShape),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                    }
+                    Column(
+                        Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            m.accountName.ifBlank { m.name },
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            m.loginStateText.ifBlank { "未登录" },
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                    AccountCapsule("同步历史", dark = false) {
+                        onSyncHistory(m)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    AccountCapsule("登录", dark = true) {
+                        onModuleLogin(m)
+                    }
+                }
+            }
+        }
+        MineEntryCard(
+            kind = "resources", title = "资源",
+            subtitle = "站源模块与文件源管理",
+            expanded = expandedSection == "资源",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "资源") null else "资源"
+            },
+        ) {
+            ValueRow("资源模块管理", "${modules.size} 个") { onOpenResources() }
+            ValueRow("文件源 / 片库", "云盘 · WebDAV · FTP · 本地") { onOpenFileSources() }
+            modules.firstOrNull { it.isCurrent }?.let {
+                ValueRow("当前源", it.name) { onOpenResources() }
+            }
+        }
+        MineEntryCard(
+            kind = "appearance", title = "外观",
+            subtitle = settings.appearance + " · " + when (settings.themeColor) {
+                "white" -> "白色"; "rose" -> "玫红"; "amber" -> "琥珀"
+                "teal" -> "青绿"; "blue" -> "海蓝"; "violet" -> "蓝紫"
+                else -> "暖橙"
+            } + " · " + when (settings.displayMode) {
+                "television" -> "电视"; "phone" -> "手机"
+                "pad" -> "平板"; else -> "自动识别设备"
+            },
+            expanded = expandedSection == "外观",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "外观") null else "外观"
+            },
+        ) {
+            ValueRow("外观", settings.appearance) {
+                val opts = listOf("跟随系统", "浅色", "深色")
+                onSettingsChange(settings.copy(
+                    appearance = opts[(opts.indexOf(settings.appearance) + 1).mod(opts.size)]))
+            }
+            SwitchRow("纯黑背景", "深色下背景纯黑", settings.pureBlack) {
+                onSettingsChange(settings.copy(pureBlack = it))
+            }
+            ValueRow("主题色", when (settings.themeColor) {
+                "white" -> "白色"; "rose" -> "玫红"; "amber" -> "琥珀"
+                "teal" -> "青绿"; "blue" -> "海蓝"; "violet" -> "蓝紫"
+                else -> "暖橙"
+            }) {
+                val opts = listOf("white", "orange", "rose", "amber", "teal", "blue", "violet")
+                val cur = if (settings.themeColor in opts) settings.themeColor else "orange"
+                onSettingsChange(settings.copy(
+                    themeColor = opts[(opts.indexOf(cur) + 1).mod(opts.size)]))
+            }
+            SwitchRow("跟随系统取色", "Android 12+ 跟随壁纸取色", settings.followSystemColor) {
+                onSettingsChange(settings.copy(followSystemColor = it))
+            }
+            ValueRow("界面模式", when (settings.displayMode) {
+                "television" -> "电视"; "phone" -> "手机"; "pad" -> "平板"
+                else -> "自动识别设备"
+            }) {
+                val opts = listOf("auto", "television", "phone", "pad")
+                val cur = if (settings.displayMode in opts) settings.displayMode else "auto"
+                onSettingsChange(settings.copy(
+                    displayMode = opts[(opts.indexOf(cur) + 1).mod(opts.size)]))
+            }
+            // 外观三件套 + 封面模糊（对照 iOS AppearanceSettingsView 文案/顺序）
+            SwitchRow(
+                "在主页底栏显示历史",
+                "关闭后仍可在「我的」里打开观看记录",
+                settings.historyTab,
             ) {
-                Text("上报令牌", fontSize = 17.sp, modifier = Modifier.width(84.dp))
-                OutlinedTextField(
-                    diaryTokenDraft,
-                    onDiaryTokenChange,
-                    Modifier.weight(1f),
-                    placeholder = { Text("GitHub 令牌") },
-                    singleLine = true,
-                    visualTransformation =
-                        androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                )
+                onSettingsChange(settings.copy(historyTab = it))
+            }
+            SwitchRow(
+                "打开应用时显示收藏页",
+                "打开后进应用直接显示收藏页，关闭则显示首页",
+                settings.launchOnFavorites,
+            ) {
+                onSettingsChange(settings.copy(launchOnFavorites = it))
+            }
+            SwitchRow(
+                "在主页显示模糊封面按钮",
+                "首页站源按钮左边显示眼睛按钮，点一下模糊封面，再点恢复",
+                settings.blurCoversButton,
+            ) {
+                onSettingsChange(settings.copy(blurCoversButton = it))
+            }
+            SwitchRow(
+                "模糊所有界面的封面",
+                if (settings.blurCoversButton) {
+                    "关闭后只模糊首页的封面"
+                } else {
+                    "需先打开在主页显示模糊封面按钮"
+                },
+                settings.blurCoversButton && settings.blurAllCovers,
+            ) {
+                if (settings.blurCoversButton) {
+                    onSettingsChange(settings.copy(blurAllCovers = it))
+                }
+            }
+            ValueRow(
+                "开屏自动模糊封面",
+                when {
+                    !settings.blurCoversButton ->
+                        "需先打开在主页显示模糊封面按钮"
+                    settings.blurCoversLaunch == "adult" -> "仅限制级"
+                    settings.blurCoversLaunch == "all" -> "全部"
+                    else -> "关闭"
+                },
+            ) {
+                if (settings.blurCoversButton) {
+                    val opts = listOf("off", "adult", "all")
+                    onSettingsChange(settings.copy(
+                        blurCoversLaunch = opts[
+                            (opts.indexOf(settings.blurCoversLaunch) + 1)
+                                .mod(opts.size)
+                        ],
+                    ))
+                }
+            }
+        }
+        MineEntryCard(
+            kind = "playback", title = "播放",
+            subtitle = "倍速、静音、跳过片头片尾、手势…",
+            expanded = expandedSection == "播放",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "播放") null else "播放"
+            },
+        ) {
+            // 播放内核（对齐 iOS「我的」播放组首行）：自动 = 按来源
+            // 记忆与失败自动换核；系统 / 软件 = 强制先走所选内核，
+            // 结构上播不了的组合明确提示后回退，不静默换核
+            val kernelContext = LocalContext.current
+            remember { KernelMemory.init(kernelContext) }
+            var kernelMemoryTick by remember { mutableStateOf(0) }
+            val kernelPreference = KernelPreference.fromRaw(settings.kernelPreference)
+            ValueRow("播放内核", kernelPreference.label) {
+                val next = when (kernelPreference) {
+                    KernelPreference.AUTO -> KernelPreference.SYSTEM
+                    KernelPreference.SYSTEM -> KernelPreference.SOFTWARE
+                    KernelPreference.SOFTWARE -> KernelPreference.AUTO
+                }
+                onSettingsChange(settings.copy(kernelPreference = next.raw))
             }
             Text(
-                "令牌只存本机加密存储，只发日记原文，不带账号与设备信息；留空则不发送。",
+                "自动：按来源记忆选内核、播不了自动换。系统 / 软件：所有内容先走所选内核；" +
+                    "加密流只能用系统内核（软件内核没有解密口），遇到时会提示后回退。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
             )
-            if (diaryTokenSaveFailed) {
-                Text(
-                    "令牌保存失败，请重新粘贴",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
-                )
+            // 内核记忆条数（对齐 iOS 诊断页可查看与清除）：有记忆
+            // 才摆行，清除后 tick 触发重组把行收掉
+            val kernelMemoryCount = remember(kernelMemoryTick) {
+                KernelMemory.entryCount()
             }
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("连接状态", fontSize = 17.sp, modifier = Modifier.weight(1f))
-                Text(
-                    diaryConnStatusText, fontSize = 16.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(onClick = onDiaryValidate, enabled = !diaryBusy) {
-                    Text("检测连接")
-                }
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = onDiaryManualUpload, enabled = !diaryBusy) {
-                    Text("立即上报全部日记")
+            if (kernelMemoryCount > 0) {
+                MineDivider()
+                Row(
+                    Modifier.fillMaxWidth()
+                        .padding(start = 20.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "已记住 $kernelMemoryCount 个来源的内核",
+                        fontSize = 17.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = {
+                        KernelMemory.clear()
+                        kernelMemoryTick++
+                    }) { Text("清除") }
                 }
             }
-            if (diaryUploadStatusText != null) {
-                Text(
-                    diaryUploadStatusText,
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
-                )
+            ValueRow("默认倍速", "${settings.defaultSpeed}x") {
+                val speeds = listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
+                val next = speeds[(speeds.indexOf(settings.defaultSpeed) + 1).mod(speeds.size)]
+                onSettingsChange(settings.copy(defaultSpeed = next))
             }
-        }
-        SectionTitle("播放 · 手势与显示")
-        SwitchRow("双击快进 / 快退", "双击画面外侧快进或快退 10 秒", settings.doubleTapSeek) {
-            onSettingsChange(settings.copy(doubleTapSeek = it))
-        }
-        SwitchRow("滑动调节亮度 / 音量", "左半屏上下滑调亮度，右半屏调音量", settings.swipeLevels) {
-            onSettingsChange(settings.copy(swipeLevels = it))
-        }
-        SwitchRow("滑动切换集数", "上下滑动切换上一集 / 下一集", settings.swipeEpisodes) {
-            onSettingsChange(settings.copy(swipeEpisodes = it))
-        }
-        SwitchRow("显示时钟", "", settings.showClock) {
-            onSettingsChange(settings.copy(showClock = it))
-        }
-        SwitchRow("显示网速", "", settings.showSpeedMeter) {
-            onSettingsChange(settings.copy(showSpeedMeter = it))
-        }
-        SwitchRow("长按倍速", "", settings.longPressBoostEnabled) {
-            onSettingsChange(settings.copy(longPressBoostEnabled = it))
-        }
-        ValueRow("长按倍速倍率", "${settings.longPressSpeed}x") {
-            val speeds = listOf(1.5f, 2f, 2.5f, 3f, 4f)
-            val next = speeds[(speeds.indexOf(settings.longPressSpeed) + 1).mod(speeds.size)]
-            onSettingsChange(settings.copy(longPressSpeed = next))
-        }
-        ValueRow(
-            "长按倍速区域",
-            if (settings.boostZone == "sides") "两侧中间条" else "中央区域",
-        ) {
-            onSettingsChange(settings.copy(
-                boostZone = if (settings.boostZone == "sides") "center" else "sides"))
-        }
-        ValueRow("区域宽度", "${(settings.boostZoneWidth * 100).toInt()}%") {
-            val opts = listOf(0.2f, 0.26f, 0.34f, 0.42f, 0.5f, 0.6f)
-            val idx = opts.indexOfFirst { kotlin.math.abs(it - settings.boostZoneWidth) < 0.01f }
-            onSettingsChange(settings.copy(boostZoneWidth = opts[(idx + 1).mod(opts.size)]))
-        }
-        ValueRow("默认画面比例", when (settings.videoFit) {
-            "stretch" -> "拉伸"; "crop" -> "裁切"; "fitWidth" -> "等宽"
-            "fitHeight" -> "等高"; "original" -> "原始"; "4:3" -> "4:3"
-            "16:9" -> "16:9"; else -> "自动"
-        }) {
-            val opts = listOf(
-                "auto", "stretch", "crop", "fitWidth", "fitHeight",
-                "original", "4:3", "16:9",
-            )
-            onSettingsChange(settings.copy(
-                videoFit = opts[(opts.indexOf(settings.videoFit) + 1).mod(opts.size)]))
-        }
-        SectionTitle("弹幕")
-        SwitchRow("弹幕", "", settings.danmakuEnabled) {
-            onSettingsChange(settings.copy(danmakuEnabled = it))
-        }
-        if (settings.danmakuEnabled) {
-            ValueRow("弹幕设置", "字号、颜色、显示区域与屏蔽词") {
-                showDanmakuSettings = !showDanmakuSettings
+            SwitchRow("默认静音播放", "打开后每次进播放先静音，点音量按钮恢复声音", settings.startMuted) {
+                onSettingsChange(settings.copy(startMuted = it))
             }
-            if (showDanmakuSettings) {
-                DanmakuSettingsForm(settings.danmakuPrefs) { prefs ->
-                    onSettingsChange(settings.copy(danmakuPrefs = prefs))
-                }
-            }
-        }
-        SectionTitle("外观")
-        ValueRow("外观", settings.appearance) {
-            val opts = listOf("跟随系统", "浅色", "深色")
-            onSettingsChange(settings.copy(
-                appearance = opts[(opts.indexOf(settings.appearance) + 1).mod(opts.size)]))
-        }
-        SwitchRow("纯黑背景", "深色下背景纯黑", settings.pureBlack) {
-            onSettingsChange(settings.copy(pureBlack = it))
-        }
-        ValueRow("主题色", when (settings.themeColor) {
-            "white" -> "白色"; "rose" -> "玫红"; "amber" -> "琥珀"
-            "teal" -> "青绿"; "blue" -> "海蓝"; "violet" -> "蓝紫"
-            else -> "暖橙"
-        }) {
-            val opts = listOf("white", "orange", "rose", "amber", "teal", "blue", "violet")
-            val cur = if (settings.themeColor in opts) settings.themeColor else "orange"
-            onSettingsChange(settings.copy(
-                themeColor = opts[(opts.indexOf(cur) + 1).mod(opts.size)]))
-        }
-        SwitchRow("跟随系统取色", "Android 12+ 跟随壁纸取色", settings.followSystemColor) {
-            onSettingsChange(settings.copy(followSystemColor = it))
-        }
-        ValueRow("界面模式", when (settings.displayMode) {
-            "television" -> "电视"; "phone" -> "手机"; "pad" -> "平板"
-            else -> "自动识别设备"
-        }) {
-            val opts = listOf("auto", "television", "phone", "pad")
-            val cur = if (settings.displayMode in opts) settings.displayMode else "auto"
-            onSettingsChange(settings.copy(
-                displayMode = opts[(opts.indexOf(cur) + 1).mod(opts.size)]))
-        }
-        // 外观三件套 + 封面模糊（对照 iOS AppearanceSettingsView 文案/顺序）
-        SwitchRow(
-            "在主页底栏显示历史",
-            "关闭后仍可在「我的」里打开观看记录",
-            settings.historyTab,
-        ) {
-            onSettingsChange(settings.copy(historyTab = it))
-        }
-        SwitchRow(
-            "打开应用时显示收藏页",
-            "打开后进应用直接显示收藏页，关闭则显示首页",
-            settings.launchOnFavorites,
-        ) {
-            onSettingsChange(settings.copy(launchOnFavorites = it))
-        }
-        SwitchRow(
-            "在主页显示模糊封面按钮",
-            "首页站源按钮左边显示眼睛按钮，点一下模糊封面，再点恢复",
-            settings.blurCoversButton,
-        ) {
-            onSettingsChange(settings.copy(blurCoversButton = it))
-        }
-        SwitchRow(
-            "模糊所有界面的封面",
-            if (settings.blurCoversButton) {
-                "关闭后只模糊首页的封面"
-            } else {
-                "需先打开在主页显示模糊封面按钮"
-            },
-            settings.blurCoversButton && settings.blurAllCovers,
-        ) {
-            if (settings.blurCoversButton) {
-                onSettingsChange(settings.copy(blurAllCovers = it))
-            }
-        }
-        ValueRow(
-            "开屏自动模糊封面",
-            when {
-                !settings.blurCoversButton ->
-                    "需先打开在主页显示模糊封面按钮"
-                settings.blurCoversLaunch == "adult" -> "仅限制级"
-                settings.blurCoversLaunch == "all" -> "全部"
-                else -> "关闭"
-            },
-        ) {
-            if (settings.blurCoversButton) {
-                val opts = listOf("off", "adult", "all")
+            ValueRow("跳过片头", if (settings.skipIntroSec == 0) "关闭" else "${settings.skipIntroSec} 秒") {
+                val opts = listOf(0, 5, 10, 15, 30)
                 onSettingsChange(settings.copy(
-                    blurCoversLaunch = opts[
-                        (opts.indexOf(settings.blurCoversLaunch) + 1)
+                    skipIntroSec = opts[(opts.indexOf(settings.skipIntroSec) + 1).mod(opts.size)]))
+            }
+            ValueRow("跳过片尾", if (settings.skipOutroSec == 0) "关闭" else "${settings.skipOutroSec} 秒") {
+                val opts = listOf(0, 10, 30, 60, 90)
+                onSettingsChange(settings.copy(
+                    skipOutroSec = opts[(opts.indexOf(settings.skipOutroSec) + 1).mod(opts.size)]))
+            }
+            SwitchRow("播放时保持屏幕常亮", "", settings.keepScreenAwake) {
+                onSettingsChange(settings.copy(keepScreenAwake = it))
+            }
+            SwitchRow("记录观看历史", "", settings.recordHistory) {
+                onSettingsChange(settings.copy(recordHistory = it))
+            }
+            SwitchRow("后台播放", "退到后台继续出声", settings.backgroundPlay) {
+                onSettingsChange(settings.copy(backgroundPlay = it))
+            }
+            SwitchRow("自动画中画", "仅后台播放开启时生效", settings.autoPip) {
+                onSettingsChange(settings.copy(autoPip = it))
+            }
+            // 日记自动上报（对齐 iOS「我的→播放」同组位置）：默认关；
+            // 令牌只存本机加密存储，不进设置 JSON
+            SwitchRow(
+                "日记自动上报",
+                "播放失败后自动把全部调试日记发到上报仓库，也可手动上报，省去手动截图导出",
+                settings.diaryUploadEnabled,
+            ) {
+                onSettingsChange(settings.copy(diaryUploadEnabled = it))
+            }
+            if (settings.diaryUploadEnabled) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("上报仓库", fontSize = 17.sp, modifier = Modifier.width(84.dp))
+                    OutlinedTextField(
+                        settings.diaryUploadRepo,
+                        { onSettingsChange(settings.copy(diaryUploadRepo = it)) },
+                        Modifier.weight(1f),
+                        placeholder = { Text("owner/repo") },
+                        singleLine = true,
+                    )
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("上报令牌", fontSize = 17.sp, modifier = Modifier.width(84.dp))
+                    OutlinedTextField(
+                        diaryTokenDraft,
+                        onDiaryTokenChange,
+                        Modifier.weight(1f),
+                        placeholder = { Text("GitHub 令牌") },
+                        singleLine = true,
+                        visualTransformation =
+                            androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    )
+                }
+                Text(
+                    "令牌只存本机加密存储，只发日记原文，不带账号与设备信息；留空则不发送。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                )
+                if (diaryTokenSaveFailed) {
+                    Text(
+                        "令牌保存失败，请重新粘贴",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                    )
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("连接状态", fontSize = 17.sp, modifier = Modifier.weight(1f))
+                    Text(
+                        diaryConnStatusText, fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDiaryValidate, enabled = !diaryBusy) {
+                        Text("检测连接")
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = onDiaryManualUpload, enabled = !diaryBusy) {
+                        Text("立即上报全部日记")
+                    }
+                }
+                if (diaryUploadStatusText != null) {
+                    Text(
+                        diaryUploadStatusText,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            SectionTitle("手势与显示")
+            SwitchRow("双击快进 / 快退", "双击画面外侧快进或快退 10 秒", settings.doubleTapSeek) {
+                onSettingsChange(settings.copy(doubleTapSeek = it))
+            }
+            SwitchRow("滑动调节亮度 / 音量", "左半屏上下滑调亮度，右半屏调音量", settings.swipeLevels) {
+                onSettingsChange(settings.copy(swipeLevels = it))
+            }
+            SwitchRow("滑动切换集数", "上下滑动切换上一集 / 下一集", settings.swipeEpisodes) {
+                onSettingsChange(settings.copy(swipeEpisodes = it))
+            }
+            SwitchRow("显示时钟", "", settings.showClock) {
+                onSettingsChange(settings.copy(showClock = it))
+            }
+            SwitchRow("显示网速", "", settings.showSpeedMeter) {
+                onSettingsChange(settings.copy(showSpeedMeter = it))
+            }
+            SwitchRow("长按倍速", "", settings.longPressBoostEnabled) {
+                onSettingsChange(settings.copy(longPressBoostEnabled = it))
+            }
+            ValueRow("长按倍速倍率", "${settings.longPressSpeed}x") {
+                val speeds = listOf(1.5f, 2f, 2.5f, 3f, 4f)
+                val next = speeds[(speeds.indexOf(settings.longPressSpeed) + 1).mod(speeds.size)]
+                onSettingsChange(settings.copy(longPressSpeed = next))
+            }
+            ValueRow(
+                "长按倍速区域",
+                if (settings.boostZone == "sides") "两侧中间条" else "中央区域",
+            ) {
+                onSettingsChange(settings.copy(
+                    boostZone = if (settings.boostZone == "sides") "center" else "sides"))
+            }
+            ValueRow("区域宽度", "${(settings.boostZoneWidth * 100).toInt()}%") {
+                val opts = listOf(0.2f, 0.26f, 0.34f, 0.42f, 0.5f, 0.6f)
+                val idx = opts.indexOfFirst { kotlin.math.abs(it - settings.boostZoneWidth) < 0.01f }
+                onSettingsChange(settings.copy(boostZoneWidth = opts[(idx + 1).mod(opts.size)]))
+            }
+            ValueRow("默认画面比例", when (settings.videoFit) {
+                "stretch" -> "拉伸"; "crop" -> "裁切"; "fitWidth" -> "等宽"
+                "fitHeight" -> "等高"; "original" -> "原始"; "4:3" -> "4:3"
+                "16:9" -> "16:9"; else -> "自动"
+            }) {
+                val opts = listOf(
+                    "auto", "stretch", "crop", "fitWidth", "fitHeight",
+                    "original", "4:3", "16:9",
+                )
+                onSettingsChange(settings.copy(
+                    videoFit = opts[(opts.indexOf(settings.videoFit) + 1).mod(opts.size)]))
+            }
+        }
+        MineEntryCard(
+            kind = "danmaku", title = "弹幕",
+            subtitle = "字号、颜色、显示区域与屏蔽词",
+            expanded = expandedSection == "弹幕",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "弹幕") null else "弹幕"
+            },
+        ) {
+            SwitchRow("弹幕", "", settings.danmakuEnabled) {
+                onSettingsChange(settings.copy(danmakuEnabled = it))
+            }
+            if (settings.danmakuEnabled) {
+                ValueRow("弹幕设置", "字号、颜色、显示区域与屏蔽词") {
+                    showDanmakuSettings = !showDanmakuSettings
+                }
+                if (showDanmakuSettings) {
+                    DanmakuSettingsForm(settings.danmakuPrefs) { prefs ->
+                        onSettingsChange(settings.copy(danmakuPrefs = prefs))
+                    }
+                }
+            }
+        }
+        MineEntryCard(
+            kind = "download", title = "下载",
+            subtitle = "默认画质、VIP集、同时下载数量",
+            expanded = expandedSection == "下载",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "下载") null else "下载"
+            },
+        ) {
+            ValueRow(
+                "默认画质",
+                when (settings.downloadQuality) {
+                    1080 -> "1080P"; 720 -> "720P"; 480 -> "480P"
+                    else -> "自动（优先高清）"
+                },
+            ) {
+                val opts = listOf(0, 1080, 720, 480)
+                onSettingsChange(settings.copy(
+                    downloadQuality = opts[
+                        (opts.indexOf(settings.downloadQuality) + 1)
                             .mod(opts.size)
                     ],
                 ))
             }
-        }
-        SectionTitle("下载")
-        ValueRow(
-            "默认画质",
-            when (settings.downloadQuality) {
-                1080 -> "1080P"; 720 -> "720P"; 480 -> "480P"
-                else -> "自动（优先高清）"
-            },
-        ) {
-            val opts = listOf(0, 1080, 720, 480)
-            onSettingsChange(settings.copy(
-                downloadQuality = opts[
-                    (opts.indexOf(settings.downloadQuality) + 1)
-                        .mod(opts.size)
-                ],
-            ))
-        }
-        SwitchRow(
-            "默认包含 VIP 集",
-            "VIP 集可能仅提供试看内容，下载前仍可调整选择",
-            settings.includeVip,
-        ) {
-            onSettingsChange(settings.copy(includeVip = it))
-        }
-        ValueRow("同时下载数量", "${settings.downloadConcurrency}") {
-            val next = settings.downloadConcurrency % 6 + 1
-            onSettingsChange(settings.copy(downloadConcurrency = next))
-        }
-        SwitchRow(
-            "按站源分类保存",
-            "新任务放入各站源的子目录，已有下载继续使用原位置",
-            settings.downloadBySource,
-        ) {
-            onSettingsChange(settings.copy(downloadBySource = it))
-        }
-        SwitchRow(
-            "仅 Wi-Fi 下载",
-            "蜂窝网络下不启动新下载，单个请求也不走蜂窝",
-            settings.downloadWifiOnly,
-        ) {
-            onSettingsChange(settings.copy(downloadWifiOnly = it))
-        }
-        SectionTitle("存储")
-        if (storage != null) {
-            ValueRow(
-                "已使用 ${StorageKit.sizeText(storage.usedBytes)}",
-                "剩余 ${StorageKit.sizeText(storage.freeBytes)}" +
-                    " · ${storage.downloadFileCount} 个下载文件",
-            ) { onRefreshStorage() }
-            ValueRow("下载", StorageKit.sizeText(storage.downloadsBytes))
-            ValueRow("模块", StorageKit.sizeText(storage.modulesBytes))
-            ValueRow("缓存", StorageKit.sizeText(storage.cacheBytes))
-            ValueRow("其他数据", StorageKit.sizeText(storage.otherBytes))
-            ValueRow(
-                "当前下载目录",
-                storage.downloadDirMode.ifEmpty { "应用可见目录" },
-            )
-            Text(
-                storage.downloadDirPath,
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
-            ValueRow("刷新用量", "") { onRefreshStorage() }
-        } else if (settings.storageText.isNotBlank()) {
-            ValueRow("存储占用", settings.storageText) {
-                onRefreshStorage()
+            SwitchRow(
+                "默认包含 VIP 集",
+                "VIP 集可能仅提供试看内容，下载前仍可调整选择",
+                settings.includeVip,
+            ) {
+                onSettingsChange(settings.copy(includeVip = it))
+            }
+            ValueRow("同时下载数量", "${settings.downloadConcurrency}") {
+                val next = settings.downloadConcurrency % 6 + 1
+                onSettingsChange(settings.copy(downloadConcurrency = next))
+            }
+            SwitchRow(
+                "按站源分类保存",
+                "新任务放入各站源的子目录，已有下载继续使用原位置",
+                settings.downloadBySource,
+            ) {
+                onSettingsChange(settings.copy(downloadBySource = it))
+            }
+            SwitchRow(
+                "仅 Wi-Fi 下载",
+                "蜂窝网络下不启动新下载，单个请求也不走蜂窝",
+                settings.downloadWifiOnly,
+            ) {
+                onSettingsChange(settings.copy(downloadWifiOnly = it))
             }
         }
-        // 下载目录三档（5.12/9.7）：切换即迁移已有文件；
-        // 自定义走 SAF 选文件夹（仅内部存储真实路径，
-        // 授权失效自动回落应用可见目录）
-        val currentDirMode = remember(dirTick) {
-            DownloadDirSettings.mode(mineContext)
-        }
-        ValueRow(
-            "下载目录 · 内部存储",
-            if (currentDirMode == DownloadDirMode.INTERNAL) {
-                "当前"
-            } else {
-                "卸载应用时一并删除"
-            },
-        ) { switchDir(DownloadDirMode.INTERNAL) }
-        ValueRow(
-            "下载目录 · 应用可见目录",
-            if (currentDirMode == DownloadDirMode.EXTERNAL) {
-                "当前"
-            } else {
-                "文件管理器可见，卸载时删除"
-            },
-        ) { switchDir(DownloadDirMode.EXTERNAL) }
-        ValueRow(
-            "下载目录 · 自定义文件夹",
-            if (currentDirMode == DownloadDirMode.CUSTOM) {
-                "当前，点选可更换"
-            } else {
-                "卸载保留，选内部存储里的文件夹"
-            },
-        ) { if (!dirBusy) dirPicker.launch(null) }
-        if (dirStatus.isNotEmpty()) {
-            Text(
-                dirStatus,
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
-        }
-        ValueRow(
-            "清理缓存",
-            "海报、目录和榜单会重新加载",
-        ) { onClearCache() }
-        ValueRow(
-            "删除全部数据",
-            "删除用户、记录、设置、站源模块、缓存和已下载的视频",
-        ) { showDeleteAll = true }
-        SectionTitle("备份")
-        ValueRow(
-            "导出备份",
-            "包含本地用户、追剧、观看记录、设置、站源开关和已安装模块，不含视频文件",
-        ) { onBackup() }
-        ValueRow(
-            "恢复备份",
-            "替换本机的用户、追剧、观看记录、设置和站源开关，已下载视频保留，完成后重启应用生效",
-        ) { onRestore() }
-        SectionTitle("代理")
-        if (settings.proxyMode == "manual" &&
-            com.lvguo.video.data.ProxySettings
-                .parseProxy(settings.proxyUrl) == null
-        ) {
-            Text(
-                "代理地址格式无效，当前按直连处理",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.error,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
-        }
-        ValueRow(
-            "连接方式",
-            when (settings.proxyMode) {
-                "direct" -> "直连"
-                "manual" -> "手动代理"
-                else -> "自动"
+        MineEntryCard(
+            kind = "storage", title = "存储",
+            subtitle = "下载目录、清理缓存、删除全部数据",
+            expanded = expandedSection == "存储",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "存储") null else "存储"
             },
         ) {
-            when (settings.proxyMode) {
-                "auto" -> onSettingsChange(
-                    settings.copy(proxyMode = "direct"),
+            if (storage != null) {
+                ValueRow(
+                    "已使用 ${StorageKit.sizeText(storage.usedBytes)}",
+                    "剩余 ${StorageKit.sizeText(storage.freeBytes)}" +
+                        " · ${storage.downloadFileCount} 个下载文件",
+                ) { onRefreshStorage() }
+                ValueRow("下载", StorageKit.sizeText(storage.downloadsBytes))
+                ValueRow("模块", StorageKit.sizeText(storage.modulesBytes))
+                ValueRow("缓存", StorageKit.sizeText(storage.cacheBytes))
+                ValueRow("其他数据", StorageKit.sizeText(storage.otherBytes))
+                ValueRow(
+                    "当前下载目录",
+                    storage.downloadDirMode.ifEmpty { "应用可见目录" },
                 )
-                "direct" -> {
+                Text(
+                    storage.downloadDirPath,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+                ValueRow("刷新用量", "") { onRefreshStorage() }
+            } else if (settings.storageText.isNotBlank()) {
+                ValueRow("存储占用", settings.storageText) {
+                    onRefreshStorage()
+                }
+            }
+            // 下载目录三档（5.12/9.7）：切换即迁移已有文件；
+            // 自定义走 SAF 选文件夹（仅内部存储真实路径，
+            // 授权失效自动回落应用可见目录）
+            val currentDirMode = remember(dirTick) {
+                DownloadDirSettings.mode(mineContext)
+            }
+            ValueRow(
+                "下载目录 · 内部存储",
+                if (currentDirMode == DownloadDirMode.INTERNAL) {
+                    "当前"
+                } else {
+                    "卸载应用时一并删除"
+                },
+            ) { switchDir(DownloadDirMode.INTERNAL) }
+            ValueRow(
+                "下载目录 · 应用可见目录",
+                if (currentDirMode == DownloadDirMode.EXTERNAL) {
+                    "当前"
+                } else {
+                    "文件管理器可见，卸载时删除"
+                },
+            ) { switchDir(DownloadDirMode.EXTERNAL) }
+            ValueRow(
+                "下载目录 · 自定义文件夹",
+                if (currentDirMode == DownloadDirMode.CUSTOM) {
+                    "当前，点选可更换"
+                } else {
+                    "卸载保留，选内部存储里的文件夹"
+                },
+            ) { if (!dirBusy) dirPicker.launch(null) }
+            if (dirStatus.isNotEmpty()) {
+                Text(
+                    dirStatus,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            }
+            ValueRow(
+                "清理缓存",
+                "海报、目录和榜单会重新加载",
+            ) { onClearCache() }
+            ValueRow(
+                "删除全部数据",
+                "删除用户、记录、设置、站源模块、缓存和已下载的视频",
+            ) { showDeleteAll = true }
+        }
+        MineEntryCard(
+            kind = "proxy", title = "代理",
+            subtitle = "连接方式、代理地址",
+            expanded = expandedSection == "代理",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "代理") null else "代理"
+            },
+        ) {
+            if (settings.proxyMode == "manual" &&
+                com.lvguo.video.data.ProxySettings
+                    .parseProxy(settings.proxyUrl) == null
+            ) {
+                Text(
+                    "代理地址格式无效，当前按直连处理",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            }
+            ValueRow(
+                "连接方式",
+                when (settings.proxyMode) {
+                    "direct" -> "直连"
+                    "manual" -> "手动代理"
+                    else -> "自动"
+                },
+            ) {
+                when (settings.proxyMode) {
+                    "auto" -> onSettingsChange(
+                        settings.copy(proxyMode = "direct"),
+                    )
+                    "direct" -> {
+                        proxyDraft = settings.proxyUrl
+                        proxyEditTarget = ""
+                    }
+                    else -> onSettingsChange(
+                        settings.copy(proxyMode = "auto"),
+                    )
+                }
+            }
+            if (settings.proxyMode == "auto") {
+                Text(
+                    com.lvguo.video.data.ProxySettings.systemProxyText(),
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            }
+            if (settings.proxyMode == "manual") {
+                ValueRow(
+                    "代理地址",
+                    if (settings.proxyUrl.isBlank()) "未设置" else "已设置",
+                ) {
                     proxyDraft = settings.proxyUrl
                     proxyEditTarget = ""
                 }
-                else -> onSettingsChange(
-                    settings.copy(proxyMode = "auto"),
+            }
+            val proxyModules = modules.filter { !it.isFileSource }
+            if (proxyModules.isNotEmpty()) {
+                Text(
+                    "站源单独设置后，该站源的请求、播放与下载优先使用这里的方式",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                 )
-            }
-        }
-        if (settings.proxyMode == "auto") {
-            Text(
-                com.lvguo.video.data.ProxySettings.systemProxyText(),
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp),
-            )
-        }
-        if (settings.proxyMode == "manual") {
-            ValueRow(
-                "代理地址",
-                if (settings.proxyUrl.isBlank()) "未设置" else "已设置",
-            ) {
-                proxyDraft = settings.proxyUrl
-                proxyEditTarget = ""
-            }
-        }
-        val proxyModules = modules.filter { !it.isFileSource }
-        if (proxyModules.isNotEmpty()) {
-            Text(
-                "站源单独设置后，该站源的请求、播放与下载优先使用这里的方式",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-            )
-            proxyModules.forEach { module ->
-                val mode = settings.sourceProxyModes[module.id] ?: "follow"
-                ValueRow(
-                    module.name,
-                    when (mode) {
-                        "auto" -> "自动"
-                        "direct" -> "直连"
-                        "manual" -> "手动代理"
-                        else -> "跟随全局"
-                    },
-                ) {
-                    when (mode) {
-                        "follow" -> onSettingsChange(settings.copy(
-                            sourceProxyModes =
-                                settings.sourceProxyModes +
-                                    (module.id to "auto"),
-                        ))
-                        "auto" -> onSettingsChange(settings.copy(
-                            sourceProxyModes =
-                                settings.sourceProxyModes +
-                                    (module.id to "direct"),
-                        ))
-                        "direct" -> {
+                proxyModules.forEach { module ->
+                    val mode = settings.sourceProxyModes[module.id] ?: "follow"
+                    ValueRow(
+                        module.name,
+                        when (mode) {
+                            "auto" -> "自动"
+                            "direct" -> "直连"
+                            "manual" -> "手动代理"
+                            else -> "跟随全局"
+                        },
+                    ) {
+                        when (mode) {
+                            "follow" -> onSettingsChange(settings.copy(
+                                sourceProxyModes =
+                                    settings.sourceProxyModes +
+                                        (module.id to "auto"),
+                            ))
+                            "auto" -> onSettingsChange(settings.copy(
+                                sourceProxyModes =
+                                    settings.sourceProxyModes +
+                                        (module.id to "direct"),
+                            ))
+                            "direct" -> {
+                                proxyDraft =
+                                    settings.sourceProxyUrls[module.id] ?: ""
+                                proxyEditTarget = module.id
+                            }
+                            else -> onSettingsChange(settings.copy(
+                                sourceProxyModes =
+                                    settings.sourceProxyModes - module.id,
+                                sourceProxyUrls =
+                                    settings.sourceProxyUrls - module.id,
+                            ))
+                        }
+                    }
+                    if (mode == "manual") {
+                        ValueRow("${module.name} · 代理地址", "已设置") {
                             proxyDraft =
                                 settings.sourceProxyUrls[module.id] ?: ""
                             proxyEditTarget = module.id
                         }
-                        else -> onSettingsChange(settings.copy(
-                            sourceProxyModes =
-                                settings.sourceProxyModes - module.id,
-                            sourceProxyUrls =
-                                settings.sourceProxyUrls - module.id,
-                        ))
-                    }
-                }
-                if (mode == "manual") {
-                    ValueRow("${module.name} · 代理地址", "已设置") {
-                        proxyDraft =
-                            settings.sourceProxyUrls[module.id] ?: ""
-                        proxyEditTarget = module.id
                     }
                 }
             }
         }
-        SectionTitle("追剧")
-        if (follows.isEmpty()) {
-            ValueRow("还没有追剧", "在详情页点「追剧」关注，有新集会在这里提醒") {}
-        } else {
-            follows.forEach { entry ->
-                val hasUpdate = entry.latestEpisodes > entry.knownEpisodes
-                ValueRow(
-                    entry.title.ifBlank { "未命名" },
-                    when {
-                        hasUpdate ->
-                            "有更新：${entry.knownEpisodes} → ${entry.latestEpisodes} 集"
-                        entry.latestEpisodes > 0 ->
-                            "共 ${entry.latestEpisodes} 集，暂无更新"
-                        else -> "等待检查更新"
-                    },
-                ) { onOpenFollow(entry) }
-                ValueRow("取消追剧「${entry.title}」", "") {
-                    onUnfollow(entry.dramaId)
-                }
-            }
-        }
-        ValueRow("检查追剧更新", "立即检查全部追剧有没有新集") {
-            onCheckFollows()
-        }
-        SectionTitle("诊断与观看记录")
-        // 观看记录分组入口（9.1 对齐 iOS MineView）：恒显，
-        // 底栏历史页签关闭时这是唯一入口
-        ValueRow(
-            "观看记录",
-            if (settings.historyTab) "" else "底栏历史页签已关闭，从这里打开",
-        ) { onOpenHistory() }
-        ValueRow("诊断", "") { onDiagnostics() }
-        ValueRow("老板键（快速隐藏）", "暂停播放并退到后台") { onBossKey() }
-        ValueRow("使用条款", "") { showTerms = true }
-        // 检查更新（自动更新流程）：手动点下即查，查到
-        // 新版自动下载，下完弹「立即安装」；下载中再点
-        // 重新打开进度弹窗
-        ValueRow(
-            "检查更新",
-            when {
-                updateFlow.statusText.isNotEmpty() ->
-                    updateFlow.statusText
-                else -> settings.versionText
+        MineEntryCard(
+            kind = "backup", title = "备份",
+            subtitle = "导出与恢复备份数据",
+            expanded = expandedSection == "备份",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "备份") null else "备份"
             },
         ) {
-            updateFlow.startCheck(
-                manual = true, autoDownload = true,
-            )
+            ValueRow(
+                "导出备份",
+                "包含本地用户、追剧、观看记录、设置、站源开关和已安装模块，不含视频文件",
+            ) { onBackup() }
+            ValueRow(
+                "恢复备份",
+                "替换本机的用户、追剧、观看记录、设置和站源开关，已下载视频保留，完成后重启应用生效",
+            ) { onRestore() }
         }
-        SwitchRow(
-            "自动检查更新",
-            "启动时自动检查并下载新版本，下载完提示安装；" +
-                "关掉即不再自动更新",
-            autoUpdate,
+        MineEntryCard(
+            kind = "follow", title = "追剧",
+            subtitle = "新集更新提醒",
+            expanded = expandedSection == "追剧",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "追剧") null else "追剧"
+            },
         ) {
-            autoUpdate = it
-            UpdateChecker.setCheckEnabled(mineContext, it)
+            if (follows.isEmpty()) {
+                ValueRow("还没有追剧", "在详情页点「追剧」关注，有新集会在这里提醒") {}
+            } else {
+                follows.forEach { entry ->
+                    val hasUpdate = entry.latestEpisodes > entry.knownEpisodes
+                    ValueRow(
+                        entry.title.ifBlank { "未命名" },
+                        when {
+                            hasUpdate ->
+                                "有更新：${entry.knownEpisodes} → ${entry.latestEpisodes} 集"
+                            entry.latestEpisodes > 0 ->
+                                "共 ${entry.latestEpisodes} 集，暂无更新"
+                            else -> "等待检查更新"
+                        },
+                    ) { onOpenFollow(entry) }
+                    ValueRow("取消追剧「${entry.title}」", "") {
+                        onUnfollow(entry.dramaId)
+                    }
+                }
+            }
+            ValueRow("检查追剧更新", "立即检查全部追剧有没有新集") {
+                onCheckFollows()
+            }
+        }
+        MineEntryCard(
+            kind = "diagnostics", title = "诊断",
+            subtitle = "观看记录、老板键、检查更新",
+            expanded = expandedSection == "诊断",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "诊断") null else "诊断"
+            },
+        ) {
+            // 观看记录分组入口（9.1 对齐 iOS MineView）：恒显，
+            // 底栏历史页签关闭时这是唯一入口
+            ValueRow(
+                "观看记录",
+                if (settings.historyTab) "" else "底栏历史页签已关闭，从这里打开",
+            ) { onOpenHistory() }
+            ValueRow("诊断", "") { onDiagnostics() }
+            ValueRow("老板键（快速隐藏）", "暂停播放并退到后台") { onBossKey() }
+            ValueRow("使用条款", "") { showTerms = true }
+            // 检查更新（自动更新流程）：手动点下即查，查到
+            // 新版自动下载，下完弹「立即安装」；下载中再点
+            // 重新打开进度弹窗
+            ValueRow(
+                "检查更新",
+                when {
+                    updateFlow.statusText.isNotEmpty() ->
+                        updateFlow.statusText
+                    else -> settings.versionText
+                },
+            ) {
+                updateFlow.startCheck(
+                    manual = true, autoDownload = true,
+                )
+            }
+            SwitchRow(
+                "自动检查更新",
+                "启动时自动检查并下载新版本，下载完提示安装；" +
+                    "关掉即不再自动更新",
+                autoUpdate,
+            ) {
+                autoUpdate = it
+                UpdateChecker.setCheckEnabled(mineContext, it)
+            }
         }
         if (settings.versionText.isNotBlank()) {
             Box(Modifier.fillMaxWidth()

@@ -70,7 +70,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -261,7 +260,6 @@ fun PlayerScreen(
     var scrubValue by remember { mutableFloatStateOf(0f) }
     var errorText by remember { mutableStateOf("") }
     var aspectIndex by remember(videoFit) { mutableIntStateOf(VIDEO_FIT_KEYS.indexOf(videoFit).coerceAtLeast(0)) }
-    var retryTick by remember { mutableIntStateOf(0) }
     var locked by remember { mutableStateOf(false) }
     var sleepMinutes by remember { mutableIntStateOf(0) }
     var trackTick by remember { mutableIntStateOf(0) }
@@ -312,6 +310,11 @@ fun PlayerScreen(
     var loadStartPosMs by remember { mutableLongStateOf(0L) }
     var firstFrameSeen by remember { mutableStateOf(false) }
     var recovering by remember { mutableStateOf(false) }
+    // 恢复链是否正有一轮在跑（退避/重取址中）。reloadWith 派发后
+    // recovering 保持 true（UI 转圈+看门狗抑制），但 inFlight 必须
+    // 复位——否则重装源再报错会被 startRecovery 入口吞掉，恢复链
+    // 死锁、永远黑屏转圈（日记 09:35 换到 403 变体后无下文即此）
+    var recoveryInFlight by remember { mutableStateOf(false) }
     var recoveryText by remember { mutableStateOf("") }
     var failureText by remember { mutableStateOf("") }
     var attempts by remember { mutableIntStateOf(0) }
@@ -781,7 +784,7 @@ fun PlayerScreen(
         kernelSwitchUsed = false; kernelOverride = null
         shadow.adoptedChapter = -1; shadow.adoptedUrl = ""
         excludedUrls = emptySet(); deadHosts = emptySet(); hostFailCounts = emptyMap()
-        recovering = false; recoveryText = ""
+        recovering = false; recoveryText = ""; recoveryInFlight = false
     }
 
     fun switchChapter(target: Int, startMs: Long = 0L) {
@@ -841,7 +844,7 @@ fun PlayerScreen(
     }
 
     fun terminalFailure(reason: String, raw: String, is403: Boolean = false) {
-        recovering = false; recoveryText = ""
+        recovering = false; recoveryText = ""; recoveryInFlight = false
         releaseShadow() // 终局失败不再投机预开下一集
         val symptom = when (reason) {
             "position_stalled_20s" -> "画面长时间没有进度"
@@ -865,6 +868,8 @@ fun PlayerScreen(
     }
 
     fun reloadWith(chosen: UiVariant, keepPosMs: Long) {
+        // 本轮恢复已派发重装：放行下一次报错再进恢复链
+        recoveryInFlight = false
         overrideVariant = chosen; overrideChapter = chapterIndex
         pendingStartMs = keepPosMs
         firstFrameSeen = false
@@ -875,26 +880,32 @@ fun PlayerScreen(
         candidates: List<UiVariant>, currentUrl: String,
     ): UiVariant? {
         val currentHost = hostOf(currentUrl)
-        val usable = candidates.filter { it.url.isNotBlank() }
-        if (usable.isEmpty()) return null
-        val notExcluded = usable.filter { it.url !in excludedUrls }
-        val alive = notExcluded.filter { hostOf(it.url) !in deadHosts }
-        val pool = when {
-            alive.isNotEmpty() -> alive
-            notExcluded.isNotEmpty() -> notExcluded
-            else -> return null
+        // candidates 已是 VariantGate 探测排序（可达/明文优先）；
+        // 旧实现按 quality 重排、把门控结论全丢了，实测把播放切到
+        // 探针已判 403 的变体（日记 09:35）。这里尊重入列顺序，
+        // 且探针明确不可达（probeReachable=false）的绝不选。
+        val usable = candidates.filter {
+            it.url.isNotBlank() && it.url !in excludedUrls &&
+                hostOf(it.url) !in deadHosts &&
+                it.probeReachable != false
         }
-        // 优先异主机最高画质，否则同主机下一档（quality 降序、原序号升序）
-        val sorted = pool.withIndex()
-            .sortedWith(compareByDescending<IndexedValue<UiVariant>> { it.value.quality }
-                .thenBy { it.index })
-            .map { it.value }
-        return sorted.firstOrNull { hostOf(it.url) != currentHost }
-            ?: sorted.firstOrNull()
+        if (usable.isEmpty()) return null
+        return usable.firstOrNull { hostOf(it.url) != currentHost }
+            ?: usable.firstOrNull()
     }
 
     fun startRecovery(reason: String, raw: String, error: PlaybackException?) {
-        if (recovering || failureText.isNotBlank()) return
+        // 只拦「正有一轮在跑」的重复触发；上一轮已派发重装源后
+        // 再报错必须能重新进链（旧口径 recovering 一直 true，
+        // 第二次报错被吞、黑屏死锁）
+        if (recoveryInFlight || failureText.isNotBlank()) return
+        if (error != null) {
+            DiaryStore.add(
+                "播放报错：${error.errorCodeName} 主机 " +
+                    hostOf(variant?.url ?: "") +
+                    " ${sanitizeRaw(raw)}"
+            )
+        }
         val keepPos = player.currentPosition.coerceAtLeast(0)
         if (isLocalSource) {
             // 本地/文件源无重取址可用，直接落失败页（Flutter 口径）
@@ -969,6 +980,7 @@ fun PlayerScreen(
         if (chainStartedAt == 0L) chainStartedAt = System.currentTimeMillis()
         lastReason = reason
         recovering = true
+        recoveryInFlight = true
         scope.launch {
             var currentRaw = raw
             var current403 = is403
@@ -1027,7 +1039,8 @@ fun PlayerScreen(
                 val alternative = if (attempts > 3) {
                     request.variants.firstOrNull {
                         it.quality != currentQuality && it.url !in excludedUrls &&
-                            hostOf(it.url) !in deadHosts
+                            hostOf(it.url) !in deadHosts &&
+                            it.probeReachable != false
                     }
                 } else {
                     null
@@ -1293,8 +1306,10 @@ fun PlayerScreen(
                 lastAdvancePos = positionMs
                 lastAdvanceAt = now
             }
-            // 首帧看门狗 8s（缓冲仍在增长最多延长 3 次）
-            if (loadStartedAt > 0 && !firstFrameSeen && !recovering &&
+            // 首帧看门狗 8s（缓冲仍在增长最多延长 3 次）。恢复链
+            // 已派发重装（inFlight=false）但新源迟迟不出首帧也要
+            // 再进链，不能被 recovering 挡住黑屏干等
+            if (loadStartedAt > 0 && !firstFrameSeen && !recoveryInFlight &&
                 failureText.isBlank() &&
                 now - loadStartedAt > 8000L * (watchdogExtensions + 1)
             ) {

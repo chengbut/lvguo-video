@@ -1339,8 +1339,8 @@ fun LvguoApp(
                           verticalArrangement = Arrangement.Center,
                       ) {
                           com.lvguo.video.ui.LvIconView(
-                              t.icon, size = 24.dp,
-                              tint = if (selected) scheme.primary
+                              t.icon, size = 23.dp,
+                              tint = if (selected) scheme.onSurface
                                   else scheme.onSurfaceVariant,
                               modifier = Modifier.graphicsLayer {
                                   scaleX = iconScale
@@ -1348,9 +1348,9 @@ fun LvguoApp(
                               },
                           )
                           Text(
-                              t.label, fontSize = 10.sp,
+                              t.label, fontSize = 11.sp,
                               fontWeight = if (selected) {
-                                  FontWeight.Bold
+                                  FontWeight.SemiBold
                               } else {
                                   FontWeight.Normal
                               },

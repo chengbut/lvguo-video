@@ -422,8 +422,31 @@ data class MediaPlan(
                 }
                 val variant = variantFrom(dict, media)
                 if (!variant.isPlayable) continue
-                variants.add(variant)
+                addWithBackups(variants, dict, variant)
                 known.add(quality)
+            }
+        }
+
+        /**
+         * 变体 + 其 backupUrls 备用 CDN 地址一并入列（绿果每档
+         * main+backup 两条 CDN 指向同一文件）：此前 backupUrls 被
+         * 丢弃，主 CDN 挂了恢复链无异主机可换。备用条目同画质、
+         * 同请求头/密钥，只换 URL，排在主条目之后。
+         */
+        private fun addWithBackups(
+            variants: MutableList<MediaVariant>,
+            dict: JSONObject,
+            variant: MediaVariant,
+        ) {
+            variants.add(variant)
+            val backups = dict.optJSONArray("backupUrls") ?: return
+            for (i in 0 until minOf(backups.length(), 4)) {
+                val url = ModuleJson.str(backups.opt(i)).trim()
+                if (url.isNotEmpty() && url != variant.url &&
+                    variants.none { it.url == url }
+                ) {
+                    variants.add(variant.copy(url = url))
+                }
             }
         }
 
@@ -432,7 +455,7 @@ data class MediaPlan(
             val variants = ArrayList<MediaVariant>()
             for (i in 0 until minOf(rawVariants.length(), 64)) {
                 val entry = rawVariants.optJSONObject(i) ?: continue
-                variants.add(variantFrom(entry, media))
+                addWithBackups(variants, entry, variantFrom(entry, media))
             }
             mergeOfficialTiers(variants, media)
             // 选画质最高且可播的变体（先带 URL，其次带播放列表文本）；都不可用回落外层

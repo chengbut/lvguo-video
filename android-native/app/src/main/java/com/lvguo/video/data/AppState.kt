@@ -476,12 +476,6 @@ class AppState(context: Context) {
                 desc = m.manifest?.description?.ifEmpty { m.loadError } ?: m.loadError,
                 enabled = m.enabled,
                 isCurrent = m.id == moduleStore.currentSourceId,
-                homeModeText =
-                    if (settingsStore.moduleHomeMode(m.id) == "grid") {
-                        "网格"
-                    } else {
-                        "推荐流"
-                    },
                 hasLogin = m.manifest?.hasLoginEntry == true ||
                     m.manifest?.hasHistorySyncEntry == true ||
                     m.manifest?.capabilities?.any {
@@ -1643,11 +1637,6 @@ class AppState(context: Context) {
                 chapterIndex = entry.episodeIndex,
                 positionMs = (entry.position * 1000).toLong(),
                 durationMs = (entry.duration * 1000).toLong(),
-                updatedAtText = if (entry.updatedAt > 0) {
-                    format.format(Date(entry.updatedAt))
-                } else {
-                    ""
-                },
                 updatedAt = entry.updatedAt,
                 favorite = entry.favorite,
                 source = entry.source,
@@ -3350,8 +3339,6 @@ class AppState(context: Context) {
         force = force,
     )
 
-    fun cancelScrapes() = libraryStore.cancelAllScrapes()
-
     fun removeLibraryShow(show: ScrapedShow) =
         libraryStore.removeShow(show.id)
 
@@ -3484,38 +3471,6 @@ class AppState(context: Context) {
     }
 
     /** 递归列全部视频（限深 4、限 1000 条、限 200 次列目录）。 */
-    private fun listAllVideos(
-        source: FileSource,
-        folderRef: String?,
-    ): List<FileEntry> {
-        if (source.type == FileSourceType.HTTP) {
-            val name = source.url.substringBefore('?')
-                .substringAfterLast('/').ifEmpty { source.name }
-            return listOf(
-                FileEntry(
-                    name = name, href = source.url, isDirectory = false,
-                )
-            )
-        }
-        val client = fileClient(source)
-        val out = ArrayList<FileEntry>()
-        var listCalls = 0
-        fun walk(path: String?, depth: Int) {
-            if (depth > 4 || out.size >= 1000 || listCalls >= 200) return
-            listCalls++
-            val entries = client.list(path)
-            for (entry in entries) {
-                if (entry.isDirectory) {
-                    walk(entry.href, depth + 1)
-                } else if (entry.isVideo) {
-                    out.add(entry)
-                }
-                if (out.size >= 1000) return
-            }
-        }
-        walk(folderRef, 0)
-        return out
-    }
 
     /**
      * 文件播放请求组装（对齐 iOS FileBrowserView.makeSession）：

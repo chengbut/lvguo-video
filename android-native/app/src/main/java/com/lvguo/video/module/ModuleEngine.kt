@@ -117,7 +117,6 @@ class ModuleEngine(
     private var createdInstances = 0
     @Volatile private var poolClosed = false
 
-    val recentLogs: List<String> get() = bridge.logsSnapshot()
 
     // MARK: - 模块导出函数（对齐 iOS ModuleProvider）
 
@@ -930,7 +929,6 @@ class HostBridge(
     private var ticketCounter = 0
     private val issuedTickets = HashSet<Int>()
 
-    fun logsSnapshot(): List<String> = synchronized(logs) { logs.toList() }
 
     fun log(message: Any?) {
         val text = message.toString().take(2000)

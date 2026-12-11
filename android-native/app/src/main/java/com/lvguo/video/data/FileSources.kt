@@ -431,10 +431,6 @@ class FileSourceStore(context: Context) {
 
     fun sourceById(id: String): FileSource? = sources.firstOrNull { it.id == id }
 
-    /** 当前文件源：选中值失效时回落第一个（同 iOS）。 */
-    val currentSource: FileSource?
-        get() = sources.firstOrNull { it.id == currentSourceId }
-            ?: sources.firstOrNull()
 
     @Synchronized
     fun setCurrentSource(id: String) {

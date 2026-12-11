@@ -295,9 +295,6 @@ class UpdateFlowController(
         }
     }
 
-    fun showDialog() {
-        if (state !is UpdateFlowState.Idle) dialogVisible = true
-    }
 
     private fun cancelDownload() {
         downloadCancelled = true

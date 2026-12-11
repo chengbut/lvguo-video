@@ -27,7 +27,6 @@ data class FollowEntry(
     val finished: Boolean = false,
 ) {
     val hasUpdate: Boolean get() = latestEpisodes > knownEpisodes
-    val newEpisodeCount: Int get() = (latestEpisodes - knownEpisodes).coerceAtLeast(0)
 
     fun toJSON(): JSONObject = JSONObject()
         .put("dramaId", dramaId)

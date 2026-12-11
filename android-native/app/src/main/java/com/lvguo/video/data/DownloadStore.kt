@@ -354,11 +354,6 @@ class DownloadStore(context: Context) {
 
     fun items(): List<UiDownloadItem> = synchronized(lock) { records.map { it.toUi() } }
 
-    fun hasActive(): Boolean = synchronized(lock) {
-        records.any {
-            it.state == DownloadState.DOWNLOADING || it.state == DownloadState.QUEUED
-        }
-    }
 
     /** 入队（同剧同集已有未完成/已完成记录时不重复建）。返回提示文案。 */
     fun enqueue(record: DownloadRecord): String {
