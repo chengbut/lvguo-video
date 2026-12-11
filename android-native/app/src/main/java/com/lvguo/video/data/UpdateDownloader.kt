@@ -5,10 +5,20 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import kotlin.random.Random
 
 /**
  * 自动更新的下载与安装（用户定：自动下载，下载完一键
@@ -19,14 +29,30 @@ import java.security.MessageDigest
  * 一，这里关掉自动跟随、手动跟随并逐跳校验主机：
  * 起点必须是本仓库 releases/download（UpdateChecker
  * 已校验），跳转只许 https 的 github.com /
- * *.githubusercontent.com。
+ * *.githubusercontent.com / 当前镜像主机。
+ *
+ * 线路：直连 + 公共镜像（清单与 UpdateChecker 共用
+ * [UpdateChecker.MIRROR_PREFIXES]，防两处漂移）。下载前
+ * 并行轻探每条线路（Range: bytes=0-0，只取响应头），
+ * 有效线路按延迟排序、上次成功的线路优先；探活失败的
+ * 线路排在后面串行兜底（探活被拦不等于整包下不了）。
+ * 每条线路瞬时失败重试 2 次（退避 + 抖动，尊重
+ * Retry-After 且封顶）；卡顿（窗口吞吐过低）立即换
+ * 线路、.part 带走续传。
+ *
+ * 完整性 fail-closed：资产必须同时带 size 与 sha256
+ * digest，缺一拒绝下载（回退浏览器）；落盘后大小、
+ * 哈希、APK 包名与 versionName（对 tag）全过才改名
+ * 成正式 .apk，安装前再验一遍。断点续传的 .part 由
+ * 旁路元数据（.part.meta）绑定资产 url/size/sha256
+ * 与 ETag/Last-Modified，续传带 If-Range；206 严格
+ * 校验 Content-Range，416 先验完整 .part，流式写入
+ * 封顶资产大小，短读判失败续传重试。取消/失败保留
+ * .part，下次断点续传。
  *
  * 落盘在应用专属目录 updates/（external-files 或
  * filesDir，file_paths.xml 两档都已覆盖，FileProvider
- * 可分享）。先下 .part，大小与资产 size 相等、且资产
- * 带 sha256 digest 时哈希相等，才改名成正式 .apk；
- * 失败删 .part 不留半成品。同版本已下好且校验通过的
- * 文件直接复用，不重复下载。
+ * 可分享）。同版本已下好且校验通过的文件直接复用。
  *
  * 安装只能走系统安装器一键确认（非系统应用无法静默
  * 安装），需 REQUEST_INSTALL_PACKAGES + 用户在系统
@@ -41,21 +67,69 @@ object UpdateDownloader {
     }
 
     private const val MAX_REDIRECTS = 5
+    private const val BUFFER_BYTES = 256 * 1024
+    private const val MAX_RETRIES_PER_ROUTE = 2
+    private const val RETRY_AFTER_CAP_MS = 30_000L
+    private const val PROBE_TIMEOUT_MS = 6_000L
+    // 卡顿窗口：10 秒内新到字节不足此数即换线路
+    private const val STALL_WINDOW_MS = 10_000L
+    private const val STALL_MIN_BYTES = 192L * 1024
+    private const val PROGRESS_THROTTLE_MS = 250L
+    private const val PREFS = "app_update"
+    private const val KEY_LAST_ROUTE = "lastUpdateRoute"
 
-    /**
-     * GitHub 直连在部分网络下会超时（用户实测
-     * github.com:443 连接 15s 超时），下载按序自动换
-     * 线路：直连 → 公共 GitHub 镜像。镜像只作传输，
-     * 落盘后仍按资产 size + sha256 校验，镜像篡改/
-     * 截断会被校验拦下。镜像 2026-12-11 实测可用：
-     * gh-proxy.com、gh.noki.icu、ghproxy.vip、
-     * ghproxy.net。
-     */
-    private val MIRROR_PREFIXES = listOf(
-        "https://gh-proxy.com/",
-        "https://gh.noki.icu/",
-        "https://ghproxy.vip/",
-        "https://ghproxy.net/",
+    /** 一条下载线路：prefix 为空是直连，否则是镜像前缀。 */
+    private data class Route(val prefix: String, val label: String)
+
+    private fun allRoutes(): List<Route> =
+        listOf(Route("", "直连 GitHub")) +
+            UpdateChecker.MIRROR_PREFIXES.map { prefix ->
+                Route(
+                    prefix,
+                    "镜像 " + prefix.removePrefix("https://")
+                        .removeSuffix("/"),
+                )
+            }
+
+    /** 失败分类：给用户看的人话摘要按类归纳，不堆原始异常。 */
+    private enum class ErrorKind(val human: String) {
+        RATE_LIMITED("被限流"),
+        TIMEOUT("连接超时"),
+        CONNECT("连不上下载服务器"),
+        NETWORK("网络中断"),
+        STALL("下载速度过慢"),
+        SERVER("服务器出错"),
+        NOT_FOUND("安装包不存在"),
+        REJECTED("下载地址被拒绝"),
+        WRONG_FILE("服务器返回的文件不对"),
+        INCOMPLETE("下载不完整"),
+        VERIFY("安装包校验不通过"),
+        UNKNOWN("网络错误"),
+    }
+
+    private class DownloadException(
+        val kind: ErrorKind,
+        message: String,
+        /** 同线路可重试（退避后）。 */
+        val retryable: Boolean = false,
+        /** 优先换线路；已是最后一条且 retryable 时才同线路重试。 */
+        val preferSwitch: Boolean = false,
+        val retryAfterMs: Long? = null,
+    ) : Exception(message)
+
+    private data class RouteError(
+        val label: String,
+        val kind: ErrorKind,
+        val detail: String,
+    )
+
+    /** .part 旁路元数据：把半成品绑定到具体资产与实体版本。 */
+    private data class PartMeta(
+        val url: String,
+        val size: Long,
+        val sha256: String,
+        val etag: String? = null,
+        val lastModified: String? = null,
     )
 
     // 进程内单飞锁：启动流程与「我的」/诊断各有一份控制器，
@@ -89,10 +163,63 @@ object UpdateDownloader {
         return File(updatesDir(context), name)
     }
 
+    private fun partFile(target: File): File =
+        File(target.parentFile, target.name + ".part")
+
+    private fun metaFile(part: File): File =
+        File(part.parentFile, part.name + ".meta")
+
+    private fun deletePart(part: File) {
+        runCatching { part.delete() }
+        runCatching { metaFile(part).delete() }
+    }
+
+    private fun readMeta(part: File): PartMeta? {
+        val file = metaFile(part)
+        if (!file.isFile) return null
+        return runCatching {
+            val json = JSONObject(file.readText())
+            PartMeta(
+                url = json.optString("url"),
+                size = json.optLong("size", -1L),
+                sha256 = json.optString("sha256"),
+                etag = json.optString("etag").ifBlank { null },
+                lastModified = json.optString("lastModified")
+                    .ifBlank { null },
+            )
+        }.getOrNull()
+    }
+
+    private fun writeMeta(part: File, meta: PartMeta) {
+        runCatching {
+            val json = JSONObject()
+                .put("url", meta.url)
+                .put("size", meta.size)
+                .put("sha256", meta.sha256)
+                .put("etag", meta.etag ?: "")
+                .put("lastModified", meta.lastModified ?: "")
+            val tmp = File(part.parentFile, part.name + ".meta.tmp")
+            tmp.writeText(json.toString())
+            if (!tmp.renameTo(metaFile(part))) {
+                tmp.copyTo(metaFile(part), overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
+
+    /** 元数据与当前资产是否同源（url/size/sha 三绑定）。 */
+    private fun metaMatches(
+        meta: PartMeta?,
+        asset: UpdateChecker.Asset,
+    ): Boolean = meta != null &&
+        meta.url == asset.downloadUrl &&
+        meta.size == asset.size &&
+        meta.sha256 == asset.sha256
+
     /**
      * 已下载且校验通过的同版本安装包（调用方放 IO 线程，
-     * 带 digest 时要读文件算哈希）；没有或校验不过返回
-     * null（坏文件顺手删掉，避免下次误用）。
+     * 要读文件算哈希）；没有或校验不过返回 null（坏文件
+     * 顺手删掉，避免下次误用）。
      */
     fun downloadedFile(
         context: Context,
@@ -101,28 +228,79 @@ object UpdateDownloader {
         val asset = update.asset ?: return null
         val file = targetFile(context, asset)
         if (!file.isFile) return null
-        if (verify(file, asset)) return file
+        if (verify(context, update, file)) return file
         runCatching { file.delete() }
         return null
     }
 
-    /** 大小（资产有 size 时）+ sha256（资产有 digest 时）双校验。 */
+    /** 可续传的已下字节（界面初始进度用）；绑定不符为 0。 */
+    fun partialBytes(
+        context: Context,
+        update: UpdateChecker.Update,
+    ): Long {
+        val asset = update.asset ?: return 0L
+        val part = partFile(targetFile(context, asset))
+        if (!part.isFile || !metaMatches(readMeta(part), asset)) {
+            return 0L
+        }
+        return part.length().coerceIn(0L, asset.size)
+    }
+
+    /**
+     * fail-closed 全校验：资产 size 与 sha256 必须齐备且
+     * 文件大小/哈希相等，APK 包名须为本应用、versionName
+     * 须与 tag 版本一致（+build 后缀两边都有时也要相等）。
+     */
     private fun verify(
+        context: Context,
+        update: UpdateChecker.Update,
         file: File,
-        asset: UpdateChecker.Asset,
     ): Boolean {
-        if (asset.size > 0 && file.length() != asset.size) {
+        val asset = update.asset ?: return false
+        if (asset.size <= 0 || asset.sha256 == null) return false
+        if (!file.isFile || file.length() != asset.size) {
             return false
         }
-        val expected = asset.sha256 ?: return file.length() > 0
-        return runCatching { sha256Hex(file) == expected }
-            .getOrDefault(false)
+        val hashOk = runCatching {
+            sha256Hex(file) == asset.sha256
+        }.getOrDefault(false)
+        if (!hashOk) return false
+        return apkMatchesTag(context, update.version, file)
+    }
+
+    private fun apkMatchesTag(
+        context: Context,
+        version: String,
+        file: File,
+    ): Boolean {
+        val appContext = context.applicationContext
+        val info = runCatching {
+            @Suppress("DEPRECATION")
+            appContext.packageManager
+                .getPackageArchiveInfo(file.absolutePath, 0)
+        }.getOrNull() ?: return false
+        if (info.packageName != appContext.packageName) {
+            return false
+        }
+        val apkVersion = info.versionName ?: return false
+        val expected = UpdateChecker.parseVersion(version)
+            ?: return false
+        val actual = UpdateChecker.parseVersion(apkVersion)
+            ?: return false
+        if (expected.take(3) != actual.take(3)) return false
+        // +build 后缀：两边都带时必须相等，只一边带可接受
+        if (expected[3] > 0 && actual[3] > 0 &&
+            expected[3] != actual[3]
+        ) {
+            return false
+        }
+        return true
     }
 
     private fun sha256Hex(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().buffered().use { input ->
-            val buffer = ByteArray(64 * 1024)
+        file.inputStream().buffered(BUFFER_BYTES).use { input ->
+            val buffer = ByteArray(BUFFER_BYTES)
             while (true) {
                 val read = input.read(buffer)
                 if (read < 0) break
@@ -135,9 +313,9 @@ object UpdateDownloader {
 
     /**
      * 同步下载（调用方放 IO 线程）。onProgress(已下字节,
-     * 总字节；总字节未知为资产 size 或 -1) 在下载线程回调，
-     * 按百分比变化节流。isCancelled 每块检查，取消即删
-     * .part 返回 Cancelled。
+     * 总字节) 在下载线程回调：续传起点先回调一次，之后
+     * 按 250ms/百分比变化节流。isCancelled 每块检查，
+     * 取消保留 .part 供下次续传。
      */
     fun download(
         context: Context,
@@ -158,6 +336,13 @@ object UpdateDownloader {
                 "安装包地址不属于本项目，已拒绝下载",
             )
         }
+        if (asset.size <= 0 || asset.sha256 == null) {
+            // fail-closed：没有完整校验数据不自动下载
+            return DownloadResult.Failed(
+                "发布信息缺少安装包大小或校验值，" +
+                    "已拒绝自动下载。可点「浏览器下载」手动下载安装。",
+            )
+        }
         downloadedFile(context, update)?.let { existing ->
             onProgress(existing.length(), existing.length())
             return DownloadResult.Success(existing)
@@ -172,7 +357,7 @@ object UpdateDownloader {
         }
         try {
             return downloadLocked(
-                context, asset, isCancelled, onProgress,
+                context, update, asset, isCancelled, onProgress,
             )
         } finally {
             synchronized(downloadLock) { activeDownloadUrl = null }
@@ -181,61 +366,117 @@ object UpdateDownloader {
 
     private fun downloadLocked(
         context: Context,
+        update: UpdateChecker.Update,
         asset: UpdateChecker.Asset,
         isCancelled: () -> Boolean,
         onProgress: (Long, Long) -> Unit,
     ): DownloadResult {
         val target = targetFile(context, asset)
-        val part = File(target.parentFile, target.name + ".part")
-        // 线路顺序：直连优先（快且可信），失败自动换镜像；
-        // .part 跨线路保留做断点续传（Range），不从头下。
-        val sources = listOf("" to "直连 GitHub") +
-            MIRROR_PREFIXES.map { prefix ->
-                prefix to "镜像 " +
-                    prefix.removePrefix("https://")
-                        .removeSuffix("/")
+        val part = partFile(target)
+        // .part 绑定校验：元数据与资产不符（换版本/换资产/
+        // 旧版残留）一律删掉重下，不拿来路不明的半成品续
+        if (part.isFile &&
+            (!metaMatches(readMeta(part), asset) ||
+                part.length() > asset.size)
+        ) {
+            deletePart(part)
+        }
+        if (!part.isFile) {
+            runCatching { metaFile(part).delete() }
+        }
+        // 上次已下满但没来得及改名：先验，过了直接用
+        if (part.isFile && part.length() == asset.size) {
+            if (verify(context, update, part)) {
+                onProgress(asset.size, asset.size)
+                return finishPart(target, part)
             }
-        val errors = mutableListOf<String>()
-        for ((prefix, label) in sources) {
-            if (isCancelled()) {
-                return DownloadResult.Cancelled
-            }
-            try {
-                downloadTo(
-                    asset, prefix, part, isCancelled, onProgress,
-                ) ?: return DownloadResult.Cancelled
-                if (!verify(part, asset)) {
-                    // 校验不过说明这条线路给的数据坏了，
-                    // 删掉换下一条线路重下
-                    runCatching { part.delete() }
-                    errors += "$label：校验不通过"
-                    continue
+            deletePart(part)
+        }
+        onProgress(
+            if (part.isFile) part.length() else 0L, asset.size,
+        )
+
+        val routes = orderRoutes(context, asset, isCancelled)
+        if (isCancelled()) return DownloadResult.Cancelled
+        val errors = mutableListOf<RouteError>()
+        for ((routeIndex, route) in routes.withIndex()) {
+            val hasMoreRoutes = routeIndex < routes.lastIndex
+            var attempt = 0
+            while (true) {
+                if (isCancelled()) {
+                    return DownloadResult.Cancelled
                 }
-                runCatching { target.delete() }
-                if (!part.renameTo(target)) {
-                    part.copyTo(target, overwrite = true)
-                    runCatching { part.delete() }
+                try {
+                    val done = downloadTo(
+                        context, update, asset, route, part,
+                        isCancelled, onProgress,
+                    )
+                    if (!done) return DownloadResult.Cancelled
+                    rememberRoute(context, route)
+                    onProgress(asset.size, asset.size)
+                    return finishPart(target, part)
+                } catch (e: DownloadException) {
+                    if (e.preferSwitch && hasMoreRoutes) {
+                        errors += RouteError(
+                            route.label, e.kind,
+                            e.message ?: e.kind.human,
+                        )
+                        break
+                    }
+                    if (!e.retryable ||
+                        attempt >= MAX_RETRIES_PER_ROUTE
+                    ) {
+                        errors += RouteError(
+                            route.label, e.kind,
+                            e.message ?: e.kind.human,
+                        )
+                        break
+                    }
+                    attempt++
+                    val waited = sleepCancellable(
+                        backoffMs(attempt, e.retryAfterMs),
+                        isCancelled,
+                    )
+                    if (!waited) {
+                        return DownloadResult.Cancelled
+                    }
+                } catch (e: Exception) {
+                    errors += RouteError(
+                        route.label, ErrorKind.UNKNOWN,
+                        e.message ?: "网络错误",
+                    )
+                    break
                 }
-                pruneOldApks(target)
-                return DownloadResult.Success(target)
-            } catch (e: Exception) {
-                errors += "$label：${e.message ?: "网络错误"}"
             }
         }
+        if (isCancelled()) return DownloadResult.Cancelled
         return DownloadResult.Failed(
-            "下载更新失败（已自动尝试直连与镜像线路）：" +
-                errors.joinToString("；") +
-                "。可点「浏览器下载」手动下载安装。",
+            failureMessage(errors, part, asset),
         )
     }
 
-    /** 成功后清掉 updates/ 里其它旧版本 .apk 与 .part，省空间。 */
+    /** .part 改名成正式 .apk 并清旧包；改名失败走拷贝。 */
+    private fun finishPart(target: File, part: File): DownloadResult {
+        runCatching { target.delete() }
+        if (!part.renameTo(target)) {
+            part.copyTo(target, overwrite = true)
+            runCatching { part.delete() }
+        }
+        runCatching { metaFile(part).delete() }
+        pruneOldApks(target)
+        return DownloadResult.Success(target)
+    }
+
+    /** 成功后清掉 updates/ 里其它旧版本 .apk/.part/.meta，省空间。 */
     private fun pruneOldApks(keep: File) {
         runCatching {
             keep.parentFile?.listFiles()?.forEach { file ->
+                val name = file.name.lowercase()
                 if (file.absolutePath != keep.absolutePath &&
-                    (file.name.lowercase().endsWith(".apk") ||
-                        file.name.lowercase().endsWith(".part"))
+                    (name.endsWith(".apk") ||
+                        name.endsWith(".part") ||
+                        name.endsWith(".meta") ||
+                        name.endsWith(".meta.tmp"))
                 ) {
                     file.delete()
                 }
@@ -243,127 +484,646 @@ object UpdateDownloader {
         }
     }
 
-    /**
-     * 手动跟随重定向下载到 part 文件。正常下完返回 part，
-     * 取消返回 null，HTTP/网络错误抛异常由上层转 Failed。
-     */
-    private fun downloadTo(
-        asset: UpdateChecker.Asset,
-        mirrorPrefix: String,
-        part: File,
-        isCancelled: () -> Boolean,
-        onProgress: (Long, Long) -> Unit,
-    ): File? {
-        var url = mirrorPrefix + asset.downloadUrl
-        var redirects = 0
-        // 断点续传起点：已有 .part 且未超资产大小才续
-        var resumeFrom = if (part.isFile) part.length() else 0L
-        if (asset.size > 0 && resumeFrom >= asset.size) {
-            runCatching { part.delete() }
-            resumeFrom = 0L
-        }
-        while (true) {
-            val conn = ProxySettings.openHttp(url)
-            // 直连线路短超时快速失败换镜像；镜像给足时间
-            conn.connectTimeout =
-                if (mirrorPrefix.isEmpty()) 8_000 else 20_000
-            conn.readTimeout = 60_000
-            conn.instanceFollowRedirects = false
-            conn.setRequestProperty(
-                "User-Agent", "LvguoVideo Android",
-            )
-            if (resumeFrom > 0) {
-                conn.setRequestProperty(
-                    "Range", "bytes=$resumeFrom-",
-                )
-            }
-            try {
-                val code = conn.responseCode
-                if (code in intArrayOf(301, 302, 303, 307, 308)) {
-                    val location = conn.getHeaderField("Location")
-                        ?: throw Exception("下载跳转缺少地址")
-                    if (++redirects > MAX_REDIRECTS) {
-                        throw Exception("下载跳转次数过多")
-                    }
-                    url = resolveRedirect(url, location)
-                    continue
-                }
-                if (code == 403 || code == 429) {
-                    throw Exception(
-                        "GitHub 限流（HTTP $code），稍后再试",
-                    )
-                }
-                if (code != HttpURLConnection.HTTP_OK &&
-                    code != HttpURLConnection.HTTP_PARTIAL
-                ) {
-                    throw Exception("HTTP $code")
-                }
-                // 服务器没理 Range（回 200）就从头覆盖写；
-                // 回 206 才在 .part 后面续写
-                val append = code ==
-                    HttpURLConnection.HTTP_PARTIAL &&
-                    resumeFrom > 0
-                val total = when {
-                    asset.size > 0 -> asset.size
-                    conn.contentLengthLong > 0 ->
-                        conn.contentLengthLong +
-                            if (append) resumeFrom else 0L
-                    else -> -1L
-                }
-                var downloaded = if (append) resumeFrom else 0L
-                var lastPercent = -1
-                conn.inputStream.use { input ->
-                    java.io.FileOutputStream(part, append)
-                        .buffered().use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            if (isCancelled()) return null
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            if (total > 0) {
-                                val percent =
-                                    (downloaded * 100 / total)
-                                        .toInt()
-                                if (percent != lastPercent) {
-                                    lastPercent = percent
-                                    onProgress(downloaded, total)
-                                }
-                            } else {
-                                onProgress(downloaded, total)
-                            }
-                        }
-                    }
-                }
-                onProgress(downloaded, total)
-                return part
-            } finally {
-                conn.disconnect()
-            }
+    // ---- 线路选择：探活排序 + 上次成功优先 ----
+
+    private fun lastRoutePrefix(context: Context): String? =
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_LAST_ROUTE, null)
+        }.getOrNull()
+
+    private fun rememberRoute(context: Context, route: Route) {
+        runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putString(KEY_LAST_ROUTE, route.prefix)
+                .apply()
         }
     }
 
-    /** 跳转目标只许 https 的 github.com / *.githubusercontent.com。 */
+    /**
+     * 并行 Range 0-0 轻探所有线路：206 且 Content-Range
+     * 总长等于资产大小（或 200 且 Content-Length 相等）
+     * 算有效，按延迟排序；上次成功的有效线路排第一；
+     * 探活失败的按原序（上次成功优先）排后面串行兜底。
+     */
+    private fun orderRoutes(
+        context: Context,
+        asset: UpdateChecker.Asset,
+        isCancelled: () -> Boolean,
+    ): List<Route> {
+        val routes = allRoutes()
+        val lastPrefix = lastRoutePrefix(context)
+        val fallbackOrder = routes.sortedByDescending {
+            it.prefix == lastPrefix
+        }
+        if (isCancelled()) return fallbackOrder
+        val executor = Executors.newFixedThreadPool(routes.size)
+        try {
+            val futures = routes.map { route ->
+                route to executor.submit(
+                    Callable { probeRoute(asset, route) },
+                )
+            }
+            // 等全部探完或超时；已有有效线路后只再等
+            // 800ms 宽限，不被一条挂死的线路拖住下载
+            var deadline = System.currentTimeMillis() +
+                PROBE_TIMEOUT_MS
+            val latencies = mutableMapOf<Route, Long>()
+            val pending = futures.toMutableList()
+            while (pending.isNotEmpty() &&
+                System.currentTimeMillis() < deadline &&
+                !isCancelled()
+            ) {
+                val iterator = pending.iterator()
+                while (iterator.hasNext()) {
+                    val (route, future) = iterator.next()
+                    if (!future.isDone) continue
+                    iterator.remove()
+                    val latency = runCatching { future.get() }
+                        .getOrNull()
+                    if (latency != null) {
+                        if (latencies.isEmpty()) {
+                            deadline = minOf(
+                                deadline,
+                                System.currentTimeMillis() + 800,
+                            )
+                        }
+                        latencies[route] = latency
+                    }
+                }
+                if (pending.isNotEmpty()) {
+                    Thread.sleep(50)
+                }
+            }
+            futures.forEach { it.second.cancel(true) }
+            if (latencies.isEmpty()) return fallbackOrder
+            val valid = latencies.entries
+                .sortedBy { it.value }
+                .map { it.key }
+                .toMutableList()
+            // 上次成功的线路只要还通就排第一（卡顿检测兜底换线）
+            val lastRoute = valid.firstOrNull {
+                it.prefix == lastPrefix
+            }
+            if (lastRoute != null) {
+                valid.remove(lastRoute)
+                valid.add(0, lastRoute)
+            }
+            val invalid = fallbackOrder.filter { it !in latencies }
+            return valid + invalid
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    /** 探活一条线路，返回延迟毫秒；无效/失败返回 null。 */
+    private fun probeRoute(
+        asset: UpdateChecker.Asset,
+        route: Route,
+    ): Long? {
+        val started = System.currentTimeMillis()
+        var conn: HttpURLConnection? = null
+        return try {
+            val (opened, code) = openFollowingRedirects(
+                route.prefix + asset.downloadUrl,
+                route,
+                rangeFrom = 0L,
+                rangeEnd = 0L,
+                ifRange = null,
+                connectTimeoutMs = 5_000,
+                readTimeoutMs = 5_000,
+            )
+            conn = opened
+            val valid = when (code) {
+                HttpURLConnection.HTTP_PARTIAL -> {
+                    val range = parseContentRange(
+                        opened.getHeaderField("Content-Range"),
+                    )
+                    range != null && range.first == 0L &&
+                        range.second == 0L &&
+                        range.third == asset.size
+                }
+                HttpURLConnection.HTTP_OK ->
+                    opened.contentLengthLong == asset.size
+                else -> false
+            }
+            if (!valid) {
+                null
+            } else {
+                // 不支持 Range 的线路续传要重下，排序吃点亏
+                val penalty = if (code ==
+                    HttpURLConnection.HTTP_PARTIAL
+                ) {
+                    0L
+                } else {
+                    2_000L
+                }
+                System.currentTimeMillis() - started + penalty
+            }
+        } catch (e: Exception) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    // ---- 单线路下载 ----
+
+    /**
+     * 一条线路下到 part 并全校验。下满且校验过返回 true，
+     * 取消返回 false，失败抛 [DownloadException]（含分类、
+     * 是否同线路重试/优先换线、Retry-After）。
+     */
+    private fun downloadTo(
+        context: Context,
+        update: UpdateChecker.Update,
+        asset: UpdateChecker.Asset,
+        route: Route,
+        part: File,
+        isCancelled: () -> Boolean,
+        onProgress: (Long, Long) -> Unit,
+    ): Boolean {
+        var resumeFrom = if (part.isFile) part.length() else 0L
+        if (resumeFrom > asset.size ||
+            (resumeFrom > 0 &&
+                !metaMatches(readMeta(part), asset))
+        ) {
+            deletePart(part)
+            resumeFrom = 0L
+        }
+        // 续传起点先回调，界面立刻显示已有进度
+        onProgress(resumeFrom, asset.size)
+        val meta = readMeta(part)
+        val ifRange = meta?.etag
+            ?.takeIf { it.startsWith("\"") }
+            ?: meta?.lastModified
+        var conn: HttpURLConnection? = null
+        try {
+            val (opened, code) = openFollowingRedirects(
+                route.prefix + asset.downloadUrl,
+                route,
+                rangeFrom = resumeFrom.takeIf { it > 0 },
+                rangeEnd = null,
+                ifRange = ifRange.takeIf { resumeFrom > 0 },
+                connectTimeoutMs =
+                    if (route.prefix.isEmpty()) 8_000 else 15_000,
+                readTimeoutMs = 30_000,
+            )
+            conn = opened
+            when {
+                code == 416 -> {
+                    // 范围不可满足：先验完整 .part，过了直接用
+                    if (resumeFrom == asset.size &&
+                        verify(context, update, part)
+                    ) {
+                        return true
+                    }
+                    deletePart(part)
+                    throw DownloadException(
+                        ErrorKind.INCOMPLETE,
+                        "服务器拒绝续传（HTTP 416），重新下载",
+                        retryable = true,
+                    )
+                }
+                code == 403 || code == 429 -> {
+                    val retryAfter = retryAfterMs(opened)
+                    throw DownloadException(
+                        ErrorKind.RATE_LIMITED,
+                        "限流（HTTP $code）",
+                        // 等待超过封顶就不耗在这条线路上
+                        retryable = retryAfter == null ||
+                            retryAfter <= RETRY_AFTER_CAP_MS,
+                        preferSwitch = true,
+                        retryAfterMs = retryAfter,
+                    )
+                }
+                code == 404 || code == 410 -> throw DownloadException(
+                    ErrorKind.NOT_FOUND,
+                    "HTTP $code",
+                    preferSwitch = true,
+                )
+                code in 500..599 -> throw DownloadException(
+                    ErrorKind.SERVER,
+                    "HTTP $code",
+                    retryable = true,
+                    retryAfterMs = retryAfterMs(opened),
+                )
+                code != HttpURLConnection.HTTP_OK &&
+                    code != HttpURLConnection.HTTP_PARTIAL ->
+                    throw DownloadException(
+                        ErrorKind.SERVER,
+                        "HTTP $code",
+                        retryable = code == 408,
+                        preferSwitch = code != 408,
+                    )
+            }
+            val append: Boolean
+            if (code == HttpURLConnection.HTTP_PARTIAL) {
+                // 206 严格校验：起点须等于续传点、总长须等于
+                // 资产大小、Content-Length 须等于区间长度
+                val range = parseContentRange(
+                    opened.getHeaderField("Content-Range"),
+                )
+                val length = opened.contentLengthLong
+                if (range == null ||
+                    range.first != resumeFrom ||
+                    range.second < range.first ||
+                    range.second >= asset.size ||
+                    range.third != asset.size ||
+                    (length > 0 &&
+                        length != range.second - range.first + 1)
+                ) {
+                    deletePart(part)
+                    throw DownloadException(
+                        ErrorKind.WRONG_FILE,
+                        "续传区间与资产不符，重新下载",
+                        retryable = true,
+                    )
+                }
+                append = resumeFrom > 0
+            } else {
+                // 200：服务器忽略 Range 或 If-Range 实体已变，
+                // 从头覆盖；长度对不上多半是镜像错误页
+                val length = opened.contentLengthLong
+                val type = opened.contentType?.lowercase() ?: ""
+                if ((length > 0 && length != asset.size) ||
+                    type.startsWith("text/html")
+                ) {
+                    throw DownloadException(
+                        ErrorKind.WRONG_FILE,
+                        "返回内容不是安装包",
+                        preferSwitch = true,
+                    )
+                }
+                append = false
+            }
+            // 落盘前写旁路元数据，进程被杀也能绑定续传
+            writeMeta(
+                part,
+                PartMeta(
+                    url = asset.downloadUrl,
+                    size = asset.size,
+                    sha256 = asset.sha256 ?: "",
+                    etag = opened.getHeaderField("ETag")
+                        ?: meta?.etag?.takeIf { append },
+                    lastModified =
+                        opened.getHeaderField("Last-Modified")
+                            ?: meta?.lastModified?.takeIf { append },
+                ),
+            )
+            val downloaded = streamToPart(
+                opened, part, append,
+                startBytes = if (append) resumeFrom else 0L,
+                asset = asset,
+                isCancelled = isCancelled,
+                onProgress = onProgress,
+            ) ?: return false
+            if (downloaded < asset.size) {
+                throw DownloadException(
+                    ErrorKind.INCOMPLETE,
+                    "只下到 $downloaded/${asset.size} 字节",
+                    retryable = true,
+                )
+            }
+            if (!verify(context, update, part)) {
+                // 数据坏了：删掉换线路重下（最后一条线路
+                // 则同线路重试一次全新下载）
+                deletePart(part)
+                throw DownloadException(
+                    ErrorKind.VERIFY,
+                    "大小/哈希/包信息校验不通过",
+                    retryable = true,
+                    preferSwitch = true,
+                )
+            }
+            return true
+        } catch (e: DownloadException) {
+            throw e
+        } catch (e: SocketTimeoutException) {
+            throw DownloadException(
+                ErrorKind.TIMEOUT,
+                e.message ?: "连接超时",
+                retryable = true,
+                preferSwitch = true,
+            )
+        } catch (e: UnknownHostException) {
+            throw DownloadException(
+                ErrorKind.CONNECT,
+                "域名解析失败",
+                retryable = true,
+                preferSwitch = true,
+            )
+        } catch (e: ConnectException) {
+            throw DownloadException(
+                ErrorKind.CONNECT,
+                e.message ?: "连接失败",
+                retryable = true,
+                preferSwitch = true,
+            )
+        } catch (e: IOException) {
+            throw DownloadException(
+                ErrorKind.NETWORK,
+                e.message ?: "网络中断",
+                retryable = true,
+            )
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    /**
+     * 流式写 .part：256KiB 缓冲、封顶资产大小、卡顿窗口
+     * 检测、进度节流。正常读完返回总字节，取消返回 null。
+     */
+    private fun streamToPart(
+        conn: HttpURLConnection,
+        part: File,
+        append: Boolean,
+        startBytes: Long,
+        asset: UpdateChecker.Asset,
+        isCancelled: () -> Boolean,
+        onProgress: (Long, Long) -> Unit,
+    ): Long? {
+        var downloaded = startBytes
+        var lastPercent = if (asset.size > 0) {
+            (downloaded * 100 / asset.size).toInt()
+        } else {
+            -1
+        }
+        var lastProgressAt = System.currentTimeMillis()
+        var windowStartAt = lastProgressAt
+        var windowStartBytes = downloaded
+        val fos = FileOutputStream(part, append)
+        try {
+            BufferedOutputStream(fos, BUFFER_BYTES).use { output ->
+                conn.inputStream.use { input ->
+                    val buffer = ByteArray(BUFFER_BYTES)
+                    while (true) {
+                        if (isCancelled()) return null
+                        val read = try {
+                            input.read(buffer)
+                        } catch (e: SocketTimeoutException) {
+                            // 读超时按卡顿处理：换线路续传
+                            throw DownloadException(
+                                ErrorKind.STALL,
+                                "长时间没有数据",
+                                retryable = true,
+                                preferSwitch = true,
+                            )
+                        }
+                        if (read < 0) break
+                        if (downloaded + read > asset.size) {
+                            throw DownloadException(
+                                ErrorKind.WRONG_FILE,
+                                "下载内容超过资产大小",
+                                preferSwitch = true,
+                            )
+                        }
+                        output.write(buffer, 0, read)
+                        downloaded += read
+                        val now = System.currentTimeMillis()
+                        if (now - windowStartAt >= STALL_WINDOW_MS) {
+                            if (downloaded - windowStartBytes <
+                                STALL_MIN_BYTES &&
+                                downloaded < asset.size
+                            ) {
+                                throw DownloadException(
+                                    ErrorKind.STALL,
+                                    "速度过慢，换线路续传",
+                                    retryable = true,
+                                    preferSwitch = true,
+                                )
+                            }
+                            windowStartAt = now
+                            windowStartBytes = downloaded
+                        }
+                        val percent =
+                            (downloaded * 100 / asset.size).toInt()
+                        if (percent != lastPercent ||
+                            now - lastProgressAt >=
+                            PROGRESS_THROTTLE_MS
+                        ) {
+                            lastPercent = percent
+                            lastProgressAt = now
+                            onProgress(downloaded, asset.size)
+                        }
+                    }
+                }
+                output.flush()
+                runCatching { fos.fd.sync() }
+            }
+        } catch (e: DownloadException) {
+            if (e.kind == ErrorKind.WRONG_FILE) {
+                // 超封顶的数据不可信，整份删掉
+                deletePart(part)
+            }
+            throw e
+        }
+        onProgress(downloaded, asset.size)
+        return downloaded
+    }
+
+    /**
+     * 手动跟随重定向打开连接（逐跳校验主机、重带 Range/
+     * If-Range）。返回连接与状态码，调用方负责 disconnect。
+     */
+    private fun openFollowingRedirects(
+        initialUrl: String,
+        route: Route,
+        rangeFrom: Long?,
+        rangeEnd: Long?,
+        ifRange: String?,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+    ): Pair<HttpURLConnection, Int> {
+        var url = initialUrl
+        var redirects = 0
+        while (true) {
+            val conn = ProxySettings.openHttp(url)
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("User-Agent", "LvguoVideo Android")
+            // 关透明 gzip：压缩会破坏 Range 与大小口径
+            conn.setRequestProperty("Accept-Encoding", "identity")
+            if (rangeFrom != null) {
+                conn.setRequestProperty(
+                    "Range",
+                    if (rangeEnd != null) {
+                        "bytes=$rangeFrom-$rangeEnd"
+                    } else {
+                        "bytes=$rangeFrom-"
+                    },
+                )
+                if (!ifRange.isNullOrBlank()) {
+                    conn.setRequestProperty("If-Range", ifRange)
+                }
+            }
+            val code = try {
+                conn.responseCode
+            } catch (e: Exception) {
+                runCatching { conn.disconnect() }
+                throw e
+            }
+            if (code !in setOf(301, 302, 303, 307, 308)) {
+                return conn to code
+            }
+            val location = conn.getHeaderField("Location")
+            runCatching { conn.disconnect() }
+            if (location.isNullOrBlank()) {
+                throw DownloadException(
+                    ErrorKind.REJECTED,
+                    "下载跳转缺少地址",
+                    preferSwitch = true,
+                )
+            }
+            if (++redirects > MAX_REDIRECTS) {
+                throw DownloadException(
+                    ErrorKind.REJECTED,
+                    "下载跳转次数过多",
+                    preferSwitch = true,
+                )
+            }
+            url = resolveRedirect(url, location, route)
+        }
+    }
+
+    /** 跳转目标只许 https 的 github.com / *.githubusercontent.com / 当前镜像。 */
     private fun resolveRedirect(
         currentUrl: String,
         location: String,
+        route: Route,
     ): String {
         val resolved = runCatching {
             URL(URL(currentUrl), location)
-        }.getOrNull() ?: throw Exception("下载跳转地址无效")
+        }.getOrNull() ?: throw DownloadException(
+            ErrorKind.REJECTED,
+            "下载跳转地址无效",
+            preferSwitch = true,
+        )
         val host = resolved.host?.lowercase() ?: ""
-        val mirrorHosts = MIRROR_PREFIXES.mapNotNull {
-            runCatching { URL(it).host }.getOrNull()
-        }
+        val mirrorHost = route.prefix.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { URL(it).host }.getOrNull() }
         val trusted = resolved.protocol == "https" &&
             (host == "github.com" ||
                 host.endsWith(".githubusercontent.com") ||
-                host in mirrorHosts)
+                host == mirrorHost)
         if (!trusted) {
-            throw Exception("下载跳转到非 GitHub 地址，已拒绝")
+            throw DownloadException(
+                ErrorKind.REJECTED,
+                "下载跳转到非 GitHub 地址，已拒绝",
+                preferSwitch = true,
+            )
         }
         return resolved.toString()
+    }
+
+    /** Content-Range: bytes start-end/total；解析失败返回 null。 */
+    private fun parseContentRange(
+        header: String?,
+    ): Triple<Long, Long, Long>? {
+        val match = Regex("""bytes (\d+)-(\d+)/(\d+)""")
+            .matchEntire(header?.trim() ?: "") ?: return null
+        return Triple(
+            match.groupValues[1].toLong(),
+            match.groupValues[2].toLong(),
+            match.groupValues[3].toLong(),
+        )
+    }
+
+    /** Retry-After（秒数或 HTTP 日期）转毫秒；无则 null。 */
+    private fun retryAfterMs(conn: HttpURLConnection): Long? {
+        val raw = conn.getHeaderField("Retry-After")?.trim()
+            ?: return null
+        raw.toLongOrNull()?.let { return it.coerceAtLeast(0) * 1000 }
+        val date = runCatching {
+            conn.getHeaderFieldDate("Retry-After", -1L)
+        }.getOrDefault(-1L)
+        if (date > 0) {
+            return (date - System.currentTimeMillis())
+                .coerceAtLeast(0)
+        }
+        return null
+    }
+
+    /** 退避：1s/2s 指数 + 抖动，Retry-After 更大时按它（封顶）。 */
+    private fun backoffMs(attempt: Int, retryAfterMs: Long?): Long {
+        val base = 1_000L shl (attempt - 1).coerceIn(0, 4)
+        val jitter = Random.nextLong(0, 500)
+        val wanted = maxOf(
+            base + jitter,
+            retryAfterMs?.coerceAtMost(RETRY_AFTER_CAP_MS) ?: 0L,
+        )
+        return wanted.coerceAtMost(RETRY_AFTER_CAP_MS)
+    }
+
+    /** 可取消睡眠；被取消返回 false。 */
+    private fun sleepCancellable(
+        ms: Long,
+        isCancelled: () -> Boolean,
+    ): Boolean {
+        var remaining = ms
+        while (remaining > 0) {
+            if (isCancelled()) return false
+            val step = minOf(remaining, 100L)
+            try {
+                Thread.sleep(step)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+            remaining -= step
+        }
+        return !isCancelled()
+    }
+
+    /** 分类人话摘要：先说主因，再列各线路结果与续传提示。 */
+    private fun failureMessage(
+        errors: List<RouteError>,
+        part: File,
+        asset: UpdateChecker.Asset,
+    ): String {
+        val kinds = errors.map { it.kind }.distinct()
+        val headline = when {
+            errors.isEmpty() -> "所有线路均失败"
+            kinds.size == 1 -> "所有线路都${kinds[0].human}"
+            else -> "多条线路均失败（" +
+                kinds.joinToString("、") { it.human } + "）"
+        }
+        val detail = errors.joinToString("；") {
+            "${it.label}：${it.detail}"
+        }
+        val kept = if (part.isFile) part.length() else 0L
+        val resumeHint = if (kept > 0) {
+            "已保留已下载的 ${kept / 1048576} MB，" +
+                "点「重试」可断点续传；"
+        } else {
+            ""
+        }
+        return "下载更新失败：$headline。" +
+            (if (detail.isNotEmpty()) "（$detail）" else "") +
+            resumeHint +
+            "也可点「浏览器下载」手动下载安装。"
+    }
+
+    /**
+     * 浏览器兜底链接（按优先序）：镜像资产直链第一
+     * （上次成功的镜像优先），然后直连资产、发布页。
+     * 无匹配资产时只有发布页。
+     */
+    fun browserFallbackUrls(
+        context: Context,
+        update: UpdateChecker.Update,
+    ): List<String> {
+        val asset = update.asset ?: return listOf(update.url)
+        val lastPrefix = lastRoutePrefix(context)
+        val mirrors = UpdateChecker.MIRROR_PREFIXES
+            .sortedByDescending { it == lastPrefix }
+        return mirrors.map { it + asset.downloadUrl } +
+            asset.downloadUrl +
+            update.url
     }
 
     /** 是否已获「安装未知应用」许可（minSdk 26，API 26+ 恒有此 API）。 */
@@ -389,10 +1149,20 @@ object UpdateDownloader {
 
     /**
      * 拉起系统安装器（用户在安装器里点一次确认完成覆盖
-     * 安装，非系统应用无法静默安装）。返回是否成功拉起。
+     * 安装，非系统应用无法静默安装）。拉起前全校验一遍
+     * （防下载后文件被换/损坏），校验不过删文件返回
+     * false。调用方放 IO 线程（要算哈希）。
      */
-    fun installApk(context: Context, file: File): Boolean =
-        runCatching {
+    fun installApk(
+        context: Context,
+        update: UpdateChecker.Update,
+        file: File,
+    ): Boolean {
+        if (!verify(context, update, file)) {
+            runCatching { file.delete() }
+            return false
+        }
+        return runCatching {
             val appContext = context.applicationContext
             val uri = FileProvider.getUriForFile(
                 appContext,
@@ -412,4 +1182,5 @@ object UpdateDownloader {
             appContext.startActivity(intent)
             true
         }.getOrDefault(false)
+    }
 }

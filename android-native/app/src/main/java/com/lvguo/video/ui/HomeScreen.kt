@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -45,6 +46,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.pager.PageSize
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -69,6 +71,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -86,10 +89,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.ImeAction
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -1071,27 +1077,114 @@ fun HomeScreen(
                     LaunchedEffect(pager.currentPage, items.size) {
                         onFeedPageChanged(pager.currentPage)
                     }
-                    VerticalPager(
-                        pager, Modifier.fillMaxSize(),
-                        // 下一页提前组合：影子预备播放器先 prepare，
-                        // 滑到即播（有界预备池，只预备下一条）
-                        beyondViewportPageCount = 1,
-                    ) { page ->
-                        val drama = items[page]
-                        FeedPage(
-                            drama = drama,
-                            isCurrent = page == pager.currentPage,
-                            isNext = page == pager.currentPage + 1,
-                            feedActive = feedActive,
-                            blurCover = blurCovers,
-                            variants = feedVariants[drama.id].orEmpty(),
-                            resolveError = feedErrors[drama.id] ?: "",
-                            resolving = drama.id in feedLoadingIds,
-                            onPlayFeed = onPlayFeed,
-                            onOpenDrama = onOpenDrama,
-                            onRetry = { onFeedRetry(drama) },
-                            onProgress = { pos, dur -> onFeedProgress(drama, pos, dur) },
-                        )
+                    // 页高恒等于窗口高，不随父级 insets 垫/撤变化：
+                    // 边到边后主界面靠 onFeedOverlayChange 回调切
+                    // 沉浸态（LaunchedEffect 滞后一帧），进出搜索/
+                    // 榜单/空列表也会垫/撤状态栏+导航栏 inset，
+                    // pager 视口高度随之增减。旧写法页高是隐式
+                    // PageSize.Fill（= 当帧视口高），视口一变页高
+                    // 就变，而 pager 只保留像素滚动偏移、不因
+                    // resize 重新吸附，偏移不再是新页高的整数倍，
+                    // 底部就露出下一条（露高 ≈ inset 差）。改法：
+                    // 页高固定为宿主 View 的窗口高（边到边下含
+                    // 状态栏/导航栏区，视频铺到双栏下；父级还垫
+                    // 着 insets 的过渡帧里视口矮于页高，当前页
+                    // 底部被裁、下一页起点在视口外，同样不露），
+                    // 再加一道吸附校正兜住任何高度变化（旋转/
+                    // 分屏/insets 动画）后的残余偏移。
+                    val hostView = LocalView.current
+                    val windowHeightPxState = remember(hostView) {
+                        mutableIntStateOf(hostView.height)
+                    }
+                    DisposableEffect(hostView) {
+                        val listener =
+                            android.view.View.OnLayoutChangeListener {
+                                    _, _, top, _, bottom, _, _, _, _ ->
+                                val h = bottom - top
+                                if (h > 0) {
+                                    windowHeightPxState.intValue = h
+                                }
+                            }
+                        hostView.addOnLayoutChangeListener(listener)
+                        onDispose {
+                            hostView.removeOnLayoutChangeListener(listener)
+                        }
+                    }
+                    val density = LocalDensity.current
+                    // 吸附校正：视口高度变化或滚动结束时，若停在
+                    // 非整页位置（偏移分数非 0）且不在滚动中，
+                    // 立即吸附回已停稳的那一页（settledPage，
+                    // 不用 currentPage——高度变化后最近页可能
+                    // 已错位到相邻条）。正常滑动停稳时偏移分数
+                    // 本就为 0，不触发、不打架
+                    LaunchedEffect(pager) {
+                        snapshotFlow {
+                            Triple(
+                                pager.isScrollInProgress,
+                                pager.layoutInfo.viewportSize.height,
+                                pager.layoutInfo.pageSize,
+                            )
+                        }.collect { (scrolling, _, _) ->
+                            if (!scrolling &&
+                                pager.currentPageOffsetFraction != 0f &&
+                                pager.pageCount > 0
+                            ) {
+                                pager.scrollToPage(
+                                    pager.settledPage.coerceIn(
+                                        0, pager.pageCount - 1,
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                        val windowHeight =
+                            if (windowHeightPxState.intValue > 0) {
+                                with(density) {
+                                    windowHeightPxState.intValue.toDp()
+                                }
+                            } else {
+                                maxHeight
+                            }
+                        // 真全屏：一页 = 整个窗口高（不小于视口，
+                        // 防窗口高读数偏小再露条）；非全屏（页头/
+                        // 分类行在流内）一页 = 视口高，同样不露
+                        val pageHeight = if (feedOverlay) {
+                            maxOf(windowHeight, maxHeight)
+                        } else {
+                            maxHeight
+                        }
+                        VerticalPager(
+                            state = pager,
+                            modifier = Modifier.fillMaxWidth()
+                                .height(pageHeight),
+                            contentPadding = PaddingValues(0.dp),
+                            pageSize = PageSize.Fixed(pageHeight),
+                            // 下一页提前组合：影子预备播放器先
+                            // prepare，滑到即播（有界预备池，
+                            // 只预备下一条）
+                            beyondViewportPageCount = 1,
+                            pageSpacing = 0.dp,
+                        ) { page ->
+                            val drama = items[page]
+                            FeedPage(
+                                drama = drama,
+                                pageHeight = pageHeight,
+                                isCurrent = page == pager.currentPage,
+                                isNext = page == pager.currentPage + 1,
+                                feedActive = feedActive,
+                                blurCover = blurCovers,
+                                variants = feedVariants[drama.id].orEmpty(),
+                                resolveError = feedErrors[drama.id] ?: "",
+                                resolving = drama.id in feedLoadingIds,
+                                onPlayFeed = onPlayFeed,
+                                onOpenDrama = onOpenDrama,
+                                onRetry = { onFeedRetry(drama) },
+                                onProgress = { pos, dur ->
+                                    onFeedProgress(drama, pos, dur)
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -1199,6 +1292,9 @@ fun HomeScreen(
 @Composable
 private fun FeedPage(
     drama: UiDrama,
+    /** 一页的固定高度（真全屏 = 窗口高），根容器按此撑满，
+     *  不靠 pager 约束猜测，页与页之间不留缝不露下一条。 */
+    pageHeight: Dp,
     isCurrent: Boolean,
     isNext: Boolean = false,
     feedActive: Boolean = true,
@@ -1355,7 +1451,10 @@ private fun FeedPage(
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(
+        Modifier.fillMaxWidth().height(pageHeight)
+            .background(Color.Black)
+    ) {
         if (player != null && isCurrent) {
             AndroidView(
                 factory = { ctx ->

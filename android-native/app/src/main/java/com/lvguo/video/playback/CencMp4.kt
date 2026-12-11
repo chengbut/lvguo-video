@@ -45,6 +45,8 @@ class CencMp4Index(
     val kidHex: String,
     val distinctKidCount: Int,
     val encryptedTrackCount: Int,
+    /** 每轨条目类型/sinf/senc/isProtected 摘要（无密钥/KID 值，进日记定位结构）。 */
+    val diagnostics: String = "",
 ) {
     val moovEnd: Long get() = moovOffset + transformedMoov.size
     val maxSampleSize: Long = samples.maxOfOrNull { it.size } ?: 0L
@@ -304,6 +306,7 @@ object CencMp4 {
         val samples = ArrayList<CencSample>()
         val schemes = LinkedHashSet<String>()
         val kids = LinkedHashSet<String>()
+        val diagnostics = ArrayList<String>()
         var encryptedTracks = 0
 
         for (child in children(moov, moovBox)) {
@@ -312,6 +315,7 @@ object CencMp4 {
                 "trak" -> {
                     val trackSamples = parseTrack(
                         moov, transformed, child, fileLength, schemes, kids,
+                        diagnostics,
                     )
                     if (trackSamples != null) {
                         encryptedTracks++
@@ -332,10 +336,20 @@ object CencMp4 {
             kidHex = kids.firstOrNull() ?: "",
             distinctKidCount = kids.size,
             encryptedTrackCount = encryptedTracks,
+            diagnostics = diagnostics.joinToString("；"),
         )
     }
 
-    /** 返回该轨加密样本；明文轨返回 null。 */
+    /**
+     * 返回该轨加密样本；明文轨返回 null。
+     *
+     * 加密判定不只认 encv/enca 条目名：部分打包器保留 avc1/mp4a
+     * 条目名、只在条目内挂 sinf + stbl 内挂 senc（iOS 探针同口径：
+     * 条目名或 sinf/senc 任一命中即加密）。只认 encv/enca 会把这类
+     * 密文整轨当明文直通，Extractor 报 Invalid NAL length。
+     * 同理 tenc isProtected=0 但 senc 在场时以 senc 为准解密；
+     * senc 在场却无 sinf 可解时明确报错，绝不直通密文。
+     */
     private fun parseTrack(
         moov: ByteArray,
         transformed: ByteArray,
@@ -343,20 +357,34 @@ object CencMp4 {
         fileLength: Long,
         schemes: MutableSet<String>,
         kids: MutableSet<String>,
+        diagnostics: MutableList<String>,
     ): List<CencSample>? {
-        val mdia = findChild(moov, trak, "mdia") ?: return null
-        val minf = findChild(moov, mdia, "minf") ?: return null
-        val stbl = findChild(moov, minf, "stbl") ?: return null
+        val mdia = findChild(moov, trak, "mdia") ?: run {
+            diagnostics.add("轨:缺mdia")
+            return null
+        }
+        val minf = findChild(moov, mdia, "minf") ?: run {
+            diagnostics.add("轨:缺minf")
+            return null
+        }
+        val stbl = findChild(moov, minf, "stbl") ?: run {
+            diagnostics.add("轨:缺stbl")
+            return null
+        }
 
         // stbl 内加密元数据盒一律改名 free（等长，Extractor 忽略）
         var senc: Box? = null
+        var hasAuxiliary = false
         for (child in children(moov, stbl)) {
             when (child.type) {
                 "senc" -> {
                     senc = child
                     renameBox(transformed, child, "free")
                 }
-                "saiz", "saio" -> renameBox(transformed, child, "free")
+                "saiz", "saio" -> {
+                    hasAuxiliary = true
+                    renameBox(transformed, child, "free")
+                }
             }
         }
 
@@ -365,15 +393,56 @@ object CencMp4 {
         val entries = sampleEntries(moov, stsd)
         var protection: Protection? = null
         for (entry in entries) {
-            if (entry.type != "encv" && entry.type != "enca") continue
+            // encv/enca 必须有 sinf（缺失 parseProtection 报错）；
+            // 其余条目带 sinf 同样是加密轨，无 sinf 才是明文轨
+            val isProtectedEntry = entry.type == "encv" || entry.type == "enca"
+            if (!isProtectedEntry && findSinf(moov, entry) == null) continue
             val parsed = parseProtection(moov, transformed, entry)
             renameBox(transformed, entry, parsed.originalFormat)
             if (protection == null) protection = parsed
         }
-        val prot = protection ?: return null
-        if (!prot.isProtected) return null
+        val entryTypes = entries.joinToString(",") { it.type }
+        val prot = protection
+        if (prot == null) {
+            diagnostics.add(
+                "轨:条目=$entryTypes sinf无 senc${if (senc != null) "有" else "无"}" +
+                    " saiz/saio${if (hasAuxiliary) "有" else "无"}",
+            )
+            if (senc != null) {
+                throw CencParseException(
+                    "轨道有 senc 无 sinf，无法解密（条目=$entryTypes）",
+                )
+            }
+            return null
+        }
+        diagnostics.add(
+            "轨:条目=$entryTypes sinf有 scheme=${prot.scheme}" +
+                " isProtected=${if (prot.isProtected) 1 else 0}" +
+                " senc${if (senc != null) "有" else "无"}" +
+                " saiz/saio${if (hasAuxiliary) "有" else "无"}",
+        )
+        if (!prot.isProtected && senc == null) {
+            // sinf 声明未加密且无样本加密表：按明文直通（已改名
+            // frma/free，Extractor 正常解析）；但辅助信息在场说明
+            // IV 藏在 saiz/saio，本层不支持，明确报错不直通密文
+            if (hasAuxiliary &&
+                (prot.entryType == "encv" || prot.entryType == "enca")
+            ) {
+                throw CencParseException(
+                    "加密轨道 IV 在 saiz/saio 辅助信息中，不支持（条目=$entryTypes）",
+                )
+            }
+            return null
+        }
         if (prot.scheme !in SCHEMES) {
             throw CencParseException("不支持的 CENC scheme: ${prot.scheme}")
+        }
+        if (prot.perSampleIvSize != 0 && prot.perSampleIvSize != 8 &&
+            prot.perSampleIvSize != 16
+        ) {
+            throw CencParseException(
+                "tenc per-sample IV 长度非法: ${prot.perSampleIvSize}",
+            )
         }
         schemes.add(prot.scheme)
         if (prot.kidHex.isNotBlank()) kids.add(prot.kidHex)
@@ -425,6 +494,7 @@ object CencMp4 {
     }
 
     private class Protection(
+        val entryType: String,
         val originalFormat: String,
         val scheme: String,
         val isProtected: Boolean,
@@ -466,16 +536,19 @@ object CencMp4 {
         val originalFormat = when {
             frmaFormat.isNotBlank() -> frmaFormat
             entry.type == "enca" -> "mp4a"
+            // 条目名本身就是原始格式（avc1/mp4a 挂 sinf 的打包方式）
+            entry.type != "encv" -> entry.type
             else -> inferVisualFormat(moov, entry)
                 ?: throw CencParseException("encv 缺 frma 且无法推断原始格式")
         }
         val tencBox = tenc ?: throw CencParseException("${entry.type} 缺 tenc")
-        return parseTenc(moov, tencBox, originalFormat, scheme)
+        return parseTenc(moov, tencBox, entry.type, originalFormat, scheme)
     }
 
     private fun parseTenc(
         moov: ByteArray,
         tenc: Box,
+        entryType: String,
         originalFormat: String,
         scheme: String,
     ): Protection {
@@ -503,15 +576,24 @@ object CencMp4 {
         val kid = moov.copyOfRange(pos, pos + 16)
         pos += 16
         var constantIv: ByteArray? = null
-        if (isProtected && ivSize == 0) {
-            need(moov, tenc, pos, 1)
+        if (ivSize == 0 && pos < tenc.end) {
+            // isProtected=0 但 senc 在场时也要 constant IV（parseTrack
+            // 以 senc 为准），故不以 isProtected 为读取前提；声明未
+            // 加密且 constant IV 形态非法时忽略，留待 senc 判定报错
             val constantSize = u8(moov, pos)
-            pos += 1
-            if (constantSize != 8 && constantSize != 16) {
+            if (constantSize == 8 || constantSize == 16) {
+                if (pos + 1 + constantSize <= tenc.end) {
+                    constantIv = normalizeIv(
+                        moov.copyOfRange(pos + 1, pos + 1 + constantSize),
+                    )
+                } else if (isProtected) {
+                    throw CencParseException("tenc 盒截断")
+                }
+            } else if (isProtected) {
                 throw CencParseException("tenc constant IV 长度非法: $constantSize")
             }
-            need(moov, tenc, pos, constantSize)
-            constantIv = normalizeIv(moov.copyOfRange(pos, pos + constantSize))
+        } else if (isProtected && ivSize == 0) {
+            throw CencParseException("tenc 缺 constant IV")
         }
         if (isProtected && ivSize != 0 && ivSize != 8 && ivSize != 16) {
             throw CencParseException("tenc per-sample IV 长度非法: $ivSize")
@@ -522,6 +604,7 @@ object CencMp4 {
             throw CencParseException("tenc pattern 非法（crypt=0, skip>0）")
         }
         return Protection(
+            entryType = entryType,
             originalFormat = originalFormat,
             scheme = scheme,
             isProtected = isProtected,
@@ -763,8 +846,10 @@ object CencMp4 {
      */
     private fun findSinf(moov: ByteArray, entry: Box): Box? {
         val candidates = when (entry.type) {
-            "encv" -> listOf(86)
-            else -> {
+            // 视觉条目（encv 及保留原始名挂 sinf 的 avc1/hvc1 等）
+            "encv", "avc1", "avc3", "hvc1", "hev1", "av01", "vp08",
+            "vp09", "mp4v" -> listOf(86)
+            "enca", "mp4a", "ac-3", "ec-3", "opus", "fLaC" -> {
                 val version = if (entry.start + 18 <= entry.end) {
                     u16(moov, entry.start + 16)
                 } else {
@@ -779,6 +864,9 @@ object CencMp4 {
                     36, 52, 64, 72,
                 ).distinct()
             }
+            // 未知条目类型：视觉/音频定长头都试，盒链走完才认，
+            // 再不行还有下方签名扫描兜底
+            else -> listOf(86, 36, 52, 64, 72)
         }
         for (offset in candidates) {
             val sinf = runCatching {

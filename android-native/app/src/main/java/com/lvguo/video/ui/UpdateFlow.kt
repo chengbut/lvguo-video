@@ -167,8 +167,11 @@ class UpdateFlowController(
     fun startDownload(update: UpdateChecker.Update) {
         if (state is UpdateFlowState.Downloading) return
         downloadCancelled = false
+        // 有可续传的 .part 时初始进度直接显示已下部分
         state = UpdateFlowState.Downloading(
-            update, 0L, update.asset?.size ?: -1L,
+            update,
+            UpdateDownloader.partialBytes(appContext, update),
+            update.asset?.size ?: -1L,
         )
         statusText = "正在下载新版本 ${update.version}…"
         dialogVisible = true
@@ -214,8 +217,15 @@ class UpdateFlowController(
         }
     }
 
-    /** 「立即安装」：没许可先去系统设置开启，有许可拉系统安装器。 */
+    private var installing = false
+
+    /**
+     * 「立即安装」：没许可先去系统设置开启；有许可在 IO
+     * 线程复验安装包（大小/哈希/包名/版本，防下载后被
+     * 换或损坏）再拉系统安装器。
+     */
     fun install() {
+        if (installing) return
         val (update, file) = when (val current = state) {
             is UpdateFlowState.Ready -> current.update to current.file
             is UpdateFlowState.NeedPermission ->
@@ -227,15 +237,26 @@ class UpdateFlowController(
             dialogVisible = true
             return
         }
-        if (UpdateDownloader.installApk(appContext, file)) {
-            statusText = "已打开系统安装器，点「安装」完成更新"
-            dialogVisible = false
-            state = UpdateFlowState.Idle
-        } else {
-            state = UpdateFlowState.Failed(
-                "无法打开系统安装器，请重试", update,
-            )
-            dialogVisible = true
+        installing = true
+        statusText = "正在校验安装包…"
+        scope.launch {
+            val opened = withContext(Dispatchers.IO) {
+                UpdateDownloader.installApk(appContext, update, file)
+            }
+            installing = false
+            if (opened) {
+                statusText = "已打开系统安装器，点「安装」完成更新"
+                dialogVisible = false
+                state = UpdateFlowState.Idle
+            } else {
+                state = UpdateFlowState.Failed(
+                    "安装包校验不通过或无法打开系统安装器，" +
+                        "请重试下载",
+                    update,
+                )
+                statusText = "安装失败，请重试下载"
+                dialogVisible = true
+            }
         }
     }
 
@@ -302,16 +323,30 @@ class UpdateFlowController(
         job = null
     }
 
-    /** 无匹配安装包时兜底：打开发布页手动下载。 */
-    fun openReleasePage(update: UpdateChecker.Update) {
-        val opened = runCatching {
-            appContext.startActivity(
-                Intent(Intent.ACTION_VIEW, Uri.parse(update.url))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
-            true
-        }.getOrDefault(false)
-        if (opened) {
+    /**
+     * 浏览器兜底：优先打开镜像的安装包直链（直连
+     * GitHub 在部分网络打不开），其次直连资产、发布页；
+     * 无匹配资产时只有发布页。
+     */
+    fun openBrowserDownload(update: UpdateChecker.Update) {
+        val urls = UpdateDownloader.browserFallbackUrls(
+            appContext, update,
+        )
+        val openedUrl = urls.firstOrNull { url ->
+            runCatching {
+                appContext.startActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+                true
+            }.getOrDefault(false)
+        }
+        if (openedUrl != null) {
+            statusText = if (update.asset != null) {
+                "已在浏览器打开安装包下载链接"
+            } else {
+                "已在浏览器打开发布页"
+            }
             dismissDialog()
         } else {
             statusText = "无法打开浏览器，发布页：${update.url}"
@@ -392,7 +427,7 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                 } else {
                     TextButton(
                         onClick = {
-                            flow.openReleasePage(state.update)
+                            flow.openBrowserDownload(state.update)
                         },
                     ) { Text("去发布页") }
                 }
@@ -537,13 +572,20 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
         is UpdateFlowState.Failed -> AlertDialog(
             onDismissRequest = { flow.dismissDialog() },
             title = { Text("更新失败") },
-            text = { Text(state.message) },
+            text = {
+                Text(
+                    state.message,
+                    modifier = Modifier
+                        .heightIn(max = 240.dp)
+                        .verticalScroll(rememberScrollState()),
+                )
+            },
             confirmButton = {
                 Row {
                     if (state.update != null) {
                         TextButton(
                             onClick = {
-                                flow.openReleasePage(state.update)
+                                flow.openBrowserDownload(state.update)
                             },
                         ) { Text("浏览器下载") }
                     }

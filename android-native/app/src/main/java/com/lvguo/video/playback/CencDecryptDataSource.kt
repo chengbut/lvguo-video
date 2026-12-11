@@ -109,9 +109,17 @@ class CencDecryptDataSourceFactory(
             position = dataSpec.position
             val fileLength = resolvedEntry.fileLength
             remaining = when {
-                dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
-                fileLength >= 0 -> maxOf(0L, fileLength - position)
-                else -> C.LENGTH_UNSET.toLong()
+                // 已知文件长时钳到 EOF：open 返回值不得多报，
+                // Extractor 按返回值预读会把越界当 Source error
+                fileLength >= 0 -> {
+                    val available = maxOf(0L, fileLength - position)
+                    if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                        minOf(dataSpec.length, available)
+                    } else {
+                        available
+                    }
+                }
+                else -> dataSpec.length
             }
             opened = true
             transferStarted(dataSpec)
@@ -156,6 +164,10 @@ class CencDecryptDataSourceFactory(
                 bytesTransferred(read)
             } else if (read == C.RESULT_END_OF_INPUT) {
                 remaining = 0L
+            } else {
+                // length>0 时返回 0 违反 DataSource 契约，Extractor
+                // 会忙等；转成 IOException 进恢复链
+                throw IOException("CENC 解密层上游返回 0 字节")
             }
             return read
         }
@@ -288,7 +300,9 @@ class CencDecryptDataSourceFactory(
                                     " 加密轨 ${parsed.encryptedTrackCount} 样本 ${parsed.samples.size}" +
                                     " 主机 ${target.host ?: "?"}"
                             } else {
-                                "CENC解密层：无加密轨，按明文 MP4 直通 主机 ${target.host ?: "?"}"
+                                "CENC解密层：无加密轨，按明文 MP4 直通" +
+                                    "（${parsed.diagnostics}）" +
+                                    " 主机 ${target.host ?: "?"}"
                             },
                         )
                     }
@@ -449,11 +463,12 @@ class CencDecryptDataSourceFactory(
         )
 
         private fun fetchRangeExact(target: Uri, position: Long, length: Int): Fetched {
-            val fetched = fetchRange(target, position, length, exact = true)
-            if (fetched.rangeIgnored) {
-                throw IOException("服务器不支持 Range，CENC 解密无法定位样本")
-            }
-            return fetched
+            // rangeIgnored（200 无 Content-Range）不判死：本应用两个
+            // HTTP 上游（DefaultHttpDataSource/ProxyHttpDataSource）
+            // 都会跳过 position 字节对齐 Range 语义，文件/content
+            // 上游直接定位——读满 exact 字节即偏移正确。旧逻辑在此
+            // 抛错会把可播的 200 服务器误杀进恢复链。
+            return fetchRange(target, position, length, exact = true)
         }
 
         /**

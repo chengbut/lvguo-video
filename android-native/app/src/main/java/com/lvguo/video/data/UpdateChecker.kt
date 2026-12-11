@@ -4,6 +4,7 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.os.Build
 import com.lvguo.video.BuildConfig
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -42,6 +43,22 @@ object UpdateChecker {
     private const val DOWNLOAD_PREFIX =
         "https://github.com/chengbut/lvguo-video" +
             "/releases/download/"
+
+    /**
+     * 公共 GitHub 镜像前缀（检查与下载共用这一份，防
+     * 两处清单漂移）。GitHub 直连在部分网络下会超时
+     * （用户实测 github.com:443 连接 15s 超时），镜像
+     * 只作传输：检查结果仍走 tag/资产地址白名单，安装
+     * 包另有 size+sha256+包信息校验，镜像篡改/截断会
+     * 被拦下。2026-12-11 实测可用：gh-proxy.com、
+     * gh.noki.icu、ghproxy.vip、ghproxy.net。
+     */
+    val MIRROR_PREFIXES = listOf(
+        "https://gh-proxy.com/",
+        "https://gh.noki.icu/",
+        "https://ghproxy.vip/",
+        "https://ghproxy.net/",
+    )
 
     /** 发布资产里的一个安装包（GitHub assets[] 一项）。 */
     data class Asset(
@@ -148,7 +165,9 @@ object UpdateChecker {
                 version = version,
                 url = url,
                 notes = notes,
-                asset = pickAsset(context, parseAssets(json)),
+                asset = pickAsset(
+                    context, parseAssets(json), version,
+                ),
             ),
         )
     }
@@ -196,36 +215,110 @@ object UpdateChecker {
     }
 
     /**
-     * 按设备形态选包：TV（tv flavor 或 TV 设备）→ 名字含
-     * tv 的 .apk；手机 → 不含 tv 的 .apk（优先名字含
-     * phone、其次 android）。命名形如
-     * lvguo-<版本>-android-phone.apk / -android-tv.apk。
-     * 无匹配返回 null，界面回退到打开发布页。
+     * 按设备形态 + ABI 选包（token 精确匹配，不做子串
+     * 猜测，防 "native"/"atv" 之类误判）：
+     * - 资产名必须含 tag 版本（核心三段，边界匹配），
+     *   防发布里混入旧版/异版包被误选；
+     * - TV（tv flavor 或 TV 设备）→ token 含 tv 的包，
+     *   无则退到无形态 token 的通用包；手机 → 排除 tv
+     *   token，优先 phone token，其次通用包；
+     * - 名字带 ABI（arm64-v8a 等）时按
+     *   Build.SUPPORTED_ABIS 顺序优先，不支持的 ABI
+     *   直接排除；无 ABI / universal 通用包兜底。
+     * 现命名 lvguo-<版本>-android-phone.apk /
+     * -android-tv.apk（通用包）照常命中。无匹配返回
+     * null，界面回退到浏览器/发布页。
      */
     private fun pickAsset(
         context: Context,
         assets: List<Asset>,
+        version: String,
     ): Asset? {
         if (assets.isEmpty()) return null
-        return if (isTvFormFactor(context)) {
-            assets.filter { it.name.lowercase().contains("tv") }
-                .minByOrNull { it.name.length }
-        } else {
-            assets.filter { !it.name.lowercase().contains("tv") }
-                .minWithOrNull(
-                    compareBy<Asset>(
-                        { asset: Asset ->
-                            val lower = asset.name.lowercase()
-                            when {
-                                lower.contains("phone") -> 0
-                                lower.contains("android") -> 1
-                                else -> 2
-                            }
-                        },
-                        { it.name.length },
-                    ),
-                )
+        val tv = isTvFormFactor(context)
+        val supportedAbis = Build.SUPPORTED_ABIS?.toList()
+            ?: emptyList()
+        data class Scored(
+            val asset: Asset,
+            val formRank: Int,
+            val abiRank: Int,
+        )
+        val scored = assets.mapNotNull { asset ->
+            if (!nameContainsVersion(asset.name, version)) {
+                return@mapNotNull null
+            }
+            val tokens = asset.name.lowercase()
+                .split(Regex("[^a-z0-9]+"))
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val formRank = when {
+                tv && "tv" in tokens -> 0
+                tv && "phone" !in tokens -> 1
+                !tv && "phone" in tokens -> 0
+                !tv && "tv" !in tokens -> 1
+                else -> return@mapNotNull null
+            }
+            val abi = assetAbi(asset.name, tokens)
+            val abiRank = when {
+                abi == null -> UNIVERSAL_ABI_RANK
+                else -> supportedAbis.indexOf(abi)
+                    .takeIf { it >= 0 }
+                    ?: return@mapNotNull null
+            }
+            Scored(asset, formRank, abiRank)
         }
+        return scored.minWithOrNull(
+            compareBy<Scored>(
+                { it.formRank },
+                { it.abiRank },
+                { it.asset.name.length },
+            ),
+        )?.asset
+    }
+
+    private const val UNIVERSAL_ABI_RANK = 100
+
+    /** 资产名是否含 tag 核心版本（数字/点边界匹配，容 v 前缀与 +build）。 */
+    private fun nameContainsVersion(
+        name: String,
+        version: String,
+    ): Boolean {
+        val core = version.substringBefore('+')
+        if (parseVersion(core) == null) return false
+        return Regex(
+            "(?<![0-9.])" + Regex.escape(core) + "(?![0-9.])",
+        ).containsMatchIn(name)
+    }
+
+    /**
+     * 资产名里的 ABI（归一到 Android ABI 名）；通用包
+     * （无 ABI / universal / all token）返回 null。
+     * 长名先查，防 x86 误吞 x86_64。
+     */
+    private fun assetAbi(
+        name: String,
+        tokens: Set<String>,
+    ): String? {
+        if ("universal" in tokens || "all" in tokens) return null
+        val lower = name.lowercase()
+        val patterns = listOf(
+            "arm64-v8a" to "arm64-v8a",
+            "armeabi-v7a" to "armeabi-v7a",
+            "armeabi" to "armeabi",
+            "x86_64" to "x86_64",
+            "x86" to "x86",
+            "aarch64" to "arm64-v8a",
+            "arm64" to "arm64-v8a",
+            "armv7" to "armeabi-v7a",
+        )
+        for ((pattern, abi) in patterns) {
+            val regex = Regex(
+                "(?<![a-z0-9])" + Regex.escape(pattern) +
+                    "(?![a-z0-9])",
+            )
+            if (regex.containsMatchIn(lower)) return abi
+        }
+        return null
     }
 
     /** tv flavor 或 TV 设备（UiMode 电视模式 / leanback 特性，同 ui.isTvDevice 口径）。 */
@@ -247,17 +340,14 @@ object UpdateChecker {
     /**
      * 取最新发布 JSON。直连 api.github.com 在部分网络
      * 下超时（用户实测 github.com 直连超时），直连短
-     * 超时失败后自动换公共镜像（与 UpdateDownloader
-     * 同批，2026-12-11 实测 gh-proxy.com / gh.noki.icu
-     * 可代理 API）。镜像返回内容仍走下方 tag/资产
-     * 地址白名单校验，安装包另有 size+sha256 校验。
+     * 超时失败后自动换公共镜像（与下载共用
+     * [MIRROR_PREFIXES] 一份清单）。镜像返回内容仍走
+     * 下方 tag/资产地址白名单校验，安装包另有
+     * size+sha256+包信息校验。
      */
     private fun fetchLatest(): String {
-        val urls = listOf(LATEST_URL) + listOf(
-            "https://gh-proxy.com/",
-            "https://gh.noki.icu/",
-            "https://ghproxy.vip/",
-        ).map { it + LATEST_URL }
+        val urls = listOf(LATEST_URL) +
+            MIRROR_PREFIXES.map { it + LATEST_URL }
         var lastError: Exception? = null
         for ((index, url) in urls.withIndex()) {
             try {
