@@ -18,6 +18,10 @@ jobs:
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.7' }
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-37 build-tools;37.0.0"
+          accept-android-sdk-licenses: true
       - name: Build debug APKs (phone + tv)
         working-directory: android-native
         run: gradle assemblePhoneDebug assembleTvDebug --stacktrace
