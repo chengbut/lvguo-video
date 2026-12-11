@@ -2537,7 +2537,7 @@ fun PlayerScreen(
                         ) {
                             // 轨道 h4 白 .22 / 缓冲白 .45 / 已播主题色
                             Box(
-                                Modifier.fillMaxWidth().padding(horizontal = 10.dp)
+                                Modifier.fillMaxWidth()
                                     .height(4.dp)
                                     .background(
                                         Color.White.copy(alpha = 0.22f),
@@ -2549,7 +2549,7 @@ fun PlayerScreen(
                                     .coerceIn(0f, 1f)
                             } else 0f
                             Box(
-                                Modifier.fillMaxWidth().padding(horizontal = 10.dp)
+                                Modifier.fillMaxWidth()
                                     .height(4.dp),
                             ) {
                                 Box(

@@ -87,9 +87,9 @@ class MpvEngine private constructor(
                             "mpv首帧：主机 ${hostOf(currentLoad?.url)} " +
                                 "载入后 ${SystemClock.elapsedRealtime() - loadStartedAt}ms " +
                                 "hwdec请求=${HWDEC_CHAIN[hwdecIndex]} " +
-                                "hwdec实际=${propString(\"hwdec-current\")} " +
-                                "vo=${propString(\"current-vo\")} " +
-                                "丢帧=${propString(\"frame-drop-count\")}",
+                                "hwdec实际=${propString("hwdec-current")} " +
+                                "vo=${propString("current-vo")} " +
+                                "丢帧=${propString("frame-drop-count")}",
                         )
                         post { listener.onFirstFrame() }
                     }

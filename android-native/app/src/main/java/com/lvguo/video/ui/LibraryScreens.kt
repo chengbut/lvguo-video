@@ -493,7 +493,7 @@ fun HistoryScreen(
                 "更早" to shown.filter { it.updatedAt < todayStart },
             ).filter { it.second.isNotEmpty() }
             LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
+                columns = GridCells.Adaptive(104.dp),
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
@@ -566,7 +566,7 @@ fun HistoryScreen(
             "更早" to shown.filter { it.updatedAt < todayStart },
         ).filter { it.second.isNotEmpty() }
         LazyVerticalGrid(
-            columns = GridCells.Fixed(3),
+            columns = GridCells.Adaptive(104.dp),
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
                 start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,

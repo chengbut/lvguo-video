@@ -691,7 +691,7 @@ fun DetailScreen(
                         modifier = Modifier.padding(horizontal = 16.dp),
                     )
                 }
-                Spacer(Modifier.height(110.dp))
+                Spacer(Modifier.height(76.dp))
             }
         }
       }
