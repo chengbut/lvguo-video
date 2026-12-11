@@ -7,6 +7,8 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -26,7 +28,17 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +55,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,6 +67,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -67,6 +81,7 @@ import com.lvguo.video.ui.GlassBottomBar
 import com.lvguo.video.ui.LvMotion
 import com.lvguo.video.ui.lvMotionDuration
 import com.lvguo.video.ui.HistoryScreen
+import com.lvguo.video.ui.HomeMode
 import com.lvguo.video.ui.HomeScreen
 import com.lvguo.video.data.SettingsStore
 import com.lvguo.video.ui.LocalIsPad
@@ -158,6 +173,27 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 边到边（修顶白条/底条）：此前主题只写了状态栏/导航栏
+        // 透明，却没关 decorFitsSystemWindows，内容被系统栏挤在
+        // 中间、栏区露出 windowBackground 白条，feed 视频也铺不
+        // 到栏下。双栏全透明（导航栏不用默认 scrim，否则视频上
+        // 压一条半透明白/黑带）、关系统对比度强制衬底；栏图标
+        // 明暗按当前屏在 LvguoApp 里动态切（feed/播放器深底用
+        // 浅图标，内容页随主题）。
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT,
+            ),
+            navigationBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT,
+            ),
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
         appState.load()
         handleDeepLink(intent)
         // 下载/媒体通知权限（API 33+）：不授则通知不展示，服务照常
@@ -320,6 +356,15 @@ fun LvguoApp(
     var rebindShowId by remember { mutableStateOf<String?>(null) }
     var showLibrarySettings by remember { mutableStateOf(false) }
     var fileBrowserSourceId by remember { mutableStateOf<String?>(null) }
+    // 首页是否正处 feed 真全屏（HomeScreen 内部 searching/榜单/
+    // 空列表都会退出全屏，主界面无从得知，由它回调上报）；初值
+    // 按持久化模式猜，避免冷启动先垫一帧再撤
+    var homeFeedOverlay by remember {
+        mutableStateOf(
+            appState.homeMode == HomeMode.FEED &&
+                appState.homeFollowKind != "file"
+        )
+    }
     var lastSharedBackup by remember { mutableStateOf("") }
 
     val context = LocalContext.current
@@ -501,6 +546,38 @@ fun LvguoApp(
             }
         }
         val hazeState = remember { HazeState() }
+        // 边到边 insets 分工（只垫一次，勿叠加）：feed/播放器
+        // 沉浸全屏不垫，视频铺到状态栏/导航栏下，悬浮控件各自
+        // 避 insets（feed 顶行/信息胶囊在 HomeScreen、播放器
+        // 控件自带 systemBars）；详情页底胶囊自带
+        // navigationBarsPadding，只垫顶部状态栏；其余内容页
+        // 顶部垫状态栏、底部垫导航栏与键盘的并集（取大不叠加，
+        // 列表原有 96 底栏避让在此之上照常成立）。TV 走 48/27
+        // 过扫描边距，不垫。横屏挖孔走 displayCutout 横向垫。
+        val noSubPage = detailDrama == null && !showResources &&
+            !showFileSources && !showDiagnostics &&
+            libraryShowId == null && rebindShowId == null &&
+            !showLibrarySettings
+        val immersive = !isTv && login == null &&
+            (playRequest != null ||
+                (tab == Tab.HOME && noSubPage && homeFeedOverlay))
+        val showingDetail = !isTv && login == null &&
+            playRequest == null && detailDrama != null &&
+            !showResources && !showFileSources && !showDiagnostics &&
+            libraryShowId == null && rebindShowId == null &&
+            !showLibrarySettings
+        // 栏图标明暗：feed/播放器深底恒浅图标；内容页随主题
+        // （浅色深图标、深色浅图标），切 tab/进出子页即时跟随
+        val view = LocalView.current
+        val lightBarIcons = immersive || dark
+        SideEffect {
+            (context as? android.app.Activity)?.window?.let { w ->
+                val controller = androidx.core.view.WindowCompat
+                    .getInsetsController(w, view)
+                controller.isAppearanceLightStatusBars = !lightBarIcons
+                controller.isAppearanceLightNavigationBars = !lightBarIcons
+            }
+        }
         Box(Modifier.fillMaxSize().background(scheme.background)) {
           Row(
             Modifier.fillMaxSize().padding(
@@ -526,7 +603,38 @@ fun LvguoApp(
                     }, icon = { com.lvguo.video.ui.LvIconView(t.icon, size = 22.dp) }, label = { Text(t.label) })
                 }
             }
-            Box(Modifier.weight(1f).fillMaxSize().hazeSource(hazeState)) {
+            Box(
+                Modifier.weight(1f).fillMaxSize()
+                    .then(
+                        when {
+                            immersive || isTv -> Modifier
+                            showingDetail -> Modifier
+                                .windowInsetsPadding(
+                                    WindowInsets.statusBars
+                                        .only(WindowInsetsSides.Top)
+                                )
+                                .windowInsetsPadding(
+                                    WindowInsets.displayCutout
+                                        .only(WindowInsetsSides.Horizontal)
+                                )
+                            else -> Modifier
+                                .windowInsetsPadding(
+                                    WindowInsets.statusBars
+                                        .only(WindowInsetsSides.Top)
+                                )
+                                .windowInsetsPadding(
+                                    WindowInsets.navigationBars
+                                        .union(WindowInsets.ime)
+                                        .only(WindowInsetsSides.Bottom)
+                                )
+                                .windowInsetsPadding(
+                                    WindowInsets.displayCutout
+                                        .only(WindowInsetsSides.Horizontal)
+                                )
+                        }
+                    )
+                    .hazeSource(hazeState)
+            ) {
                 val req = playRequest
                 val detail = detailDrama
                 when {
@@ -964,6 +1072,7 @@ fun LvguoApp(
                             onRefresh = { appState.refreshHome() },
                             onLoadMore = { appState.loadMoreHome() },
                             onModeChange = { appState.updateHomeMode(it) },
+                            onFeedOverlayChange = { homeFeedOverlay = it },
                             onFeedPageChanged = { appState.onFeedPageChanged(it) },
                             onFeedRetry = { appState.retryFeed(it) },
                             onFeedProgress = { drama, pos, dur ->
@@ -1197,6 +1306,15 @@ fun LvguoApp(
                     }
                     Row(
                         Modifier.align(Alignment.BottomEnd)
+                            // 沉浸/详情底未垫 insets 时自避导航栏，
+                            // 免得压住悬浮底栏（内容页已垫，不重复）
+                            .then(
+                                if (immersive || showingDetail) {
+                                    Modifier.navigationBarsPadding()
+                                } else {
+                                    Modifier
+                                }
+                            )
                             .padding(end = 16.dp, bottom = 96.dp)
                             .width(260.dp)
                             .clip(RoundedCornerShape(16.dp))
@@ -1257,6 +1375,13 @@ fun LvguoApp(
                 if (message != null) {
                     Snackbar(
                         modifier = Modifier.align(Alignment.BottomCenter)
+                            .then(
+                                if (immersive || showingDetail) {
+                                    Modifier.navigationBarsPadding()
+                                } else {
+                                    Modifier
+                                }
+                            )
                             .padding(horizontal = 16.dp, vertical = 92.dp),
                         action = {
                             TextButton(

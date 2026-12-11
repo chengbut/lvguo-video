@@ -54,6 +54,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -463,6 +465,9 @@ fun HomeScreen(
     onRefresh: () -> Unit = {},
     onLoadMore: () -> Unit = {},
     onModeChange: (HomeMode) -> Unit = {},
+    // feed 真全屏开关上报主界面：决定边到边是否垫 insets 与
+    // 状态栏图标明暗（searching/榜单/空列表退出全屏时同步）
+    onFeedOverlayChange: (Boolean) -> Unit = {},
     /** 推荐流：已 resolve 的第 1 集变体 / 取流错误 / 取流中（dramaId 为键）。 */
     feedVariants: Map<String, List<UiVariant>> = emptyMap(),
     feedErrors: Map<String, String> = emptyMap(),
@@ -532,6 +537,7 @@ fun HomeScreen(
             mode == HomeMode.FEED && !isTv && hasModule &&
             items.isNotEmpty()
         val headerButtonSize = if (feedOverlay) 36.dp else 38.dp
+        LaunchedEffect(feedOverlay) { onFeedOverlayChange(feedOverlay) }
         @Composable
         fun HomeHeader() {
             // iOS 悬浮页头：h16/top4、源名胶囊高 36、圆钮 36；
@@ -1142,7 +1148,12 @@ fun HomeScreen(
     if (feedOverlay) {
         // 真全屏悬浮层：只有顶行（源胶囊+搜索）；分类/榜单胶囊
         // 行不进 feed。warning 错误卡仍要看得见，单独悬浮在顶行下
-        Column(Modifier.align(Alignment.TopStart).fillMaxWidth()) {
+        // 视频铺到状态栏下，悬浮顶行自避状态栏 inset（主界面
+        // 沉浸态不垫），顶行落在状态栏正下方不被图标压住
+        Column(
+            Modifier.align(Alignment.TopStart).fillMaxWidth()
+                .statusBarsPadding()
+        ) {
             HomeHeader()
             if (warning.isNotBlank()) {
                 Row(
@@ -1431,11 +1442,14 @@ private fun FeedPage(
         // 信息胶囊（对齐 iOS 截图）：剧名+第1集+箭头合并一个
         // white .22 胶囊，h12/v8、spacing 8、剧名 headline 17
         // semibold、集数 caption semibold 12 white .9、箭头 12 bold；
-        // 容器 h16、底距 96（安全区 34 + 标签栏区 62）。简介整段
+        // 容器 h16、底距 = 导航栏 inset + 86（底栏底距 10 +
+        // 栏高 66 + 间隔 10，胶囊恒在悬浮底栏上方，三键导航
+        // 也不被压）。简介整段
         // 不显示（iOS 已删）。点胶囊进全屏播放（详情走网格/搜索）
         Row(
             Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, bottom = 96.dp),
+                .navigationBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, bottom = 86.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
