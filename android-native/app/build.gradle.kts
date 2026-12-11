@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 258 // 258 照抄iOS播放详情截图 响应式
+        versionCode = 259 // 259 首页刷视频加速 mpv相邻预载 取流并行
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

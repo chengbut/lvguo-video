@@ -71,6 +71,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -1181,7 +1182,7 @@ fun HomeScreen(
                             // 下一页提前组合：影子预备播放器先
                             // prepare，滑到即播（有界预备池，
                             // 只预备下一条）
-                            beyondViewportPageCount = 1,
+                            beyondViewportPageCount = 2,
                             pageSpacing = 0.dp,
                         ) { page ->
                             val drama = items[page]
@@ -1190,6 +1191,7 @@ fun HomeScreen(
                                 pageHeight = pageHeight,
                                 isCurrent = page == pager.currentPage,
                                 isNext = page == pager.currentPage + 1,
+                                isPrev = page == pager.currentPage - 1,
                                 feedActive = feedActive,
                                 blurCover = blurCovers,
                                 variants = feedVariants[drama.id].orEmpty(),
@@ -1315,6 +1317,7 @@ private fun FeedPage(
     pageHeight: Dp,
     isCurrent: Boolean,
     isNext: Boolean = false,
+    isPrev: Boolean = false,
     feedActive: Boolean = true,
     blurCover: Boolean = false,
     /** 本条全部变体（VariantGate 探测排序，首项默认）；播放失败
@@ -1491,11 +1494,14 @@ private fun FeedPage(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // libmpv feed 页（带密钥 MP4）：只当前页建引擎，循环播、
-    // 先静音暂停等仲裁；滑走/换源/出错即释放（不进影子池，
-    // mpv 实例重且 surface 绑定强，池化收益不抵风险）
-    val mpvEngine = if (isCurrent && mpvVariant != null &&
-        playError.isEmpty()
+    // libmpv feed 页（带密钥 MP4）259 刷视频加速：当前页播、
+    // 上/下一页相邻预载（暂停静音先拉流缓冲，滑到只挂
+    // surface+取消暂停，免从零 load 转圈）；旧版只当前页建
+    // 引擎，每滑一条都重新取流缓冲，是刷不快主因。相邻页
+    // 出错不换源（等滑到当前页再由恢复链处理）。
+    val isCurrentState = rememberUpdatedState(isCurrent)
+    val mpvEngine = if ((isCurrent || isNext || isPrev) &&
+        mpvVariant != null && playError.isEmpty()
     ) {
         remember(drama.id, mpvVariant.url, variantIndex, retryTick) {
             MpvEngine.create(
@@ -1511,7 +1517,7 @@ private fun FeedPage(
                         com.lvguo.video.data.DiaryStore.add(
                             "推荐流mpv播放报错：《${drama.title}》$message",
                         )
-                        advanceOrFail(message)
+                        if (isCurrentState.value) advanceOrFail(message)
                     }
                 },
             )?.also { engine ->
@@ -1521,8 +1527,9 @@ private fun FeedPage(
                     keyHex = mpvKeyHex(mpvVariant) ?: "",
                     startMs = positionMs.longValue,
                     loop = true,
-                    autoplay = true,
-                    muted = false,
+                    autoplay = isCurrent,
+                    muted = !isCurrent,
+                    preload = !isCurrent,
                     proxyUrl = mpvProxyFor(
                         drama.source.ifBlank { null },
                     ),
@@ -1553,7 +1560,8 @@ private fun FeedPage(
                 advanceOrFail("起播超时")
             }
         }
-        LaunchedEffect(mpvEngine) {
+        LaunchedEffect(mpvEngine, isCurrent) {
+            if (!isCurrent) return@LaunchedEffect
             while (true) {
                 positionMs.longValue = mpvEngine.positionMs()
                 if (!firstFrameSeen && mpvEngine.isPlaying &&

@@ -31,7 +31,7 @@ object VariantGate {
     private const val PROBE_BYTES = 64 * 1024
     private const val CONNECT_TIMEOUT_MS = 3_000
     private const val READ_TIMEOUT_MS = 3_000
-    private const val TOTAL_CAP_MS = 4_000L
+    private const val TOTAL_CAP_MS = 2_000L
     private const val CACHE_TTL_MS = 5 * 60 * 1_000L
     // 不可达结论只短缓存：403/超时可能是瞬时风控，长缓存会把
     // 已恢复的源一直判死（恢复链也不许选它）
@@ -118,6 +118,24 @@ object VariantGate {
             variants[0].decryptionKeyHex.isBlank()
         ) {
             return variants
+        }
+        // 259 取流快路：所选带密钥且非 HLS/DASH（按地址判）走
+        // libmpv 解密，探针结论不改选（chosenPinned）、KID 也
+        // 用不上——旧版仍全量探针堵住 resolve 最长 4 秒，刷
+        // 视频每条都等。直接按原计划返回，死链由播放恢复链
+        // 顺位换源。HLS/DASH 带钥走 ClearKey 仍需探 KID。
+        val chosen0 = variants.indexOfFirst { it.isDefault }
+            .takeIf { it >= 0 } ?: 0
+        val chosenUrl = variants[chosen0].url.lowercase()
+        if (variants[chosen0].decryptionKeyHex.isNotBlank() &&
+            ".m3u8" !in chosenUrl && ".mpd" !in chosenUrl
+        ) {
+            DiaryStore.add("变体门控快路：所选带密钥走libmpv，跳过探针直接取流")
+            return listOf(chosen0).plus(
+                variants.indices.filter { it != chosen0 }
+            ).mapIndexed { rank, i ->
+                variants[i].copy(isDefault = rank == 0)
+            }
         }
         val probes = probeAll(variants, sourceId)
         val oldIndex = variants.indexOfFirst { it.isDefault }

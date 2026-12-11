@@ -266,6 +266,7 @@ class MpvEngine private constructor(
         muted: Boolean = false,
         speed: Float = 1f,
         proxyUrl: String? = null,
+        preload: Boolean = false,
     ) {
         if (released) return
         hwdecIndex = 0
@@ -277,7 +278,9 @@ class MpvEngine private constructor(
             "mpv路由：加密MP4走libmpv 主机 ${hostOf(url)} " +
                 "循环=$loop 起播=${startMs}ms",
         )
-        if (surfaceAttached) {
+        if (surfaceAttached || preload) {
+            // 预载不等 surface：暂停静音先拉流进 demuxer 缓存，
+            // 滑到挂 surface 即出画面
             executeLoad(request)
         } else {
             pendingLoad = request
@@ -549,8 +552,8 @@ class MpvEngine private constructor(
         runCatching { mpv.command(arrayOf("stop")) }
         runCatching { mpv.detachSurface() }
         synchronized(poolLock) {
-            if (parked == null) {
-                parked = this
+            if (parkedEngines.size < 2) {
+                parkedEngines.add(this)
                 return
             }
         }
@@ -570,12 +573,14 @@ class MpvEngine private constructor(
                 "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
 
         private val poolLock = Any()
-        @Volatile private var parked: MpvEngine? = null
+        private val parkedEngines = ArrayDeque<MpvEngine>()
 
         /** 应用启动后后台预热一个引擎进池，首播免 init 等待。 */
         fun prewarm(context: Context) {
             Thread {
-                synchronized(poolLock) { if (parked != null) return@Thread }
+                synchronized(poolLock) {
+                    if (parkedEngines.isNotEmpty()) return@Thread
+                }
                 create(context, object : Listener {})?.release()
             }.apply { isDaemon = true; name = "mpv-prewarm" }.start()
         }
@@ -583,8 +588,7 @@ class MpvEngine private constructor(
         /** 创建失败（.so 缺失/ABI 不符）返回 null，UI 走恢复链。 */
         fun create(context: Context, listener: Listener): MpvEngine? {
             synchronized(poolLock) {
-                parked?.let { engine ->
-                    parked = null
+                parkedEngines.removeLastOrNull()?.let { engine ->
                     engine.listener = listener
                     engine.hwdecIndex = 0
                     engine.firstFrameSeen = false

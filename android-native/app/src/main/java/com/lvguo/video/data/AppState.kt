@@ -1468,11 +1468,12 @@ class AppState(context: Context) {
      * 只写缓存不写播放状态，失败静默，新鲜命中不重复）。
      */
     fun prefetchNeighbors(drama: UiDrama, chapterIndex: Int, total: Int) {
-        scope.launch {
-            for (target in listOf(chapterIndex + 1, chapterIndex - 1)) {
-                if (target !in 0 until total) continue
-                val cachedAt = variantCache["${drama.id}#$target"]?.second ?: 0L
-                if (System.currentTimeMillis() - cachedAt < 300_000L) continue
+        // 上/下一集并行预解析（旧版顺序等上一集取完才取下一集）
+        for (target in listOf(chapterIndex + 1, chapterIndex - 1)) {
+            if (target !in 0 until total) continue
+            val cachedAt = variantCache["${drama.id}#$target"]?.second ?: 0L
+            if (System.currentTimeMillis() - cachedAt < 300_000L) continue
+            scope.launch {
                 runCatching { resolveVariants(drama, target, force = false) }
             }
         }
@@ -1499,13 +1500,22 @@ class AppState(context: Context) {
         // 记停留位置：切 tab/进详情返回后恢复到这一条，不回第一条
         feedPageIndex = index
         feedPageItemId = items[index].id
+        // 259 多线程取流：当前条优先发起，下三条并行 resolve
+        // （模块实例池 4 路真并行，in-flight 去重），快滑时
+        // 地址已就绪、相邻页 mpv 已预载缓冲；详情/封面随后
+        // 并行预取，不堵取流。旧版只预取 +1/+2 且详情先行
+        // 抢实例池。
         resolveFeed(items[index])
+        for (offset in 1..3) {
+            items.getOrNull(index + offset)?.let { resolveFeed(it) }
+        }
+        items.getOrNull(index - 1)?.let { resolveFeed(it) }
         prefetchDetail(items[index])
         items.getOrNull(index + 1)?.let { prefetchDetail(it) }
-        // 预取下一条（影子预备播放器要用）与下下条地址（对齐 iOS +1/+2 预热）
-        items.getOrNull(index + 1)?.let { resolveFeed(it) }
-        items.getOrNull(index + 2)?.let { resolveFeed(it) }
-        if (index >= items.size - 3) loadMoreHome()
+        CoverLoader.prefetch(
+            (index..index + 3).mapNotNull { items.getOrNull(it)?.coverUrl }
+        )
+        if (index >= items.size - 4) loadMoreHome()
     }
 
     fun retryFeed(drama: UiDrama) {
