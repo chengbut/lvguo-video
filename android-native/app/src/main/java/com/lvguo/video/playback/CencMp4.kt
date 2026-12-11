@@ -650,76 +650,99 @@ object CencMp4 {
         originalFormat: String,
         scheme: String,
     ): Protection {
-        // size(4)+type(4)+version/flags(4)+reserved(1)
-        // +[v1: crypt/skip 各 4bit 一字节]+isProtected(1)+IVSize(1)+KID(16)
-        // +[IVSize=0 且受保护: constantIVSize(1)+constantIV]
-        var pos = tenc.start + 8
-        need(moov, tenc, pos, 5)
-        val version = u8(moov, pos)
+        // tenc 有两种字段布局，真实流两种都出现过：
+        //  ISO 23001-7: vf(4)+reserved(1)+[v1 pattern(1)]
+        //               +isProtected(1)+IVSize(1)+KID(16)
+        //  FFmpeg legacy: vf(4)+[v1 pattern(1)]
+        //               +isProtected(1)+IVSize(1)+KID(16)（无 reserved）
+        // 红果 CDN 流是 legacy 布局：旧代码只按 ISO 读，错位 1 字节
+        // 把 KID 首字节读成 IVSize，日记实锤
+        // "tenc per-sample IV 长度非法: 1" 全量失败（252/253）。
+        // FFmpeg 上游同样双布局解析。消歧：两种候选都试，
+        // isProtected 须 0/1、IVSize 须 0/8/16、且字段恰好
+        // 消费到盒尾（constant IV 除外），取唯一合理者；
+        // 都合理时优先恰好贴合盒长的。
+        need(moov, tenc, tenc.start + 8, 4)
+        val version = u8(moov, tenc.start + 8)
         if (version > 1) {
-            // 未知 tenc 版本布局可能不同，按 v0 硬解会错位读
-            // isProtected/IV/KID，明确报错
             throw CencParseException("tenc 版本不支持: $version")
         }
-        pos += 4 // version/flags
-        pos += 1 // reserved
-        var cryptBlocks = 0
-        var skipBlocks = 0
-        if (version == 1) {
-            need(moov, tenc, pos, 1)
-            val pattern = u8(moov, pos)
-            cryptBlocks = pattern ushr 4
-            skipBlocks = pattern and 0x0F
-            pos += 1
-        }
-        need(moov, tenc, pos, 2 + 16)
-        val isProtected = u8(moov, pos) != 0
-        val ivSize = u8(moov, pos + 1)
-        pos += 2
-        val kid = moov.copyOfRange(pos, pos + 16)
-        pos += 16
-        var constantIv: ByteArray? = null
-        if (ivSize == 0 && pos < tenc.end) {
-            // isProtected=0 但 senc 在场时也要 constant IV（parseTrack
-            // 以 senc 为准），故不以 isProtected 为读取前提；声明未
-            // 加密且 constant IV 形态非法时忽略，留待 senc 判定报错
-            val constantSize = u8(moov, pos)
-            if (constantSize == 8 || constantSize == 16) {
-                if (pos + 1 + constantSize <= tenc.end) {
+        val payload = tenc.start + 12 // size+type+version/flags
+        data class Candidate(
+            val cryptBlocks: Int,
+            val skipBlocks: Int,
+            val isProtected: Boolean,
+            val ivSize: Int,
+            val kid: ByteArray,
+            val constantIv: ByteArray?,
+            val exactFit: Boolean,
+        )
+        fun candidate(reservedBytes: Int): Candidate? {
+            var pos = payload + reservedBytes
+            var cryptBlocks = 0
+            var skipBlocks = 0
+            if (version == 1) {
+                if (pos >= tenc.end) return null
+                val pattern = u8(moov, pos)
+                cryptBlocks = pattern ushr 4
+                skipBlocks = pattern and 0x0F
+                pos += 1
+            }
+            if (pos + 2 + 16 > tenc.end) return null
+            val isProtectedByte = u8(moov, pos)
+            if (isProtectedByte > 1) return null
+            val ivSize = u8(moov, pos + 1)
+            if (ivSize != 0 && ivSize != 8 && ivSize != 16) return null
+            pos += 2
+            val kid = moov.copyOfRange(pos, pos + 16)
+            pos += 16
+            var constantIv: ByteArray? = null
+            if (ivSize == 0 && pos < tenc.end) {
+                val constantSize = u8(moov, pos)
+                if (constantSize != 8 && constantSize != 16) {
+                    if (isProtectedByte == 1) return null
+                } else if (pos + 1 + constantSize <= tenc.end) {
                     constantIv = normalizeIv(
                         moov.copyOfRange(pos + 1, pos + 1 + constantSize),
                     )
-                } else if (isProtected) {
-                    throw CencParseException("tenc 盒截断")
+                    pos += 1 + constantSize
+                } else if (isProtectedByte == 1) {
+                    return null
                 }
-            } else if (isProtected) {
-                throw CencParseException("tenc constant IV 长度非法: $constantSize")
+            } else if (isProtectedByte == 1 && ivSize == 0) {
+                return null
             }
-        } else if (isProtected && ivSize == 0) {
-            throw CencParseException("tenc 缺 constant IV")
+            if ((scheme == "cens" || scheme == "cbcs") &&
+                cryptBlocks == 0 && skipBlocks > 0
+            ) {
+                return null
+            }
+            return Candidate(
+                cryptBlocks, skipBlocks, isProtectedByte == 1,
+                ivSize, kid, constantIv, pos == tenc.end,
+            )
         }
-        if (isProtected && ivSize != 0 && ivSize != 8 && ivSize != 16) {
-            throw CencParseException("tenc per-sample IV 长度非法: $ivSize")
-        }
-        if ((scheme == "cens" || scheme == "cbcs") &&
-            cryptBlocks == 0 && skipBlocks > 0
-        ) {
-            throw CencParseException("tenc pattern 非法（crypt=0, skip>0）")
-        }
+        val candidates = listOfNotNull(candidate(1), candidate(0))
+        val chosen = candidates.firstOrNull { it.exactFit }
+            ?: candidates.firstOrNull()
+            ?: throw CencParseException(
+                "tenc 布局无法识别（version=$version 盒长=" +
+                    "${tenc.end - tenc.start}）",
+            )
         return Protection(
             entryType = entryType,
             originalFormat = originalFormat,
             scheme = scheme,
-            isProtected = isProtected,
-            cryptBlocks = cryptBlocks,
-            skipBlocks = skipBlocks,
-            perSampleIvSize = ivSize,
-            kidHex = if (kid.any { it != 0.toByte() }) {
-                kid.joinToString("") { "%02x".format(it) }
+            isProtected = chosen.isProtected,
+            cryptBlocks = chosen.cryptBlocks,
+            skipBlocks = chosen.skipBlocks,
+            perSampleIvSize = chosen.ivSize,
+            kidHex = if (chosen.kid.any { it != 0.toByte() }) {
+                chosen.kid.joinToString("") { "%02x".format(it) }
             } else {
                 ""
             },
-            constantIv = constantIv,
+            constantIv = chosen.constantIv,
         )
     }
 

@@ -88,8 +88,12 @@ object DiaryStore {
         get() = entries.joinToString("\n")
 
     fun add(message: String) {
+        // 253 教训：首页 feed 失败只记「播放报错/CENC解密层失败/
+        // 推荐流换源」，不落失败页标记，日记一直没上报、无从定位。
         val isFailure = !message.contains("日记自动上报") &&
-            message.contains("播放失败：")
+            (message.contains("播放失败：") ||
+                message.contains("播放报错：") ||
+                message.contains("CENC解密层失败"))
         var line = message
             .replace("\r\n", " ⏎ ").replace("\n", " ⏎ ").replace("\r", " ⏎ ")
         if (line.length > MAX_ENTRY_LENGTH) {
@@ -356,7 +360,10 @@ class DiaryUploader(
     }
 
     private fun scheduleDebounce() {
-        debounceJob?.cancel()
+        // 首个触发为准，不重置：feed 连环失败时旧实现每条都把
+        // 30 秒防抖推倒重来，上报永远等不到，用户关 App 就丢了
+        // （253 无日记记录即此因）。
+        if (debounceJob?.isActive == true) return
         debounceJob = scope.launch {
             delay(30_000)
             performUpload(Source.FAILURE)
