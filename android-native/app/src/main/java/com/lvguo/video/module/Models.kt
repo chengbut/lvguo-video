@@ -32,7 +32,12 @@ object ModuleJson {
         else -> 0L
     }
 
-    fun bool(value: Any?): Boolean = value as? Boolean ?: false
+    fun bool(value: Any?): Boolean = when (value) {
+        is Boolean -> value
+        is Number -> value.toInt() != 0
+        is String -> value.trim().lowercase() in setOf("true", "1")
+        else -> false
+    }
 
     fun stringArray(value: Any?): List<String> {
         val array = value as? JSONArray ?: return emptyList()

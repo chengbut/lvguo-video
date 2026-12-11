@@ -144,11 +144,20 @@ class HistoryStore(context: Context) {
     }
 
     @Synchronized
-    fun setFavorite(dramaId: String, favorite: Boolean) {
+    fun setFavorite(dramaId: String, favorite: Boolean, touch: Boolean = false) {
         val index = entries.indexOfFirst { it.dramaId == dramaId }
         if (index < 0) return
         val next = entries.toMutableList()
-        next[index] = next[index].copy(favorite = favorite)
+        // touch：本机收藏改动刷新 updatedAt，模块按新旧合并时
+        // 本机值才赢得了账号侧旧状态（同步合并路径不 touch）
+        next[index] = next[index].copy(
+            favorite = favorite,
+            updatedAt = if (touch) {
+                System.currentTimeMillis()
+            } else {
+                next[index].updatedAt
+            },
+        )
         entries = next
         save()
     }

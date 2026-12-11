@@ -1361,7 +1361,13 @@ class HostBridge(
         }
         try {
             stateDirectory.mkdirs()
-            file.writeText(text, Charsets.UTF_8)
+            // 原子写：账号会话等关键状态写一半崩溃不许留坏文件
+            val tmp = File(stateDirectory, file.name + ".tmp")
+            tmp.writeText(text, Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(text, Charsets.UTF_8)
+                tmp.delete()
+            }
             ""
         } catch (e: Exception) {
             "状态保存失败"
@@ -1370,13 +1376,39 @@ class HostBridge(
 
     // MARK: - host.cacheGet / cacheSet（内存缓存，语义同 Go moduleCache）
 
+    /**
+     * 持久缓存文件：模块把设备身份/账号会话/登录票据/同步
+     * 缓存放在 host.cache 里（键无冒号），只放内存的话进程
+     * 重启即丢——设备号一换，账号会话会被判异地、登录票据
+     * 取不回。无冒号键落盘到状态目录（带冒号的是详情/搜索
+     * 等内容缓存，只留内存）；值上限 512KB 防撑爆。
+     */
+    private fun cacheFile(key: String): File? {
+        if (key.contains(':') || key.isEmpty() || key.length > 128) return null
+        val safe = key.replace("/", "_").replace("..", "_")
+        return File(stateDirectory, "module-${manifest.id}-cache-$safe")
+    }
+
     fun cacheGetEnvelope(key: Any?): String {
-        val entry = cache[key.toString()]
+        val k = key.toString()
+        val entry = cache[k]
         if (entry != null) {
             if (entry.second in 1 until System.currentTimeMillis()) {
-                cache.remove(key.toString())
+                cache.remove(k)
             } else {
                 return envelope("value" to entry.first)
+            }
+        }
+        val file = cacheFile(k)
+        if (file != null && file.isFile && file.length() <= 512 shl 10) {
+            val text = try {
+                file.readText(Charsets.UTF_8)
+            } catch (e: Exception) {
+                ""
+            }
+            if (text.isNotEmpty()) {
+                cache[k] = text to 0L
+                return envelope("value" to text)
             }
         }
         return JSONObject().put("value", JSONObject.NULL).toString()
@@ -1385,13 +1417,31 @@ class HostBridge(
     fun cacheSet(key: Any?, value: Any?, ttlMs: Any?) {
         val k = key.toString()
         val v = value.toString()
-        if (v.isEmpty()) { // 空值即删键
+        if (v.isEmpty()) { // 空值即删键（含持久文件）
             cache.remove(k)
+            cacheFile(k)?.delete()
             return
         }
         val ttl = (ttlMs as? Number)?.toLong() ?: ttlMs.toString().toLongOrNull() ?: 0L
         val expires = if (ttl > 0) System.currentTimeMillis() + ttl else 0L
         cache[k] = v to expires
+        // 无过期时间的持久键同步落盘（见 cacheFile 说明）；
+        // 带 TTL 的是临时缓存，不落盘
+        if (ttl <= 0 && v.toByteArray(Charsets.UTF_8).size <= 512 shl 10) {
+            cacheFile(k)?.let { file ->
+                try {
+                    stateDirectory.mkdirs()
+                    val tmp = File(stateDirectory, file.name + ".tmp")
+                    tmp.writeText(v, Charsets.UTF_8)
+                    if (!tmp.renameTo(file)) {
+                        file.writeText(v, Charsets.UTF_8)
+                        tmp.delete()
+                    }
+                } catch (e: Exception) {
+                    // 落盘失败不打断模块，内存缓存仍在
+                }
+            }
+        }
         // 条数与总字节双限，超限先清过期、再确定性淘汰（不淘汰刚写入的键）
         if (cache.size <= 512 && cache.values.sumOf { it.first.length } <= 16 shl 20) return
         val now = System.currentTimeMillis()
@@ -2464,7 +2514,11 @@ var __hostObject = {
     return env.value;
   },
   saveState: function (name, value) {
-    var err = __bridge.saveState(String(name), String(value));
+    // 模块可能传对象（如 thl-device 设备身份）：JSON 编码落盘，
+    // 不能 String(value) 存成 [object Object] 把状态写坏
+    var text = value === null || value === undefined ? ''
+      : (typeof value === 'string' ? value : JSON.stringify(value));
+    var err = __bridge.saveState(String(name), text);
     if (err) { throw new Error(err); }
   },
   log: function (message) { __bridge.log(String(message)); },
@@ -2480,7 +2534,8 @@ var __hostObject = {
   cacheSet: function (key, value, ttl) {
     __bridge.cacheSet(
       String(key),
-      value === null || value === undefined ? '' : String(value),
+      value === null || value === undefined ? ''
+        : (typeof value === 'string' ? value : JSON.stringify(value)),
       String(ttl || 0)
     );
   },

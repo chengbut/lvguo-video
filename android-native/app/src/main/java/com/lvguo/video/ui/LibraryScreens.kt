@@ -141,6 +141,7 @@ data class UiModuleItem(
     val loginStateText: String = "",     // 未登录/已登录/检测中…
     val accountName: String = "",
     val accountAvatarUrl: String = "",
+    val accountLoggedIn: Boolean = false,
     val isFileSource: Boolean = false,
 )
 
@@ -1266,7 +1267,6 @@ private fun AccountCapsule(
 fun MineScreen(
     settings: UiSettings,
     modules: List<UiModuleItem>,
-    accountName: String = "",
     onSettingsChange: (UiSettings) -> Unit = {},
     onOpenResources: () -> Unit = {},
     onOpenFileSources: () -> Unit = {},
@@ -1462,6 +1462,14 @@ fun MineScreen(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val first = loginModules.firstOrNull()
+                if (first != null && first.accountAvatarUrl.isNotBlank()) {
+                    CoverImage(
+                        first.accountAvatarUrl,
+                        first.accountName.ifBlank { first.name },
+                        Modifier.size(40.dp).clip(CircleShape),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                }
                 Column(
                     Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -1472,13 +1480,12 @@ fun MineScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        when {
-                            accountName.isNotBlank() -> "$accountName · 已登录"
-                            first != null ->
-                                first.accountName.ifBlank { first.name } +
-                                    " · " +
-                                    first.loginStateText.ifBlank { "未登录" }
-                            else -> "未登录"
+                        if (first != null) {
+                            first.accountName.ifBlank { first.name } +
+                                " · " +
+                                first.loginStateText.ifBlank { "检测中…" }
+                        } else {
+                            "没有带登录入口的模块"
                         },
                         fontSize = 13.sp, maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1490,7 +1497,10 @@ fun MineScreen(
                         onSyncHistory(first)
                     }
                     Spacer(Modifier.width(8.dp))
-                    AccountCapsule("登录", dark = true) {
+                    AccountCapsule(
+                        if (first.accountLoggedIn) "退出登录" else "登录",
+                        dark = true,
+                    ) {
                         onModuleLogin(first)
                     }
                 }
@@ -1517,7 +1527,7 @@ fun MineScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            m.loginStateText.ifBlank { "未登录" },
+                            m.loginStateText.ifBlank { "检测中…" },
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme
                                 .onSurfaceVariant,
@@ -1527,7 +1537,10 @@ fun MineScreen(
                         onSyncHistory(m)
                     }
                     Spacer(Modifier.width(8.dp))
-                    AccountCapsule("登录", dark = true) {
+                    AccountCapsule(
+                        if (m.accountLoggedIn) "退出登录" else "登录",
+                        dark = true,
+                    ) {
                         onModuleLogin(m)
                     }
                 }
@@ -2445,7 +2458,13 @@ fun ResourcesScreen(
                                 OutlinedButton(
                                     onClick = { onModuleLogin(m) },
                                 ) {
-                                    Text(m.loginStateText.ifBlank { "登录" })
+                                    Text(
+                                        if (m.accountLoggedIn) {
+                                            "退出登录"
+                                        } else {
+                                            "登录"
+                                        },
+                                    )
                                 }
                             }
                             TextButton(

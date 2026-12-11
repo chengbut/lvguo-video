@@ -1,5 +1,9 @@
 package com.lvguo.video.ui
 
+import android.webkit.CookieManager
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.clickable
@@ -52,6 +56,7 @@ fun LoginWebViewScreen(
     url: String,
     onClose: () -> Unit = {},
 ) {
+    var loadError by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -61,12 +66,15 @@ fun LoginWebViewScreen(
                 Modifier.glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                     .clickable { onClose() }
                     .padding(horizontal = 14.dp, vertical = 11.dp)
-            ) { Text("关闭", fontSize = 15.sp, fontWeight = FontWeight.Medium) }
+            ) { Text("完成", fontSize = 15.sp, fontWeight = FontWeight.Medium) }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text("$moduleName 登录", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                 Text(
-                    "登录在模块自己的页面内完成，绿果不收集账号信息",
+                    loadError.ifEmpty {
+                        "登录在模块自己的页面内完成，绿果不收集账号信息；" +
+                            "登录成功后点「完成」"
+                    },
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -77,8 +85,46 @@ fun LoginWebViewScreen(
                 WebView(ctx).apply {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
-                    webViewClient = WebViewClient()
+                    settings.mixedContentMode =
+                        WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    // 去掉 WebView 的 "; wv" 标记：部分登录服务
+                    // 对内嵌 WebView UA 直接拒绝发码/验码
+                    settings.userAgentString = settings.userAgentString
+                        .replace("; wv", "")
+                    CookieManager.getInstance().apply {
+                        setAcceptCookie(true)
+                        setAcceptThirdPartyCookies(this@apply, true)
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?,
+                        ) {
+                            if (request?.isForMainFrame == true) {
+                                loadError = "登录页加载失败：" +
+                                    (error?.description?.toString()
+                                        ?: "网络错误") +
+                                    "，请检查网络后重新打开"
+                            }
+                        }
+
+                        override fun onPageFinished(
+                            view: WebView?,
+                            finishedUrl: String?,
+                        ) {
+                            loadError = ""
+                            CookieManager.getInstance().flush()
+                        }
+                    }
+                    tag = url
                     loadUrl(url)
+                }
+            },
+            update = { view ->
+                if (view.tag != url) {
+                    view.tag = url
+                    view.loadUrl(url)
                 }
             },
             modifier = Modifier.fillMaxSize(),
