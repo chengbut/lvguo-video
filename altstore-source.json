@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "77",
+          "date": "2026-12-11T12:48:06+08:00",
+          "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.5.2/lvguo-2.5.2-ios-unsigned.ipa",
+          "localizedDescription": "播放窗口取数批量解密、登录修复",
+          "size": 15157991,
+          "version": "2.5.2"
+        },
+        {
           "buildVersion": "76",
           "date": "2026-12-11",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.5.1/lvguo-2.5.1-ios-unsigned.ipa",
