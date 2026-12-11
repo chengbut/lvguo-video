@@ -387,8 +387,9 @@ object CencMp4 {
         val offsets = sampleOffsets(moov, stbl, sizes)
         val sencData = senc?.let { parseSenc(moov, it, prot) }
             ?: throw CencParseException("加密轨道缺 senc（saiz/saio 辅助信息不支持）")
-        if (sencData.size > sizes.size) {
-            throw CencParseException("senc 样本数多于 stsz")
+        if (sencData.size != sizes.size) {
+            // senc 须覆盖每一样本；少了尾部样本会以密文直通解码器
+            throw CencParseException("senc 样本数与 stsz 不一致")
         }
 
         val result = ArrayList<CencSample>(sencData.size)
