@@ -196,6 +196,10 @@ fun DetailScreen(
     var playPushed by remember(drama.id) { mutableStateOf(false) }
     fun playAt(index: Int) {
         if (playPushed) return
+        if (index !in chapters.indices) {
+            localNotice = "选集还没加载好，稍等再点"
+            return
+        }
         if (!sourceInstalled) {
             localNotice = "源模块未安装或已停用，无法播放"
             return

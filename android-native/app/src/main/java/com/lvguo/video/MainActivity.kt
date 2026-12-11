@@ -484,6 +484,13 @@ fun LvguoApp(
         }
         fun play(d: UiDrama, chapters: List<com.lvguo.video.ui.UiChapter>,
                  index: Int, pos: Long = 0L) {
+            if (chapters.isEmpty() || index !in chapters.indices) {
+                com.lvguo.video.data.DiaryStore.add(
+                    "详情继续播放拦截：选集为空或集号越界 index=$index 集数=${chapters.size}",
+                )
+                appState.openDrama(d)
+                return
+            }
             appState.beginPlay(d, index)
             playRequest = PlayRequest(
                 drama = d, chapters = chapters, chapterIndex = index,
