@@ -53,7 +53,6 @@ import com.lvguo.video.data.AppState
 import com.lvguo.video.ui.DetailScreen
 import com.lvguo.video.ui.DiagnosticsScreen
 import com.lvguo.video.ui.DownloadsScreen
-import com.lvguo.video.ui.FavoritesScreen
 import com.lvguo.video.ui.FileSourcesScreen
 import com.lvguo.video.ui.GlassBottomBar
 import com.lvguo.video.ui.HistoryScreen

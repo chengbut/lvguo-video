@@ -473,48 +473,6 @@ private fun startOfDayOffset(days: Int): Long {
 }
 
 @Composable
-fun FavoritesScreen(
-    items: List<UiDrama>,
-    sourceName: String = "",
-    blurCovers: Boolean = false,
-    onOpen: (UiDrama) -> Unit = {},
-    onRemove: (UiDrama) -> Unit = {},
-    onClearAll: () -> Unit = {},
-) {
-    // 收藏页复用历史屏（favoritesOnly）在 MainActivity 接线；
-    // 此入口保留兼容旧调用，网格形态不变。
-    Column(Modifier.fillMaxSize()) {
-        PageHeader("收藏", if (items.isEmpty()) null else "清空当前源收藏", onClearAll)
-        if (sourceName.isNotBlank()) Text(
-            "当前源：$sourceName", fontSize = 12.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp),
-        )
-        if (items.isEmpty()) {
-            EmptyState("暂无收藏")
-            return@Column
-        }
-        LazyVerticalGrid(
-            GridCells.Fixed(gridColumns()), Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp,
-            ),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
-        ) {
-            items(items, key = { it.id }) { drama ->
-                Column {
-                    DramaCard(drama, blurCover = blurCovers) { onOpen(drama) }
-                    TextButton(onClick = { onRemove(drama) }) {
-                        Text("取消收藏", fontSize = 12.sp)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 fun DownloadsScreen(
     items: List<UiDownloadItem>,
     blurCovers: Boolean = false,
