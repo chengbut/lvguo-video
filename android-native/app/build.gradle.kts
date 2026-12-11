@@ -7,12 +7,12 @@ plugins {
 }
 android {
     namespace = "com.lvguo.video"
-    // libmpv 1.1.0 的 AAR aar-metadata 要求 minCompileSdk=37，
-    // compileSdk 35 时 checkAarMetadata 直接失败（255 CI 红因）。
-    // 只升 compileSdk，targetSdk 仍 34，运行时行为不变；
-    // AGP 8.6.1 未正式支持 37，警告抑制见 gradle.properties，
-    // CI 平台安装见 build-android-native.yml 的 setup-android。
-    compileSdk = 37
+    // libmpv 1.0.0 的 AAR aar-metadata 要求 minCompileSdk=36
+    // （1.1.0 要求 37，CI 的 setup-android 装不到 android-37，
+    // 故降 1.0.0）。只升 compileSdk，targetSdk 仍 34，运行时
+    // 行为不变；AGP 8.6.1 未正式支持 36，警告抑制见
+    // gradle.properties，CI 平台安装见 workflow setup-android。
+    compileSdk = 36
     defaultConfig {
         applicationId = "com.lvguo.video"
         minSdk = 26
@@ -98,7 +98,7 @@ dependencies {
     // Maven Central，minSdk 26，arm64+v7a+x86+x86_64
     // （abiFilters 只留 arm 两份）。旧 NextLib 软件内核与
     // 手写 CENC 解密层已删。
-    implementation("dev.jdtech.mpv:libmpv:1.1.0")
+    implementation("dev.jdtech.mpv:libmpv:1.0.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.mozilla:rhino:1.7.15")
     implementation("dev.chrisbanes.haze:haze:1.5.3")

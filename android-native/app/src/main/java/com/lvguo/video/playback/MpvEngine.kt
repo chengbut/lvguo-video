@@ -58,6 +58,11 @@ class MpvEngine private constructor(
     @Volatile private var fileLoaded = false
     @Volatile private var loadStartedAt = 0L
     @Volatile private var hwdecIndex = 0
+    // libmpv 1.0.0 的 EventObserver 只有 event(id)，无
+    // eventEndFile(reason,error)（1.1.0 才有，而 1.1.0 要求
+    // compileSdk 37、CI 装不到）。主动 loadfile replace 时
+    // 上一条的 END_FILE 须吞掉，否则误进恢复链。
+    @Volatile private var suppressNextEndFile = false
     @Volatile private var decoderHintSeen = false
     @Volatile private var lastErrorLog = ""
     @Volatile private var aspectMode = "fit"
@@ -88,19 +93,26 @@ class MpvEngine private constructor(
                     post { listener.onBufferingChanged(false) }
                 }
                 MPVLib.MpvEvent.MPV_EVENT_VIDEO_RECONFIG -> reportVideoSize()
-            }
-        }
-
-        override fun eventEndFile(reason: Int, error: Int) {
-            if (released || currentLoad == null) return
-            when (reason) {
-                MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_EOF ->
-                    post { listener.onEnded() }
-                MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR ->
-                    handleLoadError(error)
-                // STOP/QUIT/REDIRECT：主动 stop 或重定向内部
-                // 处理，不算失败，不进恢复链
-                else -> Unit
+                MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
+                    if (suppressNextEndFile) {
+                        suppressNextEndFile = false
+                    } else if (!released && currentLoad != null) {
+                        // 1.0.0 无 reason：以 eof-reached / 播放
+                        // 位置贴近时长判自然结束，其余按失败进
+                        // 恢复链（error 码未知，记 -1，细节看
+                        // mpv 日志行）。
+                        val dur = durationMs()
+                        val pos = positionMs()
+                        val eof = runCatching {
+                            mpv.getPropertyBoolean("eof-reached")
+                        }.getOrNull() == true
+                        if (eof || (dur > 0 && pos >= dur - 1_500)) {
+                            post { listener.onEnded() }
+                        } else {
+                            handleLoadError(-1)
+                        }
+                    }
+                }
             }
         }
 
@@ -152,7 +164,8 @@ class MpvEngine private constructor(
     init {
         mpv.addObserver(observer)
         mpv.addLogObserver(logObserver)
-        runCatching { mpv.requestLogMessages("warn") }
+        // 1.0.0 无 requestLogMessages，日志级别走默认，
+        // logObserver 里只收 error/fatal 进日记。
         // 选项必须在 init 前定（vo/gpu-context/hwdec/ao 是
         // 初始化期选项，init 后改不生效或需重建 vo）
         setOption("vo", "gpu")
@@ -250,6 +263,7 @@ class MpvEngine private constructor(
 
     private fun executeLoad(request: LoadRequest) {
         if (released) return
+        if (currentLoad != null) suppressNextEndFile = true
         currentLoad = request
         firstFrameSeen = false
         fileLoaded = false
