@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -258,7 +259,17 @@ fun DetailScreen(
         val episodeRows = remember(visible, episodeColumns) {
             visible.chunked(episodeColumns)
         }
-        LazyColumn(Modifier.fillMaxSize()) {
+        // 响应式（256）：宽屏/横屏/平板内容限宽居中，不按
+        // 固定数值拉满；窄屏占满。边距随宽度分档。
+        val contentMax = when {
+            maxWidth >= 840.dp -> 760.dp
+            maxWidth >= 600.dp -> 640.dp
+            else -> maxWidth
+        }
+        LazyColumn(
+            Modifier.fillMaxSize().widthIn(max = contentMax)
+                .align(Alignment.TopCenter)
+        ) {
             item {
                 if (isTv) {
                     // 电视详情（11.5）：大图背景头图 + 大号遥控钮，
