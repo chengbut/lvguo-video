@@ -900,10 +900,29 @@ fun PlayerScreen(
         // 第二次报错被吞、黑屏死锁）
         if (recoveryInFlight || failureText.isNotBlank()) return
         if (error != null) {
+            // errorCode + cause 链（类名+消息，脱敏截断）：
+            // 只记 errorCodeName 分不清是网络/解密/解码哪一层挂的
+            val causes = generateSequence(error.cause) { it.cause }
+                .take(4)
+                .joinToString(" <- ") {
+                    "${it.javaClass.simpleName}: ${it.message ?: ""}"
+                }
             DiaryStore.add(
-                "播放报错：${error.errorCodeName} 主机 " +
+                "播放报错：${error.errorCodeName}(${error.errorCode}) 主机 " +
                     hostOf(variant?.url ?: "") +
-                    " ${sanitizeRaw(raw)}"
+                    (variant?.decryptionScheme?.takeIf { it.isNotBlank() }
+                        ?.let { " scheme=$it" } ?: "") +
+                    (if (variant?.decryptionKeyHex?.isNotBlank() == true) {
+                        " 带密钥"
+                    } else {
+                        ""
+                    }) +
+                    " ${sanitizeRaw(raw)}" +
+                    if (causes.isNotBlank()) {
+                        " cause=${sanitizeRaw(causes)}"
+                    } else {
+                        ""
+                    }
             )
         }
         val keepPos = player.currentPosition.coerceAtLeast(0)
@@ -928,14 +947,19 @@ fun PlayerScreen(
             PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
         )
         // 格式/解码类失败先自动换核重试一次（对齐 iOS 双内核兜底）：
-        // 换地址治不了的确定性失败，换内核才有意义。加密流不换——
-        // 解密只在系统内核路径，换过去必挂。放在排除集记账之前，
+        // 换地址治不了的确定性失败，换内核才有意义。带密钥的
+        // HLS/DASH 不换——ClearKey DRM 只在系统内核路径；带密钥
+        // MP4 走 DataSource 解密层，两核看到的都是明文，可以换。
+        // 放在排除集记账之前，
         // 免得同变体换核成功后还背着排除标记毒化后续恢复链。
         // kernelOverride 钉住目标核，否则 reload 触发的 load effect
         // 重新路由会把刚换的核又换回去。
         val failedVariant = variant
+        val drmBound = failedVariant != null &&
+            failedVariant.decryptionKeyHex.isNotBlank() &&
+            failedVariant.probeContainer.uppercase() in setOf("HLS", "DASH")
         if ((isFormat || isDecoder) && !kernelSwitchUsed &&
-            failedVariant != null && failedVariant.decryptionKeyHex.isBlank()
+            failedVariant != null && !drmBound
         ) {
             kernelSwitchUsed = true
             val target = if (kernel == PlaybackKernel.SYSTEM) {

@@ -1,0 +1,877 @@
+package com.lvguo.video.playback
+
+import java.io.IOException
+import javax.crypto.Cipher
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Progressive MP4 CENC 解析与样本解密（纯逻辑，无 Android 依赖）。
+ *
+ * 背景：Media3 Mp4Extractor 对 progressive MP4 不触发 ClearKey DRM，
+ * 加密样本被直接喂解码器导致黑屏。解法是在 DataSource 层做等长变换：
+ * moov 内 encv/enca 还原为 frma 原格式、sinf/senc/saiz/saio/pssh
+ * 改名 free（长度不变、偏移不变），mdat 内加密子样本就地解密，
+ * Extractor 看到的就是普通明文 MP4。
+ *
+ * 支持 scheme：cenc（AES-CTR）、cens（CTR pattern）、
+ * cbc1（AES-CBC，尾部非整块明文）、cbcs（CBC pattern + constant IV，
+ * 每子样本重置 IV、链跨 skip 段、尾部非整块明文）。
+ * 密钥只在内存流转，绝不进日志/落盘。
+ */
+class CencParseException(message: String) : IOException(message)
+
+data class CencSubsample(val clearBytes: Int, val encryptedBytes: Long)
+
+class CencSample(
+    val offset: Long,
+    val size: Long,
+    val scheme: String,
+    val cryptBlocks: Int,
+    val skipBlocks: Int,
+    /** 已归一为 16 字节的 IV（8 字节 IV 右侧补零作 CTR counter）。 */
+    val iv: ByteArray,
+    val subsamples: List<CencSubsample>,
+) {
+    val end: Long get() = offset + size
+}
+
+class CencMp4Index(
+    val moovOffset: Long,
+    val transformedMoov: ByteArray,
+    /** 按文件偏移排序的加密样本。 */
+    val samples: List<CencSample>,
+    val schemes: Set<String>,
+    /** tenc default_KID hex（只在内存流转，调用方绝不许记日志值）。 */
+    val kidHex: String,
+    val distinctKidCount: Int,
+    val encryptedTrackCount: Int,
+) {
+    val moovEnd: Long get() = moovOffset + transformedMoov.size
+    val maxSampleSize: Long = samples.maxOfOrNull { it.size } ?: 0L
+
+    /** 与 [start, end) 相交的样本（按偏移升序）。 */
+    fun samplesIntersecting(start: Long, end: Long): List<CencSample> {
+        if (samples.isEmpty() || end <= start) return emptyList()
+        // 二分找第一个 offset >= end，其前样本才可能相交
+        var lo = 0
+        var hi = samples.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (samples[mid].offset < end) lo = mid + 1 else hi = mid
+        }
+        val result = ArrayList<CencSample>()
+        var i = lo - 1
+        while (i >= 0) {
+            val sample = samples[i]
+            // 更早样本的 end 必 <= offset+maxSampleSize，够不着就停
+            if (sample.offset + maxSampleSize <= start) break
+            if (sample.end > start) result.add(sample)
+            i--
+        }
+        result.reverse()
+        return result
+    }
+
+    /** 第一个 offset > [position] 的样本起点（无则 Long.MAX_VALUE）。 */
+    fun nextSampleStartAfter(position: Long): Long {
+        var lo = 0
+        var hi = samples.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (samples[mid].offset <= position) lo = mid + 1 else hi = mid
+        }
+        return if (lo < samples.size) samples[lo].offset else Long.MAX_VALUE
+    }
+
+    /** 解密整样本，返回新数组（入参密文不改动）。 */
+    fun decryptSample(sample: CencSample, cipherBytes: ByteArray, key: ByteArray): ByteArray {
+        require(cipherBytes.size.toLong() == sample.size) {
+            "样本字节数与 stsz 不一致"
+        }
+        val out = cipherBytes.copyOf()
+        val ranges = protectedRanges(sample)
+        when (sample.scheme) {
+            "cenc", "cens" -> decryptCtr(sample, out, key, ranges)
+            "cbc1" -> decryptCbc(sample, out, key, ranges, pattern = false, resetPerRange = false)
+            "cbcs" -> decryptCbc(sample, out, key, ranges, pattern = true, resetPerRange = true)
+            else -> throw CencParseException("不支持的 CENC scheme: ${sample.scheme}")
+        }
+        return out
+    }
+
+    /** 子样本表 -> 样本内受保护区间 [start, length]；无子样本表 = 整样本。 */
+    private fun protectedRanges(sample: CencSample): List<Pair<Int, Int>> {
+        if (sample.subsamples.isEmpty()) {
+            return listOf(0 to sample.size.toInt())
+        }
+        val ranges = ArrayList<Pair<Int, Int>>(sample.subsamples.size)
+        var pos = 0L
+        for (sub in sample.subsamples) {
+            pos += sub.clearBytes
+            if (sub.encryptedBytes > 0) {
+                ranges.add(pos.toInt() to sub.encryptedBytes.toInt())
+            }
+            pos += sub.encryptedBytes
+        }
+        return ranges
+    }
+
+    /**
+     * AES-CTR：counter 为完整 128 位大端递增。密钥流只随加密字节
+     * 推进——clear 间隔不推进、子样本间连续（含尾部非整块的
+     * 密钥流偏移延续到下一子样本，ISO 23001-7 cenc 口径）。
+     * cens 额外按 crypt/skip 块 pattern 跳过明文块，pattern 在
+     * 每个受保护区间起点重置；skip 块不推进密钥流。
+     */
+    private fun decryptCtr(
+        sample: CencSample,
+        out: ByteArray,
+        key: ByteArray,
+        ranges: List<Pair<Int, Int>>,
+    ) {
+        val stream = CtrStream(key, sample.iv)
+        val pattern = sample.scheme == "cens" &&
+            (sample.cryptBlocks > 0 || sample.skipBlocks > 0)
+        for ((start, length) in ranges) {
+            if (!pattern) {
+                stream.crypt(out, start, length)
+                continue
+            }
+            var pos = start
+            var remaining = length
+            while (remaining > 0) {
+                val cryptLen = minOf(sample.cryptBlocks * 16, remaining)
+                if (cryptLen > 0) stream.crypt(out, pos, cryptLen)
+                pos += cryptLen
+                remaining -= cryptLen
+                if (remaining <= 0) break
+                val skipLen = minOf(sample.skipBlocks * 16, remaining)
+                pos += skipLen
+                remaining -= skipLen
+                // crypt=0 已在解析期拒绝；skip=0 时纯连续加密
+                if (cryptLen == 0 && skipLen == 0) break
+            }
+        }
+    }
+
+    /**
+     * AES-CBC 整块解密，尾部非整块保持明文。
+     * cbc1：链跨子样本连续（上一受保护区间末块密文作下一区间 IV）。
+     * cbcs：每子样本以 constant IV 重置链，链跨 pattern 的 skip 段
+     * 连续（skip 块不更新链）；pattern 在每区间起点重置，
+     * crypt/skip 皆 0 = 全块加密（cbcs 音频口径）。
+     */
+    private fun decryptCbc(
+        sample: CencSample,
+        out: ByteArray,
+        key: ByteArray,
+        ranges: List<Pair<Int, Int>>,
+        pattern: Boolean,
+        resetPerRange: Boolean,
+    ) {
+        val cipher = Cipher.getInstance("AES/ECB/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"))
+        var chain = sample.iv.copyOf()
+        val block = ByteArray(16)
+        for ((start, length) in ranges) {
+            if (resetPerRange) chain = sample.iv.copyOf()
+            val blockCount = length / 16
+            for (b in 0 until blockCount) {
+                val encrypted = if (!pattern ||
+                    (sample.cryptBlocks == 0 && sample.skipBlocks == 0)
+                ) {
+                    true
+                } else {
+                    (b % (sample.cryptBlocks + sample.skipBlocks)) < sample.cryptBlocks
+                }
+                if (!encrypted) continue
+                val pos = start + b * 16
+                System.arraycopy(out, pos, block, 0, 16)
+                val plain = cipher.doFinal(block)
+                for (i in 0 until 16) {
+                    out[pos + i] = (plain[i].toInt() xor chain[i].toInt()).toByte()
+                }
+                chain = block.copyOf()
+            }
+        }
+    }
+
+    private class CtrStream(key: ByteArray, iv: ByteArray) {
+        private val cipher = Cipher.getInstance("AES/ECB/NoPadding").apply {
+            init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"))
+        }
+        private val counter = iv.copyOf(16)
+        private var keystream = ByteArray(0)
+        private var keystreamPos = 0
+
+        fun crypt(data: ByteArray, start: Int, length: Int) {
+            var pos = start
+            var remaining = length
+            while (remaining > 0) {
+                if (keystreamPos >= keystream.size) {
+                    keystream = cipher.doFinal(counter)
+                    incrementCounter()
+                    keystreamPos = 0
+                }
+                val take = minOf(remaining, keystream.size - keystreamPos)
+                for (i in 0 until take) {
+                    data[pos + i] = (data[pos + i].toInt() xor
+                        keystream[keystreamPos + i].toInt()).toByte()
+                }
+                pos += take
+                keystreamPos += take
+                remaining -= take
+            }
+        }
+
+        private fun incrementCounter() {
+            for (i in 15 downTo 0) {
+                val value = (counter[i].toInt() and 0xFF) + 1
+                counter[i] = value.toByte()
+                if (value <= 0xFF) break
+            }
+        }
+    }
+}
+
+object CencMp4 {
+    const val MAX_MOOV_BYTES = 16 * 1024 * 1024
+    private const val MAX_SAMPLES_PER_TRACK = 2_000_000
+    private const val MAX_TOTAL_SAMPLES = 4_000_000
+    private val SCHEMES = setOf("cenc", "cens", "cbc1", "cbcs")
+
+    /** 顶层盒头：size=-1 表示 size=0 且文件长未知（延伸至 EOF）。 */
+    data class TopBox(val type: String, val size: Long, val headerSize: Int)
+
+    /**
+     * 解析顶层盒头。[bytes] 为盒起点起的至多 16 字节；
+     * 不足 8 字节返回 null（EOF）。largesize 需 16 字节，
+     * 不足时抛错由调用方补读。
+     */
+    fun parseTopBoxHeader(bytes: ByteArray, offset: Long, fileLength: Long): TopBox? {
+        if (bytes.size < 8) return null
+        val type = asciiType(bytes, 4)
+            ?: throw CencParseException("不是 MP4：顶层盒类型非法")
+        val size32 = u32(bytes, 0)
+        return when {
+            size32 == 1L -> {
+                if (bytes.size < 16) {
+                    throw CencParseException("MP4 盒头截断（largesize）")
+                }
+                val large = u64(bytes, 8)
+                if (large < 16) throw CencParseException("MP4 largesize 非法")
+                TopBox(type, large, 16)
+            }
+            size32 == 0L -> TopBox(
+                type,
+                if (fileLength > offset) fileLength - offset else -1L,
+                8,
+            )
+            size32 < 8 -> throw CencParseException("MP4 盒大小非法")
+            else -> TopBox(type, size32, 8)
+        }
+    }
+
+    fun hexToBytes(hex: String): ByteArray? {
+        val text = hex.trim()
+        if (text.isEmpty() || text.length % 2 != 0) return null
+        val bytes = ByteArray(text.length / 2)
+        for (i in bytes.indices) {
+            val value = text.substring(i * 2, i * 2 + 2).toIntOrNull(16)
+                ?: return null
+            bytes[i] = value.toByte()
+        }
+        return bytes
+    }
+
+    /**
+     * 解析 moov 并生成等长变换后的 moov + 加密样本索引。
+     * [fileLength] 已知时校验样本偏移不越界，未知传 -1。
+     * 任何结构问题抛 [CencParseException]，绝不静默放行密文。
+     */
+    fun parseMoov(moov: ByteArray, moovOffset: Long, fileLength: Long): CencMp4Index {
+        if (moov.size > MAX_MOOV_BYTES) {
+            throw CencParseException("moov 超过 ${MAX_MOOV_BYTES / 1024 / 1024}MB 上限")
+        }
+        if (moov.size < 8 || asciiType(moov, 4) != "moov") {
+            throw CencParseException("不是 MP4：moov 盒头非法")
+        }
+        val transformed = moov.copyOf()
+        val moovBox = readBox(moov, 0, moov.size)
+            ?: throw CencParseException("moov 盒截断")
+        if (moovBox.end > moov.size) throw CencParseException("moov 盒截断")
+
+        val samples = ArrayList<CencSample>()
+        val schemes = LinkedHashSet<String>()
+        val kids = LinkedHashSet<String>()
+        var encryptedTracks = 0
+
+        for (child in children(moov, moovBox)) {
+            when (child.type) {
+                "pssh" -> renameBox(transformed, child, "free")
+                "trak" -> {
+                    val trackSamples = parseTrack(
+                        moov, transformed, child, fileLength, schemes, kids,
+                    )
+                    if (trackSamples != null) {
+                        encryptedTracks++
+                        samples.addAll(trackSamples)
+                        if (samples.size > MAX_TOTAL_SAMPLES) {
+                            throw CencParseException("加密样本数超限")
+                        }
+                    }
+                }
+            }
+        }
+        samples.sortBy { it.offset }
+        return CencMp4Index(
+            moovOffset = moovOffset,
+            transformedMoov = transformed,
+            samples = samples,
+            schemes = schemes,
+            kidHex = kids.firstOrNull() ?: "",
+            distinctKidCount = kids.size,
+            encryptedTrackCount = encryptedTracks,
+        )
+    }
+
+    /** 返回该轨加密样本；明文轨返回 null。 */
+    private fun parseTrack(
+        moov: ByteArray,
+        transformed: ByteArray,
+        trak: Box,
+        fileLength: Long,
+        schemes: MutableSet<String>,
+        kids: MutableSet<String>,
+    ): List<CencSample>? {
+        val mdia = findChild(moov, trak, "mdia") ?: return null
+        val minf = findChild(moov, mdia, "minf") ?: return null
+        val stbl = findChild(moov, minf, "stbl") ?: return null
+
+        // stbl 内加密元数据盒一律改名 free（等长，Extractor 忽略）
+        var senc: Box? = null
+        for (child in children(moov, stbl)) {
+            when (child.type) {
+                "senc" -> {
+                    senc = child
+                    renameBox(transformed, child, "free")
+                }
+                "saiz", "saio" -> renameBox(transformed, child, "free")
+            }
+        }
+
+        val stsd = findChild(moov, stbl, "stsd")
+            ?: throw CencParseException("轨道缺 stsd")
+        val entries = sampleEntries(moov, stsd)
+        var protection: Protection? = null
+        for (entry in entries) {
+            if (entry.type != "encv" && entry.type != "enca") continue
+            val parsed = parseProtection(moov, transformed, entry)
+            renameBox(transformed, entry, parsed.originalFormat)
+            if (protection == null) protection = parsed
+        }
+        val prot = protection ?: return null
+        if (!prot.isProtected) return null
+        if (prot.scheme !in SCHEMES) {
+            throw CencParseException("不支持的 CENC scheme: ${prot.scheme}")
+        }
+        schemes.add(prot.scheme)
+        if (prot.kidHex.isNotBlank()) kids.add(prot.kidHex)
+
+        val sizes = sampleSizes(moov, stbl)
+        if (sizes.isEmpty()) {
+            // 加密轨却无样本表：多半是 fragmented MP4（样本在 moof），
+            // 本层只处理 progressive，明确报错而非黑屏
+            throw CencParseException("加密轨道无样本表（疑似 fragmented MP4，不支持）")
+        }
+        val offsets = sampleOffsets(moov, stbl, sizes)
+        val sencData = senc?.let { parseSenc(moov, it, prot) }
+            ?: throw CencParseException("加密轨道缺 senc（saiz/saio 辅助信息不支持）")
+        if (sencData.size > sizes.size) {
+            throw CencParseException("senc 样本数多于 stsz")
+        }
+
+        val result = ArrayList<CencSample>(sencData.size)
+        for (i in sencData.indices) {
+            val size = sizes[i]
+            val offset = offsets[i]
+            if (offset < 0 || size < 0 ||
+                (fileLength > 0 && offset + size > fileLength)
+            ) {
+                throw CencParseException("样本偏移越界")
+            }
+            val (iv, subsamples) = sencData[i]
+            var accounted = 0L
+            for (sub in subsamples) {
+                accounted += sub.clearBytes + sub.encryptedBytes
+            }
+            if (accounted > size) {
+                throw CencParseException("子样本总长超过样本大小")
+            }
+            result.add(
+                CencSample(
+                    offset = offset,
+                    size = size,
+                    scheme = prot.scheme,
+                    cryptBlocks = prot.cryptBlocks,
+                    skipBlocks = prot.skipBlocks,
+                    iv = iv,
+                    subsamples = subsamples,
+                ),
+            )
+        }
+        return result
+    }
+
+    private class Protection(
+        val originalFormat: String,
+        val scheme: String,
+        val isProtected: Boolean,
+        val cryptBlocks: Int,
+        val skipBlocks: Int,
+        val perSampleIvSize: Int,
+        val kidHex: String,
+        val constantIv: ByteArray?,
+    )
+
+    /** 解析 encv/enca 的 sinf（frma/schm/schi>tenc），并把 sinf 改名 free。 */
+    private fun parseProtection(
+        moov: ByteArray,
+        transformed: ByteArray,
+        entry: Box,
+    ): Protection {
+        val sinf = findSinf(moov, entry)
+            ?: throw CencParseException("${entry.type} 缺 sinf")
+        renameBox(transformed, sinf, "free")
+        var frmaFormat = ""
+        var scheme = "cenc"
+        var tenc: Box? = null
+        for (child in children(moov, sinf)) {
+            when (child.type) {
+                "frma" -> {
+                    if (child.end - child.start >= 12) {
+                        frmaFormat = asciiType(moov, child.start + 8) ?: ""
+                    }
+                }
+                "schm" -> {
+                    // fullbox(4) + scheme_type(4) + scheme_version(4)
+                    if (child.end - child.start >= 16) {
+                        scheme = asciiType(moov, child.start + 12) ?: scheme
+                    }
+                }
+                "schi" -> tenc = findChild(moov, child, "tenc") ?: tenc
+            }
+        }
+        val originalFormat = when {
+            frmaFormat.isNotBlank() -> frmaFormat
+            entry.type == "enca" -> "mp4a"
+            else -> inferVisualFormat(moov, entry)
+                ?: throw CencParseException("encv 缺 frma 且无法推断原始格式")
+        }
+        val tencBox = tenc ?: throw CencParseException("${entry.type} 缺 tenc")
+        return parseTenc(moov, tencBox, originalFormat, scheme)
+    }
+
+    private fun parseTenc(
+        moov: ByteArray,
+        tenc: Box,
+        originalFormat: String,
+        scheme: String,
+    ): Protection {
+        // size(4)+type(4)+version/flags(4)+reserved(1)
+        // +[v1: crypt/skip 各 4bit 一字节]+isProtected(1)+IVSize(1)+KID(16)
+        // +[IVSize=0 且受保护: constantIVSize(1)+constantIV]
+        var pos = tenc.start + 8
+        need(moov, tenc, pos, 5)
+        val version = u8(moov, pos)
+        pos += 4 // version/flags
+        pos += 1 // reserved
+        var cryptBlocks = 0
+        var skipBlocks = 0
+        if (version == 1) {
+            need(moov, tenc, pos, 1)
+            val pattern = u8(moov, pos)
+            cryptBlocks = pattern ushr 4
+            skipBlocks = pattern and 0x0F
+            pos += 1
+        }
+        need(moov, tenc, pos, 2 + 16)
+        val isProtected = u8(moov, pos) != 0
+        val ivSize = u8(moov, pos + 1)
+        pos += 2
+        val kid = moov.copyOfRange(pos, pos + 16)
+        pos += 16
+        var constantIv: ByteArray? = null
+        if (isProtected && ivSize == 0) {
+            need(moov, tenc, pos, 1)
+            val constantSize = u8(moov, pos)
+            pos += 1
+            if (constantSize != 8 && constantSize != 16) {
+                throw CencParseException("tenc constant IV 长度非法: $constantSize")
+            }
+            need(moov, tenc, pos, constantSize)
+            constantIv = normalizeIv(moov.copyOfRange(pos, pos + constantSize))
+        }
+        if (isProtected && ivSize != 0 && ivSize != 8 && ivSize != 16) {
+            throw CencParseException("tenc per-sample IV 长度非法: $ivSize")
+        }
+        if ((scheme == "cens" || scheme == "cbcs") &&
+            cryptBlocks == 0 && skipBlocks > 0
+        ) {
+            throw CencParseException("tenc pattern 非法（crypt=0, skip>0）")
+        }
+        return Protection(
+            originalFormat = originalFormat,
+            scheme = scheme,
+            isProtected = isProtected,
+            cryptBlocks = cryptBlocks,
+            skipBlocks = skipBlocks,
+            perSampleIvSize = ivSize,
+            kidHex = if (kid.any { it != 0.toByte() }) {
+                kid.joinToString("") { "%02x".format(it) }
+            } else {
+                ""
+            },
+            constantIv = constantIv,
+        )
+    }
+
+    /** senc -> 每样本 (归一 IV, 子样本表)。 */
+    private fun parseSenc(
+        moov: ByteArray,
+        senc: Box,
+        prot: Protection,
+    ): List<Pair<ByteArray, List<CencSubsample>>> {
+        var pos = senc.start + 8
+        need(moov, senc, pos, 8)
+        val flags = (u32(moov, pos) and 0x00FF_FFFFL).toInt()
+        pos += 4
+        val sampleCount = u32(moov, pos)
+        pos += 4
+        if (sampleCount > MAX_SAMPLES_PER_TRACK) {
+            throw CencParseException("senc 样本数超限")
+        }
+        val hasSubsamples = flags and 0x000002 != 0
+        val result = ArrayList<Pair<ByteArray, List<CencSubsample>>>(
+            sampleCount.toInt(),
+        )
+        for (i in 0 until sampleCount.toInt()) {
+            val iv = when {
+                prot.perSampleIvSize > 0 -> {
+                    need(moov, senc, pos, prot.perSampleIvSize)
+                    val raw = moov.copyOfRange(pos, pos + prot.perSampleIvSize)
+                    pos += prot.perSampleIvSize
+                    normalizeIv(raw)
+                }
+                prot.constantIv != null -> prot.constantIv
+                else -> throw CencParseException("加密样本无 IV（tenc IVSize=0 且无 constant IV）")
+            }
+            val subsamples = if (hasSubsamples) {
+                need(moov, senc, pos, 2)
+                val count = u16(moov, pos)
+                pos += 2
+                val list = ArrayList<CencSubsample>(count)
+                for (j in 0 until count) {
+                    need(moov, senc, pos, 6)
+                    val clear = u16(moov, pos)
+                    val encrypted = u32(moov, pos + 2)
+                    pos += 6
+                    list.add(CencSubsample(clear, encrypted))
+                }
+                list
+            } else {
+                emptyList()
+            }
+            result.add(iv to subsamples)
+        }
+        return result
+    }
+
+    private fun sampleSizes(moov: ByteArray, stbl: Box): LongArray {
+        findChild(moov, stbl, "stsz")?.let { stsz ->
+            var pos = stsz.start + 8 + 4 // fullbox
+            need(moov, stsz, pos, 8)
+            val uniformSize = u32(moov, pos)
+            val count = u32(moov, pos + 4)
+            pos += 8
+            if (count > MAX_SAMPLES_PER_TRACK) {
+                throw CencParseException("stsz 样本数超限")
+            }
+            if (uniformSize > 0) return LongArray(count.toInt()) { uniformSize }
+            need(moov, stsz, pos, count.toInt() * 4)
+            return LongArray(count.toInt()) { u32(moov, pos + it * 4) }
+        }
+        findChild(moov, stbl, "stz2")?.let { stz2 ->
+            var pos = stz2.start + 8 + 4 // fullbox
+            need(moov, stz2, pos, 8)
+            val fieldSize = u8(moov, pos + 3)
+            val count = u32(moov, pos + 4)
+            pos += 8
+            if (count > MAX_SAMPLES_PER_TRACK) {
+                throw CencParseException("stz2 样本数超限")
+            }
+            return when (fieldSize) {
+                4 -> {
+                    need(moov, stz2, pos, (count.toInt() + 1) / 2)
+                    LongArray(count.toInt()) { i ->
+                        val byte = u8(moov, pos + i / 2)
+                        (if (i % 2 == 0) byte ushr 4 else byte and 0x0F).toLong()
+                    }
+                }
+                8 -> {
+                    need(moov, stz2, pos, count.toInt())
+                    LongArray(count.toInt()) { u8(moov, pos + it).toLong() }
+                }
+                16 -> {
+                    need(moov, stz2, pos, count.toInt() * 2)
+                    LongArray(count.toInt()) { u16(moov, pos + it * 2).toLong() }
+                }
+                else -> throw CencParseException("stz2 field_size 非法: $fieldSize")
+            }
+        }
+        throw CencParseException("轨道缺 stsz/stz2")
+    }
+
+    /** stsc + stco/co64 + 样本大小 -> 每样本文件偏移。 */
+    private fun sampleOffsets(
+        moov: ByteArray,
+        stbl: Box,
+        sizes: LongArray,
+    ): LongArray {
+        val stsc = findChild(moov, stbl, "stsc")
+            ?: throw CencParseException("轨道缺 stsc")
+        var pos = stsc.start + 8 + 4
+        need(moov, stsc, pos, 4)
+        val stscCount = u32(moov, pos).toInt()
+        pos += 4
+        if (stscCount <= 0) throw CencParseException("stsc 为空")
+        need(moov, stsc, pos, stscCount * 12)
+        // (firstChunk, samplesPerChunk)
+        val runs = ArrayList<Pair<Long, Long>>(stscCount)
+        for (i in 0 until stscCount) {
+            runs.add(u32(moov, pos + i * 12) to u32(moov, pos + i * 12 + 4))
+        }
+        if (runs.first().first != 1L) {
+            throw CencParseException("stsc first_chunk 不从 1 开始")
+        }
+
+        val chunkOffsets: LongArray = when {
+            findChild(moov, stbl, "stco") != null -> {
+                val stco = findChild(moov, stbl, "stco")!!
+                var p = stco.start + 8 + 4
+                need(moov, stco, p, 4)
+                val count = u32(moov, p).toInt()
+                p += 4
+                need(moov, stco, p, count * 4)
+                LongArray(count) { u32(moov, p + it * 4) }
+            }
+            findChild(moov, stbl, "co64") != null -> {
+                val co64 = findChild(moov, stbl, "co64")!!
+                var p = co64.start + 8 + 4
+                need(moov, co64, p, 4)
+                val count = u32(moov, p).toInt()
+                p += 4
+                need(moov, co64, p, count * 8)
+                LongArray(count) { u64(moov, p + it * 8) }
+            }
+            else -> throw CencParseException("轨道缺 stco/co64")
+        }
+        if (chunkOffsets.isEmpty()) throw CencParseException("chunk 偏移表为空")
+
+        val offsets = LongArray(sizes.size)
+        var sampleIndex = 0
+        var runIndex = 0
+        for (chunk in 1..chunkOffsets.size) {
+            while (runIndex + 1 < runs.size && runs[runIndex + 1].first <= chunk) {
+                runIndex++
+            }
+            val perChunk = runs[runIndex].second
+            var offset = chunkOffsets[chunk - 1]
+            var inChunk = 0L
+            while (inChunk < perChunk && sampleIndex < sizes.size) {
+                offsets[sampleIndex] = offset
+                offset += sizes[sampleIndex]
+                sampleIndex++
+                inChunk++
+            }
+            if (sampleIndex >= sizes.size) break
+        }
+        if (sampleIndex < sizes.size) {
+            throw CencParseException("stsc/stco 样本总数少于 stsz")
+        }
+        return offsets
+    }
+
+    // ---- 盒结构工具 ----
+
+    private class Box(val start: Int, val size: Int, val headerSize: Int, val type: String) {
+        val end: Int get() = start + size
+        val contentStart: Int get() = start + headerSize
+    }
+
+    private fun readBox(bytes: ByteArray, start: Int, limit: Int): Box? {
+        if (start + 8 > limit) return null
+        val type = asciiType(bytes, start + 4) ?: return null
+        val size32 = u32(bytes, start)
+        return when {
+            size32 == 1L -> {
+                if (start + 16 > limit) return null
+                val large = u64(bytes, start + 8)
+                if (large < 16 || large > Int.MAX_VALUE.toLong()) return null
+                Box(start, large.toInt(), 16, type)
+            }
+            size32 == 0L -> Box(start, limit - start, 8, type)
+            size32 < 8 || size32 > Int.MAX_VALUE -> null
+            else -> Box(start, size32.toInt(), 8, type)
+        }
+    }
+
+    private fun children(bytes: ByteArray, parent: Box, contentOffset: Int = 0): List<Box> {
+        val result = ArrayList<Box>()
+        var pos = parent.contentStart + contentOffset
+        while (pos + 8 <= parent.end) {
+            val box = readBox(bytes, pos, parent.end)
+                ?: throw CencParseException("${parent.type} 子盒结构非法")
+            if (box.end > parent.end) {
+                throw CencParseException("${parent.type} 子盒 ${box.type} 越界")
+            }
+            result.add(box)
+            pos = box.end
+        }
+        return result
+    }
+
+    private fun findChild(bytes: ByteArray, parent: Box, type: String): Box? =
+        children(bytes, parent).firstOrNull { it.type == type }
+
+    /** stsd：fullbox(4) + entry_count(4) 后为样本条目盒。 */
+    private fun sampleEntries(moov: ByteArray, stsd: Box): List<Box> {
+        need(moov, stsd, stsd.contentStart, 8)
+        val count = u32(moov, stsd.contentStart + 4)
+        val entries = children(moov, stsd, contentOffset = 8)
+        if (entries.size.toLong() < count) {
+            throw CencParseException("stsd 条目截断")
+        }
+        return entries
+    }
+
+    /**
+     * 在 encv/enca 条目内找 sinf 子盒。视觉条目子盒始于 +86；
+     * 音频条目随 version 为 +36/+52/+72。先按已知偏移解析盒链，
+     * 失败再扫描 sinf 签名并校验盒链（兼容非标准条目布局）。
+     */
+    private fun findSinf(moov: ByteArray, entry: Box): Box? {
+        val candidates = when (entry.type) {
+            "encv" -> listOf(86)
+            else -> {
+                val version = if (entry.start + 18 <= entry.end) {
+                    u16(moov, entry.start + 16)
+                } else {
+                    0
+                }
+                listOf(
+                    when (version) {
+                        1 -> 52
+                        2 -> 72
+                        else -> 36
+                    },
+                    36, 52, 64, 72,
+                ).distinct()
+            }
+        }
+        for (offset in candidates) {
+            val sinf = runCatching {
+                var pos = entry.start + offset
+                var found: Box? = null
+                while (pos + 8 <= entry.end) {
+                    val box = readBox(moov, pos, entry.end) ?: break
+                    if (box.end > entry.end) break
+                    if (box.type == "sinf") found = box
+                    pos = box.end
+                }
+                // 盒链须恰好走完条目，才认这个偏移
+                if (pos == entry.end) found else null
+            }.getOrNull()
+            if (sinf != null) return sinf
+        }
+        // 扫描兜底：找 "sinf" 且其盒大小落在条目内、子盒含 frma/schm/schi
+        var i = entry.start + 8
+        while (i + 8 <= entry.end) {
+            if (asciiType(moov, i + 4) == "sinf") {
+                val box = readBox(moov, i, entry.end)
+                if (box != null && box.end <= entry.end) {
+                    val inner = runCatching { children(moov, box) }
+                        .getOrDefault(emptyList())
+                    if (inner.any { it.type in setOf("frma", "schm", "schi") }) {
+                        return box
+                    }
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    private fun inferVisualFormat(moov: ByteArray, entry: Box): String? {
+        var pos = entry.start + 86
+        while (pos + 8 <= entry.end) {
+            val box = readBox(moov, pos, entry.end) ?: return null
+            if (box.end > entry.end) return null
+            when (box.type) {
+                "avcC" -> return "avc1"
+                "hvcC" -> return "hvc1"
+                "av1C" -> return "av01"
+                "vpcC" -> return "vp09"
+            }
+            pos = box.end
+        }
+        return null
+    }
+
+    private fun renameBox(transformed: ByteArray, box: Box, newType: String) {
+        require(newType.length == 4)
+        for (i in 0 until 4) {
+            transformed[box.start + 4 + i] = newType[i].code.toByte()
+        }
+    }
+
+    private fun normalizeIv(raw: ByteArray): ByteArray = when (raw.size) {
+        16 -> raw.copyOf()
+        8 -> ByteArray(16).also { raw.copyInto(it) }
+        else -> throw CencParseException("IV 长度非法: ${raw.size}")
+    }
+
+    private fun need(bytes: ByteArray, box: Box, pos: Int, length: Int) {
+        if (pos < box.start || length < 0 || pos + length > box.end ||
+            pos + length > bytes.size
+        ) {
+            throw CencParseException("${box.type} 盒截断")
+        }
+    }
+
+    private fun asciiType(bytes: ByteArray, pos: Int): String? {
+        if (pos < 0 || pos + 4 > bytes.size) return null
+        val chars = CharArray(4)
+        for (i in 0 until 4) {
+            val value = bytes[pos + i].toInt() and 0xFF
+            if (value < 0x20 || value > 0x7E) return null
+            chars[i] = value.toChar()
+        }
+        return String(chars)
+    }
+
+    private fun u8(bytes: ByteArray, pos: Int): Int =
+        bytes[pos].toInt() and 0xFF
+
+    private fun u16(bytes: ByteArray, pos: Int): Int =
+        (u8(bytes, pos) shl 8) or u8(bytes, pos + 1)
+
+    private fun u32(bytes: ByteArray, pos: Int): Long =
+        (u8(bytes, pos).toLong() shl 24) or
+            (u8(bytes, pos + 1).toLong() shl 16) or
+            (u8(bytes, pos + 2).toLong() shl 8) or
+            u8(bytes, pos + 3).toLong()
+
+    private fun u64(bytes: ByteArray, pos: Int): Long =
+        (u32(bytes, pos) shl 32) or u32(bytes, pos + 4)
+}

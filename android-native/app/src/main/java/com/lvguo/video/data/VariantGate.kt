@@ -30,9 +30,14 @@ object VariantGate {
     private const val READ_TIMEOUT_MS = 3_000
     private const val TOTAL_CAP_MS = 4_000L
     private const val CACHE_TTL_MS = 5 * 60 * 1_000L
+    // 不可达结论只短缓存：403/超时可能是瞬时风控，长缓存会把
+    // 已恢复的源一直判死（恢复链也不许选它）
+    private const val UNREACHABLE_CACHE_TTL_MS = 30 * 1_000L
     private const val MAX_PARALLEL = 6
+    private const val MAX_REDIRECTS = 5
+    private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
 
-    enum class Container { HLS, MP4, TS, UNKNOWN }
+    enum class Container { HLS, DASH, MP4, TS, UNKNOWN }
 
     /**
      * 单变体探测结论。encrypted/reachable 为 null 表示探测未能判定
@@ -53,7 +58,7 @@ object VariantGate {
     /**
      * 评分（越小越优先）。旧口径「未知 1 < 加密可达 2」会让没探明
      * 的死链压过已确认可达、且带 CENC 密钥能解的流——改成：
-     * 明文可达 0 < 加密可达带密钥 1（ClearKey 可解）< 加密可达
+     * 明文可达 0 < 加密可达带密钥 1（解密层/ClearKey 可解）< 加密可达
      * 无密钥 2（HLS AES-128 尚可播，CENC 无钥必挂）< 未知 3 <
      * 不可达 4（403 等明确拒绝，恢复链也不许再选）。
      */
@@ -140,6 +145,9 @@ object VariantGate {
                 decryptionKidHex = probes[i].kidHex
                     .ifBlank { variants[i].decryptionKidHex },
                 probeReachable = probes[i].reachable,
+                probeContainer = probes[i].container.name,
+                decryptionScheme = probes[i].scheme
+                    .ifBlank { variants[i].decryptionScheme },
             )
         }
     }
@@ -201,7 +209,14 @@ object VariantGate {
             )
         }
         val now = System.currentTimeMillis()
-        val cached = cache[url]?.takeIf { now - it.first < CACHE_TTL_MS }
+        val cached = cache[url]?.takeIf { (at, result) ->
+            val ttl = if (result.reachable == false) {
+                UNREACHABLE_CACHE_TTL_MS
+            } else {
+                CACHE_TTL_MS
+            }
+            now - at < ttl
+        }
         val raw = cached?.second ?: probeHttp(variant, url, sourceId).also {
             // 未知结论不缓存，下次给它重新探测的机会
             if (it.reachable != null) {
@@ -230,9 +245,13 @@ object VariantGate {
         return try {
             val fetched = fetchHead(url, variant.headers, sourceId)
             if (fetched.status != 200 && fetched.status != 206) {
-                // 403/404/5xx 等：不可达（容器/加密无从判定）
+                // 3xx（重定向跟随失败）/429/5xx 是瞬时或未知状态，
+                // 记未知不判死；只有 403/404 等明确拒绝才记不可达
+                val unknown = fetched.status in 300..399 ||
+                    fetched.status == 429 || fetched.status >= 500
                 return ProbeResult(
-                    reachable = false, status = fetched.status, host = host,
+                    reachable = if (unknown) null else false,
+                    status = fetched.status, host = host,
                 )
             }
             var classification = classify(
@@ -265,8 +284,9 @@ object VariantGate {
                 scheme = classification.scheme,
             )
         } catch (e: SocketTimeoutException) {
-            // 连接/读超时按不可达计（同 iOS 门控口径）
-            ProbeResult(reachable = false, status = 0, host = host)
+            // 超时记未知不判死：慢源/瞬时抖动不该被门控误杀，
+            // 播放器自身的超时与恢复链会处理真死链
+            ProbeResult(reachable = null, status = 0, host = host)
         } catch (e: Exception) {
             // 其余异常（DNS/TLS/重置等）记未知，不误杀可能可播的源
             ProbeResult(reachable = null, status = 0, host = host)
@@ -280,44 +300,68 @@ object VariantGate {
         val finalUrl: String,
     )
 
-    /** Range 取头 [PROBE_BYTES] 字节；请求头透传模块给的 headers。 */
+    /**
+     * Range 取头 [PROBE_BYTES] 字节；请求头透传模块给的 headers。
+     * 手动跟随重定向（含 http<->https 跨协议，HttpURLConnection
+     * 自动跟随不跨协议）；跨主机时不带 Cookie/Authorization。
+     * 跟随失败/超限时返回末次 3xx 状态，由调用方记未知不判死。
+     */
     private fun fetchHead(
         url: String,
         headers: Map<String, String>,
         sourceId: String?,
     ): Fetched {
-        val conn = ProxySettings.openHttp(url, sourceId)
-        try {
-            conn.connectTimeout = CONNECT_TIMEOUT_MS
-            conn.readTimeout = READ_TIMEOUT_MS
-            conn.instanceFollowRedirects = true
-            headers.forEach { (name, value) ->
-                // Range 由探测自己定，Host/Content-Length 交给连接层
-                if (name.isNotBlank() &&
-                    !name.equals("Range", true) &&
-                    !name.equals("Host", true) &&
-                    !name.equals("Content-Length", true)
-                ) {
-                    conn.setRequestProperty(name, value)
+        var currentUrl = url
+        val originalHost = hostOf(url)
+        var redirects = 0
+        while (true) {
+            val conn = ProxySettings.openHttp(currentUrl, sourceId)
+            try {
+                conn.connectTimeout = CONNECT_TIMEOUT_MS
+                conn.readTimeout = READ_TIMEOUT_MS
+                conn.instanceFollowRedirects = false
+                val sameHost = hostOf(currentUrl) == originalHost
+                headers.forEach { (name, value) ->
+                    // Range 由探测自己定，Host/Content-Length 交给连接层
+                    if (name.isNotBlank() &&
+                        !name.equals("Range", true) &&
+                        !name.equals("Host", true) &&
+                        !name.equals("Content-Length", true) &&
+                        (sameHost ||
+                            (!name.equals("Cookie", true) &&
+                                !name.equals("Authorization", true)))
+                    ) {
+                        conn.setRequestProperty(name, value)
+                    }
                 }
+                conn.setRequestProperty("Range", "bytes=0-${PROBE_BYTES - 1}")
+                conn.setRequestProperty("Accept-Encoding", "identity")
+                val status = conn.responseCode
+                if (status in REDIRECT_CODES) {
+                    val location = conn.getHeaderField("Location")
+                    if (!location.isNullOrBlank() &&
+                        ++redirects <= MAX_REDIRECTS
+                    ) {
+                        currentUrl = URL(URL(currentUrl), location).toString()
+                        continue
+                    }
+                    return Fetched(status, ByteArray(0), null, currentUrl)
+                }
+                val bytes = if (status == 200 || status == 206) {
+                    conn.inputStream.use { readUpTo(it, PROBE_BYTES) }
+                } else {
+                    ByteArray(0)
+                }
+                return Fetched(
+                    status = status,
+                    bytes = bytes,
+                    contentType = conn.contentType,
+                    // 重定向后的最终 URL 作相对子列表的解析基准
+                    finalUrl = currentUrl,
+                )
+            } finally {
+                conn.disconnect()
             }
-            conn.setRequestProperty("Range", "bytes=0-${PROBE_BYTES - 1}")
-            conn.setRequestProperty("Accept-Encoding", "identity")
-            val status = conn.responseCode
-            val bytes = if (status == 200 || status == 206) {
-                conn.inputStream.use { readUpTo(it, PROBE_BYTES) }
-            } else {
-                ByteArray(0)
-            }
-            return Fetched(
-                status = status,
-                bytes = bytes,
-                contentType = conn.contentType,
-                // 重定向后的最终 URL 作相对子列表的解析基准
-                finalUrl = conn.url?.toString() ?: url,
-            )
-        } finally {
-            conn.disconnect()
         }
     }
 
@@ -349,6 +393,15 @@ object VariantGate {
         val isHls = text.trimStart().startsWith("#EXTM3U") ||
             contentType?.contains("mpegurl", ignoreCase = true) == true
         if (isHls) return classifyHls(text, baseUrl)
+        if (text.contains("<MPD") ||
+            contentType?.contains("dash+xml", ignoreCase = true) == true
+        ) {
+            // DASH：ContentProtection 出现 = CENC 加密（走 ClearKey）
+            return Classification(
+                Container.DASH,
+                encrypted = text.contains("ContentProtection"),
+            )
+        }
         if (bytes.size >= 8 &&
             text.substring(4, 8) == "ftyp"
         ) {

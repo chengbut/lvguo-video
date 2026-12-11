@@ -142,6 +142,11 @@ data class UiVariant(
     /** VariantGate 探针可达结论：false = 明确不可达（如 403），
      *  恢复链/推荐流换源时绝不许再选它；null = 未探/未知。 */
     val probeReachable: Boolean? = null,
+    /** VariantGate 探针容器结论（HLS/DASH/MP4/TS/UNKNOWN，空=未探）：
+     *  带密钥时决定走 ClearKey（HLS/DASH）还是 CENC 解密层（MP4）。 */
+    val probeContainer: String = "",
+    /** schm scheme_type（如 cenc/cbcs，空=未探到；只记方案名）。 */
+    val decryptionScheme: String = "",
 )
 
 data class PlayRequest(

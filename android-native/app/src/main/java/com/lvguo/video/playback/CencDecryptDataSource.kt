@@ -1,0 +1,535 @@
+package com.lvguo.video.playback
+
+import android.net.Uri
+import androidx.media3.common.C
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.BaseDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import com.lvguo.video.data.DiaryStore
+import java.io.IOException
+import java.security.MessageDigest
+
+/**
+ * CENC 解密 DataSource 工厂：包装上游工厂（带模块 headers/代理的
+ * HTTP 或本地文件），对 progressive MP4 做等长解密变换后喂给
+ * Media3 Extractor（原理见 [CencMp4]）。
+ *
+ * 解析结果按 URL+密钥哈希缓存（密钥本身绝不进日志/落盘，
+ * 缓存键只用 SHA-256 哈希）；解密样本 LRU 上限 12MB。
+ * 服务器不支持 Range 时整文件下载兜底（上限 128MB，超限报错）。
+ * 解析失败抛 IOException 进恢复链，绝不把密文喂解码器黑屏。
+ */
+@OptIn(UnstableApi::class)
+class CencDecryptDataSourceFactory(
+    private val upstreamFactory: DataSource.Factory,
+    private val key: ByteArray,
+) : DataSource.Factory {
+
+    override fun createDataSource(): DataSource =
+        CencDecryptDataSource(upstreamFactory, key)
+
+    companion object {
+
+        /** URL+keyhash -> 解析缓存；access-order LRU，至多 4 条。 */
+        private val entries = object : LinkedHashMap<String, Entry>(
+            8, 0.75f, true,
+        ) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, Entry>,
+            ): Boolean = size > MAX_CACHED_ENTRIES
+        }
+
+        internal fun entryFor(uri: Uri, key: ByteArray): Entry {
+            val keyHash = MessageDigest.getInstance("SHA-256")
+                .digest(key)
+                .joinToString("") { "%02x".format(it) }
+            val cacheKey = "$uri#$keyHash"
+            return synchronized(entries) {
+                entries.getOrPut(cacheKey) { Entry() }
+            }
+        }
+    }
+
+    internal class Entry {
+        val lock = Any()
+        @Volatile var index: CencMp4Index? = null
+        @Volatile var wholeFile: ByteArray? = null
+        @Volatile var fileLength: Long = -1L
+        @Volatile var diaryLogged: Boolean = false
+        @Volatile var lastFailureDiaryAt: Long = 0L
+
+        private val sampleCache = LinkedHashMap<Long, ByteArray>(16, 0.75f, true)
+        private var sampleCacheBytes = 0L
+
+        fun cachedSample(offset: Long): ByteArray? =
+            synchronized(sampleCache) { sampleCache[offset] }
+
+        fun cacheSample(offset: Long, bytes: ByteArray) {
+            synchronized(sampleCache) {
+                sampleCache.remove(offset)?.let { sampleCacheBytes -= it.size }
+                sampleCache[offset] = bytes
+                sampleCacheBytes += bytes.size
+                val iterator = sampleCache.entries.iterator()
+                while (sampleCacheBytes > SAMPLE_CACHE_BYTES &&
+                    sampleCache.size > 1 && iterator.hasNext()
+                ) {
+                    val eldest = iterator.next()
+                    sampleCacheBytes -= eldest.value.size
+                    iterator.remove()
+                }
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private class CencDecryptDataSource(
+        private val upstreamFactory: DataSource.Factory,
+        private val key: ByteArray,
+    ) : BaseDataSource(false) {
+
+        private var entry: Entry? = null
+        private var index: CencMp4Index? = null
+        private var uri: Uri? = null
+        private var position = 0L
+        private var remaining = C.LENGTH_UNSET.toLong()
+        private var opened = false
+
+        // 明文直通段的上游流（跨到 moov/样本区时关闭重开）
+        private var passthrough: DataSource? = null
+        private var passthroughEnd = 0L
+
+        override fun open(dataSpec: DataSpec): Long {
+            uri = dataSpec.uri
+            transferInitializing(dataSpec)
+            val resolvedEntry = entryFor(dataSpec.uri, key)
+            entry = resolvedEntry
+            val resolvedIndex = ensureParsed(resolvedEntry, dataSpec.uri)
+            index = resolvedIndex
+            position = dataSpec.position
+            val fileLength = resolvedEntry.fileLength
+            remaining = when {
+                dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
+                fileLength >= 0 -> maxOf(0L, fileLength - position)
+                else -> C.LENGTH_UNSET.toLong()
+            }
+            opened = true
+            transferStarted(dataSpec)
+            return remaining
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            if (length == 0) return 0
+            if (remaining == 0L) return C.RESULT_END_OF_INPUT
+            val idx = index ?: return C.RESULT_END_OF_INPUT
+            val want = if (remaining == C.LENGTH_UNSET.toLong()) {
+                length
+            } else {
+                minOf(length.toLong(), remaining).toInt()
+            }
+            val read = when {
+                position >= idx.moovOffset && position < idx.moovEnd -> {
+                    closePassthrough()
+                    val start = (position - idx.moovOffset).toInt()
+                    val count = minOf(want, idx.transformedMoov.size - start)
+                    System.arraycopy(idx.transformedMoov, start, buffer, offset, count)
+                    count
+                }
+                else -> {
+                    val sample = idx.samplesIntersecting(position, position + 1)
+                        .firstOrNull()
+                    if (sample != null) {
+                        closePassthrough()
+                        val plain = decryptedSample(sample)
+                        val start = (position - sample.offset).toInt()
+                        val count = minOf(want, plain.size - start)
+                        System.arraycopy(plain, start, buffer, offset, count)
+                        count
+                    } else {
+                        readPassthrough(idx, buffer, offset, want)
+                    }
+                }
+            }
+            if (read > 0) {
+                position += read
+                if (remaining != C.LENGTH_UNSET.toLong()) remaining -= read
+                bytesTransferred(read)
+            } else if (read == C.RESULT_END_OF_INPUT) {
+                remaining = 0L
+            }
+            return read
+        }
+
+        private fun readPassthrough(
+            idx: CencMp4Index,
+            buffer: ByteArray,
+            offset: Int,
+            want: Int,
+        ): Int {
+            val whole = entry?.wholeFile
+            if (whole != null) {
+                if (position >= whole.size) return C.RESULT_END_OF_INPUT
+                val count = minOf(
+                    want.toLong(),
+                    whole.size - position,
+                    segmentEnd(idx) - position,
+                ).toInt()
+                System.arraycopy(whole, position.toInt(), buffer, offset, count)
+                return count
+            }
+            val end = segmentEnd(idx)
+            if (end <= position) return C.RESULT_END_OF_INPUT
+            var stream = passthrough
+            if (stream == null || position >= passthroughEnd) {
+                closePassthrough()
+                stream = upstreamFactory.createDataSource()
+                val segmentLength = if (end == Long.MAX_VALUE) {
+                    if (remaining == C.LENGTH_UNSET.toLong()) {
+                        C.LENGTH_UNSET.toLong()
+                    } else {
+                        remaining
+                    }
+                } else {
+                    minOf(end - position, remainingOrMax())
+                }
+                stream.open(
+                    DataSpec.Builder()
+                        .setUri(uri ?: throw IOException("CENC 解密层未打开"))
+                        .setPosition(position)
+                        .setLength(segmentLength)
+                        .build(),
+                )
+                passthrough = stream
+                passthroughEnd = if (segmentLength == C.LENGTH_UNSET.toLong()) {
+                    Long.MAX_VALUE
+                } else {
+                    position + segmentLength
+                }
+            }
+            val toRead = minOf(
+                want.toLong(),
+                passthroughEnd - position,
+            ).toInt()
+            if (toRead <= 0) return C.RESULT_END_OF_INPUT
+            return stream.read(buffer, offset, toRead)
+        }
+
+        private fun remainingOrMax(): Long =
+            if (remaining == C.LENGTH_UNSET.toLong()) Long.MAX_VALUE else remaining
+
+        /** 当前明文段终点：下一个 moov/样本起点或文件尾。 */
+        private fun segmentEnd(idx: CencMp4Index): Long {
+            var end = idx.nextSampleStartAfter(position)
+            if (idx.moovOffset > position) end = minOf(end, idx.moovOffset)
+            val fileLength = entry?.fileLength ?: -1L
+            if (fileLength >= 0) end = minOf(end, fileLength)
+            return end
+        }
+
+        private fun decryptedSample(sample: CencSample): ByteArray {
+            val resolvedEntry = entry ?: throw IOException("CENC 解密层未打开")
+            resolvedEntry.cachedSample(sample.offset)?.let { return it }
+            if (sample.size > MAX_SAMPLE_BYTES) {
+                throw IOException("CENC 样本过大（${sample.size} 字节）")
+            }
+            val cipherBytes = resolvedEntry.wholeFile?.let { whole ->
+                if (sample.end > whole.size) {
+                    throw IOException("CENC 样本越界（整文件兜底）")
+                }
+                whole.copyOfRange(sample.offset.toInt(), sample.end.toInt())
+            } ?: fetchRangeExact(
+                uri ?: throw IOException("CENC 解密层未打开"),
+                sample.offset,
+                sample.size.toInt(),
+            ).bytes
+            val plain = index!!.decryptSample(sample, cipherBytes, key)
+            resolvedEntry.cacheSample(sample.offset, plain)
+            return plain
+        }
+
+        override fun getUri(): Uri? = uri
+
+        override fun close() {
+            closePassthrough()
+            if (opened) transferEnded()
+            opened = false
+            index = null
+            entry = null
+            uri = null
+        }
+
+        private fun closePassthrough() {
+            runCatching { passthrough?.close() }
+            passthrough = null
+            passthroughEnd = 0L
+        }
+
+        // ---- 解析：盒步进找 moov（Range 读），不支持 Range 整文件兜底 ----
+
+        private fun ensureParsed(resolvedEntry: Entry, target: Uri): CencMp4Index {
+            resolvedEntry.index?.let { return it }
+            synchronized(resolvedEntry.lock) {
+                resolvedEntry.index?.let { return it }
+                try {
+                    val parsed = parse(resolvedEntry, target)
+                    resolvedEntry.index = parsed
+                    if (!resolvedEntry.diaryLogged) {
+                        resolvedEntry.diaryLogged = true
+                        DiaryStore.add(
+                            if (parsed.encryptedTrackCount > 0) {
+                                "CENC解密层开启：scheme=" +
+                                    parsed.schemes.joinToString("/") +
+                                    " KID" + (if (parsed.kidHex.isNotBlank()) "有" else "无") +
+                                    (if (parsed.distinctKidCount > 1) {
+                                        "（多KID ${parsed.distinctKidCount} 个，单密钥解密）"
+                                    } else {
+                                        ""
+                                    }) +
+                                    " 加密轨 ${parsed.encryptedTrackCount} 样本 ${parsed.samples.size}" +
+                                    " 主机 ${target.host ?: "?"}"
+                            } else {
+                                "CENC解密层：无加密轨，按明文 MP4 直通 主机 ${target.host ?: "?"}"
+                            },
+                        )
+                    }
+                    return parsed
+                } catch (e: IOException) {
+                    val now = System.currentTimeMillis()
+                    if (now - resolvedEntry.lastFailureDiaryAt > 60_000) {
+                        resolvedEntry.lastFailureDiaryAt = now
+                        DiaryStore.add(
+                            "CENC解密层失败：${e.javaClass.simpleName} " +
+                                "${e.message ?: ""} 主机 ${target.host ?: "?"}",
+                        )
+                    }
+                    throw e
+                }
+            }
+        }
+
+        private fun parse(resolvedEntry: Entry, target: Uri): CencMp4Index {
+            resolvedEntry.wholeFile?.let { whole ->
+                return parseWholeFile(resolvedEntry, whole)
+            }
+            // 先探 16 字节盒头：同时判 Range 支持与文件长
+            val probe = fetchRange(target, 0L, 16)
+            if (probe.bytes.size < 8) {
+                throw CencParseException("不是 MP4：文件过短")
+            }
+            if (probe.totalLength > 0) resolvedEntry.fileLength = probe.totalLength
+            if (probe.rangeIgnored) {
+                return downloadWholeFile(resolvedEntry, target, probe.totalLength)
+            }
+            var offset = 0L
+            var headerBytes = probe.bytes
+            repeat(MAX_TOP_BOXES) {
+                if (headerBytes.size < 8) {
+                    throw CencParseException("MP4 顶层盒截断，未找到 moov")
+                }
+                val box = CencMp4.parseTopBoxHeader(
+                    headerBytes, offset, resolvedEntry.fileLength,
+                ) ?: throw CencParseException("MP4 顶层盒截断，未找到 moov")
+                if (box.type == "moov") {
+                    val moovBytes = when {
+                        box.size < 0 -> {
+                            // moov size=0 延伸至 EOF 且文件长未知：
+                            // 上限+1 读，超限即报错
+                            val fetched = fetchRange(
+                                target, offset, CencMp4.MAX_MOOV_BYTES + 1,
+                                exact = false,
+                            )
+                            if (fetched.bytes.size > CencMp4.MAX_MOOV_BYTES) {
+                                throw CencParseException("moov 超过 16MB 上限")
+                            }
+                            resolvedEntry.fileLength = offset + fetched.bytes.size
+                            fetched.bytes
+                        }
+                        box.size > CencMp4.MAX_MOOV_BYTES ->
+                            throw CencParseException("moov 超过 16MB 上限")
+                        else -> fetchRangeExact(target, offset, box.size.toInt()).bytes
+                    }
+                    return CencMp4.parseMoov(
+                        moovBytes, offset, resolvedEntry.fileLength,
+                    )
+                }
+                if (box.size < 0) {
+                    throw CencParseException(
+                        "moov 前出现延伸至 EOF 的 ${box.type} 盒，无法定位 moov",
+                    )
+                }
+                offset += box.size
+                if (resolvedEntry.fileLength > 0 &&
+                    offset >= resolvedEntry.fileLength
+                ) {
+                    throw CencParseException("MP4 无 moov 盒")
+                }
+                headerBytes = fetchRange(target, offset, 16).bytes
+            }
+            throw CencParseException("MP4 顶层盒过多，未找到 moov")
+        }
+
+        private fun downloadWholeFile(
+            resolvedEntry: Entry,
+            target: Uri,
+            totalLength: Long,
+        ): CencMp4Index {
+            if (totalLength > MAX_WHOLE_FILE_BYTES) {
+                throw IOException(
+                    "服务器不支持 Range 且文件过大（${totalLength / 1024 / 1024}MB），" +
+                        "无法 CENC 解密",
+                )
+            }
+            val upstream = upstreamFactory.createDataSource()
+            try {
+                upstream.open(DataSpec.Builder().setUri(target).build())
+                val cap = if (totalLength > 0) {
+                    totalLength.toInt()
+                } else {
+                    MAX_WHOLE_FILE_BYTES.toInt()
+                }
+                val buffer = ByteArray(cap)
+                var total = 0
+                while (total < cap) {
+                    val read = upstream.read(buffer, total, cap - total)
+                    if (read == C.RESULT_END_OF_INPUT) break
+                    total += read
+                }
+                if (total == cap && totalLength <= 0) {
+                    // 恰好读满上限且不知总长：再探一字节，超限报错
+                    val extra = ByteArray(1)
+                    if (upstream.read(extra, 0, 1) != C.RESULT_END_OF_INPUT) {
+                        throw IOException("服务器不支持 Range 且文件超过 128MB，无法 CENC 解密")
+                    }
+                }
+                val whole = if (total == cap) buffer else buffer.copyOf(total)
+                resolvedEntry.wholeFile = whole
+                resolvedEntry.fileLength = whole.size.toLong()
+                DiaryStore.add(
+                    "CENC解密层：服务器不支持 Range，整文件兜底 ${whole.size / 1024}KB" +
+                        " 主机 ${target.host ?: "?"}",
+                )
+                return parseWholeFile(resolvedEntry, whole)
+            } finally {
+                runCatching { upstream.close() }
+            }
+        }
+
+        private fun parseWholeFile(resolvedEntry: Entry, whole: ByteArray): CencMp4Index {
+            var offset = 0L
+            repeat(MAX_TOP_BOXES) {
+                if (offset + 8 > whole.size) {
+                    throw CencParseException("MP4 无 moov 盒")
+                }
+                val header = whole.copyOfRange(
+                    offset.toInt(),
+                    minOf(whole.size.toLong(), offset + 16).toInt(),
+                )
+                val box = CencMp4.parseTopBoxHeader(
+                    header, offset, whole.size.toLong(),
+                ) ?: throw CencParseException("MP4 顶层盒截断，未找到 moov")
+                if (box.type == "moov") {
+                    if (box.size > CencMp4.MAX_MOOV_BYTES) {
+                        throw CencParseException("moov 超过 16MB 上限")
+                    }
+                    val moovBytes = whole.copyOfRange(
+                        offset.toInt(), (offset + box.size).toInt(),
+                    )
+                    return CencMp4.parseMoov(moovBytes, offset, whole.size.toLong())
+                }
+                if (box.size < 0) throw CencParseException("MP4 无 moov 盒")
+                offset += box.size
+            }
+            throw CencParseException("MP4 顶层盒过多，未找到 moov")
+        }
+
+        private class Fetched(
+            val bytes: ByteArray,
+            val totalLength: Long,
+            val rangeIgnored: Boolean,
+        )
+
+        private fun fetchRangeExact(target: Uri, position: Long, length: Int): Fetched {
+            val fetched = fetchRange(target, position, length, exact = true)
+            if (fetched.rangeIgnored) {
+                throw IOException("服务器不支持 Range，CENC 解密无法定位样本")
+            }
+            return fetched
+        }
+
+        /**
+         * 经上游工厂 Range 读 [length] 字节。[exact] 时读不满报错，
+         * 否则 EOF 处截断返回。rangeIgnored 判定：HTTP 响应无
+         * Content-Range 且 Content-Length 大于请求长（服务器回了
+         * 整文件 200）；本地文件无响应头不误判。
+         */
+        private fun fetchRange(
+            target: Uri,
+            position: Long,
+            length: Int,
+            exact: Boolean = false,
+        ): Fetched {
+            val upstream = upstreamFactory.createDataSource()
+            try {
+                upstream.open(
+                    DataSpec.Builder()
+                        .setUri(target)
+                        .setPosition(position)
+                        .setLength(length.toLong())
+                        .build(),
+                )
+                val headers = upstream.responseHeaders
+                val contentRange = headerValue(headers, "Content-Range")
+                val contentLength = headerValue(headers, "Content-Length")
+                    ?.toLongOrNull() ?: -1L
+                val totalLength = parseContentRangeTotal(contentRange)
+                    ?: if (contentRange == null && contentLength > length) {
+                        contentLength
+                    } else {
+                        -1L
+                    }
+                val isHttp = target.scheme.equals("http", true) ||
+                    target.scheme.equals("https", true)
+                val rangeIgnored = isHttp && contentRange == null &&
+                    contentLength > length
+                val buffer = ByteArray(length)
+                var total = 0
+                while (total < length) {
+                    val read = upstream.read(buffer, total, length - total)
+                    if (read == C.RESULT_END_OF_INPUT) break
+                    total += read
+                }
+                if (exact && total < length) {
+                    throw IOException(
+                        "CENC Range 读截断：要 $length 字节只得 $total",
+                    )
+                }
+                return Fetched(
+                    bytes = if (total == length) buffer else buffer.copyOf(total),
+                    totalLength = totalLength,
+                    rangeIgnored = rangeIgnored,
+                )
+            } finally {
+                runCatching { upstream.close() }
+            }
+        }
+
+        private fun headerValue(
+            headers: Map<String, List<String>>,
+            name: String,
+        ): String? = headers.entries
+            .firstOrNull { it.key.equals(name, ignoreCase = true) }
+            ?.value?.firstOrNull()
+
+        private fun parseContentRangeTotal(contentRange: String?): Long? {
+            if (contentRange.isNullOrBlank()) return null
+            val total = contentRange.substringAfterLast('/', "")
+            return total.toLongOrNull()?.takeIf { it > 0 }
+        }
+    }
+}
+
+private const val MAX_CACHED_ENTRIES = 4
+private const val SAMPLE_CACHE_BYTES = 12 * 1024 * 1024
+private const val MAX_WHOLE_FILE_BYTES = 128L * 1024 * 1024
+private const val MAX_SAMPLE_BYTES = 64L * 1024 * 1024
+private const val MAX_TOP_BOXES = 64

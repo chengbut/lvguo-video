@@ -11,12 +11,21 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
+import androidx.media3.exoplayer.drm.DrmSessionManager
+import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
+import androidx.media3.exoplayer.drm.FrameworkMediaDrm
+import androidx.media3.exoplayer.drm.LocalMediaDrmCallback
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import com.lvguo.video.data.DiaryStore
 import com.lvguo.video.data.ProxySettings
+import com.lvguo.video.playback.CencDecryptDataSourceFactory
+import com.lvguo.video.playback.CencMp4
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.source.MediaSource
+import java.net.URL
 
 /**
  * variant -> MediaSource：模块 resolveMedia 给的 headers（Cookie/Referer/
@@ -25,12 +34,14 @@ import androidx.media3.exoplayer.source.MediaSource
  * DefaultDataSource 包一层使 file:// / content:// 本地播放同样可用。
  * 推荐流与全屏播放页共用，避免两处注入方式不一致。
  *
- * CENC：variant 带 decryptionKeyHex 时以 ClearKey DRM 注入密钥
- * （JWK license data URI）。kid 必须与流里 tenc 的 default_KID
- * 一致——VariantGate 探针已从 MP4 头解析真实 KID 随变体传入；
- * 全零 kid 时 MediaDrm 按 KID 查不到密钥、解密直接失败黑屏，
- * 只有探不到 KID 时才回落全零。密钥/KID 只在内存流转，
- * 不落盘、不进日志。
+ * CENC 分流（密钥/KID 只在内存流转，不落盘、不进日志）：
+ * - 带密钥的 MP4（progressive）：Media3 Mp4Extractor 不触发
+ *   ClearKey DRM，加密样本直喂解码器必黑屏——改走
+ *   [CencDecryptDataSourceFactory] 等长解密变换，不注入 DRM。
+ * - 带密钥的 HLS/DASH：ClearKey DRM，license 经
+ *   LocalMediaDrmCallback 本地供给（不再拼 data URI），
+ *   kid 必须与流里 tenc 的 default_KID 一致（VariantGate 探针
+ *   解析真实 KID 随变体传入，探不到才回落全零）。
  */
 @OptIn(UnstableApi::class)
 fun mediaSourceFor(
@@ -67,7 +78,8 @@ fun mediaSourceFor(
             ProxyHttpDataSource(properties, userAgent, sourceId)
         }
     }
-    val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+    var dataSourceFactory: DataSource.Factory =
+        DefaultDataSource.Factory(context, httpFactory)
 
     val builder = MediaItem.Builder().setUri(variant.url)
         .setMediaMetadata(
@@ -79,50 +91,89 @@ fun mediaSourceFor(
                 .setIsPlayable(true)
                 .build()
         )
-    val keyHex = variant.decryptionKeyHex.trim()
-    if (keyHex.length == 32) {
-        clearKeyLicenseUri(keyHex, variant.decryptionKidHex)?.let { licenseUri ->
+
+    val keyBytes = CencMp4.hexToBytes(variant.decryptionKeyHex)
+        ?.takeIf { it.size == 16 }
+    var drmSessionManagerProvider: DrmSessionManagerProvider? = null
+    if (keyBytes != null) {
+        if (isHlsOrDash(variant)) {
+            val license = clearKeyLicense(keyBytes, variant.decryptionKidHex)
             builder.setDrmConfiguration(
                 MediaItem.DrmConfiguration.Builder(C.CLEARKEY_UUID)
-                    .setLicenseUri(licenseUri)
+                    // license 由 LocalMediaDrmCallback 本地供给，
+                    // 此 URI 永不请求，仅满足 DrmConfiguration 形态
+                    .setLicenseUri("https://127.0.0.1/clearkey-local")
                     .build()
+            )
+            val sessionManager = DefaultDrmSessionManager.Builder()
+                .setUuidAndExoMediaDrmProvider(
+                    C.CLEARKEY_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER,
+                )
+                .setMultiSession(false)
+                .build(LocalMediaDrmCallback(license))
+            drmSessionManagerProvider = DrmSessionManagerProvider { mediaItem ->
+                if (mediaItem.localConfiguration?.drmConfiguration == null) {
+                    DrmSessionManager.DRM_UNSUPPORTED
+                } else {
+                    sessionManager
+                }
+            }
+            DiaryStore.add(
+                "CENC ClearKey注入（HLS/DASH）：KID" +
+                    (if (variant.decryptionKidHex.isNotBlank()) "有" else "无（全零回落）") +
+                    " 主机 ${hostOf(variant.url)}",
+            )
+        } else {
+            dataSourceFactory = CencDecryptDataSourceFactory(
+                dataSourceFactory, keyBytes,
             )
         }
     }
-    return DefaultMediaSourceFactory(context)
+    val factory = DefaultMediaSourceFactory(context)
         .setDataSourceFactory(dataSourceFactory)
-        .createMediaSource(builder.build())
+    drmSessionManagerProvider?.let { factory.setDrmSessionManagerProvider(it) }
+    return factory.createMediaSource(builder.build())
 }
 
-/** hex key -> ClearKey JWK license 的 data URI；解析失败返回 null。 */
-private fun clearKeyLicenseUri(keyHex: String, kidHex: String = ""): String? {
-    fun hexBytes(hex: String): ByteArray? {
-        if (hex.length != 32) return null
-        val bytes = ByteArray(16)
-        for (i in 0 until 16) {
-            val value = hex.substring(i * 2, i * 2 + 2).toIntOrNull(16)
-                ?: return null
-            bytes[i] = value.toByte()
-        }
-        return bytes
+/**
+ * 带密钥变体是否 HLS/DASH（走 ClearKey）而非 MP4（走解密层）。
+ * VariantGate 探针容器结论优先；未探到时按 URL 路径扩展名判。
+ * 两者都判不出时按 MP4 处理——解密层解析失败会明确报错进
+ * 恢复链，好过 ClearKey 对 progressive MP4 静默黑屏。
+ */
+private fun isHlsOrDash(variant: UiVariant): Boolean {
+    when (variant.probeContainer.uppercase()) {
+        "HLS", "DASH" -> return true
+        "MP4", "TS" -> return false
     }
-    val keyBytes = hexBytes(keyHex) ?: return null
-    val kidBytes = hexBytes(kidHex.trim()) ?: ByteArray(16)
+    val path = variant.url.substringBefore('?').substringBefore('#')
+        .lowercase()
+    return path.endsWith(".m3u8") || path.endsWith(".m3u") ||
+        path.endsWith(".mpd")
+}
+
+private fun hostOf(url: String): String =
+    runCatching { URL(url).host }.getOrNull()?.ifBlank { null } ?: "?"
+
+/** 密钥 -> ClearKey JWK license 字节（LocalMediaDrmCallback 用）。 */
+private fun clearKeyLicense(keyBytes: ByteArray, kidHex: String): ByteArray {
+    val kidBytes = CencMp4.hexToBytes(kidHex)
+        ?.takeIf { it.size == 16 } ?: ByteArray(16)
     fun b64Url(bytes: ByteArray): String = Base64.encodeToString(
         bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
     )
     val jwk = "{\"keys\":[{\"kty\":\"oct\",\"k\":\"${b64Url(keyBytes)}\"," +
         "\"kid\":\"${b64Url(kidBytes)}\"}],\"type\":\"temporary\"}"
-    val encoded = Base64.encodeToString(
-        jwk.toByteArray(Charsets.UTF_8), Base64.NO_WRAP,
-    )
-    return "data:application/json;base64,$encoded"
+    return jwk.toByteArray(Charsets.UTF_8)
 }
 
 /**
  * 带代理的 HTTP 数据源（9.8）：Media3 默认实现不暴露 Proxy，
  * 手动/直连模式下用 HttpURLConnection + ProxySettings 按站源开连接，
- * 支持 Range（拖动/HLS 分片）、默认请求头与重定向。
+ * 支持 Range（拖动/HLS 分片/CENC 解密层定位读）、默认请求头与
+ * 手动重定向（含 http<->https 跨协议，HttpURLConnection 自动
+ * 跟随不跨协议）。服务器忽略 Range 回 200 时跳过 position 字节，
+ * 保证 Range 语义（否则解密层/拖动读到错位字节）。
  */
 @OptIn(UnstableApi::class)
 private class ProxyHttpDataSource(
@@ -137,48 +188,101 @@ private class ProxyHttpDataSource(
     private var responseHeaders: Map<String, List<String>> = emptyMap()
 
     override fun open(dataSpec: DataSpec): Long {
-        uri = dataSpec.uri
         transferInitializing(dataSpec)
-        val conn = ProxySettings.openHttp(
-            dataSpec.uri.toString(), sourceId,
-        )
-        connection = conn
-        conn.connectTimeout = 15_000
-        conn.readTimeout = 30_000
-        conn.instanceFollowRedirects = true
-        defaultProperties.forEach { (k, v) -> conn.setRequestProperty(k, v) }
-        dataSpec.httpRequestHeaders.forEach { (k, v) ->
-            conn.setRequestProperty(k, v)
-        }
-        if (!userAgent.isNullOrBlank()) {
-            conn.setRequestProperty("User-Agent", userAgent)
-        }
-        conn.setRequestProperty("Accept-Encoding", "identity")
-        if (dataSpec.position > 0 || dataSpec.length != C.LENGTH_UNSET.toLong()) {
-            val end = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                (dataSpec.position + dataSpec.length - 1).toString()
-            } else {
-                ""
+        var currentUrl = dataSpec.uri.toString()
+        val originalHost = runCatching { URL(currentUrl).host }.getOrNull()
+        var redirects = 0
+        while (true) {
+            val conn = ProxySettings.openHttp(currentUrl, sourceId)
+            connection = conn
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 30_000
+            // 手动跟随重定向（含跨协议）；自动跟随不跨 http/https
+            conn.instanceFollowRedirects = false
+            val sameHost = runCatching { URL(currentUrl).host }.getOrNull() ==
+                originalHost
+            defaultProperties.forEach { (k, v) ->
+                // 跨主机重定向不带 Cookie/Authorization，防凭证外泄
+                if (sameHost ||
+                    (!k.equals("Cookie", true) &&
+                        !k.equals("Authorization", true))
+                ) {
+                    conn.setRequestProperty(k, v)
+                }
             }
-            conn.setRequestProperty(
-                "Range", "bytes=${dataSpec.position}-$end",
+            dataSpec.httpRequestHeaders.forEach { (k, v) ->
+                conn.setRequestProperty(k, v)
+            }
+            if (!userAgent.isNullOrBlank()) {
+                conn.setRequestProperty("User-Agent", userAgent)
+            }
+            conn.setRequestProperty("Accept-Encoding", "identity")
+            if (dataSpec.position > 0 || dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                val end = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                    (dataSpec.position + dataSpec.length - 1).toString()
+                } else {
+                    ""
+                }
+                conn.setRequestProperty(
+                    "Range", "bytes=${dataSpec.position}-$end",
+                )
+            }
+            val code = conn.responseCode
+            if (code in REDIRECT_CODES) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                connection = null
+                if (location.isNullOrBlank() || ++redirects > MAX_REDIRECTS) {
+                    throw IOException("HTTP $code 重定向无法跟随")
+                }
+                currentUrl = URL(URL(currentUrl), location).toString()
+                continue
+            }
+            if (code !in 200..299) {
+                throw IOException("HTTP $code")
+            }
+            uri = android.net.Uri.parse(currentUrl)
+            responseHeaders = conn.headerFields
+                .filterKeys { it != null }
+                .mapKeys { it.key!! }
+            val stream = conn.inputStream
+            input = stream
+            var available = conn.contentLengthLong
+            if (code == 200 && dataSpec.position > 0) {
+                // 服务器忽略 Range：跳过 position 字节对齐语义
+                skipFully(stream, dataSpec.position)
+                if (available > 0) available -= dataSpec.position
+            }
+            bytesRemaining = when {
+                dataSpec.length != C.LENGTH_UNSET.toLong() ->
+                    if (available > 0) {
+                        minOf(dataSpec.length, available)
+                    } else {
+                        dataSpec.length
+                    }
+                available > 0 -> available
+                else -> C.LENGTH_UNSET.toLong()
+            }
+            transferStarted(dataSpec)
+            return bytesRemaining
+        }
+    }
+
+    private fun skipFully(stream: InputStream, count: Long) {
+        var remaining = count
+        val buffer = ByteArray(8192)
+        while (remaining > 0) {
+            val skipped = stream.skip(remaining)
+            if (skipped > 0) {
+                remaining -= skipped
+                continue
+            }
+            val read = stream.read(
+                buffer, 0, minOf(buffer.size.toLong(), remaining).toInt(),
             )
+            if (read < 0) throw IOException("Range 跳过时 EOF")
+            remaining -= read
         }
-        val code = conn.responseCode
-        if (code !in 200..299) {
-            throw IOException("HTTP $code")
-        }
-        responseHeaders = conn.headerFields
-            .filterKeys { it != null }
-            .mapKeys { it.key!! }
-        input = conn.inputStream
-        bytesRemaining = when {
-            dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
-            conn.contentLengthLong > 0 -> conn.contentLengthLong
-            else -> C.LENGTH_UNSET.toLong()
-        }
-        transferStarted(dataSpec)
-        return bytesRemaining
     }
 
     override fun read(
@@ -216,5 +320,10 @@ private class ProxyHttpDataSource(
         connection = null
         uri = null
         transferEnded()
+    }
+
+    private companion object {
+        val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+        const val MAX_REDIRECTS = 5
     }
 }
