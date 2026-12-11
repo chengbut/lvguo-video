@@ -91,9 +91,10 @@ fun LoginWebViewScreen(
                     // 对内嵌 WebView UA 直接拒绝发码/验码
                     settings.userAgentString = settings.userAgentString
                         .replace("; wv", "")
+                    val loginWebView = this
                     CookieManager.getInstance().apply {
                         setAcceptCookie(true)
-                        setAcceptThirdPartyCookies(this@apply, true)
+                        setAcceptThirdPartyCookies(loginWebView, true)
                     }
                     webViewClient = object : WebViewClient() {
                         override fun onReceivedError(
