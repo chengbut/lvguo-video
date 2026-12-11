@@ -357,8 +357,8 @@ private fun EyeGlassButton(
         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
         .clickable { onClick() }, contentAlignment = Alignment.Center) {
         Canvas(Modifier.size(20.dp)) {
-            val w = size.width
-            val h = size.height
+            val w = this.size.width
+            val h = this.size.height
             val outline = Path().apply {
                 moveTo(w * 0.04f, h * 0.50f)
                 quadraticBezierTo(w * 0.50f, h * 0.02f, w * 0.96f, h * 0.50f)
@@ -1274,10 +1274,10 @@ private fun FeedPage(
                     PlayerView(ctx).apply {
                         this.player = player
                         useController = false
-                        setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT)
+                        setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM) // feed 全屏裁切填满（iOS 同口径，无黑边）
                     }
                 },
-                update = { it.player = player },
+                update = { it.player = player; it.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM) },
                 modifier = Modifier.fillMaxSize().clickable {
                     userPaused = !userPaused
                 },
