@@ -1581,11 +1581,8 @@ fun PlayerScreen(
                 }
             }
         }
-        val screenHeightDp = LocalConfiguration.current.screenHeightDp
         Box(
-            Modifier.fillMaxWidth()
-                .heightIn(max = (screenHeightDp * 0.68f).dp)
-                .aspectRatio(containerRatio)
+            Modifier.fillMaxWidth().aspectRatio(containerRatio)
                 .background(Color.Black),
             Alignment.Center,
         ) {

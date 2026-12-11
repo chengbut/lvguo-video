@@ -120,10 +120,12 @@ fun Modifier.glassSurface(
         )
         .clip(shape)
         .background(
+            // 切勿用无穷大坐标：部分 GPU 驱动（魅族实测）shader 直接
+            // 渲染错乱，玻璃面遍布全 App 会整屏乱。用有限对角终点。
             Brush.linearGradient(
                 glassGradientColors(),
                 start = Offset.Zero,
-                end = Offset(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY),
+                end = Offset(600f, 600f),
             )
         )
         .border(

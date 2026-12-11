@@ -2030,9 +2030,11 @@ function __preserveIntegers(text) {
       var plain = token.indexOf('.') < 0 && token.indexOf('e') < 0
         && token.indexOf('E') < 0 && token.indexOf('+') < 0;
       if (plain) {
-        var big = null;
-        try { big = BigInt(token); } catch (err) { big = null; }
-        if (big === null || big > 9007199254740991n || big < -9007199254740991n) {
+        // 切勿用 BigInt 字面量（…n）：Rhino 解析不了，shim 整份
+        // 语法错误会让所有模块在 Rhino 全线加载失败。用位数判断：
+        // 超过 15 位整数必然可能超出安全范围，包成字符串保精度。
+        var digits = token.charAt(0) === '-' ? token.substring(1) : token;
+        if (digits.length > 15) {
           out += '"' + token + '"';
           i = end;
           continue;
