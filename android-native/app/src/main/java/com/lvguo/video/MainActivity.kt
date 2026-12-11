@@ -8,6 +8,13 @@ import android.os.Bundle
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -17,6 +24,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -42,6 +50,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -55,6 +64,8 @@ import com.lvguo.video.ui.DiagnosticsScreen
 import com.lvguo.video.ui.DownloadsScreen
 import com.lvguo.video.ui.FileSourcesScreen
 import com.lvguo.video.ui.GlassBottomBar
+import com.lvguo.video.ui.LvMotion
+import com.lvguo.video.ui.lvMotionDuration
 import com.lvguo.video.ui.HistoryScreen
 import com.lvguo.video.ui.HomeScreen
 import com.lvguo.video.data.SettingsStore
@@ -1261,63 +1272,94 @@ fun LvguoApp(
                 }
             }
           }
-          // 悬浮玻璃胶囊底栏：内容延伸到其下透出
-          if (!isTv && playRequest == null && login == null) {
-              Box(
-                  Modifier.align(Alignment.BottomCenter),
-                  contentAlignment = Alignment.Center,
+          // 悬浮玻璃胶囊底栏：内容延伸到其下透出。显隐动画恢复
+          // Flutter app_shell：进子页下滑 1.6 倍高 + 淡出、回来滑入
+          // + 淡入（位移 350ms enter/exit、透明度 300ms standard；
+          // 减动效时时长归零）。选中指示胶囊在 GlassBottomBar 内
+          // 滑动（350ms easeOutBack），此处只报选中下标。
+          AnimatedVisibility(
+              visible = !isTv && playRequest == null && login == null,
+              modifier = Modifier.align(Alignment.BottomCenter),
+              enter = slideInVertically(
+                  tween(lvMotionDuration(LvMotion.INDICATOR),
+                      easing = LvMotion.enter),
+              ) { (it * 1.6f).toInt() } + fadeIn(
+                  tween(lvMotionDuration(LvMotion.LONG),
+                      easing = LvMotion.standard),
+              ),
+              exit = slideOutVertically(
+                  tween(lvMotionDuration(LvMotion.INDICATOR),
+                      easing = LvMotion.exit),
+              ) { (it * 1.6f).toInt() } + fadeOut(
+                  tween(lvMotionDuration(LvMotion.LONG),
+                      easing = LvMotion.standard),
+              ),
+          ) {
+              val anySelected = detailDrama == null && !showResources &&
+                  !showFileSources && !showDiagnostics &&
+                  libraryShowId == null && !showLibrarySettings
+              GlassBottomBar(
+                  hazeState,
+                  selectedIndex = if (anySelected) {
+                      visibleTabs.indexOf(tab)
+                  } else {
+                      -1
+                  },
+                  tabCount = visibleTabs.size,
               ) {
-                  GlassBottomBar(hazeState) {
-                      visibleTabs.forEach { t ->
-                          val selected = tab == t && detailDrama == null &&
-                              !showResources && !showFileSources &&
-                              !showDiagnostics && libraryShowId == null &&
-                              !showLibrarySettings
-                          Column(
-                              Modifier.tvFocusHighlight(RoundedCornerShape(50))
-                                  .clip(RoundedCornerShape(50))
-                                  .background(
-                                      if (selected) {
-                                          // 玻璃高亮亮面（对照 iOS 选中胶囊），非彩色填充
-                                          if (dark) Color.White.copy(alpha = 0.24f)
-                                          else Color.White.copy(alpha = 0.85f)
-                                      } else {
-                                          Color.Transparent
-                                      }
-                                  )
-                                  .clickable {
-                                      tab = t; detailDrama = null
-                                      showResources = false
-                                      showFileSources = false
-                                      showDiagnostics = false
-                                      libraryShowId = null
-                                      rebindShowId = null
-                                      showLibrarySettings = false
-                                      fileBrowserSourceId = null
-                                  }
-                                  .padding(horizontal = 16.dp, vertical = 6.dp),
-                              horizontalAlignment = Alignment.CenterHorizontally,
-                              verticalArrangement = Arrangement.Center,
-                          ) {
-                              com.lvguo.video.ui.LvIconView(
-                                  t.icon, size = 23.dp,
-                                  tint = if (selected) scheme.primary
-                                      else scheme.onSurfaceVariant,
-                              )
-                              Text(
-                                  t.label, fontSize = 10.sp,
-                                  fontWeight = if (selected) {
-                                      FontWeight.Bold
-                                  } else {
-                                      FontWeight.Normal
-                                  },
-                                  color = if (selected) {
-                                      scheme.onSurface
-                                  } else {
-                                      scheme.onSurfaceVariant
-                                  },
-                              )
-                          }
+                  visibleTabs.forEach { t ->
+                      val selected = anySelected && tab == t
+                      // 选中图标轻微放大 1.12（Flutter _CapsuleTab
+                      // AnimatedScale 250ms enter），与指示胶囊滑动
+                      // 一起给选中态浮起感
+                      val iconScale by animateFloatAsState(
+                          targetValue = if (selected) 1.12f else 1f,
+                          animationSpec = tween(
+                              lvMotionDuration(LvMotion.MEDIUM),
+                              easing = LvMotion.enter,
+                          ),
+                          label = "tabIconScale",
+                      )
+                      Column(
+                          Modifier.weight(1f).fillMaxHeight()
+                              .tvFocusHighlight(RoundedCornerShape(50))
+                              .clip(RoundedCornerShape(50))
+                              .clickable {
+                                  tab = t; detailDrama = null
+                                  showResources = false
+                                  showFileSources = false
+                                  showDiagnostics = false
+                                  libraryShowId = null
+                                  rebindShowId = null
+                                  showLibrarySettings = false
+                                  fileBrowserSourceId = null
+                              }
+                              .padding(vertical = 6.dp),
+                          horizontalAlignment = Alignment.CenterHorizontally,
+                          verticalArrangement = Arrangement.Center,
+                      ) {
+                          com.lvguo.video.ui.LvIconView(
+                              t.icon, size = 24.dp,
+                              tint = if (selected) scheme.primary
+                                  else scheme.onSurfaceVariant,
+                              modifier = Modifier.graphicsLayer {
+                                  scaleX = iconScale
+                                  scaleY = iconScale
+                              },
+                          )
+                          Text(
+                              t.label, fontSize = 10.sp,
+                              fontWeight = if (selected) {
+                                  FontWeight.Bold
+                              } else {
+                                  FontWeight.Normal
+                              },
+                              color = if (selected) {
+                                  scheme.onSurface
+                              } else {
+                                  scheme.onSurfaceVariant
+                              },
+                          )
                       }
                   }
               }

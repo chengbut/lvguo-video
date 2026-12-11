@@ -2,6 +2,7 @@ package com.lvguo.video.ui
 
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.EaseInOut
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -14,6 +15,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -26,8 +29,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed
@@ -47,7 +53,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.foundation.layout.heightIn
@@ -68,7 +73,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asComposeRenderEffect
@@ -187,7 +194,7 @@ fun CoverImage(
     }
     val alpha by animateFloatAsState(
         targetValue = if (fadedIn) 1f else 0f,
-        animationSpec = tween(250),
+        animationSpec = tween(250, easing = LvMotion.standard),
         label = "coverFade",
     )
     // API 31 以下无 RenderEffect：先缩成小图再放大显示，
@@ -231,10 +238,10 @@ fun CoverImage(
                 contentScale = ContentScale.Crop,
             )
         } else {
-            Text(
-                title.take(2).ifBlank { "绿果" }, fontSize = 22.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            // iOS CoverFrameContent 占位：quaternary 底 + secondary 图标
+            LvIconView(
+                LvIcon.PLAY, size = 28.dp,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
@@ -252,38 +259,42 @@ fun DramaCard(
     var coverAspect by remember(drama.id, variableRatio) {
         mutableFloatStateOf(2f / 3f)
     }
-    // 对照 iOS CoverFrame+标题：封面圆角 14 无玻璃外框，标题在封面下；
-    // 定框模式 2:3 防串格，瀑布流模式按真实比例（钳制防极端图撑爆格子）
+    // 对照 iOS DramaCell：VStack spacing 6、封面 2:3 圆角 14
+    // （瀑布流 VariableCoverFrame 圆角 10、比例钳制 2:3–16:9）、
+    // 标题 footnote medium 13 预留两行、集数 caption2 11 secondary
+    val coverRadius = if (variableRatio) 10.dp else 14.dp
     Column(Modifier.tvFocusHighlight(RoundedCornerShape(14.dp)).clickable { onClick() }) {
         Box {
             CoverImage(drama.coverUrl, drama.title,
                 Modifier.fillMaxWidth()
                     .aspectRatio(if (variableRatio) coverAspect else 2f / 3f)
-                    .clip(RoundedCornerShape(14.dp)),
+                    .clip(RoundedCornerShape(coverRadius)),
                 blur = blurCover,
                 onBitmapRatio = if (variableRatio) {
-                    { ratio -> coverAspect = ratio.coerceIn(0.55f, 0.9f) }
+                    { ratio ->
+                        coverAspect = ratio.coerceIn(2f / 3f, 16f / 9f)
+                    }
                 } else {
                     null
                 })
             if (progress > 0f) Box(Modifier.align(Alignment.BottomStart)
-                .clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
+                .clip(RoundedCornerShape(
+                    bottomStart = coverRadius, bottomEnd = coverRadius,
+                ))
                 .fillMaxWidth(progress.coerceIn(0f, 1f)).height(3.dp)
                 .background(MaterialTheme.colorScheme.primary))
         }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
         Text(drama.title.ifBlank { "短剧" }, maxLines = 2, minLines = 2,
-            fontSize = 14.sp, lineHeight = 18.sp,
-            overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 2.dp))
+            fontSize = 13.sp, lineHeight = 18.sp,
+            overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
         val sub = listOf(
             if (drama.totalEpisodes > 0) "共 ${drama.totalEpisodes} 集" else "",
             drama.score, drama.year,
         ).filter { it.isNotBlank() }.joinToString(" · ")
-        if (sub.isNotBlank()) Text(sub, fontSize = 12.sp, lineHeight = 16.sp,
+        if (sub.isNotBlank()) Text(sub, fontSize = 11.sp, lineHeight = 14.sp,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 2.dp))
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -294,18 +305,18 @@ fun EmptyState(
     onAction: (() -> Unit)? = null,
     description: String = "",
 ) {
-    Column(Modifier.fillMaxSize().padding(28.dp),
+    Column(Modifier.fillMaxSize().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center) {
         LvIconView(LvIcon.GRID, size = 52.dp,
             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
         Spacer(Modifier.height(16.dp))
-        Text(text, fontSize = 16.sp, fontWeight = FontWeight.Medium,
+        Text(text, fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             color = MaterialTheme.colorScheme.onSurface)
         if (description.isNotBlank()) {
             Spacer(Modifier.height(8.dp))
-            Text(description, fontSize = 13.sp, lineHeight = 18.sp,
+            Text(description, fontSize = 15.sp, lineHeight = 20.sp,
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -322,8 +333,12 @@ fun EmptyState(
 }
 
 @Composable
-fun GlassIconButton(icon: LvIcon, onClick: () -> Unit) {
-    Box(Modifier.size(44.dp).tvFocusHighlight(RoundedCornerShape(50))
+fun GlassIconButton(
+    icon: LvIcon,
+    size: androidx.compose.ui.unit.Dp = 44.dp,
+    onClick: () -> Unit,
+) {
+    Box(Modifier.size(size).tvFocusHighlight(RoundedCornerShape(50))
         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
         .clickable { onClick() }, contentAlignment = Alignment.Center) {
         LvIconView(icon, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface)
@@ -332,9 +347,13 @@ fun GlassIconButton(icon: LvIcon, onClick: () -> Unit) {
 
 /** 封面模糊眼睛按钮（对照 iOS eye / eye.slash，Icons.kt 无此图标就地绘制）。 */
 @Composable
-private fun EyeGlassButton(blurred: Boolean, onClick: () -> Unit) {
+private fun EyeGlassButton(
+    blurred: Boolean,
+    size: androidx.compose.ui.unit.Dp = 44.dp,
+    onClick: () -> Unit,
+) {
     val tint = MaterialTheme.colorScheme.onSurface
-    Box(Modifier.size(44.dp).tvFocusHighlight(RoundedCornerShape(50))
+    Box(Modifier.size(size).tvFocusHighlight(RoundedCornerShape(50))
         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
         .clickable { onClick() }, contentAlignment = Alignment.Center) {
         Canvas(Modifier.size(20.dp)) {
@@ -369,7 +388,7 @@ private fun HomeSkeletonGrid(columns: Int) {
         initialValue = 1f,
         targetValue = 0.55f,
         animationSpec = infiniteRepeatable(
-            animation = tween(900),
+            animation = tween(900, easing = EaseInOut),
             repeatMode = RepeatMode.Reverse,
         ),
         label = "skeletonAlpha",
@@ -377,10 +396,10 @@ private fun HomeSkeletonGrid(columns: Int) {
     LazyVerticalGrid(
         GridCells.Fixed(columns), Modifier.fillMaxSize().alpha(alpha),
         contentPadding = PaddingValues(
-            start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp,
+            start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
         ),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
         userScrollEnabled = false,
     ) {
         items(9) {
@@ -406,7 +425,7 @@ private fun HomeSkeletonGrid(columns: Int) {
 }
 
 /** 首页：源名+搜索+分类+推荐流(竖滑一屏一条)/网格，对齐 iOS 2.4.1。 */
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     sourceName: String,
@@ -488,11 +507,25 @@ fun HomeScreen(
     // 独立搜索页（2.1）：推入式全屏，返回键先退搜索页不退首页
     BackHandler(enabled = searching) { searching = false }
     Column(Modifier.fillMaxSize()) {
-        // 搜索页有自己的页头，首页页头在搜索时整行让位（推入式）
-        if (!searching) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically) {
+        // 推荐流真全屏（对齐 iOS HomeView showsFeed）：流独占整屏，
+        // 页头+分类胶囊改悬浮层叠在画面顶部、不占布局高度；网格/
+        // 文件/搜索模式恢复流内页头。分类胶囊 iOS 流模式不显示，
+        // 安卓保留悬浮（不丢切分类功能），玻璃胶囊压在画面上
+        val feedOverlay = !fileMode && !searching && !showRankings &&
+            mode == HomeMode.FEED && !isTv && hasModule &&
+            items.isNotEmpty()
+        val headerButtonSize = if (feedOverlay) 36.dp else 38.dp
+        @Composable
+        fun HomeHeader() {
+            // iOS 悬浮页头：h16/top4、源名胶囊高 36、圆钮 36；
+            // 流内页头：padding 16、圆钮 38（HomeView floatingHeader
+            // / headerRow）。搜索页有自己的页头，此行整行让位
+            Row(Modifier.fillMaxWidth().padding(
+                start = 16.dp, end = 16.dp,
+                top = if (feedOverlay) 4.dp else 16.dp, bottom = 8.dp,
+            ), verticalAlignment = Alignment.CenterVertically) {
             if (sourceName.isNotBlank()) {
-                Box(Modifier.height(40.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                Box(Modifier.height(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                     .padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
                     Text(sourceName, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, color = MaterialTheme.colorScheme.onSurface)
@@ -502,18 +535,89 @@ fun HomeScreen(
             }
             Spacer(Modifier.weight(1f))
             if (!fileMode && showBlurButton) {
-                EyeGlassButton(coverBlurred) { onToggleBlur() }
+                EyeGlassButton(coverBlurred, size = headerButtonSize) { onToggleBlur() }
                 Spacer(Modifier.size(8.dp))
             }
-            if (!fileMode) GlassIconButton(LvIcon.SEARCH) {
+            if (!fileMode) GlassIconButton(LvIcon.SEARCH, size = headerButtonSize) {
                 // 推入独立搜索页，每次打开回到最近搜索态（对齐 iOS SearchView）
                 query = ""
                 onResetSearch()
                 searching = true
             }
             if (!fileMode) Spacer(Modifier.size(8.dp))
-            if (!fileMode) GlassIconButton(LvIcon.REFRESH) { onRefresh() }
+            if (!fileMode) GlassIconButton(LvIcon.REFRESH, size = headerButtonSize) { onRefresh() }
         }
+        }
+        @Composable
+        fun HomeChips() {
+        if (categories.isNotEmpty()) {
+            // 分类胶囊横排 spacing 8（iOS LazyHStack）；选中项自动
+            // 滚到可见（Flutter CategoryTabs ensureVisible 同意）
+            val categoryListState = rememberLazyListState()
+            LaunchedEffect(selectedCategoryId, categories) {
+                val idx = categories.indexOfFirst {
+                    it.id == selectedCategoryId
+                }
+                if (idx >= 0) {
+                    categoryListState.animateScrollToItem(idx)
+                }
+            }
+            LazyRow(
+                state = categoryListState,
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(categories, key = { it.id }) { c ->
+                    Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
+                        GlassChip(c.name, selected = !showRankings && c.id == selectedCategoryId) {
+                            showRankings = false
+                            onCategory(c)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        if (rankingBoards.isNotEmpty()) {
+            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(rankingBoards, key = { it.id }) { b ->
+                    Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
+                        GlassChip(
+                            b.name.ifBlank { "榜单" },
+                            selected = showRankings && b.id == selectedRankingBoardId,
+                        ) {
+                            showRankings = true
+                            onSelectRankingBoard(b.id)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        if (warning.isNotBlank()) {
+            // 错误卡 + 重试（对照 iOS stationContent errorText 卡片）
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+                    .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
+                    .background(
+                        MaterialTheme.colorScheme.error.copy(alpha = 0.08f),
+                        RoundedCornerShape(16.dp),
+                    )
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(warning, fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.weight(1f))
+                TextButton(onClick = onRefresh,
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50))) { Text("重试") }
+            }
+        }
+        }
+    Box(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize()) {
+        if (!searching && !feedOverlay) HomeHeader()
         if (fileMode) {
             val source = fileSource
             if (source == null) {
@@ -527,8 +631,9 @@ fun HomeScreen(
             } else {
                 Column(
                     Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                        .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                        .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp),
+                    // iOS fileContent VStack spacing 20
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
                 ) {
                     if (fileHomeMode != "list") {
                         if (libraryShows.isNotEmpty() && libraryStore != null) {
@@ -568,9 +673,13 @@ fun HomeScreen(
         }
         if (searching) {
             // 搜索页头：返回 + 标题（推入式，2.1）
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                GlassIconButton(LvIcon.CHEVRON_LEFT) { searching = false }
+            // iOS SearchView 页边距 16、区块 spacing 16
+            Row(Modifier.fillMaxWidth().padding(
+                start = 16.dp, end = 16.dp, top = 16.dp, bottom = 16.dp,
+            ), verticalAlignment = Alignment.CenterVertically) {
+                GlassIconButton(LvIcon.CHEVRON_LEFT, size = 38.dp) {
+                    searching = false
+                }
                 Spacer(Modifier.size(10.dp))
                 Text(
                     if (sourceName.isNotBlank()) "在 $sourceName 中搜索" else "搜索",
@@ -677,42 +786,71 @@ fun HomeScreen(
                     if (searchHistory.isEmpty()) {
                         Text(
                             "输入关键词搜索当前站源的内容",
-                            fontSize = 14.sp,
+                            fontSize = 15.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(16.dp),
                         )
                     } else {
                         Row(
                             Modifier.fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                                .padding(horizontal = 16.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            // iOS：最近标题 subheadline semibold 15、
+                            // 清除 caption 12、触控高 min 44
                             Text(
-                                "最近搜索", fontSize = 14.sp,
+                                "最近搜索", fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.weight(1f),
                             )
-                            TextButton(onClick = onClearSearchHistory,
-                                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
+                            TextButton(
+                                onClick = onClearSearchHistory,
+                                modifier = Modifier
+                                    .heightIn(min = 44.dp)
+                                    .tvFocusHighlight(RoundedCornerShape(50)),
+                            ) {
                                 Text("清除", fontSize = 12.sp)
                             }
                         }
-                        LazyRow(
-                            Modifier.padding(horizontal = 16.dp),
+                        // iOS 最近胶囊：footnote 13、h10、minH 44、
+                        // primary .06 胶囊、自适应 min 72、流式排布
+                        // spacing 8/8（不是单行横滚）
+                        FlowRow(
+                            Modifier.fillMaxWidth()
+                                .padding(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            items(searchHistory) { h ->
-                                Box(Modifier.tvFocusHighlight(
-                                    RoundedCornerShape(50),
-                                )) {
-                                    GlassChip(h) { query = h; onSearch(h) }
+                            searchHistory.forEach { h ->
+                                Box(
+                                    Modifier.heightIn(min = 44.dp)
+                                        .tvFocusHighlight(RoundedCornerShape(50))
+                                        .clip(RoundedCornerShape(50))
+                                        .background(
+                                            MaterialTheme.colorScheme.primary
+                                                .copy(alpha = 0.06f),
+                                            RoundedCornerShape(50),
+                                        )
+                                        .clickable {
+                                            query = h; onSearch(h)
+                                        }
+                                        .padding(horizontal = 10.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        h, fontSize = 13.sp, maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = androidx.compose.ui.text
+                                            .style.TextAlign.Center,
+                                        modifier = Modifier.widthIn(min = 52.dp),
+                                    )
                                 }
                             }
                         }
                     }
                 }
                 searchLoading && searchResults.isEmpty() -> Column(
-                    Modifier.fillMaxSize(),
+                    Modifier.fillMaxSize().padding(vertical = 40.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
@@ -725,15 +863,22 @@ fun HomeScreen(
                     Modifier.fillMaxWidth().padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("搜索失败", fontSize = 16.sp,
+                    Text("搜索失败", fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold)
                     Text(searchError, fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.error)
-                    Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))
-                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                    Box(Modifier.heightIn(min = 44.dp)
+                        .tvFocusHighlight(RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(50))
+                        .background(
+                            MaterialTheme.colorScheme.primary
+                                .copy(alpha = 0.06f),
+                            RoundedCornerShape(50),
+                        )
                         .clickable { onRetrySearch() }
-                        .padding(horizontal = 20.dp, vertical = 10.dp)) {
-                        Text("重试", fontSize = 15.sp,
+                        .padding(horizontal = 16.dp),
+                        contentAlignment = Alignment.Center) {
+                        Text("重试", fontSize = 13.sp,
                             fontWeight = FontWeight.Medium)
                     }
                 }
@@ -741,55 +886,69 @@ fun HomeScreen(
                     "没有找到相关内容",
                     description = "换个关键词试试。",
                 )
-                else -> LazyVerticalStaggeredGrid(
-                    StaggeredGridCells.Fixed(columns), Modifier.fillMaxSize(),
+                // iOS 结果网格：adaptive min 104、列距 12、行距 14、
+                // 格子固定 2:3（同首页网格 DramaCell）
+                else -> LazyVerticalGrid(
+                    if (isTv || LocalIsPad.current) {
+                        GridCells.Fixed(columns)
+                    } else {
+                        GridCells.Adaptive(104.dp)
+                    },
+                    Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
-                        start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp,
+                        start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp,
                     ),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalItemSpacing = 18.dp,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     if (searchError.isNotBlank()) {
-                        // 已有结果时加载更多失败也要看得见、能重试（同 iOS）
-                        item(span = StaggeredGridItemSpan.FullLine) {
+                        // 已有结果时加载更多失败也要看得见、能重试（同 iOS：
+                        // footnote 13 红 + 重试 footnote medium 13 min44）
+                        item(span = { GridItemSpan(maxLineSpan) }) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
                                     searchError, fontSize = 13.sp, maxLines = 2,
                                     color = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.weight(1f),
                                 )
-                                TextButton(
-                                    onClick = onRetrySearch,
-                                    modifier = Modifier.tvFocusHighlight(
-                                        RoundedCornerShape(50),
-                                    ),
+                                Box(
+                                    Modifier.heightIn(min = 44.dp)
+                                        .tvFocusHighlight(RoundedCornerShape(50))
+                                        .clickable { onRetrySearch() }
+                                        .padding(horizontal = 12.dp),
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    Text("重试")
+                                    Text(
+                                        "重试", fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
                                 }
                             }
                         }
                     }
-                    staggeredItems(searchResults, key = { it.id }) {
-                        DramaCard(it, blurCover = blurCovers,
-                            variableRatio = true) { onOpenDrama(it) }
+                    items(searchResults, key = { it.id }) {
+                        DramaCard(it, blurCover = blurCovers) {
+                            onOpenDrama(it)
+                        }
                     }
                     if (searchHasMore) {
-                        item(span = StaggeredGridItemSpan.FullLine) {
-                            Box(
-                                Modifier.fillMaxWidth().padding(8.dp),
-                                Alignment.Center,
-                            ) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Box(Modifier.fillMaxWidth(), Alignment.Center) {
                                 if (searchLoadingMore) {
                                     CircularProgressIndicator()
                                 } else {
+                                    // iOS 加载更多：minH 44、primary .06
+                                    // 胶囊、subheadline 15
                                     Box(Modifier.fillMaxWidth()
+                                        .heightIn(min = 44.dp)
                                         .tvFocusHighlight(RoundedCornerShape(50))
-                                        .glassSurface(
+                                        .clip(RoundedCornerShape(50))
+                                        .background(
+                                            MaterialTheme.colorScheme.primary
+                                                .copy(alpha = 0.06f),
                                             RoundedCornerShape(50),
-                                            elevation = 2.dp,
                                         )
-                                        .clickable { onLoadMoreSearch() }
-                                        .padding(vertical = 12.dp),
+                                        .clickable { onLoadMoreSearch() },
                                         contentAlignment = Alignment.Center) {
                                         Text("加载更多", fontSize = 15.sp)
                                     }
@@ -801,56 +960,7 @@ fun HomeScreen(
             }
             return@Column
         }
-        if (categories.isNotEmpty()) {
-            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(categories, key = { it.id }) { c ->
-                    Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
-                        GlassChip(c.name, selected = !showRankings && c.id == selectedCategoryId) {
-                            showRankings = false
-                            onCategory(c)
-                        }
-                    }
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-        }
-        if (rankingBoards.isNotEmpty()) {
-            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(rankingBoards, key = { it.id }) { b ->
-                    Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
-                        GlassChip(
-                            b.name.ifBlank { "榜单" },
-                            selected = showRankings && b.id == selectedRankingBoardId,
-                        ) {
-                            showRankings = true
-                            onSelectRankingBoard(b.id)
-                        }
-                    }
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-        }
-        if (warning.isNotBlank()) {
-            // 错误卡 + 重试（对照 iOS stationContent errorText 卡片）
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-                    .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
-                    .background(
-                        MaterialTheme.colorScheme.error.copy(alpha = 0.08f),
-                        RoundedCornerShape(16.dp),
-                    )
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(warning, fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.weight(1f))
-                TextButton(onClick = onRefresh,
-                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50))) { Text("重试") }
-            }
-        }
+        if (!feedOverlay) HomeChips()
         if (showRankings) {
             when {
                 rankingLoading && rankingItems.isEmpty() -> Column(
@@ -962,12 +1072,23 @@ fun HomeScreen(
                     }
                 }
             }
-            else -> LazyVerticalStaggeredGrid(
-                StaggeredGridCells.Fixed(columns), Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+            // iOS 首页网格：LazyVGrid adaptive min 104、列距 12、
+            // 行距 14、格子固定 2:3（旧版安卓瀑布流可变比例，
+            // 与 iOS 首页不一致、行高参差）。TV/平板保留固定列数
+            else -> LazyVerticalGrid(
+                if (isTv || LocalIsPad.current) {
+                    GridCells.Fixed(columns)
+                } else {
+                    GridCells.Adaptive(104.dp)
+                },
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
+                ),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalItemSpacing = 18.dp) {
-                staggeredItemsIndexed(items, key = { _, it -> it.id }) { index, drama ->
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                itemsIndexed(items, key = { _, it -> it.id }) { index, drama ->
                     // 分页提前量（对齐 iOS）：滚到距尾部约两行就预拉下一页
                     LaunchedEffect(index, items.size) {
                         if (hasMore && !loading &&
@@ -976,17 +1097,23 @@ fun HomeScreen(
                             onLoadMore()
                         }
                     }
-                    DramaCard(drama, blurCover = blurCovers,
-                        variableRatio = true) { onOpenDrama(drama) }
+                    DramaCard(drama, blurCover = blurCovers) {
+                        onOpenDrama(drama)
+                    }
                 }
-                if (hasMore) item(span = StaggeredGridItemSpan.FullLine) {
-                    Box(Modifier.fillMaxWidth().padding(8.dp), Alignment.Center) {
+                if (hasMore) item(span = { GridItemSpan(maxLineSpan) }) {
+                    Box(Modifier.fillMaxWidth(), Alignment.Center) {
                         if (loading) CircularProgressIndicator()
                         else Box(Modifier.fillMaxWidth()
+                            .heightIn(min = 44.dp)
                             .tvFocusHighlight(RoundedCornerShape(50))
-                            .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                            .clickable { onLoadMore() }
-                            .padding(vertical = 12.dp),
+                            .clip(RoundedCornerShape(50))
+                            .background(
+                                MaterialTheme.colorScheme.primary
+                                    .copy(alpha = 0.06f),
+                                RoundedCornerShape(50),
+                            )
+                            .clickable { onLoadMore() },
                             contentAlignment = Alignment.Center) {
                             Text("加载更多", fontSize = 15.sp)
                         }
@@ -994,6 +1121,15 @@ fun HomeScreen(
                 }
             }
         }
+    }
+    if (feedOverlay) {
+        Column(Modifier.align(Alignment.TopStart).fillMaxWidth()) {
+            HomeHeader()
+            Spacer(Modifier.height(8.dp))
+            HomeChips()
+        }
+    }
+    }
     }
 }
 
@@ -1143,10 +1279,15 @@ private fun FeedPage(
                 },
             )
             if (userPaused) {
-                Box(Modifier.align(Alignment.Center).size(72.dp)
-                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(50)),
+                // iOS flashSymbol：40 semibold、white .95、padding 20、
+                // black .35 圆底（直径 80）
+                Box(Modifier.align(Alignment.Center).size(80.dp)
+                    .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(50)),
                     contentAlignment = Alignment.Center) {
-                    LvIconView(LvIcon.PAUSE, size = 34.dp, tint = Color.White)
+                    LvIconView(
+                        LvIcon.PAUSE, size = 40.dp,
+                        tint = Color.White.copy(alpha = 0.95f),
+                    )
                 }
             }
         } else {
@@ -1188,63 +1329,106 @@ private fun FeedPage(
                     )
             }
         }
-        Column(
+        // 底部渐变罩（iOS FeedCellView）：高 160、clear→black .65
+        Box(
             Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp)
-                .glassSurface(RoundedCornerShape(24.dp), specular = true)
-                .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(24.dp))
-                .padding(16.dp)
-        ) {
-            Text(
-                drama.title, color = Color.White, fontSize = 20.sp,
-                lineHeight = 25.sp,
-                fontWeight = FontWeight.Bold, maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (drama.desc.isNotBlank()) {
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    drama.desc, color = Color.White.copy(alpha = 0.85f),
-                    fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                    onClick = { onPlayFeed(drama, positionMs.longValue) },
-                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50)),
-                ) {
-                    LvIconView(LvIcon.PLAY, size = 14.dp, tint = Color.White)
-                    Spacer(Modifier.size(6.dp))
-                    Text("播放", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                }
-                OutlinedButton(
-                    onClick = { onOpenDrama(drama) },
-                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50)),
-                ) {
-                    Text(
-                        if (drama.totalEpisodes > 0) "选集 · 共${drama.totalEpisodes}集"
-                        else "详情"
+                .height(160.dp)
+                .drawBehind {
+                    drawRect(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.Transparent,
+                                Color.Black.copy(alpha = 0.65f),
+                            ),
+                            startY = 0f,
+                            endY = size.height,
+                        )
                     )
                 }
+        )
+        // 信息胶囊（对齐 iOS 修复轮 29）：剧名+集数+箭头合并一个
+        // white .22 胶囊，h12/v8、spacing 8、剧名 headline 17
+        // semibold、集数 caption semibold 12 white .9、箭头 12 bold；
+        // 容器 h16、底距 96（安全区 34 + 标签栏区 62）。简介整段
+        // 不显示（iOS 已删）。点胶囊进全屏播放；详情入口保留为
+        // 胶囊右侧小圆钮（安卓原有功能不丢，iOS 无此钮）
+        Row(
+            Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, bottom = 96.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                Modifier.weight(1f, fill = false)
+                    .tvFocusHighlight(RoundedCornerShape(50))
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        Color.White.copy(alpha = 0.22f),
+                        RoundedCornerShape(50),
+                    )
+                    .clickable {
+                        // iOS handleInfoTap：失败态点按先重试激活
+                        if (errorText.isNotEmpty()) onRetry()
+                        else onPlayFeed(drama, positionMs.longValue)
+                    }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    drama.title, color = Color.White, fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (resolving) {
+                    CircularProgressIndicator(
+                        color = Color.White,
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                    )
+                } else if (errorText.isNotEmpty()) {
+                    Text(
+                        "打开失败，重试", color = Color(0xFFFF9500),
+                        fontSize = 12.sp, maxLines = 1,
+                    )
+                } else if (drama.totalEpisodes > 0) {
+                    Text(
+                        "共 ${drama.totalEpisodes} 集",
+                        color = Color.White.copy(alpha = 0.9f),
+                        fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+                LvIconView(
+                    LvIcon.CHEVRON_RIGHT, size = 12.dp, tint = Color.White,
+                )
+            }
+            Box(
+                Modifier.size(36.dp)
+                    .tvFocusHighlight(RoundedCornerShape(50))
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        Color.White.copy(alpha = 0.22f),
+                        RoundedCornerShape(50),
+                    )
+                    .clickable { onOpenDrama(drama) },
+                contentAlignment = Alignment.Center,
+            ) {
+                LvIconView(LvIcon.GRID, size = 16.dp, tint = Color.White)
             }
         }
-        if (drama.watched) Text(
-            "看过", color = Color.White, fontSize = 11.sp,
-            modifier = Modifier.align(Alignment.TopEnd).padding(14.dp)
-                .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
-                .padding(horizontal = 6.dp, vertical = 2.dp),
-        )
     }
 }
 
 /** 首页文件模式恒有的当前源卡片（同 iOS fileContent 底部 FileSourceRow）。 */
 @Composable
 private fun CurrentFileSourceCard(source: FileSource, onClick: () -> Unit) {
-    GlassCard(
-        Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(20.dp)),
-        onClick = onClick,
+    // iOS fileContent 当前源卡：regular 玻璃、圆角 16、padding 14
+    Box(
+        Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(16.dp))
+            .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
+            .clickable { onClick() }
     ) {
         Row(
             Modifier.padding(14.dp),

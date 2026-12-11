@@ -5,6 +5,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -238,7 +239,7 @@ private fun SourceListScreen(
         FsTopBar("文件源", onBack)
         Row(
             Modifier.padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             GlassChip("添加文件源") { onAdd() }
             GlassChip("选本地目录") { onAddLocalTree() }
@@ -263,7 +264,7 @@ private fun SourceListScreen(
                 }
                 GlassCard(Modifier.fillMaxWidth()) {
                     Row(
-                        Modifier.padding(14.dp),
+                        Modifier.padding(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         LvIconView(
@@ -276,14 +277,18 @@ private fun SourceListScreen(
                             tint = MaterialTheme.colorScheme.primary,
                         )
                         Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
+                        Column(
+                            Modifier.weight(1f),
+                            verticalArrangement =
+                                Arrangement.spacedBy(2.dp),
+                        ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement =
                                     Arrangement.spacedBy(6.dp),
                             ) {
                                 Text(
-                                    source.name,
+                                    source.name, fontSize = 17.sp,
                                     fontWeight = FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -292,16 +297,20 @@ private fun SourceListScreen(
                                     Box(
                                         Modifier
                                             .clip(RoundedCornerShape(50))
-                                            .glassSurface(
-                                                RoundedCornerShape(50),
-                                                elevation = 1.dp,
+                                            .background(
+                                                MaterialTheme.colorScheme
+                                                    .onSurface
+                                                    .copy(alpha = 0.08f),
                                             )
                                             .padding(
                                                 horizontal = 6.dp,
                                                 vertical = 2.dp,
                                             )
                                     ) {
-                                        Text("当前", fontSize = 10.sp)
+                                        Text(
+                                            "当前", fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
                                     }
                                 }
                             }
@@ -379,8 +388,15 @@ private fun FileSourceTypePickerScreen(
                         Modifier.padding(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(type.label, fontWeight = FontWeight.Medium)
+                        Column(
+                            Modifier.weight(1f),
+                            verticalArrangement =
+                                Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                type.label, fontSize = 17.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
                             Text(
                                 when (type) {
                                     FileSourceType.TIANYI,
@@ -493,7 +509,7 @@ private fun FileSourceFormScreen(
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             FormSection("名称") {
                 OutlinedTextField(
@@ -632,12 +648,12 @@ private fun FileSourceFormScreen(
 private fun FormSection(title: String, content: @Composable () -> Unit) {
     Column {
         Text(
-            title, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+            title, fontSize = 13.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(bottom = 6.dp, start = 4.dp),
         )
         GlassCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(14.dp)) { content() }
+            Column(Modifier.padding(16.dp)) { content() }
         }
     }
 }
@@ -768,7 +784,7 @@ private fun FileBrowserScreen(
                 Spacer(Modifier.height(12.dp))
                 Text(
                     "正在打开「${source.name}」",
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -787,7 +803,7 @@ private fun FileBrowserScreen(
                 LazyColumn(
                     Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     if (source.type == FileSourceType.MOBILE &&
                         source.nativeMode
@@ -797,7 +813,7 @@ private fun FileBrowserScreen(
                                 "蜂窝网络播放移动云盘视频，可能计入" +
                                     "中国移动云盘定向免流，以中国移动" +
                                     "实际计费为准。",
-                                fontSize = 12.sp,
+                                fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme
                                     .onSurfaceVariant,
                                 modifier = Modifier.padding(4.dp),
@@ -807,7 +823,7 @@ private fun FileBrowserScreen(
                     if (notice != null) {
                         item {
                             Text(
-                                notice ?: "", fontSize = 12.sp,
+                                notice ?: "", fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme
                                     .onSurfaceVariant,
                                 modifier = Modifier.padding(4.dp),
@@ -846,7 +862,10 @@ private fun FileBrowserScreen(
                                         },
                                         onLongClick = { menuOpen = true },
                                     )
-                                    .padding(14.dp),
+                                    .padding(
+                                        horizontal = 16.dp,
+                                        vertical = 10.dp,
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 LvIconView(
@@ -864,9 +883,14 @@ private fun FileBrowserScreen(
                                     },
                                 )
                                 Spacer(Modifier.width(12.dp))
-                                Column(Modifier.weight(1f)) {
+                                Column(
+                                    Modifier.weight(1f),
+                                    verticalArrangement =
+                                        Arrangement.spacedBy(3.dp),
+                                ) {
                                     Text(
-                                        entry.name, maxLines = 1,
+                                        entry.name, fontSize = 17.sp,
+                                        maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
@@ -896,7 +920,7 @@ private fun FileBrowserScreen(
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         LvIconView(
-                                            LvIcon.DOWNLOAD, size = 20.dp,
+                                            LvIcon.DOWNLOAD, size = 22.dp,
                                             tint = MaterialTheme
                                                 .colorScheme.primary,
                                         )
@@ -1029,7 +1053,7 @@ private fun HttpSourceOpenScreen(
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(16.dp))
-            Text(source.name, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            Text(source.name, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
             Spacer(Modifier.height(6.dp))
             Text(
                 source.url, fontSize = 12.sp,
@@ -1182,7 +1206,7 @@ private fun CloudLoginScreen(
             modifier = Modifier.weight(1f).fillMaxWidth(),
         )
         Text(
-            status, fontSize = 12.sp,
+            status, fontSize = 13.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 10.dp),

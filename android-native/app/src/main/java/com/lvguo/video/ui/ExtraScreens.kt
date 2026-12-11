@@ -60,11 +60,11 @@ fun LoginWebViewScreen(
             Box(
                 Modifier.glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                     .clickable { onClose() }
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-            ) { Text("关闭", fontSize = 13.sp, fontWeight = FontWeight.Medium) }
+                    .padding(horizontal = 14.dp, vertical = 11.dp)
+            ) { Text("关闭", fontSize = 15.sp, fontWeight = FontWeight.Medium) }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text("$moduleName 登录", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text("$moduleName 登录", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                 Text(
                     "登录在模块自己的页面内完成，绿果不收集账号信息",
                     fontSize = 11.sp,

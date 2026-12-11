@@ -1,6 +1,7 @@
 package com.lvguo.video.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,6 +30,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -178,7 +181,7 @@ data class UiSettings(
 
 @Composable
 private fun PageHeader(title: String, action: String? = null, onAction: () -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(title, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold,
             maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
@@ -244,6 +247,23 @@ fun HistoryScreen(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
             placeholder = { Text("搜片名、来源") },
             singleLine = true,
+            shape = RoundedCornerShape(12.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                unfocusedContainerColor = MaterialTheme.colorScheme
+                    .onSurface.copy(alpha = 0.06f),
+                focusedContainerColor = MaterialTheme.colorScheme
+                    .onSurface.copy(alpha = 0.06f),
+                unfocusedBorderColor = MaterialTheme.colorScheme
+                    .onSurface.copy(alpha = 0.08f),
+                focusedBorderColor = MaterialTheme.colorScheme
+                    .onSurface.copy(alpha = 0.08f),
+            ),
+            leadingIcon = {
+                LvIconView(
+                    LvIcon.SEARCH, size = 17.dp,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            },
             trailingIcon = if (query.isNotEmpty()) {
                 { TextButton(onClick = { query = "" }) { Text("清除") } }
             } else {
@@ -273,7 +293,7 @@ fun HistoryScreen(
             LazyColumn(
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp,
+                    start = 16.dp, end = 16.dp, top = 6.dp, bottom = 96.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -283,12 +303,19 @@ fun HistoryScreen(
                         onClick = { onOpenFile(item) },
                     ) {
                         Row(
-                            Modifier.padding(10.dp),
+                            Modifier.padding(
+                                horizontal = 16.dp, vertical = 10.dp,
+                            ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column(Modifier.weight(1f)) {
+                            Column(
+                                Modifier.weight(1f),
+                                verticalArrangement =
+                                    Arrangement.spacedBy(3.dp),
+                            ) {
                                 Text(
                                     item.title.ifBlank { "文件" },
+                                    fontSize = 17.sp,
                                     fontWeight = FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -310,7 +337,6 @@ fun HistoryScreen(
                                         .onSurfaceVariant,
                                 )
                                 if (item.durationSec > 0) {
-                                    Spacer(Modifier.height(6.dp))
                                     LinearProgressIndicator(
                                         progress = {
                                             (item.positionSec /
@@ -367,7 +393,7 @@ fun HistoryScreen(
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp,
+                start = 16.dp, end = 16.dp, top = 6.dp, bottom = 96.dp,
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -376,7 +402,7 @@ fun HistoryScreen(
                     Text(
                         groupTitle, fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(top = 6.dp),
+                        modifier = Modifier.padding(top = 8.dp),
                     )
                 }
                 items(
@@ -388,7 +414,9 @@ fun HistoryScreen(
                         onClick = { onOpen(item) },
                     ) {
                         Row(
-                            Modifier.padding(10.dp),
+                            Modifier.padding(
+                                horizontal = 16.dp, vertical = 10.dp,
+                            ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             CoverImage(
@@ -398,10 +426,15 @@ fun HistoryScreen(
                                 blur = blurCovers,
                             )
                             Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
+                            Column(
+                                Modifier.weight(1f),
+                                verticalArrangement =
+                                    Arrangement.spacedBy(6.dp),
+                            ) {
                                 Text(
                                     (if (item.favorite) "★ " else "") +
                                         item.drama.title,
+                                    fontSize = 15.sp,
                                     fontWeight = FontWeight.Medium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -427,7 +460,6 @@ fun HistoryScreen(
                                         .onSurfaceVariant,
                                 )
                                 if (item.durationMs > 0) {
-                                    Spacer(Modifier.height(6.dp))
                                     LinearProgressIndicator(
                                         progress = {
                                             (item.positionMs.toFloat() /
@@ -557,7 +589,7 @@ fun DownloadsScreen(
             )
             Text(
                 "在详情页点『下载选集』选集数，或在文件浏览页点下载按钮。",
-                fontSize = 12.sp,
+                fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
@@ -566,7 +598,7 @@ fun DownloadsScreen(
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp,
+                start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -580,7 +612,9 @@ fun DownloadsScreen(
                     },
                 ) {
                     Row(
-                        Modifier.padding(10.dp),
+                        Modifier.padding(
+                            horizontal = 16.dp, vertical = 10.dp,
+                        ),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         CoverImage(
@@ -590,9 +624,14 @@ fun DownloadsScreen(
                             blur = blurCovers,
                         )
                         Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
+                        Column(
+                            Modifier.weight(1f),
+                            verticalArrangement =
+                                Arrangement.spacedBy(3.dp),
+                        ) {
                             Text(
                                 item.drama.title,
+                                fontSize = 17.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -630,7 +669,6 @@ fun DownloadsScreen(
                                 item.state == DownloadState.PAUSED ||
                                 item.state == DownloadState.CONVERTING
                             ) {
-                                Spacer(Modifier.height(6.dp))
                                 LinearProgressIndicator(
                                     progress = {
                                         if (item.state ==
@@ -688,42 +726,50 @@ fun DownloadsScreen(
 @Composable
 private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
                       onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-        .clip(RoundedCornerShape(16.dp))
-        .background(MaterialTheme.colorScheme.surface)
-        .padding(horizontal = 16.dp, vertical = 10.dp),
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+        .clip(RoundedCornerShape(20.dp))
+        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
+        .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+            RoundedCornerShape(20.dp))
+        .heightIn(min = 44.dp)
+        .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 16.sp)
+        Column(Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, fontSize = 17.sp)
             if (desc.isNotBlank()) Text(desc, fontSize = 12.sp, lineHeight = 16.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        Spacer(Modifier.width(12.dp))
         Switch(checked, onChange)
     }
 }
 
 @Composable
 private fun ValueRow(title: String, value: String, onClick: () -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-        .clip(RoundedCornerShape(16.dp))
-        .background(MaterialTheme.colorScheme.surface)
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+        .clip(RoundedCornerShape(20.dp))
+        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
+        .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+            RoundedCornerShape(20.dp))
         .clickable { onClick() }
-        .padding(horizontal = 16.dp, vertical = 14.dp),
+        .heightIn(min = 44.dp)
+        .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f), fontSize = 16.sp)
-        Text(value, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 15.sp,
+        Text(title, Modifier.weight(1f), fontSize = 17.sp)
+        Text(value, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 16.sp,
             maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
         Spacer(Modifier.width(4.dp))
-        LvIconView(LvIcon.CHEVRON_RIGHT, size = 14.dp,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
+        LvIconView(LvIcon.CHEVRON_RIGHT, size = 12.dp,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
 @Composable
 private fun SectionTitle(text: String) {
-    Text(text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,
+    Text(text, fontSize = 13.sp,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(start = 20.dp, top = 24.dp, bottom = 8.dp))
+        modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 8.dp))
 }
 
 /**
@@ -832,7 +878,7 @@ fun MineScreen(
                     )
                     Text(
                         "支持 HTTP、HTTPS、SOCKS5",
-                        fontSize = 12.sp,
+                        fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -913,20 +959,31 @@ fun MineScreen(
             SectionTitle("账号")
             if (accountName.isNotBlank()) ValueRow(accountName, "已登录")
             loginModules.forEach { m ->
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                GlassCard(Modifier.fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)) {
+                Row(Modifier.fillMaxWidth().padding(16.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     if (m.accountAvatarUrl.isNotBlank()) {
                         CoverImage(m.accountAvatarUrl, m.accountName.ifBlank { m.name },
-                            Modifier.size(40.dp).clip(androidx.compose.foundation.shape.CircleShape))
-                        Spacer(Modifier.width(10.dp))
+                            Modifier.size(24.dp).clip(androidx.compose.foundation.shape.CircleShape))
+                        Spacer(Modifier.width(14.dp))
                     }
-                    Column(Modifier.weight(1f)) {
-                        Text(m.accountName.ifBlank { m.name })
-                        Text(m.loginStateText.ifBlank { "未登录" }, fontSize = 12.sp,
+                    Column(Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(m.accountName.ifBlank { m.name },
+                            fontSize = 17.sp, fontWeight = FontWeight.Medium)
+                        Text(m.loginStateText.ifBlank { "未登录" }, fontSize = 15.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    TextButton(onClick = { onSyncHistory(m) }) { Text("同步历史") }
-                    OutlinedButton(onClick = { onModuleLogin(m) }) { Text("登录") }
+                    TextButton(onClick = { onSyncHistory(m) }) {
+                        Text("同步历史", fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium)
+                    }
+                    OutlinedButton(onClick = { onModuleLogin(m) }) {
+                        Text("登录", fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium)
+                    }
+                }
                 }
             }
         }
@@ -966,9 +1023,12 @@ fun MineScreen(
         }
         if (kernelMemoryCount > 0) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surface)
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(MaterialTheme.colorScheme.onSurface
+                        .copy(alpha = 0.05f))
+                    .border(1.dp, MaterialTheme.colorScheme.onSurface
+                        .copy(alpha = 0.06f), RoundedCornerShape(20.dp))
                     .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1027,7 +1087,7 @@ fun MineScreen(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("上报仓库", fontSize = 16.sp, modifier = Modifier.width(84.dp))
+                Text("上报仓库", fontSize = 17.sp, modifier = Modifier.width(84.dp))
                 OutlinedTextField(
                     settings.diaryUploadRepo,
                     { onSettingsChange(settings.copy(diaryUploadRepo = it)) },
@@ -1040,7 +1100,7 @@ fun MineScreen(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("上报令牌", fontSize = 16.sp, modifier = Modifier.width(84.dp))
+                Text("上报令牌", fontSize = 17.sp, modifier = Modifier.width(84.dp))
                 OutlinedTextField(
                     diaryTokenDraft,
                     onDiaryTokenChange,
@@ -1069,9 +1129,9 @@ fun MineScreen(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("连接状态", fontSize = 16.sp, modifier = Modifier.weight(1f))
+                Text("连接状态", fontSize = 17.sp, modifier = Modifier.weight(1f))
                 Text(
-                    diaryConnStatusText, fontSize = 14.sp,
+                    diaryConnStatusText, fontSize = 16.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -1528,8 +1588,10 @@ fun MineScreen(
             UpdateChecker.setCheckEnabled(mineContext, it)
         }
         if (settings.versionText.isNotBlank()) {
-            Box(Modifier.fillMaxWidth().padding(20.dp), Alignment.Center) {
-                Text("绿果视频 ${settings.versionText}", fontSize = 12.sp,
+            Box(Modifier.fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp),
+                Alignment.Center) {
+                Text("绿果视频 ${settings.versionText}", fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -1674,7 +1736,7 @@ fun ResourcesScreen(
                 item {
                     Text(
                         "还没有资源模块，粘贴模块包 URL 安装。",
-                        fontSize = 13.sp,
+                        fontSize = 17.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(4.dp),
                     )
@@ -1689,9 +1751,13 @@ fun ResourcesScreen(
                     "feed"
                 }
                 GlassCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(14.dp)) {
+                    Column(Modifier.padding(16.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
+                            Column(
+                                Modifier.weight(1f),
+                                verticalArrangement =
+                                    Arrangement.spacedBy(2.dp),
+                            ) {
                                 Row(
                                     verticalAlignment =
                                         Alignment.CenterVertically,
@@ -1699,7 +1765,12 @@ fun ResourcesScreen(
                                         Arrangement.spacedBy(6.dp),
                                 ) {
                                     Text(
-                                        m.name, fontWeight = FontWeight.Bold,
+                                        m.name, fontSize = 17.sp,
+                                        fontWeight = if (isUnifiedCurrent) {
+                                            FontWeight.SemiBold
+                                        } else {
+                                            FontWeight.Normal
+                                        },
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -1722,7 +1793,7 @@ fun ResourcesScreen(
                         }
                         Spacer(Modifier.height(8.dp))
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (!isUnifiedCurrent) {
@@ -1785,7 +1856,7 @@ fun ResourcesScreen(
                     Text(
                         "还没有文件源。点「添加文件源」添加云盘、WebDAV、" +
                             "FTP、HTTP 直链或本地目录。",
-                        fontSize = 13.sp,
+                        fontSize = 17.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(4.dp),
                     )
@@ -1800,7 +1871,7 @@ fun ResourcesScreen(
                     "grid"
                 }
                 GlassCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(14.dp)) {
+                    Column(Modifier.padding(16.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             LvIconView(
                                 if (source.nativeMode) {
@@ -1812,7 +1883,11 @@ fun ResourcesScreen(
                                 tint = MaterialTheme.colorScheme.primary,
                             )
                             Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
+                            Column(
+                                Modifier.weight(1f),
+                                verticalArrangement =
+                                    Arrangement.spacedBy(2.dp),
+                            ) {
                                 Row(
                                     verticalAlignment =
                                         Alignment.CenterVertically,
@@ -1820,8 +1895,12 @@ fun ResourcesScreen(
                                         Arrangement.spacedBy(6.dp),
                                 ) {
                                     Text(
-                                        source.name,
-                                        fontWeight = FontWeight.Bold,
+                                        source.name, fontSize = 17.sp,
+                                        fontWeight = if (isUnifiedCurrent) {
+                                            FontWeight.SemiBold
+                                        } else {
+                                            FontWeight.Normal
+                                        },
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -1841,7 +1920,7 @@ fun ResourcesScreen(
                         }
                         Spacer(Modifier.height(8.dp))
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             OutlinedButton(
@@ -1892,9 +1971,10 @@ fun ResourcesScreen(
 private fun CurrentBadge() {
     Box(
         Modifier.clip(RoundedCornerShape(50))
-            .glassSurface(RoundedCornerShape(50), elevation = 1.dp)
+            .background(MaterialTheme.colorScheme.onSurface
+                .copy(alpha = 0.08f))
             .padding(horizontal = 6.dp, vertical = 2.dp),
     ) {
-        Text("当前", fontSize = 10.sp)
+        Text("当前", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
     }
 }

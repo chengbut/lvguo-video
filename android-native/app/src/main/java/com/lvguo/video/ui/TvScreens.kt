@@ -202,7 +202,7 @@ fun TvDetailHeader(
                                     Color.White.copy(alpha = 0.18f),
                                     RoundedCornerShape(50),
                                 )
-                                .padding(horizontal = 9.dp, vertical = 3.dp),
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
                 }

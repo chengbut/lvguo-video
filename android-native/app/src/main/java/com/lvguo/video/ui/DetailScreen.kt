@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -303,7 +304,7 @@ fun DetailScreen(
                             ) {
                                 LvIconView(
                                     if (isFavorite) LvIcon.STAR_FILL else LvIcon.STAR,
-                                    size = 20.dp,
+                                    size = 17.dp,
                                     tint = if (isFavorite) primary
                                         else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -350,7 +351,7 @@ fun DetailScreen(
                         if (drama.desc.isNotBlank()) {
                             Spacer(Modifier.height(8.dp))
                             Text(
-                                drama.desc, fontSize = 13.sp, lineHeight = 19.sp,
+                                drama.desc, fontSize = 12.sp, lineHeight = 16.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = if (expanded) Int.MAX_VALUE else 5,
                                 overflow = TextOverflow.Ellipsis,
@@ -373,14 +374,16 @@ fun DetailScreen(
                 // 点任意一季在本页内换季重拉，不退回列表
                 if (crossSeasons.size >= 2) {
                     Column(Modifier.padding(horizontal = 16.dp)) {
-                        Text("选季", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        Text("选季", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(8.dp))
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyRow(
+                            Modifier.padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             items(crossSeasons, key = { it.season }) { entry ->
-                                GlassChip(
+                                DetailGlassChip(
                                     entry.label,
                                     selected = entry.drama.id == drama.id,
-                                    small = true,
                                 ) {
                                     if (entry.drama.id != drama.id) {
                                         // 切季清上一季的页内状态（iOS switchSeason）
@@ -399,14 +402,14 @@ fun DetailScreen(
                 // 章节 season 分组（单条目内多季，3.4 既有）
                 if (chapterSeasons.size > 1) {
                     Column(Modifier.padding(horizontal = 16.dp)) {
-                        Text("选季", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        Text("选季", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(8.dp))
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             chapterSeasons.forEach { s ->
-                                GlassChip(s, selected = s == chapterSeason, small = true) {
+                                DetailGlassChip(s, selected = s == chapterSeason) {
                                     chapterSeason = s
                                 }
                             }
@@ -434,14 +437,14 @@ fun DetailScreen(
                             fontSize = 13.sp, color = Color.Red,
                         )
                         if (hint != null) {
-                            Spacer(Modifier.height(6.dp))
+                            Spacer(Modifier.height(8.dp))
                             Text(
                                 hint, fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         Row(
-                            Modifier.padding(top = 6.dp),
+                            Modifier.padding(top = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
                             if (collapsible) {
@@ -489,7 +492,7 @@ fun DetailScreen(
                         } else {
                             "选集（${chapters.size}）"
                         },
-                        fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(Modifier.weight(1f))
                     Text(
@@ -506,7 +509,8 @@ fun DetailScreen(
             item {
                 when {
                     loading && chapters.isEmpty() -> Column(
-                        Modifier.fillMaxWidth().padding(32.dp),
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 32.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         CircularProgressIndicator()
@@ -518,21 +522,33 @@ fun DetailScreen(
                     }
                     chapters.isEmpty() -> Text(
                         "模块没有返回集数",
-                        fontSize = 13.sp,
+                        fontSize = 15.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 16.dp),
                     )
-                    else -> FlowRow(
+                    else -> BoxWithConstraints(
                         Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        // iOS LazyVGrid adaptive(minimum: 76) spacing 10：
+                        // 列数按可用宽算，格宽均分撑满（TV 最小宽 108）
+                        val minCell = if (isTv) 108.dp else 76.dp
+                        val columns = maxOf(
+                            1,
+                            ((maxWidth + 10.dp) / (minCell + 10.dp)).toInt(),
+                        )
+                        val cellWidth =
+                            (maxWidth - 10.dp * (columns - 1)) / columns
+                        FlowRow(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
                         visible.forEach { (index, chapter) ->
                             val isLast = index == lastChapterIndex
                             val queued = index in queuedIndices
                             Box(
-                                Modifier.width(if (isTv) 108.dp else 76.dp)
-                                    .height(if (isTv) 56.dp else 44.dp)
+                                Modifier.width(cellWidth)
+                                    .height(if (isTv) 56.dp else 38.dp)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
                                     .then(
                                         if (isLast) {
@@ -565,7 +581,7 @@ fun DetailScreen(
                                     if (downloadMode) {
                                         LvIconView(
                                             if (queued) LvIcon.CHECK else LvIcon.DOWNLOAD,
-                                            size = 12.dp,
+                                            size = 11.dp,
                                             tint = if (isLast) {
                                                 MaterialTheme.colorScheme.background
                                             } else if (queued) {
@@ -590,6 +606,7 @@ fun DetailScreen(
                                 }
                             }
                         }
+                        }
                     }
                 }
                 if (chapters.isNotEmpty() && !downloadMode) {
@@ -610,7 +627,7 @@ fun DetailScreen(
         Row(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -629,7 +646,7 @@ fun DetailScreen(
                             // 长按下载全集（既有能力保留，iOS 无此入口不占点按）
                             onLongClick = { onDownloadAll() },
                         )
-                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
@@ -658,7 +675,7 @@ fun DetailScreen(
                                 !loading -> onRetryDetail()
                             }
                         }
-                        .padding(vertical = 13.dp),
+                        .padding(vertical = 11.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -695,6 +712,39 @@ fun DetailScreen(
                     )
                 }
         }
+    }
+}
+
+/** 选季/分组胶囊（iOS seasonPicker/episodeList 分组钮原值）：
+ * footnote 13、padding h12/v6、Capsule 玻璃，选中叠白 0.35 tint。
+ * 共用 GlassChip small 为 minH38，与 iOS 约 30 高对不上，故本页本地实现。 */
+@Composable
+private fun DetailGlassChip(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier.tvFocusHighlight(RoundedCornerShape(50))
+            .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+            .then(
+                if (selected) {
+                    Modifier.background(Color.White.copy(alpha = 0.35f), RoundedCornerShape(50))
+                } else {
+                    Modifier
+                }
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text,
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

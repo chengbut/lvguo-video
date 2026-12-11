@@ -1,5 +1,7 @@
 package com.lvguo.video.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,6 +12,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -17,15 +20,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -39,6 +41,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -82,7 +86,7 @@ private fun LibTopBar(
         }
         Spacer(Modifier.width(10.dp))
         Text(
-            title, fontSize = 19.sp, fontWeight = FontWeight.Bold,
+            title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
@@ -118,8 +122,27 @@ fun LibrarySection(
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            TextButton(onClick = onOpenSettings) { Text("片库设置") }
-            GlassChip("浏览文件") { onBrowseFiles() }
+            TextButton(
+                onClick = onOpenSettings,
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) { Text("片库设置", fontSize = 15.sp) }
+            // iOS「浏览文件」: subheadline medium 15、h12、minH44、
+            // primary 0.06 胶囊（非玻璃）
+            Box(
+                Modifier.heightIn(min = 44.dp)
+                    .background(
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+                        RoundedCornerShape(50),
+                    )
+                    .clickable { onBrowseFiles() }
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "浏览文件", fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
         }
         val job = library.activeScrapeJob
         if (job != null && job.source.id == source.id) {
@@ -127,7 +150,7 @@ fun LibrarySection(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                CircularProgressIndicator(Modifier.size(16.dp))
+                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                 Text(
                     "刮削中：${job.folderName} · ${job.phase}" +
                         if (library.queuedScrapeCount > 0) {
@@ -140,8 +163,14 @@ fun LibrarySection(
                     maxLines = 2,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = { library.cancelAllScrapes() }) {
-                    Text("取消", fontSize = 12.sp)
+                TextButton(
+                    onClick = { library.cancelAllScrapes() },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text(
+                        "取消", fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
                 }
             }
         } else {
@@ -162,7 +191,7 @@ fun LibrarySection(
         ) {
             Column(
                 Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 left.forEach { show ->
                     LibraryPosterCell(show) { onOpenShow(show) }
@@ -170,7 +199,7 @@ fun LibrarySection(
             }
             Column(
                 Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 right.forEach { show ->
                     LibraryPosterCell(show) { onOpenShow(show) }
@@ -183,20 +212,30 @@ fun LibrarySection(
 /** 海报格：封面 + 剧名 + 集数（未匹配带橙色标记，同 iOS）。 */
 @Composable
 private fun LibraryPosterCell(show: ScrapedShow, onClick: () -> Unit) {
+    // iOS VariableCoverFrame：真实比例撑高，未载入 2:3 占位，
+    // 钳制 2:3～16:9，圆角 10
+    var coverAspect by remember(show.coverURL) { mutableStateOf(2f / 3f) }
+    LaunchedEffect(show.coverURL) {
+        val bitmap = CoverLoader.cached(show.coverURL)
+            ?: CoverLoader.load(show.coverURL)
+        if (bitmap != null && bitmap.height > 0) {
+            coverAspect = (bitmap.width.toFloat() / bitmap.height)
+                .coerceIn(2f / 3f, 16f / 9f)
+        }
+    }
     Column(
         Modifier.fillMaxWidth().clickable { onClick() },
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         CoverImage(
             show.coverURL, show.title,
-            Modifier.fillMaxWidth().aspectRatio(2f / 3f)
-                .clip(RoundedCornerShape(14.dp)),
+            Modifier.fillMaxWidth().aspectRatio(coverAspect)
+                .clip(RoundedCornerShape(10.dp)),
         )
         Text(
-            show.title, fontSize = 14.sp, lineHeight = 18.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 2, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 2.dp),
+            show.title, fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
         Text(
             if (show.metaSource.isEmpty()) {
@@ -234,8 +273,11 @@ fun LibraryShowScreen(
         LibTopBar(show?.title ?: "片库", onBack) {
             if (show != null) {
                 Box {
-                    TextButton(onClick = { menuOpen = true }) {
-                        Text("更多")
+                    TextButton(
+                        onClick = { menuOpen = true },
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text("更多", fontSize = 17.sp)
                     }
                     DropdownMenu(
                         expanded = menuOpen,
@@ -284,8 +326,20 @@ fun LibraryShowScreen(
                 .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // 封面头（同 iOS header）
-            GlassCard(Modifier.fillMaxWidth()) {
+            // 封面头（同 iOS header）：主题色 0.08 底 + primary
+            // 0.06 描边、圆角 20，内容层不用玻璃
+            Box(
+                Modifier.fillMaxWidth()
+                    .background(
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
+                        RoundedCornerShape(20.dp),
+                    )
+                    .border(
+                        1.dp,
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+                        RoundedCornerShape(20.dp),
+                    ),
+            ) {
                 Row(
                     Modifier.padding(14.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -326,7 +380,7 @@ fun LibraryShowScreen(
                         )
                         if (show.overview.isNotEmpty()) {
                             Text(
-                                show.overview, fontSize = 13.sp, lineHeight = 19.sp,
+                                show.overview, fontSize = 12.sp, lineHeight = 16.sp,
                                 color = MaterialTheme.colorScheme
                                     .onSurfaceVariant,
                                 maxLines = 6,
@@ -354,7 +408,7 @@ fun LibraryShowScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (grouped.size > 1) {
                         Text(
-                            "第 $season 季", fontSize = 14.sp,
+                            "第 $season 季", fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
@@ -365,21 +419,25 @@ fun LibraryShowScreen(
                                     it.id == episode.id
                                 }
                                 if (index >= 0) onPlay(show, flat, index)
-                            }.padding(vertical = 10.dp),
+                            }.heightIn(min = 44.dp)
+                                .padding(vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Text(
-                                "${episode.number}", fontSize = 14.sp,
+                                "${episode.number}", fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.width(30.dp),
                             )
-                            Column(Modifier.weight(1f)) {
+                            Column(
+                                Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
                                 Text(
                                     episode.title.ifEmpty {
                                         "第 ${episode.number} 集"
                                     },
-                                    fontSize = 14.sp, maxLines = 1,
+                                    fontSize = 15.sp, maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
@@ -391,7 +449,7 @@ fun LibraryShowScreen(
                                 )
                             }
                             LvIconView(
-                                LvIcon.PLAY, size = 16.dp,
+                                LvIcon.PLAY, size = 17.dp,
                                 tint = MaterialTheme.colorScheme
                                     .onSurfaceVariant,
                             )
@@ -439,27 +497,60 @@ fun RebindShowScreen(
 
     Column(Modifier.fillMaxSize()) {
         LibTopBar("重新匹配", onBack) {
-            TextButton(onClick = onBack) { Text("取消") }
+            TextButton(
+                onClick = onBack,
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) { Text("取消", fontSize = 17.sp) }
         }
         Column(
             Modifier.fillMaxSize().padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
+                Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                    .background(
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+                        RoundedCornerShape(12.dp),
+                    )
+                    .border(
+                        1.dp,
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
+                        RoundedCornerShape(12.dp),
+                    )
+                    .padding(start = 12.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                OutlinedTextField(
+                BasicTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("输入正确的剧名搜索") },
                     singleLine = true,
+                    textStyle = TextStyle(
+                        fontSize = 17.sp,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    ),
+                    cursorBrush = SolidColor(
+                        MaterialTheme.colorScheme.primary,
+                    ),
                     modifier = Modifier.weight(1f),
+                    decorationBox = { inner ->
+                        Box {
+                            if (query.isEmpty()) {
+                                Text(
+                                    "输入正确的剧名搜索", fontSize = 17.sp,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                )
+                            }
+                            inner()
+                        }
+                    },
                 )
-                Button(
+                TextButton(
                     onClick = { search() },
                     enabled = !searching && query.isNotEmpty(),
-                ) { Text("搜索") }
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) { Text("搜索", fontSize = 17.sp) }
             }
             if (!hasTmdbKey) {
                 Text(
@@ -483,7 +574,7 @@ fun RebindShowScreen(
             }
             LazyColumn(
                 Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(0.dp),
             ) {
                 items(candidates, key = { it.id }) { candidate ->
                     Row(
@@ -494,7 +585,8 @@ fun RebindShowScreen(
                                 applying = false
                                 onBack()
                             }
-                        }.padding(vertical = 10.dp),
+                        }.heightIn(min = 44.dp)
+                            .padding(vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
@@ -503,12 +595,13 @@ fun RebindShowScreen(
                             Modifier.size(width = 40.dp, height = 60.dp)
                                 .clip(RoundedCornerShape(6.dp)),
                         )
-                        Column(Modifier.weight(1f)) {
+                        Column(
+                            Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
                             Text(
-                                candidate.title, fontSize = 14.sp,
+                                candidate.title, fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                             )
                             Text(
                                 listOf(
@@ -530,6 +623,10 @@ fun RebindShowScreen(
                             )
                         }
                     }
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.onSurface
+                            .copy(alpha = 0.08f),
+                    )
                 }
             }
         }
@@ -554,20 +651,23 @@ fun LibrarySettingsScreen(
     var keyText by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize()) {
         LibTopBar("片库设置", onBack) {
-            TextButton(onClick = onBack) { Text("完成") }
+            TextButton(
+                onClick = onBack,
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) { Text("完成", fontSize = 17.sp) }
         }
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                 .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp),
+            verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     "TMDB API Key（自加，可多个）", fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 GlassCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(14.dp)) {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
                         if (tmdbApiKeys.isEmpty()) {
                             Text(
                                 "还没加 Key。", fontSize = 13.sp,
@@ -578,46 +678,70 @@ fun LibrarySettingsScreen(
                         tmdbApiKeys.forEach { key ->
                             Row(
                                 Modifier.fillMaxWidth()
-                                    .padding(vertical = 6.dp),
+                                    .heightIn(min = 44.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    maskedKey(key),
+                                    maskedKey(key), fontSize = 17.sp,
                                     modifier = Modifier.weight(1f),
                                 )
-                                TextButton(onClick = { onRemoveKey(key) }) {
+                                TextButton(
+                                    onClick = { onRemoveKey(key) },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) {
                                     Text(
-                                        "删除",
+                                        "删除", fontSize = 17.sp,
                                         color = MaterialTheme.colorScheme.error,
                                     )
                                 }
                             }
                         }
                         Row(
+                            Modifier.heightIn(min = 44.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            OutlinedTextField(
+                            BasicTextField(
                                 value = keyText,
                                 onValueChange = { keyText = it },
-                                placeholder = {
-                                    Text("粘贴 TMDB API Key（v3）")
-                                },
                                 singleLine = true,
                                 visualTransformation =
                                     PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Password,
                                 ),
+                                textStyle = TextStyle(
+                                    fontSize = 17.sp,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurface,
+                                ),
+                                cursorBrush = SolidColor(
+                                    MaterialTheme.colorScheme.primary,
+                                ),
                                 modifier = Modifier.weight(1f),
+                                decorationBox = { inner ->
+                                    Box {
+                                        if (keyText.isEmpty()) {
+                                            Text(
+                                                "粘贴 TMDB API Key（v3）",
+                                                fontSize = 17.sp,
+                                                color = MaterialTheme
+                                                    .colorScheme
+                                                    .onSurfaceVariant,
+                                            )
+                                        }
+                                        inner()
+                                    }
+                                },
                             )
-                            Button(
+                            TextButton(
                                 onClick = {
                                     onAddKey(keyText)
                                     keyText = ""
                                 },
                                 enabled = keyText.trim().isNotEmpty(),
-                            ) { Text("添加") }
+                                modifier = Modifier.heightIn(min = 44.dp),
+                            ) { Text("添加", fontSize = 17.sp) }
                         }
                     }
                 }
@@ -630,13 +754,13 @@ fun LibrarySettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     "可刮削的文件夹", fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 GlassCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(14.dp)) {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
                         if (watchedFolders.isEmpty()) {
                             Text(
                                 "还没加文件夹。", fontSize = 13.sp,
@@ -647,18 +771,19 @@ fun LibrarySettingsScreen(
                         watchedFolders.forEach { folder ->
                             Row(
                                 Modifier.fillMaxWidth()
-                                    .padding(vertical = 6.dp),
+                                    .heightIn(min = 44.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement =
                                     Arrangement.spacedBy(8.dp),
                             ) {
                                 LvIconView(
-                                    LvIcon.FOLDER, size = 18.dp,
+                                    LvIcon.FOLDER, size = 17.dp,
                                     tint = MaterialTheme.colorScheme
                                         .onSurfaceVariant,
                                 )
                                 Text(
                                     folder["folderName"] ?: "",
+                                    fontSize = 17.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
@@ -669,17 +794,31 @@ fun LibrarySettingsScreen(
                                             folder["folderRef"] ?: ""
                                         )
                                     },
+                                    modifier = Modifier.heightIn(min = 44.dp),
                                 ) {
                                     Text(
-                                        "删除",
+                                        "删除", fontSize = 17.sp,
                                         color = MaterialTheme.colorScheme
                                             .error,
                                     )
                                 }
                             }
                         }
-                        OutlinedButton(onClick = onAddFolder) {
-                            Text("添加文件夹")
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .heightIn(min = 44.dp)
+                                .clickable { onAddFolder() },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            LvIconView(
+                                LvIcon.PLUS, size = 17.dp,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                "添加文件夹", fontSize = 17.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
                         }
                     }
                 }
@@ -691,18 +830,23 @@ fun LibrarySettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     "Bangumi", fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Text(
-                    "Bangumi（动漫补源）免 Key、免设置，刮削时自动" +
-                        "使用。TMDB 连接不通时也会自动转 Bangumi，" +
-                        "不会卡住。",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                GlassCard(Modifier.fillMaxWidth()) {
+                    Text(
+                        "Bangumi（动漫补源）免 Key、免设置，刮削时自动" +
+                            "使用。TMDB 连接不通时也会自动转 Bangumi，" +
+                            "不会卡住。",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(
+                            horizontal = 16.dp, vertical = 11.dp,
+                        ),
+                    )
+                }
             }
             Spacer(Modifier.height(8.dp))
         }
