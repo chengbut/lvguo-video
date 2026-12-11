@@ -7,7 +7,12 @@ plugins {
 }
 android {
     namespace = "com.lvguo.video"
-    compileSdk = 35
+    // libmpv 1.1.0 的 AAR aar-metadata 要求 minCompileSdk=37，
+    // compileSdk 35 时 checkAarMetadata 直接失败（255 CI 红因）。
+    // 只升 compileSdk，targetSdk 仍 34，运行时行为不变；
+    // AGP 8.6.1 未正式支持 37，警告抑制见 gradle.properties，
+    // CI 平台安装见 build-android-native.yml 的 setup-android。
+    compileSdk = 37
     defaultConfig {
         applicationId = "com.lvguo.video"
         minSdk = 26
