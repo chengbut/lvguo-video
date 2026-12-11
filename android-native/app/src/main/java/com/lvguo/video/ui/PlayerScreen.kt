@@ -62,6 +62,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -1504,14 +1505,12 @@ fun PlayerScreen(
         }
     }
     // 时钟 / 网速叠加
-    LaunchedEffect(showClock, showSpeedMeter) {
+    LaunchedEffect(showSpeedMeter) {
         var lastBytes = TrafficStats.getTotalRxBytes()
         var lastTime = System.currentTimeMillis()
-        while (showClock || showSpeedMeter) {
-            if (showClock) {
-                clockText = SimpleDateFormat("HH:mm", Locale.getDefault())
-                    .format(Date())
-            }
+        while (true) {
+            clockText = SimpleDateFormat("HH:mm", Locale.getDefault())
+                .format(Date())
             if (showSpeedMeter) {
                 val now = System.currentTimeMillis()
                 val bytes = TrafficStats.getTotalRxBytes()
@@ -2198,8 +2197,9 @@ fun PlayerScreen(
                 Box(
                     Modifier.align(Alignment.CenterStart)
                         .padding(start = sideStart + 10.dp)
-                        .size(44.dp)
+                        .size(if (configuration.screenWidthDp < 360) 48.dp else 54.dp)
                         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                        .background(Color(0xFFFF9F2E).copy(alpha = 0.38f), RoundedCornerShape(50))
                         .clickable { locked = false; pokeChrome() },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -2342,9 +2342,16 @@ fun PlayerScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(
-                        Modifier.height(44.dp)
+                        Modifier.height(
+                            when {
+                                isLandscape -> 48.dp
+                                configuration.screenWidthDp < 360 -> 42.dp
+                                else -> 48.dp
+                            }
+                        )
                             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                            .padding(start = 2.dp, end = 12.dp),
+                            .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(50))
+                            .padding(start = 2.dp, end = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(
@@ -2367,28 +2374,32 @@ fun PlayerScreen(
                                 )
                             ),
                             modifier = Modifier
-                                .widthIn(max = if (isLandscape) 200.dp else 240.dp)
+                                .widthIn(max = (configuration.screenWidthDp * if (isLandscape) 0.30f else 0.42f).dp)
                                 .basicMarquee(),
                         )
                     }
                     Row(
-                        Modifier.height(44.dp)
+                        Modifier.height(
+                            when {
+                                isLandscape -> 48.dp
+                                configuration.screenWidthDp < 360 -> 42.dp
+                                else -> 48.dp
+                            }
+                        )
                             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                            .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(50))
                             .padding(end = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         val topInfo = listOf(
-                            if (speed != 1f) {
-                                if (speed % 1f == 0f) "${speed.toInt()}x" else "${speed}x"
-                            } else "",
-                            if (showClock) clockText else "",
+                            clockText,
                             if (showSpeedMeter) netSpeedText else "",
                         ).filter { it.isNotEmpty() }.joinToString(" · ")
                         if (topInfo.isNotEmpty()) {
                             Text(
                                 topInfo, color = Color.White.copy(alpha = 0.9f),
-                                fontSize = 12.sp, maxLines = 1,
-                                modifier = Modifier.padding(start = 10.dp),
+                                fontSize = 14.sp, maxLines = 1,
+                                modifier = Modifier.padding(start = 14.dp, end = 2.dp),
                             )
                         }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -2414,13 +2425,14 @@ fun PlayerScreen(
                 // 锁定钮：左中，安全区 +10
                 Box(
                     Modifier.align(Alignment.CenterStart)
-                        .padding(start = sideStart + 10.dp)
-                        .size(44.dp)
+                        .padding(start = sideStart + 8.dp)
+                        .size(if (configuration.screenWidthDp < 360) 48.dp else 54.dp)
                         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                        .background(Color(0xFFFF9F2E).copy(alpha = 0.38f), RoundedCornerShape(50))
                         .clickable { locked = true },
                     contentAlignment = Alignment.Center,
                 ) {
-                    LvIconView(LvIcon.LOCK, size = 16.dp, tint = Color.White)
+                    LvIconView(LvIcon.UNLOCK, size = 20.dp, tint = Color.White)
                 }
                 // 底栏胶囊：边距 12，内边距 h12/v6，圆角 24，底距 safe+2
                 Column(
@@ -2429,17 +2441,17 @@ fun PlayerScreen(
                             start = 12.dp + sideStart, end = 12.dp + sideEnd,
                             bottom = safeBottom + 2.dp,
                         )
-                        .glassSurface(RoundedCornerShape(24.dp), elevation = 2.dp, specular = true)
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .glassSurface(RoundedCornerShape(28.dp), elevation = 2.dp, specular = true)
+                        .background(Color.Black.copy(alpha = 0.48f), RoundedCornerShape(28.dp))
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                 ) {
-                    val toolbarHeight = if (isLandscape) 48.dp else 44.dp
+                    val toolbarHeight = 48.dp
                     val playIcon = if (isLandscape) 30.dp else 28.dp
                     val timeText = formatTime(
                         if (scrubbing) (scrubValue * durationMs).toLong()
                         else positionMs
                     ) + " / " + formatTime(durationMs)
-                    val speedLabel =
-                        if (speed % 1f == 0f) "${speed.toInt()}x" else "${speed}x"
+                    val speedLabel = "%.1fx".format(speed)
                     @Composable
                     fun PrevNextButtons() {
                         Box(
@@ -2452,6 +2464,20 @@ fun PlayerScreen(
                             PlayerGlyph(
                                 PlayerGlyphKind.PREV, 20.dp,
                                 Color.White.copy(alpha = if (chapterIndex > 0) 1f else 0.35f),
+                            )
+                        }
+                        Spacer(Modifier.size(4.dp))
+                        Box(
+                            Modifier.size(width = 48.dp, height = toolbarHeight)
+                                .clickable {
+                                    pokeChrome()
+                                    doToggle()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LvIconView(
+                                if (playing) LvIcon.PAUSE else LvIcon.PLAY,
+                                size = playIcon, tint = Color.White,
                             )
                         }
                         Spacer(Modifier.size(4.dp))
@@ -2473,24 +2499,10 @@ fun PlayerScreen(
                                 ),
                             )
                         }
-                        Spacer(Modifier.size(4.dp))
-                        Box(
-                            Modifier.size(width = 48.dp, height = toolbarHeight)
-                                .clickable {
-                                    pokeChrome()
-                                    doToggle()
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            LvIconView(
-                                if (playing) LvIcon.PAUSE else LvIcon.PLAY,
-                                size = playIcon, tint = Color.White,
-                            )
-                        }
                         Text(
                             timeText, color = Color.White.copy(alpha = 0.86f),
-                            fontSize = 13.sp, maxLines = 1,
-                            modifier = Modifier.padding(start = 8.dp),
+                            fontSize = 14.sp, maxLines = 1,
+                            modifier = Modifier.padding(start = 10.dp),
                         )
                     }
                     @Composable
@@ -2561,6 +2573,11 @@ fun PlayerScreen(
                                         )
                                 )
                             }
+                            val fraction = if (scrubbing) {
+                                scrubValue
+                            } else if (durationMs > 0) {
+                                positionMs.toFloat() / durationMs
+                            } else 0f
                             Slider(
                                 value = if (scrubbing) {
                                     scrubValue
@@ -2578,12 +2595,21 @@ fun PlayerScreen(
                                     scrubbing = false; pokeChrome()
                                 },
                                 colors = SliderDefaults.colors(
-                                    thumbColor = Color.White,
-                                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                                    thumbColor = Color.Transparent,
+                                    activeTrackColor = Color.White,
                                     inactiveTrackColor = Color.Transparent,
                                 ),
                                 modifier = Modifier.fillMaxWidth(),
                             )
+                            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                                val thumbW = 36.dp
+                                Box(
+                                    Modifier.align(Alignment.CenterStart)
+                                        .offset(x = (maxWidth - thumbW) * fraction.coerceIn(0f, 1f))
+                                        .size(width = thumbW, height = 22.dp)
+                                        .background(Color.White, RoundedCornerShape(50))
+                                )
+                            }
                         }
                     }
                     if (isLandscape) {
@@ -2669,9 +2695,8 @@ fun PlayerScreen(
                                 contentAlignment = Alignment.CenterStart,
                             ) {
                                 Text(
-                                    chapter?.title?.ifBlank { "第 ${chapterIndex + 1} 集" }
-                                        ?: "第 ${chapterIndex + 1} 集",
-                                    color = Color.White, fontSize = 12.sp,
+                                    "☰  第 ${chapter?.episodeLabel?.ifBlank { "${chapterIndex + 1}" } ?: (chapterIndex + 1)} 集",
+                                    color = Color.White, fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium, maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )

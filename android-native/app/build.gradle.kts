@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 257 // 257 更新状态机修复+P1
+        versionCode = 258 // 258 照抄iOS播放/详情截图+响应式
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"
