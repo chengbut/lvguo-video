@@ -140,15 +140,15 @@ fun glassGradientColors(): List<Color> = glassGradientColorsFor(glassDark())
 private fun glassGradientColorsFor(dark: Boolean): List<Color> =
     if (dark) {
         listOf(
-            Color.White.copy(alpha = 0.20f),
-            Color.White.copy(alpha = 0.07f),
             Color.White.copy(alpha = 0.14f),
+            Color.White.copy(alpha = 0.04f),
+            Color.White.copy(alpha = 0.09f),
         )
     } else {
         listOf(
-            Color.White.copy(alpha = 0.55f),
-            Color.White.copy(alpha = 0.28f),
-            Color.White.copy(alpha = 0.42f),
+            Color.White.copy(alpha = 0.34f),
+            Color.White.copy(alpha = 0.14f),
+            Color.White.copy(alpha = 0.24f),
         )
     }
 
@@ -391,7 +391,7 @@ fun GlassChip(
     val face by animateColorAsState(
         targetValue = if (selected) {
             if (dark) Color.White.copy(alpha = 0.35f)
-            else Color.White.copy(alpha = 0.65f)
+            else Color.White.copy(alpha = 0.42f)
         } else {
             Color.Transparent
         },
@@ -522,9 +522,9 @@ fun GlassBottomBar(
             backgroundColor = bg,
             tint = HazeTint(
                 when {
-                    dark && realBlur -> Color.Black.copy(alpha = 0.22f)
+                    dark && realBlur -> Color.Black.copy(alpha = 0.14f)
                     dark -> Color.Black.copy(alpha = 0.55f)
-                    realBlur -> Color.White.copy(alpha = 0.28f)
+                    realBlur -> Color.White.copy(alpha = 0.16f)
                     else -> Color.White.copy(alpha = 0.72f)
                 }
             ),
@@ -592,7 +592,7 @@ fun GlassBottomBar(
                         if (dark) {
                             Color.White.copy(alpha = 0.18f)
                         } else {
-                            Color.White.copy(alpha = 0.78f)
+                            Color.White.copy(alpha = 0.42f)
                         },
                         indicatorShape,
                     )

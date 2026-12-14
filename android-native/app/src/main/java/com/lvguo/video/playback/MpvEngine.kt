@@ -107,7 +107,19 @@ class MpvEngine private constructor(
                     }
                     post { listener.onBufferingChanged(false) }
                 }
-                MPVLib.MpvEvent.MPV_EVENT_VIDEO_RECONFIG -> reportVideoSize()
+                MPVLib.MpvEvent.MPV_EVENT_VIDEO_RECONFIG -> {
+                    reportVideoSize()
+                    // 263: restart 可能在 surface 挂上前已发过，
+                    // 之后不再补发——画面已出声也出了，海报+转圈
+                    // 却一直盖着。reconfig 时 vo 在+有视频尺寸
+                    // 即认首帧。
+                    if (!firstFrameSeen && surfaceAttached &&
+                        currentLoad != null && hasVideoFrame()
+                    ) {
+                        firstFrameSeen = true
+                        post { listener.onFirstFrame() }
+                    }
+                }
                 MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
                     if (suppressEndFileCount > 0) {
                         suppressEndFileCount--
@@ -511,6 +523,20 @@ class MpvEngine private constructor(
         post { listener.onError(detail) }
     }
 
+    /** 画面真在出：vo 已开且视频尺寸已知（纯音频 vo 为空）。 */
+    fun hasVideoFrame(): Boolean {
+        if (released) return false
+        val vo = propString("current-vo")
+        if (vo in setOf("", "?", "null")) return false
+        val w = runCatching {
+            mpv.getPropertyInt("video-params/w")
+        }.getOrDefault(0)
+        val h = runCatching {
+            mpv.getPropertyInt("video-params/h")
+        }.getOrDefault(0)
+        return w > 0 && h > 0
+    }
+
     fun attachSurface(surface: Surface) {
         if (released) return
         runCatching { mpv.attachSurface(surface) }
@@ -549,6 +575,10 @@ class MpvEngine private constructor(
                     )
                 }
             }
+        }
+        if (!firstFrameSeen && currentLoad != null && hasVideoFrame()) {
+            firstFrameSeen = true
+            post { listener.onFirstFrame() }
         }
     }
 

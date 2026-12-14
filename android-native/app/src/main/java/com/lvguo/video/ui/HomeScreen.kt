@@ -1446,6 +1446,22 @@ private fun FeedPage(
         variant != null && mpvVariant == null && playError.isEmpty()
     val shouldPlay = isCurrent && feedActive &&
         lifecycleResumed && !userPaused
+    // 263 播放时不息屏：首页当前条在播即常亮，滑走/暂停释放
+    val feedActivity = (context as? android.app.Activity)
+    DisposableEffect(shouldPlay) {
+        if (shouldPlay) {
+            feedActivity?.window?.addFlags(
+                android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+            )
+        }
+        onDispose {
+            if (shouldPlay) {
+                feedActivity?.window?.clearFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                )
+            }
+        }
+    }
 
     // 服务端已标看过的同步进影子池 watched 集（1.7）
     LaunchedEffect(drama.id, drama.watched) {
@@ -1647,10 +1663,16 @@ private fun FeedPage(
             if (!isCurrent) return@LaunchedEffect
             while (true) {
                 positionMs.longValue = mpvEngine.positionMs()
-                // 261: 不再以「在播+位置>0」冒充首帧——有声
-                // 无画时位置照走，旧版撤海报露黑 surface 且
-                // 看门狗永不触发。首帧只认 mpv 上屏信号。
-                delay(1000)
+                // 263: 首帧信号可能在 surface 挂上前发过而
+                // 丢失（声音已出、转圈不撤）。每 250ms 查
+                // vo+视频尺寸，真有画面才撤海报；纯音频
+                // vo 为空不误撤（261 有声无画口径保留）。
+                if (!firstFrameSeen && mpvEngine.hasVideoFrame() &&
+                    positionMs.longValue > 0
+                ) {
+                    firstFrameSeen = true
+                }
+                delay(250)
             }
         }
     }

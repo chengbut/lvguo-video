@@ -591,9 +591,10 @@ fun PlayerScreen(
         onDispose { future?.let { MediaController.releaseFuture(it) } }
     }
     // 保持屏幕常亮（对齐 iOS keepScreenAwake，进页开/退页关）
-    DisposableEffect(keepScreenAwake) {
+    DisposableEffect(keepScreenAwake, playing) {
         val window = context.findActivity()?.window
-        if (keepScreenAwake) {
+        // 263: 正在播放恒不息屏（设置关也一样），暂停按设置
+        if (keepScreenAwake || playing) {
             window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
         onDispose {
@@ -695,7 +696,7 @@ fun PlayerScreen(
     }
 
     // 后台播放 + 自动小窗：登记 PiP 动作，退后台时 MainActivity 调用
-    DisposableEffect(player, backgroundPlay, autoPip) {
+    DisposableEffect(player, backgroundPlay, autoPip, videoAspect, playing) {
         val action: () -> Boolean = {
             val activity = context.findActivity()
             if (backgroundPlay && autoPip && playing &&
@@ -705,7 +706,16 @@ fun PlayerScreen(
                 runCatching {
                     activity.enterPictureInPictureMode(
                         PictureInPictureParams.Builder()
-                            .setAspectRatio(Rational(16, 9)).build()
+                            .setAspectRatio(
+                                // 263 竖屏视频小窗适配：用真实
+                                // 比例（9:16 等），不再写死 16:9
+                                Rational(
+                                    ((if (videoAspect > 0f) videoAspect
+                                    else 16f / 9f)
+                                        .coerceIn(1f / 2.39f, 2.39f) * 1000)
+                                        .toInt(), 1000,
+                                ),
+                            ).build()
                     )
                 }.getOrDefault(false)
             } else {
