@@ -424,7 +424,7 @@ private fun LvPageTransition(
     // 按 key 记 Animatable：切页新页首帧即 0，不等 effect
     // snap 闪一帧全不透明；退出时 key 不变不重置
     val progress = remember(transitionKey) {
-        Animatable(if (reduced) 1f else 0f)
+        Animatable(if (reduced) 1f else 0.35f) // 289防白屏:新页不从全透明起
     }
     val risePx = with(LocalDensity.current) { riseDp.dp.toPx() }
     LaunchedEffect(transitionKey, exiting, reduced) {

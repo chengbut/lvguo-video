@@ -53,6 +53,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -1309,7 +1310,7 @@ private fun MineEntryCard(
                 ),
             ) {
                 Column(
-                    Modifier.fillMaxSize()
+                    Modifier.fillMaxSize().lvEntrance()
                         .background(MaterialTheme.colorScheme.background)
                         .verticalScroll(rememberScrollState())
                         .padding(bottom = 32.dp),
@@ -1666,6 +1667,19 @@ fun MineScreen(
                         onModuleLogin(m)
                     }
                 }
+            }
+        }
+        // 289设置不藏深:常用直达快捷行
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            GlassChip("资源", small = true) { onOpenResources() }
+            GlassChip("播放", small = true) { expandedSection = "播放" }
+            GlassChip("外观", small = true) { expandedSection = "外观" }
+            GlassChip("下载", small = true) { expandedSection = "下载" }
+            GlassChip("检查更新", small = true) {
+                updateFlow.startCheck(manual = true, autoDownload = true, silent = false)
             }
         }
         MineEntryCard(
@@ -2518,6 +2532,7 @@ fun ResourcesScreen(
     onOpenFileSource: (FileSource) -> Unit = {},
 ) {
     var installUrl by remember { mutableStateOf("") }
+    var resSeg by remember { mutableIntStateOf(0) } // 289资源分段 0全部1站源2文件源
     var pendingRemoveModule by remember { mutableStateOf<UiModuleItem?>(null) }
     var pendingRemoveFile by remember { mutableStateOf<FileSource?>(null) }
     // 模块商店（289）：行状态/安装中/失败全在 AppState
@@ -2598,7 +2613,7 @@ fun ResourcesScreen(
         )
     }
 
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().lvEntrance()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -2624,6 +2639,14 @@ fun ResourcesScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassChip("全部", selected = resSeg == 0, small = true) { resSeg = 0 }
+                    GlassChip("站源", selected = resSeg == 1, small = true) { resSeg = 1 }
+                    GlassChip("文件源", selected = resSeg == 2, small = true) { resSeg = 2 }
+                }
+            }
+            if (resSeg != 2) {
             item {
                 Text(
                     "站源 · 模块管理", fontSize = 13.sp,
@@ -2910,6 +2933,8 @@ fun ResourcesScreen(
                     }
                 }
             }
+            }
+            if (resSeg != 1) {
             item {
                 Row(
                     Modifier.padding(start = 4.dp, top = 12.dp),
@@ -3033,6 +3058,7 @@ fun ResourcesScreen(
                         }
                     }
                 }
+            }
             }
         }
     }

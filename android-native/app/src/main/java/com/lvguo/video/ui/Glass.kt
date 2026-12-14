@@ -118,13 +118,13 @@ object LvMotion {
 @Composable
 fun Modifier.lvEntrance(): Modifier {
     val reduced = lvMotionDuration(LvMotion.MEDIUM) == 0
-    val progress = remember { Animatable(if (reduced) 1f else 0f) }
+    val progress = remember { Animatable(if (reduced) 1f else 0.3f) } // 289防白闪
     LaunchedEffect(reduced) {
         if (!reduced) progress.animateTo(1f, LvMotion.springSoft)
     }
     return this.graphicsLayer {
         val p = progress.value
-        alpha = p.coerceIn(0f, 1f)
+        alpha = (0.3f + 0.7f * p).coerceIn(0f, 1f)
         translationY = (1f - p) * 24f
         scaleX = 0.97f + 0.03f * p
         scaleY = 0.97f + 0.03f * p
@@ -473,8 +473,17 @@ fun GlassCard(
             MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
             shape,
         )
-    if (onClick != null) m = m.clickable(role = Role.Button) { onClick() }
-    Box(m) { content() }
+    // 289动画全覆盖:卡片按压缩放回弹
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        if (pressed) 0.98f else 1f, LvMotion.springSnappy, label = "cardPress",
+    )
+    if (onClick != null) m = m.clickable(
+        interactionSource = interaction, indication = LocalIndication.current,
+        role = Role.Button,
+    ) { onClick() }
+    Box(m.graphicsLayer { scaleX = pressScale; scaleY = pressScale }) { content() }
 }
 
 /**

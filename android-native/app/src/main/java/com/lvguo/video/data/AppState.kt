@@ -381,7 +381,7 @@ class AppState(context: Context) {
     private val resolveGateQueue = ArrayList<ResolveGateWaiter>()
     private val resolveGateWaiterByKey =
         HashMap<String, ResolveGateWaiter>()
-    private val RESOLVE_GATE_LIMIT = 4
+    private val RESOLVE_GATE_LIMIT = 6 // 289激进:闸6对齐池扩容
     /** inFlight 等待者计数：过期取消只取消独占等待的链，
      *  播放/下载同 key 在等时不误伤。 */
     private val inFlightWaiters =
@@ -2395,7 +2395,7 @@ class AppState(context: Context) {
             episodeSwitchTimes.removeFirst()
         }
         val times = episodeSwitchTimes.toList()
-        val rapid = times.size >= 3 ||
+        val rapid = times.size >= 2 || // 289激进连切2集暴增
             (times.size >= 2 &&
                 times[times.lastIndex] - times[times.lastIndex - 1] <= 800L)
         if (rapid && now >= episodeBurstUntil) {
@@ -2406,7 +2406,7 @@ class AppState(context: Context) {
         }
         if (rapid) episodeBurstUntil = now + 5_000L
         val burst = now < episodeBurstUntil
-        val window = (1..(if (burst) 4 else 1))
+        val window = (1..(if (burst) 6 else 2)) // 289正常预取下2集,暴增6集
             .map { "${drama.id}#${chapterIndex + it}" }.toSet()
         // 当前集自己的预取链不取消：切到它时 join 升优先
         val stale = neighborJobs.keys.filter {
@@ -2426,7 +2426,7 @@ class AppState(context: Context) {
         drama: UiDrama,
         chapterIndex: Int,
     ) {
-        if (System.currentTimeMillis() >= episodeBurstUntil) return
+        // 289激进:正常也预取后续,暴增扩窗
         val total = maxOf(
             chaptersRaw[drama.id]?.size ?: 0,
             drama.totalEpisodes,
@@ -2492,7 +2492,7 @@ class AppState(context: Context) {
         // 285 快切峰时临时扩到后续 4 集并行，峰后 ready
         // 回调自然回落到只预取下一集；外圈链切走即取消
         val burst = System.currentTimeMillis() < episodeBurstUntil
-        val count = if (burst) 4 else 1
+        val count = if (burst) 6 else 2 // 289激进
         for (offset in 1..count) {
             val target = chapterIndex + offset
             if (target !in 0 until total) continue
@@ -2553,7 +2553,7 @@ class AppState(context: Context) {
             ) {
                 feedChangeTimes.removeFirst()
             }
-            if (feedChangeTimes.size >= 3) {
+            if (feedChangeTimes.size >= 2) { // 289激进:连滑2页即暴增
                 if (now >= feedBurstUntil) {
                     DiaryStore.add(
                         "快滑峰值暴增：2s内翻页${feedChangeTimes.size}次，" +
@@ -2571,8 +2571,8 @@ class AppState(context: Context) {
         // 窗口：竞速中首条+3候选（不许同页重触发缩窗取消
         // 候选）；暴增当前+5；正常当前+2（263 既有口径）
         val windowSize = when {
-            coldRaceActive && index == 0 -> 4
-            burst -> 6
+            coldRaceActive && index == 0 -> 6
+            burst -> 8
             else -> 3
         }
         val window = items.drop(index).take(windowSize)
@@ -2601,7 +2601,7 @@ class AppState(context: Context) {
             }
             if (offset == 2 && !burst && !coldRaceActive) {
                 scope.launch {
-                    delay(900L)
+                    delay(250L) // 289激进下下条不等
                     if (item.id in feedWantedIds) {
                         resolveFeed(
                             item, highPriority = false,
@@ -2683,7 +2683,7 @@ class AppState(context: Context) {
         if (feedPageIndex != 0) return
         val head = homeItems.firstOrNull() ?: return
         if (feedVariants[head.id]?.isNotEmpty() == true) return
-        val candidates = homeItems.take(4)
+        val candidates = homeItems.take(6) // 289激进首开6候选竞速
         coldRaceActive = candidates.size > 1
         coldRaceHeadId = head.id
         feedCurrentId = head.id
