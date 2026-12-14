@@ -30,18 +30,18 @@ jobs:
         run: echo "::error::Android build failed, see assemblePhoneDebug/assembleTvDebug log"
       - uses: actions/upload-artifact@v4
         with:
-          name: lvguo-android-2.4.1
+          name: lvguo-android-2.6.0
           path: android-native/app/build/outputs/apk/phone/debug/*.apk
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
-          name: lvguo-android-2.4.1-tv
+          name: lvguo-android-2.6.0-tv
           path: android-native/app/build/outputs/apk/tv/debug/*.apk
           if-no-files-found: error
-      - name: Upload APKs to Release v2.5.2
+      - name: Upload APKs to Release v2.6.0
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp android-native/app/build/outputs/apk/phone/debug/*.apk lvguo-2.5.2-android-phone.apk
-          cp android-native/app/build/outputs/apk/tv/debug/*.apk lvguo-2.5.2-android-tv.apk
-          gh release upload v2.5.2 lvguo-2.5.2-android-phone.apk lvguo-2.5.2-android-tv.apk --clobber --repo ${{ github.repository }}
+          cp android-native/app/build/outputs/apk/phone/debug/*.apk lvguo-2.6.0-android-phone.apk
+          cp android-native/app/build/outputs/apk/tv/debug/*.apk lvguo-2.6.0-android-tv.apk
+          gh release upload v2.6.0 lvguo-2.6.0-android-phone.apk lvguo-2.6.0-android-tv.apk --clobber --repo ${{ github.repository }}
