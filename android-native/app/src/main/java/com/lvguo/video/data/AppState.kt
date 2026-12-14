@@ -1477,7 +1477,42 @@ class AppState(context: Context) {
             // 260 feed 传 probe=false 跳过同步探针（异步补探
             // 见 scheduleAsyncProbe），其余入口照旧同步探。
             if (!probe) {
-                list
+                // 263 日记#158：feed 跳过探针时模块默认变体
+                // 常是无扩展名 UNKNOWN 流，Exo 直接容器不
+                // 支持，而同集有 .m3u8 可达变体。无密钥时
+                // 按地址容器可判性即时重排（已知容器优先、
+                // 同档清晰度高优先），不堵取流；带密钥保持
+                // 模块选择走 libmpv。
+                val chosen = list.firstOrNull { it.isDefault }
+                if (chosen == null ||
+                    chosen.decryptionKeyHex.isNotBlank()
+                ) {
+                    list
+                } else {
+                    fun known(v: UiVariant): Int {
+                        val u = v.url.lowercase()
+                            .substringBefore('?')
+                        return when {
+                            u.endsWith(".m3u8") || u.endsWith(".mpd") ||
+                                u.endsWith(".mp4") || u.endsWith(".ts") ||
+                                u.endsWith(".mkv") -> 0
+                            ".m3u8" in u || ".mp4" in u -> 1
+                            else -> 2
+                        }
+                    }
+                    if (known(chosen) == 0) {
+                        list
+                    } else {
+                        list.sortedWith(
+                            compareBy<UiVariant>(
+                                { known(it) },
+                                { -it.quality },
+                            ),
+                        ).mapIndexed { i, v ->
+                            v.copy(isDefault = i == 0)
+                        }
+                    }
+                }
             } else {
                 runCatching {
                     VariantGate.order(list, drama.source.ifEmpty { null })

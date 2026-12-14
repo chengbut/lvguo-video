@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 262 // 262 首页卡顿：mediacodec直出/预载限流/玻璃去模糊/海报单层/播放日记周期上报
+        versionCode = 263 // 263 更新分片并行下载/镜像吞吐测速 feed未知容器变体避让
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

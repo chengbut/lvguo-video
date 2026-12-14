@@ -18,6 +18,7 @@ import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 /**
@@ -72,7 +73,9 @@ object UpdateDownloader {
     private const val BUFFER_BYTES = 256 * 1024
     private const val MAX_RETRIES_PER_ROUTE = 2
     private const val RETRY_AFTER_CAP_MS = 30_000L
-    private const val PROBE_TIMEOUT_MS = 6_000L
+    private const val PROBE_TIMEOUT_MS = 4_000L
+    private const val PARALLEL_WORKERS = 4
+    private const val PARALLEL_MIN_BYTES = 8L * 1024 * 1024
     // 卡顿窗口：10 秒内新到字节不足此数即换线路
     private const val STALL_WINDOW_MS = 10_000L
     private const val STALL_MIN_BYTES = 192L * 1024
@@ -177,6 +180,20 @@ object UpdateDownloader {
     private fun deletePart(part: File) {
         runCatching { part.delete() }
         runCatching { metaFile(part).delete() }
+        deleteSegments(part)
+    }
+
+    private fun segmentFile(part: File, index: Int): File =
+        File(part.parentFile, part.name + ".seg" + index)
+
+    private fun segmentMetaFile(part: File): File =
+        File(part.parentFile, part.name + ".segmeta")
+
+    private fun deleteSegments(part: File) {
+        for (i in 0 until PARALLEL_WORKERS) {
+            runCatching { segmentFile(part, i).delete() }
+        }
+        runCatching { segmentMetaFile(part).delete() }
     }
 
     private fun readMeta(part: File): PartMeta? {
@@ -248,7 +265,20 @@ object UpdateDownloader {
         if (!part.isFile || !metaMatches(readMeta(part), asset)) {
             return 0L
         }
-        return part.length().coerceIn(0L, asset.size)
+        var total = part.length()
+        val segMeta = runCatching {
+            JSONObject(segmentMetaFile(part).readText())
+        }.getOrNull()
+        if (segMeta != null &&
+            segMeta.optString("sha256") == asset.sha256 &&
+            segMeta.optLong("start", -1L) == total
+        ) {
+            for (i in 0 until PARALLEL_WORKERS) {
+                val seg = segmentFile(part, i)
+                if (seg.isFile) total += seg.length()
+            }
+        }
+        return total.coerceIn(0L, asset.size)
     }
 
     /**
@@ -426,6 +456,26 @@ object UpdateDownloader {
 
         val routes = orderRoutes(context, asset, isCancelled)
         if (isCancelled()) return DownloadResult.Cancelled
+        // 263 分片并行：4 连接跨最快线路 Range 分段下，
+        // 破单连接限速；失败保留分段续传并回落单线串行。
+        if (asset.size - (if (part.isFile) part.length() else 0L) >=
+            PARALLEL_MIN_BYTES
+        ) {
+            val parallel = runCatching {
+                downloadParallel(
+                    context, update, asset, routes, part,
+                    isCancelled, onProgress,
+                )
+            }.getOrNull()
+            if (parallel == true) {
+                rememberRoute(context, routes.first())
+                onProgress(asset.size, asset.size)
+                return finishPart(target, part)
+            }
+            if (isCancelled()) return DownloadResult.Cancelled
+            // 并行组装后校验不过已删 part；其余失败 part 前缀
+            // 未动，串行续传照常可用。
+        }
         val errors = mutableListOf<RouteError>()
         for ((routeIndex, route) in routes.withIndex()) {
             val hasMoreRoutes = routeIndex < routes.lastIndex
@@ -522,7 +572,8 @@ object UpdateDownloader {
                     (name.endsWith(".apk") ||
                         name.endsWith(".part") ||
                         name.endsWith(".meta") ||
-                        name.endsWith(".meta.tmp"))
+                        name.endsWith(".meta.tmp") ||
+                        name.contains(".seg"))
                 ) {
                     file.delete()
                 }
@@ -593,7 +644,7 @@ object UpdateDownloader {
                         if (latencies.isEmpty()) {
                             deadline = minOf(
                                 deadline,
-                                System.currentTimeMillis() + 800,
+                                System.currentTimeMillis() + 400,
                             )
                         }
                         latencies[route] = latency
@@ -609,13 +660,11 @@ object UpdateDownloader {
                 .sortedBy { it.value }
                 .map { it.key }
                 .toMutableList()
-            // 上次成功的线路只要还通就排第一（卡顿检测兜底换线）
-            val lastRoute = valid.firstOrNull {
-                it.prefix == lastPrefix
-            }
-            if (lastRoute != null) {
-                valid.remove(lastRoute)
-                valid.add(0, lastRoute)
+            // 263：按实测吞吐估总耗时排序，上次成功只给
+            // 10% 加成，不再无条件排第一拖慢下载。
+            valid.sortBy { route ->
+                val score = latencies[route] ?: Long.MAX_VALUE
+                if (route.prefix == lastPrefix) score * 9 / 10 else score
             }
             val invalid = fallbackOrder.filter { it !in latencies }
             return valid + invalid
@@ -636,7 +685,7 @@ object UpdateDownloader {
                 route.prefix + asset.downloadUrl,
                 route,
                 rangeFrom = 0L,
-                rangeEnd = 0L,
+                rangeEnd = 131_071L,
                 ifRange = null,
                 connectTimeoutMs = 5_000,
                 readTimeoutMs = 5_000,
@@ -648,7 +697,7 @@ object UpdateDownloader {
                         opened.getHeaderField("Content-Range"),
                     )
                     range != null && range.first == 0L &&
-                        range.second == 0L &&
+                        range.second in 0L..131_071L &&
                         range.third == asset.size
                 }
                 HttpURLConnection.HTTP_OK ->
@@ -658,21 +707,210 @@ object UpdateDownloader {
             if (!valid) {
                 null
             } else {
-                // 不支持 Range 的线路续传要重下，排序吃点亏
+                // 实读至多 128KiB 测吞吐，估整包耗时排序；
+                // 不支持 Range 的线路续传要重下，排序吃点亏。
+                var got = 0L
+                runCatching {
+                    opened.inputStream.use { input ->
+                        val buf = ByteArray(32 * 1024)
+                        while (got < 131_072L) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            got += n
+                        }
+                    }
+                }
+                val elapsed = maxOf(
+                    System.currentTimeMillis() - started, 1L,
+                )
                 val penalty = if (code ==
                     HttpURLConnection.HTTP_PARTIAL
-                ) {
-                    0L
+                ) 0L else 2_000L
+                if (got <= 0L) {
+                    elapsed + penalty + 5_000L
                 } else {
-                    2_000L
+                    elapsed + asset.size * elapsed / got + penalty
                 }
-                System.currentTimeMillis() - started + penalty
             }
         } catch (e: Exception) {
             null
         } finally {
             runCatching { conn?.disconnect() }
         }
+    }
+
+
+    // ---- 分片并行下载（263） ----
+
+    private fun downloadParallel(
+        context: Context,
+        update: UpdateChecker.Update,
+        asset: UpdateChecker.Asset,
+        routes: List<Route>,
+        part: File,
+        isCancelled: () -> Boolean,
+        onProgress: (Long, Long) -> Unit,
+    ): Boolean {
+        val start = if (part.isFile) part.length() else 0L
+        if (start > 0 && !metaMatches(readMeta(part), asset)) {
+            deletePart(part)
+            return false
+        }
+        val remaining = asset.size - start
+        val chunk = (remaining + PARALLEL_WORKERS - 1) / PARALLEL_WORKERS
+        val bounds = (0 until PARALLEL_WORKERS).map { i ->
+            val from = start + i * chunk
+            val to = minOf(from + chunk, asset.size) - 1
+            from to to
+        }.filter { it.first <= it.second }
+        // 分段元数据绑定资产与起点，起点变了旧分段作废。
+        val segMeta = runCatching {
+            JSONObject(segmentMetaFile(part).readText())
+        }.getOrNull()
+        val segValid = segMeta != null &&
+            segMeta.optString("sha256") == asset.sha256 &&
+            segMeta.optLong("start", -1L) == start &&
+            segMeta.optLong("chunk", -1L) == chunk
+        if (!segValid) deleteSegments(part)
+        writeMeta(
+            part,
+            PartMeta(
+                url = asset.downloadUrl, size = asset.size,
+                sha256 = asset.sha256 ?: "",
+                etag = readMeta(part)?.etag,
+                lastModified = readMeta(part)?.lastModified,
+            ),
+        )
+        runCatching {
+            segmentMetaFile(part).writeText(
+                JSONObject()
+                    .put("sha256", asset.sha256 ?: "")
+                    .put("start", start)
+                    .put("chunk", chunk)
+                    .toString(),
+            )
+        }
+        val counters = bounds.mapIndexed { i, _ ->
+            AtomicLong(
+                segmentFile(part, i).takeIf { it.isFile }
+                    ?.length() ?: 0L,
+            )
+        }
+        fun report() {
+            val done = start + counters.sumOf { it.get() }
+            onProgress(done.coerceAtMost(asset.size), asset.size)
+        }
+        report()
+        val executor = Executors.newFixedThreadPool(bounds.size)
+        try {
+            val futures = bounds.mapIndexed { i, (from, to) ->
+                executor.submit(Callable {
+                    downloadSegment(
+                        asset, routes, part, i, from, to,
+                        counters[i], isCancelled, ::report,
+                    )
+                })
+            }
+            val ok = futures.all {
+                runCatching { it.get() }.getOrDefault(false)
+            }
+            if (!ok || isCancelled()) return false
+        } finally {
+            executor.shutdownNow()
+        }
+        // 组装：part 前缀 + 各分段顺序追加。
+        BufferedOutputStream(
+            FileOutputStream(part, start > 0), BUFFER_BYTES,
+        ).use { output ->
+            bounds.indices.forEach { i ->
+                segmentFile(part, i).inputStream()
+                    .buffered(BUFFER_BYTES).use { it.copyTo(output) }
+            }
+            output.flush()
+        }
+        if (part.length() != asset.size ||
+            !verify(context, update, part)
+        ) {
+            deletePart(part)
+            return false
+        }
+        deleteSegments(part)
+        return true
+    }
+
+    private fun downloadSegment(
+        asset: UpdateChecker.Asset,
+        routes: List<Route>,
+        part: File,
+        index: Int,
+        from: Long,
+        to: Long,
+        counter: AtomicLong,
+        isCancelled: () -> Boolean,
+        report: () -> Unit,
+    ): Boolean {
+        val seg = segmentFile(part, index)
+        val segLen = to - from + 1
+        if (seg.isFile && seg.length() > segLen) seg.delete()
+        var attempt = 0
+        while (attempt < routes.size + 2) {
+            if (isCancelled()) return false
+            val have = if (seg.isFile) seg.length() else 0L
+            counter.set(have)
+            if (have == segLen) return true
+            val route = routes[(index + attempt) % routes.size]
+            var conn: HttpURLConnection? = null
+            try {
+                val (opened, code) = openFollowingRedirects(
+                    route.prefix + asset.downloadUrl, route,
+                    rangeFrom = from + have, rangeEnd = to,
+                    ifRange = null,
+                    connectTimeoutMs = 8_000, readTimeoutMs = 12_000,
+                )
+                conn = opened
+                if (code != HttpURLConnection.HTTP_PARTIAL) {
+                    attempt++
+                    continue
+                }
+                val range = parseContentRange(
+                    opened.getHeaderField("Content-Range"),
+                )
+                if (range == null || range.first != from + have ||
+                    range.second != to || range.third != asset.size
+                ) {
+                    attempt++
+                    continue
+                }
+                BufferedOutputStream(
+                    FileOutputStream(seg, have > 0), BUFFER_BYTES,
+                ).use { output ->
+                    opened.inputStream.use { input ->
+                        val buf = ByteArray(BUFFER_BYTES)
+                        while (true) {
+                            if (isCancelled()) return false
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (counter.get() + n > segLen) {
+                                return false
+                            }
+                            output.write(buf, 0, n)
+                            counter.addAndGet(n.toLong())
+                            report()
+                        }
+                    }
+                    output.flush()
+                }
+                if (seg.length() == segLen) return true
+                attempt++
+            } catch (e: Exception) {
+                if (isCancelled()) return false
+                attempt++
+                runCatching { Thread.sleep(300L * attempt) }
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }
+        return seg.isFile && seg.length() == segLen
     }
 
     // ---- 单线路下载 ----

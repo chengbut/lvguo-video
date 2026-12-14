@@ -70,6 +70,7 @@ object UpdateChecker {
      */
     val MIRROR_PREFIXES = listOf(
         "https://gh-proxy.com/",
+        "https://ghfast.top/",
         "https://gh.noki.icu/",
         "https://ghproxy.vip/",
         "https://ghproxy.net/",
