@@ -1,0 +1,12 @@
+{
+  "id": "taiav",
+  "name": "Taiav",
+  "version": "1.1.5",
+  "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
+  "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav-1.1.5.zip",
+  "sha256": "1f6d24872ec20da658c6cda7d43f0497f2c98cb1d4cbc47fc61d3eeb1ba30575",
+  "size": 18715,
+  "released_at": "2026-12-14T18:05:36.112082+00:00",
+  "note": "1.1.5：取流deadline预算池+语义校验换线+stale兜底，大分类动态发现，字段改名/API降级保播放，720p如实标注"
+}
