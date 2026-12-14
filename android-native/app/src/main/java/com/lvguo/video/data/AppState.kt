@@ -394,6 +394,7 @@ class AppState(context: Context) {
                 )
                 val variants = resolveVariantsBlocking(
                     drama, record.chapterIndex,
+                    chaptersRaw[drama.id] ?: fetchDetail(drama).second,
                 )
                 val variant = pickDownloadVariant(variants)
                 if (variant == null ||
