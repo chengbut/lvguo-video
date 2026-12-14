@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 280 // 280 保活防穿透 种子回退合并
+        versionCode = 281 // 281 更新下载小块队列尾部抢占
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

@@ -76,6 +76,13 @@ object UpdateDownloader {
     private const val PROBE_TIMEOUT_MS = 4_000L
     private const val PARALLEL_WORKERS = 8
     private const val PARALLEL_MIN_BYTES = 8L * 1024 * 1024
+    // 281 尾部优化：8 等分大段时 80% 后只剩最慢一段在
+    // 拖（其余连接已闲置），改 1MiB 小块队列，8 worker
+    // 谁空闲谁领下一块，尾部最慢只拖 1MiB；慢连接窗口
+    // 吞吐过低立即断开换线路续传（抢占），不干等读超时。
+    private const val PARALLEL_CHUNK_BYTES = 1024L * 1024
+    private const val SEG_STALL_WINDOW_MS = 4_000L
+    private const val SEG_STALL_MIN_BYTES = 128L * 1024
     // 卡顿窗口：10 秒内新到字节不足此数即换线路
     private const val STALL_WINDOW_MS = 10_000L
     private const val STALL_MIN_BYTES = 192L * 1024
@@ -190,6 +197,15 @@ object UpdateDownloader {
         File(part.parentFile, part.name + ".segmeta")
 
     private fun deleteSegments(part: File) {
+        // 281 小块数不定（约 39 块），按前缀扫删全部
+        // .segN 与 .segmeta，不再只删前 8 个。
+        runCatching {
+            part.parentFile?.listFiles()?.forEach { file ->
+                if (file.name.startsWith(part.name + ".seg")) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
         for (i in 0 until PARALLEL_WORKERS) {
             runCatching { segmentFile(part, i).delete() }
         }
@@ -273,7 +289,9 @@ object UpdateDownloader {
             segMeta.optString("sha256") == asset.sha256 &&
             segMeta.optLong("start", -1L) == total
         ) {
-            for (i in 0 until PARALLEL_WORKERS) {
+            val count = segMeta.optInt("count", PARALLEL_WORKERS)
+                .coerceIn(0, 4096)
+            for (i in 0 until count) {
                 val seg = segmentFile(part, i)
                 if (seg.isFile) total += seg.length()
             }
@@ -456,7 +474,7 @@ object UpdateDownloader {
 
         val routes = orderRoutes(context, asset, isCancelled)
         if (isCancelled()) return DownloadResult.Cancelled
-        // 278 分片并行：8 连接跨最快 3 线路 Range 分段下，
+        // 281 分片并行：8 连接跨最快 3 线路 1MiB 小块队列下，
         // 破单连接限速；失败保留分段续传并回落单线串行。
         if (asset.size - (if (part.isFile) part.length() else 0L) >=
             PARALLEL_MIN_BYTES
@@ -757,8 +775,10 @@ object UpdateDownloader {
             return false
         }
         val remaining = asset.size - start
-        val chunk = (remaining + PARALLEL_WORKERS - 1) / PARALLEL_WORKERS
-        val bounds = (0 until PARALLEL_WORKERS).map { i ->
+        val chunk = minOf(PARALLEL_CHUNK_BYTES, remaining)
+        val chunkCount =
+            ((remaining + chunk - 1) / chunk).toInt()
+        val bounds = (0 until chunkCount).map { i ->
             val from = start + i * chunk
             val to = minOf(from + chunk, asset.size) - 1
             from to to
@@ -770,7 +790,8 @@ object UpdateDownloader {
         val segValid = segMeta != null &&
             segMeta.optString("sha256") == asset.sha256 &&
             segMeta.optLong("start", -1L) == start &&
-            segMeta.optLong("chunk", -1L) == chunk
+            segMeta.optLong("chunk", -1L) == chunk &&
+            segMeta.optInt("count", -1) == chunkCount
         if (!segValid) deleteSegments(part)
         writeMeta(
             part,
@@ -787,6 +808,7 @@ object UpdateDownloader {
                     .put("sha256", asset.sha256 ?: "")
                     .put("start", start)
                     .put("chunk", chunk)
+                    .put("count", chunkCount)
                     .toString(),
             )
         }
@@ -796,12 +818,21 @@ object UpdateDownloader {
                     ?.length() ?: 0L,
             )
         }
+        val lastReportAt = AtomicLong(0L)
         fun report() {
+            val now = System.currentTimeMillis()
+            val last = lastReportAt.get()
+            if (now - last < PROGRESS_THROTTLE_MS) return
+            if (!lastReportAt.compareAndSet(last, now)) return
             val done = start + counters.sumOf { it.get() }
             onProgress(done.coerceAtMost(asset.size), asset.size)
         }
         report()
-        val executor = Executors.newFixedThreadPool(bounds.size)
+        // 8 worker 领小块队列：先做完的先领下一块，
+        // 尾部不再有连接闲置等最慢大段。
+        val executor = Executors.newFixedThreadPool(
+            minOf(PARALLEL_WORKERS, bounds.size),
+        )
         try {
             val futures = bounds.mapIndexed { i, (from, to) ->
                 executor.submit(Callable {
@@ -818,18 +849,44 @@ object UpdateDownloader {
         } finally {
             executor.shutdownNow()
         }
-        // 组装：part 前缀 + 各分段顺序追加。
+        // 281 尾沿补发：节流可能吞掉最后一次上报，
+        // 组装/校验前先报 99%，不冻在 80% 多跳变。
+        onProgress(asset.size * 99 / 100, asset.size)
+        // 组装：part 前缀 + 各分段顺序追加，顺带算
+        // SHA-256 单遍完成，省 verify 整包重读一遍。
+        val digest = MessageDigest.getInstance("SHA-256")
+        if (start > 0) {
+            part.inputStream().buffered(BUFFER_BYTES).use { input ->
+                val buf = ByteArray(BUFFER_BYTES)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+        }
         BufferedOutputStream(
             FileOutputStream(part, start > 0), BUFFER_BYTES,
         ).use { output ->
             bounds.indices.forEach { i ->
                 segmentFile(part, i).inputStream()
-                    .buffered(BUFFER_BYTES).use { it.copyTo(output) }
+                    .buffered(BUFFER_BYTES).use { input ->
+                        val buf = ByteArray(BUFFER_BYTES)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            digest.update(buf, 0, n)
+                            output.write(buf, 0, n)
+                        }
+                    }
             }
             output.flush()
         }
-        if (part.length() != asset.size ||
-            !verify(context, update, part)
+        val hashOk = digest.digest()
+            .joinToString("") { "%02x".format(it) } ==
+            asset.sha256
+        if (part.length() != asset.size || !hashOk ||
+            !apkMatchesTag(context, update.version, part)
         ) {
             deletePart(part)
             return false
@@ -853,7 +910,7 @@ object UpdateDownloader {
         val segLen = to - from + 1
         if (seg.isFile && seg.length() > segLen) seg.delete()
         var attempt = 0
-        while (attempt < routes.size + 2) {
+        while (attempt < routes.size + 6) {
             if (isCancelled()) return false
             val have = if (seg.isFile) seg.length() else 0L
             counter.set(have)
@@ -870,7 +927,7 @@ object UpdateDownloader {
                     route.prefix + asset.downloadUrl, route,
                     rangeFrom = from + have, rangeEnd = to,
                     ifRange = null,
-                    connectTimeoutMs = 8_000, readTimeoutMs = 12_000,
+                    connectTimeoutMs = 8_000, readTimeoutMs = 6_000,
                 )
                 conn = opened
                 if (code != HttpURLConnection.HTTP_PARTIAL) {
@@ -886,11 +943,14 @@ object UpdateDownloader {
                     attempt++
                     continue
                 }
+                var stalled = false
                 BufferedOutputStream(
                     FileOutputStream(seg, have > 0), BUFFER_BYTES,
                 ).use { output ->
                     opened.inputStream.use { input ->
                         val buf = ByteArray(BUFFER_BYTES)
+                        var windowAt = System.currentTimeMillis()
+                        var windowBytes = counter.get()
                         while (true) {
                             if (isCancelled()) return false
                             val n = input.read(buf)
@@ -901,12 +961,30 @@ object UpdateDownloader {
                             output.write(buf, 0, n)
                             counter.addAndGet(n.toLong())
                             report()
+                            // 281 慢连接抢占：4 秒窗口吞吐
+                            // 不足 128KiB 立即断开，换线路
+                            // 从已下位置续，不拖尾部。
+                            val now = System.currentTimeMillis()
+                            if (now - windowAt >=
+                                SEG_STALL_WINDOW_MS
+                            ) {
+                                if (counter.get() - windowBytes <
+                                    SEG_STALL_MIN_BYTES &&
+                                    counter.get() < segLen
+                                ) {
+                                    stalled = true
+                                    break
+                                }
+                                windowAt = now
+                                windowBytes = counter.get()
+                            }
                         }
                     }
                     output.flush()
                 }
                 if (seg.length() == segLen) return true
                 attempt++
+                if (stalled) continue
             } catch (e: Exception) {
                 if (isCancelled()) return false
                 attempt++
