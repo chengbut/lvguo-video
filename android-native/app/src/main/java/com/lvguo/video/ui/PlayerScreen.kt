@@ -656,7 +656,7 @@ fun PlayerScreen(
                 if (mpvEngine != null) return
                 firstFrameSeen = true
                 buffering = false
-                if (recoveryText == "正在准备播放") recoveryText = 
+                if (recoveryText == "正在准备播放") recoveryText = ""
                 if (prefetchedChapter != chapterIndex &&
                     request.chapterVariants.isEmpty()
                 ) {
@@ -1301,7 +1301,7 @@ fun PlayerScreen(
     mpvEventTrigger.onFirstFrame = {
         firstFrameSeen = true
         buffering = false
-        if (recoveryText == "正在准备播放") recoveryText = 
+        if (recoveryText == "正在准备播放") recoveryText = ""
         if (prefetchedChapter != chapterIndex &&
             request.chapterVariants.isEmpty()
         ) {
