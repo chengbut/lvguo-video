@@ -301,8 +301,12 @@ class MainActivity : ComponentActivity() {
                 if (isFinishing) return@postDelayed
                 // 286 验线：300ms 内又进了 PiP（快速点窗/
                 // 自动小窗）则本次退出判定作废，免误发
-                // restore 把正 PiP 的播放页转详情
-                if (isInPictureInPictureMode) return@postDelayed
+                // restore 把正 PiP 的播放页转详情。须读 Activity
+                // 当前状态：裸名会被同名参数遮蔽（本分支参数恒
+                // false，守卫永不生效）
+                if (this@MainActivity.isInPictureInPictureMode) {
+                    return@postDelayed
+                }
                 if (lifecycle.currentState ==
                     androidx.lifecycle.Lifecycle.State.CREATED
                 ) {

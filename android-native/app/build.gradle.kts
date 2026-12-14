@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 286 // 286 顶栏去网速 设置选集面板 小窗回详情 详情紧凑
+        versionCode = 287 // 287 模块源商店 不再内置模块
         versionName = "2.5.2"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

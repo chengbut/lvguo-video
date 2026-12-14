@@ -34,7 +34,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CancellationException
@@ -130,6 +132,24 @@ class AppState(context: Context) {
     // MARK: - 界面状态（主线程读写）
     var modules by mutableStateOf<List<UiModuleItem>>(emptyList())
         private set
+    /**
+     * 287 模块源商店：仓库索引条目 + 本机已装/可更新状态
+     * （见 ModuleCatalog）。软件不再内置模块，首启无模块
+     * 自动拉商店装第一个非成人源；其余在商店页一键装/更新。
+     */
+    var moduleCatalog by mutableStateOf<List<CatalogModuleItem>>(
+        emptyList(),
+    )
+        private set
+    var moduleCatalogLoading by mutableStateOf(false)
+        private set
+    /** 商店索引拉取失败原因（页内展示+重试）；空 = 无失败。 */
+    var moduleCatalogError by mutableStateOf("")
+        private set
+    /** 最近一次拉到的商店索引原始条目（publish 时拼已装状态）。 */
+    private var catalogModules: List<CatalogModule> = emptyList()
+    private var catalogInstallingIds: Set<String> = emptySet()
+    private var catalogInstallErrors: Map<String, String> = emptyMap()
     var categories by mutableStateOf<List<UiCategory>>(emptyList())
         private set
     var selectedCategoryId by mutableStateOf("")
@@ -636,10 +656,21 @@ class AppState(context: Context) {
         fileHomeModes = settingsStore.fileHomeModes
         tmdbApiKeys = settingsStore.tmdbApiKeys
         scope.launch {
-            withContext(Dispatchers.IO) {
-                installBuiltinModules()
+            // 287 不再内置模块：已装模块原样保留（老用户
+            // 内置装的 ai2048/taiav 不删、不动用户数据）；
+            // 首启一个可用模块都没有时拉商店自动装第一个
+            // 非成人源（同 ensureCurrentModule 不默认成人
+            // 口径）。装过/有模块后落标记，用户日后删光
+            // 模块不复活自动安装，商店页手动装。
+            val needBootstrap = withContext(Dispatchers.IO) {
                 moduleStore.reload()
                 ensureCurrentModule()
+                val hasUsable = moduleStore.modules.any { it.isUsable }
+                if (hasUsable) {
+                    settingsStore.put("moduleCatalogBootstrapped", true)
+                }
+                !hasUsable &&
+                    !settingsStore.getBoolean("moduleCatalogBootstrapped")
             }
             publishModules()
             // 278 模块实例并行预热：JS 加载提前与缓存上屏
@@ -658,7 +689,15 @@ class AppState(context: Context) {
             // 与当前条 resolve 抢实例池（日记 #171 起播等待段）
             refreshHome(coldStart = true)
             refreshRankingBoards()
+            if (needBootstrap) {
+                message = "首次启动，正在从模块商店安装默认源…"
+                loadModuleCatalog(autoInstallDefault = true)
+            }
             awaitColdGate()
+            // 非首启也后台拉一次商店索引：商店页秒开、
+            // 已装模块的可更新状态提前算好；失败只记
+            // moduleCatalogError，不弹提示打扰
+            if (!needBootstrap) refreshModuleCatalog()
             downloadStore.pump()
             refreshAccountStatuses()
             // 持续刮削回查（对齐 iOS 首页 onAppear）：进程内只查一轮
@@ -703,6 +742,30 @@ class AppState(context: Context) {
                 accountName = accountProfiles[m.id]?.name ?: "",
                 accountAvatarUrl = accountProfiles[m.id]?.avatarUrl ?: "",
                 accountLoggedIn = accountProfiles[m.id]?.loggedIn == true,
+            )
+        }
+        publishModuleCatalog()
+    }
+
+    /** 商店条目拼本机已装版本/可更新/安装中/失败状态后发布。 */
+    private fun publishModuleCatalog() {
+        if (catalogModules.isEmpty()) {
+            moduleCatalog = emptyList()
+            return
+        }
+        val installed = moduleStore.modules.associate {
+            it.id to (it.manifest?.version ?: "")
+        }
+        moduleCatalog = catalogModules.map { module ->
+            val installedVersion = installed[module.id]
+            CatalogModuleItem(
+                module = module,
+                installedVersion = installedVersion ?: "",
+                state = ModuleCatalog.stateFor(
+                    module, installedVersion,
+                ),
+                installing = module.id in catalogInstallingIds,
+                error = catalogInstallErrors[module.id] ?: "",
             )
         }
     }
@@ -3772,35 +3835,200 @@ class AppState(context: Context) {
         }
     }
 
-    fun cycleHomeMode() {
-        updateHomeMode(if (homeMode == HomeMode.FEED) HomeMode.GRID else HomeMode.FEED)
+    // MARK: - 模块源商店（287：仓库索引拉取、一键安装/更新）
+
+    /**
+     * 拉取/刷新商店索引（商店页打开与失败重试都调这个）。
+     * 已有条目时刷新失败保留旧列表，只记 moduleCatalogError。
+     */
+    fun refreshModuleCatalog() {
+        loadModuleCatalog(autoInstallDefault = false)
     }
 
-    // MARK: - 内置模块（ai2048 / taiav，首次启动自动安装）
-
-    /** 后台线程调用：assets 内置包只在首次启动装一次，已装不重复、删了不复活。 */
-    private fun installBuiltinModules() {
-        if (settingsStore.getBoolean("builtinModulesInstalled")) return
-        val installedIds = moduleStore.modules.map { it.id }.toSet()
-        for (moduleId in listOf("ai2048", "taiav")) {
-            if (moduleId in installedIds) continue
+    private fun loadModuleCatalog(autoInstallDefault: Boolean) {
+        if (moduleCatalogLoading) return
+        moduleCatalogLoading = true
+        moduleCatalogError = ""
+        scope.launch {
             try {
-                // 内置模块以文本资产存放，内存打包成 zip 再走统一安装
-                val out = java.io.ByteArrayOutputStream()
-                java.util.zip.ZipOutputStream(out).use { zip ->
-                    for (name in listOf("manifest.json", "main.js")) {
-                        zip.putNextEntry(java.util.zip.ZipEntry(name))
-                        appContext.assets.open("modules/$moduleId/$name")
-                            .use { it.copyTo(zip) }
-                        zip.closeEntry()
+                val list = withContext(Dispatchers.IO) {
+                    ModuleCatalog.fetch()
+                }
+                catalogModules = list
+                publishModuleCatalog()
+                DiaryStore.add(
+                    "模块商店索引已拉取：${list.size} 个模块" +
+                        "（${list.joinToString("、") { it.name }}）",
+                )
+                if (autoInstallDefault) {
+                    // 首启默认源：第一个非成人条目（同
+                    // ensureCurrentModule 自动选源口径，
+                    // 不默认成人源）；期间已有可用模块
+                    // 就不再自动装
+                    val first = list.firstOrNull { !it.adult }
+                    val hasUsable = withContext(Dispatchers.IO) {
+                        moduleStore.modules.any { it.isUsable }
+                    }
+                    when {
+                        hasUsable -> settingsStore.put(
+                            "moduleCatalogBootstrapped", true,
+                        )
+                        first != null -> installCatalogModule(
+                            first, isBootstrap = true,
+                        )
+                        else -> {
+                            moduleCatalogError =
+                                "商店里没有可默认安装的非成人模块，" +
+                                    "请在资源页模块商店手动选择"
+                            message = moduleCatalogError
+                        }
                     }
                 }
-                moduleStore.installPackage(out.toByteArray())
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                // 内置包损坏不阻断启动
+                moduleCatalogError =
+                    e.message ?: "模块商店加载失败（可点重试）"
+                DiaryStore.add("模块商店索引拉取失败：$moduleCatalogError")
+                if (autoInstallDefault) {
+                    message = "默认源安装失败：$moduleCatalogError"
+                }
+            } finally {
+                moduleCatalogLoading = false
             }
         }
-        settingsStore.put("builtinModulesInstalled", true)
+    }
+
+    /** 商店一键安装/更新（条目版，UI 直接传行数据）。 */
+    fun installCatalogModule(item: CatalogModuleItem) {
+        installCatalogModule(item.module, isBootstrap = false)
+    }
+
+    /**
+     * 商店一键安装/更新：包走现有下载+installPackage 链
+     * （覆盖安装保留模块状态/登录态），下载前按索引
+     * size+sha256 校验、线路竞速（直连+镜像）；失败记
+     * 条目 error 供 UI 重试，连点同一条目直接忽略。
+     */
+    private fun installCatalogModule(
+        module: CatalogModule,
+        isBootstrap: Boolean,
+    ) {
+        if (module.id in catalogInstallingIds) return
+        val isUpdate = moduleCatalog.firstOrNull {
+            it.module.id == module.id
+        }?.state == CatalogModuleState.UPDATE_AVAILABLE
+        catalogInstallingIds = catalogInstallingIds + module.id
+        catalogInstallErrors = catalogInstallErrors - module.id
+        publishModuleCatalog()
+        message = if (isUpdate) {
+            "正在更新模块「${module.name}」到 ${module.version}…"
+        } else {
+            "正在下载模块「${module.name}」…"
+        }
+        scope.launch {
+            try {
+                val manifest = withContext(Dispatchers.IO) {
+                    val bytes = downloadCatalogPackage(module)
+                    moduleStore.installPackage(bytes)
+                }
+                if (manifest.id != module.id) {
+                    DiaryStore.add(
+                        "模块商店条目 ${module.id} 装出的包 id " +
+                            "为 ${manifest.id}，索引与包不一致",
+                    )
+                }
+                if (isBootstrap) {
+                    settingsStore.put("moduleCatalogBootstrapped", true)
+                }
+                DiaryStore.add(
+                    "模块商店${if (isUpdate) "更新" else "安装"}完成：" +
+                        "「${manifest.name}」${manifest.version}",
+                )
+                afterInstall(manifest.id, manifest.name)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val reason = e.message ?: "未知错误"
+                catalogInstallErrors =
+                    catalogInstallErrors + (module.id to reason)
+                DiaryStore.add(
+                    "模块商店安装「${module.name}」失败：$reason",
+                )
+                message = "安装模块「${module.name}」失败：$reason"
+            } finally {
+                catalogInstallingIds = catalogInstallingIds - module.id
+                publishModuleCatalog()
+            }
+        }
+    }
+
+    /**
+     * 后台线程调用：下载商店模块包。直连+镜像并行竞速、
+     * 首个 size+sha256 都对上的包胜出（同索引拉取口径，
+     * 国内直连 raw 超时不拖整条链）；全部线路失败抛
+     * ModuleException，message 可直接展示、UI 可重试。
+     */
+    private fun downloadCatalogPackage(module: CatalogModule): ByteArray {
+        val urls = ModuleCatalog.packageUrls(module)
+        val executor = Executors.newFixedThreadPool(urls.size)
+        try {
+            val futures = urls.map { url ->
+                executor.submit(
+                    Callable {
+                        val bytes = downloadPackage(url)
+                        if (module.sizeBytes > 0 &&
+                            bytes.size.toLong() != module.sizeBytes
+                        ) {
+                            throw ModuleException(
+                                "安装包大小对不上" +
+                                    "（${bytes.size}/${module.sizeBytes}）",
+                            )
+                        }
+                        if (!ModuleCatalog.verifySha256(
+                                bytes, module.sha256,
+                            )
+                        ) {
+                            throw ModuleException("安装包校验失败")
+                        }
+                        bytes
+                    },
+                )
+            }
+            val deadline = System.currentTimeMillis() + 60_000
+            var lastError: Exception? = null
+            val pending = futures.toMutableList()
+            while (pending.isNotEmpty() &&
+                System.currentTimeMillis() < deadline
+            ) {
+                val iterator = pending.iterator()
+                var progressed = false
+                while (iterator.hasNext()) {
+                    val future = iterator.next()
+                    if (!future.isDone) continue
+                    progressed = true
+                    iterator.remove()
+                    try {
+                        return future.get()
+                    } catch (e: Exception) {
+                        lastError = e.cause as? Exception ?: e
+                    }
+                }
+                if (pending.isNotEmpty() && !progressed) {
+                    Thread.sleep(50)
+                }
+            }
+            throw ModuleException(
+                "下载模块「${module.name}」失败：" +
+                    "${lastError?.message ?: "网络错误"}（可点重试）",
+            )
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    fun cycleHomeMode() {
+        updateHomeMode(if (homeMode == HomeMode.FEED) HomeMode.GRID else HomeMode.FEED)
     }
 
     // MARK: - 下载
