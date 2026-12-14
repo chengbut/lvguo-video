@@ -40,7 +40,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -653,7 +652,7 @@ fun DownloadsScreen(
     var segment by remember { mutableStateOf(0) }
     var pendingDelete by remember { mutableStateOf<UiDownloadItem?>(null) }
     pendingDelete?.let { item ->
-        AlertDialog(
+        GlassAlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("删除下载「${item.drama.title}」？") },
             confirmButton = {
@@ -1418,7 +1417,7 @@ fun MineScreen(
     var showDeleteAll by remember { mutableStateOf(false) }
     var showTerms by remember { mutableStateOf(false) }
     if (showTerms) {
-        AlertDialog(
+        GlassAlertDialog(
             onDismissRequest = { showTerms = false },
             title = { Text("使用条款") },
             text = {
@@ -1438,7 +1437,7 @@ fun MineScreen(
     var proxyEditTarget by remember { mutableStateOf<String?>(null) }
     var proxyDraft by remember { mutableStateOf("") }
     if (showDeleteAll) {
-        AlertDialog(
+        GlassAlertDialog(
             onDismissRequest = { showDeleteAll = false },
             title = { Text("删除全部数据？") },
             text = {
@@ -1461,7 +1460,7 @@ fun MineScreen(
         )
     }
     proxyEditTarget?.let { target ->
-        AlertDialog(
+        GlassAlertDialog(
             onDismissRequest = { proxyEditTarget = null },
             title = {
                 Text(
@@ -2382,7 +2381,7 @@ fun ResourcesScreen(
     var pendingRemoveFile by remember { mutableStateOf<FileSource?>(null) }
 
     pendingRemoveModule?.let { m ->
-        AlertDialog(
+        GlassAlertDialog(
             onDismissRequest = { pendingRemoveModule = null },
             title = { Text("卸载「${m.name}」？") },
             text = {
@@ -2405,7 +2404,7 @@ fun ResourcesScreen(
         )
     }
     pendingRemoveFile?.let { source ->
-        AlertDialog(
+        GlassAlertDialog(
             onDismissRequest = { pendingRemoveFile = null },
             title = { Text("删除文件源「${source.name}」？") },
             text = {

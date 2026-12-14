@@ -89,6 +89,7 @@ import com.lvguo.video.ui.DiagnosticsScreen
 import com.lvguo.video.ui.DownloadsScreen
 import com.lvguo.video.ui.FileSourcesScreen
 import com.lvguo.video.ui.GlassBottomBar
+import com.lvguo.video.ui.glassSurface
 import com.lvguo.video.ui.LvMotion
 import com.lvguo.video.ui.lvMotionDuration
 import com.lvguo.video.ui.HistoryScreen
@@ -1414,7 +1415,8 @@ fun LvguoApp(
                             .padding(end = 16.dp, bottom = 96.dp)
                             .width(260.dp)
                             .clip(RoundedCornerShape(16.dp))
-                            .background(scheme.surface)
+                            .background(scheme.surface.copy(alpha = 0.90f))
+                            .glassSurface(RoundedCornerShape(16.dp), specular = true)
                             .clickable {
                                 appState.dismissMiniPlayer()
                                 play(
@@ -1469,7 +1471,7 @@ fun LvguoApp(
                     }
                 }
                 if (message != null) {
-                    Snackbar(
+                    Snackbar(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f), contentColor = MaterialTheme.colorScheme.onSurface, shape = RoundedCornerShape(50),
                         modifier = Modifier.align(Alignment.BottomCenter)
                             .then(
                                 if (immersive || showingDetail) {

@@ -2190,7 +2190,7 @@ class AppState(context: Context) {
                         feedVariants =
                             feedVariants + (drama.id to variants)
                     }
-                    feedErrors = feedErrors - drama.id
+                    if (drama.id in feedErrors) feedErrors = feedErrors - drama.id
                 }
                 scheduleFeedPoolSave()
                 DiaryStore.add(
@@ -2223,7 +2223,7 @@ class AppState(context: Context) {
                     }
                 }
             } finally {
-                feedLoadingIds = feedLoadingIds - drama.id
+                if (drama.id in feedLoadingIds) feedLoadingIds = feedLoadingIds - drama.id
                 if (feedJobs[drama.id]?.first === coroutineContext[Job]) {
                     feedJobs.remove(drama.id)
                 }
@@ -4043,10 +4043,13 @@ class AppState(context: Context) {
         return doubleOf(dict.opt(fallbackKey))
     }
 
-    private fun doubleOf(value: Any?): Double = when (value) {
-        is Number -> value.toDouble()
-        is String -> value.toDoubleOrNull() ?: 0.0
-        else -> 0.0
+    private fun doubleOf(value: Any?): Double {
+        val v = when (value) {
+            is Number -> value.toDouble()
+            is String -> value.toDoubleOrNull() ?: 0.0
+            else -> 0.0
+        }
+        return if (v.isFinite()) v else 0.0
     }
 
     /**

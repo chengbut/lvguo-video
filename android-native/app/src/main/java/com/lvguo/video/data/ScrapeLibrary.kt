@@ -349,7 +349,7 @@ data class MetaCandidate(
     val coverURL: String = "",
     val year: String = "",
 ) {
-    val id: String get() = "$source:$externalId"
+    val id: String get() = "$source:$kind:$externalId"
 }
 
 /** 元数据源标识 → 展示名（同 iOS metaSourceLabel）。 */
@@ -478,8 +478,10 @@ object MetadataService {
             }.getOrDefault(emptyList())
         }
         val (tmdbList, tmdbFailed) = tmdb.await()
-        val candidates = tmdbList + bangumi.await() + douban.await() +
-            maoyan.await() + bilibili.await()
+        val candidates = (tmdbList + bangumi.await() + douban.await() +
+            maoyan.await() + bilibili.await())
+            .filter { it.externalId.isNotEmpty() && it.externalId != "0" }
+            .distinctBy { it.id }
         candidates to tmdbFailed
     }
 

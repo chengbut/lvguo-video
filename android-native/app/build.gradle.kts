@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 283 // 283 修首页Pager尾部合并越界闪退
+        versionCode = 284 // 284 遗留bug+首页滑动
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

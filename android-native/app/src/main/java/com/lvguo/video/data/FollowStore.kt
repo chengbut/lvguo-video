@@ -148,7 +148,7 @@ class FollowStore(context: Context) {
     ): List<FollowEntry> = entries
         .filter { entry ->
             if (entry.finished) return@filter false
-            val backoff = recheckMs * (1L shl minOf(entry.failures, 3))
+            val backoff = recheckMs * (1L shl entry.failures.coerceIn(0, 3))
             entry.lastCheckedAt <= 0 || nowMs - entry.lastCheckedAt >= backoff
         }
         .sortedBy { it.lastCheckedAt }
@@ -167,11 +167,13 @@ class FollowStore(context: Context) {
                 }
             }.getOrDefault(emptyList())
         }
-        cached = list
-        return list
+        val capped = list.distinctBy { it.dramaId }.take(500)
+        cached = capped
+        return capped
     }
 
-    private fun saveLocked(list: List<FollowEntry>) {
+    private fun saveLocked(listIn: List<FollowEntry>) {
+        val list = listIn.distinctBy { it.dramaId }.take(500)
         cached = list
         val array = JSONArray()
         list.forEach { array.put(it.toJSON()) }

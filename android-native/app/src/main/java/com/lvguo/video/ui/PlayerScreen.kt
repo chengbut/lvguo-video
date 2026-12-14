@@ -68,6 +68,11 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -3701,8 +3706,7 @@ fun PlayerScreen(
                         MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                         RoundedCornerShape(24.dp),
                     )
-                    .verticalScroll(rememberScrollState())
-                    .padding(bottom = 10.dp),
+                                        .padding(bottom = 10.dp),
             ) {
                 Row(
                     Modifier.fillMaxWidth()
@@ -3724,46 +3728,35 @@ fun PlayerScreen(
                         )
                     }
                 }
-                FlowRow(
-                    Modifier.padding(16.dp),
+                val episodeGridState = rememberLazyGridState(
+                    initialFirstVisibleItemIndex = chapterIndex.coerceIn(0, maxOf(0, request.chapters.lastIndex)),
+                )
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 64.dp),
+                    state = episodeGridState,
+                    modifier = Modifier.weight(1f, fill = false),
+                    contentPadding = PaddingValues(16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    request.chapters.forEachIndexed { i, ch ->
+                    itemsIndexed(request.chapters, key = { i, _ -> i }) { i, ch ->
                         Box(
-                            Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
+                            Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(8.dp))
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(
-                                    if (i == chapterIndex) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceVariant
-                                    }
-                                )
-                                .clickable {
-                                    showEpisodes = false; pokeChrome()
-                                    switchChapter(i)
-                                }
-                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                                .background(if (i == chapterIndex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
+                                .clickable { showEpisodes = false; pokeChrome(); switchChapter(i) }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                ch.episodeLabel.ifBlank { "${i + 1}" },
-                                fontSize = 13.sp,
-                                color = if (i == chapterIndex) {
-                                    MaterialTheme.colorScheme.onPrimary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                            )
+                            Text(ch.episodeLabel.ifBlank { "${i + 1}" }, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                color = if (i == chapterIndex) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                }
-                if (request.drama.desc.isNotBlank()) {
-                    Text(
-                        request.drama.desc, fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp),
-                    )
+                    if (request.drama.desc.isNotBlank()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Text(request.drama.desc, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
                 }
             }
         }

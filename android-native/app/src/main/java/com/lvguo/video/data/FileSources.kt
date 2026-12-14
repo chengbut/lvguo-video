@@ -559,7 +559,7 @@ class FileSourceStore(context: Context) {
             }
             FileSource.fromJSON(dict)?.let { out.add(it) }
         }
-        return out to migrated
+        return out.distinctBy { it.id }.take(64) to migrated
     }
 
     private fun saveSources() {

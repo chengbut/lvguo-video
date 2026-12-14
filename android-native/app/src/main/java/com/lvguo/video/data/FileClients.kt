@@ -124,7 +124,7 @@ fun serializeJSON(value: Any?): String = value?.toString() ?: ""
 
 /** 目录排序：文件夹在前、名称不分大小写（各客户端共用，同 iOS）。 */
 fun sortFileEntries(entries: List<FileEntry>): List<FileEntry> =
-    entries.sortedWith(
+    entries.distinctBy { it.id }.sortedWith(
         compareByDescending<FileEntry> { it.isDirectory }
             .thenBy { it.name.lowercase() }
     )

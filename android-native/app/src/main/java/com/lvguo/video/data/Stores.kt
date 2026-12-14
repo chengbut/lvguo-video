@@ -14,6 +14,9 @@ import java.util.TimeZone
  * 站源观看历史一条：字段语义对齐 iOS StationHistoryEntry / Flutter WatchEntry
  * （drama + 集号 + position/duration 秒 + updatedAt + favorite）。
  */
+internal fun finiteSeconds(v: Double): Double =
+    if (v.isFinite()) v.coerceIn(0.0, 2_592_000.0) else 0.0
+
 data class HistoryEntry(
     val dramaId: String = "",       // "source:sourceId"
     val source: String = "",        // 模块 id
@@ -61,8 +64,8 @@ data class HistoryEntry(
         .put("totalEpisodes", totalEpisodes)
         .put("episodeIndex", episodeIndex)
         .put("episodeLabel", episodeLabel)
-        .put("position", position)
-        .put("duration", duration)
+        .put("position", finiteSeconds(position))
+        .put("duration", finiteSeconds(duration))
         .put("updatedAt", isoString(updatedAt))
         .put("favorite", favorite)
 
@@ -88,8 +91,8 @@ data class HistoryEntry(
 
         /** 数字或数字字符串都认（备份/旧版本可能存成字符串）。 */
         private fun doubleValue(value: Any?): Double = when (value) {
-            is Number -> value.toDouble()
-            is String -> value.trim().toDoubleOrNull() ?: 0.0
+            is Number -> finiteSeconds(value.toDouble())
+            is String -> finiteSeconds(value.trim().toDoubleOrNull() ?: 0.0)
             else -> 0.0
         }
 
@@ -232,7 +235,7 @@ class HistoryStore(context: Context) {
         }
         // 历史文件若被旧版本写出重复 dramaId，读时去重，
         // 免得界面重复行、capped 按 id 集合截断时误伤
-        return out.distinctBy { it.dramaId }
+        return capped(out.distinctBy { it.dramaId })
     }
 
     private fun save() {
@@ -281,13 +284,14 @@ class SettingsStore(context: Context) {
     fun put(key: String, value: Int) { dict.put(key, value); save() }
 
     @Synchronized
-    fun getDouble(key: String, default: Double = 0.0): Double =
-        (dict.opt(key) as? Number)?.toDouble()
+    fun getDouble(key: String, default: Double = 0.0): Double {
+        val v = (dict.opt(key) as? Number)?.toDouble()
             ?: dict.opt(key)?.toString()?.toDoubleOrNull()
-            ?: default
+        return if (v != null && v.isFinite()) v else default
+    }
 
     @Synchronized
-    fun put(key: String, value: Double) { dict.put(key, value); save() }
+    fun put(key: String, value: Double) { if (value.isFinite()) { dict.put(key, value); save() } }
 
     // 外观（对齐 iOS AppearanceStore）
     var themeMode: String

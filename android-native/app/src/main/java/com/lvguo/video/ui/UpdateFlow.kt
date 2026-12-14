@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -434,7 +433,7 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
     if (!flow.dialogVisible) return
     when (val state = flow.state) {
         UpdateFlowState.Idle -> Unit
-        UpdateFlowState.Checking -> AlertDialog(
+        UpdateFlowState.Checking -> GlassAlertDialog(
             onDismissRequest = { flow.dismissDialog() },
             title = { Text("检查更新") },
             text = { Text("正在检查新版本…") },
@@ -445,7 +444,7 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                 }
             },
         )
-        is UpdateFlowState.Available -> AlertDialog(
+        is UpdateFlowState.Available -> GlassAlertDialog(
             onDismissRequest = { flow.dismissDialog() },
             title = { Text("发现新版本 ${state.update.version}") },
             text = {
@@ -495,7 +494,7 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
             } else {
                 -1
             }
-            AlertDialog(
+            GlassAlertDialog(
                 onDismissRequest = { flow.dismissDialog() },
                 title = {
                     Text("正在下载新版本 ${state.update.version}")
@@ -548,7 +547,7 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                 },
             )
         }
-        is UpdateFlowState.Ready -> AlertDialog(
+        is UpdateFlowState.Ready -> GlassAlertDialog(
             onDismissRequest = { flow.dismissDialog() },
             title = { Text("新版本 ${state.update.version} 已下载") },
             text = {
@@ -576,7 +575,7 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                 }
             },
         )
-        is UpdateFlowState.NeedPermission -> AlertDialog(
+        is UpdateFlowState.NeedPermission -> GlassAlertDialog(
             onDismissRequest = { flow.dismissDialog() },
             title = { Text("需要安装许可") },
             text = {
@@ -604,7 +603,7 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                 }
             },
         )
-        UpdateFlowState.UpToDate -> AlertDialog(
+        UpdateFlowState.UpToDate -> GlassAlertDialog(
             onDismissRequest = { flow.dismissDialog() },
             title = { Text("已是最新版本") },
             text = { Text("当前已是最新版本。") },
@@ -614,7 +613,7 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                 }
             },
         )
-        is UpdateFlowState.Failed -> AlertDialog(
+        is UpdateFlowState.Failed -> GlassAlertDialog(
             onDismissRequest = { flow.dismissDialog() },
             title = { Text("更新失败") },
             text = {

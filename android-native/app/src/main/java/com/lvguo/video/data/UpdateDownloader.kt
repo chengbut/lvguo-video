@@ -415,26 +415,33 @@ object UpdateDownloader {
                     "已拒绝自动下载。可点「浏览器下载」手动下载安装。",
             )
         }
-        downloadedFile(context, update)?.let { existing ->
-            onProgress(existing.length(), existing.length())
+        runCatching { downloadedFile(context, update) }.getOrNull()?.let { existing ->
+            runCatching { onProgress(existing.length(), existing.length()) }
             return DownloadResult.Success(existing)
         }
         synchronized(downloadLock) {
             if (activeDownloadUrl != null) {
                 return DownloadResult.Busy
             }
-            activeDownloadUrl = asset.downloadUrl
-            activeDownloaded = partialBytes(context, update)
+            activeDownloaded = runCatching { partialBytes(context, update) }.getOrDefault(0L)
             activeTotal = asset.size
+            activeDownloadUrl = asset.downloadUrl
         }
         try {
             return downloadLocked(
                 context, update, asset, isCancelled,
                 onProgress = { d, t ->
                     activeDownloaded = d; activeTotal = t
-                    onProgress(d, t)
+                    runCatching { onProgress(d, t) }
                 },
             )
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return if (isCancelled()) DownloadResult.Cancelled
+            else DownloadResult.Failed("下载被中断，已保留进度，点重试可继续")
+        } catch (e: Exception) {
+            return if (isCancelled()) DownloadResult.Cancelled
+            else DownloadResult.Failed("下载更新失败：${e.message ?: "未知错误"}，已保留进度可断点续传")
         } finally {
             synchronized(downloadLock) { activeDownloadUrl = null; activeDownloaded = 0L; activeTotal = -1L }
         }
@@ -842,12 +849,13 @@ object UpdateDownloader {
                     )
                 })
             }
-            val ok = futures.all {
+            val ok = futures.map {
                 runCatching { it.get() }.getOrDefault(false)
-            }
+            }.all { it }
             if (!ok || isCancelled()) return false
         } finally {
             executor.shutdownNow()
+            runCatching { executor.awaitTermination(6, java.util.concurrent.TimeUnit.SECONDS) }
         }
         // 281 尾沿补发：节流可能吞掉最后一次上报，
         // 组装/校验前先报 99%，不冻在 80% 多跳变。
@@ -1401,9 +1409,9 @@ object UpdateDownloader {
         val match = Regex("""bytes (\d+)-(\d+)/(\d+)""")
             .matchEntire(header?.trim() ?: "") ?: return null
         return Triple(
-            match.groupValues[1].toLong(),
-            match.groupValues[2].toLong(),
-            match.groupValues[3].toLong(),
+            match.groupValues[1].toLongOrNull() ?: return null,
+            match.groupValues[2].toLongOrNull() ?: return null,
+            match.groupValues[3].toLongOrNull() ?: return null,
         )
     }
 

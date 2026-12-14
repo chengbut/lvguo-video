@@ -289,7 +289,7 @@ fun LibraryShowScreen(
                     ) {
                         Text("更多", fontSize = 17.sp)
                     }
-                    DropdownMenu(
+                    DropdownMenu(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f), shape = RoundedCornerShape(20.dp),
                         expanded = menuOpen,
                         onDismissRequest = { menuOpen = false },
                     ) {

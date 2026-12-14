@@ -755,6 +755,7 @@ class DownloadStore(context: Context) {
         // 总大小未知：以分片数折算进度（totalBytes 存分片总数*平均估算不准，
         // 改用 downloadedBytes 与分片比例推算 totalBytes 仅供进度条）
         FileOutputStream(file, record.segmentIndex > 0).use { output ->
+            record.segmentIndex = record.segmentIndex.coerceIn(0, segments.size)
             for (index in record.segmentIndex until segments.size) {
                 if (stateOf() != DownloadState.DOWNLOADING) {
                     throw CancellationException("paused")
@@ -982,7 +983,7 @@ class DownloadStore(context: Context) {
             array.optJSONObject(i)?.let { DownloadRecord.fromJSON(it) }
                 ?.let { out.add(it) }
         }
-        return out
+        return out.distinctBy { it.id }.toMutableList()
     }
 
     companion object {

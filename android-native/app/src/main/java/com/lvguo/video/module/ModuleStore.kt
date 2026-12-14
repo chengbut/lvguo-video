@@ -97,7 +97,7 @@ class ModuleStore(context: Context) {
                 )
             )
         }
-        modules = loaded
+        modules = loaded.distinctBy { it.id }
     }
 
     @Synchronized
