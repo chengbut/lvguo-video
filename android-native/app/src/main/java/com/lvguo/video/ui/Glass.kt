@@ -170,7 +170,7 @@ private fun glassGradientColorsFor(dark: Boolean): List<Color> =
 private fun Modifier.specularOverlay(shape: Shape, dark: Boolean): Modifier {
     val sweep = remember { Animatable(0f) }
     // 260 光扫 700->450ms：少占 GPU 帧，观感仍在
-    val duration = lvMotionDuration(450)
+    val duration = lvMotionDuration(280) // 262 光扫缩短，少占切换帧
     LaunchedEffect(Unit) {
         if (duration > 0) {
             sweep.animateTo(1f, tween(duration, easing = LvMotion.enter))
@@ -512,7 +512,7 @@ fun GlassBottomBar(
     var m = Modifier.navigationBarsPadding()
         .padding(start = 18.dp, end = 18.dp, bottom = 10.dp)
         .shadow(
-            12.dp, shape, clip = false,
+            8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
             ambientColor = Color.Black.copy(alpha = if (dark) 0.35f else 0.18f),
             spotColor = Color.Black.copy(alpha = if (dark) 0.35f else 0.18f),
         )
@@ -584,11 +584,9 @@ fun GlassBottomBar(
                     .width(segment - 10.dp)
                     .height(52.dp)
                     .graphicsLayer { alpha = indicatorAlpha }
-                    .shadow(
-                        4.dp, indicatorShape, clip = false,
-                        ambientColor = Color.Black.copy(alpha = 0.10f),
-                        spotColor = Color.Black.copy(alpha = 0.10f),
-                    )
+                    // 262: 移动中的指示药丸去掉阴影（逐帧阴影
+                    // 重绘是胶囊滑动卡顿源之一），高光+描边保
+                    // 液态玻璃观感
                     .clip(indicatorShape)
                     .background(
                         if (dark) {

@@ -1426,18 +1426,20 @@ fun LvguoApp(
           AnimatedVisibility(
               visible = !isTv && playRequest == null && login == null && noSubPage, // 256: 进详情等子页藏底栏，免盖详情底部播放胶囊（iOS push 藏 tab bar）
               modifier = Modifier.align(Alignment.BottomCenter),
+              // 262: 底栏显隐 350/300->250/150ms，玻璃+阴影
+              // 在转场中逐帧重绘的时间减半，观感仍顺滑
               enter = slideInVertically(
-                  tween(lvMotionDuration(LvMotion.INDICATOR),
+                  tween(lvMotionDuration(LvMotion.MEDIUM),
                       easing = LvMotion.enter),
               ) { (it * 1.6f).toInt() } + fadeIn(
-                  tween(lvMotionDuration(LvMotion.LONG),
+                  tween(lvMotionDuration(LvMotion.SHORT),
                       easing = LvMotion.standard),
               ),
               exit = slideOutVertically(
-                  tween(lvMotionDuration(LvMotion.INDICATOR),
+                  tween(lvMotionDuration(LvMotion.MEDIUM),
                       easing = LvMotion.exit),
               ) { (it * 1.6f).toInt() } + fadeOut(
-                  tween(lvMotionDuration(LvMotion.LONG),
+                  tween(lvMotionDuration(LvMotion.SHORT),
                       easing = LvMotion.standard),
               ),
           ) {
@@ -1464,7 +1466,7 @@ fun LvguoApp(
                       val iconScale by animateFloatAsState(
                           targetValue = if (selected) 1.12f else 1f,
                           animationSpec = tween(
-                              lvMotionDuration(LvMotion.MEDIUM),
+                              lvMotionDuration(LvMotion.SHORT), // 262 图标缩放缩短
                               easing = LvMotion.enter,
                           ),
                           label = "tabIconScale",

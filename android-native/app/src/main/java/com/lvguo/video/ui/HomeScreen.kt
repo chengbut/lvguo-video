@@ -63,6 +63,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -231,7 +232,7 @@ fun CoverImage(
     }
     val alpha by animateFloatAsState(
         targetValue = if (fadedIn) 1f else 0f,
-        animationSpec = tween(250, easing = LvMotion.standard),
+        animationSpec = tween(150, easing = LvMotion.standard), // 262 淡入缩短，滑动中少占帧
         label = "coverFade",
     )
     // API 31 以下无 RenderEffect：先缩成小图再放大显示，
@@ -255,7 +256,9 @@ fun CoverImage(
     val blurEffect = remember(blur) {
         if (blur && android.os.Build.VERSION.SDK_INT >= 31) {
             android.graphics.RenderEffect.createBlurEffect(
-                24f, 24f, android.graphics.Shader.TileMode.CLAMP,
+                // 262: 全屏海报模糊半径 24->16，pager 滑动逐帧
+                // RenderEffect 成本降，毛玻璃观感仍在
+                16f, 16f, android.graphics.Shader.TileMode.CLAMP,
             ).asComposeRenderEffect()
         } else {
             null
@@ -1187,12 +1190,28 @@ fun HomeScreen(
                             pageSpacing = 0.dp,
                         ) { page ->
                             val drama = items[page]
+                            // 262 滑动卡顿：currentPage 在组合期直读
+                            // 会让已组合的 3 页在翻页瞬间全量重组；
+                            // derivedStateOf 只让布尔翻转的页重组
+                            val isCurrentPage by remember(page) {
+                                derivedStateOf { page == pager.currentPage }
+                            }
+                            val isNextPage by remember(page) {
+                                derivedStateOf {
+                                    page == pager.currentPage + 1
+                                }
+                            }
+                            val isPrevPage by remember(page) {
+                                derivedStateOf {
+                                    page == pager.currentPage - 1
+                                }
+                            }
                             FeedPage(
                                 drama = drama,
                                 pageHeight = pageHeight,
-                                isCurrent = page == pager.currentPage,
-                                isNext = page == pager.currentPage + 1,
-                                isPrev = page == pager.currentPage - 1,
+                                isCurrent = isCurrentPage,
+                                isNext = isNextPage,
+                                isPrev = isPrevPage,
                                 feedActive = feedActive,
                                 blurCover = blurCovers,
                                 variants = feedVariants[drama.id].orEmpty(),
