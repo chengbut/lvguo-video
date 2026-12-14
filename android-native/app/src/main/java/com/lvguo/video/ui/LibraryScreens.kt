@@ -74,19 +74,17 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lvguo.video.data.CatalogModuleItem
+import com.lvguo.video.data.CatalogModuleState
 import com.lvguo.video.data.DownloadDirMode
 import com.lvguo.video.data.DownloadDirSettings
 import com.lvguo.video.data.FileSource
-import com.lvguo.video.data.ProxySettings
 import com.lvguo.video.data.StorageBreakdown
 import com.lvguo.video.data.StorageKit
 import com.lvguo.video.data.UpdateChecker
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 
 /* 历史/收藏/下载/我的/资源模块占位模型，与 iOS Stores/Downloads/ModuleStore 对应。 */
 data class UiHistoryItem(
@@ -2355,146 +2353,12 @@ fun MineScreen(
 }
 
 
-/* ---------------- 模块源商店（287） ----------------
- * 索引为仓库 module-config/modules.json（数据线维护；与数据线重复时
- * 合并线去重，本处只保留 UI 侧拉取解析）。解析容错：顶层数组 /
- * {modules|items|list|data:[...]} / 单模块对象（latest.json 式）；
- * 字段 id/name|title/version/description|desc|note|summary/
- * url|downloadUrl|download_url|packageUrl/adult 均可。
- * 安装复用 AppState.installFromUrl（经 onInstallFromUrl 传入），
- * 设当前复用 onSetCurrent，不另起安装通道。 */
-private data class StoreModuleItem(
-    val id: String,
-    val name: String,
-    val version: String = "",
-    val desc: String = "",
-    val url: String,
-    val adult: Boolean = false,
-)
-
-private sealed interface StoreLoadState {
-    data object Loading : StoreLoadState
-    data class Loaded(val items: List<StoreModuleItem>) : StoreLoadState
-    data class Failed(val message: String) : StoreLoadState
-}
-
-/** 索引候选地址：国内镜像优先（同 UpdateChecker 镜像口径），直连兜底。 */
-private val STORE_INDEX_URLS: List<String> = run {
-    val paths = listOf(
-        "chengbut/lvguo-video/native-rewrite/module-config/modules.json",
-        "chengbut/lvguo-video/main/module-config/modules.json",
-    )
-    val mirrors = listOf(
-        "https://gh-proxy.com/https://raw.githubusercontent.com/",
-        "https://ghfast.top/https://raw.githubusercontent.com/",
-        "https://mirror.ghproxy.com/https://raw.githubusercontent.com/",
-        "https://raw.githubusercontent.com/",
-    )
-    paths.flatMap { path -> mirrors.map { it + path } }
-}
-
-/** 后台线程调用：逐候选拉索引，首个解析成功即返回；全失败抛最后错误。 */
-private fun fetchStoreIndex(): List<StoreModuleItem> {
-    var lastError: Exception? = null
-    for (url in STORE_INDEX_URLS) {
-        try {
-            val conn = ProxySettings.openHttp(url, null)
-            conn.connectTimeout = 8_000
-            conn.readTimeout = 12_000
-            conn.instanceFollowRedirects = true
-            conn.setRequestProperty("User-Agent", "LvguoVideo Android")
-            try {
-                if (conn.responseCode !in 200..299) {
-                    throw IllegalStateException(
-                        "HTTP ${conn.responseCode}",
-                    )
-                }
-                val text = conn.inputStream.use { stream ->
-                    val out = java.io.ByteArrayOutputStream()
-                    val buffer = ByteArray(32 * 1024)
-                    while (true) {
-                        val read = stream.read(buffer)
-                        if (read < 0) break
-                        out.write(buffer, 0, read)
-                        if (out.size() > 512 * 1024) {
-                            throw IllegalStateException("索引文件过大")
-                        }
-                    }
-                    out.toString(Charsets.UTF_8.name())
-                }
-                return parseStoreIndex(text)
-            } finally {
-                conn.disconnect()
-            }
-        } catch (e: Exception) {
-            lastError = e
-        }
-    }
-    throw IllegalStateException(
-        lastError?.message ?: "无法拉取模块索引",
-    )
-}
-
-private fun parseStoreIndex(text: String): List<StoreModuleItem> {
-    val trimmed = text.trim()
-    val array: JSONArray = when {
-        trimmed.startsWith("[") -> JSONArray(trimmed)
-        trimmed.startsWith("{") -> {
-            val obj = JSONObject(trimmed)
-            val nested = listOf("modules", "items", "list", "data")
-                .firstNotNullOfOrNull { key ->
-                    obj.optJSONArray(key)
-                }
-            nested ?: JSONArray().put(obj)
-        }
-        else -> throw IllegalStateException("索引格式不正确")
-    }
-    val seen = HashSet<String>()
-    val result = ArrayList<StoreModuleItem>()
-    for (i in 0 until array.length()) {
-        val obj = array.optJSONObject(i) ?: continue
-        fun str(vararg keys: String): String =
-            keys.firstNotNullOfOrNull { key ->
-                obj.optString(key).trim().ifEmpty { null }
-            } ?: ""
-        val id = str("id")
-        val url = str(
-            "url", "downloadUrl", "download_url", "packageUrl",
-        )
-        if (id.isEmpty() || url.isEmpty() || !seen.add(id)) continue
-        val adultRaw = obj.opt("adult")
-        val adult = when (adultRaw) {
-            is Boolean -> adultRaw
-            is String -> adultRaw.equals("true", true) ||
-                adultRaw.contains("18")
-            else -> false
-        }
-        result += StoreModuleItem(
-            id = id,
-            name = str("name", "title").ifEmpty { id },
-            version = str("version"),
-            desc = str("description", "desc", "summary", "note"),
-            url = url,
-            adult = adult,
-        )
-    }
-    return result
-}
-
-/** 容错版本比较：按数字段逐段比，非数字段忽略（1.2 / v2.1.5 均可）。 */
-private fun compareModuleVersions(a: String, b: String): Int {
-    fun parts(v: String): List<Int> =
-        v.split(Regex("[^0-9]+"))
-            .mapNotNull { it.toIntOrNull() }
-    val left = parts(a)
-    val right = parts(b)
-    for (i in 0 until maxOf(left.size, right.size)) {
-        val l = left.getOrElse(i) { 0 }
-        val r = right.getOrElse(i) { 0 }
-        if (l != r) return l.compareTo(r)
-    }
-    return 0
-}
+/* ---------------- 模块源商店（287，289 接强通道） ----------------
+ * 商店数据/安装一律走数据层 ModuleCatalog + AppState
+ * .installCatalogModule（索引镜像竞速、包 size+sha256
+ * 校验、落盘前核 manifest id/版本）；UI 只渲染
+ * CatalogModuleItem 行状态，不再自拉索引、不再经
+ * 手动 URL 安装通道装商店包（手动 URL 安装保留独立）。 */
 
 /** 成人标（商店卡/已安装卡共用）。 */
 @Composable
@@ -2516,14 +2380,13 @@ private fun AdultBadge() {
 /** 商店模块卡：名/版本/简介/成人标 + 安装/更新/已安装/设当前。 */
 @Composable
 private fun StoreModuleCard(
-    item: StoreModuleItem,
+    item: CatalogModuleItem,
     installed: UiModuleItem?,
-    installing: Boolean,
     onInstall: () -> Unit,
     onSetCurrent: (UiModuleItem) -> Unit,
 ) {
-    val hasUpdate = installed != null && item.version.isNotEmpty() &&
-        compareModuleVersions(item.version, installed.version) > 0
+    val module = item.module
+    val installing = item.installing
     GlassCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp)) {
             Row(
@@ -2531,18 +2394,18 @@ private fun StoreModuleCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    item.name, fontSize = 17.sp,
+                    module.name, fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                if (item.adult) AdultBadge()
+                if (module.adult) AdultBadge()
                 if (installed?.isCurrent == true) CurrentBadge()
             }
             Text(
                 listOf(
-                    item.id,
-                    item.version.takeIf { it.isNotEmpty() }
+                    module.id,
+                    module.version.takeIf { it.isNotEmpty() }
                         ?.let { "v$it" } ?: "",
                     installed?.version?.takeIf { it.isNotEmpty() }
                         ?.let { "已装 v$it" } ?: "",
@@ -2551,10 +2414,10 @@ private fun StoreModuleCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            if (item.desc.isNotEmpty()) {
+            if (module.description.isNotEmpty()) {
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    item.desc, fontSize = 13.sp,
+                    module.description, fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 3, overflow = TextOverflow.Ellipsis,
                 )
@@ -2572,14 +2435,32 @@ private fun StoreModuleCard(
                             Modifier.size(16.dp), strokeWidth = 2.dp,
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text(if (installed == null) "安装中…" else "更新中…")
+                        Text(
+                            if (item.state ==
+                                CatalogModuleState.UPDATE_AVAILABLE
+                            ) {
+                                "更新中…"
+                            } else {
+                                "安装中…"
+                            },
+                        )
                     }
-                    installed == null -> Button(onClick = onInstall) {
-                        Text("安装")
-                    }
-                    hasUpdate -> Button(onClick = onInstall) {
-                        Text("更新到 v${item.version}")
-                    }
+                    item.state ==
+                        CatalogModuleState.UPDATE_AVAILABLE ->
+                        Button(onClick = onInstall) {
+                            Text("更新到 v${module.version}")
+                        }
+                    item.state ==
+                        CatalogModuleState.NOT_INSTALLED ->
+                        Button(onClick = onInstall) {
+                            Text(
+                                if (item.error.isNotEmpty()) {
+                                    "重试安装"
+                                } else {
+                                    "安装"
+                                },
+                            )
+                        }
                     else -> OutlinedButton(
                         onClick = {}, enabled = false,
                     ) { Text("已安装") }
@@ -2590,6 +2471,14 @@ private fun StoreModuleCard(
                         enabled = installed.enabled && !installing,
                     ) { Text("设当前") }
                 }
+            }
+            if (item.error.isNotEmpty() && !installing) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    item.error, fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 3, overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -2615,6 +2504,11 @@ fun ResourcesScreen(
     onSetModuleHomeMode: (UiModuleItem, String) -> Unit = { _, _ -> },
     onInstallFromUrl: (String) -> Unit = {},
     onInstallFromFile: () -> Unit = {},
+    catalogItems: List<CatalogModuleItem> = emptyList(),
+    catalogLoading: Boolean = false,
+    catalogError: String = "",
+    onRefreshCatalog: () -> Unit = {},
+    onInstallCatalogModule: (CatalogModuleItem) -> Unit = {},
     onRemove: (UiModuleItem) -> Unit = {},
     onModuleLogin: (UiModuleItem) -> Unit = {},
     onOpenFileSources: () -> Unit = {},
@@ -2626,54 +2520,20 @@ fun ResourcesScreen(
     var installUrl by remember { mutableStateOf("") }
     var pendingRemoveModule by remember { mutableStateOf<UiModuleItem?>(null) }
     var pendingRemoveFile by remember { mutableStateOf<FileSource?>(null) }
-    // 模块商店（287）：索引拉取状态/重试计数/安装中集合/成人确认
-    var storeState by remember {
-        mutableStateOf<StoreLoadState>(StoreLoadState.Loading)
-    }
-    var storeAttempt by remember { mutableStateOf(0) }
-    var installingIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // 模块商店（289）：行状态/安装中/失败全在 AppState
+    // 强通道发布，UI 只留成人确认；打开资源页刷新一次
+    // 索引（动态目录，模块更新自动出现）
     var pendingAdultInstall by remember {
-        mutableStateOf<StoreModuleItem?>(null)
+        mutableStateOf<CatalogModuleItem?>(null)
     }
-    val storeScope = rememberCoroutineScope()
-    LaunchedEffect(storeAttempt) {
-        storeState = StoreLoadState.Loading
-        storeState = try {
-            StoreLoadState.Loaded(
-                withContext(Dispatchers.IO) { fetchStoreIndex() },
-            )
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            StoreLoadState.Failed(e.message ?: "拉取失败")
-        }
-    }
-    // 安装落盘后清「安装中」：已装版本达到商店版本即视为完成
-    LaunchedEffect(modules, storeState) {
-        val items = (storeState as? StoreLoadState.Loaded)?.items
-            ?: return@LaunchedEffect
-        installingIds = installingIds.filter { id ->
-            val storeItem = items.firstOrNull { it.id == id }
-            val installed = modules.firstOrNull { it.id == id }
-            installed == null || storeItem == null ||
-                compareModuleVersions(
-                    installed.version, storeItem.version,
-                ) < 0
-        }.toSet()
-    }
-    fun startStoreInstall(item: StoreModuleItem) {
-        installingIds = installingIds + item.id
-        onInstallFromUrl(item.url)
-        // 安装失败时 AppState 只发全局消息，超时兜底解除禁用态
-        storeScope.launch {
-            delay(90_000)
-            installingIds = installingIds - item.id
-        }
+    LaunchedEffect(Unit) { onRefreshCatalog() }
+    fun startStoreInstall(item: CatalogModuleItem) {
+        onInstallCatalogModule(item)
     }
     pendingAdultInstall?.let { item ->
         GlassAlertDialog(
             onDismissRequest = { pendingAdultInstall = null },
-            title = { Text("安装成人模块「${item.name}」？") },
+            title = { Text("安装成人模块「${item.module.name}」？") },
             text = {
                 Text(
                     "该模块含成人内容（18+）。确认你已成年，" +
@@ -2781,11 +2641,11 @@ fun ResourcesScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
                     )
-                    GlassChip("刷新") { storeAttempt++ }
+                    GlassChip("刷新") { onRefreshCatalog() }
                 }
             }
-            when (val state = storeState) {
-                StoreLoadState.Loading -> item {
+            if (catalogLoading && catalogItems.isEmpty()) {
+                item {
                     Row(
                         Modifier.padding(4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -2801,7 +2661,10 @@ fun ResourcesScreen(
                         )
                     }
                 }
-                is StoreLoadState.Failed -> item {
+            } else if (catalogError.isNotEmpty() &&
+                catalogItems.isEmpty()
+            ) {
+                item {
                     GlassCard(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(16.dp)) {
                             Text(
@@ -2810,51 +2673,61 @@ fun ResourcesScreen(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                state.message, fontSize = 13.sp,
+                                catalogError, fontSize = 13.sp,
                                 color = MaterialTheme.colorScheme
                                     .onSurfaceVariant,
                                 maxLines = 3,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Spacer(Modifier.height(10.dp))
-                            Button(onClick = { storeAttempt++ }) {
+                            Button(onClick = onRefreshCatalog) {
                                 Text("重试")
                             }
                         }
                     }
                 }
-                is StoreLoadState.Loaded -> {
-                    if (state.items.isEmpty()) {
-                        item {
-                            Text(
-                                "商店暂无模块。", fontSize = 14.sp,
-                                color = MaterialTheme.colorScheme
-                                    .onSurfaceVariant,
-                                modifier = Modifier.padding(4.dp),
-                            )
-                        }
-                    }
-                    items(
-                        state.items,
-                        key = { "s-" + it.id },
-                    ) { item ->
-                        StoreModuleCard(
-                            item = item,
-                            installed = modules.firstOrNull {
-                                it.id == item.id
-                            },
-                            installing = item.id in installingIds,
-                            onInstall = {
-                                if (item.adult) {
-                                    pendingAdultInstall = item
-                                } else {
-                                    startStoreInstall(item)
-                                }
-                            },
-                            onSetCurrent = onSetCurrent,
-                        )
-                    }
+            } else if (catalogItems.isEmpty()) {
+                item {
+                    Text(
+                        "商店暂无模块。", fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        modifier = Modifier.padding(4.dp),
+                    )
                 }
+            }
+            if (catalogError.isNotEmpty() &&
+                catalogItems.isNotEmpty()
+            ) {
+                item {
+                    Text(
+                        "索引刷新失败，显示上次列表：$catalogError",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(4.dp),
+                    )
+                }
+            }
+            items(
+                catalogItems,
+                key = { "s-" + it.module.id },
+            ) { item ->
+                StoreModuleCard(
+                    item = item,
+                    installed = modules.firstOrNull {
+                        it.id == item.module.id
+                    },
+                    onInstall = {
+                        if (item.module.adult) {
+                            pendingAdultInstall = item
+                        } else {
+                            startStoreInstall(item)
+                        }
+                    },
+                    onSetCurrent = onSetCurrent,
+                )
             }
             item {
                 Text(
@@ -2932,12 +2805,13 @@ fun ResourcesScreen(
                                     if (isUnifiedCurrent) {
                                         CurrentBadge()
                                     }
-                                    val storeItem =
-                                        (storeState as?
-                                            StoreLoadState.Loaded)
-                                            ?.items
-                                            ?.firstOrNull { it.id == m.id }
-                                    if (storeItem?.adult == true) {
+                                    val storeItem = catalogItems
+                                        .firstOrNull {
+                                            it.module.id == m.id
+                                        }
+                                    if (storeItem?.module?.adult ==
+                                        true
+                                    ) {
                                         AdultBadge()
                                     }
                                 }
@@ -2965,32 +2839,31 @@ fun ResourcesScreen(
                                     enabled = m.enabled,
                                 ) { Text("设为当前") }
                             }
-                            val storeUpdate =
-                                (storeState as? StoreLoadState.Loaded)
-                                    ?.items?.firstOrNull { it.id == m.id }
-                                    ?.takeIf {
-                                        it.version.isNotEmpty() &&
-                                            compareModuleVersions(
-                                                it.version, m.version,
-                                            ) > 0
-                                    }
+                            val storeUpdate = catalogItems
+                                .firstOrNull { it.module.id == m.id }
+                                ?.takeIf {
+                                    it.state ==
+                                        CatalogModuleState
+                                            .UPDATE_AVAILABLE
+                                }
                             if (storeUpdate != null) {
                                 Button(
                                     onClick = {
-                                        if (storeUpdate.adult) {
+                                        if (storeUpdate.module.adult) {
                                             pendingAdultInstall =
                                                 storeUpdate
                                         } else {
                                             startStoreInstall(storeUpdate)
                                         }
                                     },
-                                    enabled = m.id !in installingIds,
+                                    enabled = !storeUpdate.installing,
                                 ) {
                                     Text(
-                                        if (m.id in installingIds) {
+                                        if (storeUpdate.installing) {
                                             "更新中…"
                                         } else {
-                                            "更新到 v${storeUpdate.version}"
+                                            "更新到 v" +
+                                                storeUpdate.module.version
                                         },
                                     )
                                 }

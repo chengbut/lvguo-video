@@ -14,6 +14,7 @@ import com.lvguo.video.module.DramaPage
 import com.lvguo.video.module.ModuleEngine
 import com.lvguo.video.module.ModuleException
 import com.lvguo.video.module.ModuleJson
+import com.lvguo.video.module.ModuleManifest
 import com.lvguo.video.module.ModuleStore
 import com.lvguo.video.module.RankingBoard
 import com.lvguo.video.ui.CoverLoader
@@ -51,7 +52,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.zip.ZipInputStream
 import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -720,6 +723,21 @@ class AppState(context: Context) {
         if (first != null) moduleStore.setCurrent(first.id)
     }
 
+    /**
+     * 模块是否声明账号能力（289）：登录/历史同步入口或
+     * login/account/history 能力任一。hgai/ai2048/taiav
+     * 等无账号模块不查账号状态，免得 accountEntry
+     * status 抛错刷失败日记/账号卡错误文案。
+     */
+    private fun hasAccountCapability(
+        manifest: ModuleManifest?,
+    ): Boolean = manifest != null &&
+        (manifest.hasLoginEntry ||
+            manifest.hasHistorySyncEntry ||
+            manifest.capabilities.any {
+                it == "history" || it == "login" || it == "account"
+            })
+
     private fun publishModules() {
         currentModuleAdult = moduleStore.currentModule
             ?.manifest?.adult == true
@@ -733,11 +751,7 @@ class AppState(context: Context) {
                 desc = m.manifest?.description?.ifEmpty { m.loadError } ?: m.loadError,
                 enabled = m.enabled,
                 isCurrent = m.id == moduleStore.currentSourceId,
-                hasLogin = m.manifest?.hasLoginEntry == true ||
-                    m.manifest?.hasHistorySyncEntry == true ||
-                    m.manifest?.capabilities?.any {
-                        it == "history" || it == "login" || it == "account"
-                    } == true,
+                hasLogin = hasAccountCapability(m.manifest),
                 loginStateText = accountProfiles[m.id]?.summaryText ?: "",
                 accountName = accountProfiles[m.id]?.name ?: "",
                 accountAvatarUrl = accountProfiles[m.id]?.avatarUrl ?: "",
@@ -3930,13 +3944,30 @@ class AppState(context: Context) {
             try {
                 val manifest = withContext(Dispatchers.IO) {
                     val bytes = downloadCatalogPackage(module)
+                    // 289：落盘前核包内清单与商店条目，
+                    // id/版本对不上直接拒绝（索引被镜像
+                    // 串包/条目写错时不许装错模块或降级
+                    // 覆盖已装新版），不走只记日记放行
+                    val peeked = peekPackageManifest(bytes)
+                    if (peeked.id != module.id) {
+                        throw ModuleException(
+                            "模块包与商店索引不一致" +
+                                "（包 ${peeked.id}，索引 ${module.id}）" +
+                                "，已拒绝安装",
+                        )
+                    }
+                    if (module.version.isNotBlank() &&
+                        ModuleCatalog.compareVersions(
+                            peeked.version, module.version,
+                        ) != 0
+                    ) {
+                        throw ModuleException(
+                            "模块包版本与商店索引不一致" +
+                                "（包 ${peeked.version}，" +
+                                "索引 ${module.version}），已拒绝安装",
+                        )
+                    }
                     moduleStore.installPackage(bytes)
-                }
-                if (manifest.id != module.id) {
-                    DiaryStore.add(
-                        "模块商店条目 ${module.id} 装出的包 id " +
-                            "为 ${manifest.id}，索引与包不一致",
-                    )
                 }
                 if (isBootstrap) {
                     settingsStore.put("moduleCatalogBootstrapped", true)
@@ -4025,6 +4056,50 @@ class AppState(context: Context) {
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    /**
+     * 后台线程调用：只读模块 zip 的 manifest.json 并解析
+     * （根目录或唯一一层文件夹，同 ModuleStore 口径），
+     * 供商店安装落盘前核 id/版本。限读防 zip 炸弹，
+     * 解析校验复用 ModuleManifest.parse。
+     */
+    private fun peekPackageManifest(bytes: ByteArray): ModuleManifest {
+        var found: ByteArray? = null
+        ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                val name = entry.name
+                val isManifest = !entry.isDirectory &&
+                    (name == "manifest.json" ||
+                        (name.endsWith("/manifest.json") &&
+                            name.removeSuffix("manifest.json")
+                                .count { it == '/' } == 1))
+                if (isManifest) {
+                    if (found != null) {
+                        throw ModuleException(
+                            "安装包里有多个 manifest.json，已拒绝安装",
+                        )
+                    }
+                    val out = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = zip.read(buffer)
+                        if (read < 0) break
+                        out.write(buffer, 0, read)
+                        if (out.size() > ModuleManifest.MANIFEST_LIMIT) {
+                            throw ModuleException("manifest.json 过大")
+                        }
+                    }
+                    found = out.toByteArray()
+                }
+                entry = zip.nextEntry
+            }
+        }
+        val data = found ?: throw ModuleException(
+            "安装包里缺少 manifest.json",
+        )
+        return ModuleManifest.parse(data)
     }
 
     fun cycleHomeMode() {
@@ -4542,6 +4617,11 @@ class AppState(context: Context) {
     }
 
     private fun refreshAccountStatus(moduleId: String) {
+        // 289：无账号能力模块（hgai/ai2048/taiav 等）
+        // 直接跳过，afterInstall/启用/同步后调用都经此门
+        val manifest = moduleStore.modules
+            .firstOrNull { it.id == moduleId }?.manifest
+        if (!hasAccountCapability(manifest)) return
         val generation = (accountStatusGeneration[moduleId] ?: 0) + 1
         accountStatusGeneration[moduleId] = generation
         scope.launch {

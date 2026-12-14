@@ -1340,6 +1340,15 @@ fun LvguoApp(
                         },
                         onInstallFromUrl = { appState.installFromUrl(it) },
                         onInstallFromFile = onInstallFromFile,
+                        catalogItems = appState.moduleCatalog,
+                        catalogLoading = appState.moduleCatalogLoading,
+                        catalogError = appState.moduleCatalogError,
+                        onRefreshCatalog = {
+                            appState.refreshModuleCatalog()
+                        },
+                        onInstallCatalogModule = {
+                            appState.installCatalogModule(it)
+                        },
                         onRemove = { appState.removeModule(it) },
                         onModuleLogin = { appState.moduleAccountAction(it) },
                         onOpenFileSources = {
