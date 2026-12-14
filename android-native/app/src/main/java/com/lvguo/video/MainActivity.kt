@@ -1624,7 +1624,7 @@ fun LvguoApp(
                         // 退回首页整层淡出+下沉+微缩，底下首页
                         // 画面透出交叉淡化，不硬跳不黑屏；减动
                         // 效全部归零直达
-                        AnimatedVisibility(
+                        androidx.compose.animation.AnimatedVisibility(
                             visible = tab != Tab.HOME,
                             modifier = Modifier.fillMaxSize()
                                 .zIndex(1f),
