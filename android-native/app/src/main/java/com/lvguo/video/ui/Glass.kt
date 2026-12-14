@@ -6,6 +6,8 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
@@ -333,7 +335,8 @@ fun GlassChip(
     small: Boolean = false,
     onClick: () -> Unit = {},
 ) {
-    val shape = RoundedCornerShape(50)
+    // 277 导航栏压低：圆角 24 不再全圆胶囊
+    val shape = RoundedCornerShape(24.dp)
     val dark = glassDark()
     val morphMs = lvMotionDuration(LvMotion.MEDIUM)
     val face by animateColorAsState(
@@ -458,7 +461,7 @@ fun GlassBottomBar(
     val bg = MaterialTheme.colorScheme.background
     val realBlur = Build.VERSION.SDK_INT >= 31
     var m = Modifier.navigationBarsPadding()
-        .padding(start = 18.dp, end = 18.dp, bottom = 10.dp)
+        .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
         .shadow(
             8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
             ambientColor = Color.Black.copy(alpha = if (dark) 0.25f else 0.12f),
@@ -511,10 +514,16 @@ fun GlassBottomBar(
                 } else {
                     5.dp
                 },
-                animationSpec = tween(
-                    lvMotionDuration(LvMotion.INDICATOR),
-                    easing = LvMotion.easeOutBack,
-                ),
+                // 277 导航切换：弹簧滑动（微回弹不抖），
+                // 减动效时 lvMotionDuration 归零走 tween
+                animationSpec = if (lvMotionDuration(LvMotion.INDICATOR) == 0) {
+                    tween(0)
+                } else {
+                    spring(
+                        dampingRatio = 0.82f,
+                        stiffness = Spring.StiffnessMediumLow,
+                    )
+                },
                 label = "tabIndicatorX",
             )
             val indicatorAlpha by animateFloatAsState(
@@ -527,13 +536,13 @@ fun GlassBottomBar(
             )
             // 选中药丸（iOS 截图同款）：图标+标签背后的浅色
             // 胶囊（亮色近白、暗色白 18%），段间 easeOutBack 滑动
-            val indicatorShape = RoundedCornerShape(26.dp)
+            val indicatorShape = RoundedCornerShape(18.dp)
             Box(
                 Modifier.align(Alignment.CenterStart)
                     // 动画值在布局/绘制相位读，不逐帧重组整条底栏
                     .offset { IntOffset(indicatorX.roundToPx(), 0) }
                     .width(segment - 10.dp)
-                    .height(52.dp)
+                    .height(44.dp)
                     .graphicsLayer { alpha = indicatorAlpha }
                     // 262: 移动中的指示药丸去掉阴影（逐帧阴影
                     // 重绘是胶囊滑动卡顿源之一），高光+描边保
@@ -569,7 +578,7 @@ fun GlassBottomBar(
                 Modifier.align(Alignment.TopCenter)
                     .padding(horizontal = 28.dp)
                     .fillMaxWidth()
-                    .height(26.dp)
+                    .height(18.dp)
                     .drawWithCache {
                         // 有限 endY（background 渐变默认 endY=∞）
                         val brush = Brush.verticalGradient(
@@ -587,7 +596,7 @@ fun GlassBottomBar(
             )
         }
         Row(
-            Modifier.height(66.dp),
+            Modifier.height(54.dp),
             verticalAlignment = Alignment.CenterVertically,
             content = content,
         )

@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 276 // 276 设置面板紧凑实底 控件图标标签
+        versionCode = 277 // 277 导航栏压低 设置面板紧凑实底
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

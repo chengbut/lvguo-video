@@ -11,6 +11,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -1468,17 +1469,26 @@ fun LvguoApp(
                       // AnimatedScale 250ms enter），与指示胶囊滑动
                       // 一起给选中态浮起感
                       val iconScale by animateFloatAsState(
-                          targetValue = if (selected) 1.12f else 1f,
+                          targetValue = if (selected) 1.08f else 1f,
                           animationSpec = tween(
                               lvMotionDuration(LvMotion.SHORT), // 262 图标缩放缩短
                               easing = LvMotion.enter,
                           ),
                           label = "tabIconScale",
                       )
+                      val tabTint by animateColorAsState(
+                          targetValue = if (selected) scheme.onSurface
+                              else scheme.onSurfaceVariant,
+                          animationSpec = tween(
+                              lvMotionDuration(LvMotion.MEDIUM),
+                              easing = com.lvguo.video.ui.LvMotion.standard,
+                          ),
+                          label = "tabTint",
+                      )
                       Column(
                           Modifier.weight(1f).fillMaxHeight()
-                              .tvFocusHighlight(RoundedCornerShape(50))
-                              .clip(RoundedCornerShape(50))
+                              .tvFocusHighlight(RoundedCornerShape(18.dp))
+                              .clip(RoundedCornerShape(18.dp))
                               .semantics {
                                   role = Role.Tab
                                   this.selected = selected
@@ -1493,31 +1503,26 @@ fun LvguoApp(
                                   showLibrarySettings = false
                                   fileBrowserSourceId = null
                               }
-                              .padding(vertical = 6.dp),
+                              .padding(vertical = 3.dp),
                           horizontalAlignment = Alignment.CenterHorizontally,
                           verticalArrangement = Arrangement.Center,
                       ) {
                           com.lvguo.video.ui.LvIconView(
-                              t.icon, size = 23.dp,
-                              tint = if (selected) scheme.onSurface
-                                  else scheme.onSurfaceVariant,
+                              t.icon, size = 20.dp,
+                              tint = tabTint,
                               modifier = Modifier.graphicsLayer {
                                   scaleX = iconScale
                                   scaleY = iconScale
                               },
                           )
                           Text(
-                              t.label, fontSize = 11.sp,
+                              t.label, fontSize = 10.sp, lineHeight = 11.sp,
                               fontWeight = if (selected) {
                                   FontWeight.SemiBold
                               } else {
                                   FontWeight.Normal
                               },
-                              color = if (selected) {
-                                  scheme.onSurface
-                              } else {
-                                  scheme.onSurfaceVariant
-                              },
+                              color = tabTint,
                           )
                       }
                   }
