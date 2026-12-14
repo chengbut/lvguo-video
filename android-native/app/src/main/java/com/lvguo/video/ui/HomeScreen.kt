@@ -1131,22 +1131,31 @@ fun HomeScreen(
                 // items 尾部增删 pager 不重建、当前页不动；
                 // 恢复位置优先按条目 id 对位，其次按下标钳制
                 key(feedSessionKey, selectedCategoryId) {
+                    // 283 闪退根因：尾部合并 60→499 时 Pager
+                    // count 已按新表、key lambda 却捕获旧表，
+                    // items[60] 越界连崩。count/key/content
+                    // 统一读 rememberUpdatedState 最新快照，
+                    // 且全部 getOrNull 兜底，收缩也不崩。
+                    val feedItems = remember(items) {
+                        items.distinctBy { it.id }
+                    }
+                    val feedItemsState = rememberUpdatedState(feedItems)
                     val restoreIndex = remember {
-                        val byId = items.indexOfFirst {
+                        val byId = feedItems.indexOfFirst {
                             it.id == initialFeedItemId
                         }
                         when {
                             byId >= 0 -> byId
                             else -> initialFeedIndex.coerceIn(
-                                0, (items.size - 1).coerceAtLeast(0),
+                                0, (feedItems.size - 1).coerceAtLeast(0),
                             )
                         }
                     }
                     val pager = rememberPagerState(
                         initialPage = restoreIndex,
-                        pageCount = { items.size },
+                        pageCount = { feedItemsState.value.size },
                     )
-                    LaunchedEffect(pager.currentPage, items.size) {
+                    LaunchedEffect(pager.currentPage, feedItems.size) {
                         onFeedPageChanged(pager.currentPage)
                     }
                     // 页高 = 视口高 + 2dp 超高，下一页起点恒在
@@ -1194,10 +1203,18 @@ fun HomeScreen(
                             // prepare，滑到即播（有界预备池，
                             // 只预备下一条）
                             beyondViewportPageCount = 1, // 261: 两侧各2页预组合过宽
-                            key = { page -> items[page].id },
+                            key = { page ->
+                                feedItemsState.value.getOrNull(page)?.id
+                                    ?: "page-$page"
+                            },
                             pageSpacing = 0.dp,
                         ) { page ->
-                            val drama = items[page]
+                            val drama = feedItemsState.value
+                                .getOrNull(page)
+                            if (drama == null) {
+                                Box(Modifier.fillMaxSize())
+                                return@VerticalPager
+                            }
                             // 262 滑动卡顿：currentPage 在组合期直读
                             // 会让已组合的 3 页在翻页瞬间全量重组；
                             // derivedStateOf 只让布尔翻转的页重组

@@ -123,7 +123,7 @@ fun Modifier.lvEntrance(): Modifier {
     }
     return this.graphicsLayer {
         val p = progress.value
-        alpha = p
+        alpha = p.coerceIn(0f, 1f)
         translationY = (1f - p) * 24f
         scaleX = 0.97f + 0.03f * p
         scaleY = 0.97f + 0.03f * p
@@ -586,7 +586,7 @@ fun GlassBottomBar(
                 targetValue = if (dragXPx >= 0f) {
                     with(density) { dragXPx.toDp() }
                 } else {
-                    segment * lastSelected + 5.dp
+                    segment * lastSelected.coerceIn(0, (tabCount - 1).coerceAtLeast(0)) + 5.dp
                 },
                 // 277 导航切换：弹簧滑动（微回弹不抖），
                 // 减动效时 lvMotionDuration 归零走 tween
@@ -682,14 +682,14 @@ fun GlassBottomBar(
                 detectHorizontalDragGestures(
                     onDragStart = { offset ->
                         dragXPx = (offset.x - segmentPx / 2f)
-                            .coerceIn(insetPx, size.width - segmentPx + insetPx)
+                            .coerceIn(insetPx, maxOf(insetPx, size.width - segmentPx + insetPx))
                     },
                     onHorizontalDrag = { change, dragAmount ->
                         change.consume()
                         val base = if (dragXPx >= 0f) dragXPx
                             else segmentPx * selectedIndex + insetPx
                         dragXPx = (base + dragAmount)
-                            .coerceIn(insetPx, size.width - segmentPx + insetPx)
+                            .coerceIn(insetPx, maxOf(insetPx, size.width - segmentPx + insetPx))
                     },
                     onDragEnd = {
                         val idx = kotlin.math.round(

@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 282 // 282 动画弹簧入场 历史收藏直达播放 详情底钮加实
+        versionCode = 283 // 283 修首页Pager尾部合并越界闪退
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

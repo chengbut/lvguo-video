@@ -44,6 +44,7 @@ object CatalogCache {
         if (moduleId.isEmpty()) return null
         val file = fileFor(context, moduleId)
         if (!file.isFile) return null
+        if (file.length() > 4 * 1024 * 1024) { file.delete(); return null }
         val dict = runCatching { JSONObject(file.readText()) }.getOrNull()
             ?: return null
         val rawItems = dict.optJSONArray("items") ?: return null
@@ -197,6 +198,7 @@ object CatalogCache {
         if (moduleId.isEmpty()) return null
         val file = feedPoolFileFor(context, moduleId)
         if (!file.isFile) return null
+        if (file.length() > 4 * 1024 * 1024) { file.delete(); return null }
         val dict = runCatching { JSONObject(file.readText()) }.getOrNull()
             ?: return null
         val rawItems = dict.optJSONArray("items") ?: return null

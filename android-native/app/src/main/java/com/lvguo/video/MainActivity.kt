@@ -513,10 +513,11 @@ fun LvguoApp(
         // 播放页，取流在播放页内完成，不先跳详情等加载。
         fun playHistory(item: UiHistoryItem) {
             val cached = appState.chaptersFor(item.drama.id)
+            // 283 占位选集封顶，脏数据大集数防 OOM 闪退
             val count = maxOf(
                 cached.size, item.totalEpisodes,
-                item.chapterIndex + 1, 1,
-            )
+                item.chapterIndex.coerceAtMost(1999) + 1, 1,
+            ).coerceAtMost(2000)
             val chapters = cached.ifEmpty {
                 (0 until count).map { i ->
                     UiChapter(title = "第${i + 1}集")

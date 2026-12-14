@@ -1260,6 +1260,7 @@ class AppState(context: Context) {
     private fun applyMixedCategory(
         cats: List<UiCategory>,
     ): List<UiCategory> {
+        val cats = cats.distinctBy { it.id }
         val componentCount = mixedComponents(cats).size
         val hasSynthetic = cats.any { it.id == MIXED_CATEGORY_ID }
         return when {
@@ -1521,7 +1522,7 @@ class AppState(context: Context) {
      */
     fun refreshRankingBoards() {
         val engine = moduleStore.currentEngine()
-        rankingBoards = engine?.rankingBoards().orEmpty()
+        rankingBoards = engine?.rankingBoards().orEmpty().distinctBy { it.id }
         if (rankingBoards.isEmpty()) {
             selectedRankingBoardId = ""
             rankingItems = emptyList()
@@ -1575,11 +1576,12 @@ class AppState(context: Context) {
                         metric = item.metric,
                     )
                 }
+                val dedupedMapped = mapped.distinctBy { it.drama.id }
                 rankingItems = if (append) {
                     val seen = rankingItems.map { it.drama.id }.toSet()
-                    rankingItems + mapped.filter { it.drama.id !in seen }
+                    rankingItems + dedupedMapped.filter { it.drama.id !in seen }
                 } else {
-                    mapped
+                    dedupedMapped
                 }
                 rankingPage = result.page
                 rankingHasMore = result.hasMore

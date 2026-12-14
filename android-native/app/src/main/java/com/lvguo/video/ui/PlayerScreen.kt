@@ -2718,7 +2718,7 @@ fun PlayerScreen(
                                     pokeChrome()
                                     buildPipParams()?.let { params ->
                                         context.findActivity()
-                                            ?.enterPictureInPictureMode(params)
+                                            ?.let { runCatching { it.enterPictureInPictureMode(params) } }
                                     }
                                 },
                                 contentAlignment = Alignment.Center,
@@ -2958,7 +2958,7 @@ fun PlayerScreen(
                                             pokeChrome()
                                             buildPipParams()?.let { params ->
                                                 context.findActivity()
-                                                    ?.enterPictureInPictureMode(params)
+                                                    ?.let { runCatching { it.enterPictureInPictureMode(params) } }
                                             }
                                         },
                                     contentAlignment = Alignment.Center,
@@ -3384,7 +3384,7 @@ fun PlayerScreen(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = {
                     buildPipParams()?.let { params ->
-                        context.findActivity()?.enterPictureInPictureMode(params)
+                        context.findActivity()?.let { runCatching { it.enterPictureInPictureMode(params) } }
                     }
                 }) { Text("小窗") }
             }
