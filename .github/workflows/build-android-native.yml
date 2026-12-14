@@ -1,4 +1,7 @@
-name: Build Android Native APK
+concurrency:
+  group: build-android-native
+   cancel-in-progress: true
+name: Build Android Native APK 
 on:
   workflow_dispatch:
   push:
@@ -24,7 +27,7 @@ jobs:
           accept-android-sdk-licenses: true
       - name: Build debug APKs (phone + tv)
         working-directory: android-native
-        run: gradle assemblePhoneDebug assembleTvDebug --stacktrace
+        run: gradle assemblePhoneDebug assembleTvDebug --stacktrace --parallel --build-cache
       - name: Surface errors
         if: failure()
         run: echo "::error::Android build failed, see assemblePhoneDebug/assembleTvDebug log"
@@ -38,10 +41,10 @@ jobs:
           name: lvguo-android-2.6.0-tv
           path: android-native/app/build/outputs/apk/tv/debug/*.apk
           if-no-files-found: error
-      - name: Upload APKs to Release v2.6.0
+      - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          cp android-native/app/build/outputs/apk/phone/debug/*.apk lvguo-2.6.0-android-phone.apk
-          cp android-native/app/build/outputs/apk/tv/debug/*.apk lvguo-2.6.0-android-tv.apk
-          gh release upload v2.6.0 lvguo-2.6.0-android-phone.apk lvguo-2.6.0-android-tv.apk --clobber --repo ${{ github.repository }}
+        run: bash ci/publish-release.sh
+         
+         
+         
