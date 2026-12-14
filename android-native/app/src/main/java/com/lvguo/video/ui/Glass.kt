@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
@@ -511,8 +512,8 @@ fun GlassBottomBar(
         if (tabCount > 0) {
             val segment = maxWidth / tabCount
             // 278 -1（子页）原位淡出，不滑回第一格
-            var lastSelected by remember { mutableIntStateOf(0) }
-            if (selectedIndex >= 0) lastSelected = selectedIndex
+            var lastSelected by remember { mutableIntStateOf(selectedIndex.coerceAtLeast(0)) }
+            SideEffect { if (selectedIndex >= 0) lastSelected = selectedIndex }
             val indicatorX by animateDpAsState(
                 targetValue = segment * lastSelected + 5.dp,
                 // 277 导航切换：弹簧滑动（微回弹不抖），

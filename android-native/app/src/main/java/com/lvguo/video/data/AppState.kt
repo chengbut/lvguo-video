@@ -693,7 +693,7 @@ class AppState(context: Context) {
                     loadFirstPage(
                         generation = generation,
                         keepItemsOnFailure = true,
-                        mergeTail = restoredFeedPool &&
+                        mergeTail = restoredFromCache &&
                             homeMode == HomeMode.FEED,
                     )
                     categoryTask.await()
@@ -843,7 +843,7 @@ class AppState(context: Context) {
         pool.streams.forEach { (id, stream) ->
             if (id in mappedIds) {
                 streamSavedAt[id] = stream.savedAtMs
-                variantCache["$id#0"] = stream.variants to now
+                variantCache["$id#0"] = stream.variants to stream.savedAtMs
             }
         }
         feedPageIndex = 0

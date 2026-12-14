@@ -697,7 +697,7 @@ object UpdateDownloader {
                         opened.getHeaderField("Content-Range"),
                     )
                     range != null && range.first == 0L &&
-                        range.second in 0L..524_287L &&
+                        range.second == minOf(524_287L, asset.size - 1) &&
                         range.third == asset.size
                 }
                 HttpURLConnection.HTTP_OK ->
@@ -859,7 +859,11 @@ object UpdateDownloader {
             counter.set(have)
             if (have == segLen) return true
             val topRoutes = routes.take(3)
-            val route = topRoutes[(index + attempt) % topRoutes.size]
+            val route = if (attempt < 3) {
+                topRoutes[(index + attempt) % topRoutes.size]
+            } else {
+                routes[(index + attempt) % routes.size]
+            }
             var conn: HttpURLConnection? = null
             try {
                 val (opened, code) = openFollowingRedirects(

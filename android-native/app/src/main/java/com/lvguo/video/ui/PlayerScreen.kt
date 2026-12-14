@@ -3050,7 +3050,7 @@ fun PlayerScreen(
                         elevation = 2.dp, specular = true,
                     )
                     .background(
-                        MaterialTheme.colorScheme.surface.copy(alpha = 0.70f),
+                        MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                         RoundedCornerShape(24.dp),
                     )
                     .verticalScroll(rememberScrollState())
@@ -3093,11 +3093,11 @@ fun PlayerScreen(
                         onDownloadChapter(chapterIndex)
                     }
                     GlassChip(
-                        if (muted) "♪ 恢复声音" else "✕ 静音",
+                        if (muted) "恢复声音" else "静音",
                         selected = muted, small = true,
                     ) { muted = !muted; applyMuted(muted) }
-                    GlassChip("↩ -10秒", small = true) { doSeekBy(-10_000) }
-                    GlassChip("↪ +10秒", small = true) { doSeekBy(10_000) }
+                    GlassChip("后退10秒", small = true) { doSeekBy(-10_000) }
+                    GlassChip("前进10秒", small = true) { doSeekBy(10_000) }
                     PlayerActionChip(LvIcon.GRID, "选集") {
                         showSettings = false; showEpisodes = true
                     }
@@ -3698,7 +3698,7 @@ fun PlayerScreen(
                         elevation = 2.dp, specular = true,
                     )
                     .background(
-                        MaterialTheme.colorScheme.surface.copy(alpha = 0.70f),
+                        MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                         RoundedCornerShape(24.dp),
                     )
                     .verticalScroll(rememberScrollState())
