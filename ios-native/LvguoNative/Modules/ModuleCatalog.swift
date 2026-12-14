@@ -121,7 +121,7 @@ enum ModuleCatalog {
     /// 失败抛中文可展示错误，UI 给重试
     static func fetch() async throws -> [CatalogModule] {
         let urls = indexURLs
-        return try await withTaskGroup(
+        return try await withThrowingTaskGroup(
             of: Result<[CatalogModule], Error>.self
         ) { group in
             for url in urls {
