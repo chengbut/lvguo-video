@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 291 // 290 通宵精简删死代码压缓存二级动画 289激进加载首开6竞速切集预取 防白屏 动画全覆盖 资源分段 设置快捷 模块适配
-        versionName = "2.5.2"
+        versionCode = 292 // 290 通宵精简删死代码压缓存二级动画 289激进加载首开6竞速切集预取 防白屏 动画全覆盖 资源分段 设置快捷 模块适配
+        versionName = "2.6.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
