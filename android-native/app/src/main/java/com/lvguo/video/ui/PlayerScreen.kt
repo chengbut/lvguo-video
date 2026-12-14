@@ -25,7 +25,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.rememberCoroutineScope
@@ -55,7 +54,6 @@ import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.media.audiofx.Equalizer
-import android.net.TrafficStats
 import android.os.Build
 import android.util.Rational
 import androidx.compose.foundation.background
@@ -86,20 +84,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -211,7 +210,7 @@ private val VIDEO_FIT_KEYS = listOf(
 /**
  * 播放页（Media3 ExoPlayer）：播放/暂停、进度、±10秒、倍速、画质常显与切换、
  * 选集、8 档画面比例、字幕/音轨切换、EQ、定时停止、锁定、手势
- * （双击快进退/长按倍速）、时钟/网速叠加、跳片头片尾、横屏、小窗、
+ * （双击快进退/长按倍速）、时钟叠加（286 右上不显网速）、跳片头片尾、横屏、小窗、
  * 后台播放（退后台进 PiP 或继续出声）。控件玻璃化。
  * variants 为空/不属于当前集时回调 onNeedVariants 让数据层 resolveMedia；
  * chapterVariants 非空（本地/文件源）时切集直达不走模块。
@@ -310,8 +309,17 @@ fun PlayerScreen(
     val isTv = LocalIsTv.current
     val tvFocusRequester = remember { FocusRequester() }
     var gestureText by remember { mutableStateOf("") }
-    var clockText by remember { mutableStateOf("") }
-    var netSpeedText by remember { mutableStateOf("") }
+    // 初值即当前时刻，顶栏首帧就有时钟不跳宽（关时钟为空）
+    var clockText by remember(showClock) {
+        mutableStateOf(
+            if (showClock) {
+                SimpleDateFormat("HH:mm", Locale.getDefault())
+                    .format(Date())
+            } else {
+                ""
+            }
+        )
+    }
     var outroSkippedChapter by remember { mutableIntStateOf(-1) }
     var danmakuItems by remember { mutableStateOf<List<DanmakuItem>>(emptyList()) }
     // Batch 2：播放设置 / A-B / 画面 EQ / 恢复链状态
@@ -1688,33 +1696,18 @@ fun PlayerScreen(
             sleepMinutes = 0
         }
     }
-    // 时钟 / 网速叠加
-    LaunchedEffect(showSpeedMeter) {
-        var lastBytes = TrafficStats.getTotalRxBytes()
-        var lastTime = System.currentTimeMillis()
+    // 286 时钟叠加；右上不显网速（showSpeedMeter 参数保留兼容
+    // 调用方，不再轮询 TrafficStats 也不渲染网速文字）。
+    // 286 验线：时钟须守「显示时钟」开关（旧版 showClock
+    // 从未被读、关了照显），关时清字且不轮询
+    LaunchedEffect(showClock) {
+        if (!showClock) {
+            clockText = ""
+            return@LaunchedEffect
+        }
         while (true) {
             clockText = SimpleDateFormat("HH:mm", Locale.getDefault())
                 .format(Date())
-            if (showSpeedMeter) {
-                val now = System.currentTimeMillis()
-                val bytes = TrafficStats.getTotalRxBytes()
-                if (bytes < 0 || lastBytes < 0) {
-                    netSpeedText = ""
-                    lastBytes = bytes
-                    lastTime = now
-                    delay(1000)
-                    continue
-                }
-                val elapsed = (now - lastTime).coerceAtLeast(1)
-                val perSec = (bytes - lastBytes) * 1000 / elapsed
-                netSpeedText = when {
-                    perSec >= 1L shl 20 -> "%.1f MB/s".format(perSec / 1048576.0)
-                    perSec >= 1L shl 10 -> "%.0f KB/s".format(perSec / 1024.0)
-                    else -> "$perSec B/s"
-                }
-                lastBytes = bytes
-                lastTime = now
-            }
             delay(1000)
         }
     }
@@ -2769,96 +2762,75 @@ fun PlayerScreen(
                             onDrawBehind { drawRect(brush) }
                         }
                 )
-                // 顶栏：左右两枚高 44 玻璃胶囊，水平边距 12
+                // 286 顶栏单胶囊：返回/标题/时钟/小窗/设置同排，
+                // 标题 weight 占剩余宽尾部省略（删跑马灯两头截断），
+                // 时钟与小窗/设置固定宽完整显示，右上不显网速
                 Row(
                     Modifier.align(Alignment.TopCenter).fillMaxWidth()
                         .padding(
                             start = 12.dp + sideStart, end = 12.dp + sideEnd,
                             top = topPad,
-                        ),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        )
+                        .height(
+                            when {
+                                isLandscape -> 48.dp
+                                configuration.screenWidthDp < 360 -> 44.dp
+                                else -> 48.dp
+                            }
+                        )
+                        .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                        .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
+                        .padding(start = 2.dp, end = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        Modifier.height(
-                            when {
-                                isLandscape -> 48.dp
-                                configuration.screenWidthDp < 360 -> 42.dp
-                                else -> 48.dp
-                            }
-                        )
-                            .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                            .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
-                            .padding(start = 2.dp, end = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                    Box(
+                        Modifier.size(44.dp).clickable {
+                            releaseMpv(); PlaybackHolder.release(context); onBack()
+                        },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Box(
-                            Modifier.size(44.dp).clickable {
-                                releaseMpv(); PlaybackHolder.release(context); onBack()
-                            },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            LvIconView(LvIcon.CHEVRON_LEFT, size = 16.dp, tint = Color.White)
-                        }
-                        Spacer(Modifier.size(2.dp))
-                        Text(
-                            request.drama.title, color = Color.White,
-                            fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            style = TextStyle(
-                                shadow = Shadow(
-                                    Color.Black.copy(alpha = 0.6f),
-                                    Offset(0f, 1f), 4f,
-                                )
-                            ),
-                            modifier = Modifier
-                                .widthIn(max = (configuration.screenWidthDp * if (isLandscape) 0.30f else 0.42f).dp)
-                                .basicMarquee(),
-                        )
+                        LvIconView(LvIcon.CHEVRON_LEFT, size = 16.dp, tint = Color.White)
                     }
-                    Row(
-                        Modifier.height(
-                            when {
-                                isLandscape -> 48.dp
-                                configuration.screenWidthDp < 360 -> 42.dp
-                                else -> 48.dp
-                            }
-                        )
-                            .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                            .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
-                            .padding(end = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        val topInfo = listOf(
-                            clockText,
-                            if (showSpeedMeter) netSpeedText else "",
-                        ).filter { it.isNotEmpty() }.joinToString(" · ")
-                        if (topInfo.isNotEmpty()) {
-                            Text(
-                                topInfo, color = Color.White.copy(alpha = 0.9f),
-                                fontSize = 14.sp, maxLines = 1,
-                                modifier = Modifier.padding(start = 14.dp, end = 2.dp),
+                    Text(
+                        request.drama.title, color = Color.White,
+                        fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        style = TextStyle(
+                            shadow = Shadow(
+                                Color.Black.copy(alpha = 0.6f),
+                                Offset(0f, 1f), 4f,
                             )
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            Box(
-                                Modifier.size(44.dp).clickable {
-                                    pokeChrome()
-                                    buildPipParams()?.let { params ->
-                                        context.findActivity()
-                                            ?.let { runCatching { it.enterPictureInPictureMode(params) } }
-                                    }
-                                },
-                                contentAlignment = Alignment.Center,
-                            ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
-                        }
+                        ),
+                        modifier = Modifier.weight(1f)
+                            .padding(start = 2.dp, end = 8.dp),
+                    )
+                    if (clockText.isNotEmpty()) {
+                        Text(
+                            clockText,
+                            color = Color.White.copy(alpha = 0.9f),
+                            fontSize = 13.sp, maxLines = 1, softWrap = false,
+                            modifier = Modifier.padding(end = 2.dp),
+                        )
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         Box(
                             Modifier.size(44.dp).clickable {
-                                pokeChrome(); showSettings = true
+                                pokeChrome()
+                                buildPipParams()?.let { params ->
+                                    context.findActivity()
+                                        ?.let { runCatching { it.enterPictureInPictureMode(params) } }
+                                }
                             },
                             contentAlignment = Alignment.Center,
-                        ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
+                        ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
                     }
+                    Box(
+                        Modifier.size(44.dp).clickable {
+                            pokeChrome(); showSettings = true
+                        },
+                        contentAlignment = Alignment.Center,
+                    ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
                 }
                 // 锁定钮：左中，安全区 +10
                 Box(
@@ -2913,7 +2885,7 @@ fun PlayerScreen(
                         }
                         Text(
                             timeText, color = Color.White.copy(alpha = 0.86f),
-                            fontSize = 14.sp, maxLines = 1,
+                            fontSize = 14.sp, maxLines = 1, softWrap = false,
                             modifier = Modifier.padding(start = 10.dp),
                         )
                     }
@@ -2935,6 +2907,7 @@ fun PlayerScreen(
                                 Text(
                                     speedLabel, color = Color.White, fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold, maxLines = 1,
+                                    softWrap = false,
                                     lineHeight = 16.sp,
                                 )
                                 Text("倍速", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
@@ -3053,6 +3026,7 @@ fun PlayerScreen(
                                         variant?.label?.ifBlank { "自动" } ?: "自动",
                                         color = Color.White, fontSize = 14.sp,
                                         fontWeight = FontWeight.Medium, maxLines = 1,
+                                        softWrap = false,
                                         lineHeight = 15.sp,
                                     )
                                     Text("画质", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
@@ -3111,6 +3085,7 @@ fun PlayerScreen(
                                         variant?.label?.ifBlank { "自动" } ?: "自动",
                                         color = Color.White, fontSize = 14.sp,
                                         fontWeight = FontWeight.Medium, maxLines = 1,
+                                        softWrap = false,
                                         lineHeight = 15.sp,
                                     )
                                     Text("画质", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
@@ -3157,13 +3132,12 @@ fun PlayerScreen(
                 }
             )
         }
-        // ===== 齿轮设置面板：276 紧凑高可读玻璃，锚在底部
-        // 控件上方不占满屏、不压进度/播放钮；tint .70 保证
-        // 亮画面上文字可读（旧版近透明玻璃+82%高占满屏）
+        // ===== 齿轮设置面板：286 深色实体液态玻璃（近不透明
+        // 深底+高光边+描边），不再透白大板；锚底部控件上方
         if (showSettings) {
             Box(
                 Modifier.fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.18f))
+                    .background(Color.Black.copy(alpha = 0.35f))
                     .clickable { showSettings = false }
             )
             Column(
@@ -3172,18 +3146,23 @@ fun PlayerScreen(
                         start = 12.dp + sideStart, end = 12.dp + sideEnd,
                         bottom = safeBottom + chromeHeight + 12.dp,
                     )
-                    .heightIn(max = if (isLandscape) 300.dp else 420.dp)
+                    .heightIn(max = if (isLandscape) 300.dp else 440.dp)
                     .glassSurface(
                         RoundedCornerShape(24.dp),
-                        elevation = 2.dp, specular = true,
+                        elevation = 2.dp, specular = true, solid = true,
                     )
                     .background(
-                        MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                        Color(0xFF14161A).copy(alpha = 0.94f),
+                        RoundedCornerShape(24.dp),
+                    )
+                    .border(
+                        1.dp, Color.White.copy(alpha = 0.16f),
                         RoundedCornerShape(24.dp),
                     )
                     .verticalScroll(rememberScrollState())
-                    .padding(bottom = 10.dp),
+                    .padding(bottom = 12.dp),
             ) {
+                CompositionLocalProvider(LocalContentColor provides Color.White) {
                 Row(
                     Modifier.fillMaxWidth()
                         .padding(start = 14.dp, end = 4.dp, top = 2.dp),
@@ -3192,7 +3171,7 @@ fun PlayerScreen(
                     Text(
                         "播放设置", fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = Color.White,
                         modifier = Modifier.weight(1f),
                     )
                     Box(
@@ -3201,16 +3180,16 @@ fun PlayerScreen(
                     ) {
                         LvIconView(
                             LvIcon.CLOSE, size = 16.dp,
-                            tint = MaterialTheme.colorScheme.onSurface,
+                            tint = Color.White,
                         )
                     }
                 }
-                // 276 单行横滑紧凑胶囊，中性色（删黄色 primary）
-                Row(
+                // 286 FlowRow 全显不横滑截断，紧凑胶囊中性色
+                FlowRow(
                     Modifier.fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 14.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     PlayerActionChip(
                         if (isFavorite) LvIcon.STAR_FILL else LvIcon.STAR,
@@ -3220,49 +3199,34 @@ fun PlayerScreen(
                     PlayerActionChip(LvIcon.DOWNLOAD, "下载本集") {
                         onDownloadChapter(chapterIndex)
                     }
-                    GlassChip(
+                    PlayerSettingsChip(
                         if (muted) "恢复声音" else "静音",
-                        selected = muted, small = true,
+                        selected = muted,
                     ) { muted = !muted; applyMuted(muted) }
-                    GlassChip("后退10秒", small = true) { doSeekBy(-10_000) }
-                    GlassChip("前进10秒", small = true) { doSeekBy(10_000) }
+                    PlayerSettingsChip("后退10秒") { doSeekBy(-10_000) }
+                    PlayerSettingsChip("前进10秒") { doSeekBy(10_000) }
                     PlayerActionChip(LvIcon.GRID, "选集") {
                         showSettings = false; showEpisodes = true
                     }
                 }
-        // 276 倍速/画质/比例：左标签 + 单行横滑，不再多行占屏
-        // 278 打开面板滚动定位到选中项
-        val speedScroll = rememberScrollState()
-        val qualityScroll = rememberScrollState()
-        val aspectScroll = rememberScrollState()
-        LaunchedEffect(showSettings, speed) {
-            val idx = listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
-                .indexOf(speed).coerceAtLeast(0)
-            speedScroll.animateScrollTo(
-                with(density) { (idx * 64).dp.toPx() }.toInt(),
-            )
-        }
-        LaunchedEffect(showSettings, aspectIndex) {
-            aspectScroll.animateScrollTo(
-                with(density) { (aspectIndex * 64).dp.toPx() }.toInt(),
-            )
-        }
+        // 286 倍速/画质/比例：左标签 + FlowRow 全显，
+        // 不再横滑（画质行左右截断、选中项定位把左侧滚没）
         Row(
-            Modifier.fillMaxWidth().padding(start = 14.dp, top = 6.dp),
+            Modifier.fillMaxWidth().padding(start = 14.dp, top = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 "倍速", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(width = 44.dp, height = 20.dp),
+                color = Color.White,
+                modifier = Modifier.size(width = 40.dp, height = 20.dp),
             )
-            Row(
-                Modifier.horizontalScroll(speedScroll)
-                    .padding(end = 14.dp),
+            FlowRow(
+                Modifier.weight(1f).padding(end = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f).forEach { sp ->
-                    GlassChip("${sp}x", selected = speed == sp, small = true) {
+                    PlayerSettingsChip("${sp}x", selected = speed == sp) {
                         speed = sp; onSpeedChange(sp)
                     }
                 }
@@ -3271,18 +3235,18 @@ fun PlayerScreen(
         // 画质（常显；同档多线路只留一档，276 去重）
         if (variant != null) {
             Row(
-                Modifier.fillMaxWidth().padding(start = 14.dp, top = 4.dp),
+                Modifier.fillMaxWidth().padding(start = 14.dp, top = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     "画质", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(width = 44.dp, height = 20.dp),
+                    color = Color.White,
+                    modifier = Modifier.size(width = 40.dp, height = 20.dp),
                 )
-                Row(
-                    Modifier.horizontalScroll(qualityScroll)
-                        .padding(end = 14.dp),
+                FlowRow(
+                    Modifier.weight(1f).padding(end = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (request.chapterVariants.isEmpty() &&
                         request.variants.size > 1 &&
@@ -3300,13 +3264,12 @@ fun PlayerScreen(
                         groups.values.forEach { group ->
                             val label = group.first().value.label
                                 .ifBlank { "线路${group.first().index + 1}" }
-                            GlassChip(
+                            PlayerSettingsChip(
                                 if (group.size > 1) {
                                     "$label ×${group.size}"
                                 } else {
                                     label
                                 },
-                                small = true,
                                 selected = label.equals(
                                     variant.label, ignoreCase = true,
                                 ),
@@ -3326,9 +3289,9 @@ fun PlayerScreen(
                             }
                         }
                     } else {
-                        GlassChip(
+                        PlayerSettingsChip(
                             variant.label.ifBlank { "默认" },
-                            selected = true, small = true,
+                            selected = true,
                         ) {}
                     }
                 }
@@ -3336,21 +3299,21 @@ fun PlayerScreen(
         }
         // 画面比例 8 档
         Row(
-            Modifier.fillMaxWidth().padding(start = 14.dp, top = 4.dp),
+            Modifier.fillMaxWidth().padding(start = 14.dp, top = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 "比例", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(width = 44.dp, height = 20.dp),
+                color = Color.White,
+                modifier = Modifier.size(width = 40.dp, height = 20.dp),
             )
-            Row(
-                Modifier.horizontalScroll(aspectScroll)
-                    .padding(end = 14.dp),
+            FlowRow(
+                Modifier.weight(1f).padding(end = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 ASPECT_OPTIONS.forEachIndexed { i, option ->
-                    GlassChip(option.label, selected = i == aspectIndex, small = true) {
+                    PlayerSettingsChip(option.label, selected = i == aspectIndex) {
                         aspectIndex = i
                     }
                 }
@@ -3359,27 +3322,32 @@ fun PlayerScreen(
         // 画面调节（对齐 iOS sheet 顺序：画面比例后）
         Text(
             "画面调节", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(start = 14.dp, top = 6.dp),
+            color = Color.White,
+            modifier = Modifier.padding(start = 14.dp, top = 10.dp),
         )
-        Column(Modifier.padding(horizontal = 14.dp, vertical = 2.dp)) {
+        Column(Modifier.padding(horizontal = 14.dp)) {
             listOf(
                 Triple("亮度", eqBrightness) { v: Int -> eqBrightness = v },
                 Triple("对比度", eqContrast) { v: Int -> eqContrast = v },
                 Triple("饱和度", eqSaturation) { v: Int -> eqSaturation = v },
             ).forEach { (label, value, setValue) ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(label, fontSize = 13.sp, modifier = Modifier.size(width = 52.dp, height = 24.dp))
+                    Text(label, fontSize = 13.sp, maxLines = 1, softWrap = false, modifier = Modifier.size(width = 44.dp, height = 20.dp))
                     Slider(
                         value = value.toFloat(),
                         onValueChange = { setValue(it.toInt()) },
                         valueRange = -100f..100f,
-                        steps = 199,
-                        modifier = Modifier.weight(1f),
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = Color.White,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                        ),
+                        modifier = Modifier.weight(1f).height(40.dp),
                     )
                     Text(
-                        "$value", fontSize = 13.sp,
-                        modifier = Modifier.size(width = 40.dp, height = 24.dp),
+                        "$value", fontSize = 13.sp, maxLines = 1, softWrap = false,
+                        modifier = Modifier.size(width = 36.dp, height = 20.dp)
+                            .padding(start = 4.dp),
                     )
                 }
             }
@@ -3387,24 +3355,25 @@ fun PlayerScreen(
         // A-B 循环
         Text(
             "A-B 循环", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurface,
+            color = Color.White,
             modifier = Modifier.padding(start = 14.dp, top = 6.dp),
         )
-        Row(
-            Modifier.horizontalScroll(rememberScrollState())
+            FlowRow(
+            Modifier.fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            GlassChip(
+            PlayerSettingsChip(
                 abAMs?.let { "A ${formatTime(it)}" } ?: "设 A 点",
-                selected = abAMs != null, small = true,
+                selected = abAMs != null,
             ) {
                 abAMs = curPosMs()
                 if (abBMs != null && abBMs!! <= abAMs!!) abBMs = null
             }
-            GlassChip(
+            PlayerSettingsChip(
                 abBMs?.let { "B ${formatTime(it)}" } ?: "设 B 点",
-                selected = abBMs != null, small = true,
+                selected = abBMs != null,
             ) {
                 val a = abAMs
                 if (a != null && curPosMs() > a) {
@@ -3412,7 +3381,7 @@ fun PlayerScreen(
                 }
             }
             if (abAMs != null || abBMs != null) {
-                GlassChip("清除", selected = false, small = true) {
+                PlayerSettingsChip("清除", selected = false) {
                     abAMs = null; abBMs = null
                 }
             }
@@ -3422,7 +3391,7 @@ fun PlayerScreen(
             Modifier.padding(horizontal = 14.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = {
+            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {
                 val surfaceView = mpvSurfaceView
                     ?: playerViewRef?.videoSurfaceView
                         as? android.view.SurfaceView
@@ -3491,45 +3460,48 @@ fun PlayerScreen(
             }) { Text("截图") }
             Text(
                 "保存当前帧到应用文件", fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = Color.White.copy(alpha = 0.62f),
                 modifier = Modifier.padding(top = 10.dp),
             )
         }
         // 更多：横屏/小窗/锁定/定时/字幕音轨/EQ
-        Row(
-            Modifier.horizontalScroll(rememberScrollState())
+        FlowRow(
+            Modifier.fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = {
+            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }) { Text("横屏") }
-            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = {
+            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }) { Text("竖屏") }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = {
+                OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {
                     buildPipParams()?.let { params ->
                         context.findActivity()?.let { runCatching { it.enterPictureInPictureMode(params) } }
                     }
                 }) { Text("小窗") }
             }
-            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = { locked = true; showSettings = false }) { Text("锁定") }
-            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = { showTracks = !showTracks }) {
+            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { locked = true; showSettings = false }) { Text("锁定") }
+            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { showTracks = !showTracks }) {
                 Text("字幕/音轨")
             }
-            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = { showEq = !showEq }) { Text("均衡器") }
+            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { showEq = !showEq }) { Text("均衡器") }
             OutlinedButton(
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = { showCast = !showCast },
+                modifier = Modifier.height(36.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { showCast = !showCast },
                 enabled = variant != null,
             ) { Text("投屏") }
-            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = {
+            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {
                 audioModeOverride = !audioOnly
             }) { Text(if (audioOnly) "视频模式" else "音频模式") }
             OutlinedButton(
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), // libmpv 引擎随页释放、不进迷你窗（系统小窗 PiP 可用）
+                modifier = Modifier.height(36.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), // libmpv 引擎随页释放、不进迷你窗（系统小窗 PiP 可用）
                 enabled = mpvEngine == null,
                 onClick = {
                 // 应用内迷你窗（4.29）：不释放播放器，登记状态后退页，
@@ -3566,25 +3538,26 @@ fun PlayerScreen(
             "定时停止", fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(start = 14.dp, top = 6.dp),
         )
-        Row(
-            Modifier.horizontalScroll(rememberScrollState())
+        FlowRow(
+            Modifier.fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            GlassChip("播完本集", selected = sleepEndEpisode, small = true) {
+            PlayerSettingsChip("播完本集", selected = sleepEndEpisode) {
                 sleepEndEpisode = !sleepEndEpisode
                 if (sleepEndEpisode) sleepMinutes = 0
             }
             listOf(0, 15, 30, 60, 90).forEach { minutes ->
-                GlassChip(
+                PlayerSettingsChip(
                     if (minutes == 0) "关闭" else "$minutes 分钟",
-                    selected = !sleepEndEpisode && sleepMinutes == minutes, small = true,
+                    selected = !sleepEndEpisode && sleepMinutes == minutes,
                 ) { sleepMinutes = minutes; sleepEndEpisode = false }
             }
         }
         // 字幕 / 音轨切换（ExoPlayer track selector）
         if (showTracks) {
-            GlassCard(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(16.dp)).border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))) {
                 Column(Modifier.padding(14.dp)) {
                     Text("音轨", fontWeight = FontWeight.Bold)
                     val audioGroups = player.currentTracks.groups
@@ -3597,7 +3570,7 @@ fun PlayerScreen(
                                 "无可选音轨"
                             },
                             fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = Color.White.copy(alpha = 0.62f),
                         )
                     }
                     audioGroups.forEach { group ->
@@ -3630,7 +3603,7 @@ fun PlayerScreen(
                             ) {
                                 Text(
                                     if (group.isTrackSelected(i)) "● " else "○ ",
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = Color.White,
                                 )
                                 Text(label, fontSize = 13.sp)
                             }
@@ -3649,13 +3622,13 @@ fun PlayerScreen(
                             trackTick++
                         }.padding(vertical = 6.dp),
                     ) {
-                        Text("○ ", color = MaterialTheme.colorScheme.primary)
+                        Text("○ ", color = Color.White)
                         Text("关闭字幕", fontSize = 13.sp)
                     }
                     if (textGroups.isEmpty()) {
                         Text(
                             "该流无内嵌字幕轨", fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = Color.White.copy(alpha = 0.62f),
                         )
                     }
                     textGroups.forEach { group ->
@@ -3685,7 +3658,7 @@ fun PlayerScreen(
                             ) {
                                 Text(
                                     if (group.isTrackSelected(i)) "● " else "○ ",
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = Color.White,
                                 )
                                 Text(label, fontSize = 13.sp)
                             }
@@ -3708,7 +3681,7 @@ fun PlayerScreen(
                             fontSize = 13.sp,
                         )
                         if (subtitleDelayMs > 0) {
-                            TextButton(onClick = { subtitleDelayMs = 0L }) {
+                            TextButton(onClick = { subtitleDelayMs = 0L }, colors = ButtonDefaults.textButtonColors(contentColor = Color.White)) {
                                 Text("重置")
                             }
                         }
@@ -3718,6 +3691,11 @@ fun PlayerScreen(
                         onValueChange = { subtitleDelayMs = it.toLong() },
                         valueRange = 0f..5_000f,
                         steps = 49,
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = Color.White,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                        ),
                     )
                     // trackTick 参与重组，轨道变化后刷新选中态
                     if (trackTick < 0) Text("")
@@ -3727,22 +3705,31 @@ fun PlayerScreen(
         }
         // EQ（android.media.audiofx.Equalizer 绑 audioSession）
         if (showEq) {
-            GlassCard(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(16.dp)).border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))) {
                 Column(Modifier.padding(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             "均衡器", fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f),
                         )
-                        Switch(eqEnabled, { enabled ->
-                            eqEnabled = enabled
-                            runCatching { equalizer?.enabled = enabled }
-                        })
+                        Switch(
+                            checked = eqEnabled,
+                            onCheckedChange = { enabled ->
+                                eqEnabled = enabled
+                                runCatching { equalizer?.enabled = enabled }
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.Black,
+                                checkedTrackColor = Color.White,
+                                uncheckedThumbColor = Color.White.copy(alpha = 0.7f),
+                                uncheckedTrackColor = Color.White.copy(alpha = 0.2f),
+                            ),
+                        )
                     }
                     if (equalizer == null) {
                         Text(
                             "该设备不支持均衡器", fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = Color.White.copy(alpha = 0.62f),
                         )
                     } else {
                         val range = equalizer.bandLevelRange
@@ -3774,6 +3761,11 @@ fun PlayerScreen(
                                         }
                                     },
                                     valueRange = minLevel.toFloat()..maxLevel.toFloat(),
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = Color.White,
+                                        activeTrackColor = Color.White,
+                                        inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                                    ),
                                     modifier = Modifier.weight(1f),
                                 )
                                 Text(
@@ -3789,7 +3781,7 @@ fun PlayerScreen(
                                     equalizer.setBandLevel(band.toShort(), 0)
                                 }
                             }
-                        }) { Text("重置") }
+                        }, colors = ButtonDefaults.textButtonColors(contentColor = Color.White)) { Text("重置") }
                     }
                 }
             }
@@ -3800,18 +3792,20 @@ fun PlayerScreen(
             Text(
                 request.drama.desc, fontSize = 12.sp, maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = Color.White.copy(alpha = 0.62f),
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
             )
         }
         Spacer(Modifier.height(8.dp))
+                }
             }
         }
-        // ===== 选集面板（集名 caption 打开，复用选集 chips）=====
+        // ===== 选集面板：286 深色实体玻璃，竖屏 6 列矮格
+        // （横屏 10 列），当前集白底黑字中性色非绿，打开定位当前集
         if (showEpisodes) {
             Box(
                 Modifier.fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.18f))
+                    .background(Color.Black.copy(alpha = 0.35f))
                     .clickable { showEpisodes = false }
             )
             Column(
@@ -3820,25 +3814,32 @@ fun PlayerScreen(
                         start = 12.dp + sideStart, end = 12.dp + sideEnd,
                         bottom = safeBottom + chromeHeight + 12.dp,
                     )
-                    .heightIn(max = if (isLandscape) 300.dp else 420.dp)
+                    .heightIn(max = if (isLandscape) 300.dp else 440.dp)
                     .glassSurface(
                         RoundedCornerShape(24.dp),
-                        elevation = 2.dp, specular = true,
+                        elevation = 2.dp, specular = true, solid = true,
                     )
                     .background(
-                        MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                        Color(0xFF14161A).copy(alpha = 0.94f),
                         RoundedCornerShape(24.dp),
                     )
-                                        .padding(bottom = 10.dp),
+                    .border(
+                        1.dp, Color.White.copy(alpha = 0.16f),
+                        RoundedCornerShape(24.dp),
+                    )
+                    .padding(bottom = 12.dp),
             ) {
                 Row(
                     Modifier.fillMaxWidth()
-                        .padding(start = 16.dp, end = 8.dp, top = 8.dp),
+                        .padding(start = 16.dp, end = 4.dp, top = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "选集（${request.chapters.size}集）", fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        "选集（${request.chapters.size}集）· 当前第 " +
+                            "${chapter?.episodeLabel?.ifBlank { "${chapterIndex + 1}" } ?: (chapterIndex + 1)} 集",
+                        fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                        color = Color.White, maxLines = 1, softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     Box(
@@ -3847,37 +3848,75 @@ fun PlayerScreen(
                     ) {
                         LvIconView(
                             LvIcon.CLOSE, size = 16.dp,
-                            tint = MaterialTheme.colorScheme.onSurface,
+                            tint = Color.White,
                         )
                     }
                 }
-                val episodeGridState = rememberLazyGridState(
-                    initialFirstVisibleItemIndex = chapterIndex.coerceIn(0, maxOf(0, request.chapters.lastIndex)),
-                )
+                val episodeColumns = if (isLandscape) 10 else 6
+                val episodeGridState = rememberLazyGridState()
+                // 定位当前集：当前行上方留两行上下文，不贴顶
+                LaunchedEffect(showEpisodes, chapterIndex, episodeColumns) {
+                    if (showEpisodes && request.chapters.isNotEmpty()) {
+                        episodeGridState.scrollToItem(
+                            (chapterIndex - episodeColumns * 2)
+                                .coerceIn(0, request.chapters.lastIndex),
+                        )
+                    }
+                }
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 64.dp),
+                    columns = GridCells.Fixed(episodeColumns),
                     state = episodeGridState,
                     modifier = Modifier.weight(1f, fill = false),
-                    contentPadding = PaddingValues(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(
+                        start = 14.dp, end = 14.dp, top = 4.dp, bottom = 2.dp,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     itemsIndexed(request.chapters, key = { i, _ -> i }) { i, ch ->
+                        val current = i == chapterIndex
                         Box(
-                            Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(8.dp))
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (i == chapterIndex) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant)
+                            Modifier.fillMaxWidth().height(40.dp)
+                                .tvFocusHighlight(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (current) Color.White
+                                    else Color.White.copy(alpha = 0.08f),
+                                )
+                                .border(
+                                    1.dp,
+                                    if (current) Color.Transparent
+                                    else Color.White.copy(alpha = 0.10f),
+                                    RoundedCornerShape(10.dp),
+                                )
                                 .clickable { showEpisodes = false; pokeChrome(); switchChapter(i) }
-                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                                .padding(horizontal = 4.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(ch.episodeLabel.ifBlank { "${i + 1}" }, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                color = if (i == chapterIndex) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                ch.episodeLabel.ifBlank { "${i + 1}" },
+                                fontSize = 13.sp, maxLines = 1, softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                fontWeight = if (current) {
+                                    FontWeight.SemiBold
+                                } else {
+                                    FontWeight.Normal
+                                },
+                                color = if (current) {
+                                    Color.Black
+                                } else {
+                                    Color.White.copy(alpha = 0.88f)
+                                },
+                            )
                         }
                     }
                     if (request.drama.desc.isNotBlank()) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            Text(request.drama.desc, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                request.drama.desc, fontSize = 12.sp,
+                                color = Color.White.copy(alpha = 0.62f),
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
                         }
                     }
                 }
@@ -3886,7 +3925,43 @@ fun PlayerScreen(
     }
 }
 
-/** 278 设置面板真图标+文字胶囊（中性色）。 */
+/** 286 设置面板胶囊（深色实体玻璃上）：选中白底黑字，未选白 8% 底。 */
+@Composable
+private fun PlayerSettingsChip(
+    text: String,
+    selected: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier.height(34.dp)
+            .clip(RoundedCornerShape(50))
+            .background(
+                if (selected) Color.White else Color.White.copy(alpha = 0.08f),
+                RoundedCornerShape(50),
+            )
+            .border(
+                1.dp,
+                if (selected) Color.Transparent else Color.White.copy(alpha = 0.14f),
+                RoundedCornerShape(50),
+            )
+            .clickable(enabled = enabled) { onClick() }
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text, fontSize = 13.sp, maxLines = 1, softWrap = false,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = when {
+                !enabled -> Color.White.copy(alpha = 0.35f)
+                selected -> Color.Black
+                else -> Color.White
+            },
+        )
+    }
+}
+
+/** 286 设置面板真图标+文字胶囊（中性色，紧凑 38 高）。 */
 @Composable
 private fun PlayerActionChip(
     icon: LvIcon,
@@ -3895,28 +3970,30 @@ private fun PlayerActionChip(
     onClick: () -> Unit,
 ) {
     Row(
-        Modifier.heightIn(min = 44.dp)
-            .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+        Modifier.height(38.dp)
+            .clip(RoundedCornerShape(50))
             .background(
-                if (selected) {
-                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
-                } else {
-                    Color.Transparent
-                },
+                if (selected) Color.White else Color.White.copy(alpha = 0.08f),
+                RoundedCornerShape(50),
+            )
+            .border(
+                1.dp,
+                if (selected) Color.Transparent else Color.White.copy(alpha = 0.14f),
                 RoundedCornerShape(50),
             )
             .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 7.dp),
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         LvIconView(
             icon, size = 16.dp,
-            tint = MaterialTheme.colorScheme.onSurface,
+            tint = if (selected) Color.Black else Color.White,
         )
         Text(
-            label, fontSize = 13.sp, maxLines = 1,
-            color = MaterialTheme.colorScheme.onSurface,
+            label, fontSize = 13.sp, maxLines = 1, softWrap = false,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) Color.Black else Color.White,
         )
     }
 }

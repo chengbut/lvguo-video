@@ -86,9 +86,11 @@ data class UiRankingItem(
 )
 
 /**
- * 应用内迷你播放器状态（4.29）：播放页退到后台层时登记当前集，
- * MainActivity 在任意页右下角渲染小窗（集成钩子见批次报告；
- * PiP 是系统小窗，这个是应用内悬浮，两者并存不冲突）。
+ * 应用内迷你播放器状态（4.29）：点「迷你窗」或系统 PiP 点窗
+ * 回 App 时登记当前集并自动回该剧详情页，MainActivity 在
+ * 详情/任意页右下角渲染小窗，PlaybackHolder 的同一播放器
+ * 不释放、不重建地继续播；点小窗回全屏、详情选集切集都
+ * 经同一份状态同步集号/进度（286）。
  */
 data class MiniPlayerState(
     val drama: UiDrama,
@@ -186,6 +188,22 @@ class AppState(context: Context) {
         private set
     /** 应用内迷你播放器（4.29）：null = 没在小窗播。 */
     var miniPlayer by mutableStateOf<MiniPlayerState?>(null)
+        private set
+    /**
+     * 286 当前播放同步源：全屏页切集/进度、PiP 内上下集、
+     * 小窗轮询都写这里，详情高亮与 PiP 回详情登记小窗时
+     * 读它，不再拿 PlayRequest 的初始集号猜当前集（播放页
+     * 内切过集后初始值必 stale）。空 dramaId = 没在播。
+     */
+    var nowPlayingDramaId by mutableStateOf("")
+        private set
+    var nowPlayingChapterIndex by mutableStateOf(-1)
+        private set
+    var nowPlayingPositionMs by mutableStateOf(0L)
+        private set
+    var nowPlayingDurationMs by mutableStateOf(0L)
+        private set
+    var nowPlayingPlaying by mutableStateOf(false)
         private set
     /** 封面模糊会话模式 off/adult/all（对齐 iOS CoverBlurState，眼睛按钮切换）。 */
     var coverBlurMode by mutableStateOf("off")
@@ -3482,13 +3500,106 @@ class AppState(context: Context) {
 
     // MARK: - 应用内迷你播放器（4.29）
 
+    /** 286 播放同步写入：切集先报集号（进度归零），
+     * 进度回调再补位置/时长/播态；同剧小窗在播时一并
+     * 同步小窗集号，详情选集与小窗显示不各说各话。 */
+    fun noteNowPlaying(
+        dramaId: String,
+        chapterIndex: Int,
+        positionMs: Long? = null,
+        durationMs: Long? = null,
+        playing: Boolean? = null,
+        chapterTitle: String? = null,
+    ) {
+        if (dramaId.isEmpty() || chapterIndex < 0) return
+        val sameChapter = nowPlayingDramaId == dramaId &&
+            nowPlayingChapterIndex == chapterIndex
+        nowPlayingDramaId = dramaId
+        nowPlayingChapterIndex = chapterIndex
+        nowPlayingPositionMs = positionMs
+            ?: if (sameChapter) nowPlayingPositionMs else 0L
+        nowPlayingDurationMs = durationMs
+            ?: if (sameChapter) nowPlayingDurationMs else 0L
+        playing?.let { nowPlayingPlaying = it }
+        val mini = miniPlayer
+        if (mini != null && mini.drama.id == dramaId) {
+            miniPlayer = mini.copy(
+                chapterIndex = chapterIndex,
+                // 286 验线：切集且新集名未知时清旧名，
+                // 小窗回落「第 N 集」，不挂上一集标题
+                chapterTitle = chapterTitle
+                    ?: if (sameChapter) mini.chapterTitle else "",
+                positionMs = nowPlayingPositionMs,
+                durationMs = nowPlayingDurationMs,
+                playing = nowPlayingPlaying,
+            )
+        }
+    }
+
+    /** 286 显式停播（关小窗/退全屏释放/PiP 点 X）清同步源。 */
+    fun clearNowPlaying() {
+        nowPlayingDramaId = ""
+        nowPlayingChapterIndex = -1
+        nowPlayingPositionMs = 0L
+        nowPlayingDurationMs = 0L
+        nowPlayingPlaying = false
+    }
+
     /**
-     * 播放页退到应用内小窗时登记（PlayerScreen「小窗」的应用内版
-     * 入口或 MainActivity 退页时调用）；渲染与拖动吸附归
-     * MainActivity 集成钩子，状态只此一份。
+     * 播放页退到应用内小窗时登记（PlayerScreen「迷你窗」或
+     * MainActivity 在 PiP 点窗回 App 时调用）；渲染归
+     * MainActivity，状态只此一份。登记不释放播放器——
+     * PlaybackHolder 同一实例继续播，退页路径靠
+     * MainActivity 的保播标记跳过 release（286）。
      */
     fun showMiniPlayer(state: MiniPlayerState) {
         miniPlayer = state
+        noteNowPlaying(
+            state.drama.id, state.chapterIndex,
+            positionMs = state.positionMs,
+            durationMs = state.durationMs,
+            playing = state.playing,
+            chapterTitle = state.chapterTitle,
+        )
+    }
+
+    /**
+     * 286 小窗回详情：登记小窗 + 打开该剧详情（选集缓存
+     * 先展示、后台刷新，同 openDrama 口径）。本地/文件源
+     * 无模块详情页，调用方不走这里、只登记小窗回原页。
+     */
+    fun returnToDetailWithMiniPlayer(state: MiniPlayerState) {
+        showMiniPlayer(state)
+        openDrama(state.drama)
+    }
+
+    /**
+     * 286 小窗点回全屏/深链续播的选集兜底：缓存选集优先，
+     * 其次当前详情选集，都没有（feed/历史直达未缓存）按
+     * 总集数合成占位选集立即进播放页取流——旧版拿空表
+     * 进 play() 被拦截且小窗已先关掉，播放直接丢。
+     * 占位封顶 2000，同 283 防脏数据大集数。
+     */
+    fun chaptersForPlayback(
+        drama: UiDrama,
+        chapterIndex: Int,
+    ): List<UiChapter> {
+        val cached = chaptersFor(drama.id)
+        if (chapterIndex in cached.indices) return cached
+        if (detailDrama?.id == drama.id &&
+            chapterIndex in detailChapters.indices
+        ) {
+            return detailChapters
+        }
+        val count = maxOf(
+            cached.size, detailChapters.size
+                .takeIf { detailDrama?.id == drama.id } ?: 0,
+            drama.totalEpisodes,
+            chapterIndex.coerceAtMost(1999) + 1, 1,
+        ).coerceAtMost(2000)
+        return (0 until count).map { i ->
+            cached.getOrNull(i) ?: UiChapter(title = "第${i + 1}集")
+        }
     }
 
     fun updateMiniPlayer(

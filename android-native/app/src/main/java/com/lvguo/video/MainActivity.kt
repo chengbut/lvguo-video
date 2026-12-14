@@ -134,6 +134,11 @@ enum class Tab(val label: String, val icon: com.lvguo.video.ui.LvIcon) {
 class MainActivity : ComponentActivity() {
     private val appState by lazy { AppState(this) }
     private var resumeNonce by mutableStateOf(0)
+    // 286 PiP 出口信号：点窗回 App（restore）与点 X 关闭
+    // 在回调当帧分不清，延迟判定后分别递增，LvguoApp
+    // 据此转详情+小窗续播或清播放页停播
+    private var pipRestoreNonce by mutableStateOf(0)
+    private var pipClosedNonce by mutableStateOf(0)
 
     private val installFileLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -247,6 +252,8 @@ class MainActivity : ComponentActivity() {
                     moveTaskToBack(true)
                 },
                 resumeNonce = resumeNonce,
+                pipRestoreNonce = pipRestoreNonce,
+                pipClosedNonce = pipClosedNonce,
             )
         }
     }
@@ -283,15 +290,51 @@ class MainActivity : ComponentActivity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         PipController.isInPip.value = isInPictureInPictureMode
         if (!isInPictureInPictureMode) {
-            // 点窗回 App（restore）保持播放；点 X 关闭则 Activity 随即 stop，
-            // 延迟一拍判定，避免误杀
+            // 点窗回 App（restore）与点 X 关闭当帧分不清：
+            // 关闭则 Activity 随即 stop 到 CREATED，restore
+            // 则回 STARTED/RESUMED，延迟一拍判定（286）。
+            // restore 不再落回全屏播放页——发信号让
+            // LvguoApp 转该剧详情+应用内小窗，同一
+            // PlaybackHolder 继续播；关闭才释放并清页，
+            // 免回 App 还挂着已释放播放器的黑播放页。
             window.decorView.postDelayed({
-                if (!isFinishing &&
-                    lifecycle.currentState == androidx.lifecycle.Lifecycle.State.CREATED
+                if (isFinishing) return@postDelayed
+                // 286 验线：300ms 内又进了 PiP（快速点窗/
+                // 自动小窗）则本次退出判定作废，免误发
+                // restore 把正 PiP 的播放页转详情
+                if (isInPictureInPictureMode) return@postDelayed
+                if (lifecycle.currentState ==
+                    androidx.lifecycle.Lifecycle.State.CREATED
                 ) {
                     com.lvguo.video.playback.PlaybackHolder.release(this)
+                    pipClosedNonce++
+                } else if (lifecycle.currentState.isAtLeast(
+                        androidx.lifecycle.Lifecycle.State.STARTED,
+                    )
+                ) {
+                    pipRestoreNonce++
                 }
             }, 300)
+        }
+    }
+
+    /** 286 小窗在播时退后台：后台播放关则暂停（全屏页
+     * 有自己的 ON_STOP 暂停，小窗时播放页已退场、无人
+     * 暂停会后台一直出声）；后台播放开则继续出声。
+     * PiP 中 onStop 不走这里的暂停（isInPictureInPictureMode）。 */
+    override fun onStop() {
+        super.onStop()
+        if (!isInPictureInPictureMode &&
+            appState.miniPlayer != null &&
+            !appState.settings.backgroundPlay
+        ) {
+            com.lvguo.video.playback.PlaybackHolder.peek()?.pause()
+            appState.miniPlayer?.let { mini ->
+                appState.noteNowPlaying(
+                    mini.drama.id, mini.chapterIndex,
+                    playing = false,
+                )
+            }
         }
     }
 
@@ -432,6 +475,8 @@ fun LvguoApp(
     onShareFile: (String) -> Unit = {},
     onBossKey: () -> Unit = {},
     resumeNonce: Int = 0,
+    pipRestoreNonce: Int = 0,
+    pipClosedNonce: Int = 0,
 ) {
     // 初始页签：打开应用时显示收藏页开则进收藏（启动读一次，同 iOS）
     var tab by remember {
@@ -462,6 +507,12 @@ fun LvguoApp(
     // 285 详情/播放器退出转场：记正退出的页 key，弹簧淡出
     // 下沉完才真关页（fade-through，底层随即淡入上浮）
     var exitingKey by remember { mutableStateOf<Any?>(null) }
+    // 286 小窗保播标记：点「迷你窗」/PiP 点窗回 App 转
+    // 详情+小窗时置真，播放页退出动画完跳过
+    // PlaybackHolder.release（旧版无条件释放，小窗登记
+    // 完即被杀、只剩死卡片）；普通返回/新起播为假，
+    // 照常释放/接管。退出被安全网取消时一并清掉。
+    var keepPlaybackOnPlayerExit by remember { mutableStateOf(false) }
     // 285 tab 覆盖层退出保留内容：退回首页时 tab 已变 HOME，
     // 若按 tab 渲染内容当帧变空、只剩背景层淡出（内容硬
     // 消失）。记最后一个非首页 tab，退出动画期间仍渲染它
@@ -475,6 +526,7 @@ fun LvguoApp(
             k != playRequest?.drama?.id?.let { "player:$it" }
         ) {
             exitingKey = null
+            keepPlaybackOnPlayerExit = false
         }
     }
 
@@ -582,11 +634,39 @@ fun LvguoApp(
         labelSmall = androidx.compose.ui.text.TextStyle(fontSize = 11.sp, lineHeight = 13.sp),
     )) {
       CompositionLocalProvider(LocalIsTv provides isTv, LocalIsPad provides isPad) {
+        fun clearSubPages() {
+            showResources = false
+            showFileSources = false
+            showDiagnostics = false
+            libraryShowId = null
+            rebindShowId = null
+            showLibrarySettings = false
+            fileBrowserSourceId = null
+        }
         fun openDrama(d: UiDrama) {
             exitingKey = null
             detailDrama = d
             appState.markFollowSeen(d.id)
             appState.openDrama(d)
+        }
+        // 286 小窗自由切换中枢：登记小窗 + 自动回该剧
+        // 详情 + 退全屏页保播。本地/文件源无模块详情页
+        // （openDetail=false），只登记小窗回原页；其余
+        // 一律落详情，小窗浮在详情上继续播，详情选集/
+        // 点小窗再回全屏。调用方随后触发 onBack 退出
+        // 动画，onExitFinished 见保播标记不释放 holder。
+        fun returnToDetailWithMini(
+            state: com.lvguo.video.data.MiniPlayerState,
+            openDetail: Boolean,
+        ) {
+            keepPlaybackOnPlayerExit = true
+            if (openDetail) {
+                clearSubPages()
+                detailDrama = state.drama
+                appState.returnToDetailWithMiniPlayer(state)
+            } else {
+                appState.showMiniPlayer(state)
+            }
         }
         fun play(d: UiDrama, chapters: List<com.lvguo.video.ui.UiChapter>,
                  index: Int, pos: Long = 0L) {
@@ -594,10 +674,21 @@ fun LvguoApp(
                 com.lvguo.video.data.DiaryStore.add(
                     "详情继续播放拦截：选集为空或集号越界 index=$index 集数=${chapters.size}",
                 )
+                // 286 拦截也落详情（旧版只开数据层、界面
+                // 还停在原页）；小窗不关，播放不丢
+                clearSubPages()
+                detailDrama = d
                 appState.openDrama(d)
                 return
             }
             exitingKey = null
+            keepPlaybackOnPlayerExit = false
+            // 286 全屏接管：同 holder 继续/切集，小窗卡
+            // 撤下防双份状态；拦截分支上面不关小窗
+            appState.dismissMiniPlayer()
+            appState.noteNowPlaying(
+                d.id, index, positionMs = pos,
+            )
             appState.beginPlay(d, index)
             playRequest = PlayRequest(
                 drama = d, chapters = chapters, chapterIndex = index,
@@ -605,6 +696,25 @@ fun LvguoApp(
                 variantsChapterIndex = appState.playVariantsChapter,
                 startPositionMs = pos,
             )
+        }
+        // 286 直达播放入口（feed/媒体库/文件源直接赋值
+        // playRequest）同样接管小窗，防旧剧小窗浮在新
+        // 全屏之上/退页后死卡复活；小窗登记发生在
+        // playRequest 未变的退出动画期，不被误关
+        LaunchedEffect(playRequest) {
+            val current = playRequest
+            // exitingKey 非空 = 正退页转小窗，迟到 effect
+            // 不许把刚登记的小窗/保播标记清掉
+            if (current != null && exitingKey == null) {
+                keepPlaybackOnPlayerExit = false
+                appState.dismissMiniPlayer()
+                appState.noteNowPlaying(
+                    current.drama.id, current.chapterIndex,
+                    positionMs = current.startPositionMs,
+                    chapterTitle = current.chapters
+                        .getOrNull(current.chapterIndex)?.title,
+                )
+            }
         }
         // 282 历史/收藏点「继续播放」直达播放界面：选集
         // 已缓存直接用，未缓存按总集数合成占位选集立即进
@@ -634,20 +744,89 @@ fun LvguoApp(
                 val mini = appState.miniPlayer
                 val last = appState.historyItems.firstOrNull()
                 when {
-                    mini != null -> {
-                        appState.dismissMiniPlayer()
-                        play(
-                            mini.drama,
-                            appState.chaptersFor(mini.drama.id),
-                            mini.chapterIndex, mini.positionMs,
-                        )
-                    }
+                    // 286 选集兜底+实时进度，play 成功才
+                    // 关小窗（旧版空选集拦截后小窗已丢）
+                    mini != null -> play(
+                        mini.drama,
+                        appState.chaptersForPlayback(
+                            mini.drama, mini.chapterIndex,
+                        ),
+                        mini.chapterIndex,
+                        com.lvguo.video.playback.PlaybackHolder
+                            .peek()?.currentPosition
+                            ?.coerceAtLeast(0) ?: mini.positionMs,
+                    )
                     last != null -> play(
                         last.drama,
-                        appState.chaptersFor(last.drama.id),
+                        appState.chaptersForPlayback(
+                            last.drama, last.chapterIndex,
+                        ),
                         last.chapterIndex, last.positionMs,
                     )
                 }
+            }
+        }
+        // 286 PiP 点窗回 App：不落全屏，转该剧详情+
+        // 应用内小窗，同一 holder 不释放继续播。当前集
+        // 读 nowPlaying 同步源（PiP 内上下集已同步），
+        // 进度/播态读 holder 实时值。libmpv 内核 holder
+        // 无媒体项（引擎随页生死）、本地/文件源无详情
+        // 页，这两类保持全屏不转换，免停播/串源。
+        LaunchedEffect(pipRestoreNonce) {
+            if (pipRestoreNonce <= 0) return@LaunchedEffect
+            val req = playRequest ?: return@LaunchedEffect
+            if (exitingKey != null) return@LaunchedEffect
+            if (req.fileRefs.isNotEmpty() ||
+                req.chapterVariants.isNotEmpty()
+            ) {
+                return@LaunchedEffect
+            }
+            val holder = com.lvguo.video.playback
+                .PlaybackHolder.peek() ?: return@LaunchedEffect
+            if (holder.currentMediaItem == null) {
+                return@LaunchedEffect
+            }
+            val chapter = if (
+                appState.nowPlayingDramaId == req.drama.id &&
+                appState.nowPlayingChapterIndex in req.chapters.indices
+            ) {
+                appState.nowPlayingChapterIndex
+            } else {
+                req.chapterIndex
+            }
+            returnToDetailWithMini(
+                com.lvguo.video.data.MiniPlayerState(
+                    drama = req.drama,
+                    chapterIndex = chapter,
+                    chapterTitle = req.chapters
+                        .getOrNull(chapter)?.title ?: "",
+                    positionMs = holder.currentPosition
+                        .coerceAtLeast(0),
+                    durationMs = holder.duration
+                        .takeIf { it > 0 } ?: 0L,
+                    playing = holder.isPlaying,
+                ),
+                openDetail = true,
+            )
+            exitingKey = "player:${req.drama.id}"
+        }
+        // 286 PiP 点 X 关闭：holder 已在 Activity 延迟
+        // 判定里释放，这里清播放页/小窗/同步源，落该剧
+        // 详情（本地/文件源落原页），回 App 不见黑页
+        LaunchedEffect(pipClosedNonce) {
+            if (pipClosedNonce <= 0) return@LaunchedEffect
+            val req = playRequest
+            appState.dismissMiniPlayer()
+            appState.clearNowPlaying()
+            keepPlaybackOnPlayerExit = false
+            exitingKey = null
+            playRequest = null
+            if (req != null && req.fileRefs.isEmpty() &&
+                req.chapterVariants.isEmpty()
+            ) {
+                clearSubPages()
+                detailDrama = req.drama
+                appState.openDrama(req.drama)
             }
         }
         // 启动自动更新（用户定：自动下载）：开关开且有新版
@@ -824,8 +1003,21 @@ fun LvguoApp(
                             exiting = exitingKey ==
                                 "player:${req.drama.id}",
                             onExitFinished = {
-                                com.lvguo.video.playback
-                                    .PlaybackHolder.release(context)
+                                // 286 小窗保播退出不释放同一
+                                // holder（详情上小窗继续播）；
+                                // 普通返回才释放并清同步源，
+                                // 同剧残留小窗一并撤
+                                if (!keepPlaybackOnPlayerExit) {
+                                    com.lvguo.video.playback
+                                        .PlaybackHolder.release(context)
+                                    if (appState.miniPlayer
+                                            ?.drama?.id == req.drama.id
+                                    ) {
+                                        appState.dismissMiniPlayer()
+                                    }
+                                    appState.clearNowPlaying()
+                                }
+                                keepPlaybackOnPlayerExit = false
                                 playRequest = null
                                 exitingKey = null
                             },
@@ -881,8 +1073,26 @@ fun LvguoApp(
                                         "player:${req.drama.id}"
                                 }
                             },
-                            onMiniPlayer = { appState.showMiniPlayer(it) },
+                            // 286 点「迷你窗」自动回该剧详情，
+                            // 小窗浮详情继续播（随后 onBack
+                            // 退页保播不释放）；本地/文件源
+                            // 无详情页，只登记小窗回原页
+                            onMiniPlayer = {
+                                returnToDetailWithMini(
+                                    it,
+                                    openDetail = req.fileRefs.isEmpty() &&
+                                        req.chapterVariants.isEmpty(),
+                                )
+                            },
                             onChapterChange = {
+                                // 286 切集同步：集号先行写入
+                                // 同步源，PiP 回详情/详情高亮
+                                // 不拿初始集猜（进度随后补）
+                                appState.noteNowPlaying(
+                                    req.drama.id, it,
+                                    chapterTitle = req.chapters
+                                        .getOrNull(it)?.title,
+                                )
                                 when {
                                     req.fileRefs.isNotEmpty() ->
                                         appState.resolveFileChapter(req, it)
@@ -919,6 +1129,19 @@ fun LvguoApp(
                                 )
                             },
                             onProgress = { idx, pos, dur ->
+                                // 286 进度同步源（PiP/小窗/详情
+                                // 共用；集号另由 onChapterChange
+                                // 无条件同步，不靠进度回调）
+                                appState.noteNowPlaying(
+                                    req.drama.id, idx,
+                                    positionMs = pos,
+                                    durationMs = dur,
+                                    playing = com.lvguo.video.playback
+                                        .PlaybackHolder.peek()
+                                        ?.isPlaying,
+                                    chapterTitle = req.chapters
+                                        .getOrNull(idx)?.title,
+                                )
                                 when {
                                     req.fileRefs.isNotEmpty() ->
                                         appState.recordFileProgress(
@@ -1136,6 +1359,12 @@ fun LvguoApp(
                     detail != null -> {
                         val last = appState.historyItems
                             .firstOrNull { it.drama.id == detail.id }
+                        // 286 小窗正播本剧时详情同步以小窗
+                        // 实时集号/进度为准（历史 5 秒一记
+                        // 且小窗期不记，必 stale）；高亮、
+                        // 继续播放定位、选同集续播都跟小窗
+                        val miniHere = appState.miniPlayer
+                            ?.takeIf { it.drama.id == detail.id }
                         val chapters = if (appState.detailDrama?.id == detail.id) {
                             appState.detailChapters
                         } else {
@@ -1163,11 +1392,22 @@ fun LvguoApp(
                             chapters = chapters,
                             loading = appState.detailLoading,
                             isFavorite = appState.isFavorite(detail.id),
-                            lastChapterIndex = last?.chapterIndex ?: -1,
-                            lastPositionMs = last?.positionMs ?: 0L,
-                            lastDurationMs = last?.durationMs ?: 0L,
-                            // chapterTitle 形如「第 3 集」，抽集号给续播匹配
-                            lastEpisodeLabel = last?.chapterTitle
+                            lastChapterIndex = miniHere?.chapterIndex
+                                ?: last?.chapterIndex ?: -1,
+                            lastPositionMs = miniHere?.positionMs
+                                ?: last?.positionMs ?: 0L,
+                            lastDurationMs = miniHere?.durationMs
+                                ?: last?.durationMs ?: 0L,
+                            // chapterTitle 形如「第 3 集」，抽集号给续播匹配；
+                            // 小窗集以选集 episodeLabel 优先对号
+                            lastEpisodeLabel = miniHere?.let { mini ->
+                                chapters.getOrNull(mini.chapterIndex)
+                                    ?.episodeLabel
+                                    ?.filter { it.isDigit() }
+                                    ?.ifEmpty { null }
+                                    ?: mini.chapterTitle
+                                        .filter { it.isDigit() }
+                            } ?: last?.chapterTitle
                                 ?.filter { it.isDigit() } ?: "",
                             // 详情失败时错误进页内错误卡（摘要/分类/重试，3.9）
                             errorText = if (!appState.detailLoading &&
@@ -1183,7 +1423,30 @@ fun LvguoApp(
                                         "detail:${detail.id}"
                                 }
                             },
-                            onPlayAt = { index, pos -> play(detail, chapters, index, pos) },
+                            // 286 详情选集切集同步：选小窗正播
+                            // 同一集用 holder 实时位置回全屏
+                            // 不倒带；选别集按详情口径起播，
+                            // play() 撤小窗、全屏同 holder 切集，
+                            // 再点迷你窗回详情集号已同步
+                            onPlayAt = { index, pos ->
+                                // 286 验线：pos=0 含「同集已看完
+                                // 从头播」，此时不许拿 holder
+                                // 片尾位置覆盖，免点继续播放
+                                // 又落回片尾立即结束
+                                val livePos = if (
+                                    miniHere != null && pos > 0 &&
+                                    index == miniHere.chapterIndex
+                                ) {
+                                    com.lvguo.video.playback
+                                        .PlaybackHolder.peek()
+                                        ?.currentPosition
+                                        ?.coerceAtLeast(0)
+                                        ?: miniHere.positionMs
+                                } else {
+                                    pos
+                                }
+                                play(detail, chapters, index, livePos)
+                            },
                             onSwitchSeason = { openDrama(it) },
                             onLookupSeasons = { appState.lookupSeasons(it) },
                             blurCover = appState.blursCover(explore = false),
@@ -1257,7 +1520,10 @@ fun LvguoApp(
                             hasModule = appState.modules.any { it.isCurrent },
                             onOpenResources = { showResources = true },
                             // 推荐流暂停仲裁：首页 tab 且无子页覆盖才播
+                            // 286 小窗在播时 feed 不许抢播双声：
+                            // 回首页浏览小窗继续，关小窗才恢复
                             feedActive = tab == Tab.HOME &&
+                                appState.miniPlayer == null &&
                                 detailDrama == null && playRequest == null &&
                                 !showResources && !showFileSources &&
                                 !showDiagnostics && login == null &&
@@ -1595,18 +1861,41 @@ fun LvguoApp(
                         }
                     }
                 }
-                // 应用内迷你播放器（4.29）：右下角小窗，点按回播放页
+                // 应用内迷你播放器（4.29/286）：右下角小窗
+                // 浮详情/任意页继续播，点按回全屏同 holder
+                // 续播；轮询把实时进度/时长/播态同步回
+                // 小窗与 nowPlaying，详情高亮跟随。holder
+                // 已被释放（关 PiP 等）则自清死卡不残留。
                 val mini = appState.miniPlayer
                 if (mini != null && playRequest == null) {
                     LaunchedEffect(mini.drama.id) {
                         while (true) {
                             delay(1000)
                             val p = com.lvguo.video.playback
-                                .PlaybackHolder.peek() ?: break
-                            appState.updateMiniPlayer(
-                                positionMs =
-                                    p.currentPosition.coerceAtLeast(0),
+                                .PlaybackHolder.peek()
+                            if (p == null) {
+                                appState.dismissMiniPlayer()
+                                appState.clearNowPlaying()
+                                break
+                            }
+                            val current = appState.miniPlayer
+                                ?: break
+                            if (current.drama.id != mini.drama.id) {
+                                break
+                            }
+                            appState.noteNowPlaying(
+                                current.drama.id,
+                                current.chapterIndex,
+                                positionMs = p.currentPosition
+                                    .coerceAtLeast(0),
+                                durationMs = p.duration
+                                    .takeIf { it > 0 }
+                                    ?: current.durationMs,
                                 playing = p.isPlaying,
+                                chapterTitle = appState
+                                    .chaptersFor(current.drama.id)
+                                    .getOrNull(current.chapterIndex)
+                                    ?.title?.ifBlank { null },
                             )
                         }
                     }
@@ -1627,11 +1916,21 @@ fun LvguoApp(
                             .background(scheme.surface.copy(alpha = 0.90f))
                             .glassSurface(RoundedCornerShape(16.dp), specular = true)
                             .clickable {
-                                appState.dismissMiniPlayer()
+                                // 286 点小窗回全屏：选集兜底
+                                // + holder 实时位置，play 成功
+                                // 才撤小窗（旧版空选集被拦截
+                                // 后小窗先关、播放丢失）
                                 play(
                                     mini.drama,
-                                    appState.chaptersFor(mini.drama.id),
-                                    mini.chapterIndex, mini.positionMs,
+                                    appState.chaptersForPlayback(
+                                        mini.drama, mini.chapterIndex,
+                                    ),
+                                    mini.chapterIndex,
+                                    com.lvguo.video.playback
+                                        .PlaybackHolder.peek()
+                                        ?.currentPosition
+                                        ?.coerceAtLeast(0)
+                                        ?: mini.positionMs,
                                 )
                             }
                             .padding(10.dp),
@@ -1673,7 +1972,10 @@ fun LvguoApp(
                             }
                         }) { Text(if (mini.playing) "暂停" else "播放") }
                         TextButton(onClick = {
+                            // 286 关小窗 = 显式停播：撤卡+
+                            // 释放 holder+清同步源，详情保留
                             appState.dismissMiniPlayer()
+                            appState.clearNowPlaying()
                             com.lvguo.video.playback.PlaybackHolder
                                 .release(context)
                         }) { Text("关闭") }
