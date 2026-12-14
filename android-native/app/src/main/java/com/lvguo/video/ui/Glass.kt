@@ -204,6 +204,19 @@ private fun Modifier.specularOverlay(shape: Shape, dark: Boolean): Modifier {
                 topLeft = Offset(0f, size.height - 1.dp.toPx()),
                 size = Size(size.width, 1.dp.toPx()),
             )
+            // 273 Kyant 折射边：内圈 2dp 横向渐变亮环，
+            // 模拟边缘折射高光；静态绘制不逐帧采样，流畅优先
+            val ringPx = 2.dp.toPx()
+            drawRoundRect(
+                brush = topLineBrush,
+                topLeft = Offset(ringPx / 2f, ringPx / 2f),
+                size = Size(size.width - ringPx, size.height - ringPx),
+                cornerRadius = CornerRadius(
+                    size.height / 2f, size.height / 2f,
+                ),
+                style = Stroke(width = ringPx),
+                alpha = 0.35f,
+            )
         }
     }
 }
@@ -467,7 +480,10 @@ fun GlassBottomBar(
             // 260：30->24dp 模糊 + 关噪点 shader，底栏压在
             // 视频上时 GPU 负担明显降，玻璃观感基本不变
             // （借 Kyant0 backdrop/Cloudy 的降采样模糊口径）
-            blurRadius = 18.dp, // 264: 更透+少占 GPU，流畅第一
+            // 273 Kyant 口径：真玻璃只给底栏/搜索等静态面，
+            // blur 压到 8dp（2-8 档）保流畅；视频上走假玻璃
+            // （glassSurface 渐变+折射边，不做 backdrop 采样）
+            blurRadius = 8.dp,
             noiseFactor = 0f,
         )
     }

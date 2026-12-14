@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 272 // 268 播放全链路优化+无用代码清理
+        versionCode = 273 // 268 播放全链路优化+无用代码清理
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"
