@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 264 // 264 液态玻璃通透胶囊重做
+        versionCode = 265 // 265 首页有声无画预载等surface
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

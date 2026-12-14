@@ -1651,10 +1651,10 @@ private fun FeedPage(
             mpvEngine.setMuted(!shouldPlay)
             if (shouldPlay) mpvEngine.play() else mpvEngine.pause()
         }
-        // 首帧看门狗 12 秒（同系统内核）：不出首帧换源/报错
+        // 首帧看门狗 6 秒：日记正常首帧<1s，12s干等太卡
         LaunchedEffect(mpvEngine, shouldPlay) {
             if (!shouldPlay) return@LaunchedEffect
-            delay(12_000)
+            delay(6_000)
             if (!firstFrameSeen && playError.isEmpty()) {
                 advanceOrFail("起播超时")
             }

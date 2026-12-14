@@ -90,7 +90,7 @@ class MpvEngine private constructor(
                     // 无 surface 的预载 restart 不算首帧（261 修
                     // 首页下滑有声无画：预载 vo 初始化失败变纯
                     // 音频，旧版仍报首帧撤海报只剩黑 surface）
-                    if (!firstFrameSeen && currentLoad != null && surfaceAttached) {
+                    if (!firstFrameSeen && currentLoad != null && surfaceAttached && hasVideoFrame()) {
                         firstFrameSeen = true
                         DiaryStore.add(
                             "mpv首帧：主机 ${hostOf(currentLoad?.url)} " +
@@ -315,16 +315,21 @@ class MpvEngine private constructor(
             "mpv路由：加密MP4走libmpv 主机 ${hostOf(url)} " +
                 "循环=$loop 起播=${startMs}ms",
         )
-        if (surfaceAttached || preload) {
-            // 预载不等 surface：暂停静音先拉流进 demuxer 缓存，
-            // 滑到挂 surface 即出画面
+        if (surfaceAttached) {
             executeLoad(request)
         } else {
             pendingLoad = request
             surfaceWait?.let { main.removeCallbacks(it) }
             val wait = Runnable {
                 val pending = pendingLoad
-                if (!released && !parked && pending === request && !surfaceAttached) {
+                // 265 日记#164实锤：预载无surface loadfile必
+                // Missing surface->vo初始化失败降纯音频，滑到
+                // 有声没画面+12s看门狗换源。预载宁可等surface
+                // (pager预组合很快挂上)绝不无surface载入；
+                // 当前页超时才先行载入保起播。
+                if (!released && !parked && pending === request &&
+                    !surfaceAttached && !request.preload
+                ) {
                     DiaryStore.add("mpv等待surface超时，先行载入（画面后补）")
                     pendingLoad = null
                     executeLoad(pending)
@@ -386,6 +391,9 @@ class MpvEngine private constructor(
                 "protocol_whitelist=[http,https,tcp,tls,crypto,data,file]," +
                 "decryption_key=${request.keyHex}",
         )
+        if (surfaceAttached) {
+            runCatching { mpv.setPropertyString("vo", "gpu") }
+        }
         applyAspectMode()
         // 预载限缓存（260 起、262 再收紧）：变当前页 play()
         // 时放宽回当前档。cache-secs 等为 mpv 运行时选项，
@@ -565,14 +573,29 @@ class MpvEngine private constructor(
             )
             runCatching { mpv.setPropertyString("vo", "gpu") }
             applyAspectMode()
-            if (fileLoaded) {
-                val posSec = positionMs() / 1000.0
-                runCatching {
-                    mpv.command(
-                        arrayOf("seek", posSec.toString(), "absolute+exact"),
-                    )
+            // vo重开是异步的，立刻seek逼不出帧(264仍有声无画)；
+            // 延迟video-reload重绑mediacodec surface，再不行
+            // 900ms后整条重载(位置保留)兜底，绝不干等看门狗
+            val req = currentLoad
+            main.postDelayed({
+                if (!released && currentLoad === req && surfaceAttached &&
+                    !hasVideoFrame()
+                ) {
+                    runCatching { mpv.command(arrayOf("video-reload")) }
+                    val posSec = positionMs() / 1000.0
+                    runCatching {
+                        mpv.command(arrayOf("seek", posSec.toString(), "absolute+exact"))
+                    }
                 }
-            }
+            }, 350)
+            main.postDelayed({
+                if (!released && currentLoad === req && surfaceAttached &&
+                    req != null && !req.preload && !hasVideoFrame()
+                ) {
+                    DiaryStore.add("mpv vo恢复失败，整条重载兜底")
+                    executeLoad(req.copy(startMs = positionMs()))
+                }
+            }, 1_200)
         }
         if (!firstFrameSeen && currentLoad != null && hasVideoFrame()) {
             firstFrameSeen = true
