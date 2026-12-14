@@ -36,10 +36,13 @@ object KernelPlayerFactory {
             // 不与当前页抢带宽囤 60 秒（全屏播放页仍 60 秒）
             // 262: feed 再收紧 8/20 秒——影子页暂停也照样
             // 缓冲到上限，旧 30 秒与当前页抢带宽
+            // 266 低速起播阈值再降：起播 1.5s->1s、重缓冲
+            // 3s->2s，10KB/s 级也先出画/先恢复，转圈闪烁
+            // 由 UI 持续门槛压住，不靠攒缓冲硬等
             .setBufferDurationsMs(
                 if (feed) 8_000 else 20_000,
                 if (feed) 20_000 else 60_000,
-                1_500, 3_000,
+                1_000, 2_000,
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()

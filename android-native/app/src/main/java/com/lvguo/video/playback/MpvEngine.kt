@@ -53,6 +53,17 @@ class MpvEngine private constructor(
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var released = false
     @Volatile private var surfaceAttached = false
+    // 266 desired 状态：预载（autoplay=false/muted=true）转当前时
+    // UI 先调 play()/setMuted(false)，此时 load 可能还挂在
+    // pendingLoad 等 surface；旧版 play 只改 mpv pause 属性，
+    // 随后 attach executeLoad 又按旧请求 pause=true/volume=0
+    // 覆盖，停在 0 秒不播。desired 是唯一真相，executeLoad
+    // 以它为准，play/pause/setMuted 同步改写 pendingLoad。
+    @Volatile private var desiredAutoplay: Boolean? = null
+    @Volatile private var desiredMuted: Boolean? = null
+    // 266 detach 身份校验：只摘自己挂上的那张 surface，
+    // PiP/换引擎晚到的 detach 不许摘掉新 surface
+    @Volatile private var attachedSurface: Surface? = null
     @Volatile private var pendingLoad: LoadRequest? = null
     @Volatile private var currentLoad: LoadRequest? = null
     @Volatile private var firstFrameSeen = false
@@ -90,21 +101,7 @@ class MpvEngine private constructor(
                     // 无 surface 的预载 restart 不算首帧（261 修
                     // 首页下滑有声无画：预载 vo 初始化失败变纯
                     // 音频，旧版仍报首帧撤海报只剩黑 surface）
-                    if (!firstFrameSeen && currentLoad != null && surfaceAttached && hasVideoFrame()) {
-                        firstFrameSeen = true
-                        DiaryStore.add(
-                            "mpv首帧：主机 ${hostOf(currentLoad?.url)} " +
-                                "载入后 ${SystemClock.elapsedRealtime() - loadStartedAt}ms " +
-                                "预载=${currentLoad?.preload} " +
-                                "hwdec请求=${HWDEC_CHAIN[hwdecIndex]} " +
-                                "hwdec实际=${propString("hwdec-current")} " +
-                                "vo=${propString("current-vo")} " +
-                                "丢帧=${propString("frame-drop-count")}",
-                        )
-                        post { listener.onFirstFrame() }
-                        scheduleSilentHwdecCheck()
-                        startStatsDiary()
-                    }
+                    checkFirstFrame("restart")
                     post { listener.onBufferingChanged(false) }
                 }
                 MPVLib.MpvEvent.MPV_EVENT_VIDEO_RECONFIG -> {
@@ -113,12 +110,7 @@ class MpvEngine private constructor(
                     // 之后不再补发——画面已出声也出了，海报+转圈
                     // 却一直盖着。reconfig 时 vo 在+有视频尺寸
                     // 即认首帧。
-                    if (!firstFrameSeen && surfaceAttached &&
-                        currentLoad != null && hasVideoFrame()
-                    ) {
-                        firstFrameSeen = true
-                        post { listener.onFirstFrame() }
-                    }
+                    checkFirstFrame("reconfig")
                 }
                 MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
                     if (suppressEndFileCount > 0) {
@@ -240,7 +232,10 @@ class MpvEngine private constructor(
         setOption("demuxer-readahead-secs", "10")
         // 起播不等缓存攒够：首帧尽快，卡顿时只等 1 秒
         setOption("cache-pause-initial", "no")
-        setOption("cache-pause-wait", "2")
+        // 266 低速（10KB/s 级）：cache-pause 后只等 1 秒缓存
+        // 就恢复出画，不攒满 2 秒反复转圈；UI 侧转圈另有
+        // 持续门槛防闪烁（PlayerScreen bufferingShown）
+        setOption("cache-pause-wait", "1")
         setOption("stream-buffer-size", "4MiB")
         setOption("network-timeout", "20")
         setOption("hr-seek", "no")
@@ -307,6 +302,8 @@ class MpvEngine private constructor(
         if (released) return
         hwdecIndex = 0
         silentFallbackTried = false
+        desiredAutoplay = autoplay
+        desiredMuted = muted
         val request = LoadRequest(
             url, headers, keyHex, startMs, loop, autoplay,
             muted, speed, proxyUrl, preload,
@@ -327,8 +324,12 @@ class MpvEngine private constructor(
                 // 有声没画面+12s看门狗换源。预载宁可等surface
                 // (pager预组合很快挂上)绝不无surface载入；
                 // 当前页超时才先行载入保起播。
-                if (!released && !parked && pending === request &&
-                    !surfaceAttached && !request.preload
+                // pending 可能已被 play() 改写（autoplay=true/
+                // preload=false，对象身份变了），按 url 对号+
+                // 以 pending 现值判预载，不认旧 request
+                if (!released && !parked && pending != null &&
+                    pending.url == request.url &&
+                    !surfaceAttached && !pending.preload
                 ) {
                     DiaryStore.add("mpv等待surface超时，先行载入（画面后补）")
                     pendingLoad = null
@@ -340,8 +341,15 @@ class MpvEngine private constructor(
         }
     }
 
-    private fun executeLoad(request: LoadRequest) {
+    private fun executeLoad(rawRequest: LoadRequest) {
         if (released) return
+        // 266 以 desired 为准：预载挂起期间 play()/setMuted()
+        // 已改意向，旧请求的 autoplay/muted/preload 作废
+        val request = rawRequest.copy(
+            autoplay = desiredAutoplay ?: rawRequest.autoplay,
+            muted = desiredMuted ?: rawRequest.muted,
+            preload = rawRequest.preload && desiredAutoplay != true,
+        )
         if (currentLoad != null) suppressEndFileCount++
         currentLoad = request
         firstFrameSeen = false
@@ -391,7 +399,11 @@ class MpvEngine private constructor(
                 "protocol_whitelist=[http,https,tcp,tls,crypto,data,file]," +
                 "decryption_key=${request.keyHex}",
         )
-        if (surfaceAttached) {
+        // 266 vo=gpu 只在缺失时设：已开着再设会重建 vo，
+        // 首帧/画面闪断（attach 后同口径）
+        if (surfaceAttached &&
+            propString("current-vo") in setOf("", "?", "null")
+        ) {
             runCatching { mpv.setPropertyString("vo", "gpu") }
         }
         applyAspectMode()
@@ -442,7 +454,11 @@ class MpvEngine private constructor(
                 !surfaceAttached || silentFallbackTried
             ) return@postDelayed
             val actual = propString("hwdec-current")
-            if (actual in setOf("", "?", "null", "no") &&
+            // 266 hwdec-current="?"（属性读不到）/空/null 是
+            // 未知不是软解，不盲目切 mediacodec-copy 整条
+            // 重载（重载本身就闪断+可能更卡）；只有明确
+            // "no"（真软解）才进一档
+            if (actual == "no" &&
                 hwdecIndex < HWDEC_CHAIN.lastIndex
             ) {
                 silentFallbackTried = true
@@ -531,11 +547,9 @@ class MpvEngine private constructor(
         post { listener.onError(detail) }
     }
 
-    /** 画面真在出：vo 已开且视频尺寸已知（纯音频 vo 为空）。 */
-    fun hasVideoFrame(): Boolean {
+    /** 视频尺寸已知（video-params>0）。 */
+    fun videoParamsReady(): Boolean {
         if (released) return false
-        val vo = propString("current-vo")
-        if (vo in setOf("", "?", "null")) return false
         val w = runCatching { mpv.getPropertyInt("video-params/w") }
             .getOrNull() ?: 0
         val h = runCatching { mpv.getPropertyInt("video-params/h") }
@@ -543,8 +557,47 @@ class MpvEngine private constructor(
         return w > 0 && h > 0
     }
 
+    /** 画面真在出：vo 已开且视频尺寸已知（纯音频 vo 为空）。 */
+    fun hasVideoFrame(): Boolean {
+        if (released) return false
+        val vo = propString("current-vo")
+        if (vo in setOf("", "?", "null")) return false
+        return videoParamsReady()
+    }
+
+    /**
+     * 266 首帧判定放宽：vo+尺寸（hasVideoFrame）或
+     * isPlaying+video-params>0 任一成立即认首帧。旧口径
+     * current-vo 属性偶发读不到（"?"）时画面已出、海报/
+     * 转圈却一直盖着。纯音频 video-params 为 0 不误认；
+     * 预载暂停 isPlaying=false 且无 surface 亦不误认。
+     */
+    fun checkFirstFrame(source: String = ""): Boolean {
+        if (released || firstFrameSeen || !surfaceAttached ||
+            currentLoad == null
+        ) return firstFrameSeen
+        if (!hasVideoFrame() && !(isPlaying && videoParamsReady())) {
+            return false
+        }
+        firstFrameSeen = true
+        DiaryStore.add(
+            "mpv首帧：主机 ${hostOf(currentLoad?.url)} " +
+                "载入后 ${SystemClock.elapsedRealtime() - loadStartedAt}ms " +
+                "来源=$source 预载=${currentLoad?.preload} " +
+                "hwdec请求=${HWDEC_CHAIN[hwdecIndex]} " +
+                "hwdec实际=${propString("hwdec-current")} " +
+                "vo=${propString("current-vo")} " +
+                "丢帧=${propString("frame-drop-count")}",
+        )
+        post { listener.onFirstFrame() }
+        scheduleSilentHwdecCheck()
+        startStatsDiary()
+        return true
+    }
+
     fun attachSurface(surface: Surface) {
         if (released) return
+        attachedSurface = surface
         runCatching { mpv.attachSurface(surface) }
         surfaceAttached = true
         // mpv-android BaseMPVView 口径：attach 后 force-window
@@ -597,9 +650,18 @@ class MpvEngine private constructor(
                 }
             }, 1_200)
         }
-        if (!firstFrameSeen && currentLoad != null && hasVideoFrame()) {
-            firstFrameSeen = true
-            post { listener.onFirstFrame() }
+        checkFirstFrame("attach")
+        // 266 attach 后 300/800ms 复检：vo 重开/首帧信号
+        // 都是异步的，attach 瞬间查不到不等于没画面，
+        // 别等 UI 轮询/看门狗才撤海报
+        for (delayMs in longArrayOf(300L, 800L)) {
+            main.postDelayed({
+                if (!released && surfaceAttached &&
+                    attachedSurface === surface
+                ) {
+                    checkFirstFrame("attach+${delayMs}ms")
+                }
+            }, delayMs)
         }
     }
 
@@ -613,8 +675,12 @@ class MpvEngine private constructor(
         }
     }
 
-    fun detachSurface() {
+    fun detachSurface(surface: Surface? = null) {
         if (released) return
+        // 266 身份校验：传了 surface 就只摘这一张，晚到的
+        // 旧 detach 不许把新 surface 的 vo 关掉
+        if (surface != null && attachedSurface !== surface) return
+        attachedSurface = null
         surfaceAttached = false
         // mpv-android 口径：先 vo=null 等 VO 反初始化完成
         // 再 detach，否则下次 attach vo 仍绑死旧 surface
@@ -624,13 +690,24 @@ class MpvEngine private constructor(
 
     fun play() {
         if (released) return
+        desiredAutoplay = true
+        // 266 同步改写挂起的预载请求：变当前后 attach 才
+        // executeLoad 时按新意向播+出声，不被旧
+        // autoplay=false/muted=true 暂停在 0 秒
+        pendingLoad = pendingLoad?.copy(
+            autoplay = true, preload = false,
+            muted = desiredMuted ?: pendingLoad?.muted ?: false,
+        )
         // 预载页变当前页：缓存上限放宽回正常档（见 executeLoad）
         if (currentLoad?.preload == true) {
             setOption("cache-secs", "30")
             setOption("demuxer-max-bytes", "32MiB")
             setOption("demuxer-max-back-bytes", "8MiB")
             setOption("demuxer-readahead-secs", "10")
-            currentLoad = currentLoad?.copy(preload = false)
+            currentLoad = currentLoad?.copy(
+                preload = false, autoplay = true,
+                muted = desiredMuted ?: currentLoad?.muted ?: false,
+            )
             DiaryStore.add(
                 "mpv预载转当前：主机 ${hostOf(currentLoad?.url)} " +
                     "预载后 ${SystemClock.elapsedRealtime() - loadStartedAt}ms",
@@ -640,7 +717,10 @@ class MpvEngine private constructor(
     }
 
     fun pause() {
-        if (!released) runCatching { mpv.setPropertyBoolean("pause", true) }
+        if (released) return
+        desiredAutoplay = false
+        pendingLoad = pendingLoad?.copy(autoplay = false)
+        runCatching { mpv.setPropertyBoolean("pause", true) }
     }
 
     val isPlaying: Boolean
@@ -699,10 +779,11 @@ class MpvEngine private constructor(
     }
 
     fun setMuted(muted: Boolean) {
-        if (!released) {
-            runCatching {
-                mpv.setPropertyDouble("volume", if (muted) 0.0 else 100.0)
-            }
+        if (released) return
+        desiredMuted = muted
+        pendingLoad = pendingLoad?.copy(muted = muted)
+        runCatching {
+            mpv.setPropertyDouble("volume", if (muted) 0.0 else 100.0)
         }
     }
 
@@ -770,6 +851,22 @@ class MpvEngine private constructor(
         if (currentLoad != null) suppressEndFileCount++
         currentLoad = null
         surfaceAttached = false
+        attachedSurface = null
+        // 266 池复用状态清零：desired/首帧/硬解档/错误
+        // 线索一律不带到下一条（suppressEndFileCount 除外，
+        // 它是防迟到 END_FILE 误杀新源的保护计数）
+        desiredAutoplay = null
+        desiredMuted = null
+        firstFrameSeen = false
+        fileLoaded = false
+        decoderHintSeen = false
+        silentFallbackTried = false
+        hwdecIndex = 0
+        lastErrorLog = ""
+        logDiaryCount = 0
+        statsCount = 0
+        loadStartedAt = 0L
+        aspectMode = "fit"
         listener = object : Listener {}
         runCatching { mpv.command(arrayOf("stop")) }
         runCatching { mpv.setPropertyString("vo", "null") }
@@ -817,8 +914,22 @@ class MpvEngine private constructor(
                 parkedEngines.removeLastOrNull()?.let { engine ->
                     engine.parked = false
                     engine.listener = listener
+                    // 266 池复用状态清零（release 已清一遍，
+                    // 取出时再清防停放期间迟到事件写脏）
                     engine.hwdecIndex = 0
                     engine.firstFrameSeen = false
+                    engine.fileLoaded = false
+                    engine.decoderHintSeen = false
+                    engine.silentFallbackTried = false
+                    engine.desiredAutoplay = null
+                    engine.desiredMuted = null
+                    engine.attachedSurface = null
+                    engine.surfaceAttached = false
+                    engine.lastErrorLog = ""
+                    engine.logDiaryCount = 0
+                    engine.statsCount = 0
+                    engine.loadStartedAt = 0L
+                    engine.aspectMode = "fit"
                     engine.currentLoad = null
                     engine.pendingLoad = null
                     return engine

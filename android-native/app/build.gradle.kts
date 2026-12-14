@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 265 // 265 首页有声无画预载等surface
+        versionCode = 266 // 266 预载转当前desired状态 feed当前优先 首帧放宽
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

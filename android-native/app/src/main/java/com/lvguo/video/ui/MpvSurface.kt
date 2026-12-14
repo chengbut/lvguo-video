@@ -46,7 +46,9 @@ fun MpvSurface(
                     }
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
                         if (state.surface === holder.surface) {
-                            state.engine?.detachSurface()
+                            // 266 带身份 detach：引擎侧再校验
+                            // 一遍，晚到回调摘不掉新 surface
+                            state.engine?.detachSurface(holder.surface)
                             state.surface = null
                         }
                     }
@@ -57,7 +59,11 @@ fun MpvSurface(
             if (state.engine !== engine) {
                 val old = state.engine
                 state.engine = engine
-                old?.detachSurface()
+                // 266 只摘本视图挂给旧引擎的那张 surface；
+                // aspect 记忆清零，新引擎必须重新收到比例
+                // （池复用引擎 aspect 已清零，不重发会拉伸）
+                state.surface?.let { old?.detachSurface(it) }
+                state.aspectMode = 
                 val surface = state.surface ?: view.holder.surface?.takeIf { it.isValid }
                 if (surface != null) {
                     state.surface = surface

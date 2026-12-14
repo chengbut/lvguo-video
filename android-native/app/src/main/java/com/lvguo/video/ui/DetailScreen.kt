@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,6 +42,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.heightIn
@@ -198,11 +201,11 @@ fun DetailScreen(
     fun playAt(index: Int) {
         if (playPushed) return
         if (index !in chapters.indices) {
-            localNotice = "选集还没加载好，稍等再点"
+            localNotice = "选集加载中，稍后再点"
             return
         }
         if (!sourceInstalled) {
-            localNotice = "源模块未安装或已停用，无法播放"
+            localNotice = "源不可用，无法播放"
             return
         }
         // 续播点（iOS play）：只有正是历史里那一集（按集号比对）且
@@ -240,13 +243,12 @@ fun DetailScreen(
     }
     val primary = MaterialTheme.colorScheme.onSurface // 263 强调文字中性色，不用丑红橙
     val notice = localNotice ?: noticeText ?: when {
-        detailMismatch -> "这部剧的详情对不上，已取消续播"
-        !sourceInstalled -> "源模块未安装或已停用" +
-            if (sourceName.isNotBlank()) {
-                "：「$sourceName」不在了，装回来才能接着看。"
-            } else {
-                "，装回来才能接着看。"
-            }
+        detailMismatch -> "详情对不上，已取消续播"
+        !sourceInstalled -> if (sourceName.isNotBlank()) {
+            "源「$sourceName」不可用，装回后可继续看"
+        } else {
+            "源不可用，装回后可继续看"
+        }
         else -> null
     }
 
@@ -273,7 +275,17 @@ fun DetailScreen(
         }
         // 响应式（256）：宽屏/横屏/平板内容限宽居中，不按
         // 固定数值拉满；窄屏占满。边距随宽度分档。
-        val posterW = (maxWidth * 0.27f).coerceIn(92.dp, 132.dp)
+        // 266 设备自适应边距：窄屏 12 / 常规 16 / 宽屏 24，
+        // 不再所有设备写死 16 挤成一团或空得过分
+        val pagePad = when {
+            maxWidth >= 600.dp -> 24.dp
+            maxWidth >= 360.dp -> 16.dp
+            else -> 12.dp
+        }
+        val navBottom = with(LocalDensity.current) {
+            WindowInsets.navigationBars.getBottom(this).toDp()
+        }
+        val posterW = (maxWidth * 0.24f).coerceIn(84.dp, 120.dp)
         val contentMax = when {
             maxWidth >= 840.dp -> 760.dp
             maxWidth >= 600.dp -> 640.dp
@@ -287,7 +299,7 @@ fun DetailScreen(
                 if (isTv) {
                     // 电视详情（11.5）：大图背景头图 + 大号遥控钮，
                     // 选季/错误卡/选集与手机共用下方逻辑（格子放大）
-                    Box(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Box(Modifier.padding(horizontal = pagePad, vertical = 8.dp)) {
                         TvDetailHeader(
                             drama = drama,
                             isFavorite = isFavorite,
@@ -300,7 +312,7 @@ fun DetailScreen(
                 } else {
                 // 导航行：玻璃圆钮返回/分享（iOS inline 标题栏）
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = pagePad, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(
@@ -317,9 +329,11 @@ fun DetailScreen(
                         LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp,
                             tint = MaterialTheme.colorScheme.onSurface)
                     }
+                    // 266 导航行不再重复剧名（头部卡已有），
+                    // 只留「详情」二字，空间还给内容
                     Text(
-                        drama.title.ifBlank { "短剧" },
-                        fontSize = 19.sp, fontWeight = FontWeight.Bold,
+                        "详情",
+                        fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                         modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
@@ -341,9 +355,9 @@ fun DetailScreen(
                 }
                 // 头部卡
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                    Modifier.fillMaxWidth().padding(horizontal = pagePad)
                         .glassSurface(RoundedCornerShape(24.dp), elevation = 4.dp)
-                        .padding(16.dp),
+                        .padding(14.dp),
                 ) {
                     CoverImage(
                         drama.coverUrl, drama.title,
@@ -352,12 +366,13 @@ fun DetailScreen(
                         blur = blurCover,
                         maxPixelSize = 384,
                     )
-                    Spacer(Modifier.width(14.dp))
+                    Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.Top) {
                             Text(
                                 drama.title.ifBlank { "短剧" },
-                                fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
                             Spacer(Modifier.width(8.dp))
@@ -386,19 +401,18 @@ fun DetailScreen(
                         }
                         Spacer(Modifier.height(6.dp))
                         val meta = listOf(
-                            drama.score.takeIf { it.isNotBlank() }?.let { "评分 $it" } ?: "",
+                            drama.score.takeIf { it.isNotBlank() }?.let { "$it 分" } ?: "",
                             drama.year,
-                            if (drama.totalEpisodes > 0) "共 ${drama.totalEpisodes} 集" else "",
-                            drama.source,
+                            if (drama.totalEpisodes > 0) "${drama.totalEpisodes} 集" else "",
                         ).filter { it.isNotBlank() }.joinToString(" · ")
                         if (meta.isNotBlank()) Text(
-                            meta, fontSize = 14.sp,
+                            meta, fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(Modifier.height(8.dp))
                         Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
                             GlassChip(
-                                if (isFollowing) "已追剧 · 有更新会提醒" else "追剧",
+                                if (isFollowing) "已追剧" else "追剧",
                                 selected = isFollowing,
                             ) { onToggleFollow() }
                         }
@@ -408,7 +422,7 @@ fun DetailScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                drama.tags.forEach { tag ->
+                                drama.tags.take(4).forEach { tag ->
                                     Text(
                                         tag, fontSize = 11.sp,
                                         modifier = Modifier
@@ -425,9 +439,9 @@ fun DetailScreen(
                         if (drama.desc.isNotBlank()) {
                             Spacer(Modifier.height(8.dp))
                             Text(
-                                drama.desc, fontSize = 14.sp, lineHeight = 20.sp,
+                                drama.desc, fontSize = 13.sp, lineHeight = 19.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = if (expanded) Int.MAX_VALUE else 4,
+                                maxLines = if (expanded) Int.MAX_VALUE else 3,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
@@ -444,11 +458,11 @@ fun DetailScreen(
                     }
                 }
                 }
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(12.dp))
                 // 跨条目选季行（iOS seasonPicker）：当前季按条目 id 对号高亮，
                 // 点任意一季在本页内换季重拉，不退回列表
                 if (crossSeasons.size >= 2) {
-                    Column(Modifier.padding(horizontal = 16.dp)) {
+                    Column(Modifier.padding(horizontal = pagePad)) {
                         Text("选季", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(8.dp))
                         LazyRow(
@@ -472,11 +486,11 @@ fun DetailScreen(
                             }
                         }
                     }
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(12.dp))
                 }
                 // 章节 season 分组（单条目内多季，3.4 既有）
                 if (chapterSeasons.size > 1) {
-                    Column(Modifier.padding(horizontal = 16.dp)) {
+                    Column(Modifier.padding(horizontal = pagePad)) {
                         Text("选季", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(8.dp))
                         FlowRow(
@@ -490,7 +504,7 @@ fun DetailScreen(
                             }
                         }
                     }
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(12.dp))
                 }
                 // 错误卡（3.9）：摘要折叠 + 分类提示 + 展开全文 + 重试，
                 // 原文一字不删（iOS errorNotice）
@@ -499,7 +513,7 @@ fun DetailScreen(
                     val collapsible = summary != errorText
                     val hint = DetailText.classifyHint(errorText)
                     Column(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                        Modifier.fillMaxWidth().padding(horizontal = pagePad)
                             .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
                             .background(
                                 Color.Red.copy(alpha = 0.08f),
@@ -546,30 +560,30 @@ fun DetailScreen(
                             )
                         }
                     }
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(12.dp))
                 }
                 if (!notice.isNullOrBlank()) {
                     Text(
                         notice, fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = pagePad)
                             .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
                             .background(primary.copy(alpha = 0.08f), RoundedCornerShape(16.dp))
                             .padding(12.dp),
                     )
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(12.dp))
                 }
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = pagePad),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         if (downloadMode) {
-                            "点选要下载的集数（${chapters.size}）"
+                            "下载选集（${chapters.size}）"
                         } else {
                             "选集（${chapters.size}）"
                         },
-                        fontSize = 19.sp, fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp, fontWeight = FontWeight.Bold,
                     )
                     Spacer(Modifier.weight(1f))
                     Text(
@@ -584,7 +598,7 @@ fun DetailScreen(
                 }
                 if (ranges.size > 1) {
                     FlowRow(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        Modifier.fillMaxWidth().padding(horizontal = pagePad),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -610,11 +624,11 @@ fun DetailScreen(
                                         contentDescription = "选集 $first 到 $last"
                                     }
                                     .clickable { rangeIndex = i }
-                                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    "$first-$last", fontSize = 15.sp,
+                                    "$first-$last", fontSize = 14.sp,
                                     fontWeight = if (i == safeRange) {
                                         FontWeight.SemiBold
                                     } else FontWeight.Normal,
@@ -623,7 +637,7 @@ fun DetailScreen(
                             }
                         }
                     }
-                    Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.height(10.dp))
                 } else {
                     Spacer(Modifier.height(10.dp))
                 }
@@ -632,13 +646,13 @@ fun DetailScreen(
                 item {
                     Column(
                         Modifier.fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 32.dp),
+                            .padding(horizontal = pagePad, vertical = 32.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         CircularProgressIndicator()
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            "正在加载详情…", fontSize = 13.sp,
+                            "加载中…", fontSize = 13.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -646,10 +660,10 @@ fun DetailScreen(
             } else if (chapters.isEmpty()) {
                 item {
                     Text(
-                        "模块没有返回集数",
+                        "暂无集数",
                         fontSize = 15.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp),
+                        modifier = Modifier.padding(horizontal = pagePad),
                     )
                 }
             } else {
@@ -660,10 +674,10 @@ fun DetailScreen(
                     Row(
                         Modifier.fillMaxWidth()
                             .padding(
-                                start = 16.dp, end = 16.dp,
-                                top = if (rowIndex == 0) 0.dp else 10.dp,
+                                start = pagePad, end = pagePad,
+                                top = if (rowIndex == 0) 0.dp else 8.dp,
                             ),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         row.forEach { (index, chapter) ->
                             val isLast = index == lastChapterIndex
@@ -672,7 +686,7 @@ fun DetailScreen(
                                 Modifier.weight(1f)
                                     // 触控高 44（iOS 格高约 38，安卓
                                     // 按 44 下限，格宽/间距不变）
-                                    .height(if (isTv) 60.dp else 52.dp)
+                                    .height(if (isTv) 60.dp else 48.dp)
                                     .tvFocusHighlight(RoundedCornerShape(16.dp))
                                     .then(
                                         if (isLast) {
@@ -744,16 +758,10 @@ fun DetailScreen(
                 }
             }
             item {
-                if (chapters.isNotEmpty() && !downloadMode) {
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        "长按集数可单集下载",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp),
-                    )
-                }
-                Spacer(Modifier.height(112.dp)) // 263 底部双胶囊悬浮，末行不被压住
+                // 266 底部避让按设备算：双胶囊高约 52 + 上下
+                // 间距 16 + 导航栏 inset，末行选集不被遮挡，
+                // 也不再写死 112 在手势条设备上空一大截
+                Spacer(Modifier.height(76.dp + navBottom))
             }
         }
       }
@@ -761,7 +769,9 @@ fun DetailScreen(
         // 详情未到/失败时主钮不消失（3.8）：加载中显进度、失败显页内重试，
         // 源未装显原因——点按即推播放页取址的路径在有集数时不变
         Row(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                // 266 宽屏与内容同宽居中，不拉满整屏
+                Modifier.align(Alignment.BottomCenter)
+                    .widthIn(max = 760.dp).fillMaxWidth()
                     .navigationBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -774,7 +784,7 @@ fun DetailScreen(
                             onClick = {
                                 downloadMode = !downloadMode
                                 localNotice = if (downloadMode) {
-                                    "下载模式：点一集就下载这一集"
+                                    "点选集数下载"
                                 } else {
                                     null
                                 }
@@ -782,7 +792,7 @@ fun DetailScreen(
                             // 长按下载全集（既有能力保留，iOS 无此入口不占点按）
                             onLongClick = { onDownloadAll() },
                         )
-                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
@@ -810,7 +820,7 @@ fun DetailScreen(
                                 !loading -> onRetryDetail()
                             }
                         }
-                        .padding(vertical = 14.dp),
+                        .padding(vertical = 12.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -825,11 +835,11 @@ fun DetailScreen(
                     Spacer(Modifier.width(6.dp))
                     Text(
                         if (!sourceInstalled) {
-                            "源模块未安装或已停用"
+                            "源不可用"
                         } else if (loading && chapters.isEmpty()) {
-                            "正在加载详情…"
+                            "加载中…"
                         } else if (chapters.isEmpty()) {
-                            "详情加载失败，点按重试"
+                            "加载失败，点重试"
                         } else if (resumeIndex in chapters.indices) {
                             DetailText.mainPlayTitle(
                                 episodeLabel = chapters[resumeIndex].episodeLabel

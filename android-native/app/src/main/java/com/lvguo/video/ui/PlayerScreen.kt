@@ -251,6 +251,17 @@ fun PlayerScreen(
     }
     var playing by remember { mutableStateOf(false) }
     var buffering by remember { mutableStateOf(true) }
+    // 266 转圈持续门槛：buffering 持续 800ms 才显示，
+    // 低速（10KB/s 级）cache-pause 反复进出不闪圈
+    var bufferingShown by remember { mutableStateOf(false) }
+    LaunchedEffect(buffering) {
+        if (buffering) {
+            delay(800L)
+            bufferingShown = true
+        } else {
+            bufferingShown = false
+        }
+    }
     var positionMs by remember { mutableLongStateOf(request.startPositionMs) }
     var durationMs by remember { mutableLongStateOf(0L) }
     var speed by remember { mutableFloatStateOf(defaultSpeed) }
@@ -636,6 +647,8 @@ fun PlayerScreen(
             override fun onRenderedFirstFrame() {
                 if (mpvEngine != null) return
                 firstFrameSeen = true
+                buffering = false
+                if (recoveryText == "正在准备播放") recoveryText = 
                 if (prefetchedChapter != chapterIndex &&
                     request.chapterVariants.isEmpty()
                 ) {
@@ -1266,6 +1279,10 @@ fun PlayerScreen(
             }
             if (tryIndex == 0) delay(1500L)
         }
+        // 266 取址成功即撤「正在准备播放」：旧版只在首帧+
+        // 位置越过起点 1s 时清，首帧信号一丢/低速位置慢，
+        // 画面已出文字还挂着转圈（截图症状）
+        if (ok && recoveryText == "正在准备播放") recoveryText = ""
         if (!ok && variant == null) {
             terminalFailure("open_exception", "取播放地址失败")
         }
@@ -1276,6 +1293,7 @@ fun PlayerScreen(
     mpvEventTrigger.onFirstFrame = {
         firstFrameSeen = true
         buffering = false
+        if (recoveryText == "正在准备播放") recoveryText = 
         if (prefetchedChapter != chapterIndex &&
             request.chapterVariants.isEmpty()
         ) {
@@ -1312,6 +1330,7 @@ fun PlayerScreen(
             }
         }
         errorText = ""
+        if (recoveryText == "正在准备播放") recoveryText = ""
         firstFrameSeen = false
         loadStartedAt = System.currentTimeMillis()
         val start = maxOf(pendingStartMs, skipIntroSec * 1000L)
@@ -1432,6 +1451,31 @@ fun PlayerScreen(
                 }
                 // mpv 播放态轮询兜底（pause 属性回调为主）
                 if (engine != null) playing = engine.isPlaying
+                // 266 首帧/准备提示多信号判定，不只靠单一
+                // 首帧回调：isPlaying+video-params>0（mpv）/
+                // isPlaying+视频尺寸（Exo）/位置越过起点推进，
+                // 任一成立即认画面已出，撤准备文字+转圈
+                if (!firstFrameSeen && failureText.isBlank()) {
+                    val pictureOut = if (engine != null) {
+                        engine.isPlaying && engine.videoParamsReady()
+                    } else {
+                        player.isPlaying && player.videoSize.width > 0
+                    }
+                    val advanced = positionMs > loadStartPosMs + 250L &&
+                        (engine?.isPlaying == true || player.isPlaying)
+                    if (pictureOut || advanced) {
+                        firstFrameSeen = true
+                        buffering = false
+                        if (recoveryText == "正在准备播放") {
+                            recoveryText = ""
+                        }
+                    }
+                }
+                if (firstFrameSeen &&
+                    recoveryText == "正在准备播放"
+                ) {
+                    recoveryText = ""
+                }
             }
             val now = System.currentTimeMillis()
             if (watchdogForLoad != loadStartedAt) {
@@ -2192,7 +2236,9 @@ fun PlayerScreen(
                     }
                 }
             }
-            if (buffering && failureText.isBlank() && !recovering) {
+            if (bufferingShown && failureText.isBlank() && !recovering &&
+                !(firstFrameSeen && playing)
+            ) {
                 CircularProgressIndicator(color = Color.White)
             }
             if (gestureText.isNotEmpty()) {
@@ -2329,7 +2375,10 @@ fun PlayerScreen(
                         }) { Text("返回") }
                     }
                 }
-            } else if (recovering || recoveryText.isNotBlank()) {
+            } else if ((recovering || recoveryText.isNotBlank()) &&
+                // 266 画面已出/正在播就不许准备提示盖画面
+                !(firstFrameSeen && playing)
+            ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(20.dp),

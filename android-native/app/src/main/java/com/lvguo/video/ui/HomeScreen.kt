@@ -1355,10 +1355,19 @@ private fun FeedPage(
     var retryTick by remember(drama.id) { mutableIntStateOf(0) }
     // 当前尝试的变体下标（失败自动 +1 换源）；变体列表换新
     // （重取址）时归零。探针明确不可达的变体跳过不试
-    var variantIndex by remember(drama.id) { mutableIntStateOf(0) }
-    LaunchedEffect(variants) { variantIndex = 0 }
+    // 266 初值认 isDefault（数据层已排首，这里再兜底：
+    // 缓存里旧顺序列表也不播错线路）
+    var variantIndex by remember(drama.id) {
+        mutableIntStateOf(
+            variants.indexOfFirst { it.isDefault }.coerceAtLeast(0),
+        )
+    }
     val playableVariants = remember(variants) {
         variants.filter { it.probeReachable != false }.ifEmpty { variants }
+    }
+    LaunchedEffect(variants) {
+        variantIndex = playableVariants.indexOfFirst { it.isDefault }
+            .coerceAtLeast(0)
     }
     val variant = playableVariants.getOrNull(variantIndex)
     var firstFrameSeen by remember(drama.id, variant?.url) {
@@ -1667,8 +1676,14 @@ private fun FeedPage(
                 // 丢失（声音已出、转圈不撤）。每 250ms 查
                 // vo+视频尺寸，真有画面才撤海报；纯音频
                 // vo 为空不误撤（261 有声无画口径保留）。
-                if (!firstFrameSeen && mpvEngine.hasVideoFrame() &&
-                    positionMs.longValue > 0
+                // 266 放宽：isPlaying+video-params>0 即认
+                // 首帧（current-vo 读不到时旧口径画面已出
+                // 海报不撤）；或 vo+尺寸+位置推进
+                if (!firstFrameSeen &&
+                    ((mpvEngine.isPlaying &&
+                        mpvEngine.videoParamsReady()) ||
+                        (mpvEngine.hasVideoFrame() &&
+                            positionMs.longValue > 0))
                 ) {
                     firstFrameSeen = true
                 }
