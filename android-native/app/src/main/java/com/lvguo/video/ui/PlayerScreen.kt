@@ -2240,7 +2240,7 @@ fun PlayerScreen(
                         .padding(start = sideStart + 10.dp)
                         .size(if (configuration.screenWidthDp < 360) 48.dp else 54.dp)
                         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                        .background(Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+                        .background(Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
                         .clickable { locked = false; pokeChrome() },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -2404,7 +2404,7 @@ fun PlayerScreen(
                             }
                         )
                             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                            .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(50))
+                            .background(Color.Black.copy(alpha = 0.18f), RoundedCornerShape(50))
                             .padding(start = 2.dp, end = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -2441,7 +2441,7 @@ fun PlayerScreen(
                             }
                         )
                             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                            .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(50))
+                            .background(Color.Black.copy(alpha = 0.18f), RoundedCornerShape(50))
                             .padding(end = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -2482,7 +2482,7 @@ fun PlayerScreen(
                         .padding(start = sideStart + 8.dp)
                         .size(if (configuration.screenWidthDp < 360) 48.dp else 54.dp)
                         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                        .background(Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+                        .background(Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
                         .clickable { locked = true },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -2496,7 +2496,7 @@ fun PlayerScreen(
                             bottom = safeBottom + 2.dp,
                         )
                         .glassSurface(RoundedCornerShape(28.dp), elevation = 2.dp, specular = true)
-                        .background(Color.Black.copy(alpha = 0.48f), RoundedCornerShape(28.dp))
+                        .background(Color.Black.copy(alpha = 0.28f), RoundedCornerShape(28.dp))
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                 ) {
                     val toolbarHeight = 48.dp

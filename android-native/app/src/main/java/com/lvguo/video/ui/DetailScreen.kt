@@ -865,7 +865,7 @@ private fun DetailGlassChip(
             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
             .then(
                 if (selected) {
-                    Modifier.background(Color.White.copy(alpha = 0.35f), RoundedCornerShape(50))
+                    Modifier.background(Color.Black.copy(alpha = 0.10f), RoundedCornerShape(50))
                 } else {
                     Modifier
                 }

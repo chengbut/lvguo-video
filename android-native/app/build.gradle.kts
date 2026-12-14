@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 263 // 263 更新分片并行下载/镜像吞吐测速 feed未知容器变体避让
+        versionCode = 264 // 264 液态玻璃通透胶囊重做
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

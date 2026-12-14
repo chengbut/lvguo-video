@@ -3,7 +3,6 @@ package com.lvguo.video.ui
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -29,7 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -137,62 +135,48 @@ fun glassDark(): Boolean {
 @Composable
 fun glassGradientColors(): List<Color> = glassGradientColorsFor(glassDark())
 
+// 264 照参照截图重做：通透胶囊，背景透出带色。旧渐变奶白
+// 过重（亮 .34/.14/.24）压在彩色内容上发灰发闷；降到近透明，
+// 只留一层极淡白雾，玻璃感靠细亮边 + 上沿柔光撑。
 private fun glassGradientColorsFor(dark: Boolean): List<Color> =
     if (dark) {
         listOf(
-            Color.White.copy(alpha = 0.14f),
-            Color.White.copy(alpha = 0.04f),
-            Color.White.copy(alpha = 0.09f),
+            Color.White.copy(alpha = 0.10f),
+            Color.White.copy(alpha = 0.03f),
+            Color.White.copy(alpha = 0.07f),
         )
     } else {
         listOf(
-            Color.White.copy(alpha = 0.34f),
+            Color.White.copy(alpha = 0.20f),
+            Color.White.copy(alpha = 0.07f),
             Color.White.copy(alpha = 0.14f),
-            Color.White.copy(alpha = 0.24f),
         )
     }
 
 /** 玻璃表面三色：顶面、底面、高光描边（兼容旧调用）。 */
 
 /**
- * specular 边缘层（恢复 Flutter GlassEdgeOverlay 全套，安卓此前只
- * 移植了顶亮线/柔光带/底暗线，丢了色散描边）：顶高光线（白
- * 暗 .5/亮 .7、1.4dp）+ 上半柔光带（.10/.16）+ 底暗线（黑
- * .35/.2）+ 一圈极淡色散渐变描边（红→橙→绿→蓝→紫、alpha
- * 0x2E≈.18、内收 .5dp，模拟玻璃边缘折射彩边）。
- * 入场光扫：表面出现时一道高光带横扫一次（700ms、enter 曲线、
- * 峰值 alpha .20），对应 Flutter 选中胶囊「滑动时像光扫过玻璃
- * 面」的观感；只扫一次不常驻循环，省电且不抢内容。减动效时
- * 时长归零、直接落在终态（无扫光）。所有渐变坐标有限（按实测
- * size 算），绝不用无穷大坐标（2.4.6 整屏错乱教训）。
+ * specular 边缘层（264 重做，照参照截图通透胶囊）：只留上沿
+ * 柔光带 + 顶细亮线 + 底极淡暗线。旧版彩虹色散描边和入场
+ * 光扫动画都删——色散边显脏、光扫逐帧重绘抢切换帧，流畅
+ * 第一。静态渐变 drawWithCache 按尺寸缓存，坐标全有限
+ * （绝不用无穷大，2.4.6 魅族 GPU 错乱教训）。
  */
 @Composable
 private fun Modifier.specularOverlay(shape: Shape, dark: Boolean): Modifier {
-    val sweep = remember { Animatable(0f) }
-    // 260 光扫 700->450ms：少占 GPU 帧，观感仍在
-    val duration = lvMotionDuration(280) // 262 光扫缩短，少占切换帧
-    LaunchedEffect(Unit) {
-        if (duration > 0) {
-            sweep.animateTo(1f, tween(duration, easing = LvMotion.enter))
-        } else {
-            sweep.snapTo(1f)
-        }
-    }
-    // 静态渐变按尺寸缓存（drawWithCache）：入场光扫每帧重绘时
-    // 不再逐帧分配 Brush/颜色表；只有光扫带本身是动态的。
     return this.drawWithCache {
         val sheenBrush = Brush.verticalGradient(
             listOf(
-                Color.White.copy(alpha = if (dark) 0.10f else 0.16f),
+                Color.White.copy(alpha = if (dark) 0.08f else 0.22f),
                 Color.Transparent,
             ),
             startY = 0f,
-            endY = size.height * 0.5f,
+            endY = size.height * 0.55f,
         )
         val topLineBrush = Brush.horizontalGradient(
             listOf(
                 Color.Transparent,
-                Color.White.copy(alpha = if (dark) 0.50f else 0.70f),
+                Color.White.copy(alpha = if (dark) 0.45f else 0.80f),
                 Color.Transparent,
             ),
             startX = 0f,
@@ -201,78 +185,30 @@ private fun Modifier.specularOverlay(shape: Shape, dark: Boolean): Modifier {
         val bottomLineBrush = Brush.horizontalGradient(
             listOf(
                 Color.Transparent,
-                Color.Black.copy(alpha = if (dark) 0.35f else 0.20f),
+                Color.Black.copy(alpha = if (dark) 0.25f else 0.10f),
                 Color.Transparent,
             ),
             startX = 0f,
             endX = size.width,
         )
-        val dispersionBrush = Brush.sweepGradient(
-            DISPERSION_COLORS,
-            center = Offset(size.width / 2f, size.height / 2f),
-        )
-        val cornerPx = (shape as? RoundedCornerShape)
-            ?.topStart?.toPx(size, this) ?: 0f
         onDrawWithContent {
-        drawContent()
-        // 上沿柔光带：上半部由亮渐隐（老版 sheen .10/.16）
-        drawRect(
-            brush = sheenBrush,
-            size = Size(size.width, size.height * 0.5f),
-        )
-        // 入场光扫：有限坐标的斜带横移，强度随相位正弦起落
-        val phase = sweep.value
-        if (phase > 0f && phase < 1f) {
-            val band = size.width * 0.45f
-            val x = -band + phase * (size.width + band * 2f)
-            val strength =
-                0.20f * kotlin.math.sin(phase * kotlin.math.PI).toFloat()
+            drawContent()
             drawRect(
-                brush = Brush.horizontalGradient(
-                    listOf(
-                        Color.Transparent,
-                        Color.White.copy(alpha = strength),
-                        Color.Transparent,
-                    ),
-                    startX = x,
-                    endX = x + band,
-                ),
-                topLeft = Offset(x, 0f),
-                size = Size(band, size.height),
+                brush = sheenBrush,
+                size = Size(size.width, size.height * 0.55f),
             )
-        }
-        // 顶部高光线：中间最亮、两端渐隐（老版 topLine 1.4px）
-        drawRect(
-            brush = topLineBrush,
-            size = Size(size.width, 1.4.dp.toPx()),
-        )
-        // 底部暗线：与顶亮线成对（老版 bottomLine .35/.2）
-        drawRect(
-            brush = bottomLineBrush,
-            topLeft = Offset(0f, size.height - 1.4.dp.toPx()),
-            size = Size(size.width, 1.4.dp.toPx()),
-        )
-        // 色散描边：极淡彩虹 sweep 渐变，收在圆角内侧 .5dp
-        val inset = 0.5.dp.toPx()
-        drawRoundRect(
-            brush = dispersionBrush,
-            topLeft = Offset(inset, inset),
-            size = Size(size.width - inset * 2f, size.height - inset * 2f),
-            cornerRadius = CornerRadius(
-                (cornerPx - inset).coerceAtLeast(0f),
-                (cornerPx - inset).coerceAtLeast(0f),
-            ),
-            style = Stroke(width = 1.dp.toPx()),
-        )
+            drawRect(
+                brush = topLineBrush,
+                size = Size(size.width, 1.dp.toPx()),
+            )
+            drawRect(
+                brush = bottomLineBrush,
+                topLeft = Offset(0f, size.height - 1.dp.toPx()),
+                size = Size(size.width, 1.dp.toPx()),
+            )
         }
     }
 }
-
-private val DISPERSION_COLORS = listOf(
-    Color(0x2EFF8A80), Color(0x2EFFD180),
-    Color(0x2ECCFF90), Color(0x2E80D8FF),
-    Color(0x2EEA80FC), Color(0x2EFF8A80),
-)
 
 /**
  * 玻璃描边渐变色（顶亮/中段/底暗）：绘制时必须给有限 endY。
@@ -281,10 +217,12 @@ private val DISPERSION_COLORS = listOf(
  * 坐标是同一类问题（魅族 GPU shader 错乱教训），且 border
  * 拿不到实测尺寸无法给有限终点——改在 draw 阶段按 size 画。
  */
+// 264：细亮边——顶边最亮、中段近隐、底边极淡暗，衬厚度
+// 不画死框（参照截图胶囊边缘就是一圈透亮细线）。
 private fun glassBorderColors(dark: Boolean): List<Color> = listOf(
-    Color.White.copy(alpha = if (dark) 0.50f else 0.70f),
-    Color.White.copy(alpha = if (dark) 0.28f else 0.50f),
-    Color.Black.copy(alpha = if (dark) 0.28f else 0.14f),
+    Color.White.copy(alpha = if (dark) 0.55f else 0.85f),
+    Color.White.copy(alpha = if (dark) 0.16f else 0.35f),
+    Color.Black.copy(alpha = if (dark) 0.20f else 0.08f),
 )
 
 /** 按实测尺寸画 1dp 玻璃描边（有限渐变终点，圆角取 shape 顶角）。 */
@@ -333,7 +271,7 @@ fun Modifier.glassSurface(
     specular: Boolean = false,
 ): Modifier {
     val dark = glassDark()
-    val shadowColor = Color.Black.copy(alpha = if (dark) 0.30f else 0.16f)
+    val shadowColor = Color.Black.copy(alpha = if (dark) 0.22f else 0.10f)
     val gradient = remember(dark) { glassGradientColorsFor(dark) }
     var m = this
         .shadow(
@@ -390,8 +328,8 @@ fun GlassChip(
     val morphMs = lvMotionDuration(LvMotion.MEDIUM)
     val face by animateColorAsState(
         targetValue = if (selected) {
-            if (dark) Color.White.copy(alpha = 0.35f)
-            else Color.White.copy(alpha = 0.42f)
+            if (dark) Color.White.copy(alpha = 0.22f)
+            else Color.Black.copy(alpha = 0.10f)
         } else {
             Color.Transparent
         },
@@ -424,7 +362,7 @@ fun GlassChip(
                 // 不逐帧重建渐变 shader（有限 endY）
                 val brush = Brush.verticalGradient(
                     0f to Color.White.copy(
-                        alpha = if (dark) 0.22f else 0.38f,
+                        alpha = if (dark) 0.18f else 0.30f,
                     ),
                     0.55f to Color.Transparent,
                     startY = 0f,
@@ -513,8 +451,8 @@ fun GlassBottomBar(
         .padding(start = 18.dp, end = 18.dp, bottom = 10.dp)
         .shadow(
             8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
-            ambientColor = Color.Black.copy(alpha = if (dark) 0.35f else 0.18f),
-            spotColor = Color.Black.copy(alpha = if (dark) 0.35f else 0.18f),
+            ambientColor = Color.Black.copy(alpha = if (dark) 0.25f else 0.12f),
+            spotColor = Color.Black.copy(alpha = if (dark) 0.25f else 0.12f),
         )
         .clip(shape)
     val hazeStyle = remember(bg, dark, realBlur) {
@@ -522,16 +460,16 @@ fun GlassBottomBar(
             backgroundColor = bg,
             tint = HazeTint(
                 when {
-                    dark && realBlur -> Color.Black.copy(alpha = 0.14f)
+                    dark && realBlur -> Color.Black.copy(alpha = 0.08f)
                     dark -> Color.Black.copy(alpha = 0.55f)
-                    realBlur -> Color.White.copy(alpha = 0.16f)
+                    realBlur -> Color.White.copy(alpha = 0.08f)
                     else -> Color.White.copy(alpha = 0.72f)
                 }
             ),
             // 260：30->24dp 模糊 + 关噪点 shader，底栏压在
             // 视频上时 GPU 负担明显降，玻璃观感基本不变
             // （借 Kyant0 backdrop/Cloudy 的降采样模糊口径）
-            blurRadius = 20.dp, // 261: 底栏压视频逐帧模糊再降档
+            blurRadius = 18.dp, // 264: 更透+少占 GPU，流畅第一
             noiseFactor = 0f,
         )
     }
@@ -590,16 +528,16 @@ fun GlassBottomBar(
                     .clip(indicatorShape)
                     .background(
                         if (dark) {
-                            Color.White.copy(alpha = 0.18f)
+                            Color.White.copy(alpha = 0.20f)
                         } else {
-                            Color.White.copy(alpha = 0.42f)
+                            Color.Black.copy(alpha = 0.10f)
                         },
                         indicatorShape,
                     )
                     .drawWithCache {
                         val brush = Brush.verticalGradient(
                             0f to Color.White.copy(
-                                alpha = if (dark) 0.25f else 0.5f,
+                                alpha = if (dark) 0.20f else 0.35f,
                             ),
                             0.55f to Color.Transparent,
                             startY = 0f,
@@ -609,7 +547,7 @@ fun GlassBottomBar(
                     }
                     .border(
                         1.dp,
-                        Color.White.copy(alpha = if (dark) 0.22f else 0.45f),
+                        Color.White.copy(alpha = if (dark) 0.30f else 0.60f),
                         indicatorShape,
                     )
             )
@@ -624,7 +562,7 @@ fun GlassBottomBar(
                         val brush = Brush.verticalGradient(
                             listOf(
                                 Color.White.copy(
-                                    alpha = if (dark) 0.22f else 0.45f,
+                                    alpha = if (dark) 0.14f else 0.30f,
                                 ),
                                 Color.Transparent,
                             ),
