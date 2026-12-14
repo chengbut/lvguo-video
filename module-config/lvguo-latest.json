@@ -1,0 +1,12 @@
+{
+  "id": "lvguo",
+  "name": "绿果视频",
+  "version": "4.0.1",
+  "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
+  "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.1.zip",
+  "sha256": "447fa7516c5ec0f25996b00c9363eb95c681c5d2098502c99927cf3001fdbd1b",
+  "size": 276130,
+  "released_at": "2026-12-14T17:47:16.673132+00:00",
+  "note": "4.0.1：取流提速（成功路径请求4→1）、三路预算封进宿主15秒、档位残缺自动补路、搜索/详情/推荐/榜单预算贯穿、缓存自管过期、签名线路健康记忆+分片互备+www镜像+字段多候选+CDN通配域名，官方变化自动降级保播放"
+}
