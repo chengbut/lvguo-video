@@ -528,12 +528,10 @@ class MpvEngine private constructor(
         if (released) return false
         val vo = propString("current-vo")
         if (vo in setOf("", "?", "null")) return false
-        val w = runCatching {
-            mpv.getPropertyInt("video-params/w")
-        }.getOrDefault(0)
-        val h = runCatching {
-            mpv.getPropertyInt("video-params/h")
-        }.getOrDefault(0)
+        val w = runCatching { mpv.getPropertyInt("video-params/w") }
+            .getOrNull() ?: 0
+        val h = runCatching { mpv.getPropertyInt("video-params/h") }
+            .getOrNull() ?: 0
         return w > 0 && h > 0
     }
 
