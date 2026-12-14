@@ -601,15 +601,23 @@ fun PlayerScreen(
         }
         onDispose { future?.let { MediaController.releaseFuture(it) } }
     }
-    // 保持屏幕常亮（对齐 iOS keepScreenAwake，进页开/退页关）
-    DisposableEffect(keepScreenAwake, playing) {
+    // 保持屏幕常亮：267 修竞态——旧版 playing 每次翻转
+    // DisposableEffect 先 clear 再 add，且退页/feed 清理
+    // 互相踩。改为状态驱动 add/clear，退页才清。
+    // 正在播放恒不息屏（设置关也一样），暂停按设置
+    LaunchedEffect(keepScreenAwake, playing) {
         val window = context.findActivity()?.window
-        // 263: 正在播放恒不息屏（设置关也一样），暂停按设置
         if (keepScreenAwake || playing) {
             window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
-        onDispose {
+        } else {
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            context.findActivity()?.window?.clearFlags(
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+            )
         }
     }
 
@@ -1549,7 +1557,9 @@ fun PlayerScreen(
             if (++ticks % 20 == 0 && positionMs > 0 && recordHistory) {
                 onProgress(chapterIndex, positionMs, durationMs)
             }
-            delay(if (abAMs != null && abBMs != null || subtitleDelayMs > 0) 100L else 500L)
+            // 267 轮询 500->250ms：进度/首帧判定/看门狗
+            // 响应翻倍，仍远低于逐帧开销
+            delay(if (abAMs != null && abBMs != null || subtitleDelayMs > 0) 100L else 250L)
         }
     }
     LaunchedEffect(player, mpvEngine, speed) { applySpeed(speed) }

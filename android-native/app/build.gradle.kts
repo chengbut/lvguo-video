@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 266 // 266 预载转当前desired状态 feed当前优先 首帧放宽
+        versionCode = 267 // 267 播放全链路优化 真预载surface hwdec记忆 切集预取
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

@@ -300,7 +300,10 @@ class MpvEngine private constructor(
         preload: Boolean = false,
     ) {
         if (released) return
-        hwdecIndex = 0
+        // 267 hwdec 成功档记忆：本机 mediacodec 直出若
+        // 每条都失败回退 copy，旧版每条重演一遍闪断；
+        // 从上次首帧成功的档位起步
+        hwdecIndex = lastGoodHwdecIndex
         silentFallbackTried = false
         desiredAutoplay = autoplay
         desiredMuted = muted
@@ -580,6 +583,9 @@ class MpvEngine private constructor(
             return false
         }
         firstFrameSeen = true
+        if (propString("hwdec-current").startsWith("mediacodec")) {
+            lastGoodHwdecIndex = hwdecIndex
+        }
         DiaryStore.add(
             "mpv首帧：主机 ${hostOf(currentLoad?.url)} " +
                 "载入后 ${SystemClock.elapsedRealtime() - loadStartedAt}ms " +
@@ -895,6 +901,7 @@ class MpvEngine private constructor(
             "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
 
+        @Volatile private var lastGoodHwdecIndex = 0
         private val poolLock = Any()
         private val parkedEngines = ArrayDeque<MpvEngine>()
 

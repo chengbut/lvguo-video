@@ -1552,7 +1552,14 @@ private fun FeedPage(
         // 显示错误，不许无限转圈。影子页不计（无 surface 本就无帧）
         LaunchedEffect(player, isCurrent, variant.url, shouldPlay) {
             if (!isCurrent || !shouldPlay) return@LaunchedEffect
-            delay(12_000)
+            // 267 看门狗 8s 起判，缓冲在涨（低速）延长一轮
+            // 4s，不把慢网误判死链换源从零再来
+            delay(8_000)
+            if (!firstFrameSeen && playError.isEmpty() &&
+                player.bufferedPosition > 0
+            ) {
+                delay(4_000)
+            }
             if (!firstFrameSeen && playError.isEmpty()) {
                 failedPlayer.value = player
                 FeedShadowRegistry.evict(drama.id, variant.url)
@@ -1664,6 +1671,11 @@ private fun FeedPage(
         LaunchedEffect(mpvEngine, shouldPlay) {
             if (!shouldPlay) return@LaunchedEffect
             delay(6_000)
+            if (!firstFrameSeen && playError.isEmpty() &&
+                mpvEngine.bufferedMs() > 0
+            ) {
+                delay(4_000)
+            }
             if (!firstFrameSeen && playError.isEmpty()) {
                 advanceOrFail("起播超时")
             }
@@ -1709,13 +1721,20 @@ private fun FeedPage(
         // 首帧后底层仍在视频下每帧合成）：当前页首帧前覆盖
         // 层挡 surface 黑洞、首帧到即撤；非当前/无播放器页
         // 只画一层海报（见下方）。feed 封面 720→512 减解码。
-        if ((player != null || mpvEngine != null) && isCurrent) {
+        // 267 真预载：下一页也挂 surface。旧版下一页 mpv
+        // load 挂在 pendingLoad 等 surface，根本没缓冲，
+        // 滑到才从零起播（desired 修复后能播但不快）。
+        // 下一页 surface 在海报下预载暂停静音，滑到首帧
+        // 已就绪直接出画；Exo 影子同理提前绑 surface。
+        if ((player != null || mpvEngine != null) &&
+            (isCurrent || isNext)
+        ) {
             if (mpvEngine != null) {
                 MpvSurface(
                     engine = mpvEngine,
                     aspectMode = "fill",
                     modifier = Modifier.fillMaxSize().clickable {
-                        userPaused = !userPaused
+                        if (isCurrent) userPaused = !userPaused
                     },
                 )
             } else if (player != null) {
@@ -1736,11 +1755,11 @@ private fun FeedPage(
                 // 首帧重走）；resize 模式 factory 已定
                 update = { if (it.player !== player) it.player = player },
                 modifier = Modifier.fillMaxSize().clickable {
-                    userPaused = !userPaused
+                    if (isCurrent) userPaused = !userPaused
                 },
             )
             }
-            if (!firstFrameSeen) {
+            if (!firstFrameSeen && isCurrent) {
                 // 首帧前海报覆盖层：挡住 surface 黑洞；点按同样
                 // 暂停/继续，不吞手势。起播中叠转圈明示在加载，
                 // 不是黑屏卡死

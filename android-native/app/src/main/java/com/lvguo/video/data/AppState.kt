@@ -1613,7 +1613,9 @@ class AppState(context: Context) {
         val force = false
         scope.launch {
             try {
-                val variants = resolveVariants(drama, chapterIndex, force)
+                val variants = resolveVariants(
+                    drama, chapterIndex, force, retryOnce = true,
+                )
                 if (playDramaId == drama.id) {
                     playVariants = variants
                     playVariantsChapter = chapterIndex
@@ -1653,7 +1655,14 @@ class AppState(context: Context) {
             val cachedAt = variantCache["${drama.id}#$target"]?.second ?: 0L
             if (System.currentTimeMillis() - cachedAt < 300_000L) continue
             scope.launch {
-                runCatching { resolveVariants(drama, target, force = false) }
+                // 267 切集预取不堵同步探针（探针转后台异步），
+                // 下一集取址更快，切集不等探针
+                runCatching {
+                    resolveVariants(
+                        drama, target, force = false, probe = false,
+                        tag = "切集预取",
+                    )
+                }
             }
         }
     }
