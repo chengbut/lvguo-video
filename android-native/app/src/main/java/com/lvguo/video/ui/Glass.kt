@@ -9,6 +9,8 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -100,6 +102,32 @@ object LvMotion {
     val exit = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)
     val standard = CubicBezierEasing(0.2f, 0f, 0f, 1.0f)
     val easeOutBack = CubicBezierEasing(0.34f, 1.56f, 0.64f, 1.0f)
+    // 282 参考 animate-compose 预设（FadeInUp/ZoomIn）与
+    // skydoves compose-animations 弹簧口径：入场/按压一律
+    // spring 物理，不用线性 tween 硬切；减动效时归零。
+    val springSoft = spring<Float>(
+        dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow,
+    )
+    val springSnappy = spring<Float>(
+        dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium,
+    )
+}
+
+/** 入场动画：淡入+上浮+微缩放，graphicsLayer 读值不逐帧重组。 */
+@Composable
+fun Modifier.lvEntrance(): Modifier {
+    val reduced = lvMotionDuration(LvMotion.MEDIUM) == 0
+    val progress = remember { Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(reduced) {
+        if (!reduced) progress.animateTo(1f, LvMotion.springSoft)
+    }
+    return this.graphicsLayer {
+        val p = progress.value
+        alpha = p
+        translationY = (1f - p) * 24f
+        scaleX = 0.97f + 0.03f * p
+        scaleY = 0.97f + 0.03f * p
+    }
 }
 
 /** Flutter Motion.of(context, duration) 的安卓对应：减动效归零、TV 封顶 150。 */
@@ -288,6 +316,8 @@ fun Modifier.glassSurface(
     shape: Shape = RoundedCornerShape(20.dp),
     elevation: Dp = 6.dp,
     specular: Boolean = false,
+    // 282 加实：底钮等关键控件垫近不透明底，不透字
+    solid: Boolean = false,
 ): Modifier {
     val dark = glassDark()
     val shadowColor = Color.Black.copy(alpha = if (dark) 0.22f else 0.10f)
@@ -313,6 +343,13 @@ fun Modifier.glassSurface(
                 endY = size.height,
             )
             onDrawBehind {
+                if (solid) {
+                    drawRect(
+                        if (dark) Color(0xFF2B2B30)
+                        else Color.White,
+                        alpha = 0.94f,
+                    )
+                }
                 drawRect(faceBrush)
                 // 描边同理走有限终点（旧 border 渐变 endY=∞）
                 drawGlassBorder(shape, dark, borderBrush)
@@ -463,13 +500,36 @@ fun GlassBottomBar(
     onDragSelect: (Int) -> Unit = {},
     content: @Composable RowScope.() -> Unit,
 ) {
-    // 279 方圆：圆角 16（栏高54，24近半圆像椭圆/胶囊）
-    val shape = RoundedCornerShape(16.dp)
+    // 282 椭圆导航栏：全圆角胶囊（用户定，改回椭圆）
+    val shape = RoundedCornerShape(50)
     var dragXPx by remember { mutableFloatStateOf(-1f) }
+    // 282 拖动弹性放大：拖动中整栏+药丸放大，松手停留
+    // 弹簧回弹缩放（低阻尼 overshoot），减动效归零。
+    val dragScale by animateFloatAsState(
+        targetValue = if (dragXPx >= 0f) 1.04f else 1f,
+        animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
+            tween(0)
+        } else {
+            spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium)
+        },
+        label = "navDragScale",
+    )
+    val pillScale by animateFloatAsState(
+        targetValue = if (dragXPx >= 0f) 1.18f else 1f,
+        animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
+            tween(0)
+        } else {
+            spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMedium)
+        },
+        label = "navPillScale",
+    )
     val dark = glassDark()
     val bg = MaterialTheme.colorScheme.background
     val realBlur = Build.VERSION.SDK_INT >= 31
-    var m = Modifier.navigationBarsPadding()
+    var m = Modifier.graphicsLayer {
+            scaleX = dragScale; scaleY = dragScale
+        }
+        .navigationBarsPadding()
         .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
         .shadow(
             8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
@@ -552,14 +612,17 @@ fun GlassBottomBar(
             )
             // 选中药丸（iOS 截图同款）：图标+标签背后的浅色
             // 胶囊（亮色近白、暗色白 18%），段间弹簧滑动
-            val indicatorShape = RoundedCornerShape(12.dp)
+            val indicatorShape = RoundedCornerShape(50)
             Box(
                 Modifier.align(Alignment.CenterStart)
                     // 动画值在布局/绘制相位读，不逐帧重组整条底栏
                     .offset { IntOffset(indicatorX.roundToPx(), 0) }
                     .width(segment - 10.dp)
                     .height(44.dp)
-                    .graphicsLayer { alpha = indicatorAlpha }
+                    .graphicsLayer {
+                        alpha = indicatorAlpha
+                        scaleX = pillScale; scaleY = pillScale
+                    }
                     // 262: 移动中的指示药丸去掉阴影（逐帧阴影
                     // 重绘是胶囊滑动卡顿源之一），高光+描边保
                     // 液态玻璃观感

@@ -838,13 +838,13 @@ fun DetailScreen(
         }
         Row(
             // 266 宽屏与内容同宽居中，不拉满整屏
-            Modifier.align(Alignment.BottomCenter)
+            Modifier.align(Alignment.BottomCenter).lvEntrance()
                 .widthIn(max = 760.dp).fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
                 .tvInitialFocus(drama.id)
                 .tvFocusHighlight(RoundedCornerShape(50))
-                .glassSurface(RoundedCornerShape(50), elevation = 8.dp, specular = true)
+                .glassSurface(RoundedCornerShape(50), elevation = 8.dp, specular = true, solid = true)
                 .semantics {
                     role = Role.Button
                     contentDescription = fullPlayTitle

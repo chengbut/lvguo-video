@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 281 // 281 更新下载小块队列尾部抢占
+        versionCode = 282 // 282 动画弹簧入场 历史收藏直达播放 详情底钮加实
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

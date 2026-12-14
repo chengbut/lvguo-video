@@ -347,6 +347,8 @@ private fun PosterGridCell(
     onOpen: () -> Unit,
     onToggleFavorite: () -> Unit,
     onDelete: () -> Unit,
+    // 282 继续播放胶囊直达播放器，格子点击仍进详情
+    onContinue: () -> Unit = onOpen,
 ) {
     Column(
         Modifier.tvFocusHighlight(RoundedCornerShape(16.dp))
@@ -387,7 +389,7 @@ private fun PosterGridCell(
             Box(
                 Modifier.align(Alignment.BottomEnd)
                     .padding(end = 6.dp, bottom = 6.dp),
-            ) { ContinueCapsule(onOpen) }
+            ) { ContinueCapsule(onContinue) }
             if (progress != null && progress > 0f) {
                 LinearProgressIndicator(
                     progress = { progress.coerceIn(0f, 1f) },
@@ -424,6 +426,7 @@ fun HistoryScreen(
     sourceName: String = "",
     blurCovers: Boolean = false,
     onOpen: (UiHistoryItem) -> Unit = {},
+    onContinue: (UiHistoryItem) -> Unit = onOpen,
     onDelete: (UiHistoryItem) -> Unit = {},
     onClearAll: () -> Unit = {},
     onSyncHistory: (() -> Unit)? = null,
@@ -614,6 +617,7 @@ fun HistoryScreen(
                         },
                         blurCovers = blurCovers,
                         onOpen = { onOpen(item) },
+                        onContinue = { onContinue(item) },
                         onToggleFavorite = { onToggleFavorite(item) },
                         onDelete = { onDelete(item) },
                     )

@@ -92,6 +92,8 @@ import com.lvguo.video.ui.GlassBottomBar
 import com.lvguo.video.ui.LvMotion
 import com.lvguo.video.ui.lvMotionDuration
 import com.lvguo.video.ui.HistoryScreen
+import com.lvguo.video.ui.UiChapter
+import com.lvguo.video.ui.UiHistoryItem
 import com.lvguo.video.ui.HomeMode
 import com.lvguo.video.ui.HomeScreen
 import com.lvguo.video.data.SettingsStore
@@ -504,6 +506,27 @@ fun LvguoApp(
                 variants = appState.playVariants,
                 variantsChapterIndex = appState.playVariantsChapter,
                 startPositionMs = pos,
+            )
+        }
+        // 282 历史/收藏点「继续播放」直达播放界面：选集
+        // 已缓存直接用，未缓存按总集数合成占位选集立即进
+        // 播放页，取流在播放页内完成，不先跳详情等加载。
+        fun playHistory(item: UiHistoryItem) {
+            val cached = appState.chaptersFor(item.drama.id)
+            val count = maxOf(
+                cached.size, item.totalEpisodes,
+                item.chapterIndex + 1, 1,
+            )
+            val chapters = cached.ifEmpty {
+                (0 until count).map { i ->
+                    UiChapter(title = "第${i + 1}集")
+                }
+            }
+            val index = item.chapterIndex
+                .coerceIn(0, chapters.lastIndex)
+            play(
+                item.drama, chapters, index,
+                if (item.finished) 0L else item.positionMs,
             )
         }
         // 深链 lvguo://now-playing（12.2）：回播放页续播最近一条
@@ -1188,6 +1211,7 @@ fun LvguoApp(
                             sourceName = appState.currentSourceName,
                             blurCovers = appState.blursCover(explore = false),
                             onOpen = { openDrama(it.drama) },
+                            onContinue = { playHistory(it) },
                             onDelete = { appState.deleteHistory(it) },
                             onClearAll = { appState.clearHistory() },
                             onSyncHistory = appState.modules
@@ -1228,6 +1252,7 @@ fun LvguoApp(
                             sourceName = appState.currentSourceName,
                             blurCovers = appState.blursCover(explore = false),
                             onOpen = { openDrama(it.drama) },
+                            onContinue = { playHistory(it) },
                             onDelete = { appState.deleteHistory(it) },
                             onClearAll = { appState.clearFavorites() },
                             favoritesOnly = true,
@@ -1528,10 +1553,20 @@ fun LvguoApp(
                           .collectIsPressedAsState()
                       val iconScale by animateFloatAsState(
                           targetValue = when { tabPressed -> 0.92f; selected -> 1.08f; else -> 1f },
-                          animationSpec = tween(
-                              lvMotionDuration(LvMotion.SHORT), // 262 图标缩放缩短
-                              easing = LvMotion.enter,
-                          ),
+                          // 282 停留弹性缩放：选中/按压弹簧
+                          // overshoot 回弹，减动效归零
+                          animationSpec = if (
+                              lvMotionDuration(LvMotion.SHORT) == 0
+                          ) {
+                              tween(0)
+                          } else {
+                              androidx.compose.animation.core.spring(
+                                  dampingRatio = 0.55f,
+                                  stiffness = androidx.compose
+                                      .animation.core.Spring
+                                      .StiffnessMedium,
+                              )
+                          },
                           label = "tabIconScale",
                       )
                       val tabTint by animateColorAsState(
