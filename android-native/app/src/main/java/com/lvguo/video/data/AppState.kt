@@ -965,7 +965,9 @@ class AppState(context: Context) {
 
     /** 封面预取：已加载条目的封面先入缓存，快滑到时直接命中。 */
     private fun prefetchHomeCovers() {
-        CoverLoader.prefetch(homeItems.map { it.coverUrl })
+        // 262: 只预取首屏几张（旧版全量至多 24 张与首播抢
+        // 带宽）；feed 当前+下一条另有定向预取，网格按需载
+        CoverLoader.prefetch(homeItems.take(4).map { it.coverUrl })
     }
 
     /** 首页眼睛按钮：会话模糊模式在 关闭 ↔ 全部 之间切换（同 iOS）。 */

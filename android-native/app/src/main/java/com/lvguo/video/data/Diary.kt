@@ -318,20 +318,38 @@ class DiaryUploader(
         val changed = withContext(Dispatchers.Default) {
             diaryChangedSinceLastUpload
         }
+        // 262: 新版本首启强制上报（253-261 无任何 Android
+        // 日记到仓、卡顿无数据可查；旧版启动检查被拦时静默
+        // return、不置待发，哈希门控再叠一层，整链可长期
+        // 无声失效）。被拦也记日记+置待发，条件补好即补发。
+        val newVersion = prefs.getInt(LAST_VERSION_KEY, 0) != versionCode
+        val blockers = sendBlockers()
+        if (blockers.isNotEmpty()) {
+            if (settingsProvider().first) setPending()
+            logSkip(blockers)
+            return
+        }
         if (hasPending) {
-            if (sendBlockers().isEmpty()) {
-                DiaryStore.add("日记自动上报：启动补发待发日记")
-            }
+            DiaryStore.add("日记自动上报：启动补发待发日记")
             performUpload(Source.LAUNCH_PENDING)
             return
         }
-        if (sendBlockers().isNotEmpty() || !changed) return
-        DiaryStore.add("日记自动上报：启动检测到日记有新内容，自动上报")
+        if (!changed && !newVersion) return
+        DiaryStore.add(
+            if (newVersion) {
+                "日记自动上报：新版本首启，自动上报"
+            } else {
+                "日记自动上报：启动检测到日记有新内容，自动上报"
+            },
+        )
         performUpload(Source.LAUNCH_CHANGED)
     }
 
     fun noteForegroundActive() {
-        if (!hasPending || isUploading) return
+        if (isUploading) return
+        if (!hasPending &&
+            prefs.getInt(LAST_VERSION_KEY, 0) == versionCode
+        ) return
         scope.launch {
             if (sendBlockers().isEmpty()) {
                 DiaryStore.add("日记自动上报：回前台检测到待发日记，立即补发")
@@ -473,6 +491,7 @@ class DiaryUploader(
                     )
                 }
                 retryAttempt = 0
+                prefs.edit().putInt(LAST_VERSION_KEY, versionCode).apply()
                 DiaryStore.add("日记自动上报：已发送（$lineCount 行）")
                 if (triggerCount == triggerSnapshot) {
                     clearPending()
@@ -756,6 +775,7 @@ class DiaryUploader(
         private const val PREFS = "diary-upload"
         private const val PENDING_KEY = "diaryUploadPendingV1"
         private const val LAST_HASH_KEY = "diaryUploadLastHashV1"
+        private const val LAST_VERSION_KEY = "diaryUploadLastVersionV1"
         private const val CHECK_STATE_KEY = "diaryUploadCheckStateV1"
         private const val CHECK_AT_KEY = "diaryUploadCheckAtV1"
         private const val CHECK_FINGERPRINT_KEY = "diaryUploadCheckFingerprintV1"

@@ -34,9 +34,11 @@ object KernelPlayerFactory {
         DefaultLoadControl.Builder()
             // 260 feed 限缓存：当前+下一条两引擎封顶 30 秒，
             // 不与当前页抢带宽囤 60 秒（全屏播放页仍 60 秒）
+            // 262: feed 再收紧 8/20 秒——影子页暂停也照样
+            // 缓冲到上限，旧 30 秒与当前页抢带宽
             .setBufferDurationsMs(
-                if (feed) 10_000 else 20_000,
-                if (feed) 30_000 else 60_000,
+                if (feed) 8_000 else 20_000,
+                if (feed) 20_000 else 60_000,
                 1_500, 3_000,
             )
             .setPrioritizeTimeOverSizeThresholds(true)

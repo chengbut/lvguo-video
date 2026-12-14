@@ -70,6 +70,9 @@ class MpvEngine private constructor(
     @Volatile private var lastErrorLog = ""
     @Volatile private var aspectMode = "fit"
     private var logDiaryCount = 0
+    @Volatile private var silentFallbackTried = false
+    private var statsCount = 0
+    private var statsRunnable: Runnable? = null
 
     private val observer = object : MPVLib.EventObserver {
         override fun event(eventId: Int) {
@@ -99,6 +102,8 @@ class MpvEngine private constructor(
                                 "丢帧=${propString("frame-drop-count")}",
                         )
                         post { listener.onFirstFrame() }
+                        scheduleSilentHwdecCheck()
+                        startStatsDiary()
                     }
                     post { listener.onBufferingChanged(false) }
                 }
@@ -198,20 +203,29 @@ class MpvEngine private constructor(
         setOption("hwdec-codecs", "all")
         setOption("vd-lavc-skiploopfilter", "nonkey")
         setOption("vd-lavc-fast", "yes")
-        setOption("vd-lavc-threads", "4")
+        setOption("vd-lavc-threads", "0")
         setOption("video-sync", "audio")
         setOption("framedrop", "vo")
         setOption("interpolation", "no")
+        // 262: 显式关高成本后处理（profile=fast 未必全覆盖
+        // 本构建默认值），缩放统一 bilinear 减 GPU 负担
+        setOption("scale", "bilinear")
+        setOption("cscale", "bilinear")
+        setOption("dscale", "bilinear")
+        setOption("dither", "no")
+        setOption("deband", "no")
+        setOption("deinterlace", "no")
+        setOption("hdr-compute-peak", "no")
         setOption("ao", "audiotrack")
         setOption("audio-buffer", "0.5")
         // 不走 curl 流：其 TLS CA 包在 Android 上不可靠，
         // FFmpeg lavf 的 http/https 已够用
         setOption("curl-enabled", "no")
         setOption("cache", "yes")
-        setOption("cache-secs", "60")
-        setOption("demuxer-max-bytes", "64MiB")
-        setOption("demuxer-max-back-bytes", "16MiB")
-        setOption("demuxer-readahead-secs", "15")
+        setOption("cache-secs", "30")
+        setOption("demuxer-max-bytes", "32MiB")
+        setOption("demuxer-max-back-bytes", "8MiB")
+        setOption("demuxer-readahead-secs", "10")
         // 起播不等缓存攒够：首帧尽快，卡顿时只等 1 秒
         setOption("cache-pause-initial", "no")
         setOption("cache-pause-wait", "2")
@@ -280,6 +294,7 @@ class MpvEngine private constructor(
     ) {
         if (released) return
         hwdecIndex = 0
+        silentFallbackTried = false
         val request = LoadRequest(
             url, headers, keyHex, startMs, loop, autoplay,
             muted, speed, proxyUrl, preload,
@@ -317,6 +332,8 @@ class MpvEngine private constructor(
         decoderHintSeen = false
         lastErrorLog = ""
         logDiaryCount = 0
+        statsCount = 0
+        stopStatsDiary()
         loadStartedAt = SystemClock.elapsedRealtime()
         // 每条流独立选项：解密密钥/请求头/代理/循环/起播点
         // 都在 loadfile 前重设，上一条的绝不串到下一条
@@ -358,18 +375,21 @@ class MpvEngine private constructor(
                 "decryption_key=${request.keyHex}",
         )
         applyAspectMode()
-        // 260 预载限缓存：预载只囤 15 秒/32MiB（旧版三引擎
-        // 各 120 秒/128MiB 并行拉流抢当前页带宽）；变当前页
-        // play() 时放宽回 120 秒/128MiB。cache-secs 等为
-        // mpv 运行时选项，load 前后改均生效（mpv 手册口径）。
+        // 预载限缓存（260 起、262 再收紧）：变当前页 play()
+        // 时放宽回当前档。cache-secs 等为 mpv 运行时选项，
+        // load 前后改均生效（mpv 手册口径）。
+        // 262 预载再收紧：5 秒/8MiB 只够起播，绝不与当前页
+        // 抢带宽囤流；当前页 30 秒/32MiB 亦减半
         if (request.preload) {
-            setOption("cache-secs", "15")
-            setOption("demuxer-max-bytes", "32MiB")
-            setOption("demuxer-readahead-secs", "10")
+            setOption("cache-secs", "5")
+            setOption("demuxer-max-bytes", "8MiB")
+            setOption("demuxer-max-back-bytes", "4MiB")
+            setOption("demuxer-readahead-secs", "5")
         } else {
-            setOption("cache-secs", "60")
-            setOption("demuxer-max-bytes", "64MiB")
-            setOption("demuxer-readahead-secs", "15")
+            setOption("cache-secs", "30")
+            setOption("demuxer-max-bytes", "32MiB")
+            setOption("demuxer-max-back-bytes", "8MiB")
+            setOption("demuxer-readahead-secs", "10")
         }
         DiaryStore.add(
             "mpv预载耗时起点：主机 ${hostOf(request.url)} " +
@@ -385,6 +405,77 @@ class MpvEngine private constructor(
                 DiaryStore.add("mpv loadfile异常：${sanitizeLog(it.message ?: "")}")
                 post { listener.onError("mpv载入失败") }
             }
+    }
+
+
+    /**
+     * 262 静默回退：首帧后 hwdec-current 为 no/空 = 硬解没
+     * 真正启用（无 error 日志、旧恢复链永不触发，整条软解
+     * 卡顿）。延迟 800ms 复核（避开属性未就绪瞬间），未到
+     * 链尾则进一档重载一次；每条流只试一次防循环。
+     */
+    private fun scheduleSilentHwdecCheck() {
+        val request = currentLoad ?: return
+        if (request.preload || silentFallbackTried) return
+        main.postDelayed({
+            if (released || currentLoad !== request ||
+                !surfaceAttached || silentFallbackTried
+            ) return@postDelayed
+            val actual = propString("hwdec-current")
+            if (actual in setOf("", "?", "null", "no") &&
+                hwdecIndex < HWDEC_CHAIN.lastIndex
+            ) {
+                silentFallbackTried = true
+                val failed = HWDEC_CHAIN[hwdecIndex]
+                hwdecIndex++
+                DiaryStore.add(
+                    "mpv硬解静默回退：$failed 首帧后 hwdec-current=$actual，" +
+                        "改 ${HWDEC_CHAIN[hwdecIndex]} 重载 " +
+                        "主机 ${hostOf(request.url)}",
+                )
+                executeLoad(request.copy(startMs = positionMs()))
+            }
+        }, 800)
+    }
+
+    /**
+     * 262 周期播放日记：当前页播放中每 5 秒一条（每条流
+     * 上限 40 条约 200 秒，防冲掉 500 条环形日记），带硬解/
+     * vo/丢帧/缓存水位——253-261 无日记无从定位卡顿，此后
+     * 启动补发即可见。预载/暂停不记。
+     */
+    private fun startStatsDiary() {
+        if (statsRunnable != null) return
+        val runnable = object : Runnable {
+            override fun run() {
+                if (released || currentLoad == null) {
+                    statsRunnable = null
+                    return
+                }
+                if (currentLoad?.preload != true && firstFrameSeen &&
+                    surfaceAttached && isPlaying && statsCount < 40
+                ) {
+                    statsCount++
+                    DiaryStore.add(
+                        "mpv播放状态#$statsCount：位置=${positionMs()}ms " +
+                            "hwdec=${propString("hwdec-current")} " +
+                            "vo=${propString("current-vo")} " +
+                            "丢帧=${propString("frame-drop-count")} " +
+                            "解码丢帧=${propString("decoder-frame-drop-count")} " +
+                            "缓存=${propString("demuxer-cache-duration")}s " +
+                            "等缓存=${propString("paused-for-cache")}",
+                    )
+                }
+                main.postDelayed(this, 5_000)
+            }
+        }
+        statsRunnable = runnable
+        main.postDelayed(runnable, 5_000)
+    }
+
+    private fun stopStatsDiary() {
+        statsRunnable?.let { main.removeCallbacks(it) }
+        statsRunnable = null
     }
 
     /**
@@ -484,9 +575,10 @@ class MpvEngine private constructor(
         if (released) return
         // 预载页变当前页：缓存上限放宽回正常档（见 executeLoad）
         if (currentLoad?.preload == true) {
-            setOption("cache-secs", "60")
-            setOption("demuxer-max-bytes", "64MiB")
-            setOption("demuxer-readahead-secs", "15")
+            setOption("cache-secs", "30")
+            setOption("demuxer-max-bytes", "32MiB")
+            setOption("demuxer-max-back-bytes", "8MiB")
+            setOption("demuxer-readahead-secs", "10")
             currentLoad = currentLoad?.copy(preload = false)
             DiaryStore.add(
                 "mpv预载转当前：主机 ${hostOf(currentLoad?.url)} " +
@@ -622,6 +714,7 @@ class MpvEngine private constructor(
         if (released || parked) return
         surfaceWait?.let { main.removeCallbacks(it) }
         surfaceWait = null
+        stopStatsDiary()
         pendingLoad = null
         if (currentLoad != null) suppressEndFileCount++
         currentLoad = null
@@ -644,7 +737,9 @@ class MpvEngine private constructor(
     }
 
     companion object {
-        private val HWDEC_CHAIN = listOf("mediacodec-copy", "mediacodec", "no")
+        // 262: mediacodec 直出优先（旧 copy 首选每帧 CPU 拷贝，
+        // 首页卡顿主因）；copy 仅作回退，no 为软解兜底
+        private val HWDEC_CHAIN = listOf("mediacodec", "mediacodec-copy", "no")
         private val OPTIONAL_OPTIONS = setOf("curl-enabled", "cache-pause-initial", "profile", "stream-buffer-size", "hr-seek")
         private const val MAX_LOG_DIARY = 6
         private const val SURFACE_WAIT_MS = 3_000L

@@ -1445,7 +1445,10 @@ fun LvguoApp(
                   !showFileSources && !showDiagnostics &&
                   libraryShowId == null && !showLibrarySettings
               GlassBottomBar(
-                  hazeState,
+                  // 262: feed 全屏时底栏不用真模糊——Haze 模糊的
+                  // 是海报层而非视频 surface，每帧离屏渲染纯
+                  // 浪费；传 null 走假玻璃分支，其余页保留真玻璃
+                  if (immersive) null else hazeState,
                   selectedIndex = if (anySelected) {
                       visibleTabs.indexOf(tab)
                   } else {

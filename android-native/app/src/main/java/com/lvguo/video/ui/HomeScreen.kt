@@ -1649,17 +1649,10 @@ private fun FeedPage(
         Modifier.fillMaxWidth().height(pageHeight)
             .background(Color.Black)
     ) {
-        // 海报恒为底层（2.5.2 真机纯黑屏根源：旧版只要借到
-        // 播放器就撤掉海报只剩 PlayerView，首帧没出来/起播
-        // 失败/被仲裁暂停时 surface 是纯黑，用户只看到黑屏+
-        // 胶囊）。现在：海报打底 → 播放器 → 首帧前海报覆盖层
-        // 压在 surface 之上（SurfaceView 的黑洞在窗口之下，
-        // Compose 覆盖层画在其上），首帧到才撤覆盖层露视频。
-        // 封面本身载入失败时 CoverImage 占位底+图标，也不纯黑。
-        CoverImage(
-            drama.coverUrl, drama.title, Modifier.fillMaxSize(),
-            blur = blurCover, maxPixelSize = 720,
-        )
+        // 262 海报单层（旧版底层+覆盖层双份全屏解码绘制，
+        // 首帧后底层仍在视频下每帧合成）：当前页首帧前覆盖
+        // 层挡 surface 黑洞、首帧到即撤；非当前/无播放器页
+        // 只画一层海报（见下方）。feed 封面 720→512 减解码。
         if ((player != null || mpvEngine != null) && isCurrent) {
             if (mpvEngine != null) {
                 MpvSurface(
@@ -1683,7 +1676,9 @@ private fun FeedPage(
                         setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM) // feed 全屏裁切填满（iOS 同口径，无黑边）
                     }
                 },
-                update = { it.player = player; it.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM) },
+                // 262: 同 player 不重设（重设触发 surface 重绑/
+                // 首帧重走）；resize 模式 factory 已定
+                update = { if (it.player !== player) it.player = player },
                 modifier = Modifier.fillMaxSize().clickable {
                     userPaused = !userPaused
                 },
@@ -1701,7 +1696,7 @@ private fun FeedPage(
                     CoverImage(
                         drama.coverUrl, drama.title,
                         Modifier.fillMaxSize(),
-                        blur = blurCover, maxPixelSize = 720,
+                        blur = blurCover, maxPixelSize = 512,
                     )
                     if (!userPaused && errorText.isEmpty()) {
                         CircularProgressIndicator(
@@ -1723,6 +1718,12 @@ private fun FeedPage(
                     )
                 }
             }
+        }
+        if (!isCurrent || (player == null && mpvEngine == null)) {
+            CoverImage(
+                drama.coverUrl, drama.title, Modifier.fillMaxSize(),
+                blur = blurCover, maxPixelSize = 512,
+            )
         }
         // 错误/取流态叠在海报（及覆盖层）之上，任何分支都看得见：
         // 旧版只在「无播放器」分支显示，借到播放器后失败即黑屏

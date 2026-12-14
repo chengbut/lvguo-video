@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 261 // 261 全检测修复：surface/engine池/更新指纹/登录/日记/封面/弹幕/显示
+        versionCode = 262 // 262 首页卡顿：mediacodec直出/预载限流/玻璃去模糊/海报单层/播放日记周期上报
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"
