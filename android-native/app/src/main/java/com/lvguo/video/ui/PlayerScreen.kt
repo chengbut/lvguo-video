@@ -2240,7 +2240,7 @@ fun PlayerScreen(
                         .padding(start = sideStart + 10.dp)
                         .size(if (configuration.screenWidthDp < 360) 48.dp else 54.dp)
                         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                        .background(Color(0xFFFF9F2E).copy(alpha = 0.38f), RoundedCornerShape(50))
+                        .background(Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
                         .clickable { locked = false; pokeChrome() },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -2482,7 +2482,7 @@ fun PlayerScreen(
                         .padding(start = sideStart + 8.dp)
                         .size(if (configuration.screenWidthDp < 360) 48.dp else 54.dp)
                         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                        .background(Color(0xFFFF9F2E).copy(alpha = 0.38f), RoundedCornerShape(50))
+                        .background(Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
                         .clickable { locked = true },
                     contentAlignment = Alignment.Center,
                 ) {

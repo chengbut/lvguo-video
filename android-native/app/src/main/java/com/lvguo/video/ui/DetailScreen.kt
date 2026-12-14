@@ -238,7 +238,7 @@ fun DetailScreen(
             }
             .let { if (descending) it.reversed() else it }
     }
-    val primary = MaterialTheme.colorScheme.primary
+    val primary = MaterialTheme.colorScheme.onSurface // 263 强调文字中性色，不用丑红橙
     val notice = localNotice ?: noticeText ?: when {
         detailMismatch -> "这部剧的详情对不上，已取消续播"
         !sourceInstalled -> "源模块未安装或已停用" +

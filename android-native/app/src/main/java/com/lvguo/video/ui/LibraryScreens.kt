@@ -1011,6 +1011,90 @@ private fun ValueRow(title: String, value: String, onClick: () -> Unit = {}) {
     }
 }
 
+/** 263 调整项液态玻璃弹出选项：点行从底部弹玻璃选项卡，
+ *  不再点一下轮换一个值；弹窗靠下不遮挡上方信息。 */
+@Composable
+private fun ChoiceRow(
+    title: String,
+    value: String,
+    options: List<Pair<String, String>>,
+    onPick: (String) -> Unit,
+) {
+    var open by remember { mutableStateOf(false) }
+    ValueRow(title, value) { open = true }
+    if (open) {
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { open = false },
+            properties = androidx.compose.ui.window.DialogProperties(
+                usePlatformDefaultWidth = false,
+            ),
+        ) {
+            Box(
+                Modifier.fillMaxSize().clickable { open = false },
+                contentAlignment = Alignment.BottomCenter,
+            ) {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 24.dp)
+                        .glassSurface(
+                            RoundedCornerShape(28.dp),
+                            elevation = 10.dp, specular = true,
+                        )
+                        .background(
+                            MaterialTheme.colorScheme.surface
+                                .copy(alpha = 0.72f),
+                            RoundedCornerShape(28.dp),
+                        )
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        title, fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(
+                            horizontal = 8.dp, vertical = 4.dp,
+                        ),
+                    )
+                    options.forEach { (key, label) ->
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(
+                                    if (label == value) {
+                                        MaterialTheme.colorScheme.onSurface
+                                            .copy(alpha = 0.10f)
+                                    } else {
+                                        Color.Transparent
+                                    },
+                                )
+                                .clickable {
+                                    onPick(key)
+                                    open = false
+                                }
+                                .padding(
+                                    horizontal = 14.dp, vertical = 13.dp,
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                label, fontSize = 15.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (label == value) {
+                                LvIconView(
+                                    LvIcon.CHECK, size = 15.dp,
+                                    tint = MaterialTheme
+                                        .colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun SectionTitle(text: String) {
     Text(
@@ -1608,36 +1692,32 @@ fun MineScreen(
                     if (expandedSection == "外观") null else "外观"
             },
         ) {
-            ValueRow("外观", settings.appearance) {
-                val opts = listOf("跟随系统", "浅色", "深色")
-                onSettingsChange(settings.copy(
-                    appearance = opts[(opts.indexOf(settings.appearance) + 1).mod(opts.size)]))
-            }
+            ChoiceRow(
+                "外观", settings.appearance,
+                listOf("跟随系统", "浅色", "深色").map { it to it },
+            ) { onSettingsChange(settings.copy(appearance = it)) }
             SwitchRow("纯黑背景", "深色下背景纯黑", settings.pureBlack) {
                 onSettingsChange(settings.copy(pureBlack = it))
             }
-            ValueRow("主题色", when (settings.themeColor) {
+            ChoiceRow("主题色", when (settings.themeColor) {
                 "white" -> "白色"; "rose" -> "玫红"; "amber" -> "琥珀"
                 "teal" -> "青绿"; "blue" -> "海蓝"; "violet" -> "蓝紫"
                 else -> "暖橙"
-            }) {
-                val opts = listOf("white", "orange", "rose", "amber", "teal", "blue", "violet")
-                val cur = if (settings.themeColor in opts) settings.themeColor else "orange"
-                onSettingsChange(settings.copy(
-                    themeColor = opts[(opts.indexOf(cur) + 1).mod(opts.size)]))
-            }
+            }, listOf(
+                "white" to "白色", "orange" to "暖橙", "rose" to "玫红",
+                "amber" to "琥珀", "teal" to "青绿", "blue" to "海蓝",
+                "violet" to "蓝紫",
+            )) { onSettingsChange(settings.copy(themeColor = it)) }
             SwitchRow("跟随系统取色", "Android 12+ 跟随壁纸取色", settings.followSystemColor) {
                 onSettingsChange(settings.copy(followSystemColor = it))
             }
-            ValueRow("界面模式", when (settings.displayMode) {
+            ChoiceRow("界面模式", when (settings.displayMode) {
                 "television" -> "电视"; "phone" -> "手机"; "pad" -> "平板"
                 else -> "自动识别设备"
-            }) {
-                val opts = listOf("auto", "television", "phone", "pad")
-                val cur = if (settings.displayMode in opts) settings.displayMode else "auto"
-                onSettingsChange(settings.copy(
-                    displayMode = opts[(opts.indexOf(cur) + 1).mod(opts.size)]))
-            }
+            }, listOf(
+                "auto" to "自动识别设备", "television" to "电视",
+                "phone" to "手机", "pad" to "平板",
+            )) { onSettingsChange(settings.copy(displayMode = it)) }
             // 外观三件套 + 封面模糊（对照 iOS AppearanceSettingsView 文案/顺序）
             SwitchRow(
                 "在主页底栏显示历史",
@@ -1713,23 +1793,41 @@ fun MineScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
             )
-            ValueRow("默认倍速", "${settings.defaultSpeed}x") {
-                val speeds = listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
-                val next = speeds[(speeds.indexOf(settings.defaultSpeed) + 1).mod(speeds.size)]
-                onSettingsChange(settings.copy(defaultSpeed = next))
+            ChoiceRow(
+                "默认倍速", "${settings.defaultSpeed}x",
+                listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
+                    .map { it.toString() to "${it}x" },
+            ) {
+                onSettingsChange(
+                    settings.copy(defaultSpeed = it.toFloat()),
+                )
             }
             SwitchRow("默认静音播放", "打开后每次进播放先静音，点音量按钮恢复声音", settings.startMuted) {
                 onSettingsChange(settings.copy(startMuted = it))
             }
-            ValueRow("跳过片头", if (settings.skipIntroSec == 0) "关闭" else "${settings.skipIntroSec} 秒") {
-                val opts = listOf(0, 5, 10, 15, 30)
-                onSettingsChange(settings.copy(
-                    skipIntroSec = opts[(opts.indexOf(settings.skipIntroSec) + 1).mod(opts.size)]))
+            ChoiceRow(
+                "跳过片头",
+                if (settings.skipIntroSec == 0) "关闭"
+                else "${settings.skipIntroSec} 秒",
+                listOf(0, 5, 10, 15, 30).map {
+                    it.toString() to if (it == 0) "关闭" else "$it 秒"
+                },
+            ) {
+                onSettingsChange(
+                    settings.copy(skipIntroSec = it.toInt()),
+                )
             }
-            ValueRow("跳过片尾", if (settings.skipOutroSec == 0) "关闭" else "${settings.skipOutroSec} 秒") {
-                val opts = listOf(0, 10, 30, 60, 90)
-                onSettingsChange(settings.copy(
-                    skipOutroSec = opts[(opts.indexOf(settings.skipOutroSec) + 1).mod(opts.size)]))
+            ChoiceRow(
+                "跳过片尾",
+                if (settings.skipOutroSec == 0) "关闭"
+                else "${settings.skipOutroSec} 秒",
+                listOf(0, 10, 30, 60, 90).map {
+                    it.toString() to if (it == 0) "关闭" else "$it 秒"
+                },
+            ) {
+                onSettingsChange(
+                    settings.copy(skipOutroSec = it.toInt()),
+                )
             }
             SwitchRow("播放时保持屏幕常亮", "", settings.keepScreenAwake) {
                 onSettingsChange(settings.copy(keepScreenAwake = it))
