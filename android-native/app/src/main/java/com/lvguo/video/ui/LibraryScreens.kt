@@ -1336,17 +1336,6 @@ private fun MineEntryCard(
                 }
             }
         }
-        AnimatedVisibility(
-            visible = false,
-            enter = expandVertically(
-                tween(lvMotionDuration(LvMotion.MEDIUM), easing = LvMotion.enter),
-            ) + fadeIn(tween(lvMotionDuration(LvMotion.MEDIUM))),
-            exit = shrinkVertically(
-                tween(lvMotionDuration(LvMotion.MEDIUM), easing = LvMotion.exit),
-            ) + fadeOut(tween(lvMotionDuration(LvMotion.SHORT))),
-        ) {
-            Column(Modifier.padding(bottom = 10.dp)) { content() }
-        }
     }
 }
 
@@ -2514,7 +2503,6 @@ fun ResourcesScreen(
     onBack: () -> Unit = {},
     onSetCurrent: (UiModuleItem) -> Unit = {},
     onToggleEnabled: (UiModuleItem, Boolean) -> Unit = { _, _ -> },
-    onCycleHomeMode: (UiModuleItem) -> Unit = {},
     onSetModuleHomeMode: (UiModuleItem, String) -> Unit = { _, _ -> },
     onInstallFromUrl: (String) -> Unit = {},
     onInstallFromFile: () -> Unit = {},

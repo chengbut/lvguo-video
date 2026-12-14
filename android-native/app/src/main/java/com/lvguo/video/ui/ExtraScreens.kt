@@ -71,7 +71,7 @@ fun LoginWebViewScreen(
     var autoRetryCount by remember { mutableStateOf(0) }
     // 主框架出错后紧跟的 onPageFinished 不许把错误文案清掉
     var httpErrorPending by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().lvEntrance()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -484,7 +484,7 @@ fun DiagnosticsScreen(
             CrashReporter.pendingText(context)
         }
     }
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().lvEntrance()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,

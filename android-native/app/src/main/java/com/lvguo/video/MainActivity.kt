@@ -1334,7 +1334,6 @@ fun LvguoApp(
                         onBack = { showResources = false },
                         onSetCurrent = { appState.setCurrentModule(it) },
                         onToggleEnabled = { m, on -> appState.setModuleEnabled(m, on) },
-                        onCycleHomeMode = { appState.cycleHomeMode() },
                         onSetModuleHomeMode = { m, mode ->
                             appState.setModuleHomeMode(m.id, mode)
                         },

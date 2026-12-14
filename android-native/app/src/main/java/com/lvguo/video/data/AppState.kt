@@ -4102,10 +4102,6 @@ class AppState(context: Context) {
         return ModuleManifest.parse(data)
     }
 
-    fun cycleHomeMode() {
-        updateHomeMode(if (homeMode == HomeMode.FEED) HomeMode.GRID else HomeMode.FEED)
-    }
-
     // MARK: - 下载
 
     fun downloadChapter(drama: UiDrama, chapterIndex: Int) {

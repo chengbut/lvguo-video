@@ -36,8 +36,8 @@ object CoverLoader {
     // 固定 64MB 会挤爆。取 maxMemory 的 1/8，夹在 16~64MB。
     private val MEMORY_LIMIT_BYTES: Int =
         (Runtime.getRuntime().maxMemory() / 8)
-            .coerceIn(16L shl 20, 64L shl 20).toInt()
-    private const val DISK_LIMIT_BYTES = 200L shl 20
+            .coerceIn(12L shl 20, 48L shl 20) // 290内存精简.toInt()
+    private const val DISK_LIMIT_BYTES = 120L shl 20
     private const val PREFETCH_CONCURRENCY = 6
     // 单图下载/落盘封顶：封面正常几百 KB，超限多半是
     // 图床返回了原图/错误页，无界 readBytes 会 OOM。

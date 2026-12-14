@@ -235,7 +235,7 @@ private fun SourceListScreen(
     onSetCurrent: (FileSource) -> Unit,
     onOpenGroups: (FileSource) -> Unit,
 ) {
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().lvEntrance()) {
         FsTopBar("文件源", onBack)
         Row(
             Modifier.padding(horizontal = 16.dp),
@@ -372,7 +372,7 @@ private fun FileSourceTypePickerScreen(
     onBack: () -> Unit,
     onPick: (FileSourceType) -> Unit,
 ) {
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().lvEntrance()) {
         FsTopBar("添加文件源", onBack)
         LazyColumn(
             Modifier.fillMaxSize(),
@@ -478,7 +478,7 @@ private fun FileSourceFormScreen(
         return
     }
 
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().lvEntrance()) {
         FsTopBar("添加${type.label}", onBack) {
             TextButton(
                 enabled = canSave,
@@ -746,7 +746,7 @@ private fun FileBrowserScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().lvEntrance()) {
         FsTopBar(source.name, {
             if (stack.size > 1) stack = stack.dropLast(1) else onBack()
         }) {
@@ -1041,7 +1041,7 @@ private fun HttpSourceOpenScreen(
     onPlay: () -> Unit,
     onDownload: () -> Unit,
 ) {
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().lvEntrance()) {
         FsTopBar(source.name, onBack)
         Column(
             Modifier.fillMaxSize().padding(24.dp),
@@ -1122,7 +1122,7 @@ private fun CloudLoginScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().lvEntrance()) {
         FsTopBar("登录${type.label}（实验）", onBack) {
             if (busy) {
                 CircularProgressIndicator(Modifier.size(20.dp))

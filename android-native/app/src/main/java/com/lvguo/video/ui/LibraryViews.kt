@@ -279,7 +279,7 @@ fun LibraryShowScreen(
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     var infoNote by remember { mutableStateOf<String?>(null) }
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().lvEntrance()) {
         LibTopBar(show?.title ?: "片库", onBack) {
             if (show != null) {
                 Box {
@@ -508,7 +508,7 @@ fun RebindShowScreen(
 
     LaunchedEffect(show.id) { search() }
 
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().lvEntrance()) {
         LibTopBar("重新匹配", onBack) {
             TextButton(
                 onClick = onBack,
@@ -665,7 +665,7 @@ fun LibrarySettingsScreen(
     onBack: () -> Unit,
 ) {
     var keyText by remember { mutableStateOf("") }
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().lvEntrance()) {
         LibTopBar("片库设置", onBack) {
             TextButton(
                 onClick = onBack,
