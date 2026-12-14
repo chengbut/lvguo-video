@@ -1201,17 +1201,11 @@ fun HomeScreen(
                                     page == pager.currentPage + 1
                                 }
                             }
-                            val isPrevPage by remember(page) {
-                                derivedStateOf {
-                                    page == pager.currentPage - 1
-                                }
-                            }
                             FeedPage(
                                 drama = drama,
                                 pageHeight = pageHeight,
                                 isCurrent = isCurrentPage,
                                 isNext = isNextPage,
-                                isPrev = isPrevPage,
                                 feedActive = feedActive,
                                 blurCover = blurCovers,
                                 variants = feedVariants[drama.id].orEmpty(),
@@ -1337,7 +1331,6 @@ private fun FeedPage(
     pageHeight: Dp,
     isCurrent: Boolean,
     isNext: Boolean = false,
-    isPrev: Boolean = false,
     feedActive: Boolean = true,
     blurCover: Boolean = false,
     /** 本条全部变体（VariantGate 探测排序，首项默认）；播放失败
@@ -1472,10 +1465,6 @@ private fun FeedPage(
         }
     }
 
-    // 服务端已标看过的同步进影子池 watched 集（1.7）
-    LaunchedEffect(drama.id, drama.watched) {
-    }
-
     // 所有权：acquire 从影子池借出（或新建并 prepare），本页持有；
     // 下方 DisposableEffect 离开时 park 交回或出错释放，只交一次。
     val player = if (showPlayer && variant != null) {
@@ -1581,9 +1570,6 @@ private fun FeedPage(
                     player.videoSize.width > 0
                 ) {
                     firstFrameSeen = true
-                }
-                // 实际看了 3 秒以上记入 watched 集（1.7）
-                if (positionMs.longValue > 3_000) {
                 }
                 delay(1000)
             }

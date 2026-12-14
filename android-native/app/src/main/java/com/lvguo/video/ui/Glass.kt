@@ -133,8 +133,6 @@ fun glassDark(): Boolean {
 
 /** 玻璃三段渐变色（老版 LiquidGlass gradient 原值，见上）。 */
 @Composable
-fun glassGradientColors(): List<Color> = glassGradientColorsFor(glassDark())
-
 // 264 照参照截图重做：通透胶囊，背景透出带色。旧渐变奶白
 // 过重（亮 .34/.14/.24）压在彩色内容上发灰发闷；降到近透明，
 // 只留一层极淡白雾，玻璃感靠细亮边 + 上沿柔光撑。
