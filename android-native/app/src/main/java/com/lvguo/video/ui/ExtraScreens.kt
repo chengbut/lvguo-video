@@ -68,7 +68,7 @@ fun LoginWebViewScreen(
 ) {
     var loadError by remember { mutableStateOf("") }
     var loginWebViewRef by remember { mutableStateOf<WebView?>(null) }
-    var autoRetried by remember { mutableStateOf(false) }
+    var autoRetryCount by remember { mutableStateOf(0) }
     // 主框架出错后紧跟的 onPageFinished 不许把错误文案清掉
     var httpErrorPending by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize()) {
@@ -108,7 +108,7 @@ fun LoginWebViewScreen(
                 )
                 TextButton(onClick = {
                     loadError = ""
-                    autoRetried = false
+                    autoRetryCount = 0
                     loginWebViewRef?.reload()
                 }) { Text("重新加载") }
             }
@@ -266,12 +266,16 @@ fun LoginWebViewScreen(
                                 loadError = "登录页被服务端拒绝" +
                                     "（HTTP $status），正在自动重试…"
                                 if ((status == 403 || status >= 500) &&
-                                    !autoRetried
+                                    autoRetryCount < 3
                                 ) {
-                                    autoRetried = true
+                                    // 263: 502 网关瞬时故障多重试
+                                    // 两次，退避递增，重载原地址
+                                    // （含 sharecode）不 reload 错误页
+                                    autoRetryCount++
                                     val webView = view
+                                    val delayMs = 1500L * autoRetryCount
                                     webView?.postDelayed(
-                                        { webView.reload() }, 1500,
+                                        { webView.loadUrl(url) }, delayMs,
                                     )
                                 } else {
                                     loadError = "登录页打开失败" +

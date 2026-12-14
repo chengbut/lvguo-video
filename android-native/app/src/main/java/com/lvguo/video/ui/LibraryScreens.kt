@@ -1173,19 +1173,19 @@ private fun MineEntryCard(
     )
     Column(
         Modifier.fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(28.dp))
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(20.dp))
             .background(iosCardColor())
             .border(
                 1.dp,
                 MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
-                RoundedCornerShape(28.dp),
+                RoundedCornerShape(20.dp),
             ),
     ) {
         Row(
-            Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(28.dp))
+            Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(20.dp))
                 .clickable { onToggle() }
-                .padding(horizontal = 20.dp, vertical = 18.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             MineEntryIcon(kind)
@@ -1194,7 +1194,7 @@ private fun MineEntryCard(
                 Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                Text(title, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 Text(
                     subtitle, fontSize = 13.sp, maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -1208,8 +1208,44 @@ private fun MineEntryCard(
                 modifier = Modifier.rotate(chevronRotation),
             )
         }
+        // 263 二级菜单点进去换一个界面：展开即全屏二级页
+        // （返回钮+标题+内容），不再手风琴挤在我的页里
+        if (expanded) {
+            androidx.compose.ui.window.Dialog(
+                onDismissRequest = onToggle,
+                properties = androidx.compose.ui.window.DialogProperties(
+                    usePlatformDefaultWidth = false,
+                ),
+            ) {
+                Column(
+                    Modifier.fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 32.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier.glassSurface(
+                                RoundedCornerShape(50), elevation = 2.dp,
+                            ).clickable { onToggle() }
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                        ) { Text("返回", fontSize = 15.sp) }
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            title, fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    content()
+                }
+            }
+        }
         AnimatedVisibility(
-            visible = expanded,
+            visible = false,
             enter = expandVertically(
                 tween(lvMotionDuration(LvMotion.MEDIUM), easing = LvMotion.enter),
             ) + fadeIn(tween(lvMotionDuration(LvMotion.MEDIUM))),
@@ -1452,7 +1488,7 @@ fun MineScreen(
                         .copy(alpha = 0.05f),
                     RoundedCornerShape(28.dp),
                 )
-                .padding(horizontal = 20.dp, vertical = 18.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
