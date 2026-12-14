@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 278 // 278 首页真随机 首播并行预热 登录502重试
+        versionCode = 279 // 279 首页滑动/首播/保活 导航方圆拖动
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

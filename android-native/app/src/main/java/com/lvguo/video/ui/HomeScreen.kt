@@ -1194,6 +1194,7 @@ fun HomeScreen(
                             // prepare，滑到即播（有界预备池，
                             // 只预备下一条）
                             beyondViewportPageCount = 1, // 261: 两侧各2页预组合过宽
+                            key = { page -> items[page].id },
                             pageSpacing = 0.dp,
                         ) { page ->
                             val drama = items[page]
@@ -1772,7 +1773,7 @@ private fun FeedPage(
                     CoverImage(
                         drama.coverUrl, drama.title,
                         Modifier.fillMaxSize(),
-                        blur = blurCover, maxPixelSize = 512,
+                        blur = blurCover, maxPixelSize = 384,
                     )
                     if (!userPaused && errorText.isEmpty()) {
                         CircularProgressIndicator(
@@ -1798,7 +1799,7 @@ private fun FeedPage(
         if (!isCurrent || (player == null && mpvEngine == null)) {
             CoverImage(
                 drama.coverUrl, drama.title, Modifier.fillMaxSize(),
-                blur = blurCover, maxPixelSize = 512,
+                blur = blurCover, maxPixelSize = 384,
             )
         }
         // 错误/取流态叠在海报（及覆盖层）之上，任何分支都看得见：

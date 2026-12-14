@@ -304,6 +304,8 @@ class AppState(context: Context) {
     // 死循环，统一换 ConcurrentHashMap（in-flight 表同理）
     private val dramaRaw = ConcurrentHashMap<String, DramaItem>()
     private val chaptersRaw = ConcurrentHashMap<String, List<ChapterItem>>()
+    // 279 落盘第1集种子（跳过detail）
+    private val feedSeeds = ConcurrentHashMap<String, ChapterItem>()
     // "dramaId#chapter" -> (变体, 取址时刻)；新鲜度 300 秒（对齐 iOS episodeCache）
     private val variantCache =
         ConcurrentHashMap<String, Pair<List<UiVariant>, Long>>()
@@ -846,6 +848,8 @@ class AppState(context: Context) {
                 variantCache["$id#0"] = stream.variants to stream.savedAtMs
             }
         }
+        feedSeeds.clear()
+        feedSeeds.putAll(pool.seeds.filterKeys { it in mappedIds })
         feedPageIndex = 0
         feedPageItemId = head?.id ?: ""
         coldCachePublishedAt = now
@@ -889,9 +893,13 @@ class AppState(context: Context) {
             val categoryId = selectedCategoryId
             val hasMore = homeHasMore
             withContext(Dispatchers.IO) {
+                val seeds = items.mapNotNull { item ->
+                    chaptersRaw[item.id]?.firstOrNull()
+                        ?.let { item.id to it }
+                }.toMap()
                 CatalogCache.saveFeedPool(
                     appContext, moduleId, categoryId,
-                    items, hasMore, streams,
+                    items, hasMore, streams, seeds,
                 )
             }
         }
@@ -1724,11 +1732,20 @@ class AppState(context: Context) {
             if (fresh) inFlight.remove(key)
             val deferred = inFlight.computeIfAbsent(key) {
                 scope.async {
+                    // 279 种子跳过detail：只第1集可用，总集数
+                    // 用 drama.totalEpisodes 兜底传给模块
+                    val seed = if (chapterIndex == 0) {
+                        feedSeeds[drama.id]
+                    } else null
                     val chapters = chaptersRaw[drama.id]
+                        ?: seed?.let { listOf(it) }
                         ?: fetchDetailShared(drama, forceFresh = fresh).second
                     withContext(Dispatchers.IO) {
                         resolveVariantsBlocking(
                             drama, chapterIndex, chapters, probe,
+                            totalOverride = if (seed != null &&
+                                chaptersRaw[drama.id] == null
+                            ) drama.totalEpisodes else 0,
                         )
                     }
                 }.also { d ->
@@ -1807,6 +1824,7 @@ class AppState(context: Context) {
         chapterIndex: Int,
         chapters: List<ChapterItem>,
         probe: Boolean = true,
+        totalOverride: Int = 0,
     ): List<UiVariant> {
         val chapter = chapters.getOrNull(chapterIndex)
             ?: throw ModuleException("这一集不存在")
@@ -1817,7 +1835,7 @@ class AppState(context: Context) {
             title = drama.title, desc = drama.desc, coverURL = drama.coverUrl,
             totalEpisodes = drama.totalEpisodes,
         )
-        val plan = engine.resolveMedia(raw, chapter, chapterIndex, chapters.size)
+        val plan = engine.resolveMedia(raw, chapter, chapterIndex, totalOverride.takeIf { it > 0 } ?: chapters.size)
         val playable = plan.variants.filter { it.url.isNotEmpty() }
         if (playable.isEmpty()) {
             // 只有内嵌 playlistText 的变体暂无播放通道（ExoPlayer 需 URL）
@@ -2045,12 +2063,21 @@ class AppState(context: Context) {
         // 4 实例各占一条，当前高优先排队不被预载插队
         resolveFeed(current, highPriority = true)
         next?.let { resolveFeed(it, highPriority = false) }
-        next2?.let { resolveFeed(it, highPriority = false) }
+        // 279 下下条延后900ms：滑动动画/首播期间不抢池与带宽，
+        // 停稳后才预取；滑走由 wanted 校验作废
+        next2?.let { target ->
+            scope.launch {
+                delay(900L)
+                if (target.id in feedWantedIds) {
+                    resolveFeed(target, highPriority = false)
+                }
+            }
+        }
         if (coldGateReleased) revalidateFeedWindow()
         // detail 已并入 resolve 的合并表，不再单独 prefetchDetail
         // 重复打 detail；封面只预取当前+下一条
         CoverLoader.prefetch(
-            listOfNotNull(current.coverUrl, next?.coverUrl, next2?.coverUrl)
+            listOfNotNull(current.coverUrl, next?.coverUrl)
         )
         if (index >= items.size - 4) loadMoreHome()
     }

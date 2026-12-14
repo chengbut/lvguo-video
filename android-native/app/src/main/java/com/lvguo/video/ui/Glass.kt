@@ -13,6 +13,7 @@ import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -32,11 +33,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
@@ -56,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
@@ -456,10 +460,12 @@ fun GlassBottomBar(
     hazeState: HazeState? = null,
     selectedIndex: Int = -1,
     tabCount: Int = 0,
+    onDragSelect: (Int) -> Unit = {},
     content: @Composable RowScope.() -> Unit,
 ) {
-    // 277 导航栏压低：圆角 24 不再全圆胶囊
-    val shape = RoundedCornerShape(24.dp)
+    // 279 方圆：圆角 16（栏高54，24近半圆像椭圆/胶囊）
+    val shape = RoundedCornerShape(16.dp)
+    var dragXPx by remember { mutableFloatStateOf(-1f) }
     val dark = glassDark()
     val bg = MaterialTheme.colorScheme.background
     val realBlur = Build.VERSION.SDK_INT >= 31
@@ -514,11 +520,19 @@ fun GlassBottomBar(
             // 278 -1（子页）原位淡出，不滑回第一格
             var lastSelected by remember { mutableIntStateOf(selectedIndex.coerceAtLeast(0)) }
             SideEffect { if (selectedIndex >= 0) lastSelected = selectedIndex }
+            // 279 药丸跟手拖动：拖动中直跟手指，松手吸附最近段
+            val density = LocalDensity.current
             val indicatorX by animateDpAsState(
-                targetValue = segment * lastSelected + 5.dp,
+                targetValue = if (dragXPx >= 0f) {
+                    with(density) { dragXPx.toDp() }
+                } else {
+                    segment * lastSelected + 5.dp
+                },
                 // 277 导航切换：弹簧滑动（微回弹不抖），
                 // 减动效时 lvMotionDuration 归零走 tween
-                animationSpec = if (lvMotionDuration(LvMotion.INDICATOR) == 0) {
+                animationSpec = if (dragXPx >= 0f) {
+                    tween(0)
+                } else if (lvMotionDuration(LvMotion.INDICATOR) == 0) {
                     tween(0)
                 } else {
                     spring(
@@ -538,7 +552,7 @@ fun GlassBottomBar(
             )
             // 选中药丸（iOS 截图同款）：图标+标签背后的浅色
             // 胶囊（亮色近白、暗色白 18%），段间弹簧滑动
-            val indicatorShape = RoundedCornerShape(18.dp)
+            val indicatorShape = RoundedCornerShape(12.dp)
             Box(
                 Modifier.align(Alignment.CenterStart)
                     // 动画值在布局/绘制相位读，不逐帧重组整条底栏
@@ -598,7 +612,32 @@ fun GlassBottomBar(
             )
         }
         Row(
-            Modifier.height(54.dp),
+            Modifier.height(54.dp).pointerInput(tabCount, selectedIndex) {
+                if (tabCount <= 0 || selectedIndex < 0) return@pointerInput
+                val segmentPx = size.width.toFloat() / tabCount
+                val insetPx = 5.dp.toPx()
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        dragXPx = (offset.x - segmentPx / 2f)
+                            .coerceIn(insetPx, size.width - segmentPx + insetPx)
+                    },
+                    onHorizontalDrag = { change, dragAmount ->
+                        change.consume()
+                        val base = if (dragXPx >= 0f) dragXPx
+                            else segmentPx * selectedIndex + insetPx
+                        dragXPx = (base + dragAmount)
+                            .coerceIn(insetPx, size.width - segmentPx + insetPx)
+                    },
+                    onDragEnd = {
+                        val idx = kotlin.math.round(
+                            (dragXPx - insetPx) / segmentPx,
+                        ).toInt().coerceIn(0, tabCount - 1)
+                        dragXPx = -1f
+                        if (idx != selectedIndex) onDragSelect(idx)
+                    },
+                    onDragCancel = { dragXPx = -1f },
+                )
+            },
             verticalAlignment = Alignment.CenterVertically,
             content = content,
         )

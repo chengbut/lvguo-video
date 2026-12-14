@@ -2,6 +2,7 @@ package com.lvguo.video.data
 
 import android.content.Context
 import com.lvguo.video.module.CatalogCategory
+import com.lvguo.video.module.ChapterItem
 import com.lvguo.video.module.DramaItem
 import com.lvguo.video.module.ModuleJson
 import com.lvguo.video.ui.UiVariant
@@ -153,6 +154,8 @@ object CatalogCache {
         val items: List<DramaItem>,
         val hasMore: Boolean,
         val streams: Map<String, CachedStream>,
+        // 279 第1集种子：冷启动跳过 detail 直接 resolve
+        val seeds: Map<String, ChapterItem> = emptyMap(),
     )
 
     private fun feedPoolFileFor(context: Context, moduleId: String): File {
@@ -263,11 +266,31 @@ object CatalogCache {
                 }
             }
         }
+        val seeds = HashMap<String, ChapterItem>()
+        val rawSeeds = dict.optJSONObject("seeds")
+        if (rawSeeds != null) {
+            val keys = rawSeeds.keys()
+            while (keys.hasNext()) {
+                val dramaId = keys.next()
+                val entry = rawSeeds.optJSONObject(dramaId) ?: continue
+                val raw = entry.optJSONObject("raw") ?: JSONObject()
+                seeds[dramaId] = ChapterItem(
+                    id = ModuleJson.str(entry.opt("id")),
+                    title = ModuleJson.str(entry.opt("title")),
+                    episodeLabel = ModuleJson.str(entry.opt("episodeLabel")),
+                    referer = ModuleJson.str(entry.opt("referer")),
+                    mediaType = ModuleJson.str(entry.opt("mediaType")),
+                    season = ModuleJson.str(entry.opt("season")),
+                    raw = raw,
+                )
+            }
+        }
         return FeedPool(
             categoryId = ModuleJson.str(dict.opt("categoryId")),
             items = items,
             hasMore = ModuleJson.bool(dict.opt("hasMore")),
             streams = streams,
+            seeds = seeds,
         )
     }
 
@@ -278,6 +301,7 @@ object CatalogCache {
         items: List<DramaItem>,
         hasMore: Boolean,
         streams: Map<String, CachedStream>,
+        seeds: Map<String, ChapterItem> = emptyMap(),
     ) {
         if (moduleId.isEmpty() || items.isEmpty()) return
         val now = System.currentTimeMillis()
@@ -338,6 +362,37 @@ object CatalogCache {
                                         }
                                     },
                                 ),
+                        )
+                    }
+                },
+            )
+            .put(
+                "seeds",
+                JSONObject().apply {
+                    seeds.forEach { (dramaId, chapter) ->
+                        if (dramaId !in poolIds) return@forEach
+                        // raw 剔凭据类键，种子只留取流必需字段
+                        val raw = JSONObject()
+                        val names = chapter.raw.keys()
+                        while (names.hasNext()) {
+                            val name = names.next()
+                            val lower = name.lowercase()
+                            if ("token" in lower || "cookie" in lower ||
+                                "auth" in lower || "password" in lower ||
+                                lower == "key" || lower.endsWith("_key")
+                            ) continue
+                            raw.put(name, chapter.raw.opt(name))
+                        }
+                        put(
+                            dramaId,
+                            JSONObject()
+                                .put("id", chapter.id)
+                                .put("title", chapter.title)
+                                .put("episodeLabel", chapter.episodeLabel)
+                                .put("referer", chapter.referer)
+                                .put("mediaType", chapter.mediaType)
+                                .put("season", chapter.season)
+                                .put("raw", raw),
                         )
                     }
                 },

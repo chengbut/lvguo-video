@@ -68,6 +68,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -655,7 +656,8 @@ fun LvguoApp(
                                 )
                         }
                     )
-                    .hazeSource(hazeState)
+                    // 279 feed沉浸时不录hazeSource：整页离屏录制含Pager滑动必掉帧，底栏此时假玻璃
+                    .then(if (immersive) Modifier else Modifier.hazeSource(hazeState))
             ) {
                 val req = playRequest
                 val detail = detailDrama
@@ -1045,8 +1047,18 @@ fun LvguoApp(
                         )
                         }
                     }
-                    else -> when (tab) {
-                        Tab.HOME -> HomeScreen(
+                    else -> Box(Modifier.fillMaxSize()) {
+                        // 279 首页保活：常驻组合不销毁，切走只透明
+                        // 沉底（feedActive=false 已暂停），回首页
+                        // 不重建 Pager/播放器/封面，免卡顿
+                        Box(
+                            Modifier.fillMaxSize()
+                                .zIndex(if (tab == Tab.HOME) 1f else 0f)
+                                .graphicsLayer {
+                                    alpha = if (tab == Tab.HOME) 1f else 0f
+                                },
+                        ) {
+                        HomeScreen(
                             sourceName = appState.currentSourceName,
                             categories = appState.categories,
                             selectedCategoryId = appState.selectedCategoryId,
@@ -1144,6 +1156,14 @@ fun LvguoApp(
                                 appState.requestSearchSuggestions(it)
                             },
                         )
+                        }
+                        if (tab != Tab.HOME) {
+                        Box(
+                            Modifier.fillMaxSize().zIndex(1f)
+                                .background(scheme.background),
+                        ) {
+                        when (tab) {
+                        Tab.HOME -> Unit
                         Tab.HISTORY -> HistoryScreen(
                             items = appState.historyItems,
                             sourceName = appState.currentSourceName,
@@ -1315,6 +1335,9 @@ fun LvguoApp(
                             },
                             onBossKey = { onBossKey() },
                         )
+                        }
+                        }
+                        }
                     }
                 }
                 // 应用内迷你播放器（4.29）：右下角小窗，点按回播放页
@@ -1464,6 +1487,15 @@ fun LvguoApp(
                       -1
                   },
                   tabCount = visibleTabs.size,
+                  onDragSelect = { idx ->
+                      visibleTabs.getOrNull(idx)?.let { t ->
+                          tab = t; detailDrama = null
+                          showResources = false; showFileSources = false
+                          showDiagnostics = false; libraryShowId = null
+                          rebindShowId = null; showLibrarySettings = false
+                          fileBrowserSourceId = null
+                      }
+                  },
               ) {
                   visibleTabs.forEach { t ->
                       val selected = anySelected && tab == t
