@@ -710,9 +710,11 @@ fun PlayerScreen(
                                 // 263 竖屏视频小窗适配：用真实
                                 // 比例（9:16 等），不再写死 16:9
                                 Rational(
-                                    ((if (videoAspect > 0f) videoAspect
-                                    else 16f / 9f)
-                                        .coerceIn(1f / 2.39f, 2.39f) * 1000)
+                                    ((if (videoAspect > 0f) {
+                                        videoAspect
+                                    } else {
+                                        16f / 9f
+                                    }).coerceIn(1f / 2.39f, 2.39f) * 1000)
                                         .toInt(), 1000,
                                 ),
                             ).build()
@@ -2133,7 +2135,9 @@ fun PlayerScreen(
                         }
                 )
             }
-            // 滑集跟手卡：目标集封面+标题随拖动位移（>8dp 出现）
+            // 263 iOS同款整块切集：目标集全屏封面卡从边缘
+            // 跟手滑入（上滑下一集自下而上），松手过阈值切集，
+            // 不再是中心小卡。只做位移不重组视频层，保流畅。
             if (abs(episodeDragPx) > 24f) {
                 val targetIndex = if (episodeDragPx < 0) {
                     chapterIndex + 1
@@ -2142,27 +2146,49 @@ fun PlayerScreen(
                 }
                 val target = request.chapters.getOrNull(targetIndex)
                 if (target != null) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.align(Alignment.Center)
-                            .offset { IntOffset(0, episodeDragPx.toInt()) }
-                            .background(
-                                Color.Black.copy(alpha = 0.65f),
-                                RoundedCornerShape(16.dp),
-                            )
-                            .padding(16.dp),
+                    val spanPx = with(density) {
+                        configuration.screenHeightDp.dp.toPx()
+                    }
+                    val cardOffset = episodeDragPx +
+                        if (episodeDragPx < 0) spanPx else -spanPx
+                    Box(
+                        Modifier.fillMaxSize()
+                            .offset { IntOffset(0, cardOffset.toInt()) }
+                            .background(Color.Black),
                     ) {
                         CoverImage(
                             request.drama.coverUrl, request.drama.title,
-                            Modifier.size(width = 90.dp, height = 135.dp)
-                                .clip(RoundedCornerShape(10.dp)),
+                            Modifier.fillMaxSize(),
+                            maxPixelSize = 512,
                         )
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            target.title.ifBlank { "第 ${targetIndex + 1} 集" },
-                            color = Color.White, fontSize = 13.sp,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
+                        Column(
+                            Modifier.align(Alignment.BottomStart)
+                                .padding(20.dp)
+                                .background(
+                                    Color.Black.copy(alpha = 0.45f),
+                                    RoundedCornerShape(16.dp),
+                                )
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                        ) {
+                            Text(
+                                target.title.ifBlank {
+                                    "第 ${targetIndex + 1} 集"
+                                },
+                                color = Color.White, fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                if (episodeDragPx < 0) {
+                                    "松手播放下一集"
+                                } else {
+                                    "松手播放上一集"
+                                },
+                                color = Color.White.copy(alpha = 0.75f),
+                                fontSize = 13.sp,
+                            )
+                        }
                     }
                 }
             }
