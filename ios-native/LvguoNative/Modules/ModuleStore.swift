@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// 已安装模块在资源页的一行
@@ -198,7 +199,13 @@ final class ModuleStore: ObservableObject {
     /// 下载走流式累计（修复轮 15，H4）：旧版一次性把
     /// 整包读进内存、8MB 校验在下载完成后，超大响应
     /// 先占满内存；现累计字节一超上限立即取消并报错。
-    func installFromURL(_ urlString: String) async throws -> ModuleManifest {
+    /// expectedSHA256 给了（模块仓库清单的校验值）就
+    /// 在下载完成后、解压前校验包本体，镜像篡改/截
+    /// 断在此拦下（调用方换下一条线路重试）；nil/空
+    /// 串表示无校验值，跳过、靠包内 manifest 兜底。
+    func installFromURL(
+        _ urlString: String, expectedSHA256: String? = nil
+    ) async throws -> ModuleManifest {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
@@ -210,6 +217,22 @@ final class ModuleStore: ObservableObject {
         let data = try await PackageDownloader.download(
             request: request, limit: Self.packageLimit
         )
+        // 仓库清单给了 sha256 就先校验包本体再解压：
+        // 对不上说明这条线路的包被篡改/截断，不进安
+        // 装链，抛错让调用方换下一条线路
+        let expected = (expectedSHA256 ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if !expected.isEmpty {
+            let digest = SHA256.hash(data: data)
+                .map { String(format: "%02x", $0) }
+                .joined()
+            guard digest == expected else {
+                throw ModuleValidationError(
+                    message: "模块包校验失败：下载内容与仓库清单不一致，请换一条线路重试"
+                )
+            }
+        }
         // 解压+写盘挪出主线程（批次 D 主线程阻塞）：
         // 本类 @MainActor，旧版 installPackage 在主线
         // 程同步解压（main.js 上限 4MB）并写盘，安装

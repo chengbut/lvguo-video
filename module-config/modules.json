@@ -7,9 +7,8 @@
       "description": "红果短剧源：取流/稳定性/画质优化，官方变化自适应",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "sha256": "",
-      "size": 276130,
-      "note": "sha256 待补全（已知前缀 447fa751）"
+      "sha256": "447fa7516c5ec0f25996b00c9363eb95c681c5d2098502c99927cf3001fdbd1b",
+      "size": 276130
     },
     {
       "id": "hgai",
@@ -24,12 +23,12 @@
     {
       "id": "ai2048",
       "name": "2048AI短剧",
-      "version": "1.0.12",
-      "description": "2048AI短剧：取流双代理线/稳定性/画质优化，官方变化自适应，动态分类+三榜单+搜索联想",
+      "version": "1.0.11",
+      "description": "2048AI短剧。v1.0.11 适配绿果宿主：播放计划补 credentials/durationMs 对齐 MediaPlan 解析，修 resolveMedia 把宿主 0 基 index 当集号串集，章节补 referer，详情空标题守卫；能力只声明实际实现的 search/cover。",
       "adult": true,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
-      "sha256": "65f298595ac33ffaac7918eb168bf5046f34e87d894c21d23a9a0e7d22b8ba1a",
-      "size": 13602
+      "sha256": "98368062c21efb58ef1545fc62f3bb11d978bf371d6ea271e964acf0cc26c59b",
+      "size": 10964
     },
     {
       "id": "taiav",

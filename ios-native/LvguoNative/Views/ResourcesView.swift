@@ -26,6 +26,19 @@ struct ResourcesView: View {
     /// 最近一次打开登录页的模块 id（修复轮 39，关页
     /// 后经会话桥取回会话用）
     @State private var lastLoginModuleId: String?
+    /// 模块仓库清单（GitHub module-config/modules.json
+    /// 拉回的目录，面板每次打开重新拉，保证版本号是
+    /// 仓库当前的，不拿旧清单骗「已安装」）
+    @State private var catalogModules: [CatalogModule] = []
+    /// 仓库清单是否正在拉取（与手动 URL 安装的
+    /// installing 分开，两条路的状态互不冒充）
+    @State private var catalogLoading = false
+    /// 仓库清单拉取失败的文案；成功或重试时清空
+    @State private var catalogError: String?
+    /// 正在从仓库安装的模块 id；非 nil 时仓库里所有
+    /// 行的按钮都禁用——同时只装一个，防连点把同一
+    /// 模块的安装链跑两遍互相覆盖
+    @State private var installingCatalogId: String?
     /// 全屏呈现时的关页回调（2.2.21）：「我的」里经
     /// fullScreenCover 打开时给，底栏页签打开时为
     /// nil——本页自带 NavigationStack，关页按钮挂在
@@ -439,13 +452,16 @@ struct ResourcesView: View {
 
     // MARK: - 安装
 
-    /// 「添加站源模块」面板（修复轮 11 第 7 项）：两条
-    /// 安装路与 Flutter 添加对话框一致——选择本地文件
-    /// （文件导入 → installPackage，与 URL 安装同一条
-    /// 安装链）/ 输入下载地址（installFromURL）
+    /// 「添加站源模块」面板（修复轮 11 第 7 项）：三条
+    /// 安装路——模块仓库（从 GitHub 仓库 module-config
+    /// 拉清单点装，软件不再内置模块后这是主入口，放
+    /// 最上方）/ 选择本地文件（文件导入 →
+    /// installPackage，与 URL 安装同一条安装链）/ 输入
+    /// 下载地址（installFromURL）
     private var addModuleSheet: some View {
         NavigationStack {
             List {
+                catalogSection
                 Section {
                     Button {
                         showAddModule = false
@@ -472,7 +488,10 @@ struct ResourcesView: View {
                             Text("下载并安装")
                         }
                     }
-                    .disabled(installURL.trimmingCharacters(in: .whitespaces).isEmpty || installing)
+                    // 仓库正在装时手动这条也锁住：两条路
+                    // 共用同一条安装链，并发装两个模块会
+                    // 互相抢当前源
+                    .disabled(installURL.trimmingCharacters(in: .whitespaces).isEmpty || installing || installingCatalogId != nil)
                 }
                 if let message {
                     Section {
@@ -482,6 +501,10 @@ struct ResourcesView: View {
                     }
                 }
             }
+            // 面板一打开就拉仓库清单（.task 随 sheet 出
+            // 现触发、关掉自动取消）；每次打开都重拉，
+            // 仓库刚更新的版本不用重启 app 就能看到
+            .task { await loadCatalog() }
             .navigationTitle("添加站源模块")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -527,6 +550,183 @@ struct ResourcesView: View {
         } catch {
             message = "\(error)"
         }
+    }
+
+    // MARK: - 模块仓库
+
+    /// 「模块仓库」区：清单来自 GitHub 仓库的
+    /// module-config，点安装即下载。状态四种——拉取
+    /// 中 / 拉取失败（可重试）/ 仓库为空 / 模块列表；
+    /// 已有旧清单时重拉不清空列表，避免面板闪一下
+    /// 变空白，失败也保留旧列表能继续装
+    private var catalogSection: some View {
+        Section {
+            if catalogModules.isEmpty, catalogLoading {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在拉取模块仓库…")
+                        .foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 44)
+            } else if catalogModules.isEmpty, let catalogError {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(catalogError)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        Task { await loadCatalog() }
+                    } label: {
+                        Label("重试", systemImage: "arrow.clockwise")
+                            .lineLimit(1)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            } else if catalogModules.isEmpty {
+                Text("仓库里暂时没有模块。")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(catalogModules) { module in
+                    catalogRow(module)
+                }
+            }
+        } header: {
+            Text("模块仓库")
+        } footer: {
+            Text("模块来自 GitHub 仓库 chengbut/lvguo-video 的 module-config 目录，点「安装」即下载安装；仓库更新后这里会出现「更新」。")
+        }
+    }
+
+    /// 仓库里的一行：名字 + 版本（+ 成人徽标）/
+    /// 说明 / 大小，行尾按钮按安装状态走——未装
+    /// 「安装」、装了但仓库版更新「更新」、已是最新
+    /// 「已安装」禁用。状态直接读 store.modules，
+    /// 装完一行不用手动刷新，行自己变「已安装」
+    private func catalogRow(_ module: CatalogModule) -> some View {
+        let installed = store.modules.first { $0.id == module.id }
+        let hasUpdate = installed != nil
+            && ModuleCatalog.isNewer(
+                module.version,
+                than: installed?.manifest?.version ?? ""
+            )
+        let isInstallingThis = installingCatalogId == module.id
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(module.name)
+                        .lineLimit(1)
+                    Text("v\(module.version)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if module.adult == true {
+                        Text("成人")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            // 内容层徽标不用玻璃（与「当前」
+                            // 徽标同口径，批次 B）
+                            .background(
+                                Color.orange.opacity(0.12),
+                                in: Capsule()
+                            )
+                    }
+                }
+                // description 非可选、空串表示清单没给
+                // （数据层口径），空就不占一行
+                if !module.description.isEmpty {
+                    Text(module.description)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                if !module.sizeText.isEmpty {
+                    Text(module.sizeText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer()
+            Button {
+                Task { await installFromCatalog(module) }
+            } label: {
+                if isInstallingThis {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(minHeight: 44)
+                } else {
+                    Text(installed == nil ? "安装" : (hasUpdate ? "更新" : "已安装"))
+                        .lineLimit(1)
+                        .frame(minHeight: 44)
+                }
+            }
+            .buttonStyle(.bordered)
+            // 已是最新、正在装别的行、或手动 URL 正在
+            // 装时都禁用：同时只跑一条安装链
+            .disabled(
+                (installed != nil && !hasUpdate)
+                    || installingCatalogId != nil
+                    || installing
+            )
+        }
+    }
+
+    /// 拉仓库清单：直连与镜像的竞速在数据层
+    /// ModuleCatalog.fetch 里，这里只管状态。关面板
+    /// 触发的取消不算失败，不往界面上留假错误
+    private func loadCatalog() async {
+        guard !catalogLoading else { return }
+        catalogLoading = true
+        defer { catalogLoading = false }
+        do {
+            catalogModules = try await ModuleCatalog.fetch()
+            catalogError = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            // 有旧清单时失败不遮列表，只在无列表可显
+            // 时才把错误摆出来（带重试按钮）
+            if catalogModules.isEmpty {
+                catalogError = "拉取模块仓库失败：\(error)"
+            }
+        }
+    }
+
+    /// 从仓库装一个模块：packageURLs 给的线路（原址
+    /// + 镜像）依次试，一条成功即停——国内直连
+    /// GitHub 慢或不通时镜像兜底；sha256 交给安装链
+    /// 校验，包被镜像换过就装不进去。全新安装设为
+    /// 当前源（装完就能用），更新不抢当前源（用户正
+    /// 在用的源别被一次更新切走）。面板不自动关闭，
+    /// 可以接着装下一个
+    private func installFromCatalog(_ module: CatalogModule) async {
+        guard installingCatalogId == nil, !installing else { return }
+        let wasInstalled = store.modules.contains { $0.id == module.id }
+        installingCatalogId = module.id
+        defer { installingCatalogId = nil }
+        var lastError: Error?
+        for url in ModuleCatalog.packageURLs(for: module) {
+            do {
+                let manifest = try await store.installFromURL(
+                    url, expectedSHA256: module.sha256
+                )
+                if wasInstalled {
+                    message = "模块「\(manifest.name)」更新成功。"
+                } else {
+                    store.setCurrent(manifest.id)
+                    settings.homeFollowKind = "module"
+                    message = "模块「\(manifest.name)」安装成功，已设为当前。"
+                }
+                return
+            } catch {
+                lastError = error
+            }
+        }
+        message = lastError.map { "\($0)" }
+            ?? "下载失败：仓库没有给出可用的下载地址。"
     }
 }
 
