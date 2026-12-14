@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 259 // 259 首页刷视频加速 mpv相邻预载 取流并行
+        versionCode = 260 // 260 首页取流优先级/只预载下一条/探针异步/液态玻璃优化
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

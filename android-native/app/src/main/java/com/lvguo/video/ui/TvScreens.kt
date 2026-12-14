@@ -21,6 +21,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -144,15 +145,20 @@ fun TvDetailHeader(
         )
         // 底部压暗渐变，保证白字可读（封面再亮也不糊）
         Box(
-            Modifier.fillMaxWidth().height(340.dp).background(
-                Brush.verticalGradient(
+            // 260 有限 endY：background 渐变默认 endY=∞，
+            // 魅族等 GPU shader 错乱（整屏花），改 drawWithCache
+            Modifier.fillMaxWidth().height(340.dp).drawWithCache {
+                val brush = Brush.verticalGradient(
                     listOf(
                         Color.Black.copy(alpha = 0.25f),
                         Color.Transparent,
                         Color.Black.copy(alpha = 0.82f),
                     ),
-                ),
-            ),
+                    startY = 0f,
+                    endY = size.height,
+                )
+                onDrawBehind { drawRect(brush) }
+            },
         )
         Row(
             Modifier.fillMaxWidth().padding(16.dp),

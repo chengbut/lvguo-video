@@ -167,7 +167,23 @@ object UpdateChecker {
      * 尊重「不再提醒」与「忽略此版本」（同 Flutter
      * 启动检查）；手动检查恒查、恒报。
      */
+    /** 检查更新入口（260 日记覆盖：结果必记一条，更新
+     *  问题在日记里可查，不再静默）。 */
     fun check(context: Context, manual: Boolean): Result {
+        val result = checkInternal(context, manual)
+        DiaryStore.add(
+            "检查更新（${if (manual) "手动" else "自动"}）：" + when (result) {
+                is Result.Available ->
+                    "有新包 ${result.update.version}" +
+                        "（资产 ${result.update.asset?.name ?: "无"}）"
+                is Result.Failed -> "失败 ${result.message}"
+                else -> "已是最新"
+            },
+        )
+        return result
+    }
+
+    private fun checkInternal(context: Context, manual: Boolean): Result {
         if (!manual && !checkEnabled(context)) return Result.UpToDate
         val current = currentVersion(context)
         if (parseVersion(current) == null) {

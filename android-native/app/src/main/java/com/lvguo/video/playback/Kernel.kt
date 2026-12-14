@@ -30,15 +30,22 @@ object KernelPlayerFactory {
      * 不必囤满默认 50s 抢当前页带宽。prioritizeTime 让
      * 高码率流按时长而非字节数判缓冲充足。
      */
-    private fun loadControl(): DefaultLoadControl =
+    private fun loadControl(feed: Boolean = false): DefaultLoadControl =
         DefaultLoadControl.Builder()
-            .setBufferDurationsMs(20_000, 60_000, 1_500, 3_000)
+            // 260 feed 限缓存：当前+下一条两引擎封顶 30 秒，
+            // 不与当前页抢带宽囤 60 秒（全屏播放页仍 60 秒）
+            .setBufferDurationsMs(
+                if (feed) 10_000 else 20_000,
+                if (feed) 30_000 else 60_000,
+                1_500, 3_000,
+            )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
     fun build(
         context: Context,
         logFirstFrame: Boolean = true,
+        feed: Boolean = false,
     ): ExoPlayer {
         val appContext = context.applicationContext
         val renderersFactory = DefaultRenderersFactory(appContext)
@@ -50,7 +57,7 @@ object KernelPlayerFactory {
         DiaryStore.add("播放器创建：系统内核")
         return ExoPlayer.Builder(appContext)
             .setRenderersFactory(renderersFactory)
-            .setLoadControl(loadControl())
+            .setLoadControl(loadControl(feed))
             .build()
             .apply {
                 if (logFirstFrame) {

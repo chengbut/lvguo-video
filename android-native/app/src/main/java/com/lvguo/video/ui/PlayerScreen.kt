@@ -105,6 +105,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.KeyEventType
@@ -2316,20 +2317,33 @@ fun PlayerScreen(
                 Box(
                     Modifier.align(Alignment.TopCenter).fillMaxWidth()
                         .height(if (isLandscape) 110.dp else 130.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent)
+                        // 260 有限 endY（默认 ∞ 魅族 GPU 错乱）
+                        .drawWithCache {
+                            val brush = Brush.verticalGradient(
+                                listOf(
+                                    Color.Black.copy(alpha = 0.45f),
+                                    Color.Transparent,
+                                ),
+                                startY = 0f,
+                                endY = size.height,
                             )
-                        )
+                            onDrawBehind { drawRect(brush) }
+                        }
                 )
                 Box(
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                         .height(if (isLandscape) 150.dp else 220.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f))
+                        .drawWithCache {
+                            val brush = Brush.verticalGradient(
+                                listOf(
+                                    Color.Transparent,
+                                    Color.Black.copy(alpha = 0.78f),
+                                ),
+                                startY = 0f,
+                                endY = size.height,
                             )
-                        )
+                            onDrawBehind { drawRect(brush) }
+                        }
                 )
                 // 顶栏：左右两枚高 44 玻璃胶囊，水平边距 12
                 Row(

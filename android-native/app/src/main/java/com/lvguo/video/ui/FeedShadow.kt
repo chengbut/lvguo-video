@@ -81,7 +81,7 @@ object FeedShadowRegistry {
         // 与播放页一致（旧裸 Builder 缺这些）
         val appContext = context.applicationContext
         return com.lvguo.video.playback.KernelPlayerFactory
-            .build(appContext)
+            .build(appContext, feed = true)
             .apply {
             repeatMode = Player.REPEAT_MODE_ONE
             volume = 0f

@@ -47,6 +47,7 @@ class MpvEngine private constructor(
         val muted: Boolean,
         val speed: Float,
         val proxyUrl: String?,
+        val preload: Boolean = false,
     )
 
     private val main = Handler(Looper.getMainLooper())
@@ -86,6 +87,7 @@ class MpvEngine private constructor(
                         DiaryStore.add(
                             "mpv首帧：主机 ${hostOf(currentLoad?.url)} " +
                                 "载入后 ${SystemClock.elapsedRealtime() - loadStartedAt}ms " +
+                                "预载=${currentLoad?.preload} " +
                                 "hwdec请求=${HWDEC_CHAIN[hwdecIndex]} " +
                                 "hwdec实际=${propString("hwdec-current")} " +
                                 "vo=${propString("current-vo")} " +
@@ -272,7 +274,7 @@ class MpvEngine private constructor(
         hwdecIndex = 0
         val request = LoadRequest(
             url, headers, keyHex, startMs, loop, autoplay,
-            muted, speed, proxyUrl,
+            muted, speed, proxyUrl, preload,
         )
         DiaryStore.add(
             "mpv路由：加密MP4走libmpv 主机 ${hostOf(url)} " +
@@ -346,6 +348,23 @@ class MpvEngine private constructor(
                 "decryption_key=${request.keyHex}",
         )
         applyAspectMode()
+        // 260 预载限缓存：预载只囤 15 秒/32MiB（旧版三引擎
+        // 各 120 秒/128MiB 并行拉流抢当前页带宽）；变当前页
+        // play() 时放宽回 120 秒/128MiB。cache-secs 等为
+        // mpv 运行时选项，load 前后改均生效（mpv 手册口径）。
+        if (request.preload) {
+            setOption("cache-secs", "15")
+            setOption("demuxer-max-bytes", "32MiB")
+            setOption("demuxer-readahead-secs", "10")
+        } else {
+            setOption("cache-secs", "120")
+            setOption("demuxer-max-bytes", "128MiB")
+            setOption("demuxer-readahead-secs", "30")
+        }
+        DiaryStore.add(
+            "mpv预载耗时起点：主机 ${hostOf(request.url)} " +
+                "预载=${request.preload}",
+        )
         runCatching {
             mpv.setPropertyBoolean("pause", !request.autoplay)
             mpv.setPropertyDouble("volume", if (request.muted) 0.0 else 100.0)
@@ -419,7 +438,19 @@ class MpvEngine private constructor(
     }
 
     fun play() {
-        if (!released) runCatching { mpv.setPropertyBoolean("pause", false) }
+        if (released) return
+        // 预载页变当前页：缓存上限放宽回正常档（见 executeLoad）
+        if (currentLoad?.preload == true) {
+            setOption("cache-secs", "120")
+            setOption("demuxer-max-bytes", "128MiB")
+            setOption("demuxer-readahead-secs", "30")
+            currentLoad = currentLoad?.copy(preload = false)
+            DiaryStore.add(
+                "mpv预载转当前：主机 ${hostOf(currentLoad?.url)} " +
+                    "预载后 ${SystemClock.elapsedRealtime() - loadStartedAt}ms",
+            )
+        }
+        runCatching { mpv.setPropertyBoolean("pause", false) }
     }
 
     fun pause() {

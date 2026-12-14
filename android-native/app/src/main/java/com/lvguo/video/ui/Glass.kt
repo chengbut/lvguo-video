@@ -169,7 +169,8 @@ private fun glassGradientColorsFor(dark: Boolean): List<Color> =
 @Composable
 private fun Modifier.specularOverlay(shape: Shape, dark: Boolean): Modifier {
     val sweep = remember { Animatable(0f) }
-    val duration = lvMotionDuration(700)
+    // 260 光扫 700->450ms：少占 GPU 帧，观感仍在
+    val duration = lvMotionDuration(450)
     LaunchedEffect(Unit) {
         if (duration > 0) {
             sweep.animateTo(1f, tween(duration, easing = LvMotion.enter))
@@ -288,13 +289,20 @@ private fun glassBorderColors(dark: Boolean): List<Color> = listOf(
 
 /** 按实测尺寸画 1dp 玻璃描边（有限渐变终点，圆角取 shape 顶角）。 */
 private fun androidx.compose.ui.graphics.drawscope.DrawScope
-    .drawGlassBorder(shape: Shape, dark: Boolean) {
+    .drawGlassBorder(
+        shape: Shape,
+        dark: Boolean,
+        cachedBrush: Brush? = null,
+    ) {
     val strokePx = 1.dp.toPx()
     val inset = strokePx / 2f
     val corner = (shape as? RoundedCornerShape)
         ?.topStart?.toPx(size, this) ?: 0f
     drawRoundRect(
-        brush = Brush.verticalGradient(
+        // 有限 endY；调用方 drawWithCache 时传缓存 Brush，
+        // 不逐帧重建 shader（260，借 Kyant0/AndroidLiquidGlass
+        // backdrop 的缓存口径；绝不无穷坐标，魅族 GPU 教训）
+        brush = cachedBrush ?: Brush.verticalGradient(
             glassBorderColors(dark),
             startY = 0f,
             endY = size.height,
@@ -342,10 +350,15 @@ fun Modifier.glassSurface(
                 start = Offset.Zero,
                 end = Offset(size.width, size.height),
             )
+            val borderBrush = Brush.verticalGradient(
+                glassBorderColors(dark),
+                startY = 0f,
+                endY = size.height,
+            )
             onDrawBehind {
                 drawRect(faceBrush)
                 // 描边同理走有限终点（旧 border 渐变 endY=∞）
-                drawGlassBorder(shape, dark)
+                drawGlassBorder(shape, dark, borderBrush)
             }
         }
     if (specular) m = m.specularOverlay(shape, dark)
@@ -406,19 +419,19 @@ fun GlassChip(
         }
             .glassSurface(shape, elevation = 2.dp)
             .background(face, shape)
-            .drawBehind {
-                if (highlight > 0f) {
-                    drawRect(
-                        Brush.verticalGradient(
-                            0f to Color.White.copy(
-                                alpha = (if (dark) 0.22f else 0.38f) *
-                                    highlight,
-                            ),
-                            0.55f to Color.Transparent,
-                            startY = 0f,
-                            endY = size.height,
-                        )
-                    )
+            .drawWithCache {
+                // 高光 Brush 按尺寸缓存，动画只改 alpha 参数，
+                // 不逐帧重建渐变 shader（有限 endY）
+                val brush = Brush.verticalGradient(
+                    0f to Color.White.copy(
+                        alpha = if (dark) 0.22f else 0.38f,
+                    ),
+                    0.55f to Color.Transparent,
+                    startY = 0f,
+                    endY = size.height,
+                )
+                onDrawBehind {
+                    if (highlight > 0f) drawRect(brush, alpha = highlight)
                 }
             }
             .heightIn(min = LvSpace.touch)
@@ -515,8 +528,11 @@ fun GlassBottomBar(
                     else -> Color.White.copy(alpha = 0.72f)
                 }
             ),
-            blurRadius = 30.dp,
-            noiseFactor = 0.03f,
+            // 260：30->24dp 模糊 + 关噪点 shader，底栏压在
+            // 视频上时 GPU 负担明显降，玻璃观感基本不变
+            // （借 Kyant0 backdrop/Cloudy 的降采样模糊口径）
+            blurRadius = 24.dp,
+            noiseFactor = 0f,
         )
     }
     m = if (hazeState != null) {
@@ -582,17 +598,16 @@ fun GlassBottomBar(
                         },
                         indicatorShape,
                     )
-                    .drawBehind {
-                        drawRect(
-                            Brush.verticalGradient(
-                                0f to Color.White.copy(
-                                    alpha = if (dark) 0.25f else 0.5f,
-                                ),
-                                0.55f to Color.Transparent,
-                                startY = 0f,
-                                endY = size.height,
-                            )
+                    .drawWithCache {
+                        val brush = Brush.verticalGradient(
+                            0f to Color.White.copy(
+                                alpha = if (dark) 0.25f else 0.5f,
+                            ),
+                            0.55f to Color.Transparent,
+                            startY = 0f,
+                            endY = size.height,
                         )
+                        onDrawBehind { drawRect(brush) }
                     }
                     .border(
                         1.dp,
@@ -606,20 +621,19 @@ fun GlassBottomBar(
                     .padding(horizontal = 28.dp)
                     .fillMaxWidth()
                     .height(26.dp)
-                    .drawBehind {
+                    .drawWithCache {
                         // 有限 endY（background 渐变默认 endY=∞）
-                        drawRect(
-                            Brush.verticalGradient(
-                                listOf(
-                                    Color.White.copy(
-                                        alpha = if (dark) 0.22f else 0.45f,
-                                    ),
-                                    Color.Transparent,
+                        val brush = Brush.verticalGradient(
+                            listOf(
+                                Color.White.copy(
+                                    alpha = if (dark) 0.22f else 0.45f,
                                 ),
-                                startY = 0f,
-                                endY = size.height,
-                            )
+                                Color.Transparent,
+                            ),
+                            startY = 0f,
+                            endY = size.height,
                         )
+                        onDrawBehind { drawRect(brush) }
                     }
             )
         }

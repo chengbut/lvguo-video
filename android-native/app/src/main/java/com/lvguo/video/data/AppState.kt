@@ -32,6 +32,8 @@ import com.lvguo.video.ui.UiSettings
 import com.lvguo.video.ui.UiVariant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CancellationException
@@ -41,6 +43,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -287,11 +290,22 @@ class AppState(context: Context) {
             ?: fileSources.firstOrNull()
 
     // MARK: - 内部缓存（原始模型，resolveMedia 需要 ChapterItem.raw 原样回传）
-    private val dramaRaw = HashMap<String, DramaItem>()
-    private val chaptersRaw = HashMap<String, List<ChapterItem>>()
+    // 260：取流/detail 在多条 IO 线程并发读写，HashMap 会丢更新/
+    // 死循环，统一换 ConcurrentHashMap（in-flight 表同理）
+    private val dramaRaw = ConcurrentHashMap<String, DramaItem>()
+    private val chaptersRaw = ConcurrentHashMap<String, List<ChapterItem>>()
     // "dramaId#chapter" -> (变体, 取址时刻)；新鲜度 300 秒（对齐 iOS episodeCache）
-    private val variantCache = HashMap<String, Pair<List<UiVariant>, Long>>()
-    private val inFlight = HashMap<String, Deferred<List<UiVariant>>>()
+    private val variantCache =
+        ConcurrentHashMap<String, Pair<List<UiVariant>, Long>>()
+    private val inFlight =
+        ConcurrentHashMap<String, Deferred<List<UiVariant>>>()
+    /** detail in-flight 合并表（260）：resolve 顺带 detail 与
+     *  prefetchDetail/openDrama 同剧并发只打一次模块 detail，
+     *  旧版各打各的、重复占 4 实例池（259 首页慢根因之一）。 */
+    private val detailInFlight =
+        ConcurrentHashMap<String, Deferred<Pair<DramaItem, List<ChapterItem>>>>()
+    /** feed 异步探针去重（260）：同 key 只探一轮。 */
+    private val asyncProbing = ConcurrentHashMap.newKeySet<String>()
     private var loaded = false
     private var homePage = 0
     private var homeGeneration = 0
@@ -349,7 +363,9 @@ class AppState(context: Context) {
         }
         diaryTokenDraft = DiaryUploadTokenStore.readToken(appContext)
         refreshDiaryConnDisplay()
-        DiaryStore.add("应用启动：绿果视频 $APP_VERSION（Android）")
+        DiaryStore.add(
+            "应用启动：绿果视频 $APP_VERSION(${BuildConfig.VERSION_CODE})（Android）",
+        )
         diaryUploader.bootstrap()
         if (settings.diaryUploadEnabled &&
             diaryTokenDraft.isNotEmpty() &&
@@ -1244,24 +1260,30 @@ class AppState(context: Context) {
 
     // MARK: - 详情 / 章节
 
-    private val detailPrefetching = mutableSetOf<String>()
-    /** 首页预取详情/选集：进详情直接展示，不等网络。 */
+    /** 首页预取详情/选集：进详情直接展示，不等网络。
+     *  260 走 detail in-flight 合并表，与 resolve 顺带 detail
+     *  同剧只打一次，不再重复抢实例池。 */
     fun prefetchDetail(drama: UiDrama) {
         if (chaptersRaw[drama.id]?.isNotEmpty() == true) return
-        synchronized(detailPrefetching) {
-            if (!detailPrefetching.add(drama.id)) return
-        }
         scope.launch {
-            try {
-                withContext(Dispatchers.IO) { fetchDetail(drama) }
-            } catch (e: Exception) {
-                // 预取失败静默，进详情时正常加载
-            } finally {
-                synchronized(detailPrefetching) {
-                    detailPrefetching.remove(drama.id)
+            runCatching { fetchDetailShared(drama) }
+            // 预取失败静默，进详情时正常加载
+        }
+    }
+
+    /** detail 合并入口：同剧并发调用共用一个 in-flight 请求，
+     *  完成即摘表（后续 openDrama 仍可静默刷新，不吃旧缓存）。 */
+    private suspend fun fetchDetailShared(
+        drama: UiDrama,
+    ): Pair<DramaItem, List<ChapterItem>> {
+        val deferred = detailInFlight.computeIfAbsent(drama.id) {
+            scope.async(Dispatchers.IO) { fetchDetail(drama) }.also { d ->
+                d.invokeOnCompletion {
+                    detailInFlight.remove(drama.id, d)
                 }
             }
         }
+        return deferred.await()
     }
 
     fun openDrama(drama: UiDrama) {
@@ -1272,7 +1294,7 @@ class AppState(context: Context) {
         detailLoading = detailChapters.isEmpty()
         scope.launch {
             try {
-                val detail = withContext(Dispatchers.IO) { fetchDetail(drama) }
+                val detail = fetchDetailShared(drama)
                 if (detailRequestId != drama.id) return@launch
                 detailDrama = cacheAndMap(detail.first)
                 detailChapters = detail.second.map { it.toUi() }
@@ -1330,29 +1352,87 @@ class AppState(context: Context) {
         drama: UiDrama,
         chapterIndex: Int,
         force: Boolean = false,
+        // 260 feed 快路：探针不堵 resolve（旧版 VariantGate
+        // 同步探针最长堵 2 秒/条），先回未探变体起播，探针
+        // 转后台异步跑、结果只更新缓存（不换正在播的列表，
+        // 免 variantIndex 归零重播）；死链由换源链顺位处理。
+        probe: Boolean = true,
+        tag: String = "",
     ): List<UiVariant> {
         val key = "${drama.id}#$chapterIndex"
         if (!force) variantCache[key]?.let { (cached, storedAt) ->
-            if (System.currentTimeMillis() - storedAt < 300_000L) return cached
-        }
-        val deferred = synchronized(inFlight) {
-            inFlight[key] ?: scope.async(Dispatchers.IO) {
-                resolveVariantsBlocking(drama, chapterIndex)
-            }.also { d ->
-                inFlight[key] = d
-                d.invokeOnCompletion {
-                    synchronized(inFlight) { if (inFlight[key] === d) inFlight.remove(key) }
+            if (System.currentTimeMillis() - storedAt < 300_000L) {
+                if (tag.isNotEmpty()) {
+                    DiaryStore.add(
+                        "取流缓存命中：《${drama.title}》$tag " +
+                            "缓存龄 ${System.currentTimeMillis() - storedAt}ms",
+                    )
                 }
+                return cached
+            }
+        }
+        val startedAt = System.currentTimeMillis()
+        val deferred = inFlight.computeIfAbsent(key) {
+            scope.async {
+                // detail 先走合并表（与 prefetchDetail/openDrama
+                // 同剧只打一次），再进 IO 线程 resolveMedia
+                val chapters = chaptersRaw[drama.id]
+                    ?: fetchDetailShared(drama).second
+                withContext(Dispatchers.IO) {
+                    resolveVariantsBlocking(drama, chapterIndex, chapters, probe)
+                }
+            }.also { d ->
+                d.invokeOnCompletion { inFlight.remove(key, d) }
             }
         }
         val variants = deferred.await()
         variantCache[key] = variants to System.currentTimeMillis()
+        DiaryStore.add(
+            "取流耗时：《${drama.title}》第${chapterIndex + 1}集 " +
+                "${System.currentTimeMillis() - startedAt}ms " +
+                "探针=${if (probe) "同步" else "异步"} $tag",
+        )
+        if (!probe) scheduleAsyncProbe(drama, chapterIndex, variants)
         return variants
     }
 
-    /** 后台线程调用：必要时先 detail 拿章节，再 resolveMedia。 */
-    private fun resolveVariantsBlocking(drama: UiDrama, chapterIndex: Int): List<UiVariant> {
-        val chapters = chaptersRaw[drama.id] ?: fetchDetail(drama).second
+    /** feed 异步探针（260）：后台 VariantGate 重排后只更新
+     *  变体缓存（全屏/下次进 feed 受益），不回写 feedVariants
+     *  正在播的列表。同 key 只探一轮，失败静默。 */
+    private fun scheduleAsyncProbe(
+        drama: UiDrama,
+        chapterIndex: Int,
+        variants: List<UiVariant>,
+    ) {
+        if (variants.size <= 1 &&
+            variants.firstOrNull()?.decryptionKeyHex.isNullOrBlank()
+        ) return
+        val key = "${drama.id}#$chapterIndex"
+        if (!asyncProbing.add(key)) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val startedAt = System.currentTimeMillis()
+                val ordered = runCatching {
+                    VariantGate.order(variants, drama.source.ifEmpty { null })
+                }.getOrNull() ?: return@launch
+                variantCache[key] = ordered to System.currentTimeMillis()
+                DiaryStore.add(
+                    "异步探针耗时：《${drama.title}》" +
+                        "${System.currentTimeMillis() - startedAt}ms（只更新缓存）",
+                )
+            } finally {
+                asyncProbing.remove(key)
+            }
+        }
+    }
+
+    /** 后台线程调用：章节由调用方经 detail 合并表备好。 */
+    private fun resolveVariantsBlocking(
+        drama: UiDrama,
+        chapterIndex: Int,
+        chapters: List<ChapterItem>,
+        probe: Boolean = true,
+    ): List<UiVariant> {
         val chapter = chapters.getOrNull(chapterIndex)
             ?: throw ModuleException("这一集不存在")
         val engine = engineFor(drama)
@@ -1388,11 +1468,15 @@ class AppState(context: Context) {
         }.let { list ->
             // 变体门控（4.22，对齐 iOS 明文优先审计）：探针判
             // 加密/可达后重排默认变体；探针失败不阻断播放。
-            // 本函数在 IO 线程，门控内部并行探针总封顶约 4 秒，
-            // 结果缓存 5 分钟（预热），推荐流预取同样受益。
-            runCatching {
-                VariantGate.order(list, drama.source.ifEmpty { null })
-            }.getOrDefault(list)
+            // 260 feed 传 probe=false 跳过同步探针（异步补探
+            // 见 scheduleAsyncProbe），其余入口照旧同步探。
+            if (!probe) {
+                list
+            } else {
+                runCatching {
+                    VariantGate.order(list, drama.source.ifEmpty { null })
+                }.getOrDefault(list)
+            }
         }
     }
 
@@ -1468,8 +1552,9 @@ class AppState(context: Context) {
      * 只写缓存不写播放状态，失败静默，新鲜命中不重复）。
      */
     fun prefetchNeighbors(drama: UiDrama, chapterIndex: Int, total: Int) {
-        // 上/下一集并行预解析（旧版顺序等上一集取完才取下一集）
-        for (target in listOf(chapterIndex + 1, chapterIndex - 1)) {
+        // 260 只预解析下一集：上一集回看概率低、纯浪费实例池
+        // 与带宽（同 feed 只预载下一条口径）
+        for (target in listOf(chapterIndex + 1)) {
             if (target !in 0 until total) continue
             val cachedAt = variantCache["${drama.id}#$target"]?.second ?: 0L
             if (System.currentTimeMillis() - cachedAt < 300_000L) continue
@@ -1494,26 +1579,41 @@ class AppState(context: Context) {
 
     // MARK: - 推荐流自动播放（当前页 resolve + 预取下一条）
 
+    /** feed 取流任务表（260 优先级调度）：id -> (任务, 是否当前页高优先)。
+     *  口径借 Media3 DefaultPreloadManager 的 ranking 思路：
+     *  当前页最高优先、只预载下一条、滑走的过期任务立即取消，
+     *  不再 5 条 resolve + 2 条 detail 无优先级抢 4 实例池。 */
+    private val feedJobs = HashMap<String, Pair<Job, Boolean>>()
+    private var feedWantedIds: Set<String> = emptySet()
+    private var feedCurrentId: String = ""
+
     fun onFeedPageChanged(index: Int) {
         val items = homeItems
         if (index !in items.indices) return
         // 记停留位置：切 tab/进详情返回后恢复到这一条，不回第一条
         feedPageIndex = index
         feedPageItemId = items[index].id
-        // 259 多线程取流：当前条优先发起，下三条并行 resolve
-        // （模块实例池 4 路真并行，in-flight 去重），快滑时
-        // 地址已就绪、相邻页 mpv 已预载缓冲；详情/封面随后
-        // 并行预取，不堵取流。旧版只预取 +1/+2 且详情先行
-        // 抢实例池。
-        resolveFeed(items[index])
-        for (offset in 1..3) {
-            items.getOrNull(index + offset)?.let { resolveFeed(it) }
+        val current = items[index]
+        val next = items.getOrNull(index + 1)
+        feedCurrentId = current.id
+        feedWantedIds = setOfNotNull(current.id, next?.id)
+        // 过期取消：已滑走且不在当前/下一条的取流任务直接取消
+        // （排队等优先级的立即生效；已进模块阻塞调用的等其
+        // 自然结束写缓存，但不再发布到 feed 状态）
+        val stale = feedJobs.keys.filter { it !in feedWantedIds }
+        for (id in stale) {
+            feedJobs.remove(id)?.first?.cancel()
+            feedLoadingIds = feedLoadingIds - id
+            DiaryStore.add("feed取流过期取消：$id")
         }
-        items.getOrNull(index - 1)?.let { resolveFeed(it) }
-        prefetchDetail(items[index])
-        items.getOrNull(index + 1)?.let { prefetchDetail(it) }
+        // 当前条高优先立即取；下一条低优先，等当前条取完
+        // （或 8 秒封顶）再进实例池，不与当前条抢
+        resolveFeed(current, highPriority = true)
+        next?.let { resolveFeed(it, highPriority = false) }
+        // detail 已并入 resolve 的合并表，不再单独 prefetchDetail
+        // 重复打 detail；封面只预取当前+下一条
         CoverLoader.prefetch(
-            (index..index + 3).mapNotNull { items.getOrNull(it)?.coverUrl }
+            listOfNotNull(current.coverUrl, next?.coverUrl)
         )
         if (index >= items.size - 4) loadMoreHome()
     }
@@ -1522,26 +1622,72 @@ class AppState(context: Context) {
         variantCache.remove("${drama.id}#0")
         feedVariants = feedVariants - drama.id
         feedErrors = feedErrors - drama.id
-        resolveFeed(drama, force = true)
+        resolveFeed(drama, force = true, highPriority = true)
     }
 
-    private fun resolveFeed(drama: UiDrama, force: Boolean = false) {
+    private fun resolveFeed(
+        drama: UiDrama,
+        force: Boolean = false,
+        highPriority: Boolean = true,
+    ) {
         if (!force && feedVariants.containsKey(drama.id)) return
-        if (drama.id in feedLoadingIds) return
+        val existing = feedJobs[drama.id]
+        if (existing != null && existing.first.isActive) {
+            // 低优先排队中的任务升为当前页：取消重发高优先，
+            // 不等它排在别人后面
+            if (highPriority && !existing.second) {
+                existing.first.cancel()
+                feedJobs.remove(drama.id)
+            } else {
+                return
+            }
+        }
         feedLoadingIds = feedLoadingIds + drama.id
-        scope.launch {
+        val startedAt = System.currentTimeMillis()
+        val job = scope.launch {
             try {
-                val variants = resolveVariants(drama, 0, force)
-                feedVariants = feedVariants + (drama.id to variants)
-                feedErrors = feedErrors - drama.id
+                if (!highPriority) {
+                    // 低优先等当前条取流结束再进池，8 秒封顶
+                    // 防当前条卡死连带下一条永不预载；等待期
+                    // 被滑走取消即在此退出（过期取消真生效）
+                    val waitStart = System.currentTimeMillis()
+                    while (feedCurrentId != drama.id &&
+                        feedCurrentId in feedLoadingIds &&
+                        System.currentTimeMillis() - waitStart < 8_000L
+                    ) {
+                        delay(100)
+                    }
+                    if (drama.id !in feedWantedIds) return@launch
+                }
+                val variants = resolveVariants(
+                    drama, 0, force,
+                    probe = false,
+                    tag = if (highPriority) "feed当前" else "feed预载下一条",
+                )
+                if (drama.id in feedWantedIds || force) {
+                    feedVariants = feedVariants + (drama.id to variants)
+                    feedErrors = feedErrors - drama.id
+                }
+                DiaryStore.add(
+                    "feed取流${if (highPriority) "当前" else "预载"}耗时：" +
+                        "《${drama.title}》" +
+                        "${System.currentTimeMillis() - startedAt}ms",
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                feedErrors = feedErrors + (drama.id to (e.message ?: "取流失败"))
+                if (drama.id in feedWantedIds || force) {
+                    feedErrors =
+                        feedErrors + (drama.id to (e.message ?: "取流失败"))
+                }
             } finally {
                 feedLoadingIds = feedLoadingIds - drama.id
+                if (feedJobs[drama.id]?.first === coroutineContext[Job]) {
+                    feedJobs.remove(drama.id)
+                }
             }
         }
+        feedJobs[drama.id] = job to highPriority
     }
 
     // MARK: - 历史 / 收藏

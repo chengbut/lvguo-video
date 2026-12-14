@@ -78,6 +78,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -1344,15 +1345,69 @@ private fun FeedPage(
     var firstFrameSeen by remember(drama.id, variant?.url) {
         mutableStateOf(false)
     }
+    // 260 预载错误暂存：下一条预载时出错不吞、不等 12 秒
+    // 看门狗，滑到当前页立即换源（旧版预载错误被吞，变
+    // 当前后还要等首帧看门狗 12 秒才换源）
+    var preloadError by remember(drama.id, variant?.url) {
+        mutableStateOf("")
+    }
+    // 首帧耗时日记：记变当前页时刻，首帧到时打一条
+    var currentSinceMs by remember(drama.id) { mutableLongStateOf(0L) }
+    var firstFrameDiaryDone by remember(drama.id, variant?.url) {
+        mutableStateOf(false)
+    }
     fun advanceOrFail(message: String) {
-        if (variantIndex + 1 < playableVariants.size) {
+        // 260 日记问题（252 日记：同主机变体逐条
+        // CONTAINER_MALFORMED 换源 30+ 次）：失败后跳过
+        // 同主机其余变体（同源加密容器大概率全挂），直接
+        // 试异主机线路；无异主机才报错，不逐条烧时间
+        val failedHost = variant?.url?.let {
+            runCatching { android.net.Uri.parse(it).host }.getOrNull()
+        }
+        var next = variantIndex + 1
+        while (next < playableVariants.size && failedHost != null &&
+            runCatching {
+                android.net.Uri.parse(playableVariants[next].url).host
+            }.getOrNull() == failedHost
+        ) {
+            next++
+        }
+        if (next < playableVariants.size) {
             com.lvguo.video.data.DiaryStore.add(
                 "推荐流换源：《${drama.title}》当前变体失败" +
-                    "（$message），改试下一条线路"
+                    "（$message），跳过同主机 " +
+                    "${next - variantIndex - 1} 条改试异主机线路"
             )
-            variantIndex++
+            variantIndex = next
         } else {
             playError = message
+        }
+    }
+    LaunchedEffect(isCurrent, variant?.url) {
+        if (isCurrent) {
+            currentSinceMs = android.os.SystemClock.elapsedRealtime()
+            if (preloadError.isNotEmpty() && playError.isEmpty()) {
+                val msg = preloadError
+                preloadError = ""
+                com.lvguo.video.data.DiaryStore.add(
+                    "推荐流预载错误变当前立即换源：《${drama.title}》$msg",
+                )
+                advanceOrFail(msg)
+            }
+        }
+    }
+    LaunchedEffect(firstFrameSeen, isCurrent, variant?.url) {
+        if (firstFrameSeen && isCurrent && !firstFrameDiaryDone) {
+            firstFrameDiaryDone = true
+            val base = currentSinceMs
+            com.lvguo.video.data.DiaryStore.add(
+                "推荐流首帧耗时：《${drama.title}》变当前后 " +
+                    if (base > 0) {
+                        "${android.os.SystemClock.elapsedRealtime() - base}ms"
+                    } else {
+                        "已预载就绪"
+                    },
+            )
         }
     }
     var userPaused by remember(drama.id) { mutableStateOf(false) }
@@ -1404,8 +1459,13 @@ private fun FeedPage(
                         "推荐流播放报错：《${drama.title}》" +
                             error.errorCodeName
                     )
-                    // 有下一条可达变体就自动换源，不黑屏等用户点重试
-                    advanceOrFail(error.message ?: "播放失败")
+                    // 当前页立即换源；预载页先暂存，变当前
+                    // 立即换源（260，不吞错误等看门狗）
+                    if (isCurrent) {
+                        advanceOrFail(error.message ?: "播放失败")
+                    } else {
+                        preloadError = error.message ?: "播放失败"
+                    }
                 }
                 override fun onRenderedFirstFrame() {
                     firstFrameSeen = true
@@ -1494,13 +1554,12 @@ private fun FeedPage(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // libmpv feed 页（带密钥 MP4）259 刷视频加速：当前页播、
-    // 上/下一页相邻预载（暂停静音先拉流缓冲，滑到只挂
-    // surface+取消暂停，免从零 load 转圈）；旧版只当前页建
-    // 引擎，每滑一条都重新取流缓冲，是刷不快主因。相邻页
-    // 出错不换源（等滑到当前页再由恢复链处理）。
+    // libmpv feed 页（带密钥 MP4）：当前页播、只预载下一页
+    // （260：上一页预载纯浪费带宽/引擎，三引擎各囤 120 秒
+    // 缓存抢当前页；预载限缓存见 MpvEngine）。预载出错先
+    // 暂存，滑到当前页立即换源，不等 12 秒看门狗。
     val isCurrentState = rememberUpdatedState(isCurrent)
-    val mpvEngine = if ((isCurrent || isNext || isPrev) &&
+    val mpvEngine = if ((isCurrent || isNext) &&
         mpvVariant != null && playError.isEmpty()
     ) {
         remember(drama.id, mpvVariant.url, variantIndex, retryTick) {
@@ -1515,9 +1574,14 @@ private fun FeedPage(
                     }
                     override fun onError(message: String) {
                         com.lvguo.video.data.DiaryStore.add(
-                            "推荐流mpv播放报错：《${drama.title}》$message",
+                            "推荐流mpv播放报错：《${drama.title}》$message" +
+                                "（当前页=${isCurrentState.value}）",
                         )
-                        if (isCurrentState.value) advanceOrFail(message)
+                        if (isCurrentState.value) {
+                            advanceOrFail(message)
+                        } else {
+                            preloadError = message
+                        }
                     }
                 },
             )?.also { engine ->
@@ -1703,17 +1767,18 @@ private fun FeedPage(
         Box(
             Modifier.align(Alignment.BottomStart).fillMaxWidth()
                 .height(160.dp)
-                .drawBehind {
-                    drawRect(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color.Transparent,
-                                Color.Black.copy(alpha = 0.65f),
-                            ),
-                            startY = 0f,
-                            endY = size.height,
-                        )
+                .drawWithCache {
+                    // 有限 endY + 按尺寸缓存 Brush（260 玻璃/
+                    // 渐变口径：绝不无穷坐标、不逐帧分配）
+                    val brush = Brush.verticalGradient(
+                        listOf(
+                            Color.Transparent,
+                            Color.Black.copy(alpha = 0.65f),
+                        ),
+                        startY = 0f,
+                        endY = size.height,
                     )
+                    onDrawBehind { drawRect(brush) }
                 }
         )
         // 信息胶囊（对齐 iOS 截图）：剧名+第1集+箭头合并一个
