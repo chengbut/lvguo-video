@@ -168,6 +168,11 @@ enum StationPlaybackFactory {
             PlaybackVariant(
                 quality: variant.quality,
                 url: URL(string: variant.url),
+                // 同档备用线路随变体带走（双 CDN，与
+                // 详情页 requestFromPlan 同口径）
+                backupUrls: variant.backupUrls.compactMap {
+                    URL(string: $0)
+                },
                 playlistText: variant.playlistText.isEmpty
                     ? nil : variant.playlistText,
                 headers: variant.headers,
@@ -176,6 +181,7 @@ enum StationPlaybackFactory {
         }
         return PlaybackRequest(
             url: URL(string: plan.url),
+            backupUrls: plan.backupUrls.compactMap { URL(string: $0) },
             playlistText: plan.playlistText.isEmpty ? nil : plan.playlistText,
             headers: plan.headers,
             title: title,

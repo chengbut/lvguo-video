@@ -13,6 +13,12 @@ struct SearchView: View {
     @State private var loadingMore = false
     @State private var errorText: String?
     @State private var recents: [String] = []
+    /// 模块搜索联想（suggestions 能力）：输入防抖后
+    /// 问当前模块要的建议词，点一条直接搜
+    @State private var suggestions: [String] = []
+    /// 联想请求代次：旧请求结果不许覆盖新输入
+    /// （同安卓 suggestionsGeneration 口径）
+    @State private var suggestionsGeneration = 0
 
     private var recentsFile: URL {
         store.dataDirectory.appendingPathComponent("recent-searches.json")
@@ -21,6 +27,12 @@ struct SearchView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                // 搜索联想在搜索框正下方（.searchable
+                // 抽屉在导航栏，内容区顶部即其下方）；
+                // 已提交的词不再联想，改了输入才重新出
+                if showsSuggestions {
+                    suggestionsSection
+                }
                 if submittedQuery.isEmpty {
                     recentsSection
                 } else if loading && items.isEmpty {
@@ -111,9 +123,104 @@ struct SearchView: View {
         .onSubmit(of: .search) {
             Task { await submit() }
         }
+        // 输入变化即重跑联想任务：.task(id:) 自动取消
+        // 上一轮（防抖睡眠中直接作废），快速输入不堆
+        // 请求；已发出的调用靠代次号拦旧结果
+        .task(id: query) {
+            await loadSuggestions(for: query)
+        }
         .onAppear {
             recents = (AppData.readJSON(recentsFile) as? [Any])?
                 .compactMap { $0 as? String } ?? []
+        }
+    }
+
+    /// 联想是否上屏：有结果、输入非空、且不是刚提交
+    /// 搜过的那个词（提交后列表立刻收起，结果区接管）
+    private var showsSuggestions: Bool {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !suggestions.isEmpty && !text.isEmpty && text != submittedQuery
+    }
+
+    /// 联想列表：点一条直接以该词搜索（同安卓点
+    /// chip 直接搜）。行高 44 触控达标，样式与最近
+    /// 搜索的浅底胶囊同口径
+    private var suggestionsSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(suggestions.enumerated()), id: \.offset) { index, text in
+                if index > 0 {
+                    Divider()
+                }
+                Button {
+                    query = text
+                    Task { await submit() }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Text(text)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .background(
+            Color.primary.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 16)
+        )
+    }
+
+    /// 拉搜索联想：300ms 防抖后问当前模块。模块未
+    /// 声明 suggestions 能力不发请求；调用失败静默
+    /// 清空、不报错打扰（联想只是辅助，搜本身不受
+    /// 影响）。provider.suggestions(query:) 为数据层
+    /// 约定签名，返回建议词数组
+    @MainActor
+    private func loadSuggestions(for rawQuery: String) async {
+        let text = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        suggestionsGeneration += 1
+        let generation = suggestionsGeneration
+        guard !text.isEmpty, text != submittedQuery,
+              let provider = store.currentProvider(),
+              provider.manifest.capabilities.contains("suggestions")
+        else {
+            suggestions = []
+            return
+        }
+        // 防抖：停手 300ms 才发请求，期间继续输入
+        // 本任务被 .task(id:) 取消，睡眠直接抛错作废
+        do {
+            try await Task.sleep(nanoseconds: 300_000_000)
+        } catch {
+            return
+        }
+        guard generation == suggestionsGeneration, !Task.isCancelled
+        else { return }
+        do {
+            let items = try await provider.suggestions(query: text)
+            // 旧请求不覆盖新输入：代次变了或输入已改
+            // 都丢弃这一批结果
+            guard generation == suggestionsGeneration,
+                  query.trimmingCharacters(in: .whitespacesAndNewlines) == text
+            else { return }
+            var seen = Set<String>()
+            suggestions = items
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+                .prefix(10)
+                .map { $0 }
+        } catch {
+            if generation == suggestionsGeneration {
+                suggestions = []
+            }
         }
     }
 
@@ -153,6 +260,9 @@ struct SearchView: View {
     private func submit() async {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, store.currentProvider() != nil else { return }
+        // 提交即收联想并作废在途请求，结果区接管
+        suggestionsGeneration += 1
+        suggestions = []
         submittedQuery = text
         if !recents.contains(text) {
             recents.insert(text, at: 0)

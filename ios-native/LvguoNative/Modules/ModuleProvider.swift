@@ -56,6 +56,136 @@ struct ModuleProvider {
         return DramaPage.parse(result, fallbackSource: manifest.id)
     }
 
+    /// 模块是否声明搜索联想能力（manifest capabilities
+    /// 含 suggestions，与安卓 supportsSuggestions 同款）
+    var supportsSuggestions: Bool {
+        manifest.capabilities.contains("suggestions")
+    }
+
+    /// suggestions(query) → 建议词数组（对齐安卓/Go
+    /// Suggester）：未声明能力或空查询返回空表不发请
+    /// 求；声明了但没导出/调用失败抛错，调用方吞掉
+    /// 按空表处理（联想失败不打扰输入）。返回认裸数
+    /// 组与 {items:[...]} 两种形状，逐项转字符串、
+    /// trim、去空去重、上限 32 条
+    func suggestions(query: String) async throws -> [String] {
+        let trimmed = query.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+        guard supportsSuggestions, !trimmed.isEmpty else { return [] }
+        let result = try await pool.call(
+            "suggestions", arguments: [trimmed]
+        )
+        let array: [Any]
+        if let list = result as? [Any] {
+            array = list
+        } else if let dict = result as? [String: Any],
+                  let items = dict["items"] as? [Any] {
+            array = items
+        } else {
+            return []
+        }
+        var seen = Set<String>()
+        return array.prefix(128).compactMap { item in
+            let text = JSON.dictString(item)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, seen.insert(text).inserted
+            else { return nil }
+            return text
+        }.prefix(32).map { $0 }
+    }
+
+    /// 模块是否声明榜单能力（manifest capabilities
+    /// 含 rankings，与安卓 supportsRankings 同款）
+    var supportsRankings: Bool {
+        manifest.capabilities.contains("rankings")
+    }
+
+    /// 清单声明的榜单板：未声明 rankings 能力时为空
+    /// （与安卓 rankingBoards 同口径，UI 据此不展示）
+    var rankingBoards: [ModuleRanking] {
+        supportsRankings ? manifest.rankings : []
+    }
+
+    /// rankingPage(boardId, page) → 榜单页（模块返回
+    /// {items:[{rank, drama, metric}], page, hasMore,
+    /// warning}，page 1 基；宿主归一成与 catalogPage
+    /// 同形的 DramaPage，名次由条目顺序表达、metric
+    /// 暂不展示）。未声明能力直接抛可展示错误（与
+    /// suggestions 的静默空表不同，同安卓口径），调
+    /// 用方先看 supportsRankings / rankingBoards
+    func rankingPage(
+        rankingId: String, page: Int
+    ) async throws -> DramaPage {
+        guard supportsRankings else {
+            throw ModuleError.bridge("该模块未声明榜单能力")
+        }
+        let result = try await pool.call(
+            "rankingPage", arguments: [rankingId, page]
+        )
+        guard let dict = result as? [String: Any] else {
+            return DramaPage()
+        }
+        var dramaPage = DramaPage()
+        // 单页上限与 DramaPage 同口径；无 drama 对象
+        // 的行丢弃（安卓 RankingPage.parse 同款容错）
+        dramaPage.items = (dict["items"] as? [Any] ?? [])
+            .prefix(1000).compactMap { entry in
+                guard let row = entry as? [String: Any],
+                      let dramaDict = row["drama"] as? [String: Any]
+                else { return nil }
+                return DramaItem.parse(
+                    dramaDict, fallbackSource: manifest.id
+                )
+            }
+        dramaPage.hasMore = JSON.dictBool(dict["hasMore"])
+        dramaPage.warning = JSON.dictString(dict["warning"])
+        return dramaPage
+    }
+
+    /// 模块是否声明封面能力（manifest capabilities
+    /// 含 cover，Go CoverResolver 门控）
+    var supportsCover: Bool {
+        manifest.capabilities.contains("cover")
+    }
+
+    /// coverAddress(drama, sourceId) → 封面地址字符串
+    /// （Go CoverResolver 契约，安卓未实现）：未声明
+    /// cover 能力返回 nil，调用方降级用条目内联封面
+    /// 或 detail 的封面；声明了但没导出/调用失败抛
+    /// 错。模块返回空串/非 http(s) 合法地址（垃圾
+    /// 串、相对路径）同样按 nil 处理回退内联封面。
+    /// drama 字典
+    /// 字段对齐 Go LibraryDrama 的常用子集，模块按
+    /// sourceId/cover/coverUrl 取用
+    func coverAddress(drama: DramaItem) async throws -> String? {
+        guard supportsCover else { return nil }
+        let dramaDict: [String: Any] = [
+            "id": drama.id,
+            "source": drama.source,
+            "sourceId": drama.sourceId,
+            "title": drama.title,
+            "description": drama.desc,
+            "desc": drama.desc,
+            "cover": drama.coverURL,
+            "coverUrl": drama.coverURL,
+            "episodes": drama.totalEpisodes,
+            "totalEpisode": drama.totalEpisodes,
+        ]
+        let result = try await pool.call(
+            "coverAddress", arguments: [dramaDict, drama.sourceId]
+        )
+        let address = JSON.nativeText(result)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: address),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              url.host != nil else {
+            return nil
+        }
+        return address
+    }
+
     /// detail(sourceId) → {drama, chapters}（Go moduleDetail）
     func detail(sourceId: String) async throws -> (drama: DramaItem, chapters: [ChapterItem]) {
         let result = try await pool.call("detail", arguments: [sourceId])
@@ -448,6 +578,41 @@ struct ModuleProvider {
             "账号资料读取：模块 \(manifest.id)（\(profile.loggedIn ? "已登录" : "未登录")，有头像：\(profile.avatarURL == nil ? "否" : "是")\(avatarField.isEmpty ? "" : "（字段：\(avatarField)）")）"
         )
         return profile
+    }
+
+    /// 模块是否有账号体系（退出登录入口门控）：口径
+    /// 在 manifest.supportsAccount 单一定义，这里
+    /// 只转发，「我的」页登录区读同一口径
+    var supportsAccount: Bool { manifest.supportsAccount }
+
+    /// 退出登录（对齐安卓）：经单入口
+    /// accountEntry("logout", {}) 只清模块会话（不走
+    /// account 双通道降级），信封 ok=false 抛模块给
+    /// 的错误文案；随后 status 复查，以 loggedIn 为
+    /// 准返回是否真退出（返回值本身丢弃）。没导出
+    /// accountEntry 时 pool.call 抛错，调用方提示失
+    /// 败、不假报成功。无账号体系直接抛可展示错误
+    func logout() async throws -> Bool {
+        guard supportsAccount else {
+            throw ModuleError.bridge("该模块不支持退出登录")
+        }
+        let raw = try await pool.call(
+            "accountEntry",
+            arguments: ["logout", [String: Any]()]
+        )
+        if let dict = raw as? [String: Any],
+           let ok = dict["ok"] as? Bool, !ok {
+            let message = JSON.dictString(dict["error"])
+            throw ModuleError.bridge(
+                message.isEmpty ? "退出登录失败" : message
+            )
+        }
+        // status 复查：查不到资料按未确认处理（false），
+        // 调用方刷新账号状态展示，不假报已退出
+        guard let profile = await accountProfile() else {
+            return false
+        }
+        return !profile.loggedIn
     }
 
     /// 模块是否声明弹幕能力（manifest capabilities 含 danmaku，

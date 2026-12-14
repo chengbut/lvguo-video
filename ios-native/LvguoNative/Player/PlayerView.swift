@@ -773,6 +773,11 @@ struct PlayerPage: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var currentRequest: PlaybackRequest?
+    /// 本页已试过的同画质备用线路地址（模块
+    /// backupUrls）：恢复链按序切、每条只试一次，
+    /// 切完才走既有重新取址/换画质。地址带签名、
+    /// 跨集天然不同，集合不清也不串集
+    @State private var triedBackupURLs: Set<String> = []
     /// 延迟首播取址进行中（修复轮 26）：加载态由它与
     /// 引擎 .loading 并列驱动
     @State private var initialResolving = false
@@ -2295,12 +2300,48 @@ struct PlayerPage: View {
         }
     }
 
-    /// 恢复取址（对齐 Flutter 恢复顺序）：前 3 次重新取地址，
-    /// 之后切备用线路（换一个画质变体的地址），再不行继续取址
+    /// 恢复取址（对齐 Flutter 恢复顺序）：先切同画质
+    /// 备用线路（模块 backupUrls，双 CDN，每条只试
+    /// 一次），切完前 3 次重新取地址，之后换一个画
+    /// 质变体的地址，再不行继续取址。备用先行是因
+    /// 为它同清晰度、不用问模块、切过去最快；主备
+    /// 都挂才轮到慢的重新取址
     private func recoverRequest(reason: String, attempt: Int) async -> PlaybackRequest? {
         guard let session else { return nil }
+        let current = activeRequest
+        // 备用候选：当前请求自带的 + 当前变体自带的
+        // （两处同源，去重后按序）；等于当前地址或
+        // 已试过的跳过
+        var backupCandidates = current.backupUrls
+        if let variant = current.variants.first(where: {
+            $0.quality == current.quality && $0.url == current.url
+        }) {
+            for url in variant.backupUrls
+            where !backupCandidates.contains(url) {
+                backupCandidates.append(url)
+            }
+        }
+        if let backup = backupCandidates.first(where: {
+            $0 != current.url
+                && !triedBackupURLs.contains($0.absoluteString)
+        }) {
+            triedBackupURLs.insert(backup.absoluteString)
+            var switched = current
+            switched.url = backup
+            switched.playlistText = nil
+            // 剩余备用留着：这条也失败时下一轮恢复
+            // 继续按序切下一条
+            switched.backupUrls = backupCandidates.filter {
+                $0 != backup
+            }
+            currentRequest = switched
+            DiaryStore.shared.add(
+                "恢复链：切同画质备用线路（\(current.quality)P，"
+                    + "主机 \(backup.host ?? "")，第 \(attempt) 次恢复）"
+            )
+            return switched
+        }
         if attempt > 3 {
-            let current = activeRequest
             if let alternative = current.variants.first(where: {
                 $0.quality != current.quality && $0.isPlayable
             }) {

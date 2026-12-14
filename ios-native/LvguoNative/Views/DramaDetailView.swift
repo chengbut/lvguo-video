@@ -58,6 +58,10 @@ struct DramaDetailView: View {
     /// 覆盖新季选集（旧版无守门，慢响应回来页面顶着
     /// 新季标题播旧季集数）
     @State private var detailGeneration = 0
+    /// 模块 coverAddress 解析出的封面地址（声明 cover
+    /// 能力的模块）：异步取、取到才换，取不到/失败
+    /// 一律回退条目内联 cover，不阻塞首屏
+    @State private var resolvedCoverURL: String?
 
     /// 本页当前条目（切季后为所选季的条目）
     private var activeItem: DramaItem { currentItem ?? item }
@@ -85,6 +89,24 @@ struct DramaDetailView: View {
         if merged.desc.isEmpty { merged.desc = activeItem.desc }
         if merged.sourceId.isEmpty { merged.sourceId = activeItem.sourceId }
         return merged
+    }
+
+    /// 问模块要封面地址（cover 能力，数据层
+    /// provider.coverAddress）：未声明能力直接回退
+    /// 内联 cover；调用失败/返回空同样回退，不报错
+    /// 不阻塞——封面是锦上添花，详情主链优先。切季
+    /// 时 task id 变化会取消旧任务，先清旧地址防新
+    /// 季顶着旧季封面
+    private func resolveCoverAddress() async {
+        resolvedCoverURL = nil
+        guard provider.supportsCover else { return }
+        let drama = displayDrama
+        if let address = try? await provider.coverAddress(
+            drama: drama
+        ), let address, !address.isEmpty,
+           !Task.isCancelled {
+            resolvedCoverURL = address
+        }
     }
 
     private var historyEntry: StationHistoryEntry? {
@@ -154,6 +176,20 @@ struct DramaDetailView: View {
             }
         }
         .task { await loadDetail() }
+        // 封面分档（cover 能力）：进页异步问模块要封
+        // 面地址（ai2048 走 image/proxy 解密图、taiav
+        // 补全相对地址），显示框 100×150，加载器按
+        // 512 像素降采样不拉原图；切季换条目时 id 变
+        // 化自动重取，旧结果先清防串封面
+        .task(id: activeItem.id + "|" + activeItem.sourceId) {
+            await resolveCoverAddress()
+        }
+        // 切季换条目瞬间先清旧季封面地址：task(id:)
+        // 在新条目渲染后才跑，只靠它清会顶着旧季
+        // 封面闪一帧
+        .onChange(of: activeItem.id + "|" + activeItem.sourceId) {
+            resolvedCoverURL = nil
+        }
         .onChange(of: errorText) { _, _ in errorExpanded = false }
         .fullScreenCover(item: $playerLaunch) { launch in
             PlayerPage(
@@ -236,12 +272,17 @@ struct DramaDetailView: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 14)
                     .fill(.quaternary)
-                if displayDrama.coverURL.isEmpty {
+                // 模块 coverAddress 解析到的地址优先，
+                // 没有就用条目内联 cover（回退口径）
+                let coverText = resolvedCoverURL
+                    ?? displayDrama.coverURL
+                if coverText.isEmpty {
                     Image(systemName: "play.rectangle.on.rectangle")
                         .foregroundStyle(.secondary)
                 } else {
-                    // 自建封面加载器（修复轮 15，F1）
-                    CoverImageView(url: URL(string: displayDrama.coverURL))
+                    // 自建封面加载器（修复轮 15，F1）：
+                    // 内存/磁盘缓存 + 按显示尺寸降采样
+                    CoverImageView(url: URL(string: coverText))
                 }
             }
             .frame(width: 100, height: 150)
@@ -994,6 +1035,11 @@ struct DramaDetailView: View {
             PlaybackVariant(
                 quality: variant.quality,
                 url: URL(string: variant.url),
+                // 同档备用线路随变体带走（双 CDN）：主
+                // 地址失败时恢复链先切备用，不必重取流
+                backupUrls: variant.backupUrls.compactMap {
+                    URL(string: $0)
+                },
                 playlistText: variant.playlistText.isEmpty ? nil : variant.playlistText,
                 headers: variant.headers,
                 decryptionKeyHex: variant.decryptionKeyHex
@@ -1001,6 +1047,7 @@ struct DramaDetailView: View {
         }
         return PlaybackRequest(
             url: URL(string: plan.url),
+            backupUrls: plan.backupUrls.compactMap { URL(string: $0) },
             playlistText: plan.playlistText.isEmpty ? nil : plan.playlistText,
             headers: plan.headers,
             title: title,

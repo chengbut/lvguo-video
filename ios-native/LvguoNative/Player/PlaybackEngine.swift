@@ -10,6 +10,11 @@ import UniformTypeIdentifiers
 struct PlaybackVariant {
     var quality: Int = 0
     var url: URL? = nil
+    /// 同画质备用线路地址（模块 variants[].backupUrls，
+    /// lvguo 每档双 CDN）：主地址播放失败/起播超时时
+    /// 播放页恢复链先按序切备用（同清晰度），切完仍
+    /// 失败才走既有重新取址/换画质流程
+    var backupUrls: [URL] = []
     var playlistText: String? = nil
     var headers: [String: String] = [:]
     /// 该变体自带的 CENC 密钥（hex；只在内存流转，
@@ -26,6 +31,10 @@ struct PlaybackVariant {
 /// （模块只回 m3u8 文本）经资源代理在本地合成播放。
 struct PlaybackRequest {
     var url: URL? = nil
+    /// 当前所选变体的同画质备用线路（模块
+    /// backupUrls）：恢复链先切它再走既有流程；
+    /// withVariant 时随变体一并换
+    var backupUrls: [URL] = []
     var playlistText: String? = nil
     var headers: [String: String] = [:]
     var title: String = ""
@@ -61,6 +70,7 @@ struct PlaybackRequest {
     func withVariant(_ variant: PlaybackVariant) -> PlaybackRequest {
         var copy = self
         copy.url = variant.url
+        copy.backupUrls = variant.backupUrls
         copy.playlistText = variant.playlistText
         copy.headers = variant.headers
         copy.quality = variant.quality

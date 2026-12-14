@@ -33,6 +33,10 @@ struct ResourcesView: View {
     /// 仓库清单是否正在拉取（与手动 URL 安装的
     /// installing 分开，两条路的状态互不冒充）
     @State private var catalogLoading = false
+    /// 仓库清单是否已发起过拉取：面板首帧 .task
+    /// 还没跑、catalogLoading 还是 false 时靠它把
+    /// 空状态挡在加载态后面，不闪「暂时没有模块」
+    @State private var catalogLoadAttempted = false
     /// 仓库清单拉取失败的文案；成功或重试时清空
     @State private var catalogError: String?
     /// 正在从仓库安装的模块 id；非 nil 时仓库里所有
@@ -471,6 +475,9 @@ struct ResourcesView: View {
                     } label: {
                         Label("选择本地文件", systemImage: "doc.badge.plus")
                     }
+                    // 与仓库/URL 安装互斥一致：任一条安
+                    // 装链在跑时不许再开文件导入并发装
+                    .disabled(installing || installingCatalogId != nil)
                 } footer: {
                     Text("从「文件」里选模块包（.zip），包根目录或唯一一层文件夹里要有 manifest.json 和 main.js。")
                 }
@@ -561,7 +568,8 @@ struct ResourcesView: View {
     /// 变空白，失败也保留旧列表能继续装
     private var catalogSection: some View {
         Section {
-            if catalogModules.isEmpty, catalogLoading {
+            if catalogModules.isEmpty,
+               catalogLoading || !catalogLoadAttempted {
                 HStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
@@ -584,8 +592,21 @@ struct ResourcesView: View {
                     .buttonStyle(.bordered)
                 }
             } else if catalogModules.isEmpty {
-                Text("仓库里暂时没有模块。")
-                    .foregroundStyle(.secondary)
+                // 真空（拉到了但清单为空）也带重试钮：
+                // 关面板快速重开等竞态下不至于停在假
+                // 空状态没处点
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("仓库里暂时没有模块。")
+                        .foregroundStyle(.secondary)
+                    Button {
+                        Task { await loadCatalog() }
+                    } label: {
+                        Label("重试", systemImage: "arrow.clockwise")
+                            .lineLimit(1)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                }
             } else {
                 ForEach(catalogModules) { module in
                     catalogRow(module)
@@ -678,7 +699,16 @@ struct ResourcesView: View {
     /// ModuleCatalog.fetch 里，这里只管状态。关面板
     /// 触发的取消不算失败，不往界面上留假错误
     private func loadCatalog() async {
-        guard !catalogLoading else { return }
+        // 关面板快速重开时上一轮可能还没收尾
+        // （catalogLoading 仍 true）：等它收尾再重
+        // 拉，不能直接 return 把面板停在假空状态；
+        // 本任务被取消（又关了面板）就放弃
+        while catalogLoading {
+            if Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        if Task.isCancelled { return }
+        catalogLoadAttempted = true
         catalogLoading = true
         defer { catalogLoading = false }
         do {

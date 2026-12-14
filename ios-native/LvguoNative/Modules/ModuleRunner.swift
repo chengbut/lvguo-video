@@ -680,16 +680,40 @@ final class ModuleHostBridge {
         }
         let multiple = candidates.count > 1
         let attemptsPerCandidate = multiple ? 1 : 2
-        let timeout: TimeInterval = multiple ? 5 : 12
+        let defaultTimeout: TimeInterval = multiple ? 5 : 12
+        // 模块预算透传（模块仓库全适配）：模块给了
+        // timeoutMs 就把它当本次 fetchText 的总预算
+        // （含重试/退避/多候选），单次超时按剩余预算
+        // 收紧，不再固定 12 秒×2 次把模块的线路预算
+        // 烧穿；没给（0）保持旧行为。钳制 1~60 秒
+        let budgetMs = JSON.dictInt(payload["timeoutMs"])
+        let deadline: Date? = budgetMs > 0
+            ? Date().addingTimeInterval(
+                min(60, max(1, Double(budgetMs) / 1000.0))
+            )
+            : nil
         var lastError = "请求失败"
         var tried = 0
         for candidate in candidates {
             guard let candidateURL = URL(string: candidate) else { continue }
             for attempt in 1...attemptsPerCandidate {
+                // 预算耗尽就停：再试也只会超时拖慢首屏
+                if let deadline, deadline.timeIntervalSinceNow < 0.5 {
+                    break
+                }
                 tried += 1
                 if attempt > 1 {
-                    Thread.sleep(forTimeInterval: Double(attempt))
+                    let backoff = Double(attempt)
+                    let sleep = deadline.map {
+                        min(backoff, max(0, $0.timeIntervalSinceNow - 0.5))
+                    } ?? backoff
+                    if sleep > 0 {
+                        Thread.sleep(forTimeInterval: sleep)
+                    }
                 }
+                let timeout = deadline.map {
+                    max(0.5, min(defaultTimeout, $0.timeIntervalSinceNow))
+                } ?? defaultTimeout
                 var request = URLRequest(url: candidateURL)
                 request.httpMethod = body.isEmpty ? "GET" : "POST"
                 request.timeoutInterval = timeout
@@ -1882,7 +1906,8 @@ var __hostObject = {
       cookie: request.cookie || '',
       noCache: !!request.noCache,
       body: request.body || '',
-      mirrors: request.mirrors || []
+      mirrors: request.mirrors || [],
+      timeoutMs: request.timeoutMs || 0
     })));
     if (env.error) { throw new Error(env.error); }
     return { body: env.body || '', url: env.url || '' };

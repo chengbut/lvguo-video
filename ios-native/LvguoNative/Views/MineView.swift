@@ -28,6 +28,14 @@ struct MineView: View {
     /// 示的头像 + 账号名；多个模块时取第一个已登录
     /// 的，都没登录时为 nil
     @State private var loggedInProfile: ModuleAccountProfile?
+    /// 已登录的模块 id 集合（退出登录入口门控）：
+    /// refreshLoginProfile 逐个查 status 时一并收集，
+    /// 只有真已登录的模块行才显示「退出登录」
+    @State private var loggedInModuleIds: Set<String> = []
+    /// 待确认退出登录的模块（确认弹窗呈现目标）
+    @State private var pendingLogoutModule: InstalledModule?
+    /// 正在退出登录的模块 id（按钮转圈防连点）
+    @State private var loggingOutModuleId: String?
     /// 资源页全屏呈现（2.2.21）：资源页自带
     /// NavigationStack，不能走 entry 的 NavigationLink
     /// 嵌套进「我的」的栈（内栈会吞掉返回按钮）——
@@ -158,6 +166,28 @@ struct MineView: View {
             } message: {
                 Text(loginNotice?.text ?? "")
             }
+            // 退出登录确认：清的是模块自己的会话，本地
+            // 历史/收藏不受影响，文案说清再让用户点
+            .confirmationDialog(
+                "退出模块「\(pendingLogoutModule?.name ?? "")」的账号？",
+                isPresented: Binding(
+                    get: { pendingLogoutModule != nil },
+                    set: { if !$0 { pendingLogoutModule = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("退出登录", role: .destructive) {
+                    if let module = pendingLogoutModule {
+                        Task { await invokeLogout(module) }
+                    }
+                    pendingLogoutModule = nil
+                }
+                Button("取消", role: .cancel) {
+                    pendingLogoutModule = nil
+                }
+            } message: {
+                Text("只退出该模块的账号会话，本机观看历史和收藏保留。")
+            }
             // 进页刷新顶部账号资料（2.2.20）：已登录
             // 就显示模块给的头像 + 账号名
             .onAppear {
@@ -244,16 +274,13 @@ struct MineView: View {
 
     // MARK: - 模块登录区（修复轮 35）
 
-    /// 声明了登录入口、历史同步命令，或能力含
-    /// login/history 的模块（「我的」页顶部登录区的数
-    /// 据源，修复轮 37 补能力约定）：都不沾的模块不出现
+    /// 有账号体系的模块（「我的」页顶部登录区的数据
+    /// 源）：门控统一读数据层 supportsAccount（与
+    /// provider.supportsAccount 同一口径），不再手
+    /// 写一份；无账号体系的模块不出现
     private var loginModules: [InstalledModule] {
-        moduleStore.modules.filter { module in
-            guard let manifest = module.manifest else { return false }
-            return manifest.hasLoginEntry
-                || manifest.hasHistorySyncEntry
-                || manifest.capabilities.contains("login")
-                || manifest.capabilities.contains("history")
+        moduleStore.modules.filter {
+            $0.manifest?.supportsAccount == true
         }
     }
 
@@ -338,6 +365,25 @@ struct MineView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.large)
                 .disabled(syncingModuleId != nil)
+            }
+            // 退出登录：仅已登录且模块有账号体系时出
+            // 现（没声明登录的模块不显示）；先确认再退
+            if loggedInModuleIds.contains(module.id),
+               module.manifest?.supportsAccount == true {
+                Button(role: .destructive) {
+                    pendingLogoutModule = module
+                } label: {
+                    if loggingOutModuleId == module.id {
+                        ProgressView()
+                    } else {
+                        Text("退出登录")
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(loggingOutModuleId != nil)
             }
             if module.manifest?.hasLoginEntry == true {
                 Button {
@@ -432,17 +478,59 @@ struct MineView: View {
     /// 的 status，取第一个已登录的；都不登录或都查
     /// 不到时清掉，顶部回落通用图标 +「模块登录」
     private func refreshLoginProfile() async {
+        // 逐个查完（不再首个已登录就返回）：顶部资料
+        // 取第一个已登录的，同时收集全部已登录模块
+        // id 给退出登录入口门控
+        var firstProfile: ModuleAccountProfile?
+        var loggedInIds: Set<String> = []
         for module in loginModules {
             guard let provider = moduleStore.provider(for: module.id)
             else { continue }
             guard let profile = await provider.accountProfile()
             else { continue }
             if profile.loggedIn {
-                loggedInProfile = profile
-                return
+                loggedInIds.insert(module.id)
+                if firstProfile == nil {
+                    firstProfile = profile
+                }
             }
         }
-        loggedInProfile = nil
+        loggedInProfile = firstProfile
+        loggedInModuleIds = loggedInIds
+    }
+
+    /// 退出登录：调数据层 provider.logout()（模块
+    /// accountEntry("logout") + status 复查），以复
+    /// 查结果为准提示，不假报成功；完了刷新账号状
+    /// 态展示（顶部资料 + 退出按钮随之消失）
+    private func invokeLogout(_ module: InstalledModule) async {
+        guard let provider = moduleStore.provider(for: module.id) else {
+            loginNotice = LoginNotice(
+                text: "模块「\(module.name)」当前不可用，无法退出登录。"
+            )
+            return
+        }
+        loggingOutModuleId = module.id
+        defer { loggingOutModuleId = nil }
+        DiaryStore.shared.add(
+            "退出登录入口（我的页）：模块 \(module.id)"
+        )
+        do {
+            let loggedOut = try await provider.logout()
+            await refreshLoginProfile()
+            loginNotice = LoginNotice(
+                text: loggedOut
+                    ? "已退出模块「\(module.name)」的账号。"
+                    : "模块「\(module.name)」退出后状态未确认，请刷新查看账号状态。"
+            )
+        } catch {
+            DiaryStore.shared.add(
+                "退出登录失败：模块 \(module.id)（\(error)）"
+            )
+            loginNotice = LoginNotice(
+                text: "退出登录失败：\(error)"
+            )
+        }
     }
 
     /// 登录页关闭后（修复轮 39）：先让模块经会话桥

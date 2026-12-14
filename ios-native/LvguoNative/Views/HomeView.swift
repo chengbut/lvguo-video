@@ -106,12 +106,12 @@ struct HomeView: View {
                             navSuspended: navSuspended
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        floatingHeader
+                        floatingHeader(provider: provider)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
                         VStack(alignment: .leading, spacing: 10) {
-                            headerRow
+                            headerRow(provider: provider)
                             // 「站源/文件源」分段已删（修复轮
                             // 32，用户点名）：与资源页「设为
                             // 当前」重复——首页只跟随资源页
@@ -228,7 +228,7 @@ struct HomeView: View {
     /// 原观感：分段/切换钮原本就是 .regular 胶囊贴在
     /// 容器上、沿用 .regular；眼睛/搜索原本直接落在
     /// .clear 容器上、现落 .clear 玻璃圆钮
-    private var floatingHeader: some View {
+    private func floatingHeader(provider: ModuleProvider?) -> some View {
         HStack(spacing: 8) {
             // 当前源名字胶囊（修复轮 29 追加；补修再调）：
             // 与右侧按钮同高（36）、同字号口径，不再是
@@ -243,7 +243,7 @@ struct HomeView: View {
                 .glassEffect(.clear.interactive(), in: Capsule())
             Spacer()
             if sourceKind == .station {
-                stationHeaderActions(floating: true)
+                stationHeaderActions(floating: true, provider: provider)
             }
         }
         .padding(.horizontal, 16)
@@ -256,7 +256,9 @@ struct HomeView: View {
     /// 拆掉后各钮自带玻璃圆底：悬浮用 .clear（它们原
     /// 本就落在 .clear 容器上，透明度保持），36×36；
     /// 流内保持原 .regular 玻璃圆钮 38×38
-    private func stationHeaderActions(floating: Bool) -> some View {
+    private func stationHeaderActions(
+        floating: Bool, provider: ModuleProvider?
+    ) -> some View {
         HStack(spacing: 8) {
             // 封面模糊眼睛按钮（外观设置开启「封面模糊
             // 按钮」才出现）：切换会话模糊模式 全部 ↔ 关闭
@@ -278,6 +280,36 @@ struct HomeView: View {
                     }
                 }
                 .buttonStyle(.plain)
+            }
+            // 榜单入口（模块全适配）：走数据层双门控
+            // rankingBoards（声明 rankings 能力且清单
+            // 有榜单才非空），不直读 manifest.rankings
+            // 绕过能力门控。hgai 实测也声明三榜，入口
+            // 会出现、与 categories 里的榜单分类并存
+            // （保留入口，与安卓同口径）。图标圆钮与
+            // 搜索同形态，悬浮 .clear / 流内 .regular
+            if let provider, !provider.rankingBoards.isEmpty {
+                NavigationLink {
+                    RankingsView(provider: provider)
+                } label: {
+                    if floating {
+                        Image(systemName: "chart.bar")
+                            .frame(width: 36, height: 36)
+                            .glassEffect(.clear.interactive(), in: Circle())
+                            .contentShape(Circle())
+                    } else {
+                        Image(systemName: "chart.bar")
+                            .frame(width: 38, height: 38)
+                            .glassEffect(.regular.interactive(), in: Circle())
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("榜单")
+                // 推入榜单页同样离开推荐流（与搜索同
+                // 口径）：点按置导航挂起，返回复位
+                .simultaneousGesture(
+                    TapGesture().onEnded { navSuspended = true }
+                )
             }
             NavigationLink {
                 SearchView()
@@ -309,7 +341,7 @@ struct HomeView: View {
     /// 这里。「首页」标题行删除（修复轮 21，条目 1）：
     /// 与悬浮页头同口径——底部 Tab 已标「首页」，页
     /// 头标题纯占高，删后其余控件整体上移
-    private var headerRow: some View {
+    private func headerRow(provider: ModuleProvider?) -> some View {
         HStack(spacing: 8) {
             // 当前源名字（修复轮 29 追加）：跟随资源页
             // 设的当前源；搜索按钮保留原位（右侧不动）
@@ -318,7 +350,7 @@ struct HomeView: View {
                 .lineLimit(1)
             Spacer()
             if sourceKind == .station {
-                stationHeaderActions(floating: false)
+                stationHeaderActions(floating: false, provider: provider)
             }
         }
     }

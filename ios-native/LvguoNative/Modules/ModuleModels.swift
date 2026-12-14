@@ -239,6 +239,10 @@ struct MediaCredentials {
 struct MediaVariant {
     var quality: Int = 0
     var url: String = ""
+    /// 同档备用线路地址（模块 variants[].backupUrls，
+    /// lvguo 每档双 CDN）：主地址播放失败时播放层按
+    /// 序切备用，不必重新问模块取流
+    var backupUrls: [String] = []
     var playlistText: String = ""
     var headers: [String: String] = [:]
     var durationMs: Int64 = 0
@@ -263,6 +267,8 @@ struct MediaPlan {
     /// 模块只回了内嵌播放列表文本、没有 URL 时非空（经本地代理播放）
     var playlistText: String = ""
     var durationMs: Int64 = 0
+    /// 所选变体的备用线路地址（同 MediaVariant.backupUrls）
+    var backupUrls: [String] = []
     /// 所选变体自带的 CENC 密钥（hex；红线同 MediaVariant）
     var decryptionKeyHex: String = ""
     var variants: [MediaVariant] = []
@@ -328,9 +334,25 @@ struct MediaPlan {
         if source["cencKey"] == nil, let fallback {
             source["cencKey"] = fallback["cencKey"]
         }
+        if source["backupUrls"] == nil, let fallback {
+            source["backupUrls"] = fallback["backupUrls"]
+        }
         var variant = MediaVariant()
         variant.quality = JSON.dictInt(source["quality"])
         variant.url = JSON.dictString(source["url"])
+        // 备用线路：只认 http/https、去空去重、上限
+        // 8 条（防模块塞超大数组）；与主地址相同的丢弃
+        var seenBackup = Set<String>()
+        variant.backupUrls = JSON.dictStringArray(source["backupUrls"])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { candidate in
+                guard candidate.hasPrefix("https://")
+                    || candidate.hasPrefix("http://"),
+                    candidate != variant.url
+                else { return false }
+                return seenBackup.insert(candidate).inserted
+            }
+            .prefix(8).map { $0 }
         variant.playlistText = JSON.dictString(source["playlist"])
         variant.durationMs = JSON.dictInt64(source["durationMs"])
         // 密钥随变体（老版 Go 同口径：nativePlan.Key 取
@@ -536,6 +558,7 @@ struct MediaPlan {
         let outer = variant(from: media, fallback: nil)
         let effective = chosen ?? outer
         plan.url = effective.url
+        plan.backupUrls = effective.backupUrls
         plan.playlistText = effective.playlistText
         plan.quality = effective.quality
         plan.durationMs = effective.durationMs

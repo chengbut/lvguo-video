@@ -12,6 +12,11 @@ struct ModuleManifest: Equatable {
     var api: Int = 0
     var hosts: [String] = []
     var capabilities: [String] = []
+    /// 榜单板声明（模块仓库全适配）：manifest.rankings
+    /// 数组，每项 {id, name, description}；未声明
+    /// rankings 能力时宿主不展示（与安卓 rankingBoards
+    /// 同口径，解析本身不设门控）
+    var rankings: [ModuleRanking] = []
     /// Go 侧为 *bool：缺失即校验失败，原生侧用 Optional 保留这一语义
     var adult: Bool? = nil
     var group: String = ""
@@ -40,11 +45,30 @@ struct ModuleManifest: Equatable {
     /// 是否声明了历史同步命令
     var hasHistorySyncEntry: Bool { !historySyncEntry.isEmpty }
 
+    /// 模块是否有账号体系（退出登录/登录区门控的
+    /// 单一口径，与安卓 hasAccountCapability 一致）：
+    /// loginEntry/historySyncEntry 非空，或
+    /// capabilities 含 history/login/account 任一。
+    /// provider.supportsAccount 与「我的」页都读
+    /// 这里，不再各写一份手写门控
+    var supportsAccount: Bool {
+        hasLoginEntry || hasHistorySyncEntry
+            || capabilities.contains("history")
+            || capabilities.contains("login")
+            || capabilities.contains("account")
+    }
+
     static let apiVersion = 1
     static let knownCapabilities: Set<String> = [
         "search", "account", "suggestions", "recommendations", "danmaku",
         "devices", "rankings", "seasons", "cover", "metadata", "catalogState",
         "mediaAuth", "login", "historySync", "history",
+        // lvguo 4.0.2 声明的扩展能力（模块仓库全适配
+        // 补登记）：loginPage 宿主已消费（登录入口），
+        // 其余为模块内部自适应/同步声明，登记后不再
+        // 记未知能力日记
+        "loginPage", "qualityCheck", "dailySync",
+        "syncBidirectional", "officialQuality",
     ]
     /// Go moduleIDPattern：^[a-z0-9][a-z0-9_-]{0,31}$
     private static let idPattern = try! NSRegularExpression(
@@ -98,6 +122,7 @@ struct ModuleManifest: Equatable {
         manifest.mediaAuthPaths = Array(
             JSON.dictStringArray(dict["mediaAuthPaths"]).prefix(256)
         )
+        manifest.rankings = ModuleRanking.parseList(dict["rankings"])
         manifest.loginEntry = JSON.dictString(dict["loginEntry"])
         manifest.historySyncEntry = JSON.dictString(dict["historySyncEntry"])
         try manifest.validate()
@@ -169,6 +194,38 @@ struct ModuleManifest: Equatable {
             }
         }
         return false
+    }
+}
+
+/// 清单声明的一个榜单板：字段与四模块 manifest.rankings
+/// 实测一致 {id, name, description}，title 容忍别名
+/// 字段 title；缺 id 的条目丢弃，缺名回落 id
+struct ModuleRanking: Identifiable, Equatable {
+    var id: String = ""
+    var title: String = ""
+    var description: String = ""
+
+    static func parseList(_ value: Any?) -> [ModuleRanking] {
+        // 条数上限同 categories 口径，防超大数组；
+        // 同 id 只留第一条（与模块仓库 Catalog 解析
+        // 同口径，重复 id 进榜单切换会身份错乱）
+        var seen = Set<String>()
+        return (value as? [Any] ?? []).prefix(64).compactMap { item in
+            guard let dict = item as? [String: Any] else { return nil }
+            let id = JSON.dictString(dict["id"])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seen.insert(id).inserted else {
+                return nil
+            }
+            var ranking = ModuleRanking()
+            ranking.id = id
+            let name = JSON.dictString(dict["name"])
+            let title = JSON.dictString(dict["title"])
+            ranking.title = !name.isEmpty ? name
+                : (!title.isEmpty ? title : id)
+            ranking.description = JSON.dictString(dict["description"])
+            return ranking
+        }
     }
 }
 
