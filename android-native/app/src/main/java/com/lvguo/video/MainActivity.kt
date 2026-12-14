@@ -22,6 +22,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -1468,8 +1470,13 @@ fun LvguoApp(
                       // 选中图标轻微放大 1.12（Flutter _CapsuleTab
                       // AnimatedScale 250ms enter），与指示胶囊滑动
                       // 一起给选中态浮起感
+                      val tabInteraction = remember {
+                          MutableInteractionSource()
+                      }
+                      val tabPressed by tabInteraction
+                          .collectIsPressedAsState()
                       val iconScale by animateFloatAsState(
-                          targetValue = if (selected) 1.08f else 1f,
+                          targetValue = when { tabPressed -> 0.92f; selected -> 1.08f; else -> 1f },
                           animationSpec = tween(
                               lvMotionDuration(LvMotion.SHORT), // 262 图标缩放缩短
                               easing = LvMotion.enter,
@@ -1493,7 +1500,10 @@ fun LvguoApp(
                                   role = Role.Tab
                                   this.selected = selected
                               }
-                              .clickable {
+                              .clickable(
+                                  interactionSource = tabInteraction,
+                                  indication = null,
+                              ) {
                                   tab = t; detailDrama = null
                                   showResources = false
                                   showFileSources = false

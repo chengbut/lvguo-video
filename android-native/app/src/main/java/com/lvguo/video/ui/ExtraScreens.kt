@@ -109,7 +109,7 @@ fun LoginWebViewScreen(
                 TextButton(onClick = {
                     loadError = ""
                     autoRetryCount = 0
-                    loginWebViewRef?.reload()
+                    loginWebViewRef?.loadUrl(url)
                 }) { Text("重新加载") }
             }
         }
@@ -266,7 +266,7 @@ fun LoginWebViewScreen(
                                 loadError = "登录页被服务端拒绝" +
                                     "（HTTP $status），正在自动重试…"
                                 if ((status == 403 || status >= 500) &&
-                                    autoRetryCount < 3
+                                    autoRetryCount < 5
                                 ) {
                                     // 263: 502 网关瞬时故障多重试
                                     // 两次，退避递增，重载原地址
@@ -313,6 +313,7 @@ fun LoginWebViewScreen(
                                 httpErrorPending = false
                             } else {
                                 loadError = ""
+                                autoRetryCount = 0
                             }
                             CookieManager.getInstance().flush()
                             logFinalPath(finishedUrl)

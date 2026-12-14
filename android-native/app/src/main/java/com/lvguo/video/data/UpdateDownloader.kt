@@ -74,7 +74,7 @@ object UpdateDownloader {
     private const val MAX_RETRIES_PER_ROUTE = 2
     private const val RETRY_AFTER_CAP_MS = 30_000L
     private const val PROBE_TIMEOUT_MS = 4_000L
-    private const val PARALLEL_WORKERS = 4
+    private const val PARALLEL_WORKERS = 8
     private const val PARALLEL_MIN_BYTES = 8L * 1024 * 1024
     // 卡顿窗口：10 秒内新到字节不足此数即换线路
     private const val STALL_WINDOW_MS = 10_000L
@@ -456,7 +456,7 @@ object UpdateDownloader {
 
         val routes = orderRoutes(context, asset, isCancelled)
         if (isCancelled()) return DownloadResult.Cancelled
-        // 263 分片并行：4 连接跨最快线路 Range 分段下，
+        // 278 分片并行：8 连接跨最快 3 线路 Range 分段下，
         // 破单连接限速；失败保留分段续传并回落单线串行。
         if (asset.size - (if (part.isFile) part.length() else 0L) >=
             PARALLEL_MIN_BYTES
@@ -644,7 +644,7 @@ object UpdateDownloader {
                         if (latencies.isEmpty()) {
                             deadline = minOf(
                                 deadline,
-                                System.currentTimeMillis() + 400,
+                                System.currentTimeMillis() + 800,
                             )
                         }
                         latencies[route] = latency
@@ -685,7 +685,7 @@ object UpdateDownloader {
                 route.prefix + asset.downloadUrl,
                 route,
                 rangeFrom = 0L,
-                rangeEnd = 131_071L,
+                rangeEnd = 524_287L,
                 ifRange = null,
                 connectTimeoutMs = 5_000,
                 readTimeoutMs = 5_000,
@@ -697,7 +697,7 @@ object UpdateDownloader {
                         opened.getHeaderField("Content-Range"),
                     )
                     range != null && range.first == 0L &&
-                        range.second in 0L..131_071L &&
+                        range.second in 0L..524_287L &&
                         range.third == asset.size
                 }
                 HttpURLConnection.HTTP_OK ->
@@ -713,7 +713,7 @@ object UpdateDownloader {
                 runCatching {
                     opened.inputStream.use { input ->
                         val buf = ByteArray(32 * 1024)
-                        while (got < 131_072L) {
+                        while (got < 524_288L) {
                             val n = input.read(buf)
                             if (n < 0) break
                             got += n
@@ -858,7 +858,8 @@ object UpdateDownloader {
             val have = if (seg.isFile) seg.length() else 0L
             counter.set(have)
             if (have == segLen) return true
-            val route = routes[(index + attempt) % routes.size]
+            val topRoutes = routes.take(3)
+            val route = topRoutes[(index + attempt) % topRoutes.size]
             var conn: HttpURLConnection? = null
             try {
                 val (opened, code) = openFollowingRedirects(

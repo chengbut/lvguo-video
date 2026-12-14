@@ -563,6 +563,13 @@ class AppState(context: Context) {
                 ensureCurrentModule()
             }
             publishModules()
+            // 278 模块实例并行预热：JS 加载提前与缓存上屏
+            // 并行，首条 resolve 不再等实例冷加载
+            repeat(2) {
+                scope.launch(Dispatchers.IO) {
+                    runCatching { moduleStore.currentEngine()?.probeLoad() }
+                }
+            }
             // 275 优先级链：先上缓存池/当前条，榜单板声明是
             // 本地清单读不占网可立即；下载/账号/刮削/存储统计
             // 全部排到独占门后（当前首帧或超时才放行），不再
@@ -766,7 +773,15 @@ class AppState(context: Context) {
         cached: CatalogCache.Payload,
     ) {
         applyCachedCategories(cached)
-        homeItems = deduped(cached.items.map { cacheAndMap(it) })
+        // 278 缓存上屏也随机（旧版固定顺序，用户报不随机）
+        val mapped = deduped(cached.items.map { cacheAndMap(it) })
+        homeItems = if (homeMode == HomeMode.FEED) {
+            mapped.shuffled()
+        } else {
+            mapped
+        }
+        feedPageIndex = 0
+        feedPageItemId = homeItems.firstOrNull()?.id ?: ""
         itemsModuleId = moduleId
         homePage = 1
         homeHasMore = cached.hasMore
@@ -857,7 +872,11 @@ class AppState(context: Context) {
         feedPoolSaveJob?.cancel()
         feedPoolSaveJob = scope.launch {
             delay(1_000L)
-            val items = homeItems.take(60)
+            // 278 带流条目优先入池（首条随机池更大），其余洗牌补满
+            val streamed = homeItems.filter { feedVariants.containsKey(it.id) }
+            val others = homeItems.filter { !feedVariants.containsKey(it.id) }
+                .shuffled()
+            val items = (streamed + others).take(60)
                 .mapNotNull { dramaRaw[it.id] }
             if (items.isEmpty()) return@launch
             val streams = feedVariants.mapValues { (id, variants) ->
@@ -947,14 +966,34 @@ class AppState(context: Context) {
                 val existingIds = homeItems.mapTo(HashSet()) { it.id }
                 val newOnes = fresh
                     .filter { it.id !in existingIds }
-                    .shuffled()
-                homeItems = homeItems + newOnes
+                // 278 后台换池：当前条留在原下标（pager 页码
+                // 不脱节、不打断播放），其余旧池+新条洗牌填回
+                val curIdx = feedPageIndex.coerceIn(
+                    0, homeItems.lastIndex,
+                )
+                val current = homeItems[curIdx]
+                val rest = (homeItems.filterIndexed { i, _ ->
+                    i != curIdx
+                } + newOnes).shuffled()
+                homeItems = rest.toMutableList().apply {
+                    add(curIdx.coerceAtMost(size), current)
+                }
                 DiaryStore.add(
                     "冷启动后台池尾部合并：新条${newOnes.size}条" +
                         "洗牌追加，当前条不打断",
                 )
             } else {
-                homeItems = fresh
+                // 278 第一页 feed 恒洗牌随机，pager 回第一条
+                homeItems = if (homeMode == HomeMode.FEED) {
+                    fresh.shuffled()
+                } else {
+                    fresh
+                }
+                if (homeMode == HomeMode.FEED) {
+                    feedSessionKey++
+                    feedPageIndex = 0
+                    feedPageItemId = homeItems.firstOrNull()?.id ?: ""
+                }
             }
             itemsModuleId = moduleId
             homePage = 1
@@ -2001,19 +2040,13 @@ class AppState(context: Context) {
         // 立即取（带落盘流则零取流）；下两条等当前 resolve
         // 完成，冷启动带流首条则等独占门（首帧）但封顶 4s，
         // 不与当前缓冲抢带宽也不无限等；等待期间滑走作废
-        val currentJob = resolveFeed(current, highPriority = true)
-        scope.launch {
-            if (currentJob != null && !currentJob.isCompleted) {
-                currentJob.join()
-            } else if (coldGateArmed && !coldGateReleased) {
-                withTimeoutOrNull(4_000L) { coldGateDeferred.await() }
-            }
-            if (feedCurrentId == current.id) {
-                next?.let { resolveFeed(it, highPriority = false) }
-                next2?.let { resolveFeed(it, highPriority = false) }
-                if (coldGateReleased) revalidateFeedWindow()
-            }
-        }
+        // 278 当前+下两条并行预热 resolve（带密钥流不落盘，
+        // 首条恒现取 2.8s；串行等当前完下两条更慢）。模块池
+        // 4 实例各占一条，当前高优先排队不被预载插队
+        resolveFeed(current, highPriority = true)
+        next?.let { resolveFeed(it, highPriority = false) }
+        next2?.let { resolveFeed(it, highPriority = false) }
+        if (coldGateReleased) revalidateFeedWindow()
         // detail 已并入 resolve 的合并表，不再单独 prefetchDetail
         // 重复打 detail；封面只预取当前+下一条
         CoverLoader.prefetch(

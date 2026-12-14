@@ -31,6 +31,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -335,8 +337,7 @@ fun GlassChip(
     small: Boolean = false,
     onClick: () -> Unit = {},
 ) {
-    // 277 导航栏压低：圆角 24 不再全圆胶囊
-    val shape = RoundedCornerShape(24.dp)
+    val shape = RoundedCornerShape(50)
     val dark = glassDark()
     val morphMs = lvMotionDuration(LvMotion.MEDIUM)
     val face by animateColorAsState(
@@ -444,7 +445,7 @@ fun GlassCard(
  * 选中指示（恢复 Flutter _CapsuleBar 动画，安卓移植时丢了）：
  * 一块浅色高亮药丸（段宽-10 × 52、圆角 26、亮近白/暗白 .18、
  * 顶部高光渐变 white 暗 .25/亮 .5→0 stop .55、细白边
- * 暗 .22/亮 .45）在段间滑动，350ms easeOutBack 带回弹；
+ * 暗 .22/亮 .45）在段间滑动，弹簧滑动微回弹；
  * 玻璃上沿另压一条高光带（左右收 28、高 26、white 暗 .22/
  * 亮 .45→0，老版原值）。[selectedIndex] < 0（详情等子页）时
  * 指示淡出。调用方须让每个 tab 等宽（weight 1）与指示段对齐。
@@ -456,7 +457,8 @@ fun GlassBottomBar(
     tabCount: Int = 0,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val shape = RoundedCornerShape(50)
+    // 277 导航栏压低：圆角 24 不再全圆胶囊
+    val shape = RoundedCornerShape(24.dp)
     val dark = glassDark()
     val bg = MaterialTheme.colorScheme.background
     val realBlur = Build.VERSION.SDK_INT >= 31
@@ -508,12 +510,11 @@ fun GlassBottomBar(
     BoxWithConstraints(m) {
         if (tabCount > 0) {
             val segment = maxWidth / tabCount
+            // 278 -1（子页）原位淡出，不滑回第一格
+            var lastSelected by remember { mutableIntStateOf(0) }
+            if (selectedIndex >= 0) lastSelected = selectedIndex
             val indicatorX by animateDpAsState(
-                targetValue = if (selectedIndex >= 0) {
-                    segment * selectedIndex + 5.dp
-                } else {
-                    5.dp
-                },
+                targetValue = segment * lastSelected + 5.dp,
                 // 277 导航切换：弹簧滑动（微回弹不抖），
                 // 减动效时 lvMotionDuration 归零走 tween
                 animationSpec = if (lvMotionDuration(LvMotion.INDICATOR) == 0) {
@@ -535,7 +536,7 @@ fun GlassBottomBar(
                 label = "tabIndicatorAlpha",
             )
             // 选中药丸（iOS 截图同款）：图标+标签背后的浅色
-            // 胶囊（亮色近白、暗色白 18%），段间 easeOutBack 滑动
+            // 胶囊（亮色近白、暗色白 18%），段间弹簧滑动
             val indicatorShape = RoundedCornerShape(18.dp)
             Box(
                 Modifier.align(Alignment.CenterStart)

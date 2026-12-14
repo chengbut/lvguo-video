@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 277 // 277 导航栏压低 设置面板紧凑实底
+        versionCode = 278 // 278 首页真随机 首播并行预热 登录502重试
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

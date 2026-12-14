@@ -74,6 +74,9 @@ object UpdateChecker {
         "https://gh.noki.icu/",
         "https://ghproxy.vip/",
         "https://ghproxy.net/",
+        "https://mirror.ghproxy.com/",
+        "https://ghps.cc/",
+        "https://gh.ddlc.top/",
     )
 
     /** 发布资产里的一个安装包（GitHub assets[] 一项）。 */

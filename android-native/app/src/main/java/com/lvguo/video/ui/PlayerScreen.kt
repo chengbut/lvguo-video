@@ -109,6 +109,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
@@ -1712,6 +1713,8 @@ fun PlayerScreen(
     val sideStart = if (isLandscape) maxOf(safeLeft, safeRight) else safeLeft
     val sideEnd = if (isLandscape) maxOf(safeLeft, safeRight) else safeRight
     val topPad = if (isLandscape) maxOf(safeTop, 10.dp) else safeTop + 2.dp
+    // 278 实测底栏高，设置/选集面板锚其上方不压控件
+    var chromeHeight by remember { mutableStateOf(150.dp) }
     // PiP 内只渲染视频（隐藏标题/控件/选集/弹幕），回前台恢复全 UI
     if (isInPip) {
         Box(Modifier.fillMaxSize().background(Color.Black), Alignment.Center) {
@@ -2751,6 +2754,7 @@ fun PlayerScreen(
                             start = 12.dp + sideStart, end = 12.dp + sideEnd,
                             bottom = safeBottom + 2.dp,
                         )
+                        .onSizeChanged { chromeHeight = with(density) { it.height.toDp() } }
                         .glassSurface(RoundedCornerShape(28.dp), elevation = 2.dp, specular = true)
                         .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(28.dp))
                         .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -3038,9 +3042,9 @@ fun PlayerScreen(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .padding(
                         start = 12.dp + sideStart, end = 12.dp + sideEnd,
-                        bottom = safeBottom + if (isLandscape) 124.dp else 166.dp,
+                        bottom = safeBottom + chromeHeight + 12.dp,
                     )
-                    .fillMaxHeight(0.58f)
+                    .heightIn(max = if (isLandscape) 300.dp else 420.dp)
                     .glassSurface(
                         RoundedCornerShape(24.dp),
                         elevation = 2.dp, specular = true,
@@ -3080,11 +3084,12 @@ fun PlayerScreen(
                         .padding(horizontal = 14.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    GlassChip(
-                        if (isFavorite) "★ 已收藏" else "☆ 收藏",
-                        selected = isFavorite, small = true,
+                    PlayerActionChip(
+                        if (isFavorite) LvIcon.STAR_FILL else LvIcon.STAR,
+                        if (isFavorite) "已收藏" else "收藏",
+                        selected = isFavorite,
                     ) { onToggleFavorite() }
-                    GlassChip("↓ 下载本集", small = true) {
+                    PlayerActionChip(LvIcon.DOWNLOAD, "下载本集") {
                         onDownloadChapter(chapterIndex)
                     }
                     GlassChip(
@@ -3093,11 +3098,27 @@ fun PlayerScreen(
                     ) { muted = !muted; applyMuted(muted) }
                     GlassChip("↩ -10秒", small = true) { doSeekBy(-10_000) }
                     GlassChip("↪ +10秒", small = true) { doSeekBy(10_000) }
-                    GlassChip("☰ 选集", small = true) {
+                    PlayerActionChip(LvIcon.GRID, "选集") {
                         showSettings = false; showEpisodes = true
                     }
                 }
         // 276 倍速/画质/比例：左标签 + 单行横滑，不再多行占屏
+        // 278 打开面板滚动定位到选中项
+        val speedScroll = rememberScrollState()
+        val qualityScroll = rememberScrollState()
+        val aspectScroll = rememberScrollState()
+        LaunchedEffect(showSettings, speed) {
+            val idx = listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
+                .indexOf(speed).coerceAtLeast(0)
+            speedScroll.animateScrollTo(
+                with(density) { (idx * 64).dp.toPx() }.toInt(),
+            )
+        }
+        LaunchedEffect(showSettings, aspectIndex) {
+            aspectScroll.animateScrollTo(
+                with(density) { (aspectIndex * 64).dp.toPx() }.toInt(),
+            )
+        }
         Row(
             Modifier.fillMaxWidth().padding(start = 14.dp, top = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -3108,7 +3129,7 @@ fun PlayerScreen(
                 modifier = Modifier.size(width = 44.dp, height = 20.dp),
             )
             Row(
-                Modifier.horizontalScroll(rememberScrollState())
+                Modifier.horizontalScroll(speedScroll)
                     .padding(end = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -3131,7 +3152,7 @@ fun PlayerScreen(
                     modifier = Modifier.size(width = 44.dp, height = 20.dp),
                 )
                 Row(
-                    Modifier.horizontalScroll(rememberScrollState())
+                    Modifier.horizontalScroll(qualityScroll)
                         .padding(end = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -3141,21 +3162,39 @@ fun PlayerScreen(
                     ) {
                         // 同标签（如多个 720P 线路）只显示第一条，
                         // 选中态按当前档标签判定
-                        val seen = mutableSetOf<String>()
-                        request.variants.forEachIndexed { i, v ->
-                            val label = v.label.ifBlank { "线路${i + 1}" }
-                            if (seen.add(label.uppercase())) {
-                                GlassChip(
-                                    label, small = true,
-                                    selected = label.equals(
-                                        variant.label, ignoreCase = true,
-                                    ),
-                                ) {
-                                    pendingStartMs = curPosMs()
-                                    overrideVariant = null; overrideChapter = -1
-                                    variantIndex = i
-                                    loadTick++
+                        // 278 同档多线路不丢：芯片显 ×N，
+                        // 已选该档再点轮换下一条线路
+                        val groups = request.variants.withIndex()
+                            .groupBy {
+                                it.value.label.ifBlank { "线路${it.index + 1}" }
+                                    .uppercase()
+                            }
+                        groups.values.forEach { group ->
+                            val label = group.first().value.label
+                                .ifBlank { "线路${group.first().index + 1}" }
+                            GlassChip(
+                                if (group.size > 1) {
+                                    "$label ×${group.size}"
+                                } else {
+                                    label
+                                },
+                                small = true,
+                                selected = label.equals(
+                                    variant.label, ignoreCase = true,
+                                ),
+                            ) {
+                                val cur = group.indexOfFirst {
+                                    it.index == variantIndex
                                 }
+                                val pick = if (cur >= 0) {
+                                    group[(cur + 1) % group.size]
+                                } else {
+                                    group.first()
+                                }
+                                pendingStartMs = curPosMs()
+                                overrideVariant = null; overrideChapter = -1
+                                variantIndex = pick.index
+                                loadTick++
                             }
                         }
                     } else {
@@ -3178,7 +3217,7 @@ fun PlayerScreen(
                 modifier = Modifier.size(width = 44.dp, height = 20.dp),
             )
             Row(
-                Modifier.horizontalScroll(rememberScrollState())
+                Modifier.horizontalScroll(aspectScroll)
                     .padding(end = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -3651,9 +3690,9 @@ fun PlayerScreen(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .padding(
                         start = 12.dp + sideStart, end = 12.dp + sideEnd,
-                        bottom = safeBottom + if (isLandscape) 124.dp else 166.dp,
+                        bottom = safeBottom + chromeHeight + 12.dp,
                     )
-                    .fillMaxHeight(0.58f)
+                    .heightIn(max = if (isLandscape) 300.dp else 420.dp)
                     .glassSurface(
                         RoundedCornerShape(24.dp),
                         elevation = 2.dp, specular = true,
@@ -3728,6 +3767,41 @@ fun PlayerScreen(
                 }
             }
         }
+    }
+}
+
+/** 278 设置面板真图标+文字胶囊（中性色）。 */
+@Composable
+private fun PlayerActionChip(
+    icon: LvIcon,
+    label: String,
+    selected: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier.heightIn(min = 44.dp)
+            .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+            .background(
+                if (selected) {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
+                } else {
+                    Color.Transparent
+                },
+                RoundedCornerShape(50),
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        LvIconView(
+            icon, size = 16.dp,
+            tint = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+            label, fontSize = 13.sp, maxLines = 1,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 
