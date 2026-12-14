@@ -23,16 +23,6 @@
       "note": "sha256 待补：本地仓库无 hgai.zip 文件，合并线从远端文件补算"
     },
     {
-      "id": "hongguo",
-      "name": "红果",
-      "version": "2.0.1",
-      "description": "短剧 · 漫剧 · AI 剧 · 听书（v2.0.1：签名配置热更新 + App 内自动升级，取流稳定）",
-      "adult": false,
-      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hongguo-2.0.1.zip",
-      "sha256": "9b52d870031ea9180f57ddfbb0c359f2c498d375bf676652f2457c06ad12d2a5",
-      "size": 185576
-    },
-    {
       "id": "ai2048",
       "name": "2048AI短剧",
       "version": "1.0.11",
