@@ -63,7 +63,7 @@ fun MpvSurface(
                 // aspect 记忆清零，新引擎必须重新收到比例
                 // （池复用引擎 aspect 已清零，不重发会拉伸）
                 state.surface?.let { old?.detachSurface(it) }
-                state.aspectMode = 
+                state.aspectMode = ""
                 val surface = state.surface ?: view.holder.surface?.takeIf { it.isValid }
                 if (surface != null) {
                     state.surface = surface
