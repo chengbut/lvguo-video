@@ -64,7 +64,7 @@ jobs:
           rm -rf Payload lvguo-native-unsigned.ipa
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
-          /usr/bin/zip -qry lvguo-native-unsigned.ipa Payload
+          /usr/bin/zip -9 -qry lvguo-native-unsigned.ipa Payload
           ls -lh lvguo-native-unsigned.ipa
 
       - name: Upload artifact
