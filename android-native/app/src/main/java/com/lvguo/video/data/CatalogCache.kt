@@ -4,6 +4,7 @@ import android.content.Context
 import com.lvguo.video.module.CatalogCategory
 import com.lvguo.video.module.DramaItem
 import com.lvguo.video.module.ModuleJson
+import com.lvguo.video.ui.UiVariant
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -126,6 +127,231 @@ object CatalogCache {
     fun clear(context: Context, moduleId: String) {
         if (moduleId.isEmpty()) return
         runCatching { fileFor(context, moduleId).delete() }
+        runCatching { feedPoolFileFor(context, moduleId).delete() }
+    }
+
+    // MARK: - 275 推荐流池 + 流地址落盘缓存
+    //
+    // 目录缓存只有条目没有流，冷启动首条仍要现 resolve（日记
+    // #171：冷启动首帧 15.9s，resolve 占 9.9s）。流池缓存把
+    // 上次会话的 feed 条目池（至多 60 条）与已 resolve 的第 1
+    // 集变体一起落盘，冷启动洗牌后首条带流直接起播，后台再
+    // 刷新合并到尾部。安全口径（硬规矩）：解密密钥/KID/方案
+    // 永不落盘——带密钥变体整条不存（冷启动现取走 libmpv）；
+    // headers 只留 Referer/User-Agent/Origin 等非凭据头，
+    // Cookie/Authorization/token 类一律剔除（需要凭据头的流
+    // 冷启动会失败并走强制重取，不拿凭据换速度）。
+
+    /** 一条剧的落盘流：变体表（已剔密钥/凭据头）+ 落盘时刻。 */
+    data class CachedStream(
+        val variants: List<UiVariant>,
+        val savedAtMs: Long,
+    )
+
+    data class FeedPool(
+        val categoryId: String,
+        val items: List<DramaItem>,
+        val hasMore: Boolean,
+        val streams: Map<String, CachedStream>,
+    )
+
+    private fun feedPoolFileFor(context: Context, moduleId: String): File {
+        val safe = moduleId.map { ch ->
+            if (ch.isLetterOrDigit() || ch == '-') ch else '_'
+        }.joinToString("")
+        return File(context.filesDir, "feed-pool-$safe.json")
+    }
+
+    /** 凭据类 header 名（小写比对）：落盘前整头剔除。 */
+    private val SENSITIVE_HEADERS = setOf(
+        "cookie", "authorization", "proxy-authorization",
+        "x-token", "token", "x-auth-token", "x-api-key",
+    )
+
+    /**
+     * 变体落盘清洗：带解密密钥的变体整条丢弃（密钥永不落盘，
+     * 无密钥的同集异线路仍可存）；其余只留播放必需字段，
+     * probe 结论不存（冷启动按未探处理，异步探针补）。
+     */
+    private fun sanitizedVariants(
+        variants: List<UiVariant>,
+    ): List<UiVariant> = variants
+        .filter { it.url.isNotEmpty() && it.decryptionKeyHex.isBlank() }
+        .map { v ->
+            UiVariant(
+                id = v.id,
+                label = v.label,
+                url = v.url,
+                headers = v.headers.filterKeys { name ->
+                    name.lowercase() !in SENSITIVE_HEADERS
+                },
+                isDefault = v.isDefault,
+                quality = v.quality,
+            )
+        }
+
+    fun loadFeedPool(context: Context, moduleId: String): FeedPool? {
+        if (moduleId.isEmpty()) return null
+        val file = feedPoolFileFor(context, moduleId)
+        if (!file.isFile) return null
+        val dict = runCatching { JSONObject(file.readText()) }.getOrNull()
+            ?: return null
+        val rawItems = dict.optJSONArray("items") ?: return null
+        val items = ArrayList<DramaItem>(rawItems.length())
+        for (i in 0 until rawItems.length()) {
+            val item = rawItems.optJSONObject(i) ?: continue
+            val id = ModuleJson.str(item.opt("id"))
+            if (id.isEmpty()) continue
+            items.add(
+                DramaItem(
+                    id = id,
+                    source = ModuleJson.str(item.opt("source")),
+                    sourceId = ModuleJson.str(item.opt("sourceId")),
+                    title = ModuleJson.str(item.opt("title")),
+                    desc = ModuleJson.str(item.opt("desc")),
+                    coverURL = ModuleJson.str(item.opt("coverURL")),
+                    totalEpisodes = ModuleJson.int(item.opt("totalEpisodes")),
+                )
+            )
+        }
+        if (items.isEmpty()) return null
+        val streams = HashMap<String, CachedStream>()
+        val rawStreams = dict.optJSONObject("streams")
+        if (rawStreams != null) {
+            val keys = rawStreams.keys()
+            while (keys.hasNext()) {
+                val dramaId = keys.next()
+                val entry = rawStreams.optJSONObject(dramaId) ?: continue
+                val rawVariants = entry.optJSONArray("variants")
+                    ?: continue
+                val variants = ArrayList<UiVariant>(rawVariants.length())
+                for (i in 0 until rawVariants.length()) {
+                    val v = rawVariants.optJSONObject(i) ?: continue
+                    val url = ModuleJson.str(v.opt("url"))
+                    if (url.isEmpty()) continue
+                    val headers = HashMap<String, String>()
+                    val rawHeaders = v.optJSONObject("headers")
+                    if (rawHeaders != null) {
+                        val names = rawHeaders.keys()
+                        while (names.hasNext()) {
+                            val name = names.next()
+                            // 读回再剔一遍：老文件/手改文件里的
+                            // 凭据头也不许进播放链
+                            if (name.lowercase() in SENSITIVE_HEADERS) {
+                                continue
+                            }
+                            headers[name] =
+                                ModuleJson.str(rawHeaders.opt(name))
+                        }
+                    }
+                    variants.add(
+                        UiVariant(
+                            id = ModuleJson.str(v.opt("id")),
+                            label = ModuleJson.str(v.opt("label")),
+                            url = url,
+                            headers = headers,
+                            isDefault = ModuleJson.bool(v.opt("isDefault")),
+                            quality = ModuleJson.int(v.opt("quality")),
+                        )
+                    )
+                }
+                if (variants.isNotEmpty()) {
+                    streams[dramaId] = CachedStream(
+                        variants = variants,
+                        savedAtMs = entry.optLong("savedAtMs", 0L),
+                    )
+                }
+            }
+        }
+        return FeedPool(
+            categoryId = ModuleJson.str(dict.opt("categoryId")),
+            items = items,
+            hasMore = ModuleJson.bool(dict.opt("hasMore")),
+            streams = streams,
+        )
+    }
+
+    fun saveFeedPool(
+        context: Context,
+        moduleId: String,
+        categoryId: String,
+        items: List<DramaItem>,
+        hasMore: Boolean,
+        streams: Map<String, CachedStream>,
+    ) {
+        if (moduleId.isEmpty() || items.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val poolItems = items.take(60)
+        val poolIds = poolItems.mapTo(HashSet()) { it.id }
+        val dict = JSONObject()
+            .put("categoryId", categoryId)
+            .put("hasMore", hasMore)
+            .put(
+                "items",
+                JSONArray().apply {
+                    poolItems.forEach { item ->
+                        put(
+                            JSONObject()
+                                .put("id", item.id)
+                                .put("source", item.source)
+                                .put("sourceId", item.sourceId)
+                                .put("title", item.title)
+                                .put("desc", item.desc)
+                                .put("coverURL", item.coverURL)
+                                .put("totalEpisodes", item.totalEpisodes)
+                        )
+                    }
+                },
+            )
+            .put(
+                "streams",
+                JSONObject().apply {
+                    streams.forEach { (dramaId, stream) ->
+                        if (dramaId !in poolIds) return@forEach
+                        val clean = sanitizedVariants(stream.variants)
+                        if (clean.isEmpty()) return@forEach
+                        put(
+                            dramaId,
+                            JSONObject()
+                                .put("savedAtMs", stream.savedAtMs.takeIf { it > 0 } ?: now)
+                                .put(
+                                    "variants",
+                                    JSONArray().apply {
+                                        clean.forEach { v ->
+                                            put(
+                                                JSONObject()
+                                                    .put("id", v.id)
+                                                    .put("label", v.label)
+                                                    .put("url", v.url)
+                                                    .put(
+                                                        "headers",
+                                                        JSONObject().apply {
+                                                            v.headers.forEach {
+                                                                (name, value) ->
+                                                                put(name, value)
+                                                            }
+                                                        },
+                                                    )
+                                                    .put("isDefault", v.isDefault)
+                                                    .put("quality", v.quality)
+                                            )
+                                        }
+                                    },
+                                ),
+                        )
+                    }
+                },
+            )
+            .put("savedAt", isoString(now))
+        runCatching {
+            val file = feedPoolFileFor(context, moduleId)
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(dict.toString())
+            if (!tmp.renameTo(file)) {
+                file.writeText(dict.toString())
+                tmp.delete()
+            }
+        }
     }
 
     private fun isoString(millis: Long): String {

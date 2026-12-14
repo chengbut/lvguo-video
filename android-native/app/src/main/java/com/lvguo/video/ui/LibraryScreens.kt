@@ -790,7 +790,7 @@ fun DownloadsScreen(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "在详情页点『下载选集』选集数，或在文件浏览页点下载按钮。",
+                    "在详情页选集标题行点下载图标选集数，或在文件浏览页点下载按钮。",
                     fontSize = 14.sp, lineHeight = 20.sp,
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

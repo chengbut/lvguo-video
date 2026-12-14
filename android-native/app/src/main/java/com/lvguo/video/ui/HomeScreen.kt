@@ -537,6 +537,10 @@ fun HomeScreen(
     /** 当前页变化：数据层 resolve 当前页并预取下一条、临近末尾分页。 */
     onFeedPageChanged: (Int) -> Unit = {},
     onFeedRetry: (UiDrama) -> Unit = {},
+    /** 275 当前条首帧回报（冷启动独占门释放 + 分段日记）。 */
+    onFeedFirstFrame: (String) -> Unit = {},
+    /** 275 pager 会话键：切分类/切源才变，后台尾部合并不变。 */
+    feedSessionKey: Int = 0,
     onFeedProgress: (UiDrama, Long, Long) -> Unit = { _, _, _ -> },
     blurCovers: Boolean = false,
     /** 封面模糊眼睛按钮（外观设置开启才显示；blurred = 会话模式非 off）。 */
@@ -1121,9 +1125,12 @@ fun HomeScreen(
             )
             // TV 无竖滑手势通路，推荐流在电视上落网格（遥控选片）
             mode == HomeMode.FEED && !isTv -> {
-                // 首条变化（切分类/换源/刷新出新内容）时 pager 重建；
+                // 275 pager key 只认会话（切分类/切源递增）+
+                // 分类：旧版以首条 id 为 key，后台刷新/尾部
+                // 合并换首条就整 pager 重建打断当前条。会话内
+                // items 尾部增删 pager 不重建、当前页不动；
                 // 恢复位置优先按条目 id 对位，其次按下标钳制
-                key(items.firstOrNull()?.id, selectedCategoryId) {
+                key(feedSessionKey, selectedCategoryId) {
                     val restoreIndex = remember {
                         val byId = items.indexOfFirst {
                             it.id == initialFeedItemId
@@ -1214,6 +1221,9 @@ fun HomeScreen(
                                 onPlayFeed = onPlayFeed,
                                 onOpenDrama = onOpenDrama,
                                 onRetry = { onFeedRetry(drama) },
+                                onFirstFrame = {
+                                    onFeedFirstFrame(drama.id)
+                                },
                                 onProgress = { pos, dur ->
                                     onFeedProgress(drama, pos, dur)
                                 },
@@ -1342,6 +1352,8 @@ private fun FeedPage(
     onOpenDrama: (UiDrama) -> Unit,
     onRetry: () -> Unit,
     onProgress: (Long, Long) -> Unit,
+    /** 275 当前页首帧回报（独占门/分段日记在数据层）。 */
+    onFirstFrame: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var playError by remember(drama.id) { mutableStateOf("") }
@@ -1420,6 +1432,7 @@ private fun FeedPage(
     LaunchedEffect(firstFrameSeen, isCurrent, variant?.url) {
         if (firstFrameSeen && isCurrent && !firstFrameDiaryDone) {
             firstFrameDiaryDone = true
+            onFirstFrame()
             val base = currentSinceMs
             com.lvguo.video.data.DiaryStore.add(
                 "推荐流首帧耗时：《${drama.title}》变当前后 " +

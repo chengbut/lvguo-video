@@ -30,6 +30,7 @@ import com.lvguo.video.ui.UiHistoryItem
 import com.lvguo.video.ui.UiModuleItem
 import com.lvguo.video.ui.UiSettings
 import com.lvguo.video.ui.UiVariant
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
@@ -225,6 +226,14 @@ class AppState(context: Context) {
         private set
     var feedLoadingIds by mutableStateOf<Set<String>>(emptySet())
         private set
+    /**
+     * 275 pager 会话键：只在切分类/切源（clearHomeCaches）时递增。
+     * 旧版 HomeScreen 以首条 id 为 pager key，后台刷新/尾部合并
+     * 换了首条就整 pager 重建、当前条被打断；会话键不变时
+     * homeItems 尾部增删不重建 pager，当前页纹丝不动。
+     */
+    var feedSessionKey by mutableStateOf(0)
+        private set
     /** 一次性提示（安装结果/错误/未接入功能），MainActivity 展示后 clearMessage。 */
     var message by mutableStateOf<String?>(null)
         private set
@@ -315,6 +324,32 @@ class AppState(context: Context) {
         ConcurrentHashMap<String, Deferred<Pair<DramaItem, List<ChapterItem>>>>()
     /** feed 异步探针去重（260）：同 key 只探一轮。 */
     private val asyncProbing = ConcurrentHashMap.newKeySet<String>()
+    // 275 冷启动当前独占门：feed 冷启动武装，当前条首帧（或
+    // 取流失败/12s 超时/用户切分类切模式手动刷新）才释放；
+    // 释放前后台刷新、分类、账号、下载、刮削、异步探针全部
+    // 排队等门，模块实例池与带宽只供当前条（优先级链：
+    // 当前 > 下一条 > 低优先后台）。无缓存时立即释放——
+    // 那时后台刷新本身就是内容通路，不许被门堵住。
+    private var coldGateArmed = false
+    private var coldGateReleased = false
+    private var coldGateArmedAt = 0L
+    private var coldGateReleaseReason = ""
+    private val coldGateDeferred = CompletableDeferred<Unit>()
+    // 275 冷启动分段计时（日记 #171 对照：274 冷启动首帧
+    // 15.9s = 起播等待 4.8s + resolve 9.9s + 缓冲余量，
+    // 旧日记只有总耗时分不清段）：load 起点/缓存上屏/当前
+    // 取流起止/首帧，首帧到时打一条分段行。
+    private var coldStartAt = 0L
+    private var coldCachePublishedAt = 0L
+    private var coldResolveStartAt = 0L
+    private var coldResolveDoneAt = 0L
+    private var coldHeadId = ""
+    private var coldHeadHasStream = false
+    private var coldSegmentDiaryDone = false
+    /** feed 变体落盘/取流时刻（dramaId -> ms）：流池保存与
+     *  落盘流过期重验判定共用；现取成功即刷新为当前时刻。 */
+    private val streamSavedAt = HashMap<String, Long>()
+    private var feedPoolSaveJob: Job? = null
     private var loaded = false
     private var homePage = 0
     private var homeGeneration = 0
@@ -345,11 +380,75 @@ class AppState(context: Context) {
 
     fun showMessage(text: String) { message = text }
 
+    // MARK: - 275 冷启动独占门
+
+    private fun armColdGate() {
+        if (coldGateArmed || coldGateReleased) return
+        coldGateArmed = true
+        coldGateArmedAt = System.currentTimeMillis()
+        scope.launch {
+            delay(12_000L)
+            releaseColdGate("超时12s")
+        }
+    }
+
+    private fun releaseColdGate(reason: String) {
+        if (coldGateReleased) return
+        coldGateReleased = true
+        coldGateReleaseReason = reason
+        coldGateDeferred.complete(Unit)
+        if (coldGateArmed) {
+            DiaryStore.add(
+                "冷启动独占门释放：$reason，武装后 " +
+                    "${System.currentTimeMillis() - coldGateArmedAt}ms，" +
+                    "后台刷新/分类/账号/下载放行",
+            )
+            // 门开后低优先重验当前窗口的落盘流（过期才重取，
+            // 当前条只更新缓存不换正在播的列表）
+            revalidateFeedWindow()
+        }
+    }
+
+    private suspend fun awaitColdGate() {
+        if (coldGateReleased || !coldGateArmed) return
+        coldGateDeferred.await()
+    }
+
+    /** 当前条首帧回报（HomeScreen FeedPage）：放门 + 分段日记。 */
+    fun notifyFeedFirstFrame(dramaId: String) {
+        if (dramaId != feedCurrentId && dramaId != coldHeadId) return
+        releaseColdGate("当前首帧")
+        logColdSegment("首帧")
+    }
+
+    private fun logColdSegment(outcome: String) {
+        if (coldSegmentDiaryDone || coldStartAt == 0L) return
+        coldSegmentDiaryDone = true
+        val now = System.currentTimeMillis()
+        fun seg(from: Long, to: Long): String =
+            if (from > 0 && to >= from) "${to - from}ms" else "无"
+        DiaryStore.add(
+            "冷启动分段：结果=$outcome 总计${now - coldStartAt}ms " +
+                "缓存上屏=${seg(coldStartAt, coldCachePublishedAt)} " +
+                "取流等待=${seg(coldCachePublishedAt, coldResolveStartAt)} " +
+                "取流耗时=${seg(coldResolveStartAt, coldResolveDoneAt)} " +
+                "首帧缓冲=${
+                    seg(
+                        maxOf(coldResolveDoneAt, coldCachePublishedAt),
+                        now,
+                    )
+                } " +
+                "首条流=${if (coldHeadHasStream) "落盘缓存" else "现取"} " +
+                "门释放=${coldGateReleaseReason.ifEmpty { "未释放" }}",
+        )
+    }
+
     // MARK: - 启动
 
     fun load() {
         if (loaded) return
         loaded = true
+        coldStartAt = System.currentTimeMillis()
         DiaryStore.init(appContext)
         // 8.12：未知能力安装留痕（ModuleStore 不直接依赖 data 层）
         moduleStore.diaryNote = { DiaryStore.add(it) }
@@ -387,6 +486,9 @@ class AppState(context: Context) {
         } else {
             HomeMode.FEED
         }
+        // 275 feed 冷启动先武装独占门（缓存是否存在还不知道，
+        // 无缓存时 refreshHome 立即释放）；网格模式不武装
+        if (homeMode == HomeMode.FEED) armColdGate()
         searchHistory = readSearchHistory()
         publishHistory()
         applyProxySettings(settings)
@@ -454,10 +556,6 @@ class AppState(context: Context) {
         moduleHomeModes = settingsStore.moduleHomeModes
         fileHomeModes = settingsStore.fileHomeModes
         tmdbApiKeys = settingsStore.tmdbApiKeys
-        // 持续刮削回查（对齐 iOS 首页 onAppear）：进程内只查一轮
-        libraryStore.kickContinuousScrape(
-            fileSourceStore.sources, settingsStore.effectiveTmdbKeys,
-        )
         scope.launch {
             withContext(Dispatchers.IO) {
                 installBuiltinModules()
@@ -465,10 +563,19 @@ class AppState(context: Context) {
                 ensureCurrentModule()
             }
             publishModules()
-            downloadStore.pump()
-            refreshHome()
+            // 275 优先级链：先上缓存池/当前条，榜单板声明是
+            // 本地清单读不占网可立即；下载/账号/刮削/存储统计
+            // 全部排到独占门后（当前首帧或超时才放行），不再
+            // 与当前条 resolve 抢实例池（日记 #171 起播等待段）
+            refreshHome(coldStart = true)
             refreshRankingBoards()
+            awaitColdGate()
+            downloadStore.pump()
             refreshAccountStatuses()
+            // 持续刮削回查（对齐 iOS 首页 onAppear）：进程内只查一轮
+            libraryStore.kickContinuousScrape(
+                fileSourceStore.sources, settingsStore.effectiveTmdbKeys,
+            )
             val storage = withContext(Dispatchers.IO) { storageSummary() }
             settings = settings.copy(storageText = storage)
             refreshStorage()
@@ -520,20 +627,34 @@ class AppState(context: Context) {
      * 有缓存时分类刷新与第一页刷新并行（模块引擎单实例串行执行，
      * 结构上并行、实际排队，见清单 8.5）。
      */
-    fun refreshHome() {
+    fun refreshHome(coldStart: Boolean = false) {
+        // 非冷启动的刷新（手动/切源）是用户意图，不许被独占门堵
+        if (!coldStart) releaseColdGate("手动刷新")
         val generation = ++homeGeneration
         homeWarning = ""
         scope.launch {
             val moduleId = moduleStore.currentSourceId
             var restoredFromCache = false
+            var restoredFeedPool = false
             if (moduleId.isNotEmpty() &&
                 (homeItems.isEmpty() || itemsModuleId != moduleId)
             ) {
-                val cached = withContext(Dispatchers.IO) {
-                    CatalogCache.load(appContext, moduleId)
+                val (cached, pool) = withContext(Dispatchers.IO) {
+                    CatalogCache.load(appContext, moduleId) to
+                        CatalogCache.loadFeedPool(appContext, moduleId)
                 }
                 if (generation != homeGeneration) return@launch
-                if (cached != null) {
+                // 275 feed 冷启动优先流池：洗牌上屏、首条带流
+                // 直接起播；池分类与目录缓存选中不一致时不用池
+                // （用户上次切了分类，池是旧分类的）
+                if (pool != null && homeMode == HomeMode.FEED &&
+                    (cached == null || pool.categoryId.isEmpty() ||
+                        pool.categoryId == cached.selectedCategory)
+                ) {
+                    restoredFromCache = true
+                    restoredFeedPool = true
+                    publishFeedPool(moduleId, pool, cached)
+                } else if (cached != null) {
                     restoredFromCache = true
                     publishCachedCatalog(moduleId, cached)
                 }
@@ -541,6 +662,7 @@ class AppState(context: Context) {
             val engine = moduleStore.currentEngine()
             if (engine == null) {
                 if (generation != homeGeneration) return@launch
+                releaseColdGate("无可用源")
                 categories = emptyList()
                 homeItems = emptyList()
                 selectedCategoryId = ""
@@ -552,6 +674,11 @@ class AppState(context: Context) {
             }
             if (restoredFromCache && selectedCategoryId.isNotEmpty()) {
                 homeLoading = false
+                // 275 独占门：后台刷新+分类等当前首帧/超时，
+                // 当前条 resolve/缓冲独占实例池与带宽；门开后
+                // 新池洗牌合并到尾部，不打断正在播的当前条
+                awaitColdGate()
+                if (generation != homeGeneration) return@launch
                 coroutineScope {
                     val categoryTask = async {
                         refreshCategories(generation)
@@ -559,11 +686,15 @@ class AppState(context: Context) {
                     loadFirstPage(
                         generation = generation,
                         keepItemsOnFailure = true,
+                        mergeTail = restoredFeedPool &&
+                            homeMode == HomeMode.FEED,
                     )
                     categoryTask.await()
                 }
                 return@launch
             }
+            // 无缓存/无选中分类：后台拉取本身就是内容通路，放门
+            releaseColdGate("无缓存")
             homeLoading = !restoredFromCache
             try {
                 val cats = withContext(Dispatchers.IO) { engine.categories() }
@@ -602,11 +733,8 @@ class AppState(context: Context) {
         }
     }
 
-    /** 缓存载荷上屏（含混排合成项维护与老版本缓存选中迁移，同 iOS）。 */
-    private fun publishCachedCatalog(
-        moduleId: String,
-        cached: CatalogCache.Payload,
-    ) {
+    /** 缓存分类表+选中上屏（含混排合成项维护与老版本缓存选中迁移）。 */
+    private fun applyCachedCategories(cached: CatalogCache.Payload) {
         val cachePredatesMixed = cached.categories.none {
             it.id == MIXED_CATEGORY_ID
         }
@@ -630,6 +758,14 @@ class AppState(context: Context) {
         if (categories.none { it.id == selectedCategoryId }) {
             selectedCategoryId = categories.firstOrNull()?.id ?: ""
         }
+    }
+
+    /** 缓存载荷上屏（同 iOS）。 */
+    private fun publishCachedCatalog(
+        moduleId: String,
+        cached: CatalogCache.Payload,
+    ) {
+        applyCachedCategories(cached)
         homeItems = deduped(cached.items.map { cacheAndMap(it) })
         itemsModuleId = moduleId
         homePage = 1
@@ -641,7 +777,105 @@ class AppState(context: Context) {
             mixedNextPages[component.id] = 2
             mixedHasMore[component.id] = cached.hasMore
         }
+        coldCachePublishedAt = System.currentTimeMillis()
+        coldHeadId = homeItems.firstOrNull()?.id ?: ""
+        coldHeadHasStream = false
         prefetchHomeCovers()
+    }
+
+    /**
+     * 275 流池上屏：池洗牌、首条必须是带落盘流的一条（优先
+     * 未看过的），冷启动零 resolve 直接起播；其余随机排尾。
+     * 落盘流灌入 feedVariants + variantCache（时刻记为现在，
+     * 点进全屏不重取；真实落盘龄记 streamSavedAt 供门开后
+     * 低优先重验）。分类表仍用目录缓存的（池不存分类表）。
+     */
+    private fun publishFeedPool(
+        moduleId: String,
+        pool: CatalogCache.FeedPool,
+        cached: CatalogCache.Payload?,
+    ) {
+        if (cached != null) {
+            applyCachedCategories(cached)
+        } else {
+            categories = emptyList()
+            selectedCategoryId = pool.categoryId
+        }
+        val mapped = deduped(pool.items.map { cacheAndMap(it) })
+        val withStream = mapped.filter {
+            pool.streams[it.id]?.variants?.isNotEmpty() == true
+        }
+        val headPool = withStream.filter { !it.watched }
+            .ifEmpty { withStream }
+        val head = headPool.randomOrNull() ?: mapped.randomOrNull()
+        val rest = mapped.filter { it.id != head?.id }.shuffled()
+        homeItems = listOfNotNull(head) + rest
+        itemsModuleId = moduleId
+        homePage = 1
+        homeHasMore = pool.hasMore
+        mixedNextPages.clear()
+        mixedHasMore.clear()
+        mixedComponents().forEach { component ->
+            mixedNextPages[component.id] = 2
+            mixedHasMore[component.id] = pool.hasMore
+        }
+        val mappedIds = mapped.mapTo(HashSet()) { it.id }
+        val now = System.currentTimeMillis()
+        feedVariants = pool.streams
+            .filterKeys { it in mappedIds }
+            .mapValues { it.value.variants }
+        feedErrors = emptyMap()
+        pool.streams.forEach { (id, stream) ->
+            if (id in mappedIds) {
+                streamSavedAt[id] = stream.savedAtMs
+                variantCache["$id#0"] = stream.variants to now
+            }
+        }
+        feedPageIndex = 0
+        feedPageItemId = head?.id ?: ""
+        coldCachePublishedAt = now
+        coldHeadId = head?.id ?: ""
+        coldHeadHasStream = head != null &&
+            pool.streams[head.id]?.variants?.isNotEmpty() == true
+        DiaryStore.add(
+            "冷启动流池上屏：池${mapped.size}条 带流${withStream.size}条 " +
+                "首条带流=$coldHeadHasStream（洗牌随机首条）",
+        )
+        // 独占门内只预取首条封面，不与首播抢带宽
+        CoverLoader.prefetch(listOfNotNull(head?.coverUrl))
+    }
+
+    /**
+     * 流池落盘（防抖 1s 合并连写）：当前 homeItems 池 + 已
+     * resolve 的第 1 集流。密钥/凭据头清洗在 CatalogCache
+     * 落盘层统一做，这里只给快照。
+     */
+    private fun scheduleFeedPoolSave() {
+        val moduleId = moduleStore.currentSourceId
+        if (moduleId.isEmpty() || itemsModuleId != moduleId) return
+        if (homeItems.isEmpty() || selectedCategoryId.isEmpty()) return
+        feedPoolSaveJob?.cancel()
+        feedPoolSaveJob = scope.launch {
+            delay(1_000L)
+            val items = homeItems.take(60)
+                .mapNotNull { dramaRaw[it.id] }
+            if (items.isEmpty()) return@launch
+            val streams = feedVariants.mapValues { (id, variants) ->
+                CatalogCache.CachedStream(
+                    variants = variants,
+                    savedAtMs = streamSavedAt[id]
+                        ?: System.currentTimeMillis(),
+                )
+            }
+            val categoryId = selectedCategoryId
+            val hasMore = homeHasMore
+            withContext(Dispatchers.IO) {
+                CatalogCache.saveFeedPool(
+                    appContext, moduleId, categoryId,
+                    items, hasMore, streams,
+                )
+            }
+        }
     }
 
     /** 分类表单独刷新：只换分类表、不动已选分类；失败静默保留缓存分类。 */
@@ -664,6 +898,9 @@ class AppState(context: Context) {
 
     fun selectCategory(category: UiCategory) {
         if (category.id == selectedCategoryId) return
+        // 用户切分类是明确意图：放独占门 + pager 会话重建
+        releaseColdGate("切分类")
+        feedSessionKey++
         selectedCategoryId = category.id
         val generation = ++homeGeneration
         homeWarning = ""
@@ -679,6 +916,9 @@ class AppState(context: Context) {
     private suspend fun loadFirstPage(
         generation: Int,
         keepItemsOnFailure: Boolean,
+        // 275 冷启动后台刷新：新池洗牌合并到尾部，不替换
+        // 正在播的当前条与已排好的后续顺序
+        mergeTail: Boolean = false,
     ) {
         val engine = moduleStore.currentEngine() ?: return
         val moduleId = moduleStore.currentSourceId
@@ -702,12 +942,26 @@ class AppState(context: Context) {
                 warning = page.warning
             }
             if (generation != homeGeneration) return
-            homeItems = deduped(rawItems.map { cacheAndMap(it) })
+            val fresh = deduped(rawItems.map { cacheAndMap(it) })
+            if (mergeTail && homeItems.isNotEmpty()) {
+                val existingIds = homeItems.mapTo(HashSet()) { it.id }
+                val newOnes = fresh
+                    .filter { it.id !in existingIds }
+                    .shuffled()
+                homeItems = homeItems + newOnes
+                DiaryStore.add(
+                    "冷启动后台池尾部合并：新条${newOnes.size}条" +
+                        "洗牌追加，当前条不打断",
+                )
+            } else {
+                homeItems = fresh
+            }
             itemsModuleId = moduleId
             homePage = 1
             homeHasMore = hasMore
             homeWarning = warning
             prefetchHomeCovers()
+            scheduleFeedPoolSave()
             val snapshotCategories = categories.map {
                 CatalogCategory(it.id, it.name)
             }
@@ -811,14 +1065,13 @@ class AppState(context: Context) {
                     }
                     if (generation != homeGeneration) return@launch
                     homePage = nextPage
-                    homeItems = deduped(
-                        homeItems + page.items.map { cacheAndMap(it) }
-                    )
+                    appendHomeItems(page.items.map { cacheAndMap(it) })
                     homeHasMore = page.hasMore
                     if (page.warning.isNotEmpty()) {
                         homeWarning = page.warning
                     }
                     prefetchHomeCovers()
+                    scheduleFeedPoolSave()
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -879,12 +1132,28 @@ class AppState(context: Context) {
         if (successPages.isEmpty()) {
             throw firstError ?: ModuleException("加载更多失败")
         }
-        homeItems = deduped(
-            homeItems + interleaved(successPages).map { cacheAndMap(it) }
+        appendHomeItems(
+            interleaved(successPages).map { cacheAndMap(it) }
         )
         homePage = highestPage
         homeHasMore = mixedHasMore.values.any { it }
         prefetchHomeCovers()
+        scheduleFeedPoolSave()
+    }
+
+    /**
+     * 分页追加：feed 模式新页洗牌后接尾（随机池口径，当前
+     * 与已排顺序不动）；网格模式保持目录顺序。
+     */
+    private fun appendHomeItems(newItems: List<UiDrama>) {
+        val existingIds = homeItems.mapTo(HashSet()) { it.id }
+        val fresh = deduped(newItems)
+            .filter { it.id !in existingIds }
+        homeItems = homeItems + if (homeMode == HomeMode.FEED) {
+            fresh.shuffled()
+        } else {
+            fresh
+        }
     }
 
     /**
@@ -975,8 +1244,10 @@ class AppState(context: Context) {
     /** 封面预取：已加载条目的封面先入缓存，快滑到时直接命中。 */
     private fun prefetchHomeCovers() {
         // 262: 只预取首屏几张（旧版全量至多 24 张与首播抢
-        // 带宽）；feed 当前+下一条另有定向预取，网格按需载
-        CoverLoader.prefetch(homeItems.take(4).map { it.coverUrl })
+        // 带宽）；feed 当前+下一条另有定向预取，网格按需载。
+        // 275 独占门内只取首条封面，其余等门开
+        val count = if (coldGateArmed && !coldGateReleased) 1 else 4
+        CoverLoader.prefetch(homeItems.take(count).map { it.coverUrl })
     }
 
     /** 首页眼睛按钮：会话模糊模式在 关闭 ↔ 全部 之间切换（同 iOS）。 */
@@ -1000,6 +1271,8 @@ class AppState(context: Context) {
     }
 
     fun updateHomeMode(mode: HomeMode) {
+        // 切网格后没有当前条要独占，放门让后台照常跑
+        if (mode == HomeMode.GRID) releaseColdGate("切网格")
         homeMode = mode
         settingsStore.put("homeMode", if (mode == HomeMode.FEED) "feed" else "grid")
         val moduleId = moduleStore.currentSourceId
@@ -1472,6 +1745,8 @@ class AppState(context: Context) {
         if (!asyncProbing.add(key)) return
         scope.launch(Dispatchers.IO) {
             try {
+                // 275 低优先后台：独占门内不探针抢带宽
+                awaitColdGate()
                 val startedAt = System.currentTimeMillis()
                 val ordered = runCatching {
                     VariantGate.order(variants, drama.source.ifEmpty { null })
@@ -1722,23 +1997,21 @@ class AppState(context: Context) {
             feedLoadingIds = feedLoadingIds - id
             DiaryStore.add("feed取流过期取消：$id")
         }
-        // 266 当前优先：当前条先取，下两条延到当前 resolve
-        // 完成（成功/失败/20s 超时重试后）再发，不再三条
-        // 并行抢 4 实例池拖慢当前条。当前已就绪则下两条
-        // 立即发；等待期间滑走则作废（新页自己调度）
+        // 275 优先级链 当前 > 下一条 > 低优先后台：当前条
+        // 立即取（带落盘流则零取流）；下两条等当前 resolve
+        // 完成，冷启动带流首条则等独占门（首帧）但封顶 4s，
+        // 不与当前缓冲抢带宽也不无限等；等待期间滑走作废
         val currentJob = resolveFeed(current, highPriority = true)
-        val launchNexts = {
+        scope.launch {
+            if (currentJob != null && !currentJob.isCompleted) {
+                currentJob.join()
+            } else if (coldGateArmed && !coldGateReleased) {
+                withTimeoutOrNull(4_000L) { coldGateDeferred.await() }
+            }
             if (feedCurrentId == current.id) {
                 next?.let { resolveFeed(it, highPriority = false) }
                 next2?.let { resolveFeed(it, highPriority = false) }
-            }
-        }
-        if (currentJob == null || currentJob.isCompleted) {
-            launchNexts()
-        } else {
-            scope.launch {
-                currentJob.join()
-                launchNexts()
+                if (coldGateReleased) revalidateFeedWindow()
             }
         }
         // detail 已并入 resolve 的合并表，不再单独 prefetchDetail
@@ -1756,52 +2029,113 @@ class AppState(context: Context) {
         resolveFeed(drama, force = true, highPriority = true)
     }
 
+    /**
+     * 275 落盘流低优先重验：门开后对当前窗口（当前+下两条）
+     * 中落盘龄超变体 TTL 的流强制重取。当前条只更新缓存/
+     * 落盘、不换正在播的列表（换了会重建播放器重缓冲）；
+     * 下两条直接发布新流。失败保留旧流不报错，滑到播放
+     * 真失败再走重试链。
+     */
+    private fun revalidateFeedWindow() {
+        if (!coldGateReleased) return
+        val index = homeItems.indexOfFirst { it.id == feedCurrentId }
+        if (index < 0) return
+        val now = System.currentTimeMillis()
+        for (offset in 0..2) {
+            val drama = homeItems.getOrNull(index + offset) ?: continue
+            val savedAt = streamSavedAt[drama.id] ?: continue
+            if (!feedVariants.containsKey(drama.id)) continue
+            if (now - savedAt < VARIANT_TTL_MS) continue
+            resolveFeed(drama, highPriority = false, revalidate = true)
+        }
+    }
+
     private fun resolveFeed(
         drama: UiDrama,
         force: Boolean = false,
         highPriority: Boolean = true,
+        revalidate: Boolean = false,
     ): Job? {
-        if (!force && feedVariants.containsKey(drama.id)) return null
+        if (!force && !revalidate &&
+            feedVariants.containsKey(drama.id)
+        ) return null
         val existing = feedJobs[drama.id]
         if (existing != null && existing.first.isActive) {
             // 低优先排队中的任务升为当前页：取消重发高优先，
-            // 不等它排在别人后面
-            if (highPriority && !existing.second) {
+            // 不等它排在别人后面（重验任务不升：当前条正播
+            // 落盘流，重验只更新缓存，取消重发反而抢当前）
+            if (highPriority && !existing.second && !revalidate) {
                 existing.first.cancel()
                 feedJobs.remove(drama.id)
             } else {
                 return existing.first
             }
         }
-        feedLoadingIds = feedLoadingIds + drama.id
+        if (!revalidate) feedLoadingIds = feedLoadingIds + drama.id
         val startedAt = System.currentTimeMillis()
+        if (highPriority && !revalidate && coldResolveStartAt == 0L &&
+            drama.id == coldHeadId
+        ) {
+            coldResolveStartAt = startedAt
+        }
         val job = scope.launch {
             try {
-                // 263：下两条与当前并行取流（模块池 4 路），
-                // 不再等当前取完才开始，滑到时变体已就绪。
                 val variants = resolveVariants(
-                    drama, 0, force,
+                    drama, 0, force || revalidate,
                     probe = false,
-                    tag = if (highPriority) "feed当前" else "feed预载下一条",
-                    // 当前页失败/超时自动重试一次；预载不重试
-                    // 免占池，滑到变当前时自然升优先重取
-                    retryOnce = highPriority,
+                    tag = when {
+                        revalidate -> "feed流重验"
+                        highPriority -> "feed当前"
+                        else -> "feed预载下一条"
+                    },
+                    // 当前页失败/超时自动重试一次；预载/重验
+                    // 不重试免占池，滑到变当前时自然升优先重取
+                    retryOnce = highPriority && !revalidate,
                 )
+                streamSavedAt[drama.id] = System.currentTimeMillis()
+                if (highPriority && !revalidate &&
+                    drama.id == coldHeadId
+                ) {
+                    coldResolveDoneAt = System.currentTimeMillis()
+                }
                 if (drama.id in feedWantedIds || force) {
-                    feedVariants = feedVariants + (drama.id to variants)
+                    // 重验当前条不发布：正在播的列表换掉会
+                    // 重建播放器；新流已进 variantCache+落盘
+                    if (!(revalidate && drama.id == feedCurrentId)) {
+                        feedVariants =
+                            feedVariants + (drama.id to variants)
+                    }
                     feedErrors = feedErrors - drama.id
                 }
+                scheduleFeedPoolSave()
                 DiaryStore.add(
-                    "feed取流${if (highPriority) "当前" else "预载"}耗时：" +
-                        "《${drama.title}》" +
+                    "feed取流${
+                        when {
+                            revalidate -> "重验"
+                            highPriority -> "当前"
+                            else -> "预载"
+                        }
+                    }耗时：《${drama.title}》" +
                         "${System.currentTimeMillis() - startedAt}ms",
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (drama.id in feedWantedIds || force) {
+                if (!revalidate &&
+                    (drama.id in feedWantedIds || force)
+                ) {
                     feedErrors =
                         feedErrors + (drama.id to (e.message ?: "取流失败"))
+                }
+                // 当前条取流终局失败：放独占门，后台别陪等；
+                // 分段日记记未出首帧
+                if (highPriority && !revalidate &&
+                    drama.id == feedCurrentId
+                ) {
+                    releaseColdGate("当前取流失败")
+                    if (drama.id == coldHeadId) {
+                        logColdSegment("取流失败")
+                    }
                 }
             } finally {
                 feedLoadingIds = feedLoadingIds - drama.id
@@ -4522,6 +4856,9 @@ class AppState(context: Context) {
 
 
     private fun clearHomeCaches() {
+        // 切源：pager 会话重建，落盘流时刻表随旧源清掉
+        feedSessionKey++
+        streamSavedAt.clear()
         homeGeneration++
         categories = emptyList()
         selectedCategoryId = ""

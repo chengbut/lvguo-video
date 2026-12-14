@@ -1096,6 +1096,10 @@ fun LvguoApp(
                             onFeedOverlayChange = { homeFeedOverlay = it },
                             onFeedPageChanged = { appState.onFeedPageChanged(it) },
                             onFeedRetry = { appState.retryFeed(it) },
+                            onFeedFirstFrame = {
+                                appState.notifyFeedFirstFrame(it)
+                            },
+                            feedSessionKey = appState.feedSessionKey,
                             onFeedProgress = { drama, pos, dur ->
                                 appState.recordProgress(drama, 0, pos, dur)
                             },

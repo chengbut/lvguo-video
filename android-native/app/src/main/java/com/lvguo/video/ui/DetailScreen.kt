@@ -61,8 +61,8 @@ import org.json.JSONObject
  * 跨条目选季行（seasons() / 标题搜索合季，点季在本页换条目重拉）、
  * 章节 season 分组胶囊、错误卡（摘要折叠+分类提示+重试）、
  * 选集网格（最小宽76、间距10、格高约38圆角12、正倒序、长按单集下载、
- * 下载选集模式点集入队）、底部悬浮双胶囊（下载选集/完成 + 主播放钮
- * 主题色tint 0.30，续播文案带进度）。
+ * 下载选集模式点集入队，下载图标在选集标题行）、底部悬浮单胶囊
+ * （PLAY 图标 + 继续播放，完整标题进 semantics）。
  *
  * 合季查找经 [onLookupSeasons] 注入（引擎在 AppState 内，查找状态机
  * 见 data/DetailSeasons.lookup）；切季经 [onSwitchSeason] 换条目，
@@ -591,6 +591,50 @@ fun DetailScreen(
                         fontSize = 17.sp, fontWeight = FontWeight.Bold,
                     )
                     Spacer(Modifier.weight(1f))
+                    // 275 下载入口从底部胶囊挪到选集标题行，
+                    // 与正倒序并排：点按开关下载选集模式，
+                    // 长按下载全集（既有能力保留）
+                    if (chapters.isNotEmpty()) {
+                        Box(
+                            Modifier.size(44.dp)
+                                .tvFocusHighlight(RoundedCornerShape(50))
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = if (downloadMode) {
+                                        "完成下载选集"
+                                    } else {
+                                        "下载选集，长按下载全集"
+                                    }
+                                    selected = downloadMode
+                                }
+                                .combinedClickable(
+                                    onClick = {
+                                        downloadMode = !downloadMode
+                                        localNotice = if (downloadMode) {
+                                            "点选集数下载"
+                                        } else {
+                                            null
+                                        }
+                                    },
+                                    onLongClick = { onDownloadAll() },
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LvIconView(
+                                if (downloadMode) {
+                                    LvIcon.CHECK
+                                } else {
+                                    LvIcon.DOWNLOAD
+                                },
+                                size = 19.dp,
+                                tint = if (downloadMode) {
+                                    primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                            )
+                        }
+                    }
                     Text(
                         if (descending) "倒序" else "正序",
                         fontSize = 13.sp, color = primary,
@@ -774,97 +818,59 @@ fun DetailScreen(
             }
         }
       }
-        // 底部悬浮双胶囊（iOS safeAreaInset）：左下载选集开关，右主播放钮。
-        // 详情未到/失败时主钮不消失（3.8）：加载中显进度、失败显页内重试，
-        // 源未装显原因——点按即推播放页取址的路径在有集数时不变
+        // 275 底部只剩主播放胶囊：PLAY 图标 + 固定「继续播放」，
+        // 下载入口已挪选集标题行。完整标题（集号/进度/状态）
+        // 进 semantics，无障碍读全；点击逻辑不变（源不可用/
+        // 续播集/失败重试三路照旧）
+        val fullPlayTitle = when {
+            !sourceInstalled -> "源不可用"
+            loading && chapters.isEmpty() -> "加载中…"
+            chapters.isEmpty() -> "加载失败，点重试"
+            resumeIndex in chapters.indices -> DetailText.mainPlayTitle(
+                episodeLabel = chapters[resumeIndex].episodeLabel
+                    .ifBlank { "${resumeIndex + 1}" },
+                hasHistory = hasHistory,
+                finished = finished,
+                positionMs = lastPositionMs,
+                durationMs = lastDurationMs,
+            )
+            else -> "播放"
+        }
         Row(
-                // 266 宽屏与内容同宽居中，不拉满整屏
-                Modifier.align(Alignment.BottomCenter)
-                    .widthIn(max = 760.dp).fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (chapters.isNotEmpty()) Row(
-                    Modifier.tvFocusHighlight(RoundedCornerShape(50))
-                        .glassSurface(RoundedCornerShape(50), elevation = 8.dp, specular = true)
-                        .combinedClickable(
-                            onClick = {
-                                downloadMode = !downloadMode
-                                localNotice = if (downloadMode) {
-                                    "点选集数下载"
-                                } else {
-                                    null
-                                }
-                            },
-                            // 长按下载全集（既有能力保留，iOS 无此入口不占点按）
-                            onLongClick = { onDownloadAll() },
-                        )
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    LvIconView(
-                        if (downloadMode) LvIcon.CHECK else LvIcon.DOWNLOAD,
-                        size = 17.dp,
-                        tint = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        if (downloadMode) "完成" else "下载选集",
-                        fontSize = 16.sp, fontWeight = FontWeight.Medium,
-                    )
+            // 266 宽屏与内容同宽居中，不拉满整屏
+            Modifier.align(Alignment.BottomCenter)
+                .widthIn(max = 760.dp).fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .tvInitialFocus(drama.id)
+                .tvFocusHighlight(RoundedCornerShape(50))
+                .glassSurface(RoundedCornerShape(50), elevation = 8.dp, specular = true)
+                .semantics {
+                    role = Role.Button
+                    contentDescription = fullPlayTitle
                 }
-                Row(
-                    Modifier.weight(1f)
-                        // TV 进详情焦点直落主播放钮（11.4 初始焦点）
-                        .tvInitialFocus(drama.id)
-                        .tvFocusHighlight(RoundedCornerShape(50))
-                        .glassSurface(RoundedCornerShape(50), elevation = 8.dp, specular = true)
-                        .clickable {
-                            when {
-                                !sourceInstalled -> playAt(resumeIndex)
-                                resumeIndex in chapters.indices ->
-                                    playAt(resumeIndex)
-                                !loading -> onRetryDetail()
-                            }
-                        }
-                        .padding(vertical = 12.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (loading && chapters.isEmpty()) {
-                        CircularProgressIndicator(
-                            Modifier.size(15.dp), strokeWidth = 2.dp,
-                        )
-                    } else {
-                        LvIconView(LvIcon.PLAY, size = 15.dp,
-                            tint = MaterialTheme.colorScheme.onSurface)
+                .clickable {
+                    when {
+                        !sourceInstalled -> playAt(resumeIndex)
+                        resumeIndex in chapters.indices ->
+                            playAt(resumeIndex)
+                        !loading -> onRetryDetail()
                     }
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        if (!sourceInstalled) {
-                            "源不可用"
-                        } else if (loading && chapters.isEmpty()) {
-                            "加载中…"
-                        } else if (chapters.isEmpty()) {
-                            "加载失败，点重试"
-                        } else if (resumeIndex in chapters.indices) {
-                            DetailText.mainPlayTitle(
-                                episodeLabel = chapters[resumeIndex].episodeLabel
-                                    .ifBlank { "${resumeIndex + 1}" },
-                                hasHistory = hasHistory,
-                                finished = finished,
-                                positionMs = lastPositionMs,
-                                durationMs = lastDurationMs,
-                            )
-                        } else {
-                            "播放"
-                        },
-                        fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
                 }
+                .padding(vertical = 12.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LvIconView(
+                LvIcon.PLAY, size = 15.dp,
+                tint = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                "继续播放",
+                fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

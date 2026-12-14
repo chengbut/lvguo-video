@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 274 // 268 播放全链路优化+无用代码清理
+        versionCode = 275 // 275 冷启动流池+独占门 抖音切集 详情底栏
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"

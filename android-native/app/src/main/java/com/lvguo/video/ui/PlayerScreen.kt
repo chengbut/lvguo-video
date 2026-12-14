@@ -17,6 +17,9 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -28,7 +31,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.IntOffset
 import androidx.core.content.ContextCompat
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -119,10 +121,12 @@ import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
@@ -358,7 +362,15 @@ fun PlayerScreen(
             var onError: ((String) -> Unit)? = null
         }
     }
-    var episodeDragPx by remember { mutableFloatStateOf(0f) }
+    // 275 抖音式整块切集：dragY 用 Animatable 驱动 graphicsLayer
+    // translationY（绘制期读值，拖动不重组整页）；视频+弹幕+
+    // chrome 内层块与目标封面卡同速跟手，松手过 1/4 屏或甩速
+    // 达标 animateTo 全屏后切集归零，否则 spring 回弹。
+    // settling 期间锁手势+chrome，防动画中途二次拖拽串集。
+    val episodeDragY = remember { Animatable(0f) }
+    var episodeDragTarget by remember { mutableIntStateOf(-1) }
+    var episodeDragging by remember { mutableStateOf(false) }
+    var episodeSettling by remember { mutableStateOf(false) }
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
     // 恢复链入口（variant 定义后赋值，listener 经此转发，避免前向引用）
     val recoveryTrigger = remember {
@@ -398,7 +410,11 @@ fun PlayerScreen(
     fun prepareShadowFor(chapter: Int) {
         // 只给站源预开：本地/文件源切集直达不需要影子（iOS 同口径）
         if (request.chapterVariants.isNotEmpty()) return
-        if (chapter !in request.chapters.indices || chapter <= chapterIndex) return
+        // 275 双向影子：首帧后预开下一集；用户下拉拖向上一集
+        // 时按意图预开上一集（单影子槽，方向以最近意图为准）
+        if (chapter !in request.chapters.indices ||
+            chapter == chapterIndex
+        ) return
         val gen = ++shadow.generation
         scope.launch {
             val variants = runCatching { onPeekVariants(chapter) }
@@ -654,6 +670,15 @@ fun PlayerScreen(
             }
             override fun onRenderedFirstFrame() {
                 if (mpvEngine != null) return
+                // 275 分段日记：装载起点到首帧（与冷启动分段
+                // 对照，区分取流慢还是缓冲慢）
+                if (!firstFrameSeen && loadStartedAt > 0) {
+                    DiaryStore.add(
+                        "播放分段：第${chapterIndex + 1}集 " +
+                            "装载到首帧" +
+                            "${System.currentTimeMillis() - loadStartedAt}ms",
+                    )
+                }
                 firstFrameSeen = true
                 buffering = false
                 if (recoveryText == "正在准备播放") recoveryText = ""
@@ -1725,7 +1750,9 @@ fun PlayerScreen(
         }
         return
     }
-    Box(
+    // 275 BoxWithConstraints 实测页高：切集拖拽/目标卡位移
+    // 只认实测高，不拿 screenHeightDp 猜（insets/分屏下会错位）
+    BoxWithConstraints(
         Modifier.fillMaxSize().background(Color.Black)
             .then(
                 if (isTv) {
@@ -1855,8 +1882,14 @@ fun PlayerScreen(
                 }
             )
     ) {
+        val pageHeightPx = with(density) { maxHeight.toPx() }
+        // 视频+弹幕+手势内层整块跟手（chrome 在下方同速平移+
+        // 淡出，控件状态保留不重置）
         Box(
-            Modifier.fillMaxSize().background(Color.Black),
+            Modifier.fillMaxSize().background(Color.Black)
+                .graphicsLayer {
+                    translationY = episodeDragY.value
+                },
             Alignment.Center,
         ) {
             // 画面层双核分工：mpv 走裸 SurfaceView（比例
@@ -1971,6 +2004,7 @@ fun PlayerScreen(
                             longPressSpeed, speed, swipeLevels, swipeEpisodes,
                             doubleTapSeek, longPressBoostEnabled, boostZone,
                             boostZoneWidth, isLandscape, chapterIndex,
+                            episodeSettling, pageHeightPx,
                         ) {
                             coroutineScope {
                                 launch {
@@ -2038,11 +2072,17 @@ fun PlayerScreen(
                                     var startFraction = 0f
                                     var totalDrag = 0f
                                     var startX = 0f
+                                    // 275 甩速判定 + 上一集影子意图去重
+                                    val velocityTracker = VelocityTracker()
+                                    var shadowTriggeredFor = Int.MIN_VALUE
                                     detectDragGestures(
                                         onDragStart = { offset ->
-                                            mode = 0
+                                            // settling 动画中锁手势
+                                            mode = if (episodeSettling) 3 else 0
                                             totalDrag = 0f
                                             startX = offset.x
+                                            velocityTracker.resetTracking()
+                                            shadowTriggeredFor = Int.MIN_VALUE
                                             brightnessSide = offset.x < size.width / 2
                                             startFraction = if (brightnessSide) {
                                                 val current = context
@@ -2075,31 +2115,108 @@ fun PlayerScreen(
                                         },
                                         onDragEnd = {
                                             if (mode == 2) {
-                                                val threshold = with(density) { 60.dp.toPx() }
-                                                when {
-                                                    totalDrag < -threshold -> {
-                                                        if (chapterIndex <
-                                                            request.chapters.lastIndex
-                                                        ) {
-                                                            switchChapter(chapterIndex + 1)
-                                                        } else {
-                                                            gestureText = "已经是最后一集"
-                                                        }
+                                                // 275 抖音判定：位移过
+                                                // 1/4 屏或甩速达标
+                                                // (1000px/s) 即切集，
+                                                // 方向以甩速为准（快
+                                                // 甩可反转慢拖方向）
+                                                val velocityY =
+                                                    velocityTracker
+                                                        .calculateVelocity().y
+                                                val fling =
+                                                    abs(velocityY) > 1_000f
+                                                val direction = when {
+                                                    fling && velocityY < 0 -> -1
+                                                    fling && velocityY > 0 -> 1
+                                                    totalDrag < 0 -> -1
+                                                    else -> 1
+                                                }
+                                                val target = chapterIndex -
+                                                    direction
+                                                val commit =
+                                                    target in request
+                                                        .chapters.indices &&
+                                                        (fling ||
+                                                            abs(totalDrag) >
+                                                            pageHeightPx *
+                                                            0.25f)
+                                                episodeDragging = false
+                                                episodeSettling = true
+                                                if (commit) {
+                                                    episodeDragTarget =
+                                                        target
+                                                    scope.launch {
+                                                        episodeDragY
+                                                            .animateTo(
+                                                                if (direction < 0) {
+                                                                    -pageHeightPx
+                                                                } else {
+                                                                    pageHeightPx
+                                                                },
+                                                                tween(240),
+                                                            )
+                                                        switchChapter(target)
+                                                        episodeDragY
+                                                            .snapTo(0f)
+                                                        episodeDragTarget =
+                                                            -1
+                                                        episodeSettling =
+                                                            false
+                                                        gestureText = ""
                                                     }
-                                                    totalDrag > threshold -> {
-                                                        if (chapterIndex > 0) {
-                                                            switchChapter(chapterIndex - 1)
-                                                        } else {
-                                                            gestureText = "已经是第一集"
-                                                        }
+                                                } else {
+                                                    if (target !in request
+                                                            .chapters.indices
+                                                    ) {
+                                                        gestureText =
+                                                            if (direction < 0) {
+                                                                "已经是最后一集"
+                                                            } else {
+                                                                "已经是第一集"
+                                                            }
+                                                    }
+                                                    scope.launch {
+                                                        episodeDragY
+                                                            .animateTo(
+                                                                0f,
+                                                                spring(
+                                                                    dampingRatio =
+                                                                        0.85f,
+                                                                    stiffness =
+                                                                        Spring
+                                                                            .StiffnessMediumLow,
+                                                                ),
+                                                                initialVelocity =
+                                                                    velocityY,
+                                                            )
+                                                        episodeDragTarget =
+                                                            -1
+                                                        episodeSettling =
+                                                            false
                                                     }
                                                 }
                                             }
-                                            episodeDragPx = 0f
                                             mode = 0
                                         },
                                         onDragCancel = {
-                                            episodeDragPx = 0f
+                                            if (mode == 2) {
+                                                episodeDragging = false
+                                                episodeSettling = true
+                                                scope.launch {
+                                                    episodeDragY.animateTo(
+                                                        0f,
+                                                        spring(
+                                                            dampingRatio =
+                                                                0.85f,
+                                                            stiffness = Spring
+                                                                .StiffnessMediumLow,
+                                                        ),
+                                                    )
+                                                    episodeDragTarget = -1
+                                                    episodeSettling = false
+                                                    gestureText = ""
+                                                }
+                                            }
                                             mode = 0
                                         },
                                     ) { change, dragAmount ->
@@ -2163,8 +2280,72 @@ fun PlayerScreen(
                                                 }
                                             }
                                             2 -> {
-                                                episodeDragPx = totalDrag
-                                                val threshold = with(density) { 60.dp.toPx() }
+                                                episodeDragging = true
+                                                // 速度按累计位移喂：
+                                                // 整块跟手平移后
+                                                // change.position
+                                                // 局部坐标几乎不动，
+                                                // 直接喂会算出零速
+                                                velocityTracker
+                                                    .addPosition(
+                                                        change.uptimeMillis,
+                                                        Offset(
+                                                            0f,
+                                                            totalDrag,
+                                                        ),
+                                                    )
+                                                val target = when {
+                                                    totalDrag < 0 ->
+                                                        chapterIndex + 1
+                                                    totalDrag > 0 ->
+                                                        chapterIndex - 1
+                                                    else -> -1
+                                                }
+                                                val targetValid = target in
+                                                    request.chapters.indices
+                                                episodeDragTarget =
+                                                    if (targetValid) {
+                                                        target
+                                                    } else {
+                                                        -1
+                                                    }
+                                                // 拖向上一集即预开上一
+                                                // 集影子（意图信号强，
+                                                // 单影子槽换方向）
+                                                if (targetValid &&
+                                                    target < chapterIndex &&
+                                                    shadowTriggeredFor !=
+                                                    target
+                                                ) {
+                                                    shadowTriggeredFor =
+                                                        target
+                                                    shadowTrigger.fn
+                                                        ?.invoke(target)
+                                                }
+                                                // 首/末集橡皮筋阻尼：
+                                                // 无目标方向只跟手
+                                                // 35% 且封顶 30% 屏高
+                                                val shownDrag =
+                                                    if (targetValid) {
+                                                        totalDrag.coerceIn(
+                                                            -pageHeightPx,
+                                                            pageHeightPx,
+                                                        )
+                                                    } else {
+                                                        (totalDrag * 0.35f)
+                                                            .coerceIn(
+                                                                -pageHeightPx *
+                                                                    0.3f,
+                                                                pageHeightPx *
+                                                                    0.3f,
+                                                            )
+                                                    }
+                                                scope.launch {
+                                                    episodeDragY
+                                                        .snapTo(shownDrag)
+                                                }
+                                                val threshold =
+                                                    pageHeightPx * 0.25f
                                                 gestureText = when {
                                                     totalDrag < -threshold ->
                                                         if (chapterIndex <
@@ -2189,63 +2370,6 @@ fun PlayerScreen(
                             }
                         }
                 )
-            }
-            // 263 iOS同款整块切集：目标集全屏封面卡从边缘
-            // 跟手滑入（上滑下一集自下而上），松手过阈值切集，
-            // 不再是中心小卡。只做位移不重组视频层，保流畅。
-            if (abs(episodeDragPx) > 24f) {
-                val targetIndex = if (episodeDragPx < 0) {
-                    chapterIndex + 1
-                } else {
-                    chapterIndex - 1
-                }
-                val target = request.chapters.getOrNull(targetIndex)
-                if (target != null) {
-                    val spanPx = with(density) {
-                        configuration.screenHeightDp.dp.toPx()
-                    }
-                    val cardOffset = episodeDragPx +
-                        if (episodeDragPx < 0) spanPx else -spanPx
-                    Box(
-                        Modifier.fillMaxSize()
-                            .offset { IntOffset(0, cardOffset.toInt()) }
-                            .background(Color.Black),
-                    ) {
-                        CoverImage(
-                            request.drama.coverUrl, request.drama.title,
-                            Modifier.fillMaxSize(),
-                            maxPixelSize = 512,
-                        )
-                        Column(
-                            Modifier.align(Alignment.BottomStart)
-                                .padding(20.dp)
-                                .background(
-                                    Color.Black.copy(alpha = 0.45f),
-                                    RoundedCornerShape(16.dp),
-                                )
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                        ) {
-                            Text(
-                                target.title.ifBlank {
-                                    "第 ${targetIndex + 1} 集"
-                                },
-                                color = Color.White, fontSize = 17.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                if (episodeDragPx < 0) {
-                                    "松手播放下一集"
-                                } else {
-                                    "松手播放上一集"
-                                },
-                                color = Color.White.copy(alpha = 0.75f),
-                                fontSize = 13.sp,
-                            )
-                        }
-                    }
-                }
             }
             if (bufferingShown && failureText.isBlank() && !recovering &&
                 !(firstFrameSeen && playing)
@@ -2405,12 +2529,73 @@ fun PlayerScreen(
                 Text("正在准备播放", color = Color.White, fontSize = 13.sp)
             }
         }
+        // 275 目标集封面卡：与视频整块同速平移（dragY ± 实测
+        // 页高），在内层块之外避免双重位移；拖拽/结算期才组合
+        if ((episodeDragging || episodeSettling) &&
+            episodeDragTarget in request.chapters.indices
+        ) {
+            val targetIndex = episodeDragTarget
+            val target = request.chapters[targetIndex]
+            Box(
+                Modifier.fillMaxSize()
+                    .graphicsLayer {
+                        translationY = episodeDragY.value +
+                            if (targetIndex > chapterIndex) {
+                                pageHeightPx
+                            } else {
+                                -pageHeightPx
+                            }
+                    }
+                    .background(Color.Black),
+            ) {
+                CoverImage(
+                    request.drama.coverUrl, request.drama.title,
+                    Modifier.fillMaxSize(),
+                    maxPixelSize = 512,
+                )
+                Column(
+                    Modifier.align(Alignment.BottomStart)
+                        .padding(20.dp)
+                        .background(
+                            Color.Black.copy(alpha = 0.45f),
+                            RoundedCornerShape(16.dp),
+                        )
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    Text(
+                        target.title.ifBlank {
+                            "第 ${targetIndex + 1} 集"
+                        },
+                        color = Color.White, fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        if (targetIndex > chapterIndex) {
+                            "松手播放下一集"
+                        } else {
+                            "松手播放上一集"
+                        },
+                        color = Color.White.copy(alpha = 0.75f),
+                        fontSize = 13.sp,
+                    )
+                }
+            }
+        }
         // ===== iOS 对齐 overlay chrome（渐变+顶栏胶囊+底栏胶囊+锁定钮）=====
+        // 275 chrome 与视频整块同速平移、随拖拽进度淡出；
+        // 控件状态保留（不重置 chromeVisible/面板），回弹即恢复
         AnimatedVisibility(
             visible = chromeVisible && !locked,
             enter = fadeIn(tween(220)),
             exit = fadeOut(tween(220)),
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().graphicsLayer {
+                translationY = episodeDragY.value
+                alpha = 1f - (abs(episodeDragY.value) /
+                    (pageHeightPx * 0.35f).coerceAtLeast(1f))
+                    .coerceIn(0f, 1f)
+            },
         ) {
             Box(Modifier.fillMaxSize()) {
                 // 顶/底渐变（iOS 原值：顶黑 .45→透，底透→黑 .78）
@@ -2566,21 +2751,10 @@ fun PlayerScreen(
                         else positionMs
                     ) + " / " + formatTime(durationMs)
                     val speedLabel = "%.1fx".format(speed)
+                    // 275 上/下一集按钮删除（抖音竖滑切集替代），
+                    // 只留播放/暂停 + 时间，控件本身保留
                     @Composable
-                    fun PrevNextButtons() {
-                        Box(
-                            Modifier.size(width = 44.dp, height = toolbarHeight)
-                                .clickable(enabled = chapterIndex > 0) {
-                                    pokeChrome(); switchChapter(chapterIndex - 1)
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            PlayerGlyph(
-                                PlayerGlyphKind.PREV, 20.dp,
-                                Color.White.copy(alpha = if (chapterIndex > 0) 1f else 0.35f),
-                            )
-                        }
-                        Spacer(Modifier.size(4.dp))
+                    fun PlayTimeControls() {
                         Box(
                             Modifier.size(width = 48.dp, height = toolbarHeight)
                                 .clickable {
@@ -2592,25 +2766,6 @@ fun PlayerScreen(
                             LvIconView(
                                 if (playing) LvIcon.PAUSE else LvIcon.PLAY,
                                 size = playIcon, tint = Color.White,
-                            )
-                        }
-                        Spacer(Modifier.size(4.dp))
-                        Box(
-                            Modifier.size(width = 44.dp, height = toolbarHeight)
-                                .clickable(
-                                    enabled = chapterIndex < request.chapters.lastIndex
-                                ) {
-                                    pokeChrome(); switchChapter(chapterIndex + 1)
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            PlayerGlyph(
-                                PlayerGlyphKind.NEXT, 20.dp,
-                                Color.White.copy(
-                                    alpha = if (chapterIndex < request.chapters.lastIndex) {
-                                        1f
-                                    } else 0.35f
-                                ),
                             )
                         }
                         Text(
@@ -2732,7 +2887,7 @@ fun PlayerScreen(
                             Modifier.fillMaxWidth().height(48.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            PrevNextButtons()
+                            PlayTimeControls()
                             Spacer(Modifier.weight(1f))
                             Box(Modifier.padding(horizontal = 4.dp)) {
                                 Box(
@@ -2792,7 +2947,7 @@ fun PlayerScreen(
                             Modifier.fillMaxWidth().height(44.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            PrevNextButtons()
+                            PlayTimeControls()
                             Spacer(Modifier.weight(1f))
                             SpeedButton()
                             Spacer(Modifier.size(4.dp))
@@ -2824,6 +2979,15 @@ fun PlayerScreen(
                     }
                 }
             }
+        }
+        // 275 拖拽/结算期 chrome 禁用：透明层吃掉点按（已在
+        // 进行的拖拽指针归手势层，新层不抢），控件状态保留
+        if (episodeDragging || episodeSettling) {
+            Box(
+                Modifier.fillMaxSize().pointerInput(Unit) {
+                    detectTapGestures(onTap = {})
+                }
+            )
         }
         // ===== 齿轮设置面板：复用原滚动列全部功能区 =====
         if (showSettings) {
@@ -3517,7 +3681,7 @@ fun PlayerScreen(
     }
 }
 
-private enum class PlayerGlyphKind { PREV, NEXT, GEAR, PIP, MOON, FULLSCREEN, ASPECT }
+private enum class PlayerGlyphKind { GEAR, PIP, MOON, FULLSCREEN, ASPECT }
 
 /** iOS SF Symbol 对应字形（Canvas 绘制，Icons.kt 无此几枚）。 */
 @Composable
@@ -3529,20 +3693,6 @@ private fun PlayerGlyph(kind: PlayerGlyphKind, size: androidx.compose.ui.unit.Dp
         fun y(f: Float) = h * f
         val stroke = Stroke(width = w * 0.09f, cap = StrokeCap.Round)
         when (kind) {
-            PlayerGlyphKind.PREV -> {
-                drawRect(tint, Offset(x(0.14f), y(0.24f)), androidx.compose.ui.geometry.Size(x(0.09f), y(0.52f)))
-                drawPath(Path().apply {
-                    moveTo(x(0.82f), y(0.22f)); lineTo(x(0.82f), y(0.78f))
-                    lineTo(x(0.36f), y(0.50f)); close()
-                }, tint)
-            }
-            PlayerGlyphKind.NEXT -> {
-                drawRect(tint, Offset(x(0.77f), y(0.24f)), androidx.compose.ui.geometry.Size(x(0.09f), y(0.52f)))
-                drawPath(Path().apply {
-                    moveTo(x(0.18f), y(0.22f)); lineTo(x(0.18f), y(0.78f))
-                    lineTo(x(0.64f), y(0.50f)); close()
-                }, tint)
-            }
             PlayerGlyphKind.GEAR -> {
                 for (i in 0 until 8) {
                     val a = i * Math.PI / 4
