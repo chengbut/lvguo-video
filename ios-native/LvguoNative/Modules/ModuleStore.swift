@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import UIKit
 
 /// 已安装模块在资源页的一行
 struct InstalledModule: Identifiable {
@@ -33,6 +34,12 @@ final class ModuleStore: ObservableObject {
     private var pools: [String: ModuleRuntimePool] = [:]
     private var providers: [String: ModuleProvider] = [:]
     private var runtimeErrors: [String: String] = [:]
+    /// 内存警告观察者（夜班精简）：警告时清封面内
+    /// 存层 + 回收全部空闲 JS 实例 + 清 host.cache
+    private var memoryWarningObserver: NSObjectProtocol?
+    /// 非当前模块池延迟释放定时（夜班精简）：切源
+    /// 后 60 秒释放旧源池，期间切回则作废
+    private var nonCurrentReleaseWork: DispatchWorkItem?
 
     static let packageLimit = 8 << 20    // Go modulePackageBytes
     static let manifestLimit = 64 << 10  // Go moduleManifestBytes
@@ -50,49 +57,26 @@ final class ModuleStore: ObservableObject {
             at: stateDirectory, withIntermediateDirectories: true
         )
         loadLibraryState()
-        installBuiltinModulesIfNeeded()
         reload()
-    }
-
-    /// 内置模块首次自动安装（2.4.2）：ai2048/taiav 随包
-    /// 内置，首次启动装好即可用。标记文件记已处理过的
-    /// 内置 id——用户卸载后不再自动装回；已手动装过同
-    /// id 的不覆盖（不降级用户自己的版本），只记标记。
-    private func installBuiltinModulesIfNeeded() {
-        let markerFile = dataDirectory
-            .appendingPathComponent("builtin-modules.json")
-        var handled: [String: String] = [:]
-        if let data = try? Data(contentsOf: markerFile),
-           let dict = try? JSONSerialization.jsonObject(with: data)
-               as? [String: String] {
-            handled = dict
-        }
-        var changed = false
-        for package in BuiltinModules.packages
-        where handled[package.id] == nil {
-            let directory = modulesDirectory
-                .appendingPathComponent(package.id)
-            if FileManager.default.fileExists(atPath: directory.path) {
-                handled[package.id] = package.version
-                changed = true
-                continue
+        // 内存警告扩围（夜班精简）：旧版警告只释放播
+        // 放影子，封面 NSCache 与 JS 池不在名单——
+        // 两者都是可再生资源，警告时一并让位零流畅
+        // 代价（封面从磁盘层秒回、JS 下次调用重建）
+        memoryWarningObserver = NotificationCenter.default
+            .addObserver(
+                forName: UIApplication
+                    .didReceiveMemoryWarningNotification,
+                object: nil, queue: .main
+            ) { [weak self] _ in
+                CoverImageCache.clearMemory()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    for pool in self.pools.values {
+                        pool.trimIdle(keep: 0)
+                        pool.clearHostCache()
+                    }
+                }
             }
-            guard let data = Data(base64Encoded: package.base64),
-                  (try? Self.preparePackage(
-                      data: data, modulesDirectory: modulesDirectory
-                  )) != nil else {
-                // 装失败不记标记，下次启动重试
-                continue
-            }
-            handled[package.id] = package.version
-            changed = true
-        }
-        if changed,
-           let data = try? JSONSerialization.data(
-               withJSONObject: handled
-           ) {
-            try? data.write(to: markerFile)
-        }
     }
 
     // MARK: - 列表与状态
@@ -170,6 +154,33 @@ final class ModuleStore: ObservableObject {
         currentSourceId = id
         saveLibraryState()
         if wasDisabled { reload() }
+        scheduleNonCurrentPoolRelease()
+    }
+
+    /// 非当前模块池延迟释放（夜班精简）：旧版切走
+    /// 的模块池/provider 按模块常驻，用过几个模块
+    /// 就囤几份 JS 堆+源码字符串。切源后等 60 秒
+    /// （期间切回即作废、避免来回切源反复重建），
+    /// 释放非当前模块的池与 provider 壳；下次要用
+    /// （历史续播/切回）provider(for:) 惰性重建，
+    /// 模块状态靠落盘不丢。在途调用持有自己的
+    /// provider 引用，摘字典不打断正在跑的调用
+    private func scheduleNonCurrentPoolRelease() {
+        nonCurrentReleaseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let current = self.currentSourceId
+                for id in Array(self.pools.keys) where id != current {
+                    self.pools[id] = nil
+                    self.providers[id] = nil
+                }
+            }
+        }
+        nonCurrentReleaseWork = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 60, execute: work
+        )
     }
 
     func setEnabled(_ id: String, _ enabled: Bool) {

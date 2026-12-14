@@ -160,7 +160,6 @@ struct ChapterItem: Identifiable {
     var title: String = ""
     var episodeLabel: String = ""
     var referer: String = ""
-    var mediaType: String = ""
     var raw: [String: Any] = [:]
 
     static func parse(_ dict: [String: Any], index: Int) -> ChapterItem {
@@ -170,7 +169,6 @@ struct ChapterItem: Identifiable {
         // videoUrl / pageUrl / mediaSize 已删（修复轮 32
         // 清理）：只写不读；模块原样回传走 raw 字典，不受影响
         item.referer = JSON.dictString(dict["referer"])
-        item.mediaType = JSON.dictString(dict["mediaType"])
         item.episodeLabel = episodeString(dict["currentEpisode"], fallback: index + 1)
         if item.title.isEmpty {
             item.title = "第 \(item.episodeLabel) 集"

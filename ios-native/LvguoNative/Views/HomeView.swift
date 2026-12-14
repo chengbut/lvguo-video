@@ -10,12 +10,9 @@ private enum MixedPageResult {
 /// 源类（2.3.1）：分段控件随历史页切换删除，枚举保留
 /// 给首页跟随逻辑用——首页与历史页、收藏页都按它走
 /// 资源页「设为当前」的统一当前
-enum SourceKind: String, CaseIterable, Identifiable {
+enum SourceKind: String {
     case station = "站源"
     case file = "文件源"
-
-    var id: String { rawValue }
-    var title: String { rawValue }
 }
 
 /// 首页：站源模式接当前模块的真实数据（分类 + 列表），
@@ -46,6 +43,10 @@ struct HomeView: View {
     @State private var categories: [CatalogCategory] = []
     @State private var selectedCategory = ""
     @State private var items: [DramaItem] = []
+    /// 网格最近可见条目下标（夜班精简）：封面预取
+    /// 只预取可见区后约 30 条，不再全量预取把缓存
+    /// 顶满、与播放抢带宽
+    @State private var lastVisibleIndex = 0
     /// 当前条目所属模块（修复轮 31）：切源时凭它识别
     /// 并清掉旧源条目，防旧源内容顶着新源名字残留
     @State private var itemsModuleId = ""
@@ -447,6 +448,9 @@ struct HomeView: View {
                         // 距尾部约两行时就预拉下一页，不等
                         // 滚到底再点「加载更多」
                         .onAppear {
+                            lastVisibleIndex = max(
+                                lastVisibleIndex, index
+                            )
                             if hasMore, !loadingMore,
                                index >= items.count - 6 {
                                 Task { await loadNextPage() }
@@ -651,7 +655,7 @@ struct HomeView: View {
     /// 抛出——旧版三处刷新 catch 一律记「刷新失败」，
     /// 日记里累计 4 次假失败（#28–#30、#37）。命中取
     /// 消只记一行取消行，不记失败、不清内容
-    private static func isCancellation(_ error: Error) -> Bool {
+    static func isCancellation(_ error: Error) -> Bool {
         if error is CancellationError || Task.isCancelled {
             return true
         }
@@ -666,7 +670,7 @@ struct HomeView: View {
     /// （目录变动时上页尾巴重现到下页头），重复 id 进
     /// 网格 ForEach 会让身份错乱、点错条目——替换与
     /// 追加都过一遍，只留第一条
-    private static func deduped(_ list: [DramaItem]) -> [DramaItem] {
+    static func deduped(_ list: [DramaItem]) -> [DramaItem] {
         var seen = Set<String>()
         seen.reserveCapacity(list.count)
         var result: [DramaItem] = []
@@ -1048,11 +1052,27 @@ struct HomeView: View {
         }
     }
 
-    /// 封面预取（修复轮 15，F4）：已加载条目的封面先入
-    /// 内存缓存，快滑到时直接命中、不再白格等网络
+    /// 封面预取（修复轮 15，F4；夜班精简改窗口式）：
+    /// 只预取可见区后约 30 条——旧版全量预取已加载
+    /// 全部条目，分页越深预取越多、把内存缓存常年
+    /// 顶满并与播放抢带宽/解码。第一页（page==1，
+    /// 含冷启动缓存恢复）窗口从头起；追加页时窗口
+    /// 跟最近可见下标走，正好覆盖新拼进来的尾部。
+    /// items 本身不做 600 条头部淘汰：网格无滚动锚
+    /// 定，删头部会让正在看的位置整体跳变，条目本
+    /// 身只是字符串字段、常驻数 MB 级，切断预取放
+    /// 大链已拿到主要收益
     private func prefetchCovers() {
+        guard !items.isEmpty else { return }
+        if page <= 1 { lastVisibleIndex = 0 }
+        let start = page <= 1
+            ? 0
+            : min(lastVisibleIndex, items.count - 1)
+        let end = min(start + 42, items.count)
         CoverImageCache.prefetch(
-            urls: items.compactMap { URL(string: $0.coverURL) }
+            urls: items[start..<end].compactMap {
+                URL(string: $0.coverURL)
+            }
         )
     }
 }

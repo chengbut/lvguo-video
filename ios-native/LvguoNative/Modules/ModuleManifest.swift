@@ -7,7 +7,6 @@ struct ModuleManifest: Equatable {
     var id: String = ""
     var name: String = ""
     var version: String = ""
-    var description: String = ""
     var runtime: String = ""
     var api: Int = 0
     var hosts: [String] = []
@@ -19,8 +18,6 @@ struct ModuleManifest: Equatable {
     var rankings: [ModuleRanking] = []
     /// Go 侧为 *bool：缺失即校验失败，原生侧用 Optional 保留这一语义
     var adult: Bool? = nil
-    var group: String = ""
-    var entryName: String = ""
     var mediaAuthPaths: [String] = []
     /// 登录入口命令（修复轮 20 条目 8，可选，缺失/空串即无
     /// 入口）：非空表示模块在资源页声明了一个登录入口，
@@ -99,7 +96,6 @@ struct ModuleManifest: Equatable {
         manifest.id = JSON.dictString(dict["id"])
         manifest.name = JSON.dictString(dict["name"])
         manifest.version = JSON.dictString(dict["version"])
-        manifest.description = JSON.dictString(dict["description"])
         manifest.runtime = JSON.dictString(dict["runtime"])
         manifest.api = JSON.dictInt(dict["api"])
         // 数组条数上限（批次 D 缓存/解析上限）：清单
@@ -117,8 +113,6 @@ struct ModuleManifest: Equatable {
         // allowEmptyCatalog / groupName / baseUrl 三个字段
         // 已删（修复轮 32 清理）：全树只写不读，解码走字典
         // 取值、删字段不影响模块 JSON 解析
-        manifest.group = JSON.dictString(dict["group"])
-        manifest.entryName = JSON.dictString(dict["entryName"])
         manifest.mediaAuthPaths = Array(
             JSON.dictStringArray(dict["mediaAuthPaths"]).prefix(256)
         )
@@ -203,7 +197,6 @@ struct ModuleManifest: Equatable {
 struct ModuleRanking: Identifiable, Equatable {
     var id: String = ""
     var title: String = ""
-    var description: String = ""
 
     static func parseList(_ value: Any?) -> [ModuleRanking] {
         // 条数上限同 categories 口径，防超大数组；
@@ -223,7 +216,6 @@ struct ModuleRanking: Identifiable, Equatable {
             let title = JSON.dictString(dict["title"])
             ranking.title = !name.isEmpty ? name
                 : (!title.isEmpty ? title : id)
-            ranking.description = JSON.dictString(dict["description"])
             return ranking
         }
     }

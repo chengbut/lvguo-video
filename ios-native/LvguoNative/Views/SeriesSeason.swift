@@ -311,16 +311,6 @@ struct SeriesSeason {
         return head.isEmpty ? nil : head
     }
 
-    /// 两个标题是否同系列头（归一化比较，修复轮 31）：
-    /// 头太短（不足 2 字）不认，防误合
-    static func sameHead(_ lhs: String, _ rhs: String) -> Bool {
-        guard let a = headQuery(for: lhs), let b = headQuery(for: rhs)
-        else { return false }
-        let normalizedA = normalizeBase(a)
-        return normalizedA.count >= 2
-            && normalizedA == normalizeBase(b)
-    }
-
     /// 搜索查询词：归一化前的系列名（用解析时的原始
     /// 切法取标题去掉标记后的文本，带空格更贴近模块
     /// 搜索的模糊匹配）

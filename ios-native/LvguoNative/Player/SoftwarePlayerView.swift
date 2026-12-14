@@ -2182,7 +2182,9 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         coordinator.teardown()
     }
 
-    private static func makeOptions(for request: PlaybackRequest) -> KSOptions {
+    private static func makeOptions(
+        for request: PlaybackRequest, isShadow: Bool = false
+    ) -> KSOptions {
         let options = KSOptions()
         // 帧供给通路显式钉死（修复轮 17）：软件小窗的
         // 采样缓冲层靠内核逐帧把解码帧 enqueue 进
@@ -2212,16 +2214,28 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         // 秒）：起播阈值即起播等待（playable() 要求
         // 已加载时长达阈值才判可播）——轮 23 馈流先
         // 降到 1.5、轮 25 降到 1.0，轮 26 起播放页
-        // 同口径（不再按 isFeedContext 分流）；缓冲
-        // 上限 60 秒（单集多在 1–2 分钟，深缓冲兜
-        // 住后半集的网络抖动）
-        // 修复轮 26：起播阈值全场统一 1.0 秒——播放
-        // 页此前没覆盖、吃 KSPlayer 默认 3.0 秒，切
-        // 集时封面卡要等满 3 秒缓冲才交接（2.0.9 真
-        // 机「切集一点都不流畅」的主因之一）；缓冲
-        // 上限同馈流 60 秒兜后半集抖动
+        // 同口径；修复轮 26 起播阈值全场统一 1.0 秒
+        // ——播放页此前没覆盖、吃 KSPlayer 默认 3.0
+        // 秒，切集时封面卡要等满 3 秒缓冲才交接
+        // （2.0.9 真机「切集一点都不流畅」的主因
+        // 之一）
+        // 夜班精简（内存）：缓冲上限按场景分流，对
+        // 齐安卓 Kernel.kt 已真机验证口径——推荐流
+        // 同时活着多引擎（当前条+影子），全场 60 秒
+        // 深缓冲时影子暂停也照样囤到上限，峰值数十
+        // MB 还与当前条抢带宽；馈流条目本就短，20
+        // 秒足够兜抖动，影子待命再降到 10 秒（接管
+        // 后本层即主层，深缓冲靠后续自然续拉补上，
+        // 起播阈值不变、不影响切集交接）。全屏播放
+        // 页保持 60 秒深缓冲兜后半集抖动
         options.preferredForwardBufferDuration = 1.0
-        options.maxBufferDuration = 60
+        if isShadow {
+            options.maxBufferDuration = 10
+        } else if request.isFeedContext {
+            options.maxBufferDuration = 20
+        } else {
+            options.maxBufferDuration = 60
+        }
         // 凭据头（Referer/User-Agent/Cookie 等）整体透传
         options.appendHeader(request.headers)
         // 计划自带 CENC 密钥（修复轮 10）：经 KSPlayer
@@ -2593,6 +2607,12 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             guard let shadow = shadowLayer, shadowSettled,
                   shadowRequest?.url == url,
                   let container else { return false }
+            // 影子待命缓冲上限只有 10 秒（makeOptions
+            // isShadow 分流），转正后须按场景恢复主层
+            // 口径：馈流 20 秒、全屏 60 秒，否则整集
+            // 抗抖动被砍（夜班精简核验修复）
+            shadow.options.maxBufferDuration =
+                shadowRequest?.isFeedContext == true ? 20 : 60
             let oldLayer = layer
             oldLayer?.player.view?.removeFromSuperview()
             oldLayer?.stop()
@@ -3045,7 +3065,9 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             KSOptions.secondPlayerType = nil
             // 影子预开同主层（2.3.5，Q1）：缓存 EQ 在
             // 开流前落选项，影子首帧即带 EQ
-            let shadowOptions = SoftwarePlayerSurface.makeOptions(for: request)
+            let shadowOptions = SoftwarePlayerSurface.makeOptions(
+                for: request, isShadow: true
+            )
             applyEQToOptions(shadowOptions)
             let shadow = KSPlayerLayer(
                 url: url, isAutoPlay: true,

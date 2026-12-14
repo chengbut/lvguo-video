@@ -52,12 +52,6 @@ final class ModuleHostBridge {
     private let stateDirectory: URL
     let shared: ModuleSharedState
 
-    var logs: [String] {
-        shared.lock.lock()
-        defer { shared.lock.unlock() }
-        return shared.logs
-    }
-
     init(
         manifest: ModuleManifest, stateDirectory: URL,
         shared: ModuleSharedState = ModuleSharedState()
@@ -1057,7 +1051,10 @@ final class ModuleHostBridge {
         // 超限先清过期条目，再按字典序确定性淘汰
         // （不淘汰刚写入的键）；正常模块用量远不及此
         let maxEntries = 512
-        let maxBytes = 16 << 20
+        // 夜班精简：16MB→4MB。正常模块用量远不及
+        // 此（原注释自认），四模块理论常驻从 64MB
+        // 降到 16MB；超限淘汰逻辑不变
+        let maxBytes = 4 << 20
         var totalBytes = shared.cache.values
             .reduce(0) { $0 + $1.value.utf8.count }
         guard shared.cache.count > maxEntries
@@ -2261,10 +2258,6 @@ final class ModuleRuntime {
             with: Data(text.utf8), options: [.allowFragments]
         )
     }
-
-    func recentLogs() -> [String] {
-        bridge.logs
-    }
 }
 
 // MARK: - 运行时池（多实例）
@@ -2292,8 +2285,14 @@ final class ModuleRuntimePool {
     private let limit = 4
     /// 单次调用与排队等待的超时（与 Go moduleCallTimeout 同为 60 秒）
     private static let callTimeout: TimeInterval = 60
-    private var idle: [ModuleRuntime] = []
+    /// 空闲实例带入池时刻（夜班精简）：空闲超时回收
+    /// 据此判龄，只回收真闲置的，不碰在用实例
+    private var idle: [(runtime: ModuleRuntime, since: Date)] = []
     private var created = 0
+    /// 空闲回收定时（夜班精简）：每次回池重排，5 分
+    /// 钟后把闲置超时的实例回收到只留最新 1 个
+    private var idleTrimWork: DispatchWorkItem?
+    private static let idleTrimDelay: TimeInterval = 300
     private var waiters: [Waiter] = []
     private let lock = NSLock()
 
@@ -2347,12 +2346,6 @@ final class ModuleRuntimePool {
             release(runtime)
             throw error
         }
-    }
-
-    func recentLogs() -> [String] {
-        shared.lock.lock()
-        defer { shared.lock.unlock() }
-        return shared.logs
     }
 
     /// 调用竞速门：真实调用、60 秒超时、Task 取消三路
@@ -2464,9 +2457,9 @@ final class ModuleRuntimePool {
     private func acquire() async throws -> ModuleRuntime {
         while true {
             lock.lock()
-            if let runtime = idle.popLast() {
+            if let entry = idle.popLast() {
                 lock.unlock()
-                return runtime
+                return entry.runtime
             }
             if created < limit {
                 created += 1
@@ -2580,9 +2573,73 @@ final class ModuleRuntimePool {
 
     private func release(_ runtime: ModuleRuntime) {
         lock.lock()
-        idle.append(runtime)
+        idle.append((runtime: runtime, since: Date()))
         lock.unlock()
+        scheduleIdleTrim()
         signalWaiter()
+    }
+
+    /// 空闲超时回收排程（夜班精简）：旧版 idle 实例
+    /// 永不回收，用过 4 个模块最坏 16 个 JSContext
+    /// 常驻。回池后 5 分钟无新调用，把闲置超时的
+    /// 实例回收、只留最新 1 个待命（下次调用免重
+    /// 建）；回收只发生在空闲期，不碰切集/切条热
+    /// 路径，模块状态靠 loadState 落盘不丢。每次
+    /// 回池重排，持续使用时定时一直顺延、不误杀
+    private func scheduleIdleTrim() {
+        let work = DispatchWorkItem { [weak self] in
+            self?.trimExpiredIdle()
+        }
+        lock.lock()
+        idleTrimWork?.cancel()
+        idleTrimWork = work
+        lock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(
+            deadline: .now() + Self.idleTrimDelay, execute: work
+        )
+    }
+
+    private func trimExpiredIdle() {
+        let cutoff = Date().addingTimeInterval(-Self.idleTrimDelay)
+        lock.lock()
+        // 最新入池的 1 个恒保留待命，其余闲置超
+        // 5 分钟的回收并腾出创建名额
+        var kept: [(runtime: ModuleRuntime, since: Date)] = []
+        var removed = 0
+        for (index, entry) in idle.enumerated() {
+            if index == idle.count - 1 || entry.since > cutoff {
+                kept.append(entry)
+            } else {
+                removed += 1
+            }
+        }
+        idle = kept
+        created -= removed
+        lock.unlock()
+        if removed > 0 { signalWaiter() }
+    }
+
+    /// 立即回收空闲实例到只留 keep 个（内存警告让
+    /// 位用，keep=0 全放）：只动 idle，在用实例不
+    /// 受影响；下次调用按需重建
+    func trimIdle(keep: Int) {
+        lock.lock()
+        let excess = idle.count - max(keep, 0)
+        if excess > 0 {
+            idle.removeFirst(excess)
+            created -= excess
+        }
+        lock.unlock()
+        if excess > 0 { signalWaiter() }
+    }
+
+    /// 清 host.cache（内存警告让位用）：缓存语义本
+    /// 就是可丢弃的内存缓存，模块下次 cacheGet 未
+    /// 命中自行重算
+    func clearHostCache() {
+        shared.lock.lock()
+        shared.cache.removeAll()
+        shared.lock.unlock()
     }
 
     /// 报废一个实例：不回空闲池、腾出创建名额，

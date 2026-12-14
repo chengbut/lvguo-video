@@ -534,10 +534,6 @@ final class DownloadPreferencesStore: ObservableObject {
         }
     }
 
-    var qualityLabel: String {
-        quality == 0 ? "自动 · 优先高清" : "\(quality)P"
-    }
-
     private func save() {
         guard !loading else { return }
         AppData.writeJSON([

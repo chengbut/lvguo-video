@@ -375,15 +375,6 @@ final class FeedDetailCache {
     private var inFlight:
         [String: Task<(drama: DramaItem, chapters: [ChapterItem])?, Never>] = [:]
 
-    /// 已落地详情的同步窥视（2.2.15，A2）：影子预热
-    /// 只吃现成缓存时用——命中才返回，未落地返回
-    /// nil，不发起任何请求
-    func peek(
-        _ id: String
-    ) -> (drama: DramaItem, chapters: [ChapterItem])? {
-        storage[id]
-    }
-
     func detail(
         for item: DramaItem, provider: ModuleProvider
     ) async -> (drama: DramaItem, chapters: [ChapterItem])? {

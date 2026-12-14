@@ -9,7 +9,6 @@ import WebKit
 struct ResourcesView: View {
     @EnvironmentObject private var store: ModuleStore
     @EnvironmentObject private var fileStore: FileSourceStore
-    @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var settings: SettingsStore
     @State private var installURL = ""
     @State private var installing = false

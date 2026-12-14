@@ -307,12 +307,6 @@ final class FileSourceStore: ObservableObject {
         saveProgressMap()
     }
 
-    func clearProgress() {
-        guard !progress.isEmpty else { return }
-        progress = [:]
-        saveProgressMap()
-    }
-
     /// 按源清空播放记录（2.3.1）：只删该源的记录，
     /// 其他源不动；空 id 不操作。历史页跟随当前源后
     /// 清空菜单只清当前源，绝不能继续调全清

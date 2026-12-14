@@ -29,7 +29,12 @@ final class CoverImageCache {
 
     private init() {
         cache.countLimit = 300
-        cache.totalCostLimit = 64 << 20
+        // 夜班精简（内存）：上限按物理内存缩放夹
+        // 16~64MB——旧版全机型固定 64MB，低内存机
+        // 型占比过高；4GB 机仍 64MB 不缩水，2GB 机
+        // 32MB、1GB 机 16MB（对齐安卓已落地口径）
+        let scaled = Int(ProcessInfo.processInfo.physicalMemory / 64)
+        cache.totalCostLimit = min(max(scaled, 16 << 20), 64 << 20)
         // 磁盘层超限清扫（修复轮 26）：启动后后台跑
         Task.detached(priority: .background) {
             Self.trimDiskCache()
@@ -41,6 +46,12 @@ final class CoverImageCache {
     static func clear() {
         shared.cache.removeAllObjects()
         try? FileManager.default.removeItem(at: diskDirectory)
+    }
+
+    /// 只清内存层（内存警告让位用）：磁盘层保留，
+    /// 警告过后封面从磁盘秒回、不重新走网络
+    static func clearMemory() {
+        shared.cache.removeAllObjects()
     }
 
     func image(for url: URL) -> UIImage? {
@@ -81,7 +92,7 @@ final class CoverImageCache {
                 image = Self.downsampledImage(
                     data: data, maxPixelSize: maxPixelSize
                 )
-            } else if let (data, _) = try? await URLSession.shared.data(from: url) {
+            } else if let data = await Self.downloadCapped(url) {
                 Self.storeDiskData(data, for: url)
                 image = Self.downsampledImage(
                     data: data, maxPixelSize: maxPixelSize
@@ -108,14 +119,46 @@ final class CoverImageCache {
         return loaded
     }
 
+    /// 单图字节封顶（夜班精简，内存）：旧版
+    /// URLSession.data 整份入内存无上限，图床回一
+    /// 张几十 MB 原图就整份囤住再降采样。流式累计
+    /// 超 12MB 立即放弃（封面正常远小于此），返回
+    /// nil 走占位，不占内存也不落盘
+    private static func downloadCapped(_ url: URL) async -> Data? {
+        let limit = 12 << 20
+        guard let (bytes, response) = try? await URLSession.shared
+            .bytes(from: url) else {
+            return nil
+        }
+        if let http = response as? HTTPURLResponse,
+           !(200..<300).contains(http.statusCode) {
+            return nil
+        }
+        if response.expectedContentLength > Int64(limit) {
+            return nil
+        }
+        var data = Data()
+        data.reserveCapacity(256 << 10)
+        do {
+            for try await byte in bytes {
+                data.append(byte)
+                if data.count > limit { return nil }
+            }
+        } catch {
+            return nil
+        }
+        return data.isEmpty ? nil : data
+    }
+
     /// 预取（修复轮 15，F4）：可见区外的封面先入缓存，
     /// 快滑时不再白格等网络
     static func prefetch(urls: [URL]) {
-        // 去重 + 只取未缓存的；并发封顶 12 路分批推进。
-        // 旧版每条 URL 起一个 detached 任务，整页/多页
-        // 条目一次预取就是上百个任务同时抢连接与解码，
-        // 反而拖慢正在看的封面（带宽不设限，但并发无
-        // 上限只会互相排队）；12 路已足够把管线填满
+        // 去重 + 只取未缓存的；并发封顶 6 路分批推进
+        // （夜班精简：旧版 12 路，预取与正在看的封
+        // 面/播放抢带宽和解码，6 路对齐安卓预取并发
+        // 口径已足够填满管线）。降采样 384 与网格格
+        // 子实际像素对齐（见 CoverFrame），预取进的
+        // 图与格子要的同尺寸、命中即用不二次解码
         var seen = Set<URL>()
         let pending = urls.filter {
             seen.insert($0).inserted && shared.image(for: $0) == nil
@@ -125,13 +168,13 @@ final class CoverImageCache {
             var index = 0
             while index < pending.count {
                 let batch = Array(
-                    pending[index..<min(index + 12, pending.count)]
+                    pending[index..<min(index + 6, pending.count)]
                 )
                 await withTaskGroup(of: Void.self) { group in
                     for url in batch {
                         group.addTask {
                             _ = await shared.load(
-                                url: url, maxPixelSize: 512,
+                                url: url, maxPixelSize: 384,
                                 priority: .background
                             )
                         }
@@ -170,6 +213,15 @@ final class CoverImageCache {
 
     private static func diskData(for url: URL) -> Data? {
         let file = diskFileURL(for: url)
+        // 与下载封顶同口径：超 12MB 的旧缓存不整份
+        // 读入，清掉后走网络封顶路径
+        let size = (try? file.resourceValues(
+            forKeys: [.fileSizeKey]
+        ))?.fileSize ?? 0
+        if size > 12 << 20 {
+            try? FileManager.default.removeItem(at: file)
+            return nil
+        }
         guard let data = try? Data(contentsOf: file) else { return nil }
         // 命中刷新修改时间，淘汰按最久未用排序——但
         // 只在距上次刷新超过一天时才写元数据：旧版每
@@ -260,7 +312,10 @@ final class CoverImageCache {
 /// 直接显示、不淡入（避免滚动复用时反复闪烁）
 struct CoverImageView: View {
     let url: URL?
-    var maxPixelSize: CGFloat = 512
+    // 夜班精简：网格格子约 110pt 宽，@3x 也只需
+    // 约 330px，384 足够清晰；单张解码内存比 512
+    // 少约 44%。feed/播放页背景显式传 720 不受影响
+    var maxPixelSize: CGFloat = 384
 
     @State private var image: UIImage?
     @State private var fadedIn = false

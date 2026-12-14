@@ -26,7 +26,6 @@ func metaSourceLabel(_ source: String) -> String {
 /// 海报墙（爆米花式固定封面）；点头部「浏览文件」
 /// 回到文件夹浏览
 struct LibrarySectionView: View {
-    @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var library: LibraryStore
     let source: FileSource
     let shows: [ScrapedShow]

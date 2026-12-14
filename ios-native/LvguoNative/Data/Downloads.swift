@@ -1744,8 +1744,12 @@ final class LocalFileServer {
         )
     }
 
-    /// 缓存总量治理：完整文件最多 3 个、总字节上限
-    /// 1.5GB，超限按完成时刻最旧淘汰。只动 .bin/.json
+    /// 缓存总量治理：完整文件最多 2 个、总字节上限
+    /// 600MB（夜班精简：旧版 3 个/1.5GB 对小存储机
+    /// 型不友好；深度不收——下一集整集预下照旧，
+    /// 且最新完成的一份恒不淘汰，单集本身超 600MB
+    /// 也保住下一集命中），超限按完成时刻最旧淘汰。
+    /// 只动 .bin/.json
     /// 完整条目；下载中的 .part 正在写、绝不碰，无在
     /// 途下载又无完整条目的 .part 是上次崩溃的残片，
     /// 顺手清掉
@@ -1788,7 +1792,9 @@ final class LocalFileServer {
             }
         }
         complete.sort { $0.at < $1.at }
-        while complete.count > 3 || totalBytes > 1_500_000_000 {
+        // 最新一份恒保留（下一集命中优先于总量上限）
+        while complete.count > 2
+            || (totalBytes > 600_000_000 && complete.count > 1) {
             guard let victim = complete.first else { break }
             complete.removeFirst()
             totalBytes -= victim.size

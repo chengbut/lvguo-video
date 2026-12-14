@@ -248,14 +248,14 @@ struct RankingsView: View {
             )
             guard generation == firstPageGeneration,
                   rankingId == selectedRankingId else { return }
-            items = Self.deduped(result.items)
+            items = HomeView.deduped(result.items)
             hasMore = result.hasMore
             if !result.warning.isEmpty, items.isEmpty {
                 errorText = result.warning
             }
         } catch {
             guard generation == firstPageGeneration,
-                  !Self.isCancellation(error) else { return }
+                  !HomeView.isCancellation(error) else { return }
             errorText = "\(error)"
         }
     }
@@ -283,41 +283,16 @@ struct RankingsView: View {
             guard generation == firstPageGeneration,
                   rankingId == selectedRankingId else { return }
             page += 1
-            items = Self.deduped(items + result.items)
+            items = HomeView.deduped(items + result.items)
             hasMore = result.hasMore
             errorText = nil
         } catch {
             guard generation == firstPageGeneration,
-                  !Self.isCancellation(error) else { return }
+                  !HomeView.isCancellation(error) else { return }
             errorText = "\(error)"
         }
     }
 
-    /// 取消口径与首页一致：页面退出/切榜触发的取消
-    /// 不是失败，不往界面留假错误
-    private static func isCancellation(_ error: Error) -> Bool {
-        if error is CancellationError || Task.isCancelled {
-            return true
-        }
-        if let urlError = error as? URLError,
-           urlError.code == .cancelled {
-            return true
-        }
-        return false
-    }
-
-    /// 条目按 id 去重（与首页同口径）：模块分页重叠
-    /// 时重复 id 进网格会让身份错乱、点错条目
-    private static func deduped(_ list: [DramaItem]) -> [DramaItem] {
-        var seen = Set<String>()
-        seen.reserveCapacity(list.count)
-        var result: [DramaItem] = []
-        result.reserveCapacity(list.count)
-        for item in list where seen.insert(item.id).inserted {
-            result.append(item)
-        }
-        return result
-    }
 }
 
 /// 榜单格子：与首页 DramaCell 同形态（封面框 +

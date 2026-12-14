@@ -11,9 +11,6 @@ struct MineView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var appearance: AppearanceStore
-    @EnvironmentObject private var downloadPreferences:
-        DownloadPreferencesStore
-    @EnvironmentObject private var resourceSettings: ResourceSettingsStore
     @EnvironmentObject private var historyStore: HistoryStore
     @State private var loginWebTarget: ModuleLoginWebTarget?
     @State private var loginNotice: LoginNotice?

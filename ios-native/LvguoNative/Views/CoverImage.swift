@@ -122,7 +122,7 @@ struct VariableCoverFrame: View {
         }
         aspectRatio = 2.0 / 3.0
         if let loaded = await CoverImageCache.shared.load(
-            url: url, maxPixelSize: 512
+            url: url, maxPixelSize: 384
         ), !Task.isCancelled {
             apply(loaded)
         }

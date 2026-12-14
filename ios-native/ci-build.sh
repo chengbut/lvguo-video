@@ -72,6 +72,69 @@ if [ "$BUILD_RC" = "0" ]; then
         fi
       fi
     done
+    # 精简：FFmpegKit 的 23 个框架真代码已静态链进主
+    # 程序，Frameworks/ 里只剩约 32 KB 的空壳桩（实
+    # 测主程序与小组件的 LC_LOAD_DYLIB 全是系统库，
+    # 无一 @rpath 引用它们，-dead_strip_dylibs 的效
+    # 果链接期已达成，剩的是嵌入拷贝）。逐个核对引
+    # 用：主程序/小组件 otool -L 里查不到的才删，被
+    # 引用的保留，删错导致 dyld 启动失败的风险由此
+    # 挡住。unsigned 包侧载时重签，无签名顺序问题
+    if [ -d "$app/Frameworks" ]; then
+      # fail-closed：otool 任一失败或引用集为空时整
+      # 段跳过删除只记日志，绝不凭空集全删（将来
+      # FFmpegKit 若变动态形态，误删被引用框架会
+      # dyld 启动失败）。引用集除主程序/小组件外
+      # 并入每个框架自身二进制的 otool -L，覆盖框
+      # 架间传递引用；过保留是安全方向
+      REFS=""
+      OTOOL_OK=1
+      for exe in "$app/LvguoNative" \
+        "$app/PlugIns/LvguoWidgets.appex/LvguoWidgets"; do
+        if [ -f "$exe" ]; then
+          if out="$(otool -L "$exe" 2>/dev/null)"; then
+            REFS="$REFS
+$out"
+          else
+            OTOOL_OK=0
+          fi
+        fi
+      done
+      for fw in "$app/Frameworks"/*.framework; do
+        [ -d "$fw" ] || continue
+        fw_name="$(basename "$fw" .framework)"
+        if [ -f "$fw/$fw_name" ]; then
+          if out="$(otool -L "$fw/$fw_name" 2>/dev/null)"; then
+            # 只留缩进的依赖行：otool 首行是文件全
+            # 路径（含 /名字.framework/），不滤会把
+            # 自己误判被引用；再滤掉自身 LC_ID_DYLIB
+            # 自引用行。别的框架对它的依赖行不受影响
+            out="$(printf '%s\n' "$out" | grep '^[[:space:]]' | grep -v \
+              -e "/$fw_name\.framework/$fw_name (" \
+              -e "/$fw_name\.framework/$fw_name\$" || true)"
+            REFS="$REFS
+$out"
+          else
+            OTOOL_OK=0
+          fi
+        fi
+      done
+      if [ "$OTOOL_OK" -ne 1 ] || [ -z "$(printf '%s' "$REFS" | tr -d '[:space:]')" ]; then
+        echo "skip stub framework removal (otool failed or empty refs): $app" | tee -a build.log
+      else
+      for fw in "$app/Frameworks"/*.framework; do
+        [ -d "$fw" ] || continue
+        fw_name="$(basename "$fw" .framework)"
+        if printf '%s\n' "$REFS" | grep -q "/$fw_name\.framework/"; then
+          echo "kept referenced framework: $fw_name" | tee -a build.log
+        else
+          rm -rf "$fw"
+          echo "removed stub framework: $fw_name" | tee -a build.log
+        fi
+      done
+      fi
+      rmdir "$app/Frameworks" 2>/dev/null || true
+    fi
   done < <(find build/DerivedData/Build/Products -maxdepth 2 \
     -name "LvguoNative.app" -type d 2>/dev/null | sort -u)
 fi

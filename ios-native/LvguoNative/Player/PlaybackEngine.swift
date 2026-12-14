@@ -2171,7 +2171,6 @@ final class PlaybackEngine: ObservableObject {
     /// load() 开头统一 cancel，任务内部再校验代次
     private var recoveryTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
-    private var lastFailureReason = "open_exception"
     private var lastRawError = ""
 
     // 看门狗状态
@@ -2415,9 +2414,6 @@ final class PlaybackEngine: ObservableObject {
     private var softwareProxyToken: String?
     /// 缓冲首次越过 0 已记日记（每次软件内核尝试重置）
     private var softwareBufferedLogged = false
-    /// MP4 结构探针（修复轮 6，日志级）：格式探针判定
-    /// 为 MP4 时并发跑，结果只进日记、不改路由
-    private var activeStructureProbe: MP4StructureProbe?
     /// 变体审计探针登记（云盘修复）：审计探针自持、
     /// 原先无人登记，新一次 load 开始时统一 cancel，
     /// 避免恢复重开一轮就多挂一轮远端下载
@@ -2921,7 +2917,7 @@ final class PlaybackEngine: ObservableObject {
                     // 探针会落同一份完整结构行，不重复探）
                     if verdict.container == "MP4", !self.auditCoversChosen,
                        let probeURL = request.url {
-                        self.activeStructureProbe = MP4StructureProbe.start(
+                        _ = MP4StructureProbe.start(
                             url: probeURL, headers: request.headers,
                             sourceId: request.sourceId
                         ) { findings in
@@ -6269,7 +6265,6 @@ final class PlaybackEngine: ObservableObject {
             )
             return
         }
-        lastFailureReason = reason
         lastRawError = raw
         // 链级 403 见证（2.2.17）：任一次失败带严格
         // 403 口径即落账，供 failNow 落页文案区分
