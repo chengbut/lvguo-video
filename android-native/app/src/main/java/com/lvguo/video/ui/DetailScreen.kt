@@ -753,7 +753,7 @@ fun DetailScreen(
                         modifier = Modifier.padding(horizontal = 16.dp),
                     )
                 }
-                Spacer(Modifier.height(76.dp))
+                Spacer(Modifier.height(112.dp)) // 263 底部双胶囊悬浮，末行不被压住
             }
         }
       }
@@ -769,7 +769,7 @@ fun DetailScreen(
             ) {
                 if (chapters.isNotEmpty()) Row(
                     Modifier.tvFocusHighlight(RoundedCornerShape(50))
-                        .glassSurface(RoundedCornerShape(50), elevation = 6.dp)
+                        .glassSurface(RoundedCornerShape(50), elevation = 8.dp, specular = true)
                         .combinedClickable(
                             onClick = {
                                 downloadMode = !downloadMode
@@ -801,7 +801,7 @@ fun DetailScreen(
                         // TV 进详情焦点直落主播放钮（11.4 初始焦点）
                         .tvInitialFocus(drama.id)
                         .tvFocusHighlight(RoundedCornerShape(50))
-                        .glassSurface(RoundedCornerShape(50), elevation = 6.dp)
+                        .glassSurface(RoundedCornerShape(50), elevation = 8.dp, specular = true)
                         .clickable {
                             when {
                                 !sourceInstalled -> playAt(resumeIndex)
