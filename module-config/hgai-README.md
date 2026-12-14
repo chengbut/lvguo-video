@@ -1,0 +1,11 @@
+# 黄果短剧站源模块（hgai）
+
+绿果视频站源模块，固定拉取地址（永远指向最新版，app 内置这个即可）：
+
+- 直连：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip
+- 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip
+- 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai-latest.json
+
+当前版本 2.1.5，sha256 `d6a0c5c41fc4cb2845977535d6359090a5937a067dacb30c5717744d659e13dc`。
+
+更新方式：替换本目录下 `hgai.zip`（同时保留 `hgai-<版本>.zip`）并更新 `hgai-latest.json`，app 内置链接不用改。

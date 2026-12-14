@@ -1,0 +1,12 @@
+{
+  "id": "hgai",
+  "name": "黄果短剧",
+  "version": "2.1.5",
+  "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip",
+  "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip",
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai-2.1.5.zip",
+  "sha256": "d6a0c5c41fc4cb2845977535d6359090a5937a067dacb30c5717744d659e13dc",
+  "size": 12093,
+  "released_at": "2026-12-14T17:40:57.246476+00:00",
+  "note": "2.1.5：JSON接口全量分类/专题/标签/三榜单，取流直达不探活，发布页多源发现+宽通配白名单防失效，720p真实画质标注"
+}
