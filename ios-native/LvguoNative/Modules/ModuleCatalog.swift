@@ -134,7 +134,9 @@ enum ModuleCatalog {
                 }
             }
             var lastError: Error?
-            while let result = await group.next() {
+            // 子任务已用 Result 包住不抛错，这个 try
+            // 只是 ThrowingTaskGroup.next() 的签名要求
+            while let result = try await group.next() {
                 switch result {
                 case .success(let modules):
                     group.cancelAll()
@@ -145,6 +147,11 @@ enum ModuleCatalog {
                         lastError = error
                     }
                 }
+            }
+            // 面板关闭触发的取消原样透传，UI 靠它区分
+            // 「用户关了面板」和真失败，不留假错误
+            if Task.isCancelled {
+                throw CancellationError()
             }
             let detail = (lastError as? ModuleValidationError)?.message
                 ?? lastError?.localizedDescription
