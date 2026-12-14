@@ -1636,8 +1636,11 @@ class AppState(context: Context) {
         feedPageItemId = items[index].id
         val current = items[index]
         val next = items.getOrNull(index + 1)
+        val next2 = items.getOrNull(index + 2)
         feedCurrentId = current.id
-        feedWantedIds = setOfNotNull(current.id, next?.id)
+        // 263 首页加载慢：预取窗口扩到下两条，快速下滑
+        // 不再每条现等 resolve（日记取流 0.3-2s/条）。
+        feedWantedIds = setOfNotNull(current.id, next?.id, next2?.id)
         // 过期取消：已滑走且不在当前/下一条的取流任务直接取消
         // （排队等优先级的立即生效；已进模块阻塞调用的等其
         // 自然结束写缓存，但不再发布到 feed 状态）
@@ -1651,10 +1654,11 @@ class AppState(context: Context) {
         // （或 8 秒封顶）再进实例池，不与当前条抢
         resolveFeed(current, highPriority = true)
         next?.let { resolveFeed(it, highPriority = false) }
+        next2?.let { resolveFeed(it, highPriority = false) }
         // detail 已并入 resolve 的合并表，不再单独 prefetchDetail
         // 重复打 detail；封面只预取当前+下一条
         CoverLoader.prefetch(
-            listOfNotNull(current.coverUrl, next?.coverUrl)
+            listOfNotNull(current.coverUrl, next?.coverUrl, next2?.coverUrl)
         )
         if (index >= items.size - 4) loadMoreHome()
     }
@@ -1687,19 +1691,8 @@ class AppState(context: Context) {
         val startedAt = System.currentTimeMillis()
         val job = scope.launch {
             try {
-                if (!highPriority) {
-                    // 低优先等当前条取流结束再进池，8 秒封顶
-                    // 防当前条卡死连带下一条永不预载；等待期
-                    // 被滑走取消即在此退出（过期取消真生效）
-                    val waitStart = System.currentTimeMillis()
-                    while (feedCurrentId != drama.id &&
-                        feedCurrentId in feedLoadingIds &&
-                        System.currentTimeMillis() - waitStart < 8_000L
-                    ) {
-                        delay(100)
-                    }
-                    if (drama.id !in feedWantedIds) return@launch
-                }
+                // 263：下两条与当前并行取流（模块池 4 路），
+                // 不再等当前取完才开始，滑到时变体已就绪。
                 val variants = resolveVariants(
                     drama, 0, force,
                     probe = false,
