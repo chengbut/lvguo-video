@@ -295,8 +295,10 @@ fun DetailScreen(
             else -> maxWidth
         }
         LazyColumn(
-            Modifier.fillMaxSize().widthIn(max = contentMax)
-                .align(Alignment.TopCenter)
+            // 272 widthIn 顺序：先限宽再 fill，旧序 fillMaxSize
+            // 先占满整屏、widthIn 在后不起作用，宽屏内容拉满
+            Modifier.align(Alignment.TopCenter)
+                .widthIn(max = contentMax).fillMaxSize()
         ) {
             item {
                 if (isTv) {
@@ -473,9 +475,9 @@ fun DetailScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             items(crossSeasons, key = { it.season }) { entry ->
-                                DetailGlassChip(
+                                GlassChip(
                                     entry.label,
-                                    selected = entry.drama.id == drama.id,
+                                    selected = entry.drama.id == drama.id, small = true,
                                 ) {
                                     if (entry.drama.id != drama.id) {
                                         // 切季清上一季的页内状态（iOS switchSeason）
@@ -501,7 +503,7 @@ fun DetailScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             chapterSeasons.forEach { s ->
-                                DetailGlassChip(s, selected = s == chapterSeason) {
+                                GlassChip(s, selected = s == chapterSeason, small = true) {
                                     chapterSeason = s
                                 }
                             }
@@ -600,12 +602,16 @@ fun DetailScreen(
                     )
                 }
                 if (ranges.size > 1) {
-                    FlowRow(
-                        Modifier.fillMaxWidth().padding(horizontal = pagePad),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    // 272 分段横滑 LazyRow：集数多时不再多行
+                    // FlowRow 占高挤选集
+                    LazyRow(
+                        Modifier.fillMaxWidth(),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = pagePad,
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        ranges.forEachIndexed { i, range ->
+                        itemsIndexed(ranges) { i, range ->
                             val first = range.first().value.episodeLabel
                                 .ifBlank { "${range.first().index + 1}" }
                             val last = range.last().value.episodeLabel
@@ -860,44 +866,6 @@ fun DetailScreen(
                     )
                 }
         }
-    }
-}
-
-/** 选季/分组胶囊（iOS seasonPicker/episodeList 分组钮原值）：
- * footnote 13、padding h12/v6、Capsule 玻璃，选中叠白 0.35 tint。
- * 共用 GlassChip small 为 minH38，与 iOS 约 30 高对不上，故本页本地实现。 */
-@Composable
-private fun DetailGlassChip(
-    text: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Box(
-        Modifier.heightIn(min = 44.dp)
-            .tvFocusHighlight(RoundedCornerShape(50))
-            .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-            .then(
-                if (selected) {
-                    Modifier.background(Color.Black.copy(alpha = 0.10f), RoundedCornerShape(50))
-                } else {
-                    Modifier
-                }
-            )
-            .semantics {
-                role = Role.Button
-                this.selected = selected
-            }
-            .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text,
-            fontSize = 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 
