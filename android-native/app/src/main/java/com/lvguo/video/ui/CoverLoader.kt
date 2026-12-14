@@ -38,13 +38,13 @@ object CoverLoader {
         (Runtime.getRuntime().maxMemory() / 8)
             .coerceIn(16L shl 20, 64L shl 20).toInt()
     private const val DISK_LIMIT_BYTES = 200L shl 20
-    private const val PREFETCH_CONCURRENCY = 12
+    private const val PREFETCH_CONCURRENCY = 6
     // 单图下载/落盘封顶：封面正常几百 KB，超限多半是
     // 图床返回了原图/错误页，无界 readBytes 会 OOM。
-    private const val MAX_IMAGE_BYTES = 24 shl 20
+    private const val MAX_IMAGE_BYTES = 12 shl 20
     // 全局下载并发封顶（可见加载+预取共用），防快滑时
     // 几十路连接同时打图床与解码线程池。
-    private const val DOWNLOAD_CONCURRENCY = 16
+    private const val DOWNLOAD_CONCURRENCY = 8
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -83,7 +83,11 @@ object CoverLoader {
      */
     suspend fun load(url: String, maxPixelSize: Int = 512): Bitmap? {
         if (url.isBlank()) return null
-        memory.get(url)?.let { return it }
+        // 261: 命中小图不满足目标长边时继续走磁盘重解码
+        // 升级（旧版网格 512 入缓存后 feed 720 恒糊）
+        memory.get(url)?.let {
+            if (maxOf(it.width, it.height) >= maxPixelSize) return it
+        }
         val deferred = inFlight.computeIfAbsent(url) {
             scope.async { loadUncached(url, maxPixelSize) }
         }
@@ -124,6 +128,7 @@ object CoverLoader {
         val pending = urls.filter { it.isNotBlank() }
             .distinct()
             .filter { memory.get(it) == null }
+            .take(24)
         if (pending.isEmpty()) return
         scope.launch {
             val semaphore = Semaphore(PREFETCH_CONCURRENCY)

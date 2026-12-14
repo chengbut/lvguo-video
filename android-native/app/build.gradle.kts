@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 260 // 260 首页取流优先级/只预载下一条/探针异步/液态玻璃优化
+        versionCode = 261 // 261 全检测修复：surface/engine池/更新指纹/登录/日记/封面/弹幕/显示
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"
@@ -61,6 +61,10 @@ android {
                 "/META-INF/{AL2.0,LGPL2.1}",
                 "/META-INF/*.version",
                 "kotlin-tooling-metadata.json",
+                // 261 瘦身：调试/元数据文件不进包
+                "/META-INF/*.kotlin_module",
+                "DebugProbesKt.bin",
+                "/META-INF/com/android/build/gradle/app-metadata.properties",
             )
         }
     }

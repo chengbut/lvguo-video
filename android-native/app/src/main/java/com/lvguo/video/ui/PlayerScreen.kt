@@ -1101,7 +1101,11 @@ fun PlayerScreen(
                 val currentUrl = variant?.url ?: ""
                 val currentQuality = variant?.quality ?: 0
                 // attempt 4-6 先取第一个 quality 不同的可播变体作备用线路
-                val alternative = if (attempts > 3) {
+                // 261: 变体须属本集，旧版切集后恢复链可能
+                // 把上一集变体当本集播
+                val alternative = if (attempts > 3 &&
+                    request.variantsChapterIndex == chapterIndex
+                ) {
                     request.variants.firstOrNull {
                         it.quality != currentQuality && it.url !in excludedUrls &&
                             hostOf(it.url) !in deadHosts &&
@@ -2813,7 +2817,8 @@ fun PlayerScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (request.chapterVariants.isEmpty() &&
-                    request.variants.size > 1
+                    request.variants.size > 1 &&
+                    request.variantsChapterIndex == chapterIndex
                 ) {
                     request.variants.forEachIndexed { i, v ->
                         GlassChip(

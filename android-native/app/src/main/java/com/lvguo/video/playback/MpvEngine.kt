@@ -63,7 +63,9 @@ class MpvEngine private constructor(
     // eventEndFile(reason,error)（1.1.0 才有，而 1.1.0 要求
     // compileSdk 37、CI 装不到）。主动 loadfile replace 时
     // 上一条的 END_FILE 须吞掉，否则误进恢复链。
-    @Volatile private var suppressNextEndFile = false
+    @Volatile private var suppressEndFileCount = 0
+    @Volatile private var parked = false
+    private var surfaceWait: Runnable? = null
     @Volatile private var decoderHintSeen = false
     @Volatile private var lastErrorLog = ""
     @Volatile private var aspectMode = "fit"
@@ -81,8 +83,11 @@ class MpvEngine private constructor(
                     reportVideoSize()
                 }
                 MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
-                    // load/seek 后首帧真正上屏的信号（mpv 语义）
-                    if (!firstFrameSeen && currentLoad != null) {
+                    // load/seek 后首帧真正上屏的信号（mpv 语义）；
+                    // 无 surface 的预载 restart 不算首帧（261 修
+                    // 首页下滑有声无画：预载 vo 初始化失败变纯
+                    // 音频，旧版仍报首帧撤海报只剩黑 surface）
+                    if (!firstFrameSeen && currentLoad != null && surfaceAttached) {
                         firstFrameSeen = true
                         DiaryStore.add(
                             "mpv首帧：主机 ${hostOf(currentLoad?.url)} " +
@@ -99,8 +104,8 @@ class MpvEngine private constructor(
                 }
                 MPVLib.MpvEvent.MPV_EVENT_VIDEO_RECONFIG -> reportVideoSize()
                 MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
-                    if (suppressNextEndFile) {
-                        suppressNextEndFile = false
+                    if (suppressEndFileCount > 0) {
+                        suppressEndFileCount--
                     } else if (!released && currentLoad != null) {
                         // 1.0.0 无 reason：以 eof-reached / 播放
                         // 位置贴近时长判自然结束，其余按失败进
@@ -147,8 +152,11 @@ class MpvEngine private constructor(
             val clean = sanitizeLog(text)
             if (clean.isBlank()) return
             val lower = clean.lowercase(Locale.US)
-            if ("mediacodec" in lower || "hwdec" in lower ||
-                "decoder" in lower || "codec" in lower
+            // 261: 只认明确硬解失败，旧版见 codec 字样即置位
+            // 使纯网络失败也逐档重载 hwdec 堵恢复链 ~60s
+            if (("mediacodec" in lower && ("fail" in lower || "error" in lower)) ||
+                "hwdec" in lower && "fail" in lower ||
+                "decoder init" in lower || "could not open codec" in lower
             ) {
                 decoderHintSeen = true
             }
@@ -200,10 +208,10 @@ class MpvEngine private constructor(
         // FFmpeg lavf 的 http/https 已够用
         setOption("curl-enabled", "no")
         setOption("cache", "yes")
-        setOption("cache-secs", "120")
-        setOption("demuxer-max-bytes", "128MiB")
+        setOption("cache-secs", "60")
+        setOption("demuxer-max-bytes", "64MiB")
         setOption("demuxer-max-back-bytes", "16MiB")
-        setOption("demuxer-readahead-secs", "30")
+        setOption("demuxer-readahead-secs", "15")
         // 起播不等缓存攒够：首帧尽快，卡顿时只等 1 秒
         setOption("cache-pause-initial", "no")
         setOption("cache-pause-wait", "2")
@@ -286,20 +294,23 @@ class MpvEngine private constructor(
             executeLoad(request)
         } else {
             pendingLoad = request
-            main.postDelayed({
+            surfaceWait?.let { main.removeCallbacks(it) }
+            val wait = Runnable {
                 val pending = pendingLoad
-                if (!released && pending != null && !surfaceAttached) {
+                if (!released && !parked && pending === request && !surfaceAttached) {
                     DiaryStore.add("mpv等待surface超时，先行载入（画面后补）")
                     pendingLoad = null
                     executeLoad(pending)
                 }
-            }, SURFACE_WAIT_MS)
+            }
+            surfaceWait = wait
+            main.postDelayed(wait, SURFACE_WAIT_MS)
         }
     }
 
     private fun executeLoad(request: LoadRequest) {
         if (released) return
-        if (currentLoad != null) suppressNextEndFile = true
+        if (currentLoad != null) suppressEndFileCount++
         currentLoad = request
         firstFrameSeen = false
         fileLoaded = false
@@ -334,15 +345,14 @@ class MpvEngine private constructor(
         // 手动代理透传（http-proxy）；直连显式清空防环境
         // 变量残留；auto 不设（mpv 不读 Android 系统代理，
         // 与 ExoPlayer auto 的差异记入已知边界）
-        if (request.proxyUrl != null) {
-            setOption("http-proxy", request.proxyUrl)
-        }
+        // 261: null 也显式清空，池复用不串上一条手动代理
+        setOption("http-proxy", request.proxyUrl ?: "")
         setOption(
             "demuxer-lavf-o",
             "seg_max_retry=3,strict=experimental," +
                 "buffer_size=1048576,reconnect=1," +
                 "reconnect_streamed=1,reconnect_delay_max=5," +
-                "probesize=2097152,analyzeduration=1000000," +
+                "probesize=524288,analyzeduration=500000," +
                 "allowed_extensions=ALL," +
                 "protocol_whitelist=[http,https,tcp,tls,crypto,data,file]," +
                 "decryption_key=${request.keyHex}",
@@ -357,9 +367,9 @@ class MpvEngine private constructor(
             setOption("demuxer-max-bytes", "32MiB")
             setOption("demuxer-readahead-secs", "10")
         } else {
-            setOption("cache-secs", "120")
-            setOption("demuxer-max-bytes", "128MiB")
-            setOption("demuxer-readahead-secs", "30")
+            setOption("cache-secs", "60")
+            setOption("demuxer-max-bytes", "64MiB")
+            setOption("demuxer-readahead-secs", "15")
         }
         DiaryStore.add(
             "mpv预载耗时起点：主机 ${hostOf(request.url)} " +
@@ -385,7 +395,7 @@ class MpvEngine private constructor(
      */
     private fun handleLoadError(error: Int) {
         val request = currentLoad ?: return
-        val decoderSuspect = decoderHintSeen || fileLoaded
+        val decoderSuspect = decoderHintSeen
         if (!firstFrameSeen && decoderSuspect &&
             hwdecIndex < HWDEC_CHAIN.lastIndex
         ) {
@@ -414,10 +424,40 @@ class MpvEngine private constructor(
         if (released) return
         runCatching { mpv.attachSurface(surface) }
         surfaceAttached = true
+        // mpv-android BaseMPVView 口径：attach 后 force-window
+        // 保证 vo 往新 surface 渲染
+        runCatching { mpv.setPropertyString("force-window", "yes") }
         applyAspectMode()
-        pendingLoad?.let { pending ->
+        val pending = pendingLoad
+        val voMissing = propString("current-vo") in setOf("", "?", "null")
+        if (pending != null) {
+            // detach 时 vo=null，池复用引擎 attach 后先恢复
+            // vo 再 load，否则整条纯音频
+            if (voMissing) {
+                runCatching { mpv.setPropertyString("vo", "gpu") }
+                applyAspectMode()
+            }
             pendingLoad = null
             executeLoad(pending)
+        } else if (currentLoad != null && voMissing) {
+            // 261 首页下滑有声无画根因：下一条预载无 surface
+            // 先 loadfile，vo=gpu 初始化失败后 mpv 降为纯
+            // 音频，滑到只 attachSurface 不会自己重开 vo。
+            // 重新启用 vo 并 seek 到当前位置逼首帧上屏
+            // （缓存已在 demuxer，不重新取流）。
+            DiaryStore.add(
+                "mpv attach时vo为空，重新启用vo：主机 ${hostOf(currentLoad?.url)}",
+            )
+            runCatching { mpv.setPropertyString("vo", "gpu") }
+            applyAspectMode()
+            if (fileLoaded) {
+                val posSec = positionMs() / 1000.0
+                runCatching {
+                    mpv.command(
+                        arrayOf("seek", posSec.toString(), "absolute+exact"),
+                    )
+                }
+            }
         }
     }
 
@@ -434,6 +474,9 @@ class MpvEngine private constructor(
     fun detachSurface() {
         if (released) return
         surfaceAttached = false
+        // mpv-android 口径：先 vo=null 等 VO 反初始化完成
+        // 再 detach，否则下次 attach vo 仍绑死旧 surface
+        runCatching { mpv.setPropertyString("vo", "null") }
         runCatching { mpv.detachSurface() }
     }
 
@@ -441,9 +484,9 @@ class MpvEngine private constructor(
         if (released) return
         // 预载页变当前页：缓存上限放宽回正常档（见 executeLoad）
         if (currentLoad?.preload == true) {
-            setOption("cache-secs", "120")
-            setOption("demuxer-max-bytes", "128MiB")
-            setOption("demuxer-readahead-secs", "30")
+            setOption("cache-secs", "60")
+            setOption("demuxer-max-bytes", "64MiB")
+            setOption("demuxer-readahead-secs", "15")
             currentLoad = currentLoad?.copy(preload = false)
             DiaryStore.add(
                 "mpv预载转当前：主机 ${hostOf(currentLoad?.url)} " +
@@ -576,14 +619,20 @@ class MpvEngine private constructor(
      * load；池满（已有停放）才真销毁。
      */
     fun release() {
-        if (released) return
+        if (released || parked) return
+        surfaceWait?.let { main.removeCallbacks(it) }
+        surfaceWait = null
         pendingLoad = null
+        if (currentLoad != null) suppressEndFileCount++
         currentLoad = null
         surfaceAttached = false
+        listener = object : Listener {}
         runCatching { mpv.command(arrayOf("stop")) }
+        runCatching { mpv.setPropertyString("vo", "null") }
         runCatching { mpv.detachSurface() }
         synchronized(poolLock) {
-            if (parkedEngines.size < 2) {
+            if (parkedEngines.size < 1 && this !in parkedEngines) {
+                parked = true
                 parkedEngines.add(this)
                 return
             }
@@ -620,6 +669,7 @@ class MpvEngine private constructor(
         fun create(context: Context, listener: Listener): MpvEngine? {
             synchronized(poolLock) {
                 parkedEngines.removeLastOrNull()?.let { engine ->
+                    engine.parked = false
                     engine.listener = listener
                     engine.hwdecIndex = 0
                     engine.firstFrameSeen = false

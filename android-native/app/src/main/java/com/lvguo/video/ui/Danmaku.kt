@@ -184,7 +184,7 @@ fun DanmakuOverlay(
         // 全集轨道分配缓存（对齐 iOS computeLanes）：只取决于
         // 条目集/轨道数/宽度/字号/速度，算一次复用
         val lanes = remember(items, laneCount, widthPx, prefs.scale, prefs.speed) {
-            computeDanmakuLanes(items, laneCount, widthPx, prefs.scale, travelSec)
+            computeDanmakuLanes(items, laneCount, widthPx, prefs.scale, travelSec, density.density * density.fontScale)
         }
         val textMeasurer = rememberTextMeasurer()
         // 排版缓存：同文（含合并计数）只排一次；样式变化整表失效
@@ -286,11 +286,13 @@ fun DanmakuOverlay(
 private fun computeDanmakuLanes(
     items: List<DanmakuItem>, laneCount: Int,
     widthPx: Float, scale: Float, travelSec: Double,
+    densityScale: Float = 1f,
 ): List<Int> {
     val laneFreeAt = LongArray(laneCount) { Long.MIN_VALUE }
     val lanes = ArrayList<Int>(items.size)
     for (item in items) {
-        val textWidth = item.displayText.length * 16f * scale * 0.98f + 8f
+        // 261: 乘密度/字号缩放，旧版 dp 量级与 px 比低估约 3 倍同轨重叠
+        val textWidth = (item.displayText.length * 16f * scale * 0.98f + 8f) * densityScale
         var lane = -1
         for (candidate in 0 until laneCount) {
             if (item.timeMs >= laneFreeAt[candidate]) {

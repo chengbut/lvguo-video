@@ -531,7 +531,7 @@ fun GlassBottomBar(
             // 260：30->24dp 模糊 + 关噪点 shader，底栏压在
             // 视频上时 GPU 负担明显降，玻璃观感基本不变
             // （借 Kyant0 backdrop/Cloudy 的降采样模糊口径）
-            blurRadius = 24.dp,
+            blurRadius = 20.dp, // 261: 底栏压视频逐帧模糊再降档
             noiseFactor = 0f,
         )
     }

@@ -112,10 +112,10 @@ class AppState(context: Context) {
     private val downloadStore = DownloadStore(appContext)
     private val fileSourceStore = FileSourceStore(appContext)
     val libraryStore = LibraryStore(appContext)
-    private val accountProfiles = HashMap<String, AccountProfile>()
+    private val accountProfiles = java.util.concurrent.ConcurrentHashMap<String, AccountProfile>()
     /** 账号状态查询代次：并发刷新时旧结果不许覆盖新结果
      *  （退出登录后迟到的 status 把界面打回已登录）。 */
-    private val accountStatusGeneration = HashMap<String, Int>()
+    private val accountStatusGeneration = java.util.concurrent.ConcurrentHashMap<String, Int>()
     /** 登录入口唤起中标记：连点不重复发登录票据/开页。 */
     private val accountActionRunning = HashSet<String>()
     /** keepAlive 上次触发时刻（每模块 6 小时至多一次）。 */
@@ -318,7 +318,7 @@ class AppState(context: Context) {
     private var followCheckRunning = false
     private var followPeriodicStarted = false
     /** 历史推送防抖（6.6）：moduleId -> 待推送任务，进度连写只推最后一轮。 */
-    private val historyPushJobs = HashMap<String, kotlinx.coroutines.Job>()
+    private val historyPushJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     /** 当前条目所属模块（切源识别旧源条目残留，对齐 iOS itemsModuleId）。 */
     private var itemsModuleId = ""
     /**
@@ -469,7 +469,10 @@ class AppState(context: Context) {
     /** 当前源为空/被停用/不可用时，自动选第一个可用已启用模块为当前源。 */
     private fun ensureCurrentModule() {
         if (moduleStore.currentModule != null) return
-        val first = moduleStore.modules.firstOrNull { it.enabled && it.isUsable }
+        // 261: 自动选源跳过 adult 内置模块，首启不默认成人源
+        val first = moduleStore.modules.firstOrNull {
+            it.enabled && it.isUsable && it.manifest?.adult != true
+        }
         if (first != null) moduleStore.setCurrent(first.id)
     }
 
@@ -2839,11 +2842,27 @@ class AppState(context: Context) {
         val host = uri.host ?: return url
         if (!host.equals(baseHost, ignoreCase = true)) return url
         val query = uri.rawQuery ?: ""
-        val hasSharecode = query.split("&").any {
-            it.substringBefore("=") == "sharecode" &&
+        val parts = query.split("&").filter { it.isNotEmpty() }
+        val hasSharecode = parts.any {
+            it.substringBefore("=").equals("sharecode", true) &&
                 it.substringAfter("=", "").isNotEmpty()
         }
         if (hasSharecode) return url
+        // 261: 空 sharecode= 时替换而非追加第二个（服务端
+        // 取首个空值仍 403），参数名大小写不敏感
+        if (parts.any { it.substringBefore("=").equals("sharecode", true) }) {
+            val encoded0 = java.net.URLEncoder.encode(token, "UTF-8")
+            val fixed = parts.map {
+                if (it.substringBefore("=").equals("sharecode", true)) {
+                    "sharecode=" + encoded0
+                } else it
+            }.joinToString("&")
+            val qAt = url.indexOf('?')
+            val fragAt = url.indexOf('#')
+            val head = url.substring(0, qAt)
+            val frag = if (fragAt >= 0) url.substring(fragAt) else ""
+            return head + "?" + fixed + frag
+        }
         val separator = if (query.isEmpty()) "?" else "&"
         val encoded = java.net.URLEncoder.encode(token, "UTF-8")
         val fragmentAt = url.indexOf('#')

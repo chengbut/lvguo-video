@@ -119,6 +119,9 @@ fun LoginWebViewScreen(
                     loginWebViewRef = this
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
+                    // 261: 登录页关文件/内容访问硬化
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
                     // 登录地址带一次性票据，每次都是新地址；不走
                     // 缓存，免得上次 403/错误页被缓存顶回来
                     settings.cacheMode = WebSettings.LOAD_NO_CACHE
@@ -276,6 +279,26 @@ fun LoginWebViewScreen(
                                         "或退出后重新点登录"
                                 }
                             }
+                        }
+
+                        override fun onPageStarted(
+                            view: WebView?,
+                            startedUrl: String?,
+                            favicon: android.graphics.Bitmap?,
+                        ) {
+                            // 261: 新一轮加载清旧错误横幅，自动
+                            // 重试成功后不残留「正在自动重试」
+                            if (!httpErrorPending) loadError = ""
+                        }
+
+                        override fun onReceivedSslError(
+                            view: WebView?,
+                            handler: android.webkit.SslErrorHandler?,
+                            error: android.net.http.SslError?,
+                        ) {
+                            handler?.cancel()
+                            DiaryStore.add("登录页 SSL 错误已取消加载")
+                            loadError = "登录页证书校验失败，已停止加载"
                         }
 
                         override fun onPageFinished(

@@ -282,10 +282,14 @@ object UpdateChecker {
         // 任一指纹与资产一致即已是这一包（记录指纹可能
         // 落后于手动安装，自哈希可纠正）；两个都取不到
         // 才走手动兜底。
+        // 261: recorded 是拉起安装器时记的，用户取消安装
+        // 后不能据此判已最新（同版本换包永不再提醒）。
+        // 自哈希可取时只认自哈希；split 包自哈希为空才
+        // 退回 recorded。
         val recorded = recordedFingerprint(context, version)
-        if (recorded == digest) return false
         val own = ownApkDigest(context)
         if (own == digest) return false
+        if (own == null && recorded == digest) return false
         if (recorded == null && own == null) return manual
         return true
     }
@@ -588,9 +592,17 @@ object UpdateChecker {
                 throw HttpStatusException(code)
             }
             // 含发布说明 + assets 列表，64K 可能截断 JSON
-            val body = conn.inputStream.use {
-                it.readBytes().take(512 * 1024)
-                    .toByteArray().toString(Charsets.UTF_8)
+            // 261: 流式限读，旧版全量 readBytes 再截断，
+            // 故障镜像大响应可 OOM
+            val body = conn.inputStream.use { input ->
+                val buf = ByteArray(512 * 1024)
+                var total = 0
+                while (total < buf.size) {
+                    val n = input.read(buf, total, buf.size - total)
+                    if (n < 0) break
+                    total += n
+                }
+                String(buf, 0, total, Charsets.UTF_8)
             }
             // 镜像限流时可能 200 回错误 JSON，验 tag 再认
             val tag = runCatching {

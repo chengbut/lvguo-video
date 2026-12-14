@@ -985,7 +985,7 @@ fun HomeScreen(
                     if (isTv || LocalIsPad.current) {
                         GridCells.Fixed(columns)
                     } else {
-                        GridCells.Adaptive(104.dp)
+                        GridCells.Adaptive(96.dp)
                     },
                     Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
@@ -1183,7 +1183,7 @@ fun HomeScreen(
                             // 下一页提前组合：影子预备播放器先
                             // prepare，滑到即播（有界预备池，
                             // 只预备下一条）
-                            beyondViewportPageCount = 2,
+                            beyondViewportPageCount = 1, // 261: 两侧各2页预组合过宽
                             pageSpacing = 0.dp,
                         ) { page ->
                             val drama = items[page]
@@ -1216,7 +1216,7 @@ fun HomeScreen(
                 if (isTv || LocalIsPad.current) {
                     GridCells.Fixed(columns)
                 } else {
-                    GridCells.Adaptive(104.dp)
+                    GridCells.Adaptive(96.dp)
                 },
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
@@ -1628,11 +1628,9 @@ private fun FeedPage(
             if (!isCurrent) return@LaunchedEffect
             while (true) {
                 positionMs.longValue = mpvEngine.positionMs()
-                if (!firstFrameSeen && mpvEngine.isPlaying &&
-                    positionMs.longValue > 0
-                ) {
-                    firstFrameSeen = true
-                }
+                // 261: 不再以「在播+位置>0」冒充首帧——有声
+                // 无画时位置照走，旧版撤海报露黑 surface 且
+                // 看门狗永不触发。首帧只认 mpv 上屏信号。
                 delay(1000)
             }
         }

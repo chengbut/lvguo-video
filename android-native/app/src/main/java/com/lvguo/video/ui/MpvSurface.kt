@@ -1,19 +1,23 @@
 package com.lvguo.video.ui
 
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import com.lvguo.video.playback.MpvEngine
 
-/**
- * libmpv 画面层：裸 SurfaceView，holder 生命周期直连
- * engine attach/detach。SurfaceView 在窗口之下（同
- * PlayerView 的 surface），Compose 海报/控件覆盖层画在
- * 其上，首帧前撤海报的时序与 ExoPlayer 路径一致。
- * aspectMode: fit / fill / stretch（见 MpvEngine）。
- */
+/** 261: holder 回调读当前 engine（旧闭包绑死旧 engine，
+ * feed 换源后新引擎无 surface 黑屏）；changed 只发尺寸；
+ * detach 带 surface 身份校验防 PiP 晚到摘新 surface。 */
+private class MpvSurfaceState {
+    var engine: MpvEngine? = null
+    var surface: Surface? = null
+    var aspectMode: String = ""
+}
+
 @Composable
 fun MpvSurface(
     engine: MpvEngine,
@@ -21,36 +25,52 @@ fun MpvSurface(
     modifier: Modifier = Modifier,
     onView: (SurfaceView) -> Unit = {},
 ) {
+    val state = remember { MpvSurfaceState() }
     AndroidView(
         factory = { ctx ->
             SurfaceView(ctx).apply {
                 onView(this)
                 holder.addCallback(object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
-                        engine.attachSurface(holder.surface)
+                        state.surface = holder.surface
+                        state.engine?.attachSurface(holder.surface)
                         val f = holder.surfaceFrame
-                        engine.setSurfaceSize(f.width(), f.height())
+                        state.engine?.setSurfaceSize(f.width(), f.height())
                     }
-
-                    override fun surfaceChanged(
-                        holder: SurfaceHolder,
-                        format: Int,
-                        width: Int,
-                        height: Int,
-                    ) {
-                        // 尺寸变化（横竖屏/PiP）必须告知 mpv，
-                        // 否则 vo 按旧尺寸渲染比例全错
-                        engine.attachSurface(holder.surface)
-                        engine.setSurfaceSize(width, height)
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        if (state.surface !== holder.surface) {
+                            state.surface = holder.surface
+                            state.engine?.attachSurface(holder.surface)
+                        }
+                        state.engine?.setSurfaceSize(width, height)
                     }
-
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
-                        engine.detachSurface()
+                        if (state.surface === holder.surface) {
+                            state.engine?.detachSurface()
+                            state.surface = null
+                        }
                     }
                 })
             }
         },
-        update = { engine.setAspectMode(aspectMode) },
+        update = { view ->
+            if (state.engine !== engine) {
+                val old = state.engine
+                state.engine = engine
+                old?.detachSurface()
+                val surface = state.surface ?: view.holder.surface?.takeIf { it.isValid }
+                if (surface != null) {
+                    state.surface = surface
+                    engine.attachSurface(surface)
+                    val f = view.holder.surfaceFrame
+                    engine.setSurfaceSize(f.width(), f.height())
+                }
+            }
+            if (state.aspectMode != aspectMode) {
+                state.aspectMode = aspectMode
+                engine.setAspectMode(aspectMode)
+            }
+        },
         modifier = modifier,
     )
 }

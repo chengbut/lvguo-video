@@ -344,6 +344,9 @@ class DiaryUploader(
         scope.launch {
             val blockers = sendBlockers()
             if (blockers.isNotEmpty()) {
+                // 261: 被拦也置待发，令牌补好后能补发，
+                // 不再静默丢失败页日记
+                setPending()
                 logSkip(blockers)
                 return@launch
             }

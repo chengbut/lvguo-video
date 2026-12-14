@@ -53,6 +53,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -435,7 +436,7 @@ fun LvguoApp(
         },
         background = when {
             dark && settings.pureBlack -> Color.Black
-            dark -> Color.Black
+            dark -> Color(0xFF0B0B0F) // 261: 纯黑开关旧版两分支同色无效
             else -> Color(0xFFF2F2F7)
         },
         surface = if (dark) Color(0xFF1C1C1E) else Color.White,
@@ -639,6 +640,11 @@ fun LvguoApp(
                                     WindowInsets.navigationBars
                                         .union(WindowInsets.ime)
                                         .only(WindowInsetsSides.Bottom)
+                                )
+                                // 261: 横屏三键导航在侧边，补水平 inset
+                                .windowInsetsPadding(
+                                    WindowInsets.navigationBars
+                                        .only(WindowInsetsSides.Horizontal)
                                 )
                                 .windowInsetsPadding(
                                     WindowInsets.displayCutout
@@ -975,6 +981,8 @@ fun LvguoApp(
                         } else {
                             emptyList()
                         }
+                        // 261: key(detail.id) 防详情状态跨剧残留
+                        key(detail.id) {
                         DetailScreen(
                             drama = if (appState.detailDrama?.id == detail.id) {
                                 appState.detailDrama ?: detail
@@ -1032,6 +1040,7 @@ fun LvguoApp(
                             },
                             onShare = { onShare(detail) },
                         )
+                        }
                     }
                     else -> when (tab) {
                         Tab.HOME -> HomeScreen(
