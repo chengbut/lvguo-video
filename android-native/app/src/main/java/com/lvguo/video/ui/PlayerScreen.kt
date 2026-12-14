@@ -82,10 +82,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -2382,7 +2386,7 @@ fun PlayerScreen(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.align(Alignment.Center)
                         .background(
-                            Color.Black.copy(alpha = 0.5f),
+                            Color.Black.copy(alpha = 0.65f),
                             RoundedCornerShape(50),
                         )
                         .padding(horizontal = 18.dp, vertical = 9.dp),
@@ -2396,7 +2400,7 @@ fun PlayerScreen(
                     modifier = Modifier.align(Alignment.TopCenter)
                         .padding(top = topPad + 52.dp)
                         .background(
-                            Color.Black.copy(alpha = 0.5f),
+                            Color.Black.copy(alpha = 0.65f),
                             RoundedCornerShape(50),
                         )
                         .padding(horizontal = 16.dp, vertical = 8.dp),
@@ -2405,13 +2409,14 @@ fun PlayerScreen(
             // 清晰度常显（单档也显示），位于顶栏下方
             if (!locked && variant != null && variant.label.isNotBlank()) {
                 Text(
-                    variant.label, color = Color.White, fontSize = 11.sp,
+                    "画质 · ${variant.label}", color = Color.White, fontSize = 11.sp,
                     modifier = Modifier.align(Alignment.TopStart)
                         .padding(start = 12.dp + sideStart, top = topPad + 52.dp)
                         .background(
-                            Color.Black.copy(alpha = 0.5f),
+                            Color.Black.copy(alpha = 0.65f),
                             RoundedCornerShape(50),
                         )
+                        .clickable { pokeChrome(); showSettings = true }
                         .padding(horizontal = 9.dp, vertical = 3.dp),
                 )
             }
@@ -2421,11 +2426,14 @@ fun PlayerScreen(
                         .padding(start = sideStart + 10.dp)
                         .size(if (configuration.screenWidthDp < 360) 48.dp else 54.dp)
                         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                        .background(Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
+                        .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
                         .clickable { locked = false; pokeChrome() },
                     contentAlignment = Alignment.Center,
                 ) {
-                    LvIconView(LvIcon.UNLOCK, size = 16.dp, tint = Color.White)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        LvIconView(LvIcon.UNLOCK, size = 18.dp, tint = Color.White)
+                        Text("解锁", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
+                    }
                 }
             }
             if (failureText.isNotBlank()) {
@@ -2649,7 +2657,7 @@ fun PlayerScreen(
                             }
                         )
                             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                            .background(Color.Black.copy(alpha = 0.18f), RoundedCornerShape(50))
+                            .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
                             .padding(start = 2.dp, end = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -2686,7 +2694,7 @@ fun PlayerScreen(
                             }
                         )
                             .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                            .background(Color.Black.copy(alpha = 0.18f), RoundedCornerShape(50))
+                            .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
                             .padding(end = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -2711,14 +2719,14 @@ fun PlayerScreen(
                                     }
                                 },
                                 contentAlignment = Alignment.Center,
-                            ) { PlayerGlyph(PlayerGlyphKind.PIP, 16.dp, Color.White) }
+                            ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
                         }
                         Box(
                             Modifier.size(44.dp).clickable {
                                 pokeChrome(); showSettings = true
                             },
                             contentAlignment = Alignment.Center,
-                        ) { PlayerGlyph(PlayerGlyphKind.GEAR, 16.dp, Color.White) }
+                        ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
                     }
                 }
                 // 锁定钮：左中，安全区 +10
@@ -2727,11 +2735,14 @@ fun PlayerScreen(
                         .padding(start = sideStart + 8.dp)
                         .size(if (configuration.screenWidthDp < 360) 48.dp else 54.dp)
                         .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                        .background(Color.White.copy(alpha = 0.14f), RoundedCornerShape(50))
+                        .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(50))
                         .clickable { locked = true },
                     contentAlignment = Alignment.Center,
                 ) {
-                    LvIconView(LvIcon.UNLOCK, size = 20.dp, tint = Color.White)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        LvIconView(LvIcon.LOCK, size = 18.dp, tint = Color.White)
+                        Text("锁定", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
+                    }
                 }
                 // 底栏胶囊：边距 12，内边距 h12/v6，圆角 24，底距 safe+2
                 Column(
@@ -2741,7 +2752,7 @@ fun PlayerScreen(
                             bottom = safeBottom + 2.dp,
                         )
                         .glassSurface(RoundedCornerShape(28.dp), elevation = 2.dp, specular = true)
-                        .background(Color.Black.copy(alpha = 0.28f), RoundedCornerShape(28.dp))
+                        .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(28.dp))
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                 ) {
                     val toolbarHeight = 48.dp
@@ -2783,15 +2794,19 @@ fun PlayerScreen(
                                     pokeChrome()
                                     val speeds = listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
                                     val next = speeds[(speeds.indexOf(speed) + 1) % speeds.size]
-                                    speed = next; onSpeedChange(next)
+                                    speed = next; onSpeedChange(next); gestureText = "倍速 ${next}x"
                                 }
                                 .padding(horizontal = 4.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                speedLabel, color = Color.White, fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold, maxLines = 1,
-                            )
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    speedLabel, color = Color.White, fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold, maxLines = 1,
+                                    lineHeight = 16.sp,
+                                )
+                                Text("倍速", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
+                            }
                         }
                     }
                     @Composable
@@ -2808,7 +2823,7 @@ fun PlayerScreen(
                                         }
                                 },
                             contentAlignment = Alignment.Center,
-                        ) { PlayerGlyph(PlayerGlyphKind.FULLSCREEN, 18.dp, Color.White) }
+                        ) { PlayerLabeledGlyph(PlayerGlyphKind.FULLSCREEN, if (isLandscape) "竖屏" else "横屏") }
                     }
                     @Composable
                     fun SliderRow() {
@@ -2901,11 +2916,15 @@ fun PlayerScreen(
                                     .padding(horizontal = 4.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Text(
-                                    variant?.label?.ifBlank { "画质" } ?: "画质",
-                                    color = Color.White, fontSize = 15.sp,
-                                    fontWeight = FontWeight.Medium, maxLines = 1,
-                                )
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        variant?.label?.ifBlank { "自动" } ?: "自动",
+                                        color = Color.White, fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium, maxLines = 1,
+                                        lineHeight = 15.sp,
+                                    )
+                                    Text("画质", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
+                                }
                             }
                             Spacer(Modifier.size(4.dp))
                             SpeedButton()
@@ -2918,7 +2937,7 @@ fun PlayerScreen(
                                         gestureText = "画面比例 ${ASPECT_OPTIONS[aspectIndex].label}"
                                     },
                                 contentAlignment = Alignment.Center,
-                            ) { PlayerGlyph(PlayerGlyphKind.ASPECT, 18.dp, Color.White) }
+                            ) { PlayerLabeledGlyph(PlayerGlyphKind.ASPECT, "比例") }
                             Spacer(Modifier.size(4.dp))
                             FullscreenButton()
                             Spacer(Modifier.size(4.dp))
@@ -2926,7 +2945,7 @@ fun PlayerScreen(
                                 Modifier.size(width = 44.dp, height = 48.dp)
                                     .clickable { pokeChrome(); showSettings = true },
                                 contentAlignment = Alignment.Center,
-                            ) { PlayerGlyph(PlayerGlyphKind.MOON, 18.dp, Color.White) }
+                            ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
                             Spacer(Modifier.size(4.dp))
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                 Box(
@@ -2939,7 +2958,7 @@ fun PlayerScreen(
                                             }
                                         },
                                     contentAlignment = Alignment.Center,
-                                ) { PlayerGlyph(PlayerGlyphKind.PIP, 18.dp, Color.White) }
+                                ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
                             }
                         }
                     } else {
@@ -2949,6 +2968,23 @@ fun PlayerScreen(
                         ) {
                             PlayTimeControls()
                             Spacer(Modifier.weight(1f))
+                            Box(
+                                Modifier.heightIn(min = 44.dp).widthIn(min = 44.dp)
+                                    .clickable { pokeChrome(); showSettings = true }
+                                    .padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        variant?.label?.ifBlank { "自动" } ?: "自动",
+                                        color = Color.White, fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium, maxLines = 1,
+                                        lineHeight = 15.sp,
+                                    )
+                                    Text("画质", color = Color.White, fontSize = 9.sp, lineHeight = 10.sp)
+                                }
+                            }
+                            Spacer(Modifier.size(4.dp))
                             SpeedButton()
                             Spacer(Modifier.size(4.dp))
                             FullscreenButton()
@@ -2964,7 +3000,7 @@ fun PlayerScreen(
                                 contentAlignment = Alignment.CenterStart,
                             ) {
                                 Text(
-                                    "☰  第 ${chapter?.episodeLabel?.ifBlank { "${chapterIndex + 1}" } ?: (chapterIndex + 1)} 集",
+                                    "选集 · 第 ${chapter?.episodeLabel?.ifBlank { "${chapterIndex + 1}" } ?: (chapterIndex + 1)} 集",
                                     color = Color.White, fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium, maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -2974,7 +3010,7 @@ fun PlayerScreen(
                                 Modifier.size(44.dp)
                                     .clickable { pokeChrome(); showSettings = true },
                                 contentAlignment = Alignment.Center,
-                            ) { PlayerGlyph(PlayerGlyphKind.MOON, 18.dp, Color.White) }
+                            ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
                         }
                     }
                 }
@@ -2989,31 +3025,42 @@ fun PlayerScreen(
                 }
             )
         }
-        // ===== 齿轮设置面板：复用原滚动列全部功能区 =====
+        // ===== 齿轮设置面板：276 紧凑高可读玻璃，锚在底部
+        // 控件上方不占满屏、不压进度/播放钮；tint .70 保证
+        // 亮画面上文字可读（旧版近透明玻璃+82%高占满屏）
         if (showSettings) {
             Box(
                 Modifier.fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.4f))
+                    .background(Color.Black.copy(alpha = 0.18f))
                     .clickable { showSettings = false }
             )
             Column(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                    .fillMaxHeight(0.82f)
+                    .padding(
+                        start = 12.dp + sideStart, end = 12.dp + sideEnd,
+                        bottom = safeBottom + if (isLandscape) 124.dp else 166.dp,
+                    )
+                    .fillMaxHeight(0.58f)
                     .glassSurface(
-                        RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                        RoundedCornerShape(24.dp),
                         elevation = 2.dp, specular = true,
                     )
+                    .background(
+                        MaterialTheme.colorScheme.surface.copy(alpha = 0.70f),
+                        RoundedCornerShape(24.dp),
+                    )
                     .verticalScroll(rememberScrollState())
-                    .padding(bottom = safeBottom + 16.dp),
+                    .padding(bottom = 10.dp),
             ) {
                 Row(
                     Modifier.fillMaxWidth()
-                        .padding(start = 16.dp, end = 8.dp, top = 8.dp),
+                        .padding(start = 14.dp, end = 4.dp, top = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "播放设置", fontSize = 16.sp,
+                        "播放设置", fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.weight(1f),
                     )
                     Box(
@@ -3026,98 +3073,129 @@ fun PlayerScreen(
                         )
                     }
                 }
-                FlowRow(
-                    Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                // 276 单行横滑紧凑胶囊，中性色（删黄色 primary）
+                Row(
+                    Modifier.fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    OutlinedButton(onClick = { onToggleFavorite() }) {
-                        Text(if (isFavorite) "已收藏" else "收藏")
+                    GlassChip(
+                        if (isFavorite) "★ 已收藏" else "☆ 收藏",
+                        selected = isFavorite, small = true,
+                    ) { onToggleFavorite() }
+                    GlassChip("↓ 下载本集", small = true) {
+                        onDownloadChapter(chapterIndex)
                     }
-                    OutlinedButton(onClick = { onDownloadChapter(chapterIndex) }) {
-                        Text("下载本集")
-                    }
-                    OutlinedButton(onClick = {
-                        muted = !muted
-                        applyMuted(muted)
-                    }) { Text(if (muted) "恢复声音" else "静音") }
-                    OutlinedButton(onClick = {
-                        doSeekBy(-10_000)
-                    }) { Text("-10秒") }
-                    OutlinedButton(onClick = {
-                        doSeekBy(10_000)
-                    }) { Text("+10秒") }
-                    OutlinedButton(onClick = {
+                    GlassChip(
+                        if (muted) "♪ 恢复声音" else "✕ 静音",
+                        selected = muted, small = true,
+                    ) { muted = !muted; applyMuted(muted) }
+                    GlassChip("↩ -10秒", small = true) { doSeekBy(-10_000) }
+                    GlassChip("↪ +10秒", small = true) { doSeekBy(10_000) }
+                    GlassChip("☰ 选集", small = true) {
                         showSettings = false; showEpisodes = true
-                    }) { Text("选集") }
+                    }
                 }
-        // 倍速
-        Text(
-            "倍速", fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(start = 16.dp, top = 12.dp),
-        )
-        FlowRow(
-            Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        // 276 倍速/画质/比例：左标签 + 单行横滑，不再多行占屏
+        Row(
+            Modifier.fillMaxWidth().padding(start = 14.dp, top = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f).forEach { s ->
-                GlassChip("${s}x", selected = speed == s) { speed = s; onSpeedChange(s) }
+            Text(
+                "倍速", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.size(width = 44.dp, height = 20.dp),
+            )
+            Row(
+                Modifier.horizontalScroll(rememberScrollState())
+                    .padding(end = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f).forEach { sp ->
+                    GlassChip("${sp}x", selected = speed == sp, small = true) {
+                        speed = sp; onSpeedChange(sp)
+                    }
+                }
             }
         }
-        // 画质（常显；多档可切）
+        // 画质（常显；同档多线路只留一档，276 去重）
         if (variant != null) {
-            Text(
-                "画质", fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(start = 16.dp, top = 8.dp),
-            )
-            FlowRow(
-                Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+            Row(
+                Modifier.fillMaxWidth().padding(start = 14.dp, top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (request.chapterVariants.isEmpty() &&
-                    request.variants.size > 1 &&
-                    request.variantsChapterIndex == chapterIndex
+                Text(
+                    "画质", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(width = 44.dp, height = 20.dp),
+                )
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState())
+                        .padding(end = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    request.variants.forEachIndexed { i, v ->
-                        GlassChip(
-                            v.label.ifBlank { "线路${i + 1}" },
-                            selected = i == variantIndex,
-                        ) {
-                            pendingStartMs = curPosMs()
-                            overrideVariant = null; overrideChapter = -1
-                            variantIndex = i
-                            loadTick++
+                    if (request.chapterVariants.isEmpty() &&
+                        request.variants.size > 1 &&
+                        request.variantsChapterIndex == chapterIndex
+                    ) {
+                        // 同标签（如多个 720P 线路）只显示第一条，
+                        // 选中态按当前档标签判定
+                        val seen = mutableSetOf<String>()
+                        request.variants.forEachIndexed { i, v ->
+                            val label = v.label.ifBlank { "线路${i + 1}" }
+                            if (seen.add(label.uppercase())) {
+                                GlassChip(
+                                    label, small = true,
+                                    selected = label.equals(
+                                        variant.label, ignoreCase = true,
+                                    ),
+                                ) {
+                                    pendingStartMs = curPosMs()
+                                    overrideVariant = null; overrideChapter = -1
+                                    variantIndex = i
+                                    loadTick++
+                                }
+                            }
                         }
+                    } else {
+                        GlassChip(
+                            variant.label.ifBlank { "默认" },
+                            selected = true, small = true,
+                        ) {}
                     }
-                } else {
-                    GlassChip(variant.label.ifBlank { "默认" }, selected = true) {}
                 }
             }
         }
         // 画面比例 8 档
-        Text(
-            "画面比例", fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(start = 16.dp, top = 8.dp),
-        )
-        FlowRow(
-            Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        Row(
+            Modifier.fillMaxWidth().padding(start = 14.dp, top = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            ASPECT_OPTIONS.forEachIndexed { i, option ->
-                GlassChip(option.label, selected = i == aspectIndex) {
-                    aspectIndex = i
+            Text(
+                "比例", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.size(width = 44.dp, height = 20.dp),
+            )
+            Row(
+                Modifier.horizontalScroll(rememberScrollState())
+                    .padding(end = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ASPECT_OPTIONS.forEachIndexed { i, option ->
+                    GlassChip(option.label, selected = i == aspectIndex, small = true) {
+                        aspectIndex = i
+                    }
                 }
             }
         }
         // 画面调节（对齐 iOS sheet 顺序：画面比例后）
         Text(
-            "画面调节", fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(start = 16.dp, top = 8.dp),
+            "画面调节", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.padding(start = 14.dp, top = 6.dp),
         )
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 2.dp)) {
             listOf(
                 Triple("亮度", eqBrightness) { v: Int -> eqBrightness = v },
                 Triple("对比度", eqContrast) { v: Int -> eqContrast = v },
@@ -3141,24 +3219,25 @@ fun PlayerScreen(
         }
         // A-B 循环
         Text(
-            "A-B 循环", fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(start = 16.dp, top = 8.dp),
+            "A-B 循环", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.padding(start = 14.dp, top = 6.dp),
         )
-        FlowRow(
-            Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        Row(
+            Modifier.horizontalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             GlassChip(
                 abAMs?.let { "A ${formatTime(it)}" } ?: "设 A 点",
-                selected = abAMs != null,
+                selected = abAMs != null, small = true,
             ) {
                 abAMs = curPosMs()
                 if (abBMs != null && abBMs!! <= abAMs!!) abBMs = null
             }
             GlassChip(
                 abBMs?.let { "B ${formatTime(it)}" } ?: "设 B 点",
-                selected = abBMs != null,
+                selected = abBMs != null, small = true,
             ) {
                 val a = abAMs
                 if (a != null && curPosMs() > a) {
@@ -3166,17 +3245,17 @@ fun PlayerScreen(
                 }
             }
             if (abAMs != null || abBMs != null) {
-                GlassChip("清除", selected = false) {
+                GlassChip("清除", selected = false, small = true) {
                     abAMs = null; abBMs = null
                 }
             }
         }
         // 截图（PixelCopy 纯视频帧，PNG 存应用文件 screenshots/，对齐 iOS）
         FlowRow(
-            Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Modifier.padding(horizontal = 14.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            OutlinedButton(onClick = {
+            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = {
                 val surfaceView = mpvSurfaceView
                     ?: playerViewRef?.videoSurfaceView
                         as? android.view.SurfaceView
@@ -3246,44 +3325,44 @@ fun PlayerScreen(
             Text(
                 "保存当前帧到应用文件", fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 12.dp),
+                modifier = Modifier.padding(top = 10.dp),
             )
         }
         // 更多：横屏/小窗/锁定/定时/字幕音轨/EQ
-        FlowRow(
-            Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        Row(
+            Modifier.horizontalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            OutlinedButton(onClick = {
+            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = {
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }) { Text("横屏") }
-            OutlinedButton(onClick = {
+            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = {
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }) { Text("竖屏") }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                OutlinedButton(onClick = {
+                OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = {
                     buildPipParams()?.let { params ->
                         context.findActivity()?.enterPictureInPictureMode(params)
                     }
                 }) { Text("小窗") }
             }
-            OutlinedButton(onClick = { locked = true; showSettings = false }) { Text("锁定") }
-            OutlinedButton(onClick = { showTracks = !showTracks }) {
+            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = { locked = true; showSettings = false }) { Text("锁定") }
+            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = { showTracks = !showTracks }) {
                 Text("字幕/音轨")
             }
-            OutlinedButton(onClick = { showEq = !showEq }) { Text("均衡器") }
+            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = { showEq = !showEq }) { Text("均衡器") }
             OutlinedButton(
-                onClick = { showCast = !showCast },
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = { showCast = !showCast },
                 enabled = variant != null,
             ) { Text("投屏") }
-            OutlinedButton(onClick = {
+            OutlinedButton(colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), onClick = {
                 audioModeOverride = !audioOnly
             }) { Text(if (audioOnly) "视频模式" else "音频模式") }
             OutlinedButton(
-                // libmpv 引擎随页释放、不进迷你窗（系统小窗 PiP 可用）
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface), border = BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), // libmpv 引擎随页释放、不进迷你窗（系统小窗 PiP 可用）
                 enabled = mpvEngine == null,
                 onClick = {
                 // 应用内迷你窗（4.29）：不释放播放器，登记状态后退页，
@@ -3318,27 +3397,27 @@ fun PlayerScreen(
         }
         Text(
             "定时停止", fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(start = 16.dp, top = 4.dp),
+            modifier = Modifier.padding(start = 14.dp, top = 6.dp),
         )
-        FlowRow(
-            Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        Row(
+            Modifier.horizontalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            GlassChip("播完本集", selected = sleepEndEpisode) {
+            GlassChip("播完本集", selected = sleepEndEpisode, small = true) {
                 sleepEndEpisode = !sleepEndEpisode
                 if (sleepEndEpisode) sleepMinutes = 0
             }
             listOf(0, 15, 30, 60, 90).forEach { minutes ->
                 GlassChip(
                     if (minutes == 0) "关闭" else "$minutes 分钟",
-                    selected = !sleepEndEpisode && sleepMinutes == minutes,
+                    selected = !sleepEndEpisode && sleepMinutes == minutes, small = true,
                 ) { sleepMinutes = minutes; sleepEndEpisode = false }
             }
         }
         // 字幕 / 音轨切换（ExoPlayer track selector）
         if (showTracks) {
-            GlassCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            GlassCard(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
                 Column(Modifier.padding(14.dp)) {
                     Text("音轨", fontWeight = FontWeight.Bold)
                     val audioGroups = player.currentTracks.groups
@@ -3481,7 +3560,7 @@ fun PlayerScreen(
         }
         // EQ（android.media.audiofx.Equalizer 绑 audioSession）
         if (showEq) {
-            GlassCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            GlassCard(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
                 Column(Modifier.padding(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
@@ -3549,71 +3628,42 @@ fun PlayerScreen(
             }
             Spacer(Modifier.height(8.dp))
         }
-        // 选集
-        if (request.chapters.isNotEmpty()) {
-            Text(
-                "选集（${request.chapters.size}集）",
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(start = 16.dp, top = 8.dp),
-            )
-            FlowRow(
-                Modifier.padding(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                request.chapters.forEachIndexed { i, ch ->
-                    Box(
-                        Modifier.tvFocusHighlight(RoundedCornerShape(8.dp))
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(
-                                if (i == chapterIndex) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant
-                                }
-                            )
-                            .clickable { switchChapter(i) }
-                            .padding(horizontal = 12.dp, vertical = 9.dp)
-                    ) {
-                        Text(
-                            ch.episodeLabel.ifBlank { "${i + 1}" },
-                            fontSize = 13.sp,
-                            color = if (i == chapterIndex) {
-                                MaterialTheme.colorScheme.onPrimary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                    }
-                }
-            }
-        }
+        // 276 设置内不再重复铺全部选集格（选集钮开专用面板），省屏
         if (request.drama.desc.isNotBlank()) {
             Text(
-                request.drama.desc, fontSize = 13.sp,
+                request.drama.desc, fontSize = 12.sp, maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 16.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
             )
         }
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(8.dp))
             }
         }
         // ===== 选集面板（集名 caption 打开，复用选集 chips）=====
         if (showEpisodes) {
             Box(
                 Modifier.fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.4f))
+                    .background(Color.Black.copy(alpha = 0.18f))
                     .clickable { showEpisodes = false }
             )
             Column(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                    .fillMaxHeight(0.6f)
+                    .padding(
+                        start = 12.dp + sideStart, end = 12.dp + sideEnd,
+                        bottom = safeBottom + if (isLandscape) 124.dp else 166.dp,
+                    )
+                    .fillMaxHeight(0.58f)
                     .glassSurface(
-                        RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                        RoundedCornerShape(24.dp),
                         elevation = 2.dp, specular = true,
                     )
+                    .background(
+                        MaterialTheme.colorScheme.surface.copy(alpha = 0.70f),
+                        RoundedCornerShape(24.dp),
+                    )
                     .verticalScroll(rememberScrollState())
-                    .padding(bottom = safeBottom + 16.dp),
+                    .padding(bottom = 10.dp),
             ) {
                 Row(
                     Modifier.fillMaxWidth()
@@ -3678,6 +3728,18 @@ fun PlayerScreen(
                 }
             }
         }
+    }
+}
+
+/** 276 图标+小字标签，一眼懂（小窗/设置/比例/横竖屏）。 */
+@Composable
+private fun PlayerLabeledGlyph(kind: PlayerGlyphKind, label: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        PlayerGlyph(kind, 18.dp, Color.White)
+        Text(
+            label, color = Color.White, fontSize = 9.sp,
+            lineHeight = 10.sp, maxLines = 1,
+        )
     }
 }
 
