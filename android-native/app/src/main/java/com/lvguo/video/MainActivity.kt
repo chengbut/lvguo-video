@@ -69,6 +69,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.zIndex
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -1056,7 +1058,11 @@ fun LvguoApp(
                                 .zIndex(if (tab == Tab.HOME) 1f else 0f)
                                 .graphicsLayer {
                                     alpha = if (tab == Tab.HOME) 1f else 0f
-                                },
+                                }
+                                .then(
+                                    if (tab == Tab.HOME) Modifier
+                                    else Modifier.clearAndSetSemantics { },
+                                ),
                         ) {
                         HomeScreen(
                             sourceName = appState.currentSourceName,
@@ -1156,6 +1162,19 @@ fun LvguoApp(
                                 appState.requestSearchSuggestions(it)
                             },
                         )
+                        // 280 不可见首页上盖指针屏障，防穿透误触
+                        if (tab != Tab.HOME) {
+                            Box(
+                                Modifier.fillMaxSize().pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            awaitPointerEvent().changes
+                                                .forEach { it.consume() }
+                                        }
+                                    }
+                                },
+                            )
+                        }
                         }
                         if (tab != Tab.HOME) {
                         Box(

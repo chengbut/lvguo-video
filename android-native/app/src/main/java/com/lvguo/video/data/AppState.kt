@@ -876,6 +876,10 @@ class AppState(context: Context) {
         feedPoolSaveJob?.cancel()
         feedPoolSaveJob = scope.launch {
             delay(1_000L)
+            // 280 防抖竞态/网格冲池：切源切模式后作废
+            if (moduleId != moduleStore.currentSourceId ||
+                itemsModuleId != moduleId || homeMode != HomeMode.FEED
+            ) return@launch
             // 278 带流条目优先入池（首条随机池更大），其余洗牌补满
             val streamed = homeItems.filter { feedVariants.containsKey(it.id) }
             val others = homeItems.filter { !feedVariants.containsKey(it.id) }
@@ -893,7 +897,10 @@ class AppState(context: Context) {
             val categoryId = selectedCategoryId
             val hasMore = homeHasMore
             withContext(Dispatchers.IO) {
-                val seeds = items.mapNotNull { item ->
+                // 280 合并恢复种子，防用一次就丢
+                val seeds = feedSeeds.filterKeys { id ->
+                    items.any { it.id == id }
+                } + items.mapNotNull { item ->
                     chaptersRaw[item.id]?.firstOrNull()
                         ?.let { item.id to it }
                 }.toMap()
@@ -1740,13 +1747,29 @@ class AppState(context: Context) {
                     val chapters = chaptersRaw[drama.id]
                         ?: seed?.let { listOf(it) }
                         ?: fetchDetailShared(drama, forceFresh = fresh).second
-                    withContext(Dispatchers.IO) {
-                        resolveVariantsBlocking(
-                            drama, chapterIndex, chapters, probe,
-                            totalOverride = if (seed != null &&
-                                chaptersRaw[drama.id] == null
-                            ) drama.totalEpisodes else 0,
-                        )
+                    try {
+                        withContext(Dispatchers.IO) {
+                            resolveVariantsBlocking(
+                                drama, chapterIndex, chapters, probe,
+                                totalOverride = if (seed != null &&
+                                    chaptersRaw[drama.id] == null
+                                ) drama.totalEpisodes else 0,
+                            )
+                        }
+                    } catch (e: Exception) {
+                        // 280 种子失败作废并回退 detail，不死循环
+                        if (seed == null || chaptersRaw[drama.id] != null) {
+                            throw e
+                        }
+                        feedSeeds.remove(drama.id)
+                        val detailChapters = fetchDetailShared(
+                            drama, forceFresh = fresh,
+                        ).second
+                        withContext(Dispatchers.IO) {
+                            resolveVariantsBlocking(
+                                drama, chapterIndex, detailChapters, probe,
+                            )
+                        }
                     }
                 }.also { d ->
                     d.invokeOnCompletion { inFlight.remove(key, d) }

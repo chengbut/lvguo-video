@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 279 // 279 首页滑动/首播/保活 导航方圆拖动
+        versionCode = 280 // 280 保活防穿透 种子回退合并
         versionName = "2.5.2"
     }
     flavorDimensions += "formFactor"
