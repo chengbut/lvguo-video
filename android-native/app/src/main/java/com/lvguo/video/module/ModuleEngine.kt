@@ -116,6 +116,13 @@ class ModuleEngine(
     private val poolLock = ReentrantLock()
     private val poolChanged = poolLock.newCondition()
     private val idleInstances = ArrayDeque<Instance>()
+    // 271 模块池真优先级：日记 resolve 14-19s 是低优先
+    // 调用（seasons/search/catalog）先占满 4 实例、当前页
+    // resolve 无优先级排队。等待者按优先级排队，实例
+    // 释放先给最高优先（同级先到先得）。
+    private class PoolWaiter(val priority: Int, val seq: Long)
+    private val poolWaiters = ArrayList<PoolWaiter>()
+    private var poolSeq = 0L
     private var createdInstances = 0
     @Volatile private var poolClosed = false
 
@@ -140,7 +147,10 @@ class ModuleEngine(
 
     /** detail(sourceId) → {drama, chapters}。 */
     fun detail(sourceId: String): DramaDetail {
-        val result = call("detail", JSONArray().put(sourceId)) as? JSONObject
+        val result = call(
+            "detail", JSONArray().put(sourceId),
+            timeoutMs = 15_000L, priority = PRIORITY_DETAIL,
+        ) as? JSONObject
             ?: throw ModuleException("模块详情格式无效")
         val drama = DramaItem.parse(
             result.optJSONObject("drama") ?: JSONObject(), manifest.id
@@ -172,7 +182,10 @@ class ModuleEngine(
             .put("total", total)
             .put("outPath", "")
             .put("releaseStatus", "")
-        val result = call("resolveMedia", JSONArray().put(task)) as? JSONObject
+        val result = call(
+            "resolveMedia", JSONArray().put(task),
+            timeoutMs = 15_000L, priority = PRIORITY_RESOLVE,
+        ) as? JSONObject
             ?: throw ModuleException("模块播放结果格式无效")
         return MediaPlan.parse(result)
     }
@@ -297,7 +310,12 @@ class ModuleEngine(
      */
     fun fetchSeasons(sourceId: String): List<JSONObject>? {
         if (!supportsSeasons) return null
-        val result = runCatching { call("seasons", JSONArray().put(sourceId)) }
+        val result = runCatching {
+            call(
+                "seasons", JSONArray().put(sourceId),
+                timeoutMs = 12_000L, priority = PRIORITY_LOW,
+            )
+        }
         if (result.isFailure) return null
         // 模块返回 null = 无季（空列表），与调用失败（null 返回）区分，同 iOS
         val raw = result.getOrNull() ?: return emptyList()
@@ -432,8 +450,9 @@ class ModuleEngine(
         function: String,
         arguments: JSONArray,
         timeoutMs: Long = CALL_TIMEOUT_MS,
+        priority: Int = PRIORITY_NORMAL,
     ): Any? {
-        val instance = acquireInstance(timeoutMs)
+        val instance = acquireInstance(timeoutMs, priority)
         val future = instance.executor.submit<Any?> {
             invokeSync(instance, function, arguments, timeoutMs)
         }
@@ -462,19 +481,44 @@ class ModuleEngine(
      */
     private fun acquireInstance(
         timeoutMs: Long = CALL_TIMEOUT_MS,
+        priority: Int = PRIORITY_NORMAL,
     ): Instance {
         val deadline = System.currentTimeMillis() + timeoutMs
         poolLock.withLock {
-            while (true) {
-                if (poolClosed) throw ModuleException("模块已关闭")
+            // 无更高优先等待者时才可直接拿，防低优先插队
+            fun canTakeNow(): Boolean =
+                poolWaiters.none { it.priority < priority }
+            if (canTakeNow()) {
                 idleInstances.removeLastOrNull()?.let { return it }
                 if (createdInstances < INSTANCE_LIMIT) {
                     createdInstances++
                     return Instance()
                 }
-                val remaining = deadline - System.currentTimeMillis()
-                if (remaining <= 0) throw ModuleException("模块响应超时，请重试")
-                poolChanged.await(remaining, TimeUnit.MILLISECONDS)
+            }
+            val waiter = PoolWaiter(priority, poolSeq++)
+            poolWaiters.add(waiter)
+            try {
+                while (true) {
+                    if (poolClosed) throw ModuleException("模块已关闭")
+                    val head = poolWaiters.minWithOrNull(
+                        compareBy<PoolWaiter>({ it.priority }, { it.seq }),
+                    )
+                    if (head === waiter) {
+                        idleInstances.removeLastOrNull()?.let { return it }
+                        if (createdInstances < INSTANCE_LIMIT) {
+                            createdInstances++
+                            return Instance()
+                        }
+                    }
+                    val remaining = deadline - System.currentTimeMillis()
+                    if (remaining <= 0) {
+                        throw ModuleException("模块响应超时，请重试")
+                    }
+                    poolChanged.await(remaining, TimeUnit.MILLISECONDS)
+                }
+            } finally {
+                poolWaiters.remove(waiter)
+                poolChanged.signalAll()
             }
         }
     }
@@ -488,7 +532,7 @@ class ModuleEngine(
             } else {
                 idleInstances.addLast(instance)
             }
-            poolChanged.signal()
+            poolChanged.signalAll()
         }
         if (stop) instance.executor.shutdownNow()
     }
@@ -496,7 +540,7 @@ class ModuleEngine(
     private fun retireInstance(instance: Instance) {
         poolLock.withLock {
             createdInstances--
-            poolChanged.signal()
+            poolChanged.signalAll()
         }
         instance.executor.shutdownNow()
         destroyWebView(instance)
@@ -896,6 +940,10 @@ class ModuleEngine(
 
     companion object {
         private const val CALL_TIMEOUT_MS = 60_000L
+        private const val PRIORITY_RESOLVE = 0
+        private const val PRIORITY_DETAIL = 1
+        private const val PRIORITY_NORMAL = 2
+        private const val PRIORITY_LOW = 3
 
         /** 账号慢动作（取会话/登录页/历史同步）超时，见 accountTimeoutMs。 */
         private const val ACCOUNT_CALL_TIMEOUT_MS = 180_000L

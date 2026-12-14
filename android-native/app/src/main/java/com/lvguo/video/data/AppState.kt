@@ -302,6 +302,12 @@ class AppState(context: Context) {
         ConcurrentHashMap<String, Deferred<List<UiVariant>>>()
     // 266 resolve 总超时（detail+resolveMedia 串行封顶）
     private val RESOLVE_TIMEOUT_MS = 20_000L
+    // 271 流地址缓存 TTL 300->600s：日记 resolve 无缓存
+    // 反复取流 14-19s；地址过期由播放恢复链 force 重取
+    private val VARIANT_TTL_MS = 600_000L
+    // 271 seasons 结果会话缓存：进详情不再每次打模块
+    private val seasonsCache =
+        ConcurrentHashMap<String, List<UiSeasonEntry>>()
     /** detail in-flight 合并表（260）：resolve 顺带 detail 与
      *  prefetchDetail/openDrama 同剧并发只打一次模块 detail，
      *  旧版各打各的、重复占 4 实例池（259 首页慢根因之一）。 */
@@ -1325,12 +1331,16 @@ class AppState(context: Context) {
     }
 
     /** 跨条目合季查找（3.6）：引擎在此私有层，状态机在 DetailSeasons。 */
-    suspend fun lookupSeasons(drama: UiDrama): List<UiSeasonEntry> =
-        withContext(Dispatchers.IO) {
+    suspend fun lookupSeasons(drama: UiDrama): List<UiSeasonEntry> {
+        seasonsCache[drama.id]?.let { return it }
+        val found = withContext(Dispatchers.IO) {
             val engine = engineFor(drama) ?: return@withContext emptyList()
             val active = drama.copy(sourceId = sourceIdOf(drama)).toDramaItem()
             DetailSeasons.lookup(engine, active).map { it.toUi() }
         }
+        seasonsCache[drama.id] = found
+        return found
+    }
 
     /** 后台线程调用：detail 并缓存原始 drama/chapters。 */
     private fun fetchDetail(drama: UiDrama): Pair<DramaItem, List<ChapterItem>> {
@@ -1378,7 +1388,7 @@ class AppState(context: Context) {
     ): List<UiVariant> {
         val key = "${drama.id}#$chapterIndex"
         if (!force) variantCache[key]?.let { (cached, storedAt) ->
-            if (System.currentTimeMillis() - storedAt < 300_000L) {
+            if (System.currentTimeMillis() - storedAt < VARIANT_TTL_MS) {
                 if (tag.isNotEmpty()) {
                     DiaryStore.add(
                         "取流缓存命中：《${drama.title}》$tag " +
@@ -1585,7 +1595,7 @@ class AppState(context: Context) {
     fun beginPlay(drama: UiDrama, chapterIndex: Int) {
         playDramaId = drama.id
         val cached = variantCache["${drama.id}#$chapterIndex"]
-            ?.takeIf { System.currentTimeMillis() - it.second < 300_000L }?.first
+            ?.takeIf { System.currentTimeMillis() - it.second < VARIANT_TTL_MS }?.first
         if (cached != null) {
             playVariants = cached
             playVariantsChapter = chapterIndex
@@ -1604,7 +1614,7 @@ class AppState(context: Context) {
         if (playDramaId != drama.id) playDramaId = drama.id
         // 切集先发布新鲜缓存（300 秒内），不打穿预解析；强制重取走恢复链
         val cached = variantCache["${drama.id}#$chapterIndex"]
-            ?.takeIf { System.currentTimeMillis() - it.second < 300_000L }?.first
+            ?.takeIf { System.currentTimeMillis() - it.second < VARIANT_TTL_MS }?.first
         if (cached != null) {
             playVariants = cached
             playVariantsChapter = chapterIndex
@@ -1653,7 +1663,7 @@ class AppState(context: Context) {
         for (target in listOf(chapterIndex + 1)) {
             if (target !in 0 until total) continue
             val cachedAt = variantCache["${drama.id}#$target"]?.second ?: 0L
-            if (System.currentTimeMillis() - cachedAt < 300_000L) continue
+            if (System.currentTimeMillis() - cachedAt < VARIANT_TTL_MS) continue
             scope.launch {
                 // 267 切集预取不堵同步探针（探针转后台异步），
                 // 下一集取址更快，切集不等探针

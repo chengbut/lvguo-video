@@ -823,9 +823,10 @@ fun PlayerScreen(
                         ?.isInPictureInPictureMode == true
                     when {
                         inPip -> Unit // 小窗中继续播
-                        !backgroundPlay -> doPause()
+                        // 271 ON_PAUSE 不暂停（弹窗/多窗误判），
+                        // 只尝试进小窗；真后台 ON_STOP 才暂停
                         autoPip -> PipController.enterPip?.invoke()
-                        else -> Unit // 后台继续出声
+                        else -> Unit
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {

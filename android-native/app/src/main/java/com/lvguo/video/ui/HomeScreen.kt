@@ -1582,8 +1582,10 @@ private fun FeedPage(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> lifecycleResumed = false
-                Lifecycle.Event.ON_RESUME -> lifecycleResumed = true
+                // 271 前台误判：ON_PAUSE 在弹窗/PiP/多窗也
+                // 触发，不等于退后台；ON_STOP 才算真后台
+                Lifecycle.Event.ON_STOP -> lifecycleResumed = false
+                Lifecycle.Event.ON_START -> lifecycleResumed = true
                 else -> Unit
             }
         }

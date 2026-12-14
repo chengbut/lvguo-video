@@ -143,6 +143,9 @@ fun DetailScreen(
     LaunchedEffect(Unit) {
         if (!seasonLookupDone && onLookupSeasons != null) {
             seasonLookupDone = true
+            // 271 选季查找延后：进详情先让 detail/续播预热
+            // resolve 用池，seasons 低优先且不抢起播
+            kotlinx.coroutines.delay(2_500L)
             val found = try {
                 onLookupSeasons.invoke(initialDrama)
             } catch (e: kotlinx.coroutines.CancellationException) {
