@@ -103,7 +103,7 @@ struct DramaDetailView: View {
         let drama = displayDrama
         if let address = try? await provider.coverAddress(
             drama: drama
-        ), let address, !address.isEmpty,
+        ), !address.isEmpty,
            !Task.isCancelled {
             resolvedCoverURL = address
         }
