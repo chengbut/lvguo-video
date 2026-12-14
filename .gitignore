@@ -17,6 +17,7 @@ ios/DuanjuCore/*.xcframework/
 windows/flutter/generated_plugin_registrant.*
 windows/flutter/generated_plugins.cmake
 
+local.properties
 key.properties
 *.jks
 *.keystore

@@ -311,6 +311,62 @@ class AppState(context: Context) {
         ConcurrentHashMap<String, Pair<List<UiVariant>, Long>>()
     private val inFlight =
         ConcurrentHashMap<String, Deferred<List<UiVariant>>>()
+    // 285 峰时暴增调度（用户口径：首开最大并行竞速、快滑/
+    // 快切集峰时临时增线程，正常后续不增、峰后回收）：
+    // resolve 链准入闸——并发上限 = 模块实例池上限 4，超额
+    // 链在 AppState 队列按优先级排队（当前0 > 下一条/竞速
+    // 候选1 > 正常预取2 > 暴增外圈/重验3），不进实例池
+    // 阻塞队列。池内排队不可取消（阻塞 acquire），快滑时
+    // 过期链堵死池、当前链同优先级 FIFO 干等；闸内排队可
+    // 取消可插队。外圈链（优先级>=2）至多占 3 名额，
+    // 留 1 名额给快滑/快切的新当前直入，不等外圈收尾；
+    // 当前/下一条/竞速候选可用满 4。闸本身不增线程：
+    // 正常窗口 3 链直通，行为不变。与 ModuleEngine 池
+    // 扩 8 的协调（285 验线B）：闸 4 为主协调，闸内链
+    // 与常态池 4 对齐、正常永不触发扩容；池扩 8 只兜底
+    // 闸外旁路（detail 预取/进详情、force 重试重复链）
+    // 占池，且池未暖满 4 不扩，防首开冷建 WebView 拖
+    // 首帧（见 ModuleEngine.acquireInstance）。
+    private class ResolveGateWaiter(
+        var priority: Int,
+        val seq: Long,
+        val deferred: CompletableDeferred<Unit>,
+    ) {
+        var granted = false
+    }
+    private val resolveGateLock = Any()
+    private var resolveGateRunning = 0
+    private var resolveGateSeq = 0L
+    private val resolveGateQueue = ArrayList<ResolveGateWaiter>()
+    private val resolveGateWaiterByKey =
+        HashMap<String, ResolveGateWaiter>()
+    private val RESOLVE_GATE_LIMIT = 4
+    /** inFlight 等待者计数：过期取消只取消独占等待的链，
+     *  播放/下载同 key 在等时不误伤。 */
+    private val inFlightWaiters =
+        ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+    // 285 首开竞速：首条无落盘流时首条+下3候选 4 链并行
+    // （池上限），先到先播换位到首位；首帧/换位/滑走即
+    // 结束竞速并回收外圈候选，后续恢复正常窗口。
+    private var coldRaceActive = false
+    private var coldRaceHeadId = ""
+    // 285 快滑峰值：2s 内翻页>=3 次进暴增（窗口当前+5，
+    // 外圈立即并行不等 900ms），停滑 4s 后回收到正常
+    // 窗口当前+2 并取消外圈链，不常驻抢资源。
+    private val feedChangeTimes = java.util.ArrayDeque<Long>()
+    private var lastFeedIndex = -1
+    private var feedBurstUntil = 0L
+    private var feedBurstGeneration = 0
+    // 285 快切集峰值：2s 内切集>=3 次（或 800ms 内连切
+    // 2 次）进暴增，当前集最高优先 + 后续 4 集并行预取；
+    // 正常切集只预取下一集（既有口径不变）。切过头/回退
+    // 的预取链立即取消回收。
+    private val episodeSwitchTimes = java.util.ArrayDeque<Long>()
+    private var episodeBurstUntil = 0L
+    private var lastPlayChapterKey = ""
+    private val neighborJobs = HashMap<String, Job>()
+    private var playerResolveJob: Job? = null
+    private var playerResolveKey = ""
     // 266 resolve 总超时（detail+resolveMedia 串行封顶）
     private val RESOLVE_TIMEOUT_MS = 20_000L
     // 271 流地址缓存 TTL 300->600s：日记 resolve 无缓存
@@ -419,6 +475,9 @@ class AppState(context: Context) {
     /** 当前条首帧回报（HomeScreen FeedPage）：放门 + 分段日记。 */
     fun notifyFeedFirstFrame(dramaId: String) {
         if (dramaId != feedCurrentId && dramaId != coldHeadId) return
+        // 285 首帧到 = 竞速结束，外圈候选回收（正常窗口内
+        // 的下两条保留预取）
+        endColdRace("首帧")
         releaseColdGate("当前首帧")
         logColdSegment("首帧")
     }
@@ -567,7 +626,10 @@ class AppState(context: Context) {
             publishModules()
             // 278 模块实例并行预热：JS 加载提前与缓存上屏
             // 并行，首条 resolve 不再等实例冷加载
-            repeat(2) {
+            // 285 首开最多线程：feed 冷启动预热满池 4 实例，
+            // 竞速 4 候选不付实例冷加载；网格仍 2 个不抢
+            // 首屏。预热是一次性峰值，实例回池后零常驻开销
+            repeat(if (homeMode == HomeMode.FEED) 4 else 2) {
                 scope.launch(Dispatchers.IO) {
                     runCatching { moduleStore.currentEngine()?.probeLoad() }
                 }
@@ -798,6 +860,9 @@ class AppState(context: Context) {
         coldHeadId = homeItems.firstOrNull()?.id ?: ""
         coldHeadHasStream = false
         prefetchHomeCovers()
+        // 285 目录缓存无流：上屏瞬间起竞速，不等 pager
+        // 组合后 onFeedPageChanged 才取流（打开就播）
+        startColdRaceIfNeeded()
     }
 
     /**
@@ -825,7 +890,26 @@ class AppState(context: Context) {
         val headPool = withStream.filter { !it.watched }
             .ifEmpty { withStream }
         val head = headPool.randomOrNull() ?: mapped.randomOrNull()
-        val rest = mapped.filter { it.id != head?.id }.shuffled()
+        val headHasStream = head != null &&
+            pool.streams[head.id]?.variants?.isNotEmpty() == true
+        // 285 首条无流（带密钥流不落盘，池60带流0）走竞速：
+        // 候选位优先未看+有第1集种子（跳 detail 直 resolve，
+        // 先到概率高），组内仍洗牌保随机；首条带流时纯洗牌
+        // 正常口径不变
+        val rest = if (headHasStream) {
+            mapped.filter { it.id != head?.id }.shuffled()
+        } else {
+            mapped.filter { it.id != head?.id }.shuffled()
+                .sortedBy { item ->
+                    val seeded = pool.seeds.containsKey(item.id)
+                    when {
+                        !item.watched && seeded -> 0
+                        seeded -> 1
+                        !item.watched -> 2
+                        else -> 3
+                    }
+                }
+        }
         homeItems = listOfNotNull(head) + rest
         itemsModuleId = moduleId
         homePage = 1
@@ -862,6 +946,9 @@ class AppState(context: Context) {
         )
         // 独占门内只预取首条封面，不与首播抢带宽
         CoverLoader.prefetch(listOfNotNull(head?.coverUrl))
+        // 285 首条无流：上屏瞬间 4 候选竞速（后台已被
+        // 独占门挡住全让路），先到先播
+        startColdRaceIfNeeded()
     }
 
     /**
@@ -934,6 +1021,12 @@ class AppState(context: Context) {
         if (category.id == selectedCategoryId) return
         // 用户切分类是明确意图：放独占门 + pager 会话重建
         releaseColdGate("切分类")
+        // 285 旧分类取流链立即回收，不占池堵新分类首条
+        coldRaceActive = false
+        feedBurstUntil = 0L
+        feedChangeTimes.clear()
+        lastFeedIndex = -1
+        cancelAllFeedJobs()
         feedSessionKey++
         selectedCategoryId = category.id
         val generation = ++homeGeneration
@@ -1016,6 +1109,17 @@ class AppState(context: Context) {
             homeWarning = warning
             prefetchHomeCovers()
             scheduleFeedPoolSave()
+            // 285 无缓存首开：目录现拉回来瞬间起竞速（冷
+            // 分段未记完才算首开，手动刷新/切分类不暴增）
+            if (!mergeTail && homeMode == HomeMode.FEED &&
+                !coldSegmentDiaryDone && coldStartAt > 0L &&
+                System.currentTimeMillis() - coldStartAt < 20_000L
+            ) {
+                coldCachePublishedAt = System.currentTimeMillis()
+                coldHeadId = homeItems.firstOrNull()?.id ?: ""
+                coldHeadHasStream = false
+                startColdRaceIfNeeded()
+            }
             val snapshotCategories = categories.map {
                 CatalogCategory(it.id, it.name)
             }
@@ -1327,7 +1431,13 @@ class AppState(context: Context) {
 
     fun updateHomeMode(mode: HomeMode) {
         // 切网格后没有当前条要独占，放门让后台照常跑
-        if (mode == HomeMode.GRID) releaseColdGate("切网格")
+        if (mode == HomeMode.GRID) {
+            releaseColdGate("切网格")
+            // 285 网格不预取 feed 流，竞速/暴增链全回收
+            coldRaceActive = false
+            feedBurstUntil = 0L
+            cancelAllFeedJobs()
+        }
         homeMode = mode
         settingsStore.put("homeMode", if (mode == HomeMode.FEED) "feed" else "grid")
         val moduleId = moduleStore.currentSourceId
@@ -1697,6 +1807,116 @@ class AppState(context: Context) {
 
     // MARK: - resolveMedia（变体，含 headers）
 
+    // 285 准入闸：见字段处口径。放行在锁外 complete，
+    // 防 Main.immediate 内联恢复重入改队列。
+    private fun resolveGateLimitFor(priority: Int): Int =
+        if (priority <= 1) RESOLVE_GATE_LIMIT
+        else RESOLVE_GATE_LIMIT - 1
+
+    private fun admitResolveWaitersLocked(
+    ): List<CompletableDeferred<Unit>> {
+        val admitted = ArrayList<CompletableDeferred<Unit>>()
+        while (resolveGateQueue.isNotEmpty()) {
+            val next = resolveGateQueue.minWithOrNull(
+                compareBy<ResolveGateWaiter>({ it.priority }, { it.seq }),
+            ) ?: break
+            // 队首是最高优先；它都进不去（外圈留名额）
+            // 时后面优先级更低同样进不去
+            if (resolveGateRunning >=
+                resolveGateLimitFor(next.priority)
+            ) break
+            resolveGateQueue.remove(next)
+            next.granted = true
+            resolveGateRunning++
+            admitted.add(next.deferred)
+        }
+        return admitted
+    }
+
+    private suspend fun acquireResolveSlot(priority: Int, key: String) {
+        val waiter: ResolveGateWaiter
+        synchronized(resolveGateLock) {
+            if (resolveGateRunning < resolveGateLimitFor(priority) &&
+                resolveGateQueue.none { it.priority < priority }
+            ) {
+                resolveGateRunning++
+                return
+            }
+            waiter = ResolveGateWaiter(
+                priority, resolveGateSeq++, CompletableDeferred(),
+            )
+            resolveGateQueue.add(waiter)
+            resolveGateWaiterByKey[key] = waiter
+        }
+        try {
+            waiter.deferred.await()
+        } catch (e: CancellationException) {
+            // 过期链在闸内被取消：未放行直接出队，永不进
+            // 实例池；已放行但恢复前被取消则把名额转给
+            // 队列里最高优先者，不漏名额不堵死
+            val admitted: List<CompletableDeferred<Unit>>
+            synchronized(resolveGateLock) {
+                if (resolveGateWaiterByKey[key] === waiter) {
+                    resolveGateWaiterByKey.remove(key)
+                }
+                admitted = if (waiter.granted) {
+                    resolveGateRunning--
+                    admitResolveWaitersLocked()
+                } else {
+                    resolveGateQueue.remove(waiter)
+                    emptyList()
+                }
+            }
+            admitted.forEach { it.complete(Unit) }
+            throw e
+        }
+        synchronized(resolveGateLock) {
+            if (resolveGateWaiterByKey[key] === waiter) {
+                resolveGateWaiterByKey.remove(key)
+            }
+        }
+    }
+
+    private fun releaseResolveSlot() {
+        val admitted: List<CompletableDeferred<Unit>>
+        synchronized(resolveGateLock) {
+            resolveGateRunning--
+            admitted = admitResolveWaitersLocked()
+        }
+        admitted.forEach { it.complete(Unit) }
+    }
+
+    /** 同 key 链已在闸内排队时被当前页 join：升到当前
+     *  优先级，不等外圈预取先跑（已进池运行的不可抢占，
+     *  等其收尾，至多一条模块调用的时长）。升优先后立即
+     *  尝试放行：外圈至多占 3 名额时第 4 名额本就是给新
+     *  当前预留的，只改优先级不放行会让预留名额空转、
+     *  当前页干等外圈链收尾（285 验线B）。放行仍在锁外
+     *  complete，防 Main.immediate 内联恢复重入。 */
+    private fun boostResolveSlot(key: String, priority: Int) {
+        val admitted: List<CompletableDeferred<Unit>>
+        synchronized(resolveGateLock) {
+            val waiter = resolveGateWaiterByKey[key] ?: return
+            if (priority >= waiter.priority) return
+            waiter.priority = priority
+            admitted = admitResolveWaitersLocked()
+        }
+        admitted.forEach { it.complete(Unit) }
+    }
+
+    /** 过期链真取消：独占等待才取消 inFlight 本体（旧版
+     *  只取消等待方，scope.async 本体继续占池跑完整链，
+     *  快滑越滑越堵）。已进模块阻塞调用的等其自然收尾，
+     *  但 detail->resolve 第二段不再执行，名额提前回收。 */
+    private fun cancelInFlightIfSoleWaiter(key: String) {
+        if ((inFlightWaiters[key]?.get() ?: 0) > 1) return
+        val deferred = inFlight.remove(key) ?: return
+        if (deferred.isActive) {
+            deferred.cancel()
+            DiaryStore.add("取流过期链取消回收：$key")
+        }
+    }
+
     /**
      * 取某集变体：缓存命中直接回；force 时绕过缓存重取（播放失败重试，
      * 地址可能已过期）。同 key 并发调用共用一个 in-flight 请求。
@@ -1714,6 +1934,9 @@ class AppState(context: Context) {
         // 266 当前页/强制重试：20s 超时后自动再试一次
         // （新开一路，不 join 挂住的旧 inFlight）
         retryOnce: Boolean = false,
+        // 285 准入闸优先级：0 当前/播放/恢复，1 下一条/
+        // 竞速候选，2 正常预取/下载/窥探，3 暴增外圈/重验
+        priority: Int = 2,
     ): List<UiVariant> {
         val key = "${drama.id}#$chapterIndex"
         if (!force) variantCache[key]?.let { (cached, storedAt) ->
@@ -1741,42 +1964,62 @@ class AppState(context: Context) {
             if (fresh) inFlight.remove(key)
             val deferred = inFlight.computeIfAbsent(key) {
                 scope.async {
-                    // 279 种子跳过detail：只第1集可用，总集数
-                    // 用 drama.totalEpisodes 兜底传给模块
-                    val seed = if (chapterIndex == 0) {
-                        feedSeeds[drama.id]
-                    } else null
-                    val chapters = chaptersRaw[drama.id]
-                        ?: seed?.let { listOf(it) }
-                        ?: fetchDetailShared(drama, forceFresh = fresh).second
+                    // 285 先过准入闸再进实例池：超额链在闸内
+                    // 按优先级排队可取消，池永不被过期链堵死
+                    acquireResolveSlot(priority, key)
                     try {
-                        withContext(Dispatchers.IO) {
-                            resolveVariantsBlocking(
-                                drama, chapterIndex, chapters, probe,
-                                totalOverride = if (seed != null &&
-                                    chaptersRaw[drama.id] == null
-                                ) drama.totalEpisodes else 0,
-                            )
-                        }
-                    } catch (e: Exception) {
-                        // 280 种子失败作废并回退 detail，不死循环
-                        if (seed == null || chaptersRaw[drama.id] != null) {
+                        // 279 种子跳过detail：只第1集可用，总集数
+                        // 用 drama.totalEpisodes 兜底传给模块
+                        val seed = if (chapterIndex == 0) {
+                            feedSeeds[drama.id]
+                        } else null
+                        val chapters = chaptersRaw[drama.id]
+                            ?: seed?.let { listOf(it) }
+                            ?: fetchDetailShared(
+                                drama, forceFresh = fresh,
+                            ).second
+                        try {
+                            withContext(Dispatchers.IO) {
+                                resolveVariantsBlocking(
+                                    drama, chapterIndex, chapters, probe,
+                                    totalOverride = if (seed != null &&
+                                        chaptersRaw[drama.id] == null
+                                    ) drama.totalEpisodes else 0,
+                                )
+                            }
+                        } catch (e: CancellationException) {
                             throw e
+                        } catch (e: Exception) {
+                            // 280 种子失败作废并回退 detail，不死循环
+                            if (seed == null ||
+                                chaptersRaw[drama.id] != null
+                            ) {
+                                throw e
+                            }
+                            feedSeeds.remove(drama.id)
+                            val detailChapters = fetchDetailShared(
+                                drama, forceFresh = fresh,
+                            ).second
+                            withContext(Dispatchers.IO) {
+                                resolveVariantsBlocking(
+                                    drama, chapterIndex,
+                                    detailChapters, probe,
+                                )
+                            }
                         }
-                        feedSeeds.remove(drama.id)
-                        val detailChapters = fetchDetailShared(
-                            drama, forceFresh = fresh,
-                        ).second
-                        withContext(Dispatchers.IO) {
-                            resolveVariantsBlocking(
-                                drama, chapterIndex, detailChapters, probe,
-                            )
-                        }
+                    } finally {
+                        releaseResolveSlot()
                     }
                 }.also { d ->
                     d.invokeOnCompletion { inFlight.remove(key, d) }
                 }
             }
+            // join 已排队链时升优先（预取升当前页）
+            boostResolveSlot(key, priority)
+            val waiterCounter = inFlightWaiters.computeIfAbsent(key) {
+                java.util.concurrent.atomic.AtomicInteger(0)
+            }
+            waiterCounter.incrementAndGet()
             try {
                 val variants = withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
                     deferred.await()
@@ -1805,6 +2048,10 @@ class AppState(context: Context) {
                             "${e.message ?: "取流失败"}",
                     )
                     delay(600L)
+                }
+            } finally {
+                if (waiterCounter.decrementAndGet() <= 0) {
+                    inFlightWaiters.remove(key, waiterCounter)
                 }
             }
         }
@@ -1951,11 +2198,13 @@ class AppState(context: Context) {
     /** 进入全屏播放：先用缓存变体（推荐流预取的直接续播），没有再 resolve。 */
     fun beginPlay(drama: UiDrama, chapterIndex: Int) {
         playDramaId = drama.id
+        noteEpisodeSwitch(drama, chapterIndex)
         val cached = variantCache["${drama.id}#$chapterIndex"]
             ?.takeIf { System.currentTimeMillis() - it.second < VARIANT_TTL_MS }?.first
         if (cached != null) {
             playVariants = cached
             playVariantsChapter = chapterIndex
+            burstPrefetchAfterSwitch(drama, chapterIndex)
         } else {
             playVariants = emptyList()
             playVariantsChapter = -1
@@ -1969,29 +2218,155 @@ class AppState(context: Context) {
      */
     fun resolveForPlayer(drama: UiDrama, chapterIndex: Int) {
         if (playDramaId != drama.id) playDramaId = drama.id
+        // 285 切集峰值检测 + 过期预取回收（快切才暴增）
+        noteEpisodeSwitch(drama, chapterIndex)
         // 切集先发布新鲜缓存（300 秒内），不打穿预解析；强制重取走恢复链
         val cached = variantCache["${drama.id}#$chapterIndex"]
             ?.takeIf { System.currentTimeMillis() - it.second < VARIANT_TTL_MS }?.first
         if (cached != null) {
             playVariants = cached
             playVariantsChapter = chapterIndex
+            burstPrefetchAfterSwitch(drama, chapterIndex)
             return
         }
-        val force = false
-        scope.launch {
+        val key = "${drama.id}#$chapterIndex"
+        // 同集已在取流（beginPlay 后 PlayerScreen 再回调）
+        // 不重复 launch 等待者，免快切时计数误判独占
+        if (playerResolveKey == key &&
+            playerResolveJob?.isActive == true
+        ) {
+            burstPrefetchAfterSwitch(drama, chapterIndex)
+            return
+        }
+        // 285 快切回收：上一集取流还没回来就切走，取消其
+        // 等待与独占链，不占池堵当前集；同集重试不取消
+        // 自己（join 同链升优先即可）
+        if (playerResolveKey.isNotEmpty() &&
+            playerResolveKey != key
+        ) {
+            cancelInFlightIfSoleWaiter(playerResolveKey)
+            playerResolveJob?.cancel()
+        }
+        playerResolveKey = key
+        playerResolveJob = scope.launch {
             try {
                 val variants = resolveVariants(
-                    drama, chapterIndex, force, retryOnce = true,
+                    drama, chapterIndex, force = false,
+                    retryOnce = true, priority = 0,
                 )
-                if (playDramaId == drama.id) {
+                // 只发布仍是当前集的结果，快切迟到不串集
+                if (playDramaId == drama.id &&
+                    playerResolveKey == key
+                ) {
                     playVariants = variants
                     playVariantsChapter = chapterIndex
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (playDramaId == drama.id) {
+                if (playDramaId == drama.id &&
+                    playerResolveKey == key
+                ) {
                     message = e.message ?: "取播放地址失败"
+                }
+            }
+        }
+        // 当前集链已入闸，暴增后续集随后并行（峰时才有）
+        burstPrefetchAfterSwitch(drama, chapterIndex)
+    }
+
+    /**
+     * 285 切集峰值：正常切集零增线程（只既有下一集预取）；
+     * 2s 内切>=3 次或 800ms 内连切 2 次判定加载跟不上，
+     * 临时暴增后续 4 集并行预取（当前集闸优先0、后续集
+     * 1/2/3/3，池满时闸内排队），5s 无新快切自动过期，
+     * 下一次正常切集/ready 预取即回正常窗口。切过头与
+     * 换剧的旧预取链立即取消回收。
+     */
+    private fun noteEpisodeSwitch(
+        drama: UiDrama,
+        chapterIndex: Int,
+    ): Boolean {
+        val key = "${drama.id}#$chapterIndex"
+        if (key == lastPlayChapterKey) {
+            return System.currentTimeMillis() < episodeBurstUntil
+        }
+        lastPlayChapterKey = key
+        val now = System.currentTimeMillis()
+        episodeSwitchTimes.addLast(now)
+        while (episodeSwitchTimes.isNotEmpty() &&
+            now - episodeSwitchTimes.peekFirst() > 2_000L
+        ) {
+            episodeSwitchTimes.removeFirst()
+        }
+        val times = episodeSwitchTimes.toList()
+        val rapid = times.size >= 3 ||
+            (times.size >= 2 &&
+                times[times.lastIndex] - times[times.lastIndex - 1] <= 800L)
+        if (rapid && now >= episodeBurstUntil) {
+            DiaryStore.add(
+                "切集峰值暴增：2s内切集${times.size}次，后续4集" +
+                    "并行预取（当前集最高优先，峰后回收）",
+            )
+        }
+        if (rapid) episodeBurstUntil = now + 5_000L
+        val burst = now < episodeBurstUntil
+        val window = (1..(if (burst) 4 else 1))
+            .map { "${drama.id}#${chapterIndex + it}" }.toSet()
+        // 当前集自己的预取链不取消：切到它时 join 升优先
+        val stale = neighborJobs.keys.filter {
+            it !in window && it != key
+        }
+        for (staleKey in stale) {
+            neighborJobs.remove(staleKey)?.cancel()
+            cancelInFlightIfSoleWaiter(staleKey)
+        }
+        return burst
+    }
+
+    /** 暴增预取必须在当前集链已入闸后启动，否则后续集
+     *  先占满闸名额、当前集反而排队（优先级只管排队序，
+     *  管不了已占名额）。 */
+    private fun burstPrefetchAfterSwitch(
+        drama: UiDrama,
+        chapterIndex: Int,
+    ) {
+        if (System.currentTimeMillis() >= episodeBurstUntil) return
+        val total = maxOf(
+            chaptersRaw[drama.id]?.size ?: 0,
+            drama.totalEpisodes,
+        )
+        if (total > 0) prefetchNeighbors(drama, chapterIndex, total)
+    }
+
+    private fun launchNeighborPrefetch(
+        drama: UiDrama,
+        target: Int,
+        priority: Int,
+    ) {
+        val key = "${drama.id}#$target"
+        if (neighborJobs[key]?.isActive == true) {
+            // 285 验线B：暴增时已排队邻集链随距离变近升闸
+            // 优先级（同 feed 口径），不然暴增窗口里它仍按
+            // 旧外圈优先级排队，暴增等于没暴增
+            boostResolveSlot(key, priority)
+            return
+        }
+        val cachedAt = variantCache[key]?.second ?: 0L
+        if (System.currentTimeMillis() - cachedAt < VARIANT_TTL_MS) return
+        neighborJobs[key] = scope.launch {
+            try {
+                // 267 切集预取不堵同步探针（探针转后台异步），
+                // 下一集取址更快，切集不等探针
+                runCatching {
+                    resolveVariants(
+                        drama, target, force = false, probe = false,
+                        tag = "切集预取", priority = priority,
+                    )
+                }
+            } finally {
+                if (neighborJobs[key] === coroutineContext[Job]) {
+                    neighborJobs.remove(key)
                 }
             }
         }
@@ -2002,7 +2377,9 @@ class AppState(context: Context) {
      * 成功后发布到播放页状态。失败抛异常给恢复链消耗 attempt。
      */
     suspend fun resolveForRecovery(drama: UiDrama, chapterIndex: Int): List<UiVariant> {
-        val variants = resolveVariants(drama, chapterIndex, force = true)
+        val variants = resolveVariants(
+            drama, chapterIndex, force = true, priority = 0,
+        )
         if (playDramaId == drama.id) {
             playVariants = variants
             playVariantsChapter = chapterIndex
@@ -2015,22 +2392,24 @@ class AppState(context: Context) {
      * 只写缓存不写播放状态，失败静默，新鲜命中不重复）。
      */
     fun prefetchNeighbors(drama: UiDrama, chapterIndex: Int, total: Int) {
-        // 260 只预解析下一集：上一集回看概率低、纯浪费实例池
-        // 与带宽（同 feed 只预载下一条口径）
-        for (target in listOf(chapterIndex + 1)) {
+        // 260 正常只预解析下一集：上一集回看概率低、纯浪费
+        // 实例池与带宽（同 feed 只预载下一条口径）
+        // 285 快切峰时临时扩到后续 4 集并行，峰后 ready
+        // 回调自然回落到只预取下一集；外圈链切走即取消
+        val burst = System.currentTimeMillis() < episodeBurstUntil
+        val count = if (burst) 4 else 1
+        for (offset in 1..count) {
+            val target = chapterIndex + offset
             if (target !in 0 until total) continue
-            val cachedAt = variantCache["${drama.id}#$target"]?.second ?: 0L
-            if (System.currentTimeMillis() - cachedAt < VARIANT_TTL_MS) continue
-            scope.launch {
-                // 267 切集预取不堵同步探针（探针转后台异步），
-                // 下一集取址更快，切集不等探针
-                runCatching {
-                    resolveVariants(
-                        drama, target, force = false, probe = false,
-                        tag = "切集预取",
-                    )
-                }
-            }
+            launchNeighborPrefetch(
+                drama, target,
+                priority = when {
+                    !burst -> 2
+                    offset == 1 -> 1
+                    offset == 2 -> 2
+                    else -> 3
+                },
+            )
         }
     }
 
@@ -2065,46 +2444,237 @@ class AppState(context: Context) {
         feedPageItemId = items[index].id
         val current = items[index]
         val next = items.getOrNull(index + 1)
-        val next2 = items.getOrNull(index + 2)
         feedCurrentId = current.id
-        // 263 首页加载慢：预取窗口扩到下两条，快速下滑
-        // 不再每条现等 resolve（日记取流 0.3-2s/条）。
-        feedWantedIds = setOfNotNull(current.id, next?.id, next2?.id)
-        // 过期取消：已滑走且不在当前/下一条的取流任务直接取消
-        // （排队等优先级的立即生效；已进模块阻塞调用的等其
-        // 自然结束写缓存，但不再发布到 feed 状态）
+        // 285 快滑峰值检测：真翻页才计数（items 尺寸变化
+        // 重触发同页不算）。2s 内翻>=3 页 = 加载跟不上，
+        // 临时暴增窗口当前+5 立即并行；正常滑动窗口
+        // 当前+2 不变、不增线程。停滑 4s 后回收外圈。
+        val now = System.currentTimeMillis()
+        if (index != lastFeedIndex) {
+            lastFeedIndex = index
+            feedChangeTimes.addLast(now)
+            while (feedChangeTimes.isNotEmpty() &&
+                now - feedChangeTimes.peekFirst() > 2_000L
+            ) {
+                feedChangeTimes.removeFirst()
+            }
+            if (feedChangeTimes.size >= 3) {
+                if (now >= feedBurstUntil) {
+                    DiaryStore.add(
+                        "快滑峰值暴增：2s内翻页${feedChangeTimes.size}次，" +
+                            "窗口扩到当前+5并行取流（当前最高优先，" +
+                            "停滑4s回收）",
+                    )
+                }
+                feedBurstUntil = now + 4_000L
+                scheduleFeedBurstRecycle()
+            }
+        }
+        // 滑离首位：竞速作废，过期逻辑按新窗口回收
+        if (index != 0 && coldRaceActive) coldRaceActive = false
+        val burst = now < feedBurstUntil
+        // 窗口：竞速中首条+3候选（不许同页重触发缩窗取消
+        // 候选）；暴增当前+5；正常当前+2（263 既有口径）
+        val windowSize = when {
+            coldRaceActive && index == 0 -> 4
+            burst -> 6
+            else -> 3
+        }
+        val window = items.drop(index).take(windowSize)
+        feedWantedIds = window.map { it.id }.toSet()
+        // 过期取消：已滑走的取流任务取消等待 + 独占链本体
+        // （285 旧版只取消等待，链本体继续占池越滑越堵；
+        // 闸内排队的过期链永不进池。正在全屏播的同剧不误伤）
         val stale = feedJobs.keys.filter { it !in feedWantedIds }
         for (id in stale) {
             feedJobs.remove(id)?.first?.cancel()
+            if (id != playDramaId) cancelInFlightIfSoleWaiter("$id#0")
             feedLoadingIds = feedLoadingIds - id
             DiaryStore.add("feed取流过期取消：$id")
         }
-        // 275 优先级链 当前 > 下一条 > 低优先后台：当前条
-        // 立即取（带落盘流则零取流）；下两条等当前 resolve
-        // 完成，冷启动带流首条则等独占门（首帧）但封顶 4s，
-        // 不与当前缓冲抢带宽也不无限等；等待期间滑走作废
-        // 278 当前+下两条并行预热 resolve（带密钥流不落盘，
-        // 首条恒现取 2.8s；串行等当前完下两条更慢）。模块池
-        // 4 实例各占一条，当前高优先排队不被预载插队
-        resolveFeed(current, highPriority = true)
-        next?.let { resolveFeed(it, highPriority = false) }
-        // 279 下下条延后900ms：滑动动画/首播期间不抢池与带宽，
-        // 停稳后才预取；滑走由 wanted 校验作废
-        next2?.let { target ->
-            scope.launch {
-                delay(900L)
-                if (target.id in feedWantedIds) {
-                    resolveFeed(target, highPriority = false)
+        // 当前条先入闸（最高优先），其余按距离并行：
+        // 正常下一条立即、下下条延后 900ms（279 不抢首播
+        // 带宽）；暴增/竞速外圈立即并行不等，闸上限 4 链
+        // 与实例池对齐，超额闸内排队、滑走即取消回收。
+        // 封面只取当前+下一条，暴增不抢当前缓冲带宽。
+        window.forEachIndexed { offset, item ->
+            val priority = when (offset) {
+                0 -> 0
+                1 -> 1
+                2 -> 2
+                else -> 3
+            }
+            if (offset == 2 && !burst && !coldRaceActive) {
+                scope.launch {
+                    delay(900L)
+                    if (item.id in feedWantedIds) {
+                        resolveFeed(
+                            item, highPriority = false,
+                            priority = priority,
+                        )
+                    }
                 }
+            } else {
+                resolveFeed(
+                    item, highPriority = offset == 0,
+                    priority = priority,
+                )
             }
         }
         if (coldGateReleased) revalidateFeedWindow()
         // detail 已并入 resolve 的合并表，不再单独 prefetchDetail
-        // 重复打 detail；封面只预取当前+下一条
         CoverLoader.prefetch(
             listOfNotNull(current.coverUrl, next?.coverUrl)
         )
-        if (index >= items.size - 4) loadMoreHome()
+        if (index >= items.size - (if (burst) 10 else 4)) loadMoreHome()
+    }
+
+    /** 暴增回收定时：停滑 4s 后窗口回正常当前+2，外圈
+     *  未完成链取消；期间再快滑则代次作废旧定时。 */
+    private fun scheduleFeedBurstRecycle() {
+        val generation = ++feedBurstGeneration
+        scope.launch {
+            delay(4_100L)
+            if (generation != feedBurstGeneration) return@launch
+            if (System.currentTimeMillis() < feedBurstUntil) {
+                return@launch
+            }
+            val index = homeItems.indexOfFirst {
+                it.id == feedCurrentId
+            }
+            if (index < 0) return@launch
+            val window = homeItems.drop(index).take(3)
+            feedWantedIds = window.map { it.id }.toSet()
+            val stale = feedJobs.keys.filter {
+                it !in feedWantedIds
+            }
+            for (id in stale) {
+                feedJobs.remove(id)?.first?.cancel()
+                if (id != playDramaId) {
+                    cancelInFlightIfSoleWaiter("$id#0")
+                }
+                feedLoadingIds = feedLoadingIds - id
+            }
+            if (stale.isNotEmpty()) {
+                DiaryStore.add(
+                    "快滑暴增回收：窗口回当前+2，取消外圈${stale.size}链",
+                )
+            }
+        }
+    }
+
+    /** 切分类/切源/切网格：feed 取流链全回收，不占池。 */
+    private fun cancelAllFeedJobs() {
+        val ids = feedJobs.keys.toList()
+        for (id in ids) {
+            feedJobs.remove(id)?.first?.cancel()
+            if (id != playDramaId) cancelInFlightIfSoleWaiter("$id#0")
+        }
+        feedWantedIds = emptySet()
+        feedLoadingIds = emptySet()
+    }
+
+    /**
+     * 285 首开竞速启动：首条无落盘流（带密钥流不落盘，
+     * 284 日记池60带流0、首开现取1962ms+首帧921ms）时，
+     * 上屏瞬间首条+下3候选 4 链最大并行（=实例池上限，
+     * 再多也跑不起来只会堵池），后台已被独占门挡住全
+     * 让路。先到先播换位首位；首条先到/首帧/滑走即结束
+     * 并回收外圈，后续正常窗口不增线程。
+     */
+    private fun startColdRaceIfNeeded() {
+        if (homeMode != HomeMode.FEED || coldRaceActive) return
+        if (coldSegmentDiaryDone && coldGateReleased) return
+        if (feedPageIndex != 0) return
+        val head = homeItems.firstOrNull() ?: return
+        if (feedVariants[head.id]?.isNotEmpty() == true) return
+        val candidates = homeItems.take(4)
+        coldRaceActive = candidates.size > 1
+        coldRaceHeadId = head.id
+        feedCurrentId = head.id
+        feedPageItemId = head.id
+        lastFeedIndex = 0
+        feedWantedIds = candidates.map { it.id }.toSet()
+        candidates.forEachIndexed { offset, item ->
+            resolveFeed(
+                item, highPriority = offset == 0,
+                priority = if (offset == 0) 0 else 1,
+            )
+        }
+        DiaryStore.add(
+            "首开竞速：${candidates.size}候选并行取流" +
+                "（首条无落盘流，后台独占门让路，先到先播）",
+        )
+        // 候选已有现成流（旧分类残留命中）直接换位播
+        val ready = candidates.drop(1).firstOrNull {
+            feedVariants[it.id]?.isNotEmpty() == true
+        }
+        if (ready != null) maybeColdRaceSwap(ready.id)
+    }
+
+    /** 竞速结束回收：窗口回正常当前+2，外圈候选链取消
+     *  （暴增中不缩窗，暴增回收定时统一处理）。 */
+    private fun endColdRace(reason: String) {
+        if (!coldRaceActive) return
+        coldRaceActive = false
+        if (System.currentTimeMillis() < feedBurstUntil) return
+        val index = homeItems.indexOfFirst {
+            it.id == feedCurrentId
+        }.takeIf { it >= 0 } ?: feedPageIndex
+        val window = homeItems.drop(index).take(3)
+        if (window.isEmpty()) return
+        feedWantedIds = window.map { it.id }.toSet()
+        val stale = feedJobs.keys.filter { it !in feedWantedIds }
+        for (id in stale) {
+            feedJobs.remove(id)?.first?.cancel()
+            if (id != playDramaId) cancelInFlightIfSoleWaiter("$id#0")
+            feedLoadingIds = feedLoadingIds - id
+        }
+        DiaryStore.add(
+            "首开竞速结束：$reason，回收外圈${stale.size}链，" +
+                "回正常窗口",
+        )
+    }
+
+    /** 竞速候选先到：换位到首位立即播（用户还没滑、
+     *  首条还没出流才换；看过的候选不换，除非首条已
+     *  失败）。首条链转预取继续跑，不浪费。 */
+    private fun maybeColdRaceSwap(finishedId: String) {
+        if (!coldRaceActive || feedPageIndex != 0) return
+        val head = homeItems.firstOrNull() ?: return
+        if (head.id != coldRaceHeadId) {
+            coldRaceActive = false
+            return
+        }
+        if (finishedId == head.id) {
+            endColdRace("首条先到")
+            return
+        }
+        if (feedVariants[head.id]?.isNotEmpty() == true) {
+            endColdRace("首条已出流")
+            return
+        }
+        val candidateIndex = homeItems.indexOfFirst {
+            it.id == finishedId
+        }
+        if (candidateIndex !in 1..3) return
+        val candidate = homeItems[candidateIndex]
+        val headFailed = feedErrors.containsKey(head.id)
+        if (candidate.watched && !headFailed) return
+        val swapped = homeItems.toMutableList()
+        swapped[0] = candidate
+        swapped[candidateIndex] = head
+        homeItems = swapped
+        feedCurrentId = candidate.id
+        feedPageItemId = candidate.id
+        coldHeadId = candidate.id
+        coldResolveDoneAt = System.currentTimeMillis()
+        DiaryStore.add(
+            "首开竞速先到先播：《${candidate.title}》换位首条，" +
+                "原首条《${head.title}》退到第${candidateIndex + 1}位，上屏后" +
+                "${System.currentTimeMillis() - coldCachePublishedAt}ms出流",
+        )
+        endColdRace("候选先到换位")
     }
 
     fun retryFeed(drama: UiDrama) {
@@ -2131,7 +2701,10 @@ class AppState(context: Context) {
             val savedAt = streamSavedAt[drama.id] ?: continue
             if (!feedVariants.containsKey(drama.id)) continue
             if (now - savedAt < VARIANT_TTL_MS) continue
-            resolveFeed(drama, highPriority = false, revalidate = true)
+            resolveFeed(
+                drama, highPriority = false, revalidate = true,
+                priority = 3,
+            )
         }
     }
 
@@ -2140,6 +2713,7 @@ class AppState(context: Context) {
         force: Boolean = false,
         highPriority: Boolean = true,
         revalidate: Boolean = false,
+        priority: Int = if (highPriority) 0 else 2,
     ): Job? {
         if (!force && !revalidate &&
             feedVariants.containsKey(drama.id)
@@ -2153,6 +2727,8 @@ class AppState(context: Context) {
                 existing.first.cancel()
                 feedJobs.remove(drama.id)
             } else {
+                // 285 已排队链随距离变近升闸优先级
+                boostResolveSlot("${drama.id}#0", priority)
                 return existing.first
             }
         }
@@ -2176,6 +2752,7 @@ class AppState(context: Context) {
                     // 当前页失败/超时自动重试一次；预载/重验
                     // 不重试免占池，滑到变当前时自然升优先重取
                     retryOnce = highPriority && !revalidate,
+                    priority = priority,
                 )
                 streamSavedAt[drama.id] = System.currentTimeMillis()
                 if (highPriority && !revalidate &&
@@ -2193,6 +2770,8 @@ class AppState(context: Context) {
                     if (drama.id in feedErrors) feedErrors = feedErrors - drama.id
                 }
                 scheduleFeedPoolSave()
+                // 285 竞速先到先播（首条先到则结束竞速回收）
+                if (!revalidate) maybeColdRaceSwap(drama.id)
                 DiaryStore.add(
                     "feed取流${
                         when {
@@ -2212,10 +2791,31 @@ class AppState(context: Context) {
                     feedErrors =
                         feedErrors + (drama.id to (e.message ?: "取流失败"))
                 }
+                // 285 竞速首条失败但候选已出流：候选顶上播，
+                // 不放门不记失败段；候选全失败才终局
+                if (!revalidate && coldRaceActive &&
+                    drama.id == coldRaceHeadId
+                ) {
+                    val ready = homeItems.drop(1).take(3)
+                        .firstOrNull {
+                            feedVariants[it.id]?.isNotEmpty() == true
+                        }
+                    if (ready != null) maybeColdRaceSwap(ready.id)
+                }
+                if (!revalidate && coldRaceActive &&
+                    homeItems.take(4).isNotEmpty() &&
+                    homeItems.take(4).all {
+                        feedErrors.containsKey(it.id)
+                    }
+                ) {
+                    endColdRace("候选全失败")
+                    releaseColdGate("竞速全失败")
+                    logColdSegment("取流失败")
+                }
                 // 当前条取流终局失败：放独占门，后台别陪等；
-                // 分段日记记未出首帧
+                // 分段日记记未出首帧（竞速未决时等候选）
                 if (highPriority && !revalidate &&
-                    drama.id == feedCurrentId
+                    drama.id == feedCurrentId && !coldRaceActive
                 ) {
                     releaseColdGate("当前取流失败")
                     if (drama.id == coldHeadId) {
@@ -4945,6 +5545,16 @@ class AppState(context: Context) {
 
     private fun clearHomeCaches() {
         // 切源：pager 会话重建，落盘流时刻表随旧源清掉
+        // 285 旧源竞速/暴增/预取链全回收，不占池堵新源
+        coldRaceActive = false
+        feedBurstUntil = 0L
+        feedChangeTimes.clear()
+        lastFeedIndex = -1
+        cancelAllFeedJobs()
+        for (key in neighborJobs.keys.toList()) {
+            neighborJobs.remove(key)?.cancel()
+            cancelInFlightIfSoleWaiter(key)
+        }
         feedSessionKey++
         streamSavedAt.clear()
         homeGeneration++

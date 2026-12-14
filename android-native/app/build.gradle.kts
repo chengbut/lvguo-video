@@ -17,8 +17,10 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 284 // 284 遗留bug+首页滑动
+        versionCode = 285 // 285 自动下一集/首开竞速/峰时多线程/上下卡/转场
         versionName = "2.5.2"
+        // 285 精简：文案硬编码中文，只留 zh/en 库资源
+        resConfigs("zh", "en")
     }
     flavorDimensions += "formFactor"
     productFlavors {
@@ -65,6 +67,12 @@ android {
                 "/META-INF/*.kotlin_module",
                 "DebugProbesKt.bin",
                 "/META-INF/com/android/build/gradle/app-metadata.properties",
+                // 285 精简：依赖 jar 的签名/清单元数据不进包
+                // （运行时不读；LICENSE/NOTICE 保留不动）
+                "/META-INF/*.SF",
+                "/META-INF/*.RSA",
+                "/META-INF/*.DSA",
+                "/META-INF/DEPENDENCIES",
             )
         }
     }

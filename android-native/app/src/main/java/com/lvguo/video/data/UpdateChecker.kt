@@ -92,7 +92,7 @@ object UpdateChecker {
         val version: String,
         /** 发布页地址（无匹配安装包时的兜底入口）。 */
         val url: String,
-        /** 发布说明（body 原文，截断防超长）。 */
+        /** 发布说明（body 只截本次变动段，见 currentReleaseNotes）。 */
         val notes: String = "",
         /** 按设备形态选中的安装包；无匹配资产时 null。 */
         val asset: Asset? = null,
@@ -248,8 +248,11 @@ object UpdateChecker {
             // 换包走 digest 忽略，旧忽略记录不误杀。
             return Result.UpToDate
         }
-        val notes = json.optString("body").trim()
-            .take(MAX_NOTES_CHARS)
+        // 只展示本次变动：先截段再限长，此前整段截头
+        // 显示的全是累积的旧条目、新的反而被砍掉。
+        val notes = currentReleaseNotes(
+            json.optString("body"), version,
+        ).take(MAX_NOTES_CHARS)
         return Result.Available(
             Update(
                 version = version,
@@ -362,6 +365,218 @@ object UpdateChecker {
     }
 
     private const val MAX_NOTES_CHARS = 4000
+
+    // 「- 同版本构建285：…」「- 同版本优化构建253：…」条目头
+    private val BUILD_ENTRY_REGEX = Regex(
+        """^\s*(?:[-*+]\s+)?(?:同版本\S{0,4}?)?""" +
+            """(?:构建|build)\s*(\d{1,6})\s*[:：]""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // 简写「- 285：…」条目头（仅作兜底，见 latestBuildEntries）
+    private val BARE_BUILD_ENTRY_REGEX = Regex(
+        """^\s*[-*+]\s+(\d{2,6})\s*[:：]""",
+    )
+
+    private val HEADING_REGEX = Regex("""^(#{1,6})\s+(.+)$""")
+
+    private val HEADING_BUILD_REGEX = Regex(
+        """(?:构建|build)\s*(\d{1,6})|\+(\d{1,6})""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val HEADING_VERSION_REGEX = Regex(
+        """\d+\.\d+\.\d+(?:\+\d+)?""",
+    )
+
+    /**
+     * 发布说明只留本次变动（用户定：老的消失）。现行
+     * body 是同 tag 累积条目：「- 同版本构建253：…」
+     * 逐条往下加，旧条目全在里面。截取顺序：
+     * 1. 有与 tag 版本对应的标题段（CHANGELOG 式
+     *    「## 2.5.2+285」）→ 只取该段（同版本多段取
+     *    构建号最大者，无构建号取第一段，最新在前）；
+     * 2. 段内/全文有「构建NNN」条目 → 只留构建号最大
+     *    的条目（同构建多条全留，含续行/子条目）；
+     * 3. 多个版本标题段但无一对上 tag → 取版本最高段；
+     * 4. 都没有（单版说明）→ 原文。
+     * GitHub 自动生成的 Full Changelog 行一律去掉。
+     */
+    private fun currentReleaseNotes(
+        body: String,
+        version: String,
+    ): String {
+        val text = body.replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .lines()
+            .filterNot {
+                it.trim().startsWith("**Full Changelog**")
+            }
+            .joinToString("\n")
+            .trim()
+        if (text.isEmpty()) return ""
+        val section = versionSection(text, version)
+        if (section != null) {
+            return latestBuildEntries(section) ?: section
+        }
+        return latestBuildEntries(text) ?: text
+    }
+
+    /**
+     * 按 Markdown 标题切段，取当前版本段。每段延伸
+     * 到下一个同级或更高级标题为止（子标题留在段内，
+     * 「# 更新日志」这类总标题不吞版本段）。无版本段
+     * 可判时返回 null，交回全文处理。
+     */
+    private fun versionSection(
+        text: String,
+        version: String,
+    ): String? {
+        val lines = text.lines()
+        data class Heading(
+            val index: Int,
+            val level: Int,
+            val title: String,
+        )
+
+        data class Section(val title: String, val body: String)
+        val headings = lines.mapIndexedNotNull { index, line ->
+            val match = HEADING_REGEX.matchEntire(line.trim())
+                ?: return@mapIndexedNotNull null
+            Heading(
+                index,
+                match.groupValues[1].length,
+                match.groupValues[2].trim(),
+            )
+        }
+        if (headings.isEmpty()) return null
+        val sections = headings.map { heading ->
+            val end = headings.firstOrNull {
+                it.index > heading.index &&
+                    it.level <= heading.level
+            }?.index ?: lines.size
+            Section(
+                heading.title,
+                lines.subList(heading.index + 1, end)
+                    .joinToString("\n").trim(),
+            )
+        }
+        val core = version.substringBefore('+')
+        val matching = sections.filter {
+            nameContainsVersion(it.title, core)
+        }
+        val chosen = if (matching.isNotEmpty()) {
+            // maxByOrNull 取首个最大值：无构建号时即
+            // 最新在前的第一段
+            matching.maxByOrNull {
+                headingBuild(it.title) ?: -1
+            }
+        } else {
+            val versioned = sections.filter {
+                headingVersion(it.title) != null
+            }
+            if (versioned.size < 2) return null
+            versioned.maxWithOrNull { a, b ->
+                compareVersionLists(
+                    headingVersion(a.title) ?: emptyList(),
+                    headingVersion(b.title) ?: emptyList(),
+                )
+            }
+        } ?: return null
+        return chosen.body.ifEmpty { chosen.title }
+    }
+
+    /** 标题里的构建号（「构建285」/「+285」），无则 null。 */
+    private fun headingBuild(title: String): Int? {
+        val match = HEADING_BUILD_REGEX.find(title) ?: return null
+        return match.groupValues[1].toIntOrNull()
+            ?: match.groupValues[2].toIntOrNull()
+    }
+
+    /** 标题里的版本号（「2.5.2+285」→ [2,5,2,285]），无则 null。 */
+    private fun headingVersion(title: String): List<Int>? =
+        HEADING_VERSION_REGEX.find(title)?.value
+            ?.let { parseVersion(it) }
+
+    private fun compareVersionLists(
+        a: List<Int>,
+        b: List<Int>,
+    ): Int {
+        for (i in 0 until maxOf(a.size, b.size)) {
+            val left = a.getOrElse(i) { 0 }
+            val right = b.getOrElse(i) { 0 }
+            if (left != right) return left.compareTo(right)
+        }
+        return 0
+    }
+
+    /**
+     * 只留构建号最大的条目。条目续行（缩进子条目、紧跟
+     * 的普通行）归该条目；顶格新条目/标题/空行后的普通
+     * 行与构建无关，断开归属不展示。无「构建NNN」条目
+     * 时兜底认简写「- 285：…」：须至少两条且最大号
+     * ≥100，防把编号步骤误当构建累积截掉。都没有
+     * 返回 null。
+     */
+    private fun latestBuildEntries(text: String): String? {
+        val entries = collectBuildEntries(text, BUILD_ENTRY_REGEX)
+            .ifEmpty {
+                collectBuildEntries(text, BARE_BUILD_ENTRY_REGEX)
+                    .takeIf { bare ->
+                        bare.size >= 2 &&
+                            bare.maxOf { it.first } >= 100
+                    } ?: emptyList()
+            }
+        if (entries.isEmpty()) return null
+        val latest = entries.maxOf { it.first }
+        val chosen = entries.filter { it.first == latest }
+        return chosen.joinToString("\n") { (_, entryLines) ->
+            val stripped = entryLines.joinToString("\n").trim()
+                .replaceFirst(Regex("""^[-*+]\s+"""), "")
+            if (chosen.size > 1) "- $stripped" else stripped
+        }.trim().ifEmpty { null }
+    }
+
+    /** 按条目头正则收集 (构建号, 条目行) 列表。 */
+    private fun collectBuildEntries(
+        text: String,
+        entryRegex: Regex,
+    ): List<Pair<Int, List<String>>> {
+        val entries = mutableListOf<Pair<Int, MutableList<String>>>()
+        var current: MutableList<String>? = null
+        var separated = false
+        for (raw in text.lines()) {
+            val line = raw.trimEnd()
+            val build = entryRegex.find(line)
+                ?.groupValues?.get(1)?.toIntOrNull()
+            when {
+                build != null -> {
+                    val entryLines = mutableListOf(line.trim())
+                    entries += build to entryLines
+                    current = entryLines
+                    separated = false
+                }
+                line.isBlank() -> {
+                    current?.add("")
+                    separated = true
+                }
+                current != null &&
+                    (raw.startsWith(" ") || raw.startsWith("\t")) -> {
+                    current.add(line)
+                    separated = false
+                }
+                current != null && !separated &&
+                    !line.trimStart().startsWith("-") &&
+                    !line.trimStart().startsWith("*") &&
+                    !line.trimStart().startsWith("+") &&
+                    !line.trimStart().startsWith("#") -> {
+                    current.add(line.trim())
+                }
+                else -> current = null
+            }
+        }
+        return entries
+    }
 
     private class HttpStatusException(val code: Int) :
         Exception("HTTP $code")

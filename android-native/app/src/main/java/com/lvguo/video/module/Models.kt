@@ -262,7 +262,6 @@ data class MediaPlan(
     val url: String = "",
     val headers: Map<String, String> = emptyMap(),
     val quality: Int = 0,
-    val qualities: List<Int> = emptyList(),
     /** 模块只回了内嵌播放列表文本、没有 URL 时非空。 */
     val playlistText: String = "",
     val durationMs: Long = 0,
@@ -476,7 +475,6 @@ data class MediaPlan(
                 url = effective.url,
                 headers = effective.headers,
                 quality = effective.quality,
-                qualities = variants.map { it.quality }.sortedDescending(),
                 playlistText = effective.playlistText,
                 durationMs = effective.durationMs,
                 decryptionKeyHex = effective.decryptionKeyHex,

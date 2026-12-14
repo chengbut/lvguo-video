@@ -48,6 +48,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.pager.PageSize
+import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -62,7 +63,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -78,7 +81,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -92,6 +94,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.text.input.ImeAction
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
@@ -127,6 +131,10 @@ import com.lvguo.video.module.RankingBoard
  */
 data class UiCategory(val id: String = "", val name: String = "")
 
+// 285 @Immutable：tags/headers 构造后从不原地改（全仓只读），
+// 标注后 FeedPage/DramaCard 参数判稳，滑动期父级重组
+// （预取回填 variants 映射等）不再连带三页全量重组
+@Immutable
 data class UiDrama(
     val id: String = "", val source: String = "", val sourceId: String = "",
     val title: String = "", val desc: String = "", val coverUrl: String = "",
@@ -140,6 +148,7 @@ data class UiChapter(
     val rawJson: String = "",
 )
 
+@Immutable
 data class UiVariant(
     val id: String = "", val label: String = "", val url: String = "",
     val headers: Map<String, String> = emptyMap(), val isDefault: Boolean = false,
@@ -230,11 +239,18 @@ fun CoverImage(
             onBitmapRatio?.invoke(bmp.width.toFloat() / bmp.height)
         }
     }
-    val alpha by animateFloatAsState(
+    val alphaState = animateFloatAsState(
         targetValue = if (fadedIn) 1f else 0f,
         animationSpec = tween(150, easing = LvMotion.standard), // 262 淡入缩短，滑动中少占帧
         label = "coverFade",
     )
+    val alpha by alphaState
+    // 285 淡入完成只翻转一次（derivedStateOf 不逐帧重组）：
+    // 完成后撤 graphicsLayer，全屏海报不再常驻一层离屏合成，
+    // pager 滑动时三页海报直接绘制少一层 GPU 合成
+    val fadeDone by remember {
+        derivedStateOf { alphaState.value >= 0.999f }
+    }
     // API 31 以下无 RenderEffect：先缩成小图再放大显示，
     // 线性插值即毛玻璃效果，模糊判定不落空
     val shown = remember(bitmap, blur) {
@@ -270,11 +286,17 @@ fun CoverImage(
             Image(
                 // 封面是装饰图：剧名在相邻文本/胶囊里，读屏不重复念
                 imageBitmap, null,
-                Modifier.fillMaxSize().graphicsLayer {
-                    // alpha 在绘制相位读，淡入不逐帧重组整格
-                    this.alpha = alpha
-                    renderEffect = blurEffect
-                },
+                Modifier.fillMaxSize().then(
+                    if (!fadeDone || blurEffect != null) {
+                        Modifier.graphicsLayer {
+                            // alpha 在绘制相位读，淡入不逐帧重组整格
+                            this.alpha = alpha
+                            renderEffect = blurEffect
+                        }
+                    } else {
+                        Modifier
+                    }
+                ),
                 contentScale = ContentScale.Crop,
             )
         } else {
@@ -1155,8 +1177,63 @@ fun HomeScreen(
                         initialPage = restoreIndex,
                         pageCount = { feedItemsState.value.size },
                     )
-                    LaunchedEffect(pager.currentPage, feedItems.size) {
-                        onFeedPageChanged(pager.currentPage)
+                    // 285 滑动卡顿根因：currentPage 过半即翻转，
+                    // 旧写法在 fling 动画帧里同步触发数据层
+                    // resolve/预取 + 新页建播放器/mpv 引擎 +
+                    // 旧页停放释放，帧预算被重活吃光（日记丢帧
+                    // 0、卡在 UI/切换）。改认 settledPage：落定
+                    // 才切当前页/报数据层，滑动全程只有一台
+                    // 解码器在播、预载创建与预取都等落定后做；
+                    // 预载不拆（落定即预备下一条），快速连滑
+                    // 中间页不做无用 resolve，停在哪页补哪页。
+                    // snapshotFlow 收集不在组合期读页号，
+                    // 翻页不连带整块 key 作用域重组
+                    val onFeedPageChangedState =
+                        rememberUpdatedState(onFeedPageChanged)
+                    LaunchedEffect(pager, feedItems.size) {
+                        snapshotFlow { pager.settledPage }
+                            .collect { page ->
+                                onFeedPageChangedState.value(page)
+                                // 285 多线程配合：落定后把邻近
+                                // 几页海报丢 CoverLoader 的 IO
+                                // 线程池并行预取（自带并发封顶+
+                                // 在途合并），滑动时海报已在
+                                // 内存缓存即时上屏，不等网络/
+                                // 解码、不占主线程帧。首开同理：
+                                // 当前页播放器组合期同步建+
+                                // prepare、落定页即当前页，
+                                // 打开就播无额外等待门
+                                val itemsNow = feedItemsState.value
+                                CoverLoader.prefetch(
+                                    (page - 1..page + 3).mapNotNull {
+                                        itemsNow.getOrNull(it)
+                                            ?.coverUrl
+                                    }
+                                )
+                            }
+                    }
+                    // 285 回调稳住身份：父级每重组新 lambda 会
+                    // 让 FeedPage 永远不可跳过；经 UpdatedState
+                    // 转发的 remember lambda 身份恒定且不抓旧值
+                    val onPlayFeedState =
+                        rememberUpdatedState(onPlayFeed)
+                    val onOpenDramaState =
+                        rememberUpdatedState(onOpenDrama)
+                    val onFeedRetryState =
+                        rememberUpdatedState(onFeedRetry)
+                    val onFeedFirstFrameState =
+                        rememberUpdatedState(onFeedFirstFrame)
+                    val onFeedProgressState =
+                        rememberUpdatedState(onFeedProgress)
+                    val stableOnPlayFeed = remember {
+                        { drama: UiDrama, pos: Long ->
+                            onPlayFeedState.value(drama, pos)
+                        }
+                    }
+                    val stableOnOpenDrama = remember {
+                        { drama: UiDrama ->
+                            onOpenDramaState.value(drama)
+                        }
                     }
                     // 页高 = 视口高 + 2dp 超高，下一页起点恒在
                     // 视口底边之外。旧写法页高取宿主 View 高度再
@@ -1194,9 +1271,35 @@ fun HomeScreen(
                     }
                     BoxWithConstraints(Modifier.fillMaxSize()) {
                         val pageHeight = maxHeight + 2.dp
+                        // 285 上下滑可操控区：pager 本就 fillMaxSize
+                        // 铺满全屏（顶行源胶囊/渐变/信息胶囊行均无
+                        // pointerInput 不挡拖，搜索钮/胶囊只吃点按，
+                        // 底栏导航在 MainActivity 层不在此列）。真正
+                        // 显小的是门槛：系统 touchSlop 起拖晚、慢拖
+                        // 须过半页（snapPositionalThreshold 默认
+                        // 0.5）才切条，轻滑常回弹。touchSlop 压到
+                        // 55% 起拖更早（页内点按暂停/胶囊点按静止
+                        // 不受影响，移动即取消点按让给竖滑），慢拖
+                        // 过 18% 页高即切下一条；横滑 pager 不认、
+                        // 不抢。只作用于 pager 子树，不动全局手势
+                        val baseViewConfig =
+                            LocalViewConfiguration.current
+                        val feedViewConfig = remember(baseViewConfig) {
+                            object : ViewConfiguration by baseViewConfig {
+                                override val touchSlop: Float =
+                                    baseViewConfig.touchSlop * 0.55f
+                            }
+                        }
+                        CompositionLocalProvider(
+                            LocalViewConfiguration provides feedViewConfig,
+                        ) {
                         VerticalPager(
                             state = pager,
                             modifier = Modifier.fillMaxSize(),
+                            flingBehavior = PagerDefaults.flingBehavior(
+                                state = pager,
+                                snapPositionalThreshold = 0.18f,
+                            ),
                             contentPadding = PaddingValues(0.dp),
                             pageSize = PageSize.Fixed(pageHeight),
                             // 下一页提前组合：影子预备播放器先
@@ -1215,17 +1318,49 @@ fun HomeScreen(
                                 Box(Modifier.fillMaxSize())
                                 return@VerticalPager
                             }
-                            // 262 滑动卡顿：currentPage 在组合期直读
-                            // 会让已组合的 3 页在翻页瞬间全量重组；
-                            // derivedStateOf 只让布尔翻转的页重组
+                            // 262 滑动卡顿：页号在组合期直读会让
+                            // 已组合的 3 页在翻页瞬间全量重组；
+                            // derivedStateOf 只让布尔翻转的页重组。
+                            // 285 认 settledPage（落定页）不认
+                            // currentPage（过半翻转）：滑动中旧页
+                            // 继续播、新页只露海报/已预载首帧，
+                            // 建播放器/停放释放/换源全等落定，
+                            // 不在 fling 帧里抢主线程
                             val isCurrentPage by remember(page) {
-                                derivedStateOf { page == pager.currentPage }
+                                derivedStateOf { page == pager.settledPage }
                             }
                             val isNextPage by remember(page) {
                                 derivedStateOf {
-                                    page == pager.currentPage + 1
+                                    page == pager.settledPage + 1
                                 }
                             }
+                            val stableOnRetry = remember(drama) {
+                                { onFeedRetryState.value(drama) }
+                            }
+                            val stableOnFirstFrame =
+                                remember(drama.id) {
+                                    {
+                                        onFeedFirstFrameState.value(
+                                            drama.id,
+                                        )
+                                    }
+                                }
+                            val stableOnProgress =
+                                remember(drama) {
+                                    { pos: Long, dur: Long ->
+                                        onFeedProgressState.value(
+                                            drama, pos, dur,
+                                        )
+                                    }
+                                }
+                            // 285 包装身份按列表引用稳住：映射
+                            // 回填别页时本页包装不变、FeedPage 跳过
+                            val pageVariants =
+                                feedVariants[drama.id].orEmpty()
+                            val stableVariants =
+                                remember(pageVariants) {
+                                    FeedVariantList(pageVariants)
+                                }
                             FeedPage(
                                 drama = drama,
                                 pageHeight = pageHeight,
@@ -1233,20 +1368,17 @@ fun HomeScreen(
                                 isNext = isNextPage,
                                 feedActive = feedActive,
                                 blurCover = blurCovers,
-                                variants = feedVariants[drama.id].orEmpty(),
+                                variantList = stableVariants,
                                 resolveError = feedErrors[drama.id] ?: "",
                                 resolving = drama.id in feedLoadingIds,
-                                onPlayFeed = onPlayFeed,
-                                onOpenDrama = onOpenDrama,
-                                onRetry = { onFeedRetry(drama) },
-                                onFirstFrame = {
-                                    onFeedFirstFrame(drama.id)
-                                },
-                                onProgress = { pos, dur ->
-                                    onFeedProgress(drama, pos, dur)
-                                },
+                                onPlayFeed = stableOnPlayFeed,
+                                onOpenDrama = stableOnOpenDrama,
+                                onRetry = stableOnRetry,
+                                onFirstFrame = stableOnFirstFrame,
+                                onProgress = stableOnProgress,
                             )
                         }
+                        } // CompositionLocalProvider（285 touchSlop）
                     }
                 }
             }
@@ -1340,6 +1472,17 @@ fun HomeScreen(
 }
 
 /**
+ * 285 变体列表稳定包装：List 类型本身判不稳，FeedPage
+ * 参数里有它就永远不可跳过，父级一重组三页全重组。
+ * data equals 走列表内容比较（同引用快速命中），
+ * @Immutable 后参数判稳、FeedPage 可跳过。
+ */
+@Immutable
+private data class FeedVariantList(
+    val items: List<UiVariant> = emptyList(),
+)
+
+/**
  * 推荐流一页：当前页自动播放（正常声音、循环第 1 集）；下一页影子
  * 预备（prepare 但暂停静音，滑到即播）。播放器经 FeedShadowRegistry
  * 影子池借还（1.7）：滑走停回池中保留缓冲/进度，滑回直接复用；
@@ -1363,7 +1506,7 @@ private fun FeedPage(
     blurCover: Boolean = false,
     /** 本条全部变体（VariantGate 探测排序，首项默认）；播放失败
      *  自动顺位换下一条可达变体，全挂才显示错误+重试。 */
-    variants: List<UiVariant>,
+    variantList: FeedVariantList,
     resolveError: String,
     resolving: Boolean,
     onPlayFeed: (UiDrama, Long) -> Unit,
@@ -1373,6 +1516,7 @@ private fun FeedPage(
     /** 275 当前页首帧回报（独占门/分段日记在数据层）。 */
     onFirstFrame: () -> Unit = {},
 ) {
+    val variants = variantList.items
     val context = LocalContext.current
     var playError by remember(drama.id) { mutableStateOf("") }
     var retryTick by remember(drama.id) { mutableIntStateOf(0) }
@@ -1560,6 +1704,9 @@ private fun FeedPage(
                 val dur = player.duration.takeIf { it > 0 } ?: 0L
                 if (pos > 0) onProgress(pos, dur)
                 player.removeListener(listener)
+                // 285 surface 随交回/释放失效：复位首帧标记，
+                // 滑回重绑 surface 前海报先挡，不露黑面
+                firstFrameSeen = false
                 if (failedPlayer.value === player) {
                     player.pause()
                     player.release()
@@ -1592,17 +1739,48 @@ private fun FeedPage(
             player.playWhenReady = shouldPlay
             if (!shouldPlay) player.pause()
         }
-        LaunchedEffect(player, isCurrent) {
-            if (!isCurrent) return@LaunchedEffect
+        // 285 预载首帧认帧：下一页暂停预备时旧轮询只认
+        // 当前页、且要求在播+进度>0，暂停在 0 的首帧永远
+        // 认不出来（池复用换 surface 后 onRenderedFirstFrame
+        // 又未必补发）——滑动中封面一直压着、落定变当前
+        // 还要闪一层封面+转圈等播放推进。改下一页也轮询：
+        // READY+有视频尺寸后同位 seek 一次，逼渲染器把
+        // 当前帧真绘到本页 surface 上（暂停 seek 必出帧），
+        // 回调补发即认帧；回调仍不来则 seek 后两轮
+        // （约 300ms，帧早已上屏）兜底认帧撤封面，滑动中
+        // 直接露首帧、落定即播无封面闪。未 READY 不认，
+        // 封面继续挡黑。认帧后下一页停轮询，落定变当前
+        // 时本效应按 isCurrent 重启记进度
+        LaunchedEffect(player, isCurrent, isNext) {
+            if (!isCurrent && !isNext) return@LaunchedEffect
+            var forcedFrameSeek = false
+            var seekPolls = 0
             while (true) {
-                positionMs.longValue = player.currentPosition.coerceAtLeast(0)
-                if (!firstFrameSeen && player.isPlaying &&
-                    positionMs.longValue > 0 &&
-                    player.videoSize.width > 0
-                ) {
-                    firstFrameSeen = true
+                if (isNext && firstFrameSeen) return@LaunchedEffect
+                if (isCurrent) {
+                    positionMs.longValue =
+                        player.currentPosition.coerceAtLeast(0)
                 }
-                delay(1000)
+                if (!firstFrameSeen) {
+                    when {
+                        isCurrent && player.isPlaying &&
+                            player.currentPosition > 0 &&
+                            player.videoSize.width > 0 ->
+                            firstFrameSeen = true
+                        isNext &&
+                            player.playbackState ==
+                                Player.STATE_READY &&
+                            player.videoSize.width > 0 -> {
+                            if (!forcedFrameSeek) {
+                                forcedFrameSeek = true
+                                player.seekTo(player.currentPosition)
+                            } else if (++seekPolls >= 2) {
+                                firstFrameSeen = true
+                            }
+                        }
+                    }
+                }
+                delay(if (firstFrameSeen) 1_000 else 150)
             }
         }
     }
@@ -1678,6 +1856,9 @@ private fun FeedPage(
             onDispose {
                 val pos = mpvEngine.positionMs()
                 if (pos > 0) onProgress(pos, mpvEngine.durationMs())
+                // 285 同系统内核：引擎释放后首帧标记复位，
+                // 重建前海报挡黑面
+                firstFrameSeen = false
                 mpvEngine.release()
             }
         }
@@ -1699,10 +1880,20 @@ private fun FeedPage(
                 advanceOrFail("起播超时")
             }
         }
-        LaunchedEffect(mpvEngine, isCurrent) {
-            if (!isCurrent) return@LaunchedEffect
+        // 285 预载首帧认帧（同系统内核口径）：下一页暂停
+        // 预载旧轮询不查、且认帧条件要位置>0，暂停在 0
+        // 的首帧认不出来，滑动中封面压着、落定闪封面。
+        // 改下一页也轮询并调引擎 checkFirstFrame 严格认帧
+        // （vo+尺寸+已缓冲，suppress 残留/纯音频不误认），
+        // 认帧即撤封面露首帧、落定即播；未就绪封面挡黑。
+        // 认帧后下一页停轮询，落定变当前时按 isCurrent 重启
+        LaunchedEffect(mpvEngine, isCurrent, isNext) {
+            if (!isCurrent && !isNext) return@LaunchedEffect
             while (true) {
-                positionMs.longValue = mpvEngine.positionMs()
+                if (isNext && firstFrameSeen) return@LaunchedEffect
+                if (isCurrent) {
+                    positionMs.longValue = mpvEngine.positionMs()
+                }
                 // 263: 首帧信号可能在 surface 挂上前发过而
                 // 丢失（声音已出、转圈不撤）。每 250ms 查
                 // vo+视频尺寸，真有画面才撤海报；纯音频
@@ -1711,6 +1902,13 @@ private fun FeedPage(
                 // 首帧（current-vo 读不到时旧口径画面已出
                 // 海报不撤）；或 vo+尺寸+位置推进
                 if (!firstFrameSeen &&
+                    mpvEngine.bufferedMs() > 0 &&
+                    mpvEngine.checkFirstFrame(
+                        if (isNext) "285预载轮询" else "285当前轮询",
+                    )
+                ) {
+                    firstFrameSeen = true
+                } else if (!firstFrameSeen && isCurrent &&
                     ((mpvEngine.isPlaying &&
                         mpvEngine.videoParamsReady()) ||
                         (mpvEngine.hasVideoFrame() &&
@@ -1718,7 +1916,10 @@ private fun FeedPage(
                 ) {
                     firstFrameSeen = true
                 }
-                delay(250)
+                // 285 首帧到后降到 1s 一查（同系统内核口径）：
+                // native 属性读在主线程，250ms 轮询整段播放期
+                // 都在抢滑动帧；首帧前保持 250ms 快撤海报
+                delay(if (firstFrameSeen) 1_000 else 250)
             }
         }
     }
@@ -1813,7 +2014,19 @@ private fun FeedPage(
                 }
             }
         }
-        if (!isCurrent || (player == null && mpvEngine == null)) {
+        // 285 下一页首帧已预载就绪时不再叠全屏海报：旧写法
+        // 非当前页恒压一层海报在 surface 上，滑动时 GPU 要
+        // 同时合成视频面 + 全屏位图（开模糊还有 RenderEffect）。
+        // 首帧未到仍压海报挡黑洞，不黑屏；当前页首帧前走
+        // 上方覆盖层，这里不重复叠（262 单层口径）。
+        // 285 追加：预载暂停首帧由上方双内核轮询认帧（不再
+        // 等落定播放推进），滑动中直接露 surface 首帧；
+        // 落定 isNext→isCurrent 时播放器/引擎与 firstFrameSeen
+        // 都不重建不复位（复位只在交回/释放的 onDispose），
+        // 上方当前页覆盖层同样不出现，落定即播无封面闪
+        if ((player == null && mpvEngine == null) ||
+            (!isCurrent && !firstFrameSeen)
+        ) {
             CoverImage(
                 drama.coverUrl, drama.title, Modifier.fillMaxSize(),
                 blur = blurCover, maxPixelSize = 384,

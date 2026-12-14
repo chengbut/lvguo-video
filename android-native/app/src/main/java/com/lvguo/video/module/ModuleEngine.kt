@@ -42,6 +42,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import java.util.zip.GZIPOutputStream
@@ -64,9 +65,14 @@ import javax.crypto.spec.SecretKeySpec
  * 新语法可能解析失败），模块代码须按 ES5/ES6 子集写，这点与 iOS JSC 有差距。
  *
  * 线程模型（8.5 运行时池，对齐 iOS ModuleRuntimePool / Go
- * moduleInstanceLimit=4）：同模块至多 4 个实例并行，每实例一条
+ * moduleInstanceLimit=4）：常态同模块至多 4 个实例并行，每实例一条
  * 专用单线程执行器、自己的 JS 上下文（模块顶层状态互不串扰，同
- * iOS 每实例一份 JSContext）；provider 级状态（host 缓存/票据/日志/
+ * iOS 每实例一份 JSContext）；仅切集/快速滑动峰时 resolve/detail
+ * 排队超过 BURST_WAIT_MS 仍借不到实例，才临时扩到至多 8 个，
+ * 峰后空闲实例超过常态上限即回收销毁（见 acquire/releaseInstance），
+ * 正常播放/加载不增线程。285 协调口径：AppState 准入闸 4 为
+ * 主协调，扩 8 只兜底闸外旁路占池，且累计加载未暖满 4 前
+ * 不扩容，防首开预热未完时冷建 WebView 拖首帧。provider 级状态（host 缓存/票据/日志/
  * exclusive 锁/状态文件）由一份共享 HostBridge 持有（同 iOS
  * ModuleSharedState）。公开 API 全部同步阻塞，调用方须在后台线程调用
  * （不要在主线程）；借不到实例时排队等待至多 60 秒。单次调用 60 秒
@@ -111,7 +117,22 @@ class ModuleEngine(
         var scope: ScriptableObject? = null // Rhino 通道，只在 executor 线程读写
         @Volatile var webView: WebView? = null // WebView 通道，主线程建/毁
         val consoleErrors = ArrayDeque<String>()
+        // 285 验线B：本实例是否已计入 loadedInstanceCount
+        // （只在 executor 线程读写，同 scope 口径）
+        var loadedCounted = false
     }
+
+    /**
+     * 285 验线B 累计成功加载过的实例数（单调不减）：池扩容
+     * 的暖池门槛。AppState 准入闸上限 4 为主协调，闸内
+     * resolve 链与常态池 4 对齐、正常不触发扩容；扩 8 只
+     * 兜底闸外旁路（detail 预取/进详情、force 重试重复链）
+     * 占池。首开预热 4 实例未加载完时竞速链在池内排队，
+     * 若此时扩容会再冷建第 5–8 个 WebView（主线程建 +
+     * 模块 JS 求值）拖首帧，故未暖满常态上限不扩容，等
+     * 预热实例回池复用暖实例。暖满后峰时扩容照常。
+     */
+    private val loadedInstanceCount = AtomicInteger(0)
 
     private val poolLock = ReentrantLock()
     private val poolChanged = poolLock.newCondition()
@@ -120,7 +141,11 @@ class ModuleEngine(
     // 调用（seasons/search/catalog）先占满 4 实例、当前页
     // resolve 无优先级排队。等待者按优先级排队，实例
     // 释放先给最高优先（同级先到先得）。
-    private class PoolWaiter(val priority: Int, val seq: Long)
+    private class PoolWaiter(
+        val priority: Int,
+        val seq: Long,
+        val enqueuedAtMs: Long,
+    )
     private val poolWaiters = ArrayList<PoolWaiter>()
     private var poolSeq = 0L
     private var createdInstances = 0
@@ -495,7 +520,9 @@ class ModuleEngine(
                     return Instance()
                 }
             }
-            val waiter = PoolWaiter(priority, poolSeq++)
+            val waiter = PoolWaiter(
+                priority, poolSeq++, System.currentTimeMillis(),
+            )
             poolWaiters.add(waiter)
             try {
                 while (true) {
@@ -503,18 +530,56 @@ class ModuleEngine(
                     val head = poolWaiters.minWithOrNull(
                         compareBy<PoolWaiter>({ it.priority }, { it.seq }),
                     )
+                    // 峰时临时扩容：只有队首的 resolve/detail
+                    // 排队满 BURST_WAIT_MS 还借不到，才新建
+                    // 临时实例（上限 BURST_INSTANCE_LIMIT）。
+                    // 瞬时占用（常态加载）等一等就有空闲实例，
+                    // 不增线程；normal/low 永不触发扩容。队首
+                    // 扩容离开后 finally 唤醒下一位，其排队时
+                    // 长多半已满，可接力扩容，冷加载并行进行。
+                    // 每实例独立执行器/JS 上下文（Rhino scope
+                    // 或 WebView），共享桥均为并发结构，扩容
+                    // 不引入跨线程共享 JS 状态。
+                    // 285 验线B 暖池门槛：累计加载满常态上限
+                    // 前不扩容——首开预热未完时竞速链排队扩容
+                    // 等于再冷建 WebView 拖首帧；闸 4 主协调
+                    // 下扩容只兜底闸外旁路占池（见字段注释）。
+                    val burstAtMs = waiter.enqueuedAtMs + BURST_WAIT_MS
+                    val poolWarmed =
+                        loadedInstanceCount.get() >= INSTANCE_LIMIT
                     if (head === waiter) {
                         idleInstances.removeLastOrNull()?.let { return it }
-                        if (createdInstances < INSTANCE_LIMIT) {
+                        if (createdInstances < INSTANCE_LIMIT ||
+                            (poolWarmed &&
+                                priority <= PRIORITY_DETAIL &&
+                                createdInstances < BURST_INSTANCE_LIMIT &&
+                                System.currentTimeMillis() >= burstAtMs)
+                        ) {
                             createdInstances++
                             return Instance()
                         }
                     }
-                    val remaining = deadline - System.currentTimeMillis()
+                    val nowMs = System.currentTimeMillis()
+                    val remaining = deadline - nowMs
                     if (remaining <= 0) {
                         throw ModuleException("模块响应超时，请重试")
                     }
-                    poolChanged.await(remaining, TimeUnit.MILLISECONDS)
+                    // 扩容资格到点须醒来复查，不能一觉睡到
+                    // 排队截止；其余情况等释放/关闭信号即可。
+                    // 未暖满时扩容资格不存在，不按 burstAtMs
+                    // 醒来，免到点后 1ms 忙等轮询（验线B）
+                    val awaitMs = if (
+                        poolWarmed &&
+                        head === waiter &&
+                        priority <= PRIORITY_DETAIL &&
+                        createdInstances in
+                            INSTANCE_LIMIT until BURST_INSTANCE_LIMIT
+                    ) {
+                        minOf(remaining, maxOf(1L, burstAtMs - nowMs))
+                    } else {
+                        remaining
+                    }
+                    poolChanged.await(awaitMs, TimeUnit.MILLISECONDS)
                 }
             } finally {
                 poolWaiters.remove(waiter)
@@ -526,7 +591,16 @@ class ModuleEngine(
     private fun releaseInstance(instance: Instance) {
         var stop = false
         poolLock.withLock {
-            if (poolClosed) {
+            // 峰后回收：临时扩容的实例不常驻。已有常态上限
+            // 个空闲实例且无人排队时，本次释放的实例直接
+            // 销毁，createdInstances 逐步回落到 INSTANCE_LIMIT；
+            // 有人排队则先回池供其复用（暖实例），不销毁后
+            // 再让排队者冷建。空闲数因此恒不超过常态上限。
+            if (poolClosed ||
+                (createdInstances > INSTANCE_LIMIT &&
+                    idleInstances.size >= INSTANCE_LIMIT &&
+                    poolWaiters.isEmpty())
+            ) {
                 createdInstances--
                 stop = true
             } else {
@@ -534,7 +608,10 @@ class ModuleEngine(
             }
             poolChanged.signalAll()
         }
-        if (stop) instance.executor.shutdownNow()
+        if (stop) {
+            instance.executor.shutdownNow()
+            destroyWebView(instance)
+        }
     }
 
     private fun retireInstance(instance: Instance) {
@@ -633,6 +710,7 @@ class ModuleEngine(
         if (!rhinoLoadFailed) {
             try {
                 loadRhino(instance)
+                noteInstanceLoaded(instance)
                 return
             } catch (e: Exception) {
                 rhinoLoadFailed = true
@@ -655,6 +733,16 @@ class ModuleEngine(
             instance.loadErrorAt = System.currentTimeMillis()
             throw ModuleException(message)
         }
+        noteInstanceLoaded(instance)
+    }
+
+    /** 285 验线B：实例首次成功加载计数（暖池门槛，见
+     *  loadedInstanceCount）。同实例只计一次，失败重试
+     *  成功后补计；只在实例 executor 线程调用。 */
+    private fun noteInstanceLoaded(instance: Instance) {
+        if (instance.loadedCounted) return
+        instance.loadedCounted = true
+        loadedInstanceCount.incrementAndGet()
     }
 
     /** Rhino 通道加载：建上下文、注入 host shim、按 Go 方式包装模块代码。 */
@@ -960,8 +1048,16 @@ class ModuleEngine(
             "progress", "sendCode", "login", "importCookie",
         )
 
-        /** 同模块并行实例上限（对齐 Go moduleInstanceLimit / iOS 池 limit）。 */
+        /** 同模块常态并行实例上限（对齐 Go moduleInstanceLimit / iOS 池 limit）。 */
         private const val INSTANCE_LIMIT = 4
+
+        /**
+         * 峰时临时实例上限：切集/快速滑动时 resolve/detail
+         * 排队满 BURST_WAIT_MS 才扩到这里，峰后回收至常态
+         * 上限。每实例可能是一份 WebView，不宜再高。
+         */
+        private const val BURST_INSTANCE_LIMIT = 8
+        private const val BURST_WAIT_MS = 750L
 
         /** 加载失败实例的重试间隔，见 ensureLoaded。 */
         private const val LOAD_RETRY_MS = 60_000L

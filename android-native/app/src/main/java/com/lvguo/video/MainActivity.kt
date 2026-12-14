@@ -12,10 +12,14 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.activity.compose.setContent
@@ -74,8 +78,10 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.semantics.Role
@@ -344,6 +350,77 @@ private fun seedColor(name: String): Color = when (name) {
     else -> Color(0xFFFF664F)
 }
 
+/**
+ * 285 界面切换统一液态玻璃弹簧转场（tab/详情/播放器共用一
+ * 套口径，与 Glass 的 LvMotion.springSoft 同参：阻尼 .82/
+ * MediumLow 入场、.9/Medium 退出，不另起炉灶改 Glass）：
+ * 淡入 + 上浮 + 微缩放的 fade-through——旧页弹簧淡出下沉，
+ * 新页随即淡入上浮，中间透出同色背景，像玻璃层浮起落下，
+ * 不再死板硬跳。只动 graphicsLayer（alpha/translation/
+ * scale），不重组内容、不重建 Surface、不触发布局，首页
+ * feed 上下滑与播放器画面不受转场拖累；弹簧 overshoot 让
+ * scale/位移带一点回弹（alpha 钳 0..1）。减动效（系统关
+ * 动画，lvMotionDuration 归零）时直接到位、退出立即完成。
+ * transitionKey 变化（切 tab/换季）重跑入场；exiting 置真
+ * 跑退出，跑完回调 onExitFinished 才真关页。
+ */
+@Composable
+private fun LvPageTransition(
+    transitionKey: Any?,
+    exiting: Boolean = false,
+    onExitFinished: () -> Unit = {},
+    riseDp: Float = 28f,
+    scaleFrom: Float = 0.97f,
+    content: @Composable () -> Unit,
+) {
+    val reduced = lvMotionDuration(LvMotion.MEDIUM) == 0
+    // 按 key 记 Animatable：切页新页首帧即 0，不等 effect
+    // snap 闪一帧全不透明；退出时 key 不变不重置
+    val progress = remember(transitionKey) {
+        Animatable(if (reduced) 1f else 0f)
+    }
+    val risePx = with(LocalDensity.current) { riseDp.dp.toPx() }
+    LaunchedEffect(transitionKey, exiting, reduced) {
+        when {
+            reduced -> {
+                progress.snapTo(1f)
+                if (exiting) onExitFinished()
+            }
+            exiting -> {
+                progress.animateTo(
+                    0f,
+                    spring(
+                        dampingRatio = 0.9f,
+                        stiffness = Spring.StiffnessMedium,
+                    ),
+                )
+                onExitFinished()
+            }
+            else -> {
+                // 不 snap：新 key 首帧已 0；退出中途取消则
+                // 从当前值弹簧回 1，不跳变
+                progress.animateTo(
+                    1f,
+                    spring(
+                        dampingRatio = 0.82f,
+                        stiffness = Spring.StiffnessMediumLow,
+                    ),
+                )
+            }
+        }
+    }
+    Box(
+        Modifier.fillMaxSize().graphicsLayer {
+            val p = progress.value
+            alpha = p.coerceIn(0f, 1f)
+            translationY = (1f - p) * risePx
+            val scale = scaleFrom + (1f - scaleFrom) * p
+            scaleX = scale
+            scaleY = scale
+        },
+    ) { content() }
+}
+
 @Composable
 fun LvguoApp(
     appState: AppState,
@@ -382,6 +459,24 @@ fun LvguoApp(
         )
     }
     var lastSharedBackup by remember { mutableStateOf("") }
+    // 285 详情/播放器退出转场：记正退出的页 key，弹簧淡出
+    // 下沉完才真关页（fade-through，底层随即淡入上浮）
+    var exitingKey by remember { mutableStateOf<Any?>(null) }
+    // 285 tab 覆盖层退出保留内容：退回首页时 tab 已变 HOME，
+    // 若按 tab 渲染内容当帧变空、只剩背景层淡出（内容硬
+    // 消失）。记最后一个非首页 tab，退出动画期间仍渲染它
+    var lastOverlayTab by remember { mutableStateOf(tab) }
+    SideEffect { if (tab != Tab.HOME) lastOverlayTab = tab }
+    // 安全网：退出 key 与当前页对不上（中途开了新页/起播
+    // 换了分支）立即清掉，防残留 key 把新页误退掉
+    LaunchedEffect(detailDrama?.id, playRequest?.drama?.id) {
+        val k = exitingKey ?: return@LaunchedEffect
+        if (k != detailDrama?.id?.let { "detail:$it" } &&
+            k != playRequest?.drama?.id?.let { "player:$it" }
+        ) {
+            exitingKey = null
+        }
+    }
 
     val context = LocalContext.current
     val settings = appState.settings
@@ -488,6 +583,7 @@ fun LvguoApp(
     )) {
       CompositionLocalProvider(LocalIsTv provides isTv, LocalIsPad provides isPad) {
         fun openDrama(d: UiDrama) {
+            exitingKey = null
             detailDrama = d
             appState.markFollowSeen(d.id)
             appState.openDrama(d)
@@ -501,6 +597,7 @@ fun LvguoApp(
                 appState.openDrama(d)
                 return
             }
+            exitingKey = null
             appState.beginPlay(d, index)
             playRequest = PlayRequest(
                 drama = d, chapters = chapters, chapterIndex = index,
@@ -575,8 +672,12 @@ fun LvguoApp(
             when {
                 login != null -> appState.onLoginClosed()
                 playRequest != null -> {
-                    com.lvguo.video.playback.PlaybackHolder.release(context)
-                    playRequest = null
+                    // 285 先弹簧退出，淡出完在 onExitFinished
+                    // 才释放+关页，画面不硬切黑；退出中再按
+                    // 返回忽略，免动画被打断
+                    if (exitingKey == null) {
+                        exitingKey = "player:${playRequest?.drama?.id}"
+                    }
                 }
                 rebindShowId != null -> rebindShowId = null
                 showLibrarySettings -> showLibrarySettings = false
@@ -587,10 +688,15 @@ fun LvguoApp(
                     fileBrowserSourceId = null
                 }
                 showResources -> showResources = false
-                else -> detailDrama = null
+                else -> if (exitingKey == null) {
+                    exitingKey = "detail:${detailDrama?.id}"
+                }
             }
         }
         val hazeState = remember { HazeState() }
+        // 285 tab 覆盖层显隐弹簧是否减动效（系统关动画）
+        val pageMotionReduced =
+            lvMotionDuration(LvMotion.MEDIUM) == 0
         // 边到边 insets 分工（只垫一次，勿叠加）：feed/播放器
         // 沉浸全屏不垫，视频铺到状态栏/导航栏下，悬浮控件各自
         // 避 insets（feed 顶行/信息胶囊在 HomeScreen、播放器
@@ -710,6 +816,22 @@ fun LvguoApp(
                         } else {
                             req
                         }
+                        // 285 播放器进出统一弹簧转场：幅度比
+                        // 内容页小（上浮 14dp/缩放 .99），只动
+                        // layer 不重建 Surface，画面不黑不重绑
+                        LvPageTransition(
+                            transitionKey = "player:${req.drama.id}",
+                            exiting = exitingKey ==
+                                "player:${req.drama.id}",
+                            onExitFinished = {
+                                com.lvguo.video.playback
+                                    .PlaybackHolder.release(context)
+                                playRequest = null
+                                exitingKey = null
+                            },
+                            riseDp = 14f,
+                            scaleFrom = 0.99f,
+                        ) {
                         PlayerScreen(
                             request = effective,
                             defaultSpeed = settings.defaultSpeed,
@@ -753,7 +875,12 @@ fun LvguoApp(
                                 appState.notePlaybackFailure(reason)
                             },
                             isFavorite = appState.isFavorite(req.drama.id),
-                            onBack = { playRequest = null },
+                            onBack = {
+                                if (exitingKey == null) {
+                                    exitingKey =
+                                        "player:${req.drama.id}"
+                                }
+                            },
                             onMiniPlayer = { appState.showMiniPlayer(it) },
                             onChapterChange = {
                                 when {
@@ -838,6 +965,7 @@ fun LvguoApp(
                                 }
                             },
                         )
+                        }
                     }
                     showDiagnostics -> DiagnosticsScreen(
                         text = appState.diagnosticsText,
@@ -1015,6 +1143,17 @@ fun LvguoApp(
                         }
                         // 261: key(detail.id) 防详情状态跨剧残留
                         key(detail.id) {
+                        // 285 详情进出统一弹簧转场（淡入上浮
+                        // 缩放/退出下沉淡出，换季 key 变重跑）
+                        LvPageTransition(
+                            transitionKey = "detail:${detail.id}",
+                            exiting = exitingKey ==
+                                "detail:${detail.id}",
+                            onExitFinished = {
+                                detailDrama = null
+                                exitingKey = null
+                            },
+                        ) {
                         DetailScreen(
                             drama = if (appState.detailDrama?.id == detail.id) {
                                 appState.detailDrama ?: detail
@@ -1038,7 +1177,12 @@ fun LvguoApp(
                             } else {
                                 null
                             },
-                            onBack = { detailDrama = null },
+                            onBack = {
+                                if (exitingKey == null) {
+                                    exitingKey =
+                                        "detail:${detail.id}"
+                                }
+                            },
                             onPlayAt = { index, pos -> play(detail, chapters, index, pos) },
                             onSwitchSeason = { openDrama(it) },
                             onLookupSeasons = { appState.lookupSeasons(it) },
@@ -1073,17 +1217,20 @@ fun LvguoApp(
                             onShare = { onShare(detail) },
                         )
                         }
+                        }
                     }
                     else -> Box(Modifier.fillMaxSize()) {
-                        // 279 首页保活：常驻组合不销毁，切走只透明
-                        // 沉底（feedActive=false 已暂停），回首页
-                        // 不重建 Pager/播放器/封面，免卡顿
+                        // 279 首页保活：常驻组合不销毁（feedActive
+                        // =false 已暂停），回首页不重建 Pager/播放
+                        // 器/封面，免卡顿。285 不再切 alpha 藏首页：
+                        // Surface 容器 alpha 翻转易闪黑，且覆盖层
+                        // 淡入淡出时正需首页画面在底下透出做交叉
+                        // 淡化；非首页时覆盖层不透明背景整面盖住，
+                        // 指针屏障+清语义照旧，首页不做任何变换，
+                        // 上下滑手感与 Surface 均不受转场影响
                         Box(
                             Modifier.fillMaxSize()
                                 .zIndex(if (tab == Tab.HOME) 1f else 0f)
-                                .graphicsLayer {
-                                    alpha = if (tab == Tab.HOME) 1f else 0f
-                                }
                                 .then(
                                     if (tab == Tab.HOME) Modifier
                                     else Modifier.clearAndSetSemantics { },
@@ -1201,12 +1348,73 @@ fun LvguoApp(
                             )
                         }
                         }
-                        if (tab != Tab.HOME) {
+                        // 285 tab 切换统一弹簧转场：覆盖层入场只
+                        // 淡入（上浮缩放由内层 LvPageTransition
+                        // 按 tab key 重跑，tab 间互切也生效），
+                        // 退回首页整层淡出+下沉+微缩，底下首页
+                        // 画面透出交叉淡化，不硬跳不黑屏；减动
+                        // 效全部归零直达
+                        AnimatedVisibility(
+                            visible = tab != Tab.HOME,
+                            modifier = Modifier.fillMaxSize()
+                                .zIndex(1f),
+                            enter = fadeIn(
+                                if (pageMotionReduced) {
+                                    tween<Float>(0)
+                                } else {
+                                    spring<Float>(
+                                        dampingRatio = 0.82f,
+                                        stiffness = Spring
+                                            .StiffnessMediumLow,
+                                    )
+                                },
+                            ),
+                            exit = fadeOut(
+                                if (pageMotionReduced) {
+                                    tween<Float>(0)
+                                } else {
+                                    spring<Float>(
+                                        dampingRatio = 0.9f,
+                                        stiffness = Spring
+                                            .StiffnessMedium,
+                                    )
+                                },
+                            ) + slideOutVertically(
+                                if (pageMotionReduced) {
+                                    tween<IntOffset>(0)
+                                } else {
+                                    spring<IntOffset>(
+                                        dampingRatio = 0.9f,
+                                        stiffness = Spring
+                                            .StiffnessMedium,
+                                    )
+                                },
+                            ) { it / 24 } + scaleOut(
+                                if (pageMotionReduced) {
+                                    tween<Float>(0)
+                                } else {
+                                    spring<Float>(
+                                        dampingRatio = 0.9f,
+                                        stiffness = Spring
+                                            .StiffnessMedium,
+                                    )
+                                },
+                                targetScale = 0.97f,
+                            ),
+                        ) {
                         Box(
-                            Modifier.fillMaxSize().zIndex(1f)
+                            Modifier.fillMaxSize()
                                 .background(scheme.background),
                         ) {
-                        when (tab) {
+                        LvPageTransition(
+                            transitionKey =
+                                if (tab != Tab.HOME) tab
+                                else lastOverlayTab,
+                        ) {
+                        when (
+                            if (tab != Tab.HOME) tab
+                            else lastOverlayTab
+                        ) {
                         Tab.HOME -> Unit
                         Tab.HISTORY -> HistoryScreen(
                             items = appState.historyItems,
@@ -1381,6 +1589,7 @@ fun LvguoApp(
                             },
                             onBossKey = { onBossKey() },
                         )
+                        }
                         }
                         }
                         }

@@ -77,7 +77,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -104,6 +103,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -138,6 +138,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.ViewConfiguration
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -389,6 +391,22 @@ fun PlayerScreen(
         }
     }
     val endedTrigger = remember { object { var fn: (() -> Unit)? = null } }
+    // 285 播完门闩：同一集同一次装载（loadStartedAt 为装载标记）
+    // 只处理一次 ended。切集时预置为（目标集，旧装载标记），
+    // 新集变体未到、旧流仍在播期间迟到的 STATE_ENDED/END_FILE
+    // 据此吞掉，不许拿新集号再跳一集；新集真正装载后标记变化
+    // 自动重新武装。重复 ended 同理吞掉（否则「播完本集」定时
+    // 首触发已消费、次触发会落进自动下一集）。
+    val endedGate = remember {
+        object {
+            var chapter: Int = -1
+            var loadMark: Long = 0L
+            // true=本装载的 ended 已消费；false=切集预置的
+            // 迟到吞噬。用户 seek 回去重看时只清已消费的，
+            // 预置的不能清（清了旧流迟到 ended 会串集）
+            var consumed: Boolean = false
+        }
+    }
 
     // Batch 7 影子预开（4.23，对齐 iOS PlaybackEngine.prepareNextEpisodeShadow）：
     // 当前集首帧后把下一集在静音暂停的影子播放器里预开到 STATE_READY，
@@ -567,6 +585,16 @@ fun PlayerScreen(
         if (playing) doPause() else doPlay()
     }
     fun doSeek(ms: Long) {
+        // 285 播完后 seek 回去重看：重新武装播完门闩，
+        // 否则第二次播到片尾被门闩吞掉、不自动下一集。
+        // 只清已消费的，切集预置的迟到吞噬不清
+        if (endedGate.consumed) {
+            endedGate.chapter = -1
+            endedGate.consumed = false
+        }
+        // 同步轮询位置：恢复链 keepPos 取 maxOf(curPos,
+        // positionMs)，seek 后不更新会拿 seek 前旧位置续播
+        positionMs = ms.coerceAtLeast(0L)
         val engine = mpvEngine
         if (engine != null) {
             engine.seekTo(ms)
@@ -928,6 +956,14 @@ fun PlayerScreen(
         variantIndex = 0
         pendingStartMs = startMs
         positionMs = startMs
+        // 285 新集时长未知先清零：不清则旧集时长残留，跳片尾/
+        // 提前结束判定会拿旧时长算新集（进度 UI 均有 >0 守卫）
+        durationMs = 0L
+        // 285 播完门闩预置（须在影子接管改 loadStartedAt 之前，
+        // 记的是旧装载标记）：旧流迟到 ended 吞掉，见 endedGate
+        endedGate.chapter = target
+        endedGate.loadMark = loadStartedAt
+        endedGate.consumed = false
         if (canAdopt && shadowPlayer != null) {
             // 接管系统内核影子前先放掉 mpv，免双声道
             releaseMpv()
@@ -994,6 +1030,9 @@ fun PlayerScreen(
         recoveryInFlight = false
         overrideVariant = chosen; overrideChapter = chapterIndex
         pendingStartMs = keepPosMs
+        // 285 位置状态同步到续播点：不清则提前结束判定
+        // maxOf(curPos, positionMs) 会拿重装前的旧位置误判
+        positionMs = keepPosMs
         firstFrameSeen = false
         loadTick++
     }
@@ -1047,7 +1086,10 @@ fun PlayerScreen(
                     }
             )
         }
-        val keepPos = curPosMs()
+        // 285 mpv 失败 END 后文件已卸载、curPosMs() 归零，
+        // 只取它恢复重装会从 0 重播；轮询 positionMs 是
+        // 卸载前最后位置（切集/重装时已同步重置，不串集）
+        val keepPos = maxOf(curPosMs(), positionMs)
         if (isLocalSource) {
             // 本地/文件源无重取址可用，直接落失败页（Flutter 口径）
             terminalFailure(reason, raw)
@@ -1291,17 +1333,52 @@ fun PlayerScreen(
         }
     }
     endedTrigger.fn = {
-        when {
-            sleepEndEpisode -> {
-                sleepEndEpisode = false
-                doPause()
+        // 285 门闩：迟到（切集后旧流才结束）/重复 ended 吞掉，
+        // 见 endedGate。A-B 循环不记门闩（回跳后还要再循环），
+        // 其余分支先记门闩再执行，防执行中重入/次触发串集
+        val abA = abAMs
+        val abB = abBMs
+        if (endedGate.chapter == chapterIndex &&
+            endedGate.loadMark == loadStartedAt
+        ) {
+            Unit
+        } else if (sleepEndEpisode) {
+            endedGate.chapter = chapterIndex
+            endedGate.loadMark = loadStartedAt
+            endedGate.consumed = true
+            sleepEndEpisode = false
+            doPause()
+        } else if (mpvEngine == null && abA != null && abB != null &&
+            abB > abA && maxOf(curPosMs(), positionMs) >= abB - 2_000L
+        ) {
+            // A-B 的 B 点贴到片尾时轮询回跳赶不上 ended：
+            // 系统内核 seek 回 A 继续循环，不自动下一集。
+            // mpv 播完已卸载文件（keep-open=no）seek 无效，
+            // 仍走下方正常结束分支，不在此拦
+            doSeek(abA)
+            positionMs = abA
+            doPlay()
+        } else {
+            endedGate.chapter = chapterIndex
+            endedGate.loadMark = loadStartedAt
+            endedGate.consumed = true
+            when {
+                // 285 mpv 的 onEnded 已由引擎按 eof/最后已知
+                // 位置判定为自然结束（失败走 onError 不到这里），
+                // UI 不再复判提前结束：播完文件卸载后轮询会把
+                // positionMs 刷成 0、durationMs 可能残留，复判
+                // 会误进恢复链重播本集、永不自动下一集。
+                // 系统内核 STATE_ENDED 无此分类，保留提前结束
+                // 判定（截断流位置停在截断点）
+                mpvEngine == null && durationMs > 0 &&
+                    durationMs - maxOf(curPosMs(), positionMs) >
+                    30_000L && !isLocalSource ->
+                    startRecovery("early_completion", "视频提前结束", null)
+                autoAdvance &&
+                    chapterIndex < request.chapters.lastIndex ->
+                    switchChapter(chapterIndex + 1)
+                else -> doPause()
             }
-            durationMs > 0 && durationMs - curPosMs() > 30_000L &&
-                !isLocalSource ->
-                startRecovery("early_completion", "视频提前结束", null)
-            autoAdvance && chapterIndex < request.chapters.lastIndex ->
-                switchChapter(chapterIndex + 1)
-            else -> doPause()
         }
     }
 
@@ -2006,10 +2083,27 @@ fun PlayerScreen(
                 }
             }
             // 手势层（对齐 iOS 仲裁）：双击外侧 1/4 快进退/中间播停，
-            // 长按倍速（开关+区域），竖滑：竖屏多集恒切集、横屏中间带切集、
-            // 两侧亮度/音量，其余 swipeLevels 优先于 swipeEpisodes。锁定后禁用。
-            // 全屏手势域（对齐 iOS）；单击切换 chrome 显隐
+            // 长按倍速（开关+区域），竖滑：竖屏多集全宽切集、横屏
+            // 中间大区切集（285 扩至两侧各留 12%/≤72dp 亮度音量
+            // 边带，旧中间带仅 boostZoneWidth 默认 34% 宽）、边带
+            // 亮度/音量，其余 swipeLevels 优先于 swipeEpisodes。
+            // 锁定后禁用。全屏手势域（对齐 iOS）；单击切换 chrome
+            // 显隐。chrome 按钮/进度/面板在手势层之上，点按与
+            // 进度拖动优先，不被切集抢
             if (!locked) {
+                // 285 起拖门槛：touchSlop 压到 60%，轻滑即跟手
+                // 切集；单击/双击静止点按不受影响，移动即取消
+                // 点按让给拖动。只作用于手势层，不动全局
+                val baseViewConfig = LocalViewConfiguration.current
+                val gestureViewConfig = remember(baseViewConfig) {
+                    object : ViewConfiguration by baseViewConfig {
+                        override val touchSlop: Float =
+                            baseViewConfig.touchSlop * 0.6f
+                    }
+                }
+                CompositionLocalProvider(
+                    LocalViewConfiguration provides gestureViewConfig,
+                ) {
                 Box(
                     Modifier.fillMaxSize()
                         .pointerInput(
@@ -2127,16 +2221,18 @@ fun PlayerScreen(
                                         },
                                         onDragEnd = {
                                             if (mode == 2) {
-                                                // 275 抖音判定：位移过
-                                                // 1/4 屏或甩速达标
-                                                // (1000px/s) 即切集，
+                                                // 275 抖音判定、285 降门槛：
+                                                // 位移过 14% 屏高（旧
+                                                // 1/4 屏，慢拖常回弹）
+                                                // 或甩速达标 (750px/s，
+                                                // 旧 1000) 即切集，
                                                 // 方向以甩速为准（快
                                                 // 甩可反转慢拖方向）
                                                 val velocityY =
                                                     velocityTracker
                                                         .calculateVelocity().y
                                                 val fling =
-                                                    abs(velocityY) > 1_000f
+                                                    abs(velocityY) > 750f
                                                 val direction = when {
                                                     fling && velocityY < 0 -> -1
                                                     fling && velocityY > 0 -> 1
@@ -2151,7 +2247,7 @@ fun PlayerScreen(
                                                         (fling ||
                                                             abs(totalDrag) >
                                                             pageHeightPx *
-                                                            0.25f)
+                                                            0.14f)
                                                 episodeDragging = false
                                                 episodeSettling = true
                                                 if (commit) {
@@ -2240,13 +2336,37 @@ fun PlayerScreen(
                                             } else {
                                                 val multiEpisode =
                                                     request.chapters.size > 1
-                                                val inCenterBand =
-                                                    abs(startX - size.width / 2f) <=
-                                                        size.width * boostZoneWidth / 2f
+                                                // 285 横屏切集区扩大：
+                                                // 旧中间带 = boostZoneWidth
+                                                // （默认 34% 宽），两侧
+                                                // 66% 全被亮度/音量占，
+                                                // 偏一点滑就调音量不切集。
+                                                // 改两侧各留 12% 宽、
+                                                // 封顶 72dp 的边带给
+                                                // 亮度/音量（横屏手机约
+                                                // 72dp 一侧足够起手），
+                                                // 中间约 76%~82% 全切集；
+                                                // swipeLevels 关时边带
+                                                // 为 0、全宽切集。竖屏
+                                                // 多集本就全宽不变；
+                                                // 单集无切集，竖滑仍全
+                                                // 宽亮度/音量。长按倍速
+                                                // 区仍认 boostZoneWidth
+                                                val levelEdge = if (swipeLevels) {
+                                                    (size.width * 0.12f)
+                                                        .coerceAtMost(
+                                                            72.dp.toPx(),
+                                                        )
+                                                } else {
+                                                    0f
+                                                }
+                                                val inEpisodeZone =
+                                                    startX in levelEdge..
+                                                        (size.width - levelEdge)
                                                 mode = when {
-                                                    !isLandscape && multiEpisode -> 2
-                                                    isLandscape && inCenterBand &&
-                                                        multiEpisode -> 2
+                                                    multiEpisode &&
+                                                        (!isLandscape ||
+                                                            inEpisodeZone) -> 2
                                                     swipeLevels -> 1
                                                     swipeEpisodes && multiEpisode -> 2
                                                     else -> 3
@@ -2356,8 +2476,10 @@ fun PlayerScreen(
                                                     episodeDragY
                                                         .snapTo(shownDrag)
                                                 }
+                                                // 285 提示门槛与提交门槛
+                                                // 同步 14%（旧 25%）
                                                 val threshold =
-                                                    pageHeightPx * 0.25f
+                                                    pageHeightPx * 0.14f
                                                 gestureText = when {
                                                     totalDrag < -threshold ->
                                                         if (chapterIndex <
@@ -2382,6 +2504,7 @@ fun PlayerScreen(
                             }
                         }
                 )
+                } // CompositionLocalProvider（285 touchSlop）
             }
             if (bufferingShown && failureText.isBlank() && !recovering &&
                 !(firstFrameSeen && playing)
