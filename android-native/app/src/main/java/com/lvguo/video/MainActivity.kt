@@ -574,7 +574,7 @@ fun LvguoApp(
             !showLibrarySettings
         val immersive = !isTv && login == null &&
             (playRequest != null ||
-                (tab == Tab.HOME && noSubPage && homeFeedOverlay))
+                (tab == Tab.HOME && noSubPage)) // 263 首页恒边到边，顶栏下透内容
         val showingDetail = !isTv && login == null &&
             playRequest == null && detailDrama != null &&
             !showResources && !showFileSources && !showDiagnostics &&
