@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 350 // 2.7.0 修空body GET被改POST致红果同步404
+        versionCode = 351 // 2.7.0 抖音sso登录卡片顶部对齐限高滚动
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

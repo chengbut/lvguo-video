@@ -296,6 +296,111 @@ fun LoginWebViewScreen(
                     // 移动登录页不碰。模态可能晚出现：JS 内
                     // MutationObserver+定时重试，Kotlin 侧
                     // onPageFinished 后再延迟重注入两次。
+                    // 351 sso专用页:卡片含登录按钮+用户协议,
+                    // 比视口高时fixed顶部对齐限高内部滚动;
+                    // 祖先flex居中改顶部对齐,body可滚动。
+                    fun injectSsoLoginFix(
+                        target: WebView,
+                        logResult: Boolean,
+                    ) {
+                        if (!ssoLoginPage) return
+                        val script = """
+                            (function(){try{
+                            var fix=function(){
+                            var vw=window.innerWidth||0;
+                            var vh=window.innerHeight||0;
+                            if(!vw||!vh)return '0x0';
+                            var set=function(el,p,v){
+                            el.style.setProperty(p,v,'important');};
+                            var inputs=document.querySelectorAll('input');
+                            var firstTop=-9999,firstBottom=-9999;
+                            for(var i=0;i<inputs.length;i++){
+                            var ir=inputs[i].getBoundingClientRect();
+                            if(ir.width>0&&firstTop===-9999){
+                            firstTop=Math.round(ir.top);
+                            firstBottom=Math.round(ir.bottom);}}
+                            var anchor=null;
+                            var els=document.querySelectorAll(
+                            'button,div,span,a');
+                            for(var j=0;j<els.length;j++){
+                            var t=(els[j].innerText||'').trim();
+                            if(t==='登录'){anchor=els[j];break;}}
+                            if(!anchor&&inputs.length)anchor=inputs[0];
+                            if(!anchor)return vw+'x'+vh+'/in'+
+                            inputs.length+':'+firstTop+'-'+
+                            firstBottom+'/nocard';
+                            var card=null,el=anchor.parentElement;
+                            var depth=0;
+                            while(el&&el!==document.body&&
+                            el!==document.documentElement&&depth<16){
+                            depth++;
+                            var r=el.getBoundingClientRect();
+                            var txt=el.innerText||'';
+                            if(txt.indexOf('用户协议')>=0&&
+                            r.width>=240&&r.height>=200&&
+                            r.width<=vw+80)card=el;
+                            el=el.parentElement;}
+                            if(!card)return vw+'x'+vh+'/in'+
+                            inputs.length+':'+firstTop+'-'+
+                            firstBottom+'/nocard';
+                            var cr=card.getBoundingClientRect();
+                            var p=card.parentElement;
+                            while(p&&p!==document.documentElement){
+                            set(p,'align-items','flex-start');
+                            set(p,'justify-content','flex-start');
+                            set(p,'min-height','0');
+                            p=p.parentElement;}
+                            set(document.documentElement,'height','auto');
+                            set(document.documentElement,'overflow-y','auto');
+                            if(document.body){
+                            set(document.body,'height','auto');
+                            set(document.body,'min-height','0');
+                            set(document.body,'overflow-y','auto');}
+                            var fixed=0;
+                            if(cr.top<0||cr.height>vh-16){
+                            set(card,'position','fixed');
+                            set(card,'top','8px');
+                            set(card,'left','8px');
+                            set(card,'right','8px');
+                            set(card,'width','auto');
+                            set(card,'max-width','none');
+                            set(card,'max-height','calc(100vh - 16px)');
+                            set(card,'overflow-y','auto');
+                            set(card,'margin','0');
+                            set(card,'transform','none');
+                            set(card,'z-index','2147483647');
+                            fixed=1;}
+                            window.scrollTo(0,0);
+                            if(card.scrollTop)card.scrollTop=0;
+                            return vw+'x'+vh+'/in'+inputs.length+
+                            ':'+firstTop+'-'+firstBottom+'/card'+
+                            Math.round(cr.top)+'+'+
+                            Math.round(cr.height)+'/fixed'+fixed;};
+                            var out=fix();
+                            if(!window.__lvguoSsoFix){
+                            window.__lvguoSsoFix=1;
+                            var n=0;
+                            var timer=setInterval(function(){
+                            fix();if(++n>=20)clearInterval(timer);
+                            },500);
+                            if(window.MutationObserver){
+                            var mo=new MutationObserver(function(){
+                            fix();});
+                            mo.observe(document.documentElement,
+                            {childList:true,subtree:true});}}
+                            return out;
+                            }catch(e){return 'err:'+e.message;}})()
+                        """.trimIndent()
+                        target.evaluateJavascript(script) { result ->
+                            if (logResult) {
+                                DiaryStore.add(
+                                    "登录页sso卡片修正：" +
+                                        (result ?: "null")
+                                            .trim('"'),
+                                )
+                            }
+                        }
+                    }
                     fun injectDesktopModalFix(
                         target: WebView,
                         logResult: Boolean,
@@ -656,6 +761,21 @@ fun LoginWebViewScreen(
                             // 晚出现靠 JS 内 observer/定时，
                             // 这里再延迟重注入两次兜底（SPA
                             // 跳 passport 子域会再走一遍）。
+                            // 351 sso页桌面UA排版卡片比视口高,
+                            // 居中后顶部手机号/验证码行被裁,
+                            // 只剩登录按钮(真机截图)。注入
+                            // 顶部对齐+限高滚动,同桌面模态口径
+                            if (ssoLoginPage && view != null) {
+                                injectSsoLoginFix(view, true)
+                                view.postDelayed(
+                                    { injectSsoLoginFix(view, false) },
+                                    1500L,
+                                )
+                                view.postDelayed(
+                                    { injectSsoLoginFix(view, false) },
+                                    4000L,
+                                )
+                            }
                             if (desktopModalPage && view != null) {
                                 injectDesktopModalFix(view, true)
                                 view.postDelayed(
