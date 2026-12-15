@@ -647,7 +647,7 @@ struct AuthorProfileSheet: View {
                     Text(following ? "已关注" : "关注")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(
-                            following ? .primary : .white)
+                            following ? Color.primary : Color.white)
                         .padding(.horizontal, 22)
                         .padding(.vertical, 8)
                         .background(
