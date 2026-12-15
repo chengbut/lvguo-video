@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.7",
+  "version": "4.0.8",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.7.zip",
-  "sha256": "8eddca4d68f38519d956950b6b8096dda84c26df52333127af357f2ed0c9cef0",
-  "size": 280710,
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.8.zip",
+  "sha256": "6e5b06f4d35430beb7172747a11098318bfd9f9990703e2d3f5fdfbe2ad6da6e",
+  "size": 282639,
   "released_at": "2026-12-15T12:28:14+00:00",
-  "note": "4.0.7 修短信登录会话校验404：资料接口账号片404换内容片、再走全签名profile路由，404/403/429保会话(profilePending)不作废登录态。"
+  "note": "4.0.8 账号/历史同步核查补齐:顶层导出补history/pushHistory别名,能力声明齐全;含4.0.6源保护/4.0.5下架恢复。"
 }
