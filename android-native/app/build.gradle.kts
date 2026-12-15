@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 355 // 2.7.0 短视频模式 震动手势弹幕防互踢追剧
+        versionCode = 356 // 2.7.0 短视频模式 震动手势弹幕防互踢追剧
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
