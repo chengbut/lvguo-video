@@ -500,6 +500,8 @@ class AppState(context: Context) {
      *  落盘流过期重验判定共用；现取成功即刷新为当前时刻。 */
     private val streamSavedAt = HashMap<String, Long>()
     private var feedPoolSaveJob: Job? = null
+    // 335 类别残缺自动重拉任务句柄
+    private var categoryRetryJob: Job? = null
     private var loaded = false
     private var homePage = 0
     private var homeGeneration = 0
@@ -980,6 +982,19 @@ class AppState(context: Context) {
                         UiCategory(it.id, it.name, it.group)
                     })
                 categories = moduleCategories
+                DiaryStore.add(
+                    "首页类别（无缓存拉取 ${engine.manifest.id} " +
+                        "${engine.manifest.version}）：" +
+                        "${categories.take(6).joinToString("、") { it.name }}" +
+                        "…共${categories.size}",
+                )
+                if (categories.any { it.group == "推荐" } &&
+                    categories.none {
+                        it.group == "短剧类型" || it.group == "题材"
+                    }
+                ) {
+                    scheduleCategoryRetry()
+                }
                 selectedCategoryId = when {
                     moduleCategories.any {
                         it.id == selectedCategoryId
@@ -1214,6 +1229,22 @@ class AppState(context: Context) {
      * 原序；失败/空表保留缓存分类。选中已不在新表时
      * 回落模块首类并返回 true（调用方据此不混旧流池）。
      */
+    /** 335 类别残缺 20 秒后自动重拉一次（防重复排队）。 */
+    private fun scheduleCategoryRetry() {
+        if (categoryRetryJob?.isActive == true) return
+        categoryRetryJob = scope.launch {
+            delay(20_000L)
+            val generation = homeGeneration
+            val selectionChanged = refreshCategories(generation)
+            if (selectionChanged && generation == homeGeneration) {
+                loadFirstPage(
+                    generation = generation,
+                    keepItemsOnFailure = true,
+                )
+            }
+        }
+    }
+
     private suspend fun refreshCategories(
         generation: Int,
     ): Boolean {
@@ -1253,9 +1284,16 @@ class AppState(context: Context) {
                 DiaryStore.add("首页类别新表残缺，保留更全旧表")
             }
             DiaryStore.add(
-                "首页类别（模块刷新）：${categories.take(6).joinToString("、") { it.name }}" +
+                "首页类别（模块刷新 ${engine.manifest.id} " +
+                    "${engine.manifest.version}）：" +
+                    "${categories.take(6).joinToString("、") { it.name }}" +
                     "…共${categories.size} 选中=$selectedCategoryId",
             )
+            // 335 新表仍残缺且无更全旧表:20 秒后自动重拉,
+            // 不等用户切源/重启(题材接口 404 多为一时风控)
+            if (freshIncomplete && !currentFuller) {
+                scheduleCategoryRetry()
+            }
             if (categories.none { it.id == selectedCategoryId }) {
                 selectedCategoryId =
                     categories.firstOrNull()?.id ?: ""
