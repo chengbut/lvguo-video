@@ -330,7 +330,7 @@ private fun SourceListScreen(
                             TextButton(onClick = { menuOpen = true }) {
                                 Text("更多")
                             }
-                            DropdownMenu(modifier = Modifier.hapticTouch(), containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f), shape = RoundedCornerShape(20.dp),
+                            DropdownMenu(modifier = Modifier.hapticTouch(), containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.84f), shape = RoundedCornerShape(20.dp),
                                 expanded = menuOpen,
                                 onDismissRequest = { menuOpen = false },
                             ) {
@@ -936,7 +936,7 @@ private fun FileBrowserScreen(
                                     tint = MaterialTheme.colorScheme
                                         .onSurfaceVariant,
                                 )
-                                DropdownMenu(modifier = Modifier.hapticTouch(), containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f), shape = RoundedCornerShape(20.dp),
+                                DropdownMenu(modifier = Modifier.hapticTouch(), containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.84f), shape = RoundedCornerShape(20.dp),
                                     expanded = menuOpen,
                                     onDismissRequest = { menuOpen = false },
                                 ) {

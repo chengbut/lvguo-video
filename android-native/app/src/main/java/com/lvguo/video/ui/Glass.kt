@@ -176,19 +176,11 @@ fun glassDark(): Boolean {
 // 过重（亮 .34/.14/.24）压在彩色内容上发灰发闷；降到近透明，
 // 只留一层极淡白雾，玻璃感靠细亮边 + 上沿柔光撑。
 private fun glassGradientColorsFor(dark: Boolean): List<Color> =
-    if (dark) {
-        listOf(
-            Color.White.copy(alpha = 0.10f),
-            Color.White.copy(alpha = 0.03f),
-            Color.White.copy(alpha = 0.07f),
-        )
-    } else {
-        listOf(
-            Color.White.copy(alpha = 0.20f),
-            Color.White.copy(alpha = 0.07f),
-            Color.White.copy(alpha = 0.14f),
-        )
-    }
+    // 307 只剩顶部柔光（微信胶囊上沿），不再整面刷白
+    listOf(
+        Color.White.copy(alpha = if (dark) 0.08f else 0.12f),
+        Color.Transparent,
+    )
 
 /** 玻璃表面三色：顶面、底面、高光描边（兼容旧调用）。 */
 
@@ -204,7 +196,7 @@ private fun Modifier.specularOverlay(shape: Shape, dark: Boolean): Modifier {
     return this.drawWithCache {
         val sheenBrush = Brush.verticalGradient(
             listOf(
-                Color.White.copy(alpha = if (dark) 0.08f else 0.22f),
+                Color.White.copy(alpha = if (dark) 0.08f else 0.10f), // 307 高光减半不冲灰
                 Color.Transparent,
             ),
             startY = 0f,
@@ -213,7 +205,7 @@ private fun Modifier.specularOverlay(shape: Shape, dark: Boolean): Modifier {
         val topLineBrush = Brush.horizontalGradient(
             listOf(
                 Color.Transparent,
-                Color.White.copy(alpha = if (dark) 0.45f else 0.80f),
+                Color.White.copy(alpha = if (dark) 0.45f else 0.45f),
                 Color.Transparent,
             ),
             startX = 0f,
@@ -254,7 +246,7 @@ private fun Modifier.specularOverlay(shape: Shape, dark: Boolean): Modifier {
                     size.height / 2f, size.height / 2f,
                 ),
                 style = Stroke(width = ringPx),
-                alpha = 0.35f,
+                alpha = if (dark) 0.35f else 0.18f, // 307 折射环减淡
             )
         }
     }
@@ -270,9 +262,11 @@ private fun Modifier.specularOverlay(shape: Shape, dark: Boolean): Modifier {
 // 264：细亮边——顶边最亮、中段近隐、底边极淡暗，衬厚度
 // 不画死框（参照截图胶囊边缘就是一圈透亮细线）。
 private fun glassBorderColors(dark: Boolean): List<Color> = listOf(
-    Color.White.copy(alpha = if (dark) 0.55f else 0.85f),
-    Color.White.copy(alpha = if (dark) 0.16f else 0.35f),
-    Color.Black.copy(alpha = if (dark) 0.20f else 0.08f),
+    Color.White.copy(alpha = if (dark) 0.55f else 0.55f), // 307 细亮边不刷白
+    // 307 中段改细灰线定边（微信胶囊边），白边画白面糊成团
+    if (dark) Color.White.copy(alpha = 0.16f)
+    else Color.Black.copy(alpha = 0.07f),
+    Color.Black.copy(alpha = if (dark) 0.20f else 0.10f),
 )
 
 /** 按实测尺寸画 1dp 玻璃描边（有限渐变终点，圆角取 shape 顶角）。 */
@@ -319,16 +313,16 @@ fun Modifier.glassSurface(
     shape: Shape = RoundedCornerShape(20.dp),
     elevation: Dp = 6.dp,
     specular: Boolean = false,
-    // 282 加实：底钮等关键控件垫近不透明底，不透字
+    // 307 全 App 液态玻璃统一微信胶囊效果：半透灰白/
+    // 深灰磨砂、透出底下内容、细灰边+顶部柔光、灰选中
+    // 药丸；实体感靠边框/阴影/药丸，不靠刷白刷实。
+    // 三档只差浓度：默认 .44 / dense .52 / solid .68，
+    // 弹窗 .84、菜单 .84 同口径，不再有 .94 全白全实
     solid: Boolean = false,
-    // 304 首页控件加实体感：垫约七成实底，仍透一点视频
-    // 色、保留折射边；纯渐变暗档白 .10/.03/.07 压在
-    // 视频上近乎全透，控件像浮字。solid 的 .94 太死板，
-    // 首页顶栏/圆钮/胶囊走 dense 这一档
     dense: Boolean = false,
 ): Modifier {
     val dark = glassDark()
-    val shadowColor = Color.Black.copy(alpha = if (dark) 0.22f else 0.10f)
+    val shadowColor = Color.Black.copy(alpha = if (dark) 0.22f else 0.14f) // 307 实体感交阴影
     val gradient = remember(dark) { glassGradientColorsFor(dark) }
     var m = this
         .shadow(
@@ -340,10 +334,10 @@ fun Modifier.glassSurface(
             // 切勿用无穷大坐标：部分 GPU 驱动（魅族实测）shader 直接
             // 渲染错乱，玻璃面遍布全 App 会整屏乱。用实测有限对角，
             // 并按尺寸缓存 Brush，滚动/重组时不逐帧分配。
-            val faceBrush = Brush.linearGradient(
+            val faceBrush = Brush.verticalGradient(
                 gradient,
-                start = Offset.Zero,
-                end = Offset(size.width, size.height),
+                startY = 0f,
+                endY = size.height * 0.55f,
             )
             val borderBrush = Brush.verticalGradient(
                 glassBorderColors(dark),
@@ -351,13 +345,17 @@ fun Modifier.glassSurface(
                 endY = size.height,
             )
             onDrawBehind {
-                if (solid || dense) {
-                    drawRect(
-                        if (dark) Color(0xFF2B2B30)
-                        else Color.White,
-                        alpha = if (solid) 0.94f else 0.72f,
-                    )
-                }
+                // 307 微信胶囊面：灰白/深灰半透垫底（透内容）
+                // + 顶部一层柔光渐变，不叠旧三段白渐变防全白
+                drawRect(
+                    if (dark) Color(0xFF232328)
+                    else Color(0xFFF2F2F4),
+                    alpha = when {
+                        solid -> 0.68f
+                        dense -> 0.52f
+                        else -> 0.44f
+                    },
+                )
                 drawRect(faceBrush)
                 // 描边同理走有限终点（旧 border 渐变 endY=∞）
                 drawGlassBorder(shape, dark, borderBrush)
@@ -394,7 +392,7 @@ fun GlassChip(
     val morphMs = lvMotionDuration(LvMotion.MEDIUM)
     val face by animateColorAsState(
         targetValue = if (selected) {
-            if (dark) Color.White.copy(alpha = if (dense) 0.32f else 0.22f)
+            if (dark) Color.White.copy(alpha = if (dense) 0.28f else 0.22f)
             else Color.Black.copy(alpha = if (dense) 0.16f else 0.10f)
         } else {
             Color.Transparent
@@ -428,7 +426,7 @@ fun GlassChip(
                 // 不逐帧重建渐变 shader（有限 endY）
                 val brush = Brush.verticalGradient(
                     0f to Color.White.copy(
-                        alpha = if (dark) 0.18f else 0.30f,
+                        alpha = 0.10f, // 307 高光不冲掉选中灰药丸
                     ),
                     0.55f to Color.Transparent,
                     startY = 0f,
@@ -561,10 +559,10 @@ fun GlassBottomBar(
             backgroundColor = bg,
             tint = HazeTint(
                 when {
-                    dark && realBlur -> Color.Black.copy(alpha = 0.45f) // 304 首页底栏加实体感，原 .08 压视频上太透
-                    dark -> Color.Black.copy(alpha = 0.72f)
-                    realBlur -> Color.White.copy(alpha = 0.55f) // 301 奶白磨砂，304 加实体感原 .20
-                    else -> Color.White.copy(alpha = 0.85f)
+                    dark && realBlur -> Color.Black.copy(alpha = 0.34f) // 307 微信胶囊半透磨砂，304 的 .45 太死
+                    dark -> Color.Black.copy(alpha = 0.62f)
+                    realBlur -> Color(0xFFF2F2F4).copy(alpha = 0.42f) // 307 灰白半透透内容，304 纯白 .55 全白
+                    else -> Color(0xFFF2F2F4).copy(alpha = 0.78f)
                 }
             ),
             // 260：30->24dp 模糊 + 关噪点 shader，底栏压在
@@ -573,14 +571,14 @@ fun GlassBottomBar(
             // 273 Kyant 口径：真玻璃只给底栏/搜索等静态面，
             // blur 压到 8dp（2-8 档）保流畅；视频上走假玻璃
             // （glassSurface 渐变+折射边，不做 backdrop 采样）
-            blurRadius = 12.dp, // 301 微信式磨砂
-            noiseFactor = 0f,
+            blurRadius = 18.dp, // 307 磨砂靠模糊不靠刷白
+            noiseFactor = 0.02f,
         )
     }
     m = if (hazeState != null) {
         m.hazeEffect(state = hazeState, style = hazeStyle)
     } else {
-        m.glassSurface(shape, elevation = 0.dp, specular = true, solid = true) // 304 首页底栏假玻璃垫实底，原渐变压视频上太透
+        m.glassSurface(shape, elevation = 0.dp, specular = true, dense = true) // 307 首页底栏假玻璃半透灰白，同微信胶囊，不再 .94 全白
     }
     if (hazeState != null) {
         // 有限终点描边（旧 border 渐变 endY=∞，同 glassSurface）；
@@ -648,16 +646,16 @@ fun GlassBottomBar(
                     .clip(indicatorShape)
                     .background(
                         if (dark) {
-                            Color.White.copy(alpha = 0.30f) // 304 药丸加实
+                            Color.White.copy(alpha = 0.22f) // 307 灰药丸
                         } else {
-                            Color.Black.copy(alpha = 0.12f) // 301 浅灰药丸，304 加实
+                            Color(0xFFE6E6EA).copy(alpha = 0.88f) // 307 微信浅灰实面药丸
                         },
                         indicatorShape,
                     )
                     .drawWithCache {
                         val brush = Brush.verticalGradient(
                             0f to Color.White.copy(
-                                alpha = if (dark) 0.20f else 0.35f,
+                                alpha = 0.10f, // 307 药丸高光不冲灰
                             ),
                             0.55f to Color.Transparent,
                             startY = 0f,
@@ -667,7 +665,8 @@ fun GlassBottomBar(
                     }
                     .border(
                         1.dp,
-                        Color.White.copy(alpha = if (dark) 0.30f else 0.60f),
+                        if (dark) Color.White.copy(alpha = 0.30f)
+                        else Color.Black.copy(alpha = 0.04f),
                         indicatorShape,
                     )
             )
@@ -682,7 +681,7 @@ fun GlassBottomBar(
                         val brush = Brush.verticalGradient(
                             listOf(
                                 Color.White.copy(
-                                    alpha = if (dark) 0.14f else 0.30f,
+                                    alpha = if (dark) 0.14f else 0.12f, // 307 上沿高光带减淡
                                 ),
                                 Color.Transparent,
                             ),
@@ -759,9 +758,18 @@ fun GlassAlertDialog(
         title = title,
         text = text,
         modifier = modifier.hapticTouch()
-            .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(28.dp)),
+            .border(
+                1.dp,
+                if (glassDark()) Color.White.copy(alpha = 0.22f)
+                else Color.Black.copy(alpha = 0.07f),
+                RoundedCornerShape(28.dp),
+            ),
         shape = RoundedCornerShape(28.dp),
-        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        containerColor = if (glassDark()) {
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.84f)
+        } else {
+            Color(0xFFF2F2F4).copy(alpha = 0.84f) // 307 微信灰白半透弹窗
+        },
         tonalElevation = 0.dp,
     )
 }

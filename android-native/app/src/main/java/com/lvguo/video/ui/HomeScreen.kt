@@ -2,6 +2,12 @@ package com.lvguo.video.ui
 
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -424,6 +430,8 @@ fun GlassIconButton(
     icon: LvIcon,
     size: androidx.compose.ui.unit.Dp = 44.dp,
     contentDescription: String? = null,
+    // 307 嵌在玻璃胶囊内时关 dense，只留一层垫底防叠白
+    dense: Boolean = true,
     onClick: () -> Unit,
 ) {
     // 视觉圆钮按 iOS 36/38，触控区补到 44（外层透明可点，
@@ -442,7 +450,7 @@ fun GlassIconButton(
     ) {
         Box(
             Modifier.size(size)
-                .glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = true),
+                .glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = dense),
             contentAlignment = Alignment.Center,
         ) {
             LvIconView(icon, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface)
@@ -455,6 +463,7 @@ fun GlassIconButton(
 private fun EyeGlassButton(
     blurred: Boolean,
     size: androidx.compose.ui.unit.Dp = 44.dp,
+    dense: Boolean = true, // 307 胶囊内关 dense 防叠白
     onClick: () -> Unit,
 ) {
     val tint = MaterialTheme.colorScheme.onSurface
@@ -470,7 +479,7 @@ private fun EyeGlassButton(
     ) {
       Box(
         Modifier.size(size)
-            .glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = true),
+            .glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = dense),
         contentAlignment = Alignment.Center,
       ) {
         Canvas(Modifier.size(20.dp)) {
@@ -631,6 +640,7 @@ fun HomeScreen(
     var mode by remember(initialMode) { mutableStateOf(initialMode) }
     var searching by remember { mutableStateOf(false) }
     var showRankings by remember { mutableStateOf(false) }
+    var showCategoryPicker by remember { mutableStateOf(false) } // 307 类别弹窗
     var query by remember { mutableStateOf("") }
     val isTv = LocalIsTv.current
     val columns = gridColumns() // span lambda 非 Composable，先捕获列数
@@ -648,20 +658,10 @@ fun HomeScreen(
         // 305 网格模式顶部改悬浮胶囊（同下方导航栏）：删源名
         // 胶囊/标志/刷新等不起作用或重复控件，分类一排进胶囊
         val gridTop = !fileMode && !searching && mode == HomeMode.GRID && !isTv
-        // 305 题材分类置顶：悬疑/修仙/都市/校园等源里已有的
-        // 题材排前面（宿主不硬造分类，源没有就不出现；选中后
-        // 出什么序由源 catalogPage 决定，题材类一般热度序）
-        val sortedCategories = remember(categories) {
-            val genre = listOf(
-                "悬疑", "修仙", "都市", "校园", "古装", "逆袭",
-                "重生", "甜宠", "虐恋", "霸总", "玄幻", "武侠",
-                "言情", "喜剧", "动作", "科幻", "家庭", "职场",
-            )
-            categories.sortedBy { c ->
-                val i = genre.indexOfFirst { g -> c.name.contains(g) }
-                if (i >= 0) i else genre.size
-            }
-        }
+        // 307 类别按模块提供的原样原序（宿主不硬造、不重排
+        // 题材）；首项为合成「推荐」，选种类后 catalogPage
+        // 出该类别推荐，排序由源决定
+        val sortedCategories = categories
         LaunchedEffect(feedOverlay) { onFeedOverlayChange(feedOverlay) }
         @Composable
         fun HomeHeader() {
@@ -1509,10 +1509,16 @@ fun HomeScreen(
         }
     }
     if (gridTop) {
-        // 305 网格顶部悬浮液态玻璃胶囊（同下方导航栏：全圆角
-        // 实底玻璃+specular，左右边距 20）：分类一排横滚 +
-        // 榜单并排 + 右端搜索钮；statusBarsPadding 自避状态栏，
-        // 不重叠。源名胶囊/标志/刷新钮已删（重点击已选分类刷新）
+        // 307 网格顶部悬浮液态玻璃胶囊（同下方导航栏/微信
+        // 底胶囊：半透灰白磨砂+细亮边，左右边距 20，不刷
+        // 全白）：类别缩成最小点击——只显示当前种类（默认
+        // 「推荐」）一个小胶囊，点击以缩放效果展开弹窗，
+        // 弹窗里按模块提供的类别原样原序选择，选后展示
+        // 该类别推荐；榜单也收进弹窗。statusBarsPadding
+        // 自避状态栏不重叠，源名/标志/刷新钮已删
+        BackHandler(enabled = showCategoryPicker) {
+            showCategoryPicker = false
+        }
         Column(
             Modifier.align(Alignment.TopStart).fillMaxWidth()
                 .statusBarsPadding()
@@ -1523,67 +1529,129 @@ fun HomeScreen(
                     .height(58.dp)
                     .glassSurface(
                         RoundedCornerShape(50), elevation = 8.dp,
-                        specular = true, solid = true,
+                        specular = true, dense = true,
                     )
                     .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val gridListState = rememberLazyListState()
-                LaunchedEffect(selectedCategoryId, showRankings) {
-                    val idx = sortedCategories.indexOfFirst {
+                val pickerLabel = when {
+                    showRankings -> rankingBoards.firstOrNull {
+                        it.id == selectedRankingBoardId
+                    }?.name?.ifBlank { "榜单" } ?: "榜单"
+                    else -> categories.firstOrNull {
                         it.id == selectedCategoryId
-                    }
-                    if (idx >= 0 && !showRankings) {
-                        gridListState.animateScrollToItem(idx)
-                    }
+                    }?.name?.ifBlank { "推荐" } ?: "推荐"
                 }
-                LazyRow(
-                    state = gridListState,
-                    modifier = Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    items(sortedCategories, key = { "cat-" + it.id }) { c ->
-                        GlassChip(
-                            c.name,
-                            selected = !showRankings &&
-                                c.id == selectedCategoryId,
-                            small = true, dense = true,
-                        ) {
-                            if (!showRankings &&
-                                c.id == selectedCategoryId
-                            ) {
-                                onRefresh()
-                            } else {
-                                showRankings = false
-                                onCategory(c)
-                            }
-                        }
-                    }
-                    items(rankingBoards, key = { "rank-" + it.id }) { b ->
-                        GlassChip(
-                            b.name.ifBlank { "榜单" },
-                            selected = showRankings &&
-                                b.id == selectedRankingBoardId,
-                            small = true, dense = true,
-                        ) {
-                            showRankings = true
-                            onSelectRankingBoard(b.id)
-                        }
-                    }
-                }
+                GlassChip(
+                    pickerLabel + " \u25BE",
+                    selected = true,
+                    small = true, dense = false,
+                ) { showCategoryPicker = !showCategoryPicker }
+                Spacer(Modifier.weight(1f))
                 if (showBlurButton) {
-                    EyeGlassButton(coverBlurred, size = 36.dp) {
-                        onToggleBlur()
-                    }
+                    EyeGlassButton(
+                        coverBlurred, size = 36.dp, dense = false,
+                    ) { onToggleBlur() }
                 }
                 GlassIconButton(
                     LvIcon.SEARCH, size = 36.dp,
-                    contentDescription = "搜索",
+                    contentDescription = "搜索", dense = false,
                 ) {
+                    showCategoryPicker = false
                     query = ""
                     onResetSearch()
                     searching = true
+                }
+            }
+            AnimatedVisibility(
+                visible = showCategoryPicker,
+                enter = scaleIn(
+                    initialScale = 0.6f,
+                    transformOrigin = TransformOrigin(0.12f, 0f),
+                ) + fadeIn(),
+                exit = scaleOut(
+                    targetScale = 0.7f,
+                    transformOrigin = TransformOrigin(0.12f, 0f),
+                ) + fadeOut(),
+            ) {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .padding(start = 20.dp, end = 20.dp, top = 8.dp)
+                        .glassSurface(
+                            RoundedCornerShape(28.dp), elevation = 8.dp,
+                            specular = true, dense = true,
+                        )
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (categories.isEmpty() &&
+                        rankingBoards.isEmpty()
+                    ) {
+                        Text(
+                            "这个源没有提供类别",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                    if (categories.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement =
+                                Arrangement.spacedBy(8.dp),
+                            verticalArrangement =
+                                Arrangement.spacedBy(8.dp),
+                        ) {
+                            categories.forEach { c ->
+                                GlassChip(
+                                    c.name.ifBlank { "推荐" },
+                                    selected = !showRankings &&
+                                        c.id == selectedCategoryId,
+                                    small = true, dense = false, // 307 弹窗内单层
+                                ) {
+                                    showCategoryPicker = false
+                                    if (!showRankings &&
+                                        c.id == selectedCategoryId
+                                    ) {
+                                        onRefresh()
+                                    } else {
+                                        showRankings = false
+                                        onCategory(c)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (rankingBoards.isNotEmpty()) {
+                        Text(
+                            "榜单",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                        FlowRow(
+                            horizontalArrangement =
+                                Arrangement.spacedBy(8.dp),
+                            verticalArrangement =
+                                Arrangement.spacedBy(8.dp),
+                        ) {
+                            rankingBoards.forEach { b ->
+                                GlassChip(
+                                    b.name.ifBlank { "榜单" },
+                                    selected = showRankings &&
+                                        b.id ==
+                                        selectedRankingBoardId,
+                                    small = true, dense = false, // 307 弹窗内单层
+                                ) {
+                                    showCategoryPicker = false
+                                    showRankings = true
+                                    onSelectRankingBoard(b.id)
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if (warning.isNotBlank()) {

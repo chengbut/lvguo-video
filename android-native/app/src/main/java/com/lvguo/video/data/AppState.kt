@@ -488,6 +488,15 @@ class AppState(context: Context) {
     // 305 搜索/建议任务句柄：新请求取消旧的，阻塞调用走
     // runInterruptible 才能真正中断 future.get 腾池位
     private var searchJob: Job? = null
+    // 307 搜索结果内存缓存：同源同词 5 分钟内秒显，
+    // 后台静默刷新替换；上限 20 条防涨
+    private data class SearchCacheEntry(
+        val atMs: Long,
+        val items: List<UiDrama>,
+        val hasMore: Boolean,
+    )
+    private val searchCache =
+        LinkedHashMap<String, SearchCacheEntry>()
     private var suggestionsJob: Job? = null
     private var lastSuggestionsQuery = ""
     private var searchPage = 0
@@ -1707,6 +1716,24 @@ class AppState(context: Context) {
         searchJob?.cancel()
         searchLoading = true
         searchError = ""
+        // 307 结果先上屏：缓存命中秒显（后台刷新替换），
+        // 无缓存先显首页已加载的本地命中，网络回来再换全量
+        val cacheKey = moduleStore.currentSourceId + "\n" +
+            q.lowercase()
+        val cached = searchCache[cacheKey]
+        if (cached != null &&
+            System.currentTimeMillis() - cached.atMs < 300_000L
+        ) {
+            searchResults = cached.items
+            searchPage = 1
+            searchHasMore = cached.hasMore
+        } else {
+            val local = homeItems.filter {
+                it.title.contains(q, ignoreCase = true)
+            }.take(24)
+            searchResults = deduped(local)
+            searchHasMore = false
+        }
         searchJob = scope.launch {
             try {
                 val page = runInterruptible(Dispatchers.IO) {
@@ -1721,13 +1748,23 @@ class AppState(context: Context) {
                 searchPage = 1
                 searchHasMore = page.hasMore
                 searchError = page.warning
+                searchCache[cacheKey] = SearchCacheEntry(
+                    System.currentTimeMillis(),
+                    searchResults, page.hasMore,
+                )
+                while (searchCache.size > 20) {
+                    searchCache.remove(searchCache.keys.first())
+                }
                 CoverLoader.prefetch(searchResults.take(12).map { it.coverUrl }) // 305 预取封顶12
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (generation == searchGeneration) {
-                    searchResults = emptyList()
-                    searchHasMore = false
+                    // 307 已先上屏的缓存/本地命中不因刷新
+                    // 失败被清掉，只在上方报错误可重试
+                    if (searchResults.isEmpty()) {
+                        searchHasMore = false
+                    }
                     searchError = e.message ?: "搜索失败"
                 }
             } finally {
@@ -1831,7 +1868,7 @@ class AppState(context: Context) {
             return
         }
         suggestionsJob = scope.launch {
-            delay(350)
+            delay(180) // 307 联想防抖缩短，结果更快出现
             if (generation != suggestionsGeneration) return@launch
             val items = runInterruptible(Dispatchers.IO) {
                 runCatching {

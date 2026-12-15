@@ -1990,7 +1990,7 @@ fun LvguoApp(
                             .padding(end = 16.dp, bottom = 96.dp)
                             .width(260.dp)
                             .clip(RoundedCornerShape(16.dp))
-                            .background(scheme.surface.copy(alpha = 0.90f))
+                            .background(scheme.surface.copy(alpha = 0.84f)) // 307 微信胶囊半透
                             .glassSurface(RoundedCornerShape(16.dp), specular = true)
                             .clickable {
                                 // 286 点小窗回全屏：选集兜底
@@ -2059,7 +2059,7 @@ fun LvguoApp(
                     }
                 }
                 if (message != null) {
-                    Snackbar(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f), contentColor = MaterialTheme.colorScheme.onSurface, shape = RoundedCornerShape(50),
+                    Snackbar(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.84f), contentColor = MaterialTheme.colorScheme.onSurface, shape = RoundedCornerShape(50),
                         modifier = Modifier.align(Alignment.BottomCenter)
                             .then(
                                 if (immersive || showingDetail) {

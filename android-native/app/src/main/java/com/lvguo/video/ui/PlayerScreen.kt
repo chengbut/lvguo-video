@@ -3229,7 +3229,7 @@ fun PlayerScreen(
                         elevation = 2.dp, specular = true, solid = true,
                     )
                     .background(
-                        Color(0xFF14161A).copy(alpha = 0.94f),
+                        Color(0xFF14161A).copy(alpha = 0.72f), // 307 微信胶囊半透面板
                         RoundedCornerShape(24.dp),
                     )
                     .border(
@@ -3336,7 +3336,7 @@ fun PlayerScreen(
                         elevation = 2.dp, specular = true, solid = true,
                     )
                     .background(
-                        Color(0xFF14161A).copy(alpha = 0.94f),
+                        Color(0xFF14161A).copy(alpha = 0.72f), // 307 微信胶囊半透面板
                         RoundedCornerShape(24.dp),
                     )
                     .border(
@@ -3777,7 +3777,7 @@ fun PlayerScreen(
                         elevation = 2.dp, specular = true, solid = true,
                     )
                     .background(
-                        Color(0xFF14161A).copy(alpha = 0.94f),
+                        Color(0xFF14161A).copy(alpha = 0.72f), // 307 微信胶囊半透面板
                         RoundedCornerShape(24.dp),
                     )
                     .border(
