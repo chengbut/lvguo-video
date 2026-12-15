@@ -1,12 +1,12 @@
 {
   "id": "douyin",
   "name": "抖音短剧",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.5.zip",
-  "sha256": "86860ca36ed8ad74196bcb85d94ad45ef14df0a56911dd34913a0a7ff3be42c1",
-  "size": 80179,
-  "released_at": "2026-12-15T15:05:00.918211+00:00",
-  "note": "1.0.5 搜索提速：首屏足够结果延后余下通道翻页补拉、同词缓存5分钟复搜零请求、限速0.7s、预算9s/联想1.8s，风控熔断不变。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.6.zip",
+  "sha256": "d5b071efe508189b64af8b5804e3e736ff49e668e01941d8214e4b28ceab7784",
+  "size": 80973,
+  "released_at": "2026-12-15T15:13:43.232222+00:00",
+  "note": "1.0.6 搜索方案对齐：series>=20条+标题命中跳过另两通道早退、page1 keyword+登录桶缓存fresh5分钟/stale24h失败回stale、扩词门槛收紧、ttwid纳入deadline+负缓存、搜索限速1200ms不动。"
 }
