@@ -147,6 +147,9 @@ class AppState(context: Context) {
     private val accountActionRunning = HashSet<String>()
     /** keepAlive 上次触发时刻（每模块 6 小时至多一次）。 */
     private val accountKeepAliveAt = HashMap<String, Long>()
+    /** 330 进「我的」补刷账号资料节流（完整资料 5 分钟、
+     *  昵称/头像缺失 30 秒重试，防头像长期空白）。 */
+    private val accountRefreshAt = HashMap<String, Long>()
     /** 登录页关闭后 pullSession 确认中（与 loginRequest/
      *  accountActionRunning 一起构成「登录进行中」，期间
      *  feed 预载降级让路，见 pauseFeedPreloadForLogin）。 */
@@ -5822,6 +5825,9 @@ class AppState(context: Context) {
             data.optJSONObject("profile"),
             data.optJSONObject("account"),
             data.optJSONObject("data"),
+            // 330 红果 profile 原始资料在 raw 里（user_name/
+            // expand_avatar_url 等），一并认
+            data.optJSONObject("raw"),
         )
         fun firstText(keys: List<String>): String {
             for (candidate in candidates) {
@@ -5847,13 +5853,18 @@ class AppState(context: Context) {
         val name = firstText(
             listOf(
                 "name", "nickname", "nickName", "userName",
-                "username", "displayName",
+                "username", "displayName", "user_name",
+                "screen_name",
             ),
         ).ifBlank { fallback?.name ?: "" }
+        // 330 头像优先稳定大图：红果 avatar_url 带签名会过期
+        // （过期后图床 403、头像空白），expand_avatar_url /
+        // avatarLarge 是稳定地址，必须排在签名地址前面。
         val avatar = firstText(
             listOf(
-                "avatar", "avatarUrl", "avatar_url",
-                "avatarLarge", "headImg", "headimgurl",
+                "expand_avatar_url", "avatarLarge",
+                "avatar_large", "avatar", "avatarUrl",
+                "avatar_url", "headImg", "headimgurl",
                 "head_img", "headUrl", "head_url",
                 "avatarThumb", "avatarThumbUrl", "userAvatar",
                 "profileImage", "icon",
@@ -5889,6 +5900,25 @@ class AppState(context: Context) {
 
     fun refreshAccountStatuses() {
         modules.filter { it.hasLogin }.forEach { refreshAccountStatus(it.id) }
+    }
+
+    /** 330 进「我的」时补刷：头像/昵称缺失或资料过期才查，
+     *  不反复打账号接口。 */
+    fun refreshAccountStatusesOnMine() {
+        val now = System.currentTimeMillis()
+        modules.filter { it.hasLogin }.forEach { module ->
+            val profile = accountProfiles[module.id]
+            val incomplete = profile == null ||
+                (profile.loggedIn &&
+                    (profile.profilePending ||
+                        profile.name.isBlank() ||
+                        profile.avatarUrl.isBlank()))
+            val interval = if (incomplete) 30_000L else 300_000L
+            if (now - (accountRefreshAt[module.id] ?: 0L) >= interval) {
+                accountRefreshAt[module.id] = now
+                refreshAccountStatus(module.id)
+            }
+        }
     }
 
     private fun refreshAccountStatus(moduleId: String) {

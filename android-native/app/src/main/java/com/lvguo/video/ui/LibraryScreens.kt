@@ -1307,6 +1307,7 @@ fun MineScreen(
     onOpenResources: () -> Unit = {},
     onModuleLogin: (UiModuleItem) -> Unit = {},
     onSyncHistory: (UiModuleItem) -> Unit = {},
+    onRefreshAccount: () -> Unit = {},
     onDiagnostics: () -> Unit = {},
     onCheckUpdate: () -> Unit = {},
     onBackup: () -> Unit = {},
@@ -1331,6 +1332,8 @@ fun MineScreen(
     onOpenFollow: (com.lvguo.video.data.FollowEntry) -> Unit = {},
     onBossKey: () -> Unit = {},
 ) {
+    // 330 进「我的」补刷账号资料（头像/昵称缺失时重试）
+    LaunchedEffect(Unit) { onRefreshAccount() }
     var showDeleteAll by remember { mutableStateOf(false) }
     var showTerms by remember { mutableStateOf(false) }
     if (showTerms) {

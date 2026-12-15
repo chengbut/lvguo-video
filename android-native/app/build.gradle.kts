@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 329 // 顶部类别榜单合并一行去重
+        versionCode = 330 // 详情选季整合一行 登录头像稳定地址+进我的补刷
         versionName = "2.6.2"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

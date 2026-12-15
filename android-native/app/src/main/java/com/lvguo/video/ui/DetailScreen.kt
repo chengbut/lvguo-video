@@ -481,9 +481,20 @@ fun DetailScreen(
                 }
                 }
                 Spacer(Modifier.height(8.dp))
-                // 跨条目选季行（iOS seasonPicker）：当前季按条目 id 对号高亮，
-                // 点任意一季在本页内换季重拉，不退回列表
-                if (crossSeasons.size >= 2) {
+                // 330 选季整合一行：跨条目各季（点季换条目重拉）
+                // 与单条目内章节 season 分组（点季筛集）合并到
+                // 同一个「选季」一行，不再上下两行重复；同名季
+                // 只留跨条目那个（章节分组同名项去重）。
+                val crossLabels = crossSeasons
+                    .map { it.label.trim() }.toSet()
+                val extraChapterSeasons = if (chapterSeasons.size > 1) {
+                    chapterSeasons.filter { it.trim() !in crossLabels }
+                } else {
+                    emptyList()
+                }
+                if (crossSeasons.size >= 2 ||
+                    chapterSeasons.size > 1
+                ) {
                     Column(Modifier.padding(horizontal = pagePad)) {
                         Text("选季", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(8.dp))
@@ -491,7 +502,7 @@ fun DetailScreen(
                             Modifier.padding(vertical = 2.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            items(crossSeasons, key = { it.season }) { entry ->
+                            items(crossSeasons, key = { "cross:" + it.season }) { entry ->
                                 GlassChip(
                                     entry.label,
                                     selected = entry.drama.id == drama.id, small = true,
@@ -506,20 +517,7 @@ fun DetailScreen(
                                     }
                                 }
                             }
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
-                }
-                // 章节 season 分组（单条目内多季，3.4 既有）
-                if (chapterSeasons.size > 1) {
-                    Column(Modifier.padding(horizontal = pagePad)) {
-                        Text("选季", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.height(8.dp))
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            chapterSeasons.forEach { s ->
+                            items(extraChapterSeasons, key = { "chapter:$it" }) { s ->
                                 GlassChip(s, selected = s == chapterSeason, small = true) {
                                     chapterSeason = s
                                 }

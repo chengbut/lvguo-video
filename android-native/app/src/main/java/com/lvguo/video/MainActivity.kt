@@ -1574,6 +1574,9 @@ fun LvguoApp(
                             onOpenResources = { showResources = true },
                             onModuleLogin = { appState.moduleAccountAction(it) },
                             onSyncHistory = { appState.syncHistory(it) },
+                            onRefreshAccount = {
+                                appState.refreshAccountStatusesOnMine()
+                            },
                             onDiagnostics = {
                                 appState.refreshDiagnostics()
                                 showDiagnostics = true
