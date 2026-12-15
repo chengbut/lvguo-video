@@ -15,8 +15,8 @@ struct SameDramaMatch: Identifiable {
 }
 
 enum SameDramaMatcher {
-    /// 顺序：红果→黄果→ai2048→taiav，其余已装模块随后
-    private static let priority = ["lvguo", "hgai", "ai2048", "taiav"]
+    /// 顺序：红果→西饭→黄果→ai2048→taiav，其余已装模块随后
+    private static let priority = ["lvguo", "xifan", "hgai", "ai2048", "taiav"]
     private static let budget: TimeInterval = 8
     private static let maxConcurrent = 3
     private static let maxRoundsPerSource = 4
