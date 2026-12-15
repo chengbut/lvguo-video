@@ -17,7 +17,7 @@ import java.io.File
  * （Range 续传、MediaMuxer 合并、本地播放路径都依赖真实
  * 文件），所以 SAF 树 URI 必须能映射回真实路径才接受——
  * 主存储（primary:）可映射为 /storage/emulated/0/...，
- * 且要通过试写验证；SD 卡/云盘等无法映射或不可写的目录
+ * 且要通过试写验证；SD 卡等无法映射或不可写的目录
  * 明确拒绝并保持原目录，不假装已切换。选目录时同时拿
  * 持久化 URI 授权，之后每次解析都校验授权仍在、目录仍
  * 可写，任一失效自动回落外部目录并记日记（同 iOS 书签
@@ -116,7 +116,7 @@ object DownloadDirSettings {
     /**
      * SAF 树 URI → 真实路径。仅主存储可映射：
      * documentId 形如 "primary:Download/绿果"。其余
-     * （SD 卡卷、云盘 provider）返回 null 由调用方拒绝。
+     * （SD 卡卷等 provider）返回 null 由调用方拒绝。
      */
     fun treeUriToFile(uri: Uri): File? {
         val docId = runCatching {

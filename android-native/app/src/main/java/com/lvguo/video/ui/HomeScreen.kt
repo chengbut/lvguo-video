@@ -126,9 +126,6 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 import com.lvguo.video.playback.MpvEngine
-import com.lvguo.video.data.FileSource
-import com.lvguo.video.data.LibraryStore
-import com.lvguo.video.data.ScrapedShow
 import com.lvguo.video.data.UiRankingItem
 import com.lvguo.video.module.RankingBoard
 
@@ -197,17 +194,8 @@ data class PlayRequest(
     val startPositionMs: Long = 0L,
     /** variants 属于哪一集（-1 = 尚无变体）；切集后旧变体不许串播。 */
     val variantsChapterIndex: Int = -1,
-    /** 本地/文件源播放：每集一个直达变体，切集不走模块 resolve。 */
+    /** 本地下载播放：每集一个直达变体，切集不走模块 resolve。 */
     val chapterVariants: List<UiVariant> = emptyList(),
-    /**
-     * 文件源播放（Batch 4）：fileSourceId + 每集定位符 fileRefs。
-     * 云盘直链有时效，只预取点播集（chapterVariants 对应位），
-     * 切集时经 onChapterChange/onNeedVariants 现取（同 iOS 会话
-     * onNext/onSelectEpisode 现取址）；进度按 progressKey 写
-     * FileSourceStore。空 = 非文件源播放。
-     */
-    val fileSourceId: String = "",
-    val fileRefs: List<String> = emptyList(),
 )
 
 enum class HomeMode { FEED, GRID }
@@ -620,15 +608,6 @@ fun HomeScreen(
     onRetrySearch: () -> Unit = {},
     onClearSearchHistory: () -> Unit = {},
     onResetSearch: () -> Unit = {},
-    // 首页文件模式（1.3/7.12）：跟随资源页统一当前，不设分段开关
-    fileMode: Boolean = false,
-    fileSource: FileSource? = null,
-    fileHomeMode: String = "grid",
-    libraryShows: List<ScrapedShow> = emptyList(),
-    libraryStore: LibraryStore? = null,
-    onOpenLibraryShow: (ScrapedShow) -> Unit = {},
-    onOpenLibrarySettings: () -> Unit = {},
-    onBrowseFiles: () -> Unit = {},
     // 榜单（1.14，模块 rankings 能力）+ 搜索建议（2.6）
     rankingBoards: List<RankingBoard> = emptyList(),
     selectedRankingBoardId: String = "",
@@ -654,14 +633,14 @@ fun HomeScreen(
         // 推荐流真全屏（对齐 iOS 截图）：流独占整屏，顶部只悬浮
         // 一行——左源名胶囊、右搜索圆钮；分类胶囊行（推荐/真人剧
         // 等）流模式不显示（切分类走网格模式/资源页），不占布局
-        // 高度。网格/文件/搜索模式恢复流内页头+分类行
-        val feedOverlay = !fileMode && !searching && !showRankings &&
+        // 高度。网格/搜索模式恢复流内页头+分类行
+        val feedOverlay = !searching && !showRankings &&
             mode == HomeMode.FEED && !isTv && hasModule &&
             items.isNotEmpty()
         val headerButtonSize = if (feedOverlay) 36.dp else 38.dp
         // 305 网格模式顶部改悬浮胶囊（同下方导航栏）：删源名
         // 胶囊/标志/刷新等不起作用或重复控件，分类一排进胶囊
-        val gridTop = !fileMode && !searching && mode == HomeMode.GRID && !isTv
+        val gridTop = !searching && mode == HomeMode.GRID && !isTv
         // 307 类别按模块提供的原样原序（宿主不硬造、不重排
         // 题材）；首项为合成「推荐」，选种类后 catalogPage
         // 出该类别推荐，排序由源决定
@@ -687,11 +666,11 @@ fun HomeScreen(
             Spacer(Modifier.weight(1f))
             // feed 真全屏顶行只留源胶囊+搜索圆钮（iOS 截图口径），
             // 眼睛/刷新钮只在非 feed 页头出现
-            if (!fileMode && !feedOverlay && showBlurButton) {
+            if (!feedOverlay && showBlurButton) {
                 EyeGlassButton(coverBlurred, size = headerButtonSize) { onToggleBlur() }
                 Spacer(Modifier.size(8.dp))
             }
-            if (!fileMode) GlassIconButton(
+            GlassIconButton(
                 LvIcon.SEARCH, size = headerButtonSize,
                 contentDescription = "搜索",
             ) {
@@ -700,8 +679,8 @@ fun HomeScreen(
                 onResetSearch()
                 searching = true
             }
-            if (!fileMode && !feedOverlay) Spacer(Modifier.size(8.dp))
-            if (!fileMode && !feedOverlay) GlassIconButton(
+            if (!feedOverlay) Spacer(Modifier.size(8.dp))
+            if (!feedOverlay) GlassIconButton(
                 LvIcon.REFRESH, size = headerButtonSize,
                 contentDescription = "刷新",
             ) { onRefresh() }
@@ -778,61 +757,7 @@ fun HomeScreen(
         }
     Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
-        if (!searching && !feedOverlay && !gridTop && !fileMode) HomeHeader() // 305 网格/文件模式删顶行
-        if (fileMode) {
-            val source = fileSource
-            if (source == null) {
-                EmptyState(
-                    "还没有文件源",
-                    "去资源页添加",
-                    onOpenResources,
-                    description = "去「资源」页添加 WebDAV / FTP / HTTP 直链，" +
-                        "或天翼 / 移动云盘。",
-                )
-            } else {
-                Column(
-                    Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                        .statusBarsPadding() // 305 顶行删后自避状态栏
-                        .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp),
-                    // iOS fileContent VStack spacing 20
-                    verticalArrangement = Arrangement.spacedBy(20.dp),
-                ) {
-                    if (fileHomeMode != "list") {
-                        if (libraryShows.isNotEmpty() && libraryStore != null) {
-                            LibrarySection(
-                                source = source,
-                                shows = libraryShows,
-                                library = libraryStore,
-                                onOpenShow = onOpenLibraryShow,
-                                onOpenSettings = onOpenLibrarySettings,
-                                onBrowseFiles = onBrowseFiles,
-                            )
-                        } else if (libraryShows.isEmpty()) {
-                            Text(
-                                "这个源还没有片库。点下方卡片进文件浏览，" +
-                                    "长按一个文件夹选「刮削此文件夹」，" +
-                                    "刮完这里就是海报墙。",
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme
-                                    .onSurfaceVariant,
-                            )
-                            if (libraryStore != null) {
-                                LibrarySection(
-                                    source = source,
-                                    shows = libraryShows,
-                                    library = libraryStore,
-                                    onOpenShow = onOpenLibraryShow,
-                                    onOpenSettings = onOpenLibrarySettings,
-                                    onBrowseFiles = onBrowseFiles,
-                                )
-                            }
-                        }
-                    }
-                    CurrentFileSourceCard(source, onBrowseFiles)
-                }
-            }
-            return@Column
-        }
+        if (!searching && !feedOverlay && !gridTop) HomeHeader() // 305 网格模式删顶行
         if (searching) {
             // 搜索页头：返回 + 标题（推入式，2.1）
             // iOS SearchView 页边距 16、区块 spacing 16
@@ -2493,57 +2418,6 @@ private fun FeedPage(
                     LvIcon.CHEVRON_RIGHT, size = 12.dp, tint = Color.White,
                 )
             }
-        }
-    }
-}
-
-/** 首页文件模式恒有的当前源卡片（同 iOS fileContent 底部 FileSourceRow）。 */
-@Composable
-private fun CurrentFileSourceCard(source: FileSource, onClick: () -> Unit) {
-    // iOS fileContent 当前源卡：regular 玻璃、圆角 16、padding 14
-    Box(
-        Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(16.dp))
-            .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp, dense = true)
-            .clickable { onClick() }
-    ) {
-        Row(
-            Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            LvIconView(
-                if (source.nativeMode) LvIcon.CLOUD else LvIcon.DRIVE,
-                size = 22.dp,
-                tint = MaterialTheme.colorScheme.primary,
-            )
-            Column(Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        source.name, fontWeight = FontWeight.Medium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                    Box(
-                        Modifier.clip(RoundedCornerShape(50))
-                            .glassSurface(RoundedCornerShape(50), elevation = 1.dp, dense = true)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    ) {
-                        Text("当前", fontSize = 10.sp)
-                    }
-                }
-                Text(
-                    "${source.type.label} · ${source.host}",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-            }
-            LvIconView(
-                LvIcon.CHEVRON_RIGHT, size = 16.dp,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }

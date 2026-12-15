@@ -212,7 +212,7 @@ private val VIDEO_FIT_KEYS = listOf(
  * （双击快进退/长按倍速）、时钟叠加（286 右上不显网速）、跳片头片尾、横屏、小窗、
  * 后台播放（退后台进 PiP 或继续出声）。控件玻璃化。
  * variants 为空/不属于当前集时回调 onNeedVariants 让数据层 resolveMedia；
- * chapterVariants 非空（本地/文件源）时切集直达不走模块。
+ * chapterVariants 非空（本地下载）时切集直达不走模块。
  */
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class, UnstableApi::class)
 @Composable
@@ -469,7 +469,7 @@ fun PlayerScreen(
         shadow.url = ""; shadow.ready = false; shadow.listener = null
     }
     fun prepareShadowFor(chapter: Int) {
-        // 只给站源预开：本地/文件源切集直达不需要影子（iOS 同口径）
+        // 只给站源预开：本地下载切集直达不需要影子（iOS 同口径）
         if (request.chapterVariants.isNotEmpty()) return
         // 275 双向影子：首帧后预开下一集；用户下拉拖向上一集
         // 时按意图预开上一集（单影子槽，方向以最近意图为准）
@@ -957,8 +957,8 @@ fun PlayerScreen(
     // 变体必须属于当前集：切集后新变体未到之前不许拿上一集的地址串播；
     // 恢复链选中的变体经 overrideVariant 直达，不受列表重置冲掉
     val variant = when {
-        // 文件源预取变体（点播集）优先；空 url = 该集待现取，
-        // 落到 variants（切集现取结果）/ onNeedVariants 通道
+        // 本地下载直达变体优先；空 url 落到 variants /
+        // onNeedVariants 通道现取
         request.chapterVariants.getOrNull(chapterIndex)
             ?.takeIf { it.url.isNotBlank() } != null ->
             request.chapterVariants[chapterIndex]
@@ -967,9 +967,8 @@ fun PlayerScreen(
             request.variants.getOrNull(variantIndex)
         else -> null
     }
-    // 文件源（fileRefs 非空）切集要现取址，不算纯本地直达
-    val isLocalSource = request.chapterVariants.isNotEmpty() &&
-        request.fileRefs.isEmpty()
+    // 本地下载直达（chapterVariants 非空）：无重取址可用
+    val isLocalSource = request.chapterVariants.isNotEmpty()
 
     fun hostOf(url: String): String =
         runCatching { java.net.URI(url).host ?: "" }.getOrDefault("")
@@ -1153,7 +1152,7 @@ fun PlayerScreen(
         // 卸载前最后位置（切集/重装时已同步重置，不串集）
         val keepPos = maxOf(curPosMs(), positionMs)
         if (isLocalSource) {
-            // 本地/文件源无重取址可用，直接落失败页（Flutter 口径）
+            // 本地下载无重取址可用，直接落失败页（Flutter 口径）
             terminalFailure(reason, raw)
             return
         }

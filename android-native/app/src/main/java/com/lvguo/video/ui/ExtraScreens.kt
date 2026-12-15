@@ -16,6 +16,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -109,6 +110,10 @@ fun LoginWebViewScreen(
         }
         onClose(cookieHeader, effectiveUa)
     }
+    // 313 系统返回键也走 cookie 导出关页：旧版 MainActivity
+    // 返回直接 onLoginClosed() 空 cookie，登录完按返回
+    // 会话全丢（只有点「完成」才导出）
+    BackHandler { closeWithCookies() }
     var loadError by remember { mutableStateOf("") }
     var loginWebViewRef by remember { mutableStateOf<WebView?>(null) }
     var autoRetryCount by remember { mutableStateOf(0) }

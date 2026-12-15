@@ -53,7 +53,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -79,7 +78,6 @@ import com.lvguo.video.data.CatalogModuleItem
 import com.lvguo.video.data.CatalogModuleState
 import com.lvguo.video.data.DownloadDirMode
 import com.lvguo.video.data.DownloadDirSettings
-import com.lvguo.video.data.FileSource
 import com.lvguo.video.data.StorageBreakdown
 import com.lvguo.video.data.StorageKit
 import com.lvguo.video.data.UpdateChecker
@@ -102,22 +100,6 @@ data class UiHistoryItem(
     val totalEpisodes: Int = 0,
     val finished: Boolean = false,
 )
-
-/** 文件侧历史一条（对齐 iOS FileProgress 行）。 */
-data class UiFileHistoryItem(
-    val key: String,
-    val title: String = "",
-    val sourceId: String = "",
-    val sourceName: String = "",
-    val ref: String = "",
-    val positionSec: Double = 0.0,
-    val durationSec: Double = 0.0,
-    val updatedAt: Long = 0L,
-    val favorite: Boolean = false,
-) {
-    val finished: Boolean
-        get() = durationSec > 1 && positionSec >= durationSec - 1
-}
 
 enum class DownloadState { QUEUED, DOWNLOADING, CONVERTING, PAUSED, DONE, FAILED }
 
@@ -144,7 +126,6 @@ data class UiModuleItem(
     val accountName: String = "",
     val accountAvatarUrl: String = "",
     val accountLoggedIn: Boolean = false,
-    val isFileSource: Boolean = false,
 )
 
 data class UiSettings(
@@ -426,9 +407,9 @@ private fun PosterGridCell(
 }
 
 /**
- * 历史/收藏（6.2/6.3/6.4，对齐 iOS HistoryView）：跟随当前源类
- * （站源/文件），只显示当前源记录；站源按今天/昨天/更早分组，
- * 两侧共用搜索「搜片名、来源」；收藏页复用同一屏只看收藏。
+ * 历史/收藏（6.2/6.3/6.4，对齐 iOS HistoryView）：只显示当前
+ * 站源记录，按今天/昨天/更早分组，搜索「搜片名、来源」；
+ * 收藏页复用同一屏只看收藏。
  */
 @Composable
 fun HistoryScreen(
@@ -441,24 +422,17 @@ fun HistoryScreen(
     onClearAll: () -> Unit = {},
     onSyncHistory: (() -> Unit)? = null,
     favoritesOnly: Boolean = false,
-    followFile: Boolean = false,
     currentSourceId: String = "",
-    fileItems: List<UiFileHistoryItem> = emptyList(),
     onToggleFavorite: (UiHistoryItem) -> Unit = {},
-    onOpenFile: (UiFileHistoryItem) -> Unit = {},
-    onDeleteFile: (UiFileHistoryItem) -> Unit = {},
-    onToggleFileFavorite: (UiFileHistoryItem) -> Unit = {},
-    onClearFile: () -> Unit = {},
 ) {
     var query by remember { mutableStateOf("") }
     val title = if (favoritesOnly) "收藏" else "历史"
-    val hasItems = if (followFile) fileItems.isNotEmpty() else items.isNotEmpty()
     Column(Modifier.fillMaxSize()) {
-        PageHeader(title, if (hasItems) "清空" else null) {
-            if (followFile) onClearFile() else onClearAll()
+        PageHeader(title, if (items.isNotEmpty()) "清空" else null) {
+            onClearAll()
         }
         SearchCapsule(query) { query = it }
-        if (sourceName.isNotBlank() || (onSyncHistory != null && !followFile)) {
+        if (sourceName.isNotBlank() || onSyncHistory != null) {
             Row(
                 Modifier.fillMaxWidth()
                     .padding(horizontal = 20.dp, vertical = 2.dp),
@@ -474,7 +448,7 @@ fun HistoryScreen(
                 } else {
                     Spacer(Modifier.weight(1f))
                 }
-                if (onSyncHistory != null && !followFile) {
+                if (onSyncHistory != null) {
                     TextButton(onClick = onSyncHistory) {
                         Text("同步历史", fontSize = 13.sp)
                     }
@@ -482,79 +456,6 @@ fun HistoryScreen(
             }
         }
         val keyword = query.trim().lowercase()
-        if (followFile) {
-            val shown = fileItems.filter { item ->
-                item.sourceId == currentSourceId &&
-                    (!favoritesOnly || item.favorite) &&
-                    (keyword.isEmpty() ||
-                        item.title.lowercase().contains(keyword) ||
-                        item.sourceName.lowercase().contains(keyword))
-            }.sortedByDescending { it.updatedAt }
-            if (shown.isEmpty()) {
-                EmptyState(
-                    when {
-                        keyword.isNotEmpty() -> "没有匹配的记录"
-                        favoritesOnly -> "这个文件源还没有收藏"
-                        else -> "这个文件源还没有播放记录"
-                    },
-                )
-                return@Column
-            }
-            val todayStart = startOfDayOffset(0)
-            val groups = listOf(
-                "今天" to shown.filter { it.updatedAt >= todayStart },
-                "更早" to shown.filter { it.updatedAt < todayStart },
-            ).filter { it.second.isNotEmpty() }
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(96.dp),
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                    start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
-                ),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
-            ) {
-                groups.forEach { (groupTitle, groupItems) ->
-                    item(
-                        key = "group-$groupTitle",
-                        span = { GridItemSpan(maxLineSpan) },
-                    ) {
-                        Text(
-                            groupTitle, fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(top = 6.dp),
-                        )
-                    }
-                    items(groupItems, key = { it.key }) { item ->
-                        val status = when {
-                            item.finished -> "已看完"
-                            item.positionSec > 0 -> "看到 " +
-                                formatTime((item.positionSec * 1000).toLong())
-                            else -> "未开始"
-                        }
-                        PosterGridCell(
-                            title = item.title.ifBlank { "文件" },
-                            coverUrl = null,
-                            status = status,
-                            source = item.sourceName,
-                            favorite = item.favorite,
-                            progress = if (item.durationSec > 0) {
-                                (item.positionSec / item.durationSec).toFloat()
-                            } else {
-                                null
-                            },
-                            blurCovers = blurCovers,
-                            onOpen = { onOpenFile(item) },
-                            onToggleFavorite = {
-                                onToggleFileFavorite(item)
-                            },
-                            onDelete = { onDeleteFile(item) },
-                        )
-                    }
-                }
-            }
-            return@Column
-        }
         val shown = items.filter { item ->
             (currentSourceId.isEmpty() || item.source == currentSourceId) &&
                 (!favoritesOnly || item.favorite) &&
@@ -804,7 +705,7 @@ fun DownloadsScreen(
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "在详情页选集标题行点下载图标选集数，或在文件浏览页点下载按钮。",
+                    "在详情页选集标题行点下载图标选集数。",
                     fontSize = 14.sp, lineHeight = 20.sp,
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1401,7 +1302,6 @@ fun MineScreen(
     modules: List<UiModuleItem>,
     onSettingsChange: (UiSettings) -> Unit = {},
     onOpenResources: () -> Unit = {},
-    onOpenFileSources: () -> Unit = {},
     onModuleLogin: (UiModuleItem) -> Unit = {},
     onSyncHistory: (UiModuleItem) -> Unit = {},
     onDiagnostics: () -> Unit = {},
@@ -1662,18 +1562,18 @@ fun MineScreen(
         }
         MineEntryCard(
             kind = "resources", title = "资源",
-            subtitle = "站源模块与文件源管理",
+            subtitle = modules.firstOrNull { it.isCurrent }
+                ?.let { "当前源 ${it.name}" } ?: "站源模块与商店",
             expanded = expandedSection == "资源",
             onToggle = {
                 expandedSection =
                     if (expandedSection == "资源") null else "资源"
             },
         ) {
-            ValueRow("资源模块管理", "${modules.size} 个") { onOpenResources() }
-            ValueRow("文件源 / 片库", "云盘 · WebDAV · FTP · 本地") { onOpenFileSources() }
-            modules.firstOrNull { it.isCurrent }?.let {
-                ValueRow("当前源", it.name) { onOpenResources() }
-            }
+            ValueRow(
+                "站源模块与商店",
+                "${modules.size} 个已安装",
+            ) { onOpenResources() }
         }
         MineEntryCard(
             kind = "appearance", title = "外观",
@@ -2268,7 +2168,7 @@ fun MineScreen(
                     proxyEditTarget = ""
                 }
             }
-            val proxyModules = modules.filter { !it.isFileSource }
+            val proxyModules = modules
             if (proxyModules.isNotEmpty()) {
                 Text(
                     "站源单独设置后，该站源的请求、播放与下载优先使用这里的方式",
@@ -2567,18 +2467,14 @@ private fun StoreModuleCard(
 }
 
 /**
- * 资源页合并（7.16，对齐 iOS ResourcesView）：站源模块与文件源
- * 同页管理；「设为当前」决定首页跟随哪一类（homeFollowKind），
- * 每源首页展示方式分段切换；卸载/删除均先确认并说明保留数据。
+ * 资源页（对齐 iOS ResourcesView）：只剩站源模块与商店——
+ * 商店安装/更新、手动安装、已安装模块管理（设当前/启停/
+ * 首页展示/登录/卸载，卸载先确认并说明保留数据）。
  */
 @Composable
 fun ResourcesScreen(
     modules: List<UiModuleItem>,
-    fileSources: List<FileSource> = emptyList(),
-    currentFileSourceId: String = "",
-    homeFollowKind: String = "module",
     moduleHomeModes: Map<String, String> = emptyMap(),
-    fileHomeModes: Map<String, String> = emptyMap(),
     onBack: () -> Unit = {},
     onSetCurrent: (UiModuleItem) -> Unit = {},
     onToggleEnabled: (UiModuleItem, Boolean) -> Unit = { _, _ -> },
@@ -2592,16 +2488,9 @@ fun ResourcesScreen(
     onInstallCatalogModule: (CatalogModuleItem) -> Unit = {},
     onRemove: (UiModuleItem) -> Unit = {},
     onModuleLogin: (UiModuleItem) -> Unit = {},
-    onOpenFileSources: () -> Unit = {},
-    onSetCurrentFileSource: (FileSource) -> Unit = {},
-    onRemoveFileSource: (FileSource) -> Unit = {},
-    onSetFileHomeMode: (FileSource, String) -> Unit = { _, _ -> },
-    onOpenFileSource: (FileSource) -> Unit = {},
 ) {
     var installUrl by remember { mutableStateOf("") }
-    var resSeg by remember { mutableIntStateOf(0) } // 289资源分段 0全部1站源2文件源
     var pendingRemoveModule by remember { mutableStateOf<UiModuleItem?>(null) }
-    var pendingRemoveFile by remember { mutableStateOf<FileSource?>(null) }
     // 模块商店（289）：行状态/安装中/失败全在 AppState
     // 强通道发布，UI 只留成人确认；打开资源页刷新一次
     // 索引（动态目录，模块更新自动出现）
@@ -2659,27 +2548,6 @@ fun ResourcesScreen(
             },
         )
     }
-    pendingRemoveFile?.let { source ->
-        GlassAlertDialog(
-            onDismissRequest = { pendingRemoveFile = null },
-            title = { Text("删除文件源「${source.name}」？") },
-            text = {
-                Text("只删除这台设备上的连接信息，网盘/服务器上的文件不受影响。")
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingRemoveFile = null
-                    onRemoveFileSource(source)
-                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingRemoveFile = null }) {
-                    Text("取消")
-                }
-            },
-        )
-    }
-
     Column(Modifier.fillMaxSize().lvEntrance()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -2706,21 +2574,6 @@ fun ResourcesScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassChip("全部", selected = resSeg == 0, small = true) { resSeg = 0 }
-                    GlassChip("站源", selected = resSeg == 1, small = true) { resSeg = 1 }
-                    GlassChip("文件源", selected = resSeg == 2, small = true) { resSeg = 2 }
-                }
-            }
-            if (resSeg != 2) {
-            item {
-                Text(
-                    "站源 · 模块管理", fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 4.dp, top = 4.dp),
-                )
-            }
             item {
                 Row(
                     Modifier.padding(start = 4.dp, top = 4.dp),
@@ -2861,8 +2714,7 @@ fun ResourcesScreen(
                 }
             }
             items(modules, key = { "m-" + it.id }) { m ->
-                val isUnifiedCurrent = m.isCurrent && m.enabled &&
-                    homeFollowKind == "module"
+                val isCurrentSource = m.isCurrent && m.enabled
                 val mode = if (moduleHomeModes[m.id] == "grid") {
                     "grid"
                 } else {
@@ -2884,7 +2736,7 @@ fun ResourcesScreen(
                                 ) {
                                     Text(
                                         m.name, fontSize = 17.sp,
-                                        fontWeight = if (isUnifiedCurrent) {
+                                        fontWeight = if (isCurrentSource) {
                                             FontWeight.SemiBold
                                         } else {
                                             FontWeight.Normal
@@ -2892,7 +2744,7 @@ fun ResourcesScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    if (isUnifiedCurrent) {
+                                    if (isCurrentSource) {
                                         CurrentBadge()
                                     }
                                     val storeItem = catalogItems
@@ -2923,7 +2775,7 @@ fun ResourcesScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (!isUnifiedCurrent) {
+                            if (!isCurrentSource) {
                                 OutlinedButton(
                                     onClick = { onSetCurrent(m) },
                                     enabled = m.enabled,
@@ -3000,138 +2852,11 @@ fun ResourcesScreen(
                     }
                 }
             }
-            }
-            if (resSeg != 1) {
-            item {
-                Row(
-                    Modifier.padding(start = 4.dp, top = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "文件源", fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    GlassChip("添加文件源") { onOpenFileSources() }
-                }
-            }
-            if (fileSources.isEmpty()) {
-                item {
-                    Text(
-                        "还没有文件源。点「添加文件源」添加云盘、WebDAV、" +
-                            "FTP、HTTP 直链或本地目录。",
-                        fontSize = 17.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(4.dp),
-                    )
-                }
-            }
-            items(fileSources, key = { "f-" + it.id }) { source ->
-                val isUnifiedCurrent = source.id == currentFileSourceId &&
-                    homeFollowKind == "file"
-                val mode = if (fileHomeModes[source.id] == "list") {
-                    "list"
-                } else {
-                    "grid"
-                }
-                GlassCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            LvIconView(
-                                if (source.nativeMode) {
-                                    LvIcon.CLOUD
-                                } else {
-                                    LvIcon.DRIVE
-                                },
-                                size = 22.dp,
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(
-                                Modifier.weight(1f),
-                                verticalArrangement =
-                                    Arrangement.spacedBy(2.dp),
-                            ) {
-                                Row(
-                                    verticalAlignment =
-                                        Alignment.CenterVertically,
-                                    horizontalArrangement =
-                                        Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        source.name, fontSize = 17.sp,
-                                        fontWeight = if (isUnifiedCurrent) {
-                                            FontWeight.SemiBold
-                                        } else {
-                                            FontWeight.Normal
-                                        },
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (isUnifiedCurrent) {
-                                        CurrentBadge()
-                                    }
-                                }
-                                Text(
-                                    "${source.type.label} · ${source.host}",
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            OutlinedButton(
-                                onClick = { onOpenFileSource(source) },
-                            ) { Text("打开浏览") }
-                            if (!isUnifiedCurrent) {
-                                OutlinedButton(
-                                    onClick = {
-                                        onSetCurrentFileSource(source)
-                                    },
-                                ) { Text("设为当前") }
-                            }
-                            TextButton(
-                                onClick = { pendingRemoveFile = source },
-                            ) {
-                                Text(
-                                    "删除",
-                                    color = MaterialTheme.colorScheme.error,
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                "首页展示", fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme
-                                    .onSurfaceVariant,
-                            )
-                            GlassChip("片库网格", selected = mode == "grid") {
-                                onSetFileHomeMode(source, "grid")
-                            }
-                            GlassChip("文件列表", selected = mode == "list") {
-                                onSetFileHomeMode(source, "list")
-                            }
-                        }
-                    }
-                }
-            }
-            }
         }
     }
 }
 
-/** 统一当前徽标（同 iOS「当前」胶囊）。 */
+/** 当前源徽标（同 iOS「当前」胶囊）。 */
 @Composable
 private fun CurrentBadge() {
     Box(

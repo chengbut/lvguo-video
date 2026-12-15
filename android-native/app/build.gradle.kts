@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 312 // 红果原生短信登录绕502网关 登录页WebView适配显示不全 账号卡只当前源不堆叠
+        versionCode = 313 // 删文件源全部不留备份页面优化 抖音cookie交pullSession返回键导出
         versionName = "2.6.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

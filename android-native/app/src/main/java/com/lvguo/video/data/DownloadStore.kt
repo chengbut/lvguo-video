@@ -44,19 +44,10 @@ data class DownloadRecord(
     /** HLS 已下载分片数（续传跳过已下分片）。 */
     var segmentIndex: Int = 0,
     var error: String = "",
-    /**
-     * 下载种类（对齐 iOS DownloadJob.kind）："station" 站源集 /
-     * "file" 文件源文件（WebDAV/云盘直链）/ "ftp" 文件源 FTP。
-     * file/ftp 记录只存 fileSourceId + fileRef（定位符），直链与
-     * 请求头（含 Cookie）每次开跑现取，绝不落盘。
-     */
     /** 合并失败等透出文案（对齐 iOS job.note）。 */
     var note: String = "",
     /** 保存基名（剧名-第X集，对齐 iOS saveBase；空=回落旧命名）。 */
     val saveBase: String = "",
-    val kind: String = "station",
-    val fileSourceId: String = "",
-    val fileRef: String = "",
 ) {
     val progress: Float
         get() = if (totalBytes > 0) {
@@ -89,16 +80,13 @@ data class DownloadRecord(
 
     fun toJSON(): JSONObject {
         val headerObj = JSONObject()
-        // 文件源记录的直链/请求头含时效签名与 Cookie，绝不落盘
-        if (kind == "station") {
-            headers.forEach { (k, v) -> headerObj.put(k, v) }
-        }
+        headers.forEach { (k, v) -> headerObj.put(k, v) }
         return JSONObject()
             .put("id", id).put("dramaId", dramaId).put("source", source)
             .put("sourceId", sourceId).put("title", title)
             .put("coverUrl", coverUrl).put("totalEpisodes", totalEpisodes)
             .put("chapterIndex", chapterIndex).put("chapterTitle", chapterTitle)
-            .put("url", if (kind == "station") url else "")
+            .put("url", url)
             .put("headers", headerObj)
             .put("state", state.name)
             .put("downloadedBytes", downloadedBytes)
@@ -106,9 +94,6 @@ data class DownloadRecord(
             .put("localPath", localPath)
             .put("segmentIndex", segmentIndex)
             .put("error", error).put("note", note).put("saveBase", saveBase)
-            .put("kind", kind)
-            .put("fileSourceId", fileSourceId)
-            .put("fileRef", fileRef)
     }
 
     companion object {
@@ -122,6 +107,8 @@ data class DownloadRecord(
             val state = runCatching {
                 DownloadState.valueOf(ModuleJson.str(dict.opt("state")))
             }.getOrDefault(DownloadState.QUEUED)
+            val url = ModuleJson.str(dict.opt("url"))
+            if (url.isEmpty() && state != DownloadState.DONE) return null
             return DownloadRecord(
                 id = id,
                 dramaId = ModuleJson.str(dict.opt("dramaId")),
@@ -132,7 +119,7 @@ data class DownloadRecord(
                 totalEpisodes = ModuleJson.int(dict.opt("totalEpisodes")),
                 chapterIndex = ModuleJson.int(dict.opt("chapterIndex")),
                 chapterTitle = ModuleJson.str(dict.opt("chapterTitle")),
-                url = ModuleJson.str(dict.opt("url")),
+                url = url,
                 headers = headers,
                 // 进程重启后进行中的任务一律回排队，可续传
                 state = if (state == DownloadState.DOWNLOADING ||
@@ -149,10 +136,6 @@ data class DownloadRecord(
                 error = ModuleJson.str(dict.opt("error")),
                 note = ModuleJson.str(dict.opt("note")),
                 saveBase = ModuleJson.str(dict.opt("saveBase")),
-                kind = ModuleJson.str(dict.opt("kind"))
-                    .ifEmpty { "station" },
-                fileSourceId = ModuleJson.str(dict.opt("fileSourceId")),
-                fileRef = ModuleJson.str(dict.opt("fileRef")),
             )
         }
     }
@@ -192,29 +175,12 @@ class DownloadStore(context: Context) {
     var onChange: ((List<UiDownloadItem>) -> Unit)? = null
 
     /**
-     * 文件源取址器（AppState 注入）：kind=file 记录开跑/续传时现取
-     * 直链+请求头（云盘直链有时效、请求头含 Cookie，都不落盘）。
-     * 返回 null 视为取址失败。
-     */
-    @Volatile var fileTargetResolver:
-        ((DownloadRecord) -> FilePlayTarget?)? = null
-
-    /**
-     * FTP 下载通道（AppState 注入）：kind=ftp 记录走 RETR 写文件，
-     * progress 回报已写字节，shouldContinue 为 false 时抛
-     * FtpCancelledException（暂停/删除）。
-     */
-    /**
      * 站源重取址器（5.2，AppState 注入）：开跑/重试时按
      * dramaId+chapterIndex 重新 resolveMedia，返回 (url, headers)；
      * 失败返回 null 静默回落记录里的旧地址（同 iOS）。
      */
     @Volatile var stationResolver:
         ((DownloadRecord) -> Pair<String, Map<String, String>>?)? = null
-
-    @Volatile var ftpDownloader:
-        ((DownloadRecord, File, (Long) -> Unit, () -> Boolean) -> Unit)? =
-        null
 
     /**
      * 当前下载目录（5.12 三档选择，见 DownloadDirSettings）；
@@ -373,7 +339,7 @@ class DownloadStore(context: Context) {
                     else -> "这一集已在下载队列"
                 }
             }
-            record.localPath = if (record.kind == "station") {
+            record.localPath = run {
                 val ext = if (isHls(record.url)) {
                     "ts"
                 } else {
@@ -397,22 +363,6 @@ class DownloadStore(context: Context) {
                     File(
                         dir,
                         "$base-${sanitize(record.id).take(8)}.$ext",
-                    ).absolutePath
-                } else {
-                    candidate.absolutePath
-                }
-            } else {
-                // 文件源下载保留原文件名（同 iOS fileName）；同名冲突
-                // 加记录 id 后缀区分
-                val base = sanitizeFileName(record.title)
-                    .ifEmpty { "video.mp4" }
-                val candidate = File(downloadDir, base)
-                if (candidate.exists()) {
-                    File(
-                        downloadDir,
-                        "${base.substringBeforeLast('.')}" +
-                            "-${sanitize(record.id).take(8)}." +
-                            base.substringAfterLast('.', "mp4"),
                     ).absolutePath
                 } else {
                     candidate.absolutePath
@@ -565,105 +515,44 @@ class DownloadStore(context: Context) {
     private val currentSourceId = ThreadLocal<String?>()
 
     private fun download(record: DownloadRecord) {
-        currentSourceId.set(
-            if (record.kind == "station") record.source else null,
-        )
+        currentSourceId.set(record.source)
         try {
-            downloadInner(record)
+            // 重取址（5.2）：开跑/重试先重新 resolve，失败回落旧地址
+            stationResolver?.invoke(record)?.let { (url, headers) ->
+                if (url.isNotEmpty()) {
+                    // 地址变了且旧文件是另一种形态时清掉重下
+                    if (isHls(url) != isHls(record.url)) {
+                        runCatching { File(record.localPath).delete() }
+                        record.segmentIndex = 0
+                        record.downloadedBytes = 0L
+                        val ext = if (isHls(url)) {
+                            "ts"
+                        } else {
+                            extensionOf(url)
+                        }
+                        val parent = File(record.localPath).parentFile
+                            ?: downloadDir
+                        val base = sanitizeFileName(record.saveBase)
+                            .ifEmpty {
+                                "${sanitize(record.dramaId)}_" +
+                                    "${record.chapterIndex}"
+                            }
+                        record.localPath =
+                            File(parent, "$base.$ext").absolutePath
+                    }
+                    record.url = url
+                    record.headers = headers
+                    synchronized(lock) { saveLocked() }
+                }
+            }
+            if (isHls(record.url)) {
+                downloadHls(record) { record.state }
+                convertHlsToMp4(record)
+            } else {
+                downloadDirect(record) { record.state }
+            }
         } finally {
             currentSourceId.remove()
-        }
-    }
-
-    private fun downloadInner(record: DownloadRecord) {
-        when (record.kind) {
-            "ftp" -> downloadFtp(record)
-            "file" -> {
-                // 每次开跑现取直链（云盘地址有时效）；取址失败明确报错
-                val target = fileTargetResolver?.invoke(record)
-                    ?: throw Exception("文件源取址失败，请重新登录这个文件源")
-                val resolved = record.copy(
-                    url = target.url,
-                    headers = target.headers,
-                )
-                resolved.state = record.state
-                resolved.localPath = record.localPath
-                resolved.downloadedBytes = record.downloadedBytes
-                resolved.totalBytes = record.totalBytes
-                resolved.segmentIndex = record.segmentIndex
-                if (isHls(resolved.url)) {
-                    downloadHls(resolved) { record.state }
-                    resolved.state = record.state
-                    convertHlsToMp4(resolved)
-                    record.localPath = resolved.localPath
-                    record.note = resolved.note
-                } else {
-                    downloadDirect(resolved) { record.state }
-                }
-                record.downloadedBytes = resolved.downloadedBytes
-                record.totalBytes = resolved.totalBytes
-                record.segmentIndex = resolved.segmentIndex
-            }
-            else -> {
-                // 重取址（5.2）：开跑/重试先重新 resolve，失败回落旧地址
-                stationResolver?.invoke(record)?.let { (url, headers) ->
-                    if (url.isNotEmpty()) {
-                        // 地址变了且旧文件是另一种形态时清掉重下
-                        if (isHls(url) != isHls(record.url)) {
-                            runCatching { File(record.localPath).delete() }
-                            record.segmentIndex = 0
-                            record.downloadedBytes = 0L
-                            val ext = if (isHls(url)) {
-                                "ts"
-                            } else {
-                                extensionOf(url)
-                            }
-                            val parent = File(record.localPath).parentFile
-                                ?: downloadDir
-                            val base = sanitizeFileName(record.saveBase)
-                                .ifEmpty {
-                                    "${sanitize(record.dramaId)}_" +
-                                        "${record.chapterIndex}"
-                                }
-                            record.localPath =
-                                File(parent, "$base.$ext").absolutePath
-                        }
-                        record.url = url
-                        record.headers = headers
-                        synchronized(lock) { saveLocked() }
-                    }
-                }
-                if (isHls(record.url)) {
-                    downloadHls(record) { record.state }
-                    convertHlsToMp4(record)
-                } else {
-                    downloadDirect(record) { record.state }
-                }
-            }
-        }
-    }
-
-    /** FTP RETR 下载（无断点续传：暂停后继续从头下，同 iOS 语义）。 */
-    private fun downloadFtp(record: DownloadRecord) {
-        val downloader = ftpDownloader
-            ?: throw Exception("FTP 下载通道未就绪")
-        val file = File(record.localPath)
-        record.downloadedBytes = 0L
-        try {
-            downloader(
-                record, file,
-                { written ->
-                    record.downloadedBytes = written
-                    synchronized(lock) { publishLocked() }
-                },
-                { record.state == DownloadState.DOWNLOADING },
-            )
-        } catch (e: FtpCancelledException) {
-            throw CancellationException("paused")
-        }
-        record.downloadedBytes = if (file.isFile) file.length() else 0L
-        if (record.totalBytes <= 0) {
-            record.totalBytes = record.downloadedBytes
         }
     }
 
