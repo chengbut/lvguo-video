@@ -49,6 +49,16 @@
        "size": 71285,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
        "version": "1.0.1"
+    },
+    {
+      "id": "xifan",
+      "name": "西饭短剧",
+      "version": "1.0.0",
+      "description": "西饭短剧源 1.0.0：官方匿名接口，分类/推荐/榜单浏览，搜索聚合，详情分集拉全，只播官方免费解锁集（锁集标识不绕过），画质官方单档逐剧如实标注（实测720p-1080p），源保护限速熔断/版本参数自适应。作为抖音同剧免费版找源池成员。",
+      "adult": false,
+      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/xifan.zip",
+      "sha256": "bcdc8a0eb62c72462dc1cf8ad98dd2bc3397ba058e8ca10cfc46299fa574e460",
+      "size": 7763
     }
   ]
 }
