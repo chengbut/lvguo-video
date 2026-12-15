@@ -20,6 +20,10 @@ object LvHaptics {
     @Volatile
     var enabled: Boolean = true
 
+    /** 310 震动强度 0..1 无极（设置滑杆，拖动预览）。 */
+    @Volatile
+    var intensity: Float = 0.5f
+
     @Volatile
     private var vibrator: Vibrator? = null
 
@@ -51,15 +55,15 @@ object LvHaptics {
         val v = vibrator ?: return
         runCatching {
             if (!v.hasVibrator()) return
-            val effect = if (
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-            ) {
-                VibrationEffect.createPredefined(
-                    VibrationEffect.EFFECT_TICK,
-                )
-            } else {
-                VibrationEffect.createOneShot(12L, 90)
-            }
+            // 强度无极：时长 6..30ms、幅度 20..255 连续
+            // 映射（预定义 EFFECT_TICK 不可调强弱）
+            val level = intensity.coerceIn(0f, 1f)
+            val durationMs = (6f + level * 24f).toLong()
+            val amplitude = (20f + level * 235f).toInt()
+                .coerceIn(1, 255)
+            val effect = VibrationEffect.createOneShot(
+                durationMs, amplitude,
+            )
             v.vibrate(effect)
         }
     }

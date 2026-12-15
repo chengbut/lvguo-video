@@ -10,7 +10,6 @@ import com.lvguo.video.module.CatalogCategory
 import com.lvguo.video.module.ChapterItem
 import com.lvguo.video.module.DanmakuItem
 import com.lvguo.video.module.DramaItem
-import com.lvguo.video.module.DramaPage
 import com.lvguo.video.module.ModuleEngine
 import com.lvguo.video.module.ModuleException
 import com.lvguo.video.module.ModuleJson
@@ -42,7 +41,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.coroutineScope
@@ -518,12 +516,6 @@ class AppState(context: Context) {
     private val historyPushJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     /** 当前条目所属模块（切源识别旧源条目残留，对齐 iOS itemsModuleId）。 */
     private var itemsModuleId = ""
-    /**
-     * 混排状态（对齐 iOS 2.2.14）：合成「推荐」选中时各成分分类各自的
-     * 下一页页码与 hasMore 分开记，成分进度不一致时不互相拖累。
-     */
-    private val mixedNextPages = HashMap<String, Int>()
-    private val mixedHasMore = HashMap<String, Boolean>()
     /** 旧版单开关 blurCovers 迁移标记（load 时落盘新键，见 readSettings）。 */
     private var blurLegacyMigrated = false
 
@@ -985,14 +977,17 @@ class AppState(context: Context) {
             try {
                 val cats = withContext(Dispatchers.IO) { engine.categories() }
                 if (generation != homeGeneration) return@launch
-                val withMixed = applyMixedCategory(cats.map {
-                    UiCategory(it.id, it.name, it.group)
-                })
-                categories = withMixed
+                val moduleCategories =
+                    stripLegacyMixedCategory(cats.map {
+                        UiCategory(it.id, it.name, it.group)
+                    })
+                categories = moduleCategories
                 selectedCategoryId = when {
-                    withMixed.any { it.id == selectedCategoryId } ->
-                        selectedCategoryId
-                    withMixed.isNotEmpty() -> withMixed.first().id
+                    moduleCategories.any {
+                        it.id == selectedCategoryId
+                    } -> selectedCategoryId
+                    moduleCategories.isNotEmpty() ->
+                        moduleCategories.first().id
                     else -> ""
                 }
                 // 无分类的模块仍按空分类拉目录（保留 Android 既有兜底）；
@@ -1019,9 +1014,9 @@ class AppState(context: Context) {
         }
     }
 
-    /** 缓存分类表+选中上屏（含混排合成项维护与老版本缓存选中迁移）。 */
+    /** 缓存分类表+选中上屏（含老缓存合成项摘除与选中迁移）。 */
     private fun applyCachedCategories(cached: CatalogCache.Payload) {
-        categories = applyMixedCategory(cached.categories.map {
+        categories = stripLegacyMixedCategory(cached.categories.map {
             UiCategory(it.id, it.name, it.group)
         })
         selectedCategoryId = cached.selectedCategory
@@ -1053,13 +1048,6 @@ class AppState(context: Context) {
         itemsModuleId = moduleId
         homePage = 1
         homeHasMore = cached.hasMore
-        // 混排成分进度按缓存第一页重置：下一页从第 2 页起
-        mixedNextPages.clear()
-        mixedHasMore.clear()
-        mixedComponents().forEach { component ->
-            mixedNextPages[component.id] = 2
-            mixedHasMore[component.id] = cached.hasMore
-        }
         coldCachePublishedAt = System.currentTimeMillis()
         coldHeadId = homeItems.firstOrNull()?.id ?: ""
         coldHeadHasStream = false
@@ -1085,7 +1073,11 @@ class AppState(context: Context) {
             applyCachedCategories(cached)
         } else {
             categories = emptyList()
-            selectedCategoryId = pool.categoryId
+            // 老流池选中合成「推荐」且无目录缓存：选中置空，
+            // refreshHome 拉分类后回落模块首分类（一次性迁移）
+            selectedCategoryId =
+                if (pool.categoryId == LEGACY_MIXED_CATEGORY_ID) ""
+                else pool.categoryId
         }
         val mapped = deduped(pool.items.map { cacheAndMap(it) })
         val withStream = mapped.filter {
@@ -1132,12 +1124,6 @@ class AppState(context: Context) {
         itemsModuleId = moduleId
         homePage = 1
         homeHasMore = pool.hasMore
-        mixedNextPages.clear()
-        mixedHasMore.clear()
-        mixedComponents().forEach { component ->
-            mixedNextPages[component.id] = 2
-            mixedHasMore[component.id] = pool.hasMore
-        }
         val mappedIds = mapped.mapTo(HashSet()) { it.id }
         val now = System.currentTimeMillis()
         feedVariants = pool.streams
@@ -1224,7 +1210,7 @@ class AppState(context: Context) {
         try {
             val fresh = withContext(Dispatchers.IO) { engine.categories() }
             if (generation != homeGeneration || fresh.isEmpty()) return
-            categories = applyMixedCategory(fresh.map {
+            categories = stripLegacyMixedCategory(fresh.map {
                 UiCategory(it.id, it.name, it.group)
             })
         } catch (e: CancellationException) {
@@ -1256,7 +1242,7 @@ class AppState(context: Context) {
     }
 
     /**
-     * 第一页加载（单分类/混排分流）。成功落盘缓存 + 预取封面；
+     * 第一页加载。成功落盘缓存 + 预取封面；
      * 失败按 keepItemsOnFailure 决定保留旧内容还是报错清空（同 iOS）。
      */
     private suspend fun loadFirstPage(
@@ -1271,22 +1257,12 @@ class AppState(context: Context) {
         val categoryId = selectedCategoryId
         homeLoading = true
         try {
-            val rawItems: List<DramaItem>
-            val hasMore: Boolean
-            val warning: String
-            if (categoryId == MIXED_CATEGORY_ID) {
-                val mixed = fetchFirstMixedPage(engine)
-                rawItems = mixed.first
-                hasMore = mixed.second
-                warning = mixed.third
-            } else {
-                val page = withContext(Dispatchers.IO) {
-                    engine.catalogPage(1, categoryId)
-                }
-                rawItems = page.items
-                hasMore = page.hasMore
-                warning = page.warning
+            val page = withContext(Dispatchers.IO) {
+                engine.catalogPage(1, categoryId)
             }
+            val rawItems = page.items
+            val hasMore = page.hasMore
+            val warning = page.warning
             if (generation != homeGeneration) return
             val fresh = deduped(rawItems.map { cacheAndMap(it) })
             if (mergeTail && homeItems.isNotEmpty()) {
@@ -1373,58 +1349,6 @@ class AppState(context: Context) {
         }
     }
 
-    /**
-     * 混排第一页（对齐 iOS loadFirstMixedPage）：各成分第 1 页并发拉、
-     * 按成分顺序交错合并。成分失败跳过并记日记（页码不前进、下轮
-     * 重试），其余照常出；全部失败抛第一个错误走统一失败口径。
-     * 返回 (交错条目, hasMore, 首个 warning)。
-     */
-    private suspend fun fetchFirstMixedPage(
-        engine: ModuleEngine,
-    ): Triple<List<DramaItem>, Boolean, String> {
-        val components = mixedComponents()
-        mixedNextPages.clear()
-        mixedHasMore.clear()
-        components.forEach {
-            mixedNextPages[it.id] = 1
-            mixedHasMore[it.id] = true
-        }
-        if (components.isEmpty()) return Triple(emptyList(), false, "")
-        val results = fetchMixedPages(
-            engine,
-            components.map { it.id to 1 },
-        )
-        val successPages = ArrayList<List<DramaItem>>()
-        var firstWarning = ""
-        var firstError: Exception? = null
-        for ((component, result) in results) {
-            result.onSuccess { fetched ->
-                successPages.add(fetched.items)
-                mixedNextPages[component] = 2
-                mixedHasMore[component] = fetched.hasMore
-                if (firstWarning.isEmpty()) firstWarning = fetched.warning
-            }.onFailure { error ->
-                if (firstError == null) {
-                    firstError = error as? Exception
-                        ?: ModuleException(error.message ?: "加载失败")
-                }
-                val name = categories.firstOrNull { it.id == component }
-                    ?.name ?: component
-                DiaryStore.add(
-                    "混排：分类 $name 第一页失败，本轮跳过：${error.message}"
-                )
-            }
-        }
-        if (successPages.isEmpty()) {
-            throw firstError ?: ModuleException("加载失败")
-        }
-        return Triple(
-            interleaved(successPages),
-            mixedHasMore.values.any { it },
-            firstWarning,
-        )
-    }
-
     fun loadMoreHome() {
         if (homeLoading || !homeHasMore) return
         val generation = homeGeneration
@@ -1434,23 +1358,19 @@ class AppState(context: Context) {
             try {
                 val engine = moduleStore.currentEngine()
                     ?: throw ModuleException("还没有可用源模块")
-                if (categoryId == MIXED_CATEGORY_ID) {
-                    loadNextMixedPage(engine, generation)
-                } else {
-                    val nextPage = homePage + 1
-                    val page = withContext(Dispatchers.IO) {
-                        engine.catalogPage(nextPage, categoryId)
-                    }
-                    if (generation != homeGeneration) return@launch
-                    homePage = nextPage
-                    appendHomeItems(page.items.map { cacheAndMap(it) })
-                    homeHasMore = page.hasMore
-                    if (page.warning.isNotEmpty()) {
-                        homeWarning = page.warning
-                    }
-                    prefetchHomeCovers()
-                    scheduleFeedPoolSave()
+                val nextPage = homePage + 1
+                val page = withContext(Dispatchers.IO) {
+                    engine.catalogPage(nextPage, categoryId)
                 }
+                if (generation != homeGeneration) return@launch
+                homePage = nextPage
+                appendHomeItems(page.items.map { cacheAndMap(it) })
+                homeHasMore = page.hasMore
+                if (page.warning.isNotEmpty()) {
+                    homeWarning = page.warning
+                }
+                prefetchHomeCovers()
+                scheduleFeedPoolSave()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1461,62 +1381,6 @@ class AppState(context: Context) {
                 if (generation == homeGeneration) homeLoading = false
             }
         }
-    }
-
-    /**
-     * 混排加载更多（对齐 iOS loadNextMixedPage）：仍有下一页的成分各拉
-     * 其下一页，交错合并后追加。成分失败跳过（页码不前进，下轮重试）；
-     * 全部失败抛错写 warning，与单分类加载更多同一口径。
-     */
-    private suspend fun loadNextMixedPage(
-        engine: ModuleEngine,
-        generation: Int,
-    ) {
-        val pending = mixedComponents().filter {
-            mixedHasMore[it.id] == true
-        }
-        if (pending.isEmpty()) {
-            homeHasMore = false
-            return
-        }
-        val requests = pending.map {
-            it.id to (mixedNextPages[it.id] ?: 1)
-        }
-        val results = fetchMixedPages(engine, requests)
-        if (generation != homeGeneration) return
-        val successPages = ArrayList<List<DramaItem>>()
-        var firstError: Exception? = null
-        var highestPage = homePage
-        for ((component, result) in results) {
-            val requestedPage = requests.first { it.first == component }.second
-            result.onSuccess { fetched ->
-                successPages.add(fetched.items)
-                mixedNextPages[component] = requestedPage + 1
-                mixedHasMore[component] = fetched.hasMore
-                highestPage = maxOf(highestPage, requestedPage)
-            }.onFailure { error ->
-                if (firstError == null) {
-                    firstError = error as? Exception
-                        ?: ModuleException(error.message ?: "加载更多失败")
-                }
-                val name = categories.firstOrNull { it.id == component }
-                    ?.name ?: component
-                DiaryStore.add(
-                    "混排：分类 $name 第 $requestedPage 页失败，" +
-                        "本轮跳过：${error.message}"
-                )
-            }
-        }
-        if (successPages.isEmpty()) {
-            throw firstError ?: ModuleException("加载更多失败")
-        }
-        appendHomeItems(
-            interleaved(successPages).map { cacheAndMap(it) }
-        )
-        homePage = highestPage
-        homeHasMore = mixedHasMore.values.any { it }
-        prefetchHomeCovers()
-        scheduleFeedPoolSave()
     }
 
     /**
@@ -1535,79 +1399,15 @@ class AppState(context: Context) {
     }
 
     /**
-     * 混排取页：给定的 (成分分类 id, 页码) 一起并发拉，逐个收成败，
-     * 按入参顺序返回。单成分失败不拖垮整轮（同 iOS fetchMixedPages）。
+     * 老缓存一次性迁移：309 起分类/推荐由源决定，宿主不合成
+     * 「推荐」；旧缓存分类表里的合成项残留直接摘掉（其余原序、
+     * 按 id 去重），选中回落模块首分类由调用方处理。
      */
-    private suspend fun fetchMixedPages(
-        engine: ModuleEngine,
-        requests: List<Pair<String, Int>>,
-    ): List<Pair<String, Result<DramaPage>>> = coroutineScope {
-        requests.map { (categoryId, page) ->
-            async(Dispatchers.IO) {
-                categoryId to runCatching {
-                    engine.catalogPage(page, categoryId)
-                }
-            }
-        }.awaitAll()
-    }
-
-    /**
-     * 混排成分识别（对齐 iOS mixedComponents）：分类名含「漫剧」/
-     * 「真人」/「AI」（大小写不敏感）各算一个成分，同种只取分类表里
-     * 先出现的一个；返回顺序 = 分类表出现顺序。合成项本身不算成分。
-     */
-    private fun mixedComponents(
-        from: List<UiCategory> = categories,
-    ): List<UiCategory> {
-        val components = ArrayList<UiCategory>()
-        val seenKinds = HashSet<String>()
-        for (category in from) {
-            if (category.id == MIXED_CATEGORY_ID) continue
-            val kind = when {
-                category.name.contains("漫剧") -> "漫剧"
-                category.name.contains("真人") -> "真人"
-                category.name.contains("ai", ignoreCase = true) -> "AI"
-                else -> null
-            } ?: continue
-            if (!seenKinds.add(kind)) continue
-            components.add(category)
-        }
-        return components
-    }
-
-    /**
-     * 合成「推荐」分类维护（对齐 iOS applyMixedCategoryIfNeeded）：
-     * 成分 ≥2 个才启用混排，合成项插到分类表最前面；成分不足时摘掉
-     * 残留合成项。纯函数版（入参分类表 → 出参分类表），选中回落由
-     * 调用方按 selectedCategoryId 是否还在表里处理。
-     */
-    private fun applyMixedCategory(
+    private fun stripLegacyMixedCategory(
         cats: List<UiCategory>,
-    ): List<UiCategory> {
-        // 309 分类/推荐由源决定：宿主不合成、不改写，
-        // 只呈现模块给的分类（原序）；旧缓存里的合成
-        // 「推荐」残留直接摘掉，选中回落由调用方处理
-        return cats.distinctBy { it.id }
-            .filter { it.id != MIXED_CATEGORY_ID }
-    }
-
-    /** 多页条目 1:1:1 轮流交错合并（对齐 iOS interleaved）。 */
-    private fun <T> interleaved(pages: List<List<T>>): List<T> {
-        val merged = ArrayList<T>(pages.sumOf { it.size })
-        var index = 0
-        while (true) {
-            var appended = false
-            for (pageItems in pages) {
-                if (index < pageItems.size) {
-                    merged.add(pageItems[index])
-                    appended = true
-                }
-            }
-            if (!appended) break
-            index++
-        }
-        return merged
-    }
+    ): List<UiCategory> =
+        cats.distinctBy { it.id }
+            .filter { it.id != LEGACY_MIXED_CATEGORY_ID }
 
     /** 条目按 id 去重，只留第一条（分页重叠时防网格 key 身份错乱）。 */
     private fun deduped(items: List<UiDrama>): List<UiDrama> {
@@ -3430,6 +3230,10 @@ class AppState(context: Context) {
         settingsStore.put("followSystemColor", next.followSystemColor)
         settingsStore.put("hapticFeedback", next.hapticFeedback)
         LvHaptics.enabled = next.hapticFeedback
+        settingsStore.put(
+            "hapticIntensity", next.hapticIntensity.toDouble(),
+        )
+        LvHaptics.intensity = next.hapticIntensity
         // 外观三件套 + 封面模糊（iOS AppearanceStore 键名/口径）
         settingsStore.put("historyTab", next.historyTab)
         settingsStore.put("launchOnFavorites", next.launchOnFavorites)
@@ -3655,6 +3459,9 @@ class AppState(context: Context) {
         followSystemColor = settingsStore.getBoolean("followSystemColor", false),
         hapticFeedback = settingsStore.getBoolean("hapticFeedback", true)
             .also { LvHaptics.enabled = it },
+        hapticIntensity = settingsStore
+            .getDouble("hapticIntensity", 0.5).toFloat()
+            .also { LvHaptics.intensity = it },
         historyTab = settingsStore.getBoolean("historyTab", true),
         launchOnFavorites = settingsStore.getBoolean(
             "launchOnFavorites", false,
@@ -6497,8 +6304,6 @@ class AppState(context: Context) {
         homeHasMore = false
         homeWarning = ""
         itemsModuleId = ""
-        mixedNextPages.clear()
-        mixedHasMore.clear()
         feedPageIndex = 0
         feedPageItemId = ""
         resetSearch()
@@ -6559,7 +6364,7 @@ class AppState(context: Context) {
     companion object {
         val APP_VERSION: String = BuildConfig.VERSION_NAME
 
-        /** 混排合成「推荐」分类固定 id（同 iOS mixedCategoryId）。 */
-        const val MIXED_CATEGORY_ID = "__mixed_recommend__"
+        /** 老版本宿主合成「推荐」分类 id，仅供老缓存迁移摘除。 */
+        const val LEGACY_MIXED_CATEGORY_ID = "__mixed_recommend__"
     }
 }

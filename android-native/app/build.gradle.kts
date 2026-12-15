@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 309 // 抖音登录桥cookie导出UA一致 搜索WebView桥 画质重定向cookie按上一跳
-        versionName = "2.6.0"
+        versionCode = 310 // 震动强度无极滑杆拖动预览 清死代码
+        versionName = "2.6.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

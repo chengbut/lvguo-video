@@ -195,6 +195,7 @@ data class UiSettings(
     val screenOrientation: String = "portrait",
     val followSystemColor: Boolean = false, // 系统取色（9.3，Android 12+）
     val hapticFeedback: Boolean = true, // 306 操作震动（默认开）
+    val hapticIntensity: Float = 0.5f, // 310 震动强度无极
     // 外观（对齐 iOS AppearanceStore 键名/默认值）
     val historyTab: Boolean = true,
     val launchOnFavorites: Boolean = false,
@@ -1762,13 +1763,57 @@ fun MineScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
             )
-            // 306 操作震动开关：任何操作（点按/滑动/按键/弹窗）震一下
+            // 309/310 操作震动：除滑动外都震，开关默认开；
+            // 强度无极滑杆，拖动时实时预览震感
             SwitchRow(
                 "操作震动",
-                "点按、滑动、按键等任何操作都震动一下",
+                "点按、按键等操作震动一下（滑动不震）",
                 settings.hapticFeedback,
             ) {
                 onSettingsChange(settings.copy(hapticFeedback = it))
+            }
+            if (settings.hapticFeedback) {
+                Column(
+                    Modifier.padding(
+                        horizontal = 20.dp, vertical = 2.dp,
+                    ),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment =
+                            androidx.compose.ui.Alignment
+                                .CenterVertically,
+                    ) {
+                        Text(
+                            "震动强度",
+                            fontSize = 15.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            "${(settings.hapticIntensity * 100)
+                                .toInt()}%",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                    androidx.compose.material3.Slider(
+                        value = settings.hapticIntensity,
+                        onValueChange = { value ->
+                            onSettingsChange(
+                                settings.copy(
+                                    hapticIntensity = value,
+                                ),
+                            )
+                            // 拖动预览：按新强度立即震一下
+                            com.lvguo.video.data.LvHaptics
+                                .intensity = value
+                            com.lvguo.video.data.LvHaptics.tick()
+                        },
+                        valueRange = 0f..1f,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
             // 外观三件套 + 封面模糊（对照 iOS AppearanceSettingsView 文案/顺序）
             SwitchRow(
