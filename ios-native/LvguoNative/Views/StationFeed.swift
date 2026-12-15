@@ -31,7 +31,7 @@ enum HomeCatalogCache {
         var hasMore: Bool
     }
 
-    private static func fileURL(moduleId: String) -> URL {
+    private nonisolated static func fileURL(moduleId: String) -> URL {
         let safe = moduleId.map { character -> Character in
             character.isLetter || character.isNumber || character == "-"
                 ? character : "_"
@@ -97,7 +97,12 @@ enum HomeCatalogCache {
         }
     }
 
-    private static func write(moduleId: String, payload: Payload) {
+    // nonisolated：save 的 detached 任务在后台调用，
+    // 不能继承枚举的 @MainActor（CI 报错点）；只读
+    // payload 值与 AppData 无隔离静态方法，安全
+    private nonisolated static func write(
+        moduleId: String, payload: Payload
+    ) {
         let dict: [String: Any] = [
             "categories": payload.categories.map {
                 ["id": $0.id, "name": $0.name]
