@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.10",
+  "version": "4.0.11",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.10.zip",
-  "sha256": "a88381a4afd603369411b0768f1f3bc59fa8eaa84cb5950c082b7acf9747ab18",
-  "size": 282529,
-  "released_at": "2026-12-15T15:30:00.766651+00:00",
-  "note": "4.0.10 修类别404:内容接口404换分片再试,推荐流仍404降级真人剧目录,题材类别不再整组缺失。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.11.zip",
+  "sha256": "6d2136e20beed8b7399e0061e265233e0e3e5456508a75df08b021f2fe5f858e",
+  "size": 284225,
+  "released_at": "2026-12-15T15:48:45.273213+00:00",
+  "note": "4.0.11 内置题材兜底表(官方实测167项):题材接口404时类别恒为推荐/发现/都市日常/都市脑洞/剧情…与iOS一致;题材页404降级出内容。"
 }
