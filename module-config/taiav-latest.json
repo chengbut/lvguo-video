@@ -1,12 +1,12 @@
 {
   "id": "taiav",
   "name": "Taiav",
-  "version": "1.1.7",
+  "version": "1.1.8",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav-1.1.7.zip",
-  "sha256": "6b8d11e480c9e0ff630fcff18993e9a82135f997290962d5d5c3e2891f911215",
-  "size": 19823,
-  "released_at": "2026-12-15T10:49:27.370062+00:00",
-  "note": "1.1.7：搜索跳过fetchText、每线4s总8s、响应上限2MB；含1.1.6/1.1.5全部优化"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav-1.1.8.zip",
+  "sha256": "61a5cd290cb30b15ebc7b321f871d1cbaca36d7da7e92a681fcd572b6524a06d",
+  "size": 20647,
+  "released_at": "2026-12-15T15:05:16.189164+00:00",
+  "note": "1.1.8：搜索提速缓存30分钟/空结果缓存/快线优先/解析去双份/无结果页识别；含1.1.7/1.1.6/1.1.5全部优化"
 }
