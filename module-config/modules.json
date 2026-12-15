@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "4.0.6 源保护:非播放限速150ms/风控熔断降频/播放永不熔断/版本对齐官方7.4.5.32;含4.0.5下架恢复。",
+      "description": "4.0.7 修短信登录会话校验404：资料接口账号片404换内容片再试、再不行走引擎全签名profile路由，404/403/429按瞬时错误保会话不作废登录态；含4.0.6源保护与4.0.5下架恢复。",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "6bbda23a4479766c9fa71dba8c7082c871f6edc24c50e3914c86ef17a179a870",
-      "size": 281252,
+      "sha256": "8eddca4d68f38519d956950b6b8096dda84c26df52333127af357f2ed0c9cef0",
+      "size": 280710,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.6"
+      "version": "4.0.7"
     },
     {
       "adult": true,
