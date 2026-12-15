@@ -1,44 +1,54 @@
 {
   "modules": [
     {
+      "adult": false,
+      "description": "4.0.6 源保护:非播放限速150ms/风控熔断降频/播放永不熔断/版本对齐官方7.4.5.32;含4.0.5下架恢复。",
       "id": "lvguo",
       "name": "红果短剧",
-      "version": "4.0.6",
-      "description": "4.0.6 源保护:非播放限速150ms/风控熔断降频/播放永不熔断/版本对齐官方7.4.5.32;含4.0.5下架恢复。",
-      "adult": false,
-      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
       "sha256": "6bbda23a4479766c9fa71dba8c7082c871f6edc24c50e3914c86ef17a179a870",
-      "size": 281252
+      "size": 281252,
+      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
+      "version": "4.0.6"
     },
     {
+      "adult": true,
+      "description": "黄果短剧：国内子域直连优先，发布页多源自动发现最新线路（根域轮换不用改包），JSON 接口全量分类/专题/标签/三榜单/搜索联想，720p HLS 播放，取流直达不探活",
       "id": "hgai",
       "name": "黄果短剧",
-      "version": "2.1.8",
-      "description": "黄果短剧：国内子域直连优先，发布页多源自动发现最新线路（根域轮换不用改包），JSON 接口全量分类/专题/标签/三榜单/搜索联想，720p HLS 播放，取流直达不探活",
-      "adult": true,
+      "sha256": "28dc948069d623aef5742c72098499a51816d8c81d2c615eb9ea8c1ffb89c8b2",
+      "size": 15695,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip",
-      "sha256": "100da35b32e81a2d9cfdf882050434ba145bddad37af599e446f5a8cf56d0caa",
-      "size": 16722
+      "version": "2.1.7"
     },
     {
+      "adult": true,
+      "description": "2048AI短剧：搜索优化（联想/正式统一缓存、联想2.5s、搜索上限12s），取流双代理线/稳定性/画质，官方变化自适应，动态分类+三榜单",
       "id": "ai2048",
       "name": "2048AI短剧",
-      "version": "1.0.13",
-      "description": "2048AI短剧：搜索优化（联想/正式统一缓存、联想2.5s、搜索上限12s），取流双代理线/稳定性/画质，官方变化自适应，动态分类+三榜单",
-      "adult": true,
-      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
       "sha256": "440dd08e88e018ca68a6174af55f81bef9fc31ad7b22feb53cc9941f781d0e2c",
-      "size": 13924
+      "size": 13924,
+      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
+      "version": "1.0.13"
     },
     {
+      "adult": true,
+      "description": "Taiav。v1.1.7 搜索跳过fetchText、每线4s总8s、响应上限2MB；含v1.1.6播放列表下发主variant与v1.1.5取流预算池/语义校验换线/stale兜底/官方变化自适应，720p HLS",
       "id": "taiav",
       "name": "Taiav",
-      "version": "1.1.7",
-      "description": "Taiav。v1.1.7 搜索跳过fetchText、每线4s总8s、响应上限2MB；含v1.1.6播放列表下发主variant与v1.1.5取流预算池/语义校验换线/stale兜底/官方变化自适应，720p HLS",
-      "adult": true,
-      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
       "sha256": "6b8d11e480c9e0ff630fcff18993e9a82135f997290962d5d5c3e2891f911215",
-      "size": 19823
+      "size": 19823,
+      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
+      "version": "1.1.7"
+    },
+    {
+      "adult": false,
+      "description": "抖音短剧源 1.0.0：对齐抖音官方接口，分类/热播/热搜/题材浏览，搜索三通道聚合（整剧+合集+单集反推，抖音能找到的短剧都能搜到），详情分集拉全，画质全档位透传默认官方最高档，账号登录（官方网页登录/验证码/Cookie 导入，会话保活，随官方升级适配），付费集按账号权益播放，弹幕，源保护限速熔断。",
+      "id": "douyin",
+      "name": "抖音短剧",
+      "sha256": "fae41bd3a5c5b8f720e661511b66c26462ebd1a9660f21f1014fca5313a1e95b",
+      "size": 69667,
+      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
+      "version": "1.0.0"
     }
   ]
 }

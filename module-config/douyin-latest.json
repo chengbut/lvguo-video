@@ -1,0 +1,12 @@
+{
+  "id": "douyin",
+  "name": "抖音短剧",
+  "version": "1.0.0",
+  "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
+  "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.0.zip",
+  "sha256": "fae41bd3a5c5b8f720e661511b66c26462ebd1a9660f21f1014fca5313a1e95b",
+  "size": 69667,
+  "released_at": "2026-12-15T11:18:22.646352+00:00",
+  "note": "1.0.0 首版：官方接口搜索三通道聚合/详情分集/画质全档默认最高/账号登录保活/弹幕/源保护。"
+}
