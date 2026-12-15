@@ -1552,21 +1552,15 @@ fun MineScreen(
                 }
             }
         }
+        // 325 资源删中间层：点卡直接进资源页（已安装 +
+        // 模块仓库一页到底），不再先展开「站源模块与商店」
+        // 一行再点进去。
         MineEntryCard(
             kind = "resources", title = "资源",
-            subtitle = modules.firstOrNull { it.isCurrent }
-                ?.let { "当前源 ${it.name}" } ?: "站源模块与商店",
-            expanded = expandedSection == "资源",
-            onToggle = {
-                expandedSection =
-                    if (expandedSection == "资源") null else "资源"
-            },
-        ) {
-            ValueRow(
-                "站源模块与商店",
-                "${modules.size} 个已安装",
-            ) { onOpenResources() }
-        }
+            subtitle = "站源模块管理",
+            expanded = false,
+            onToggle = onOpenResources,
+        ) {}
         MineEntryCard(
             kind = "appearance", title = "外观",
             subtitle = settings.appearance + " · " + when (settings.themeColor) {

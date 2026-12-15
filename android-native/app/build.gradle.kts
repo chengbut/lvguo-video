@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 324 // 抖音发码繁忙重试 冷却文案解析
+        versionCode = 325 // 抖音网页登录桌面适配 资源删中间层 类别用模块的
         versionName = "2.6.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

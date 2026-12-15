@@ -1351,6 +1351,7 @@ fun LvguoApp(
                         ) {
                         HomeScreen(
                             sourceName = appState.currentSourceName,
+                            sourceId = appState.currentSourceId,
                             categories = appState.categories,
                             selectedCategoryId = appState.selectedCategoryId,
                             items = appState.homeItems,

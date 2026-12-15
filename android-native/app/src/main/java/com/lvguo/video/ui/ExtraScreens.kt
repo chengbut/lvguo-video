@@ -78,6 +78,16 @@ fun LoginWebViewScreen(
     val effectiveUa = userAgent.ifEmpty {
         com.lvguo.video.module.HostBridge.DEFAULT_USER_AGENT
     }
+    // 325 抖音等模块给桌面 UA + 桌面登录页：手机 WebView
+    // 若按 100% 排版且禁缩放，登录弹窗顶部（手机号行）
+    // 会被裁掉且无法拖看。桌面页改 overview 整页适配
+    // 屏宽 + 双指缩放；移动页保持 312 口径不动。
+    val desktopLoginPage = listOf(
+        "Windows NT", "Macintosh", "X11",
+    ).any { effectiveUa.contains(it, ignoreCase = true) } &&
+        listOf("Mobile", "Android", "iPhone", "iPad").none {
+            effectiveUa.contains(it, ignoreCase = true)
+        }
     fun closeWithCookies() {
         if (cookieHosts.isEmpty()) {
             onClose("", effectiveUa)
@@ -134,8 +144,13 @@ fun LoginWebViewScreen(
                 Text("$moduleName 登录", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                 Text(
                     loadError.ifEmpty {
-                        "登录在模块自己的页面内完成，绿果不收集账号信息；" +
-                            "登录成功后点「完成」"
+                        if (desktopLoginPage) {
+                            "登录在模块自己的页面内完成，可双指缩放；" +
+                                "登录成功后点「完成」"
+                        } else {
+                            "登录在模块自己的页面内完成，绿果不收集账号信息；" +
+                                "登录成功后点「完成」"
+                        }
                     },
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -183,9 +198,12 @@ fun LoginWebViewScreen(
                     // 宽之外、输入框错位点不到，关掉。文字
                     // 缩放锁 100，防系统大字体撑破布局。
                     settings.useWideViewPort = true
-                    settings.loadWithOverviewMode = false
-                    settings.setSupportZoom(false)
-                    settings.builtInZoomControls = false
+                    // 325 桌面登录页整页缩到屏宽内显示全，
+                    // 并允许双指放大拖看；移动登录页仍不
+                    // overview、不缩放，防输入框错位。
+                    settings.loadWithOverviewMode = desktopLoginPage
+                    settings.setSupportZoom(desktopLoginPage)
+                    settings.builtInZoomControls = desktopLoginPage
                     settings.displayZoomControls = false
                     settings.textZoom = 100
                     settings.layoutAlgorithm =
@@ -379,6 +397,49 @@ fun LoginWebViewScreen(
                             }
                             CookieManager.getInstance().flush()
                             logFinalPath(finishedUrl)
+                            if (desktopLoginPage && view != null) {
+                                // 325 桌面页若带 device-width
+                                // viewport，overview 是 no-op、
+                                // user-scalable 还会锁缩放，弹窗
+                                // 顶部照样裁。窄视口时只归一化
+                                // viewport meta 为 width=900，
+                                // 让 overview 整页适配；不碰
+                                // 表单 DOM、不 hook 页面请求。
+                                // 注入后 innerWidth=900 幂等，
+                                // 跳 passport 子域再判一次。
+                                // 日记只记宽度/缩放/meta，不记
+                                // URL query 与任何输入。
+                                view.evaluateJavascript(
+                                    "(function(){try{" +
+                                        "var w=window.innerWidth||0;" +
+                                        "var m=document.querySelector(" +
+                                        "'meta[name=\"viewport\"]');" +
+                                        "var c=m?(m.getAttribute(" +
+                                        "'content')||''):'';" +
+                                        "var changed=0;" +
+                                        "if(w>0&&w<700){" +
+                                        "if(!m){m=document." +
+                                        "createElement('meta');" +
+                                        "m.setAttribute('name'," +
+                                        "'viewport');" +
+                                        "(document.head||document." +
+                                        "documentElement)." +
+                                        "appendChild(m);}" +
+                                        "m.setAttribute('content'," +
+                                        "'width=900');changed=1;}" +
+                                        "return JSON.stringify({w:w," +
+                                        "scale:window.visualViewport?" +
+                                        "window.visualViewport.scale:0," +
+                                        "meta:c,changed:changed});" +
+                                        "}catch(e){return JSON.stringify(" +
+                                        "{error:String(e)});}})()",
+                                ) { probe ->
+                                    DiaryStore.add(
+                                        "登录页桌面探针：" +
+                                            probe.orEmpty().take(220),
+                                    )
+                                }
+                            }
                         }
                     }
                     // JS alert/confirm/prompt 与 window.open：
@@ -506,12 +567,29 @@ fun LoginWebViewScreen(
                             return true
                         }
                     }
+                    if (desktopLoginPage) {
+                        // 0 = 按 overview 自动算初始缩放，
+                        // 桌面页首屏完整落进屏宽
+                        setInitialScale(0)
+                        DiaryStore.add(
+                            "登录页桌面适配：overview 整页适配 + 双指缩放",
+                        )
+                    }
                     tag = url
                     loadUrl(url)
                 }
             },
             update = { view ->
                 if (view.tag != url) {
+                    // 325 同位置换登录目标时设置跟新页走，
+                    // 不沿用上一页的 UA/overview/缩放
+                    view.settings.userAgentString = effectiveUa
+                    view.settings.loadWithOverviewMode =
+                        desktopLoginPage
+                    view.settings.setSupportZoom(desktopLoginPage)
+                    view.settings.builtInZoomControls =
+                        desktopLoginPage
+                    if (desktopLoginPage) view.setInitialScale(0)
                     view.tag = url
                     view.loadUrl(url)
                 }

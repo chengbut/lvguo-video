@@ -337,6 +337,9 @@ class AppState(context: Context) {
     val currentSourceName: String
         get() = modules.firstOrNull { it.isCurrent }?.name ?: ""
 
+    val currentSourceId: String
+        get() = modules.firstOrNull { it.isCurrent }?.id ?: ""
+
     // MARK: - 内部缓存（原始模型，resolveMedia 需要 ChapterItem.raw 原样回传）
     // 260：取流/detail 在多条 IO 线程并发读写，HashMap 会丢更新/
     // 死循环，统一换 ConcurrentHashMap（in-flight 表同理）
@@ -919,18 +922,19 @@ class AppState(context: Context) {
                 // 新池洗牌合并到尾部，不打断正在播的当前条
                 awaitColdGate()
                 if (generation != homeGeneration) return@launch
-                coroutineScope {
-                    val categoryTask = async {
-                        refreshCategories(generation)
-                    }
-                    loadFirstPage(
-                        generation = generation,
-                        keepItemsOnFailure = true,
-                        mergeTail = restoredFromCache &&
-                            homeMode == HomeMode.FEED,
-                    )
-                    categoryTask.await()
-                }
+                // 325 先刷模块类别表再拉第一页：旧选中已不在
+                // 新表时先回落模块首类，条目与类别不串；
+                // 引擎单实例串行，先后无性能损失。
+                val selectionChanged =
+                    refreshCategories(generation)
+                if (generation != homeGeneration) return@launch
+                loadFirstPage(
+                    generation = generation,
+                    keepItemsOnFailure = true,
+                    mergeTail = !selectionChanged &&
+                        restoredFromCache &&
+                        homeMode == HomeMode.FEED,
+                )
                 return@launch
             }
             // 无缓存/无选中分类：后台拉取本身就是内容通路，放门
@@ -979,7 +983,7 @@ class AppState(context: Context) {
     /** 缓存分类表+选中上屏（含老缓存合成项摘除与选中迁移）。 */
     private fun applyCachedCategories(cached: CatalogCache.Payload) {
         categories = stripLegacyMixedCategory(cached.categories.map {
-            UiCategory(it.id, it.name, it.group)
+            UiCategory(it.id, it.name.ifBlank { it.id }, it.group)
         })
         selectedCategoryId = cached.selectedCategory
         // 309 宿主不合成推荐：旧缓存选中合成项时回落
@@ -1166,21 +1170,41 @@ class AppState(context: Context) {
         }
     }
 
-    /** 分类表单独刷新：只换分类表、不动已选分类；失败静默保留缓存分类。 */
-    private suspend fun refreshCategories(generation: Int) {
-        val engine = moduleStore.currentEngine() ?: return
-        try {
-            val fresh = withContext(Dispatchers.IO) { engine.categories() }
-            if (generation != homeGeneration || fresh.isEmpty()) return
+    /**
+     * 分类表单独刷新：类别严格用模块 categories() 原样
+     * 原序；失败/空表保留缓存分类。选中已不在新表时
+     * 回落模块首类并返回 true（调用方据此不混旧流池）。
+     */
+    private suspend fun refreshCategories(
+        generation: Int,
+    ): Boolean {
+        val engine = moduleStore.currentEngine() ?: return false
+        return try {
+            val fresh = withContext(Dispatchers.IO) {
+                engine.categories()
+            }
+            if (generation != homeGeneration ||
+                fresh.isEmpty()
+            ) {
+                return false
+            }
             categories = stripLegacyMixedCategory(fresh.map {
                 UiCategory(it.id, it.name, it.group)
             })
+            if (categories.none { it.id == selectedCategoryId }) {
+                selectedCategoryId =
+                    categories.firstOrNull()?.id ?: ""
+                true
+            } else {
+                false
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             DiaryStore.add(
                 "首页分类刷新失败，保留缓存分类：${e.message}"
             )
+            false
         }
     }
 
@@ -4337,6 +4361,7 @@ class AppState(context: Context) {
             if (wasCurrent && !enabled) {
                 clearHomeCaches()
                 refreshHome()
+                refreshRankingBoards()
             }
         }
     }
@@ -4354,6 +4379,7 @@ class AppState(context: Context) {
             if (wasCurrent) {
                 clearHomeCaches()
                 refreshHome()
+                refreshRankingBoards()
             }
         }
     }
@@ -4419,9 +4445,14 @@ class AppState(context: Context) {
         } else {
             "，在资源模块管理里点选它设为当前源"
         }
-        if (becameCurrent) {
+        // 325 覆盖更新当前源也要刷：类别/榜单用新版模块
+        // 的，不停在旧版表里等重启。
+        if (becameCurrent ||
+            moduleId == moduleStore.currentSourceId
+        ) {
             clearHomeCaches()
             refreshHome()
+            refreshRankingBoards()
         }
     }
 
