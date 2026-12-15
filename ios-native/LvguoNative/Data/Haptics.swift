@@ -14,6 +14,12 @@ enum Haptics {
     private static let lock = NSLock()
     private static var enabled = true
     private static var intensity = 0.8
+    /// 发生器必须常驻并 prepare：临时创建后立即
+    /// impactOccurred、随即释放，真机上经常无感
+    /// （用户反馈震动没实际作用的根因）。
+    private static var generators:
+        [UIImpactFeedbackGenerator.FeedbackStyle:
+            UIImpactFeedbackGenerator] = [:]
 
     static func update(enabled: Bool, intensity: Double) {
         lock.lock()
@@ -30,13 +36,13 @@ enum Haptics {
 
     /// 普通点击（按钮/弹窗出现/播放暂停）：轻击
     static func tap() {
-        fire(style: .light, scale: 0.8)
+        fire(style: .medium, scale: 0.9)
     }
 
     /// 选中切换（分类/榜单胶囊、Tab、选集、收藏）：
     /// 比点击更脆更轻，对位 selection 的手感
     static func selection() {
-        fire(style: .rigid, scale: 0.5)
+        fire(style: .rigid, scale: 0.85)
     }
 
     /// 成功（登录/安装完成）：中击满强度
@@ -58,9 +64,20 @@ enum Haptics {
         let clamped = min(1, max(0, value))
         guard clamped > 0.01 else { return }
         DispatchQueue.main.async {
-            UIImpactFeedbackGenerator(style: .medium)
-                .impactOccurred(intensity: CGFloat(clamped))
+            let g = generator(style: .medium)
+            g.impactOccurred(intensity: CGFloat(clamped))
+            g.prepare()
         }
+    }
+
+    private static func generator(
+        style: UIImpactFeedbackGenerator.FeedbackStyle
+    ) -> UIImpactFeedbackGenerator {
+        if let existing = generators[style] { return existing }
+        let created = UIImpactFeedbackGenerator(style: style)
+        created.prepare()
+        generators[style] = created
+        return created
     }
 
     private static func fire(
@@ -71,8 +88,9 @@ enum Haptics {
         let value = state.intensity * scale
         guard value > 0.01 else { return }
         DispatchQueue.main.async {
-            UIImpactFeedbackGenerator(style: style)
-                .impactOccurred(intensity: CGFloat(value))
+            let g = generator(style: style)
+            g.impactOccurred(intensity: CGFloat(value))
+            g.prepare()
         }
     }
 }
