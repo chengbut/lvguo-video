@@ -1616,6 +1616,7 @@ struct StationFeedView: View {
         }
         .onDisappear {
             gate.suspended = true
+            pauseAllFeedEngines()
         }
         .onChange(of: activeId) { _, newId in
             if let newId { FeedSeenStore.markSeen(newId) }
@@ -1655,18 +1656,7 @@ struct StationFeedView: View {
             // 父级统一重跑预热（取代旧版格子内的补预
             // 热钩子——影子已归父级持有，格子无此责）
             if suspended {
-                // 宿主兜底暂停（离开首页声音还在响）：
-                // 只靠当前格子 onChange 暂停不可靠——
-                // 分页滑动中 activeId 未落定、格子视图
-                // 被回收时，出声的那只引擎可能不是
-                // isActive 格子。闸门挂起时父级把登记
-                // 表里全部正式条引擎一律暂停（影子待
-                // 命不动，恢复时 syncShadowBoxes 补预
-                // 热；正式条回来走既有续播路径）
-                for box in shadowRegistry.allBoxes
-                where !box.shadowEngaged {
-                    box.engine.pause()
-                }
+                pauseAllFeedEngines()
             } else { syncShadowBoxes() }
         }
         .onReceive(
@@ -1714,6 +1704,29 @@ struct StationFeedView: View {
         gate.suspended = navSuspended
             || scenePhase != .active
             || tabSelection.selected != TabSelectionStore.home
+        // 同步暂停（下滑换下一条时迅速切页签声音还
+        // 在响）：不等 onChange(of: gate.suspended)
+        // 下一跳——滑动过渡期激活链/影子接管的
+        // await 落地可能插在两跳之间 play() 出声，
+        // 且 onChange 里旧版还跳过 shadowEngaged
+        // 盒子，正在正式化的下一条恰好漏网。挂起
+        // 当刻同步把登记表全部引擎暂停（含影子/
+        // 过渡/激活链中；影子 intentToPlay 本为
+        // 假、pause 只停软件内核解码推进，回来
+        // syncShadowBoxes/接管 play 续上，不伤首
+        // 帧待命）；onChange 里再调一次幂等兜底
+        if gate.suspended { pauseAllFeedEngines() }
+    }
+
+    /// 闸门挂起全引擎暂停：登记表全部盒子无一例
+    /// 外（正式条/影子/滑动过渡中正在接管的下一
+    /// 条），只靠当前格子 onChange 不可靠——分页
+    /// 滑动中 activeId 未落定、格子被回收时出声
+    /// 引擎可能不是 isActive 格子
+    private func pauseAllFeedEngines() {
+        for box in shadowRegistry.allBoxes {
+            box.engine.pause()
+        }
     }
 
     private var activeIndex: Int? {

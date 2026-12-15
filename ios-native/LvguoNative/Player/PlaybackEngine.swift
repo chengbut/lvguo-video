@@ -2264,20 +2264,26 @@ final class PlaybackEngine: ObservableObject {
     }
 
     /// 出声仲裁（2.2.16）：本引擎将要出声（播放页回
-    /// 前台恢复续播/重装、起播）前调用——把其他正
-    /// 在出声的引擎逐个暂停并落日记。判据 isPlaying
-    /// && intentToPlay：影子引擎装载时 intentToPlay
-    /// 恒假、冻结时已 pause，天然不在其列，不会被
-    /// 误伤；用户手动暂停的引擎 intentToPlay 为假、
-    /// 更不会被碰（仲裁只 pause、不 play，任何引擎
-    /// 的续播仍归它自己的页面恢复路径）。全程只是
-    /// 一次名册遍历，不加锁、不串行化热路径
+    /// 前台恢复续播/重装、起播）前调用——把其他有
+    /// 出声意图的引擎逐个暂停并落日记。判据只看
+    /// intentToPlay，不看 isPlaying：系统内核缓冲/
+    /// 装载中 isPlaying 为假但 intent 已真，旧判据
+    /// 漏掉它，它就绪后自行 play 与新视频叠成俩
+    /// 声音（下滑换条迅速切页签再播别的视频实
+    /// 证）。影子引擎装载时 intentToPlay 恒假、冻
+    /// 结时已 pause，天然不在其列，不会被误伤；
+    /// 用户手动暂停的引擎 intentToPlay 为假、更不
+    /// 会被碰（仲裁只 pause、不 play，任何引擎的
+    /// 续播仍归它自己的页面恢复路径）。play() 与
+    /// load(autoplay:) 入口统一先 claim，调用方
+    /// 漏调也不漏网。全程只是一次名册遍历，不加
+    /// 锁、不串行化热路径
     func claimAudibleFocus() {
         Self.audibleRegistry.removeAll { $0.engine == nil }
         for box in Self.audibleRegistry {
             guard let other = box.engine, other !== self
             else { continue }
-            guard other.isPlaying, other.intentToPlay
+            guard other.intentToPlay
             else { continue }
             other.pause()
             DiaryStore.shared.add(
@@ -3055,6 +3061,12 @@ final class PlaybackEngine: ObservableObject {
 
     /// loadKind：initial 首载 / switch 切集（超时按 swap_no_start 归因）
     func load(_ request: PlaybackRequest, autoplay: Bool = true, isSwitch: Bool = false) {
+        // 全局单声音：autoplay 装载即宣告出声意图，
+        // 就绪后会自行 play——装载当刻先停掉其他有
+        // 出声意图的引擎，别等它出声了才仲裁（那时
+        // 俩声音已叠上）。影子预热 autoplay:false
+        // 不 claim、不误伤正在播的正式条
+        if autoplay { claimAudibleFocus() }
         // 403 主机避让（起播口统一兜底）：所选主机
         // 近期实播 403 且有其他主机备用线路时直接
         // 以备用起播——推荐流影子/激活、详情页继续
@@ -6506,6 +6518,10 @@ final class PlaybackEngine: ObservableObject {
     // MARK: 播放控制
 
     func play() {
+        // 全局单声音：任何新播放开始前先停掉其他有
+        // 出声意图的引擎（含缓冲中未 isPlaying 的），
+        // 不靠各调用方记得 claim
+        claimAudibleFocus()
         intentToPlay = true
         // 后台链前台接管（2.2.17）：play() 是装载被
         // 呈现给用户的落点（影子接管/续播/手势播放
