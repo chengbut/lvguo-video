@@ -517,6 +517,9 @@ final class FeedResolveCache {
     /// releaseDeferredWarm 一次性放行积压的预热
     var deferWarmUntilFirstFrame = true
     private var pendingWarm: [PlaybackRequest] = []
+    /// 错峰放行任务句柄：切源时取消，旧源积压的探
+    /// 针/整集预下不许在新源首条起播期继续发
+    private var deferredWarmTask: Task<Void, Never>?
 
     /// 首帧撤盖后放行积压预热（门控探针 + 整集预
     /// 下），之后新预解析照常即时预热
@@ -525,9 +528,17 @@ final class FeedResolveCache {
         deferWarmUntilFirstFrame = false
         let pending = pendingWarm
         pendingWarm = []
-        for request in pending {
-            PlaybackEngine.warmVariantGate(for: request)
-            LocalFileServer.shared.warmProxyFull(for: request)
+        // 错峰放行（81 回归）：积压探针+整集预下同秒
+        // 全发会和用户下滑换集抢带宽/CPU，逐条间隔
+        // 0.5 秒发，整集预下另有单并发队列兜底
+        deferredWarmTask?.cancel()
+        deferredWarmTask = Task { @MainActor in
+            for request in pending {
+                if Task.isCancelled { break }
+                PlaybackEngine.warmVariantGate(for: request)
+                LocalFileServer.shared.warmProxyFull(for: request)
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
         }
         if !pending.isEmpty {
             DiaryStore.shared.add(
@@ -535,6 +546,16 @@ final class FeedResolveCache {
                     + "（门控探针 + 整集预下）"
             )
         }
+    }
+
+    /// 切源重置首帧闸：取消在途错峰放行、清空旧源
+    /// 积压预热、重新关闸——旧源的探针/整集预下不
+    /// 许带到新源首条起播期抢带宽
+    func resetWarmGateForSourceChange() {
+        deferredWarmTask?.cancel()
+        deferredWarmTask = nil
+        pendingWarm = []
+        deferWarmUntilFirstFrame = true
     }
 
     private static let freshness: TimeInterval = 300
@@ -1057,6 +1078,7 @@ final class FeedShadowBox: ObservableObject {
             "推荐流预热：《\(item.title)》提前装载待命"
         )
         started = true
+        engine.feedShadowPreheatNeedsFrame = true
         engine.load(effectiveRequest(request), autoplay: false)
         if shadowEngaged {
             watchShadowFirstFrame(generation: generation)
@@ -1069,6 +1091,7 @@ final class FeedShadowBox: ObservableObject {
     /// 重试额度，与「打开失败」严格区分
     private func noteShadowCacheMiss() {
         guard shadowEngaged else { return }
+        engine.feedShadowPreheatNeedsFrame = false
         shadowEngaged = false
         shadowReady = false
         DiaryStore.shared.add(
@@ -1122,6 +1145,15 @@ final class FeedShadowBox: ObservableObject {
                 }
                 try? await Task.sleep(nanoseconds: 150_000_000)
             }
+            // 超时出口（拍数耗尽仍无首帧证据）：清待首
+            // 帧标记——不清的话标记常驻，之后正式条闸
+            // 门暂停时表面重建仍按影子口径自起播，离窗
+            // 复活。代次已变/已释放时标记归新一轮管，
+            // 不许旧轮询顺手清掉
+            guard let self, self.shadowEngaged,
+                  generation == self.shadowGeneration,
+                  !Task.isCancelled else { return }
+            self.engine.feedShadowPreheatNeedsFrame = false
         }
     }
 
@@ -1131,6 +1163,7 @@ final class FeedShadowBox: ObservableObject {
     /// 是自动播放的，这一 pause 是它真停下来的唯一
     /// 一下，此后不再持续解码
     private func freezeShadow() {
+        engine.feedShadowPreheatNeedsFrame = false
         engine.pause()
         engine.player.isMuted = true
         engine.softwareControl?.kernelSetMuted(true)
@@ -1153,6 +1186,7 @@ final class FeedShadowBox: ObservableObject {
         shadowGeneration += 1
         shadowWaitTask?.cancel()
         shadowWaitTask = nil
+        engine.feedShadowPreheatNeedsFrame = false
         engine.pause()
         // 装载作废（2.2.9）：释放只是 pause + 摘身
         // 份，引擎的装载仍是其当前代次、phase 停在
@@ -1589,7 +1623,7 @@ struct StationFeedView: View {
             // 旧源已放行的闸不许带到新源首条；8 秒
             // 兜底与 onAppear 同口径重排
             firstFrameLifted = false
-            resolveCache.deferWarmUntilFirstFrame = true
+            resolveCache.resetWarmGateForSourceChange()
             Task {
                 try? await Task.sleep(
                     nanoseconds: 8_000_000_000
@@ -2551,6 +2585,7 @@ private struct FeedCellView: View {
                 let shadowWasReady = box.shadowReady
                 if takingOverShadow {
                     box.shadowEngaged = false
+                    engine.feedShadowPreheatNeedsFrame = false
                     box.shadowReady = false
                     box.shadowWaitTask?.cancel()
                     box.shadowWaitTask = nil
@@ -2592,6 +2627,7 @@ private struct FeedCellView: View {
         // 败分支记过账）
         if box.shadowEngaged {
             box.shadowEngaged = false
+            engine.feedShadowPreheatNeedsFrame = false
             box.shadowReady = false
             box.shadowWaitTask?.cancel()
             box.shadowWaitTask = nil

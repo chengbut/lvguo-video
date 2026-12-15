@@ -2350,6 +2350,14 @@ final class PlaybackEngine: ObservableObject {
     private var pendingStartPosition: Double = 0
     private var progressTick = 0
     private var intentToPlay = false
+    /// 推荐流影子预热待首帧（81 回归修复）：影子装载
+    /// autoplay:false、intentToPlay 为假，但软件内核
+    /// 表面 attach 必须自起播解码到首帧再由盒子冻结
+    /// ——81 把 attach 改成按 intent 起播后影子永不解
+    /// 码、首帧永不到，滑到时冷开流卡顿不播。盒子装
+    /// 载前置位，冻结/接管/释放时清除；闸门暂停的正
+    /// 式条此标记为假，离窗重建不复活的修复不受影响
+    var feedShadowPreheatNeedsFrame = false
     private var wasPlayingBeforeInterruption = false
 
     // 恢复预算（Flutter PlaybackRecoveryBudget）

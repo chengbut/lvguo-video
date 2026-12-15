@@ -2448,12 +2448,15 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             //（旧版恒 isAutoPlay，离窗重建与闸门暂
             // 停竞态时暂停后又自己播起来）
             let layer = KSPlayerLayer(
-                url: url, isAutoPlay: !engine.isPaused,
+                url: url,
+                isAutoPlay: !engine.isPaused
+                    || engine.feedShadowPreheatNeedsFrame,
                 options: layerOptions,
                 delegate: self
             )
             self.layer = layer
-            if engine.isPaused {
+            if engine.isPaused,
+               !engine.feedShadowPreheatNeedsFrame {
                 kernelPause()
             }
             currentURL = url

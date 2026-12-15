@@ -1366,6 +1366,9 @@ final class LocalFileServer {
     /// 落在 Caches/proxy-prefetch/ 目录里（文件 + JSON
     /// 元数据），不进内存表，查时读盘校验
     private var activeFullWarmers: [String: MediaProxyFullWarmer] = [:]
+    /// 整集预下单并发队列（81 回归）：多条整集预下
+    /// 并发和当前播放/换集抢带宽，排队逐条下
+    private var queuedFullWarms: [PlaybackRequest] = []
     private let fullWarmLock = NSLock()
     private init() {}
 
@@ -1665,10 +1668,10 @@ final class LocalFileServer {
         evictFullPrefetchesIfNeeded()
         guard fullPrefetchEntry(for: url) == nil else { return }
         let key = url.absoluteString
-        fullWarmLock.lock()
-        let alreadyActive = activeFullWarmers[key] != nil
-        fullWarmLock.unlock()
-        guard !alreadyActive else { return }
+        // 占位原子化：预热器先建好（未 start 无副作用），
+        // 查 busy 与插入登记同一把锁一次完成——旧版查完
+        // 解锁、建好再锁插入，两路并发都看到不忙、都
+        // start，单并发队列被绕开
         let warmer = MediaProxyFullWarmer(
             url: url, headers: request.headers,
             sourceId: request.sourceId,
@@ -1676,14 +1679,27 @@ final class LocalFileServer {
             fileKey: Self.fullPrefetchKey(for: url)
         )
         fullWarmLock.lock()
-        activeFullWarmers[key] = warmer
+        let alreadyActive = activeFullWarmers[key] != nil
+            || queuedFullWarms.contains {
+                $0.url?.absoluteString == key
+            }
+        let busy = !activeFullWarmers.isEmpty
+        if busy, !alreadyActive {
+            queuedFullWarms.append(request)
+        }
+        let claimed = !alreadyActive && !busy
+        if claimed {
+            activeFullWarmers[key] = warmer
+        }
         fullWarmLock.unlock()
+        guard claimed else { return }
         let title = request.title
         warmer.onComplete = { [weak self] entry in
             guard let self else { return }
             self.fullWarmLock.lock()
             self.activeFullWarmers.removeValue(forKey: key)
             self.fullWarmLock.unlock()
+            self.advanceFullWarmQueue()
             if let entry {
                 self.evictFullPrefetchesIfNeeded()
                 let label = title.isEmpty
@@ -1698,6 +1714,34 @@ final class LocalFileServer {
             }
         }
         warmer.start()
+    }
+
+    /// 单并发队列推进：循环取队首，已有完整缓存的
+    /// 条目直接跳过取下一条——旧版只弹一条转调
+    /// warmProxyFull，队首若已被别路下完整集会在
+    /// 缓存检查处早退，队列从此再没人推进、后面
+    /// 全卡死。转调后复查在途：没占上位（转调间
+    /// 隙被缓存/被别路抢先）就继续循环，不停摆
+    private func advanceFullWarmQueue() {
+        while true {
+            fullWarmLock.lock()
+            guard activeFullWarmers.isEmpty,
+                  !queuedFullWarms.isEmpty else {
+                fullWarmLock.unlock()
+                return
+            }
+            let next = queuedFullWarms.removeFirst()
+            fullWarmLock.unlock()
+            if let nextURL = next.url,
+               fullPrefetchEntry(for: nextURL) != nil {
+                continue
+            }
+            warmProxyFull(for: next)
+            fullWarmLock.lock()
+            let claimed = !activeFullWarmers.isEmpty
+            fullWarmLock.unlock()
+            if claimed { return }
+        }
     }
 
     /// 查一份完整可用的整集预下（不消费：本地文件可
