@@ -4659,9 +4659,13 @@ final class PlaybackEngine: ObservableObject {
         // 影响缓冲深度，不推迟起播判定）；播放页请求
         // 不带标记、维持系统默认，与馈流同内容对比后
         // 定此值
-        if currentRequest?.isFeedContext == true {
-            item.preferredForwardBufferDuration = 5
-        }
+        // 画质不封顶、流畅深缓冲：HLS 自适应不许被
+        // 码率/分辨率上限压低；前向缓冲馈流 5 秒、
+        // 播放页 15 秒兜抖动（不推迟起播判定）
+        item.preferredPeakBitRate = 0
+        item.preferredMaximumResolution = .zero
+        item.preferredForwardBufferDuration =
+            currentRequest?.isFeedContext == true ? 5 : 15
         // 变速音调算法钉 timeDomain（2.4.0 音画同步）：
         // 默认 spectral 延迟更高，倍速下音频处理延迟
         // 与画面时钟差更明显；timeDomain 延迟低、同步稳
@@ -8802,6 +8806,9 @@ final class PlaybackEngine: ObservableObject {
             forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main
         ) { [weak self] _ in
             guard let self, self.intentToPlay else { return }
+            // 卡顿自适应不降画质：加深前向缓冲兜抖动
+            item.preferredForwardBufferDuration = min(
+                30, item.preferredForwardBufferDuration + 5)
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 guard let self, self.intentToPlay, !self.recovering else { return }
                 self.play()

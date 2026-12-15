@@ -324,6 +324,9 @@ struct MediaCredentials {
 /// 就地展开（变体缺凭据时回落到外层凭据，同 Go/Dart）。
 struct MediaVariant {
     var quality: Int = 0
+    var bitrate: Int64 = 0
+    var width: Int = 0
+    var height: Int = 0
     var url: String = ""
     /// 同档备用线路地址（模块 variants[].backupUrls，
     /// lvguo 每档双 CDN）：主地址播放失败时播放层按
@@ -429,6 +432,9 @@ struct MediaPlan {
         }
         var variant = MediaVariant()
         variant.quality = JSON.dictInt(source["quality"])
+        variant.bitrate = max(JSON.dictInt64(source["bitrate"]), JSON.dictInt64(source["bitRate"]))
+        variant.width = JSON.dictInt(source["width"])
+        variant.height = JSON.dictInt(source["height"])
         variant.url = JSON.dictString(source["url"])
         // 备用线路：只认 http/https、去空去重、上限
         // 8 条（防模块塞超大数组）；与主地址相同的丢弃
@@ -515,12 +521,15 @@ struct MediaPlan {
         plan.qualities = plan.variants.map(\.quality).sorted(by: >)
         // 选画质最高且可播的变体（对齐原逻辑：先看带 URL 的，
         // 其次带播放列表文本的）；变体都不可用时回落到外层字段
-        let chosen = plan.variants
-            .filter { !$0.url.isEmpty }
-            .max(by: { $0.quality < $1.quality })
-            ?? plan.variants
-                .filter { !$0.playlistText.isEmpty }
-                .max(by: { $0.quality < $1.quality })
+        // 最高画质优先不降：档位→分辨率→码率择优
+        func best(_ list: [MediaVariant]) -> MediaVariant? {
+            list.max {
+                ($0.quality, $0.width * $0.height, $0.bitrate)
+                    < ($1.quality, $1.width * $1.height, $1.bitrate)
+            }
+        }
+        let chosen = best(plan.variants.filter { !$0.url.isEmpty })
+            ?? best(plan.variants.filter { !$0.playlistText.isEmpty })
         let outer = variant(from: media, fallback: nil)
         let effective = chosen ?? outer
         plan.url = effective.url
