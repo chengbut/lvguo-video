@@ -6,7 +6,9 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav-latest.json
 
-当前版本 1.1.6，sha256 `65da36130f8752470c4422869c9e72bc679e1eedd7e35c69acac58d43eee2813`。
+当前版本 1.1.7，sha256 `6b8d11e480c9e0ff630fcff18993e9a82135f997290962d5d5c3e2891f911215`。
+
+1.1.7：搜索跳过 fetchText、每线 4s/总 8s、响应上限 2MB。
 
 1.1.6：播放列表文本下发到主 variant + 密钥相对地址补绝对，修复宿主选流丢列表、播放器重拉走代理卡片头广告。
 

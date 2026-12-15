@@ -33,12 +33,12 @@
     {
       "id": "taiav",
       "name": "Taiav",
-      "version": "1.1.6",
-      "description": "Taiav。v1.1.6 播放列表文本下发主variant+密钥相对地址补绝对，修复宿主选流丢列表卡片头广告；含v1.1.5取流预算池/语义校验换线/stale兜底/大分类动态发现/官方变化自适应，720p HLS",
+      "version": "1.1.7",
+      "description": "Taiav。v1.1.7 搜索跳过fetchText、每线4s总8s、响应上限2MB；含v1.1.6播放列表下发主variant与v1.1.5取流预算池/语义校验换线/stale兜底/官方变化自适应，720p HLS",
       "adult": true,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
-      "sha256": "65da36130f8752470c4422869c9e72bc679e1eedd7e35c69acac58d43eee2813",
-      "size": 19754
+      "sha256": "6b8d11e480c9e0ff630fcff18993e9a82135f997290962d5d5c3e2891f911215",
+      "size": 19823
     }
   ]
 }
