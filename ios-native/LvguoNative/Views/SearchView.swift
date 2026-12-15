@@ -293,7 +293,7 @@ struct SearchView: View {
             hasMore = result.hasMore
             // 封面预取（修复轮 15，F4）
             CoverImageCache.prefetch(
-                urls: items.compactMap { URL(string: $0.coverURL) }
+                urls: items.compactMap { CoverURL.make($0.coverURL) }
             )
             if !result.warning.isEmpty {
                 errorText = result.warning
@@ -323,7 +323,7 @@ struct SearchView: View {
             // 只预取新一页（批次 B）：旧页封面已预取过，
             // 不再每翻一页把全部结果重拉一遍
             CoverImageCache.prefetch(
-                urls: result.items.compactMap { URL(string: $0.coverURL) }
+                urls: result.items.compactMap { CoverURL.make($0.coverURL) }
             )
         } catch {
             errorText = error.localizedDescription

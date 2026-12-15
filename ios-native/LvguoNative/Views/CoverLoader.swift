@@ -2,6 +2,26 @@ import ImageIO
 import SwiftUI
 import UIKit
 
+/// 封面地址规整：模块给的地址可能带空格/中文/竖线
+/// 等非法字符或协议相对写法，URL(string:) 直接
+/// 返回 nil 封面就整片消失；这里先规整再编码兜底
+enum CoverURL {
+    static func make(_ text: String) -> URL? {
+        var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+        if value.hasPrefix("//") { value = "https:" + value }
+        if let url = URL(string: value), url.host != nil { return url }
+        let allowed = CharacterSet.urlFragmentAllowed
+            .union(.urlQueryAllowed)
+            .union(.urlPathAllowed)
+            .union(CharacterSet(charactersIn: ":@%"))
+        guard let encoded = value.addingPercentEncoding(
+            withAllowedCharacters: allowed
+        ) else { return nil }
+        return URL(string: encoded)
+    }
+}
+
 /// 封面加载器（修复轮 15，F1）：替换四处系统 AsyncImage。
 /// AsyncImage 只有 URLCache 磁盘缓存、无内存缓存、无按
 /// 显示尺寸降采样，列表滚动时格子复用即重载、整块跳图、
@@ -87,18 +107,26 @@ final class CoverImageCache {
         let token = UUID()
         let task = Task.detached(priority: priority) {
             [self] () -> UIImage? in
-            let image: UIImage?
+            var image: UIImage?
             if let data = Self.diskData(for: url) {
                 image = Self.downsampledImage(
                     data: data, maxPixelSize: maxPixelSize
                 )
-            } else if let data = await Self.downloadCapped(url) {
-                Self.storeDiskData(data, for: url)
+                if image == nil {
+                    // 磁盘层毒缓存自愈：旧版把图床回的
+                    // 错误页/截断数据也落盘，解不出图还
+                    // 永远命中，封面永久消失；删掉重下
+                    Self.removeDiskData(for: url)
+                }
+            }
+            if image == nil, let data = await Self.downloadCapped(url) {
                 image = Self.downsampledImage(
                     data: data, maxPixelSize: maxPixelSize
                 )
-            } else {
-                image = nil
+                // 只落盘能解出图的数据，错误页不进缓存
+                if image != nil {
+                    Self.storeDiskData(data, for: url)
+                }
             }
             // 回填内存缓存在任务内完成：等待者醒来前
             // 缓存已就绪，后续同 URL 请求直接命中，
@@ -125,9 +153,36 @@ final class CoverImageCache {
     /// 超 12MB 立即放弃（封面正常远小于此），返回
     /// nil 走占位，不占内存也不落盘
     private static func downloadCapped(_ url: URL) async -> Data? {
+        // 带浏览器 UA + Referer：抖音等图床防盗链，
+        // 裸 URLSession 请求被 403，封面整片消失；
+        // 带 Referer 仍被拒时再裸请求重试一次
+        if let data = await downloadOnce(url, withReferer: true) {
+            return data
+        }
+        return await downloadOnce(url, withReferer: false)
+    }
+
+    private static func downloadOnce(
+        _ url: URL, withReferer: Bool
+    ) async -> Data? {
         let limit = 12 << 20
+        var request = URLRequest(url: url)
+        request.setValue(
+            ModuleHostBridge.defaultUserAgent,
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue(
+            "image/avif,image/webp,image/*,*/*;q=0.8",
+            forHTTPHeaderField: "Accept"
+        )
+        if withReferer, let host = url.host {
+            let referer = host.contains("douyin")
+                ? "https://www.douyin.com/"
+                : "https://\(host)/"
+            request.setValue(referer, forHTTPHeaderField: "Referer")
+        }
         guard let (bytes, response) = try? await URLSession.shared
-            .bytes(from: url) else {
+            .bytes(for: request) else {
             return nil
         }
         if let http = response as? HTTPURLResponse,
@@ -238,6 +293,10 @@ final class CoverImageCache {
             )
         }
         return data
+    }
+
+    private static func removeDiskData(for url: URL) {
+        try? FileManager.default.removeItem(at: diskFileURL(for: url))
     }
 
     private static func storeDiskData(_ data: Data, for url: URL) {

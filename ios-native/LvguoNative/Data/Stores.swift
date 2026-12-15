@@ -448,11 +448,22 @@ struct StationHistoryEntry: Identifiable {
         [
             "title": title,
             "dramaId": dramaId,
+            "id": resolvedSourceId,
             "sourceId": resolvedSourceId,
+            "seriesId": resolvedSourceId,
+            "cover": coverURL,
             "coverURL": coverURL,
             "totalEpisodes": totalEpisodes,
+            "episodeCount": totalEpisodes,
             "episodeLabel": episodeLabel,
-            "episodeIndex": episodeNumber,
+            // 与安卓同口径：episode 为 1 基集号、
+            // episodeIndex 为 0 基下标（旧版把
+            // episodeIndex 给成 1 基，模块按 0 基
+            // 认会整体差一集）
+            "episode": episodeNumber,
+            "episodeIndex": episodeIndex,
+            "positionMs": Int(position * 1000),
+            "durationMs": Int(duration * 1000),
             "positionSeconds": position,
             "durationSeconds": duration,
             "updatedAt": AppData.isoString(updatedAt),
@@ -528,15 +539,29 @@ enum ModuleHistorySync {
     static func entries(
         from payload: Any?, moduleId: String
     ) -> [StationHistoryEntry] {
-        guard let rows = payload as? [Any] else { return [] }
+        // 信封形 {items:[...]} / {history:[...]} 与
+        // 裸数组同认（与安卓 mergeSyncedHistory 同口径）
+        let rows: [Any]
+        if let array = payload as? [Any] {
+            rows = array
+        } else if let dict = payload as? [String: Any],
+                  let array = (dict["items"] ?? dict["history"])
+                      as? [Any] {
+            rows = array
+        } else {
+            return []
+        }
         var result: [StationHistoryEntry] = []
-        for case let dict as [String: Any] in rows {
+        // 条数封顶 1000：异常膨胀不冲爆本机历史表
+        for case let dict as [String: Any] in rows.prefix(1000) {
             let title = JSON.dictString(dict["title"])
-            guard !title.isEmpty else { continue }
             var entry = StationHistoryEntry()
             entry.source = moduleId
             entry.title = title
             var sourceId = JSON.dictString(dict["sourceId"])
+            if sourceId.isEmpty {
+                sourceId = JSON.dictString(dict["seriesId"])
+            }
             if sourceId.isEmpty { sourceId = JSON.dictString(dict["id"]) }
             if sourceId.isEmpty {
                 sourceId = JSON.dictString(dict["dramaId"])
@@ -547,29 +572,50 @@ enum ModuleHistorySync {
             if sourceId.hasPrefix(prefix) {
                 sourceId = String(sourceId.dropFirst(prefix.count))
             }
+            // 标题与 id 都没有才丢；标题空但有 id 时
+            // 保留，合并时用本机旧标题补（安卓同口径）
+            if sourceId.isEmpty && title.isEmpty { continue }
             if sourceId.isEmpty { sourceId = "title:" + title }
             entry.sourceId = sourceId
             entry.dramaId = "\(moduleId):\(sourceId)"
-            let cover = JSON.dictString(dict["coverURL"])
-            entry.coverURL = cover.isEmpty
-                ? JSON.dictString(dict["cover"]) : cover
-            entry.totalEpisodes = JSON.dictInt(dict["totalEpisodes"])
+            let cover = JSON.dictString(dict["cover"])
+            entry.coverURL = !cover.isEmpty ? cover
+                : !JSON.dictString(dict["coverURL"]).isEmpty
+                    ? JSON.dictString(dict["coverURL"])
+                    : JSON.dictString(dict["coverUrl"])
+            entry.totalEpisodes = [
+                "totalEpisodes", "episodeCount",
+                "episode_count", "totalEpisode",
+            ].lazy.map { JSON.dictInt(dict[$0]) }
+                .first { $0 > 0 } ?? 0
+            // 集号口径与安卓一致：episode 为 1 基集
+            // 号、episodeIndex 为 0 基下标，两者都给
+            // 以 episode 为准；episodeLabel 给了优先
             let label = JSON.dictString(dict["episodeLabel"])
-            let number = JSON.dictInt(dict["episodeIndex"])
+            let episode = JSON.dictInt(dict["episode"])
             if !label.isEmpty {
                 entry.episodeLabel = label
                 entry.episodeIndex = max(
-                    (Int(label) ?? number) - 1, 0
+                    (Int(label) ?? episode) - 1, 0
                 )
-            } else if number > 0 {
-                entry.episodeLabel = "\(number)"
-                entry.episodeIndex = number - 1
+            } else if episode > 0 {
+                entry.episodeLabel = "\(episode)"
+                entry.episodeIndex = episode - 1
+            } else if dict["episodeIndex"] != nil,
+                      !(dict["episodeIndex"] is NSNull) {
+                entry.episodeIndex = max(
+                    JSON.dictInt(dict["episodeIndex"]), 0
+                )
+                entry.episodeLabel = "\(entry.episodeIndex + 1)"
             }
-            entry.position = doubleValue(
-                dict["positionSeconds"] ?? dict["position"]
+            // 进度：毫秒字段优先，其次秒字段（安卓同口径）
+            entry.position = secondsValue(
+                dict, ms: "positionMs",
+                seconds: "positionSeconds", fallback: "position"
             )
-            entry.duration = doubleValue(
-                dict["durationSeconds"] ?? dict["duration"]
+            entry.duration = secondsValue(
+                dict, ms: "durationMs",
+                seconds: "durationSeconds", fallback: "duration"
             )
             // 收藏标记（2.2.20）：认 favorite，兼认
             // isFavorite，favorite 优先；字段缺失或
@@ -587,7 +633,11 @@ enum ModuleHistorySync {
             //（ISO 8601）或 timestamp（秒级 epoch）时
             // 用它；都没给时继续用同步时刻兜底——旧
             // 行为是全部打上同步时刻，历史顺序全乱
-            entry.updatedAt = Self.syncedDate(item: dict) ?? Date()
+            // 模块没给时间不打同步时刻冒充最新：记
+            // epoch 0，合并时保留本机旧时间、新条目
+            // 排最后（与安卓同口径，防假时间赢过真进度）
+            entry.updatedAt = Self.syncedDate(item: dict)
+                ?? Date(timeIntervalSince1970: 0)
             result.append(entry)
         }
         return result
@@ -604,6 +654,14 @@ enum ModuleHistorySync {
         if let date = AppData.parseISODate(item["updatedAt"]) {
             return date
         }
+        // updatedAt 数字形（绿果模块给毫秒数）：与
+        // timestamp 同口径认秒/毫秒
+        if let value = (item["updatedAt"] as? NSNumber)?.doubleValue,
+           value > 0 {
+            let normalized = value > 4_000_000_000
+                ? value / 1_000 : value
+            return Date(timeIntervalSince1970: normalized)
+        }
         if let seconds = (item["timestamp"] as? NSNumber)?.doubleValue {
             let normalized = seconds > 4_000_000_000
                 ? seconds / 1_000 : seconds
@@ -619,7 +677,24 @@ enum ModuleHistorySync {
     }
 
     private static func doubleValue(_ value: Any?) -> Double {
-        (value as? NSNumber)?.doubleValue ?? 0
+        if let number = value as? NSNumber {
+            return number.doubleValue
+        }
+        if let text = value as? String {
+            return Double(text) ?? 0
+        }
+        return 0
+    }
+
+    private static func secondsValue(
+        _ dict: [String: Any], ms: String,
+        seconds: String, fallback: String
+    ) -> Double {
+        let millis = doubleValue(dict[ms])
+        if millis > 0 { return millis / 1_000 }
+        let secs = doubleValue(dict[seconds])
+        if secs > 0 { return secs }
+        return doubleValue(dict[fallback])
     }
 }
 
@@ -643,6 +718,11 @@ final class HistoryStore: ObservableObject {
         entries.first { $0.dramaId == dramaId }
     }
 
+    /// 进度回写后回调（播放上报）：App 装配处接模块
+    /// pushHistory 防抖推送，与安卓 scheduleHistoryPush
+    /// 同口径（5 秒防抖、只推所属源）
+    var onRecord: ((String) -> Void)?
+
     func record(_ entry: StationHistoryEntry) {
         guard entry.position >= 0.1 || entry.duration > 0 else { return }
         var entry = entry
@@ -656,6 +736,9 @@ final class HistoryStore: ObservableObject {
         next.insert(entry, at: 0)
         entries = Array(next.prefix(Self.limit))
         save()
+        if !entry.source.isEmpty {
+            onRecord?(entry.source)
+        }
     }
 
     /// 截断口径（2.2.22 A1/A2）：总量超上限时，
@@ -704,13 +787,57 @@ final class HistoryStore: ObservableObject {
         var syncedById: [String: StationHistoryEntry] = [:]
         var syncedOrder: [String] = []
         for var entry in synced {
-            guard !entry.dramaId.isEmpty, !entry.title.isEmpty
-            else { continue }
+            guard !entry.dramaId.isEmpty else { continue }
             entry.normalizeSourceId()
-            if let old = oldById[entry.dramaId],
-               !entry.favoriteFromModule {
-                entry.favorite = old.favorite
+            let old = oldById[entry.dramaId]
+            // 本地更新的进度不被旧同步覆盖（进度取
+            // 新，与安卓同口径）；同步条目没给时间
+            // （epoch 0）时不判新旧，照常并入但保留
+            // 本机旧时间
+            if let old,
+               entry.updatedAt.timeIntervalSince1970 > 0,
+               old.updatedAt > entry.updatedAt {
+                continue
             }
+            // 远程字段为空/零时保留本地旧值：只收藏
+            // 未看过的零进度条目不冲掉本地进度/标题/
+            // 封面/总集数（与安卓同口径）
+            if let old {
+                if entry.title.isEmpty { entry.title = old.title }
+                if entry.coverURL.isEmpty {
+                    entry.coverURL = old.coverURL
+                }
+                if entry.totalEpisodes <= 0 {
+                    entry.totalEpisodes = old.totalEpisodes
+                }
+                if entry.position <= 0 {
+                    entry.position = old.position
+                }
+                if entry.duration <= 0 {
+                    entry.duration = old.duration
+                }
+                if entry.episodeLabel.isEmpty {
+                    entry.episodeLabel = old.episodeLabel
+                    entry.episodeIndex = old.episodeIndex
+                }
+                if entry.updatedAt.timeIntervalSince1970 <= 0 {
+                    entry.updatedAt = old.updatedAt
+                }
+                if !entry.favoriteFromModule {
+                    entry.favorite = old.favorite
+                }
+                // 时间相同且关键字段一致视为无变化跳
+                // 过：重复同步不置顶、计数不虚高（幂等）
+                if entry.updatedAt == old.updatedAt,
+                   entry.episodeIndex == old.episodeIndex,
+                   entry.position == old.position,
+                   entry.duration == old.duration,
+                   entry.favorite == old.favorite,
+                   entry.title == old.title {
+                    continue
+                }
+            }
+            guard !entry.title.isEmpty else { continue }
             if entry.favoriteFromModule && entry.favorite {
                 favoriteCount += 1
             }
@@ -796,5 +923,126 @@ final class HistoryStore: ObservableObject {
 
     private func save() {
         AppData.writeJSON(entries.map { $0.toJSON() }, to: file)
+    }
+}
+
+/// 同步历史共享入口（双端一致）：「我的」页当前源与
+/// 资源页每个源共用同一条逻辑，与安卓 syncHistory
+/// 同口径——所有源都有同步按钮；无账号历史的源同步
+/// 本机历史（计数提示不报错）；有历史能力的源先
+/// pullSession 接回会话，再拉云端合并去重（进度取
+/// 新、本地独有保留），合并后把本机该源全量回推；
+/// 404 / 模块未实现 history 回落本机同步并说明，
+/// 登录态不作废；其余错误原样展示
+@MainActor
+enum HistorySyncRunner {
+    static func run(
+        module: InstalledModule,
+        provider: ModuleProvider?,
+        historyStore: HistoryStore
+    ) async -> String {
+        let localCount = historyStore.entries
+            .filter { $0.source == module.id }.count
+        func localFallback(_ reason: String) -> String {
+            DiaryStore.shared.add(
+                "历史同步回落本机：模块 \(module.id)"
+                    + "（\(reason)）本机该源历史 \(localCount) 条"
+            )
+            return "已同步本机「\(module.name)」历史 "
+                + "\(localCount) 条（\(reason)）"
+        }
+        guard module.manifest?.hasHistoryCapability == true else {
+            return localFallback("该源无账号历史")
+        }
+        guard let provider else {
+            return "模块「\(module.name)」当前不可用，无法同步。"
+        }
+        // 未登录先试 pullSession 接回会话（登录页验完
+        // 码关页时会话还没到，点同步能接回来）
+        if module.manifest?.supportsAccount == true {
+            let profile = await provider.accountProfile()
+            if profile?.loggedIn != true {
+                _ = await provider.pullSession()
+            }
+        }
+        do {
+            let payload = try await provider.syncHistoryFlexible()
+            let parsed = ModuleHistorySync.entries(
+                from: payload, moduleId: module.id
+            )
+            let (merged, favorites) = historyStore.mergeSynced(parsed)
+            DiaryStore.shared.add(
+                "历史同步：模块 \(module.id) 返回 \(parsed.count) 条、并入 \(merged) 条（其中收藏 \(favorites) 条）"
+            )
+            // 回推只推该源条目（旧版推全部源，串源）；
+            // 推失败只记日记+文案说明，不改拉取结果
+            let pushItems = historyStore.entries
+                .filter { $0.source == module.id }
+                .map { $0.toSyncJSON() }
+            var pushed: Int? = nil
+            var pushFailed = false
+            if !pushItems.isEmpty {
+                if let accepted = await provider
+                    .pushHistory(items: pushItems) {
+                    pushed = accepted
+                    DiaryStore.shared.add(
+                        "历史回推：向模块 \(module.id) 推送 \(pushItems.count) 条（接受 \(accepted) 条）"
+                    )
+                } else {
+                    pushFailed = true
+                    DiaryStore.shared.add(
+                        "历史回推失败：模块 \(module.id)（未实现或返回异常），拉取结果不受影响"
+                    )
+                }
+            }
+            if pushFailed {
+                return "已同步 \(merged) 条观看历史，"
+                    + "回推失败（下次同步重试）"
+            }
+            if merged > 0, pushed != nil {
+                return "已同步 \(merged) 条观看历史，已回推本机历史"
+            }
+            if merged > 0 {
+                return "已同步 \(merged) 条观看历史"
+            }
+            if let pushed, pushed > 0 {
+                return "没有新的观看历史，已回推本机历史"
+            }
+            return "没有新的观看历史"
+        } catch {
+            let message = "\(error)"
+            DiaryStore.shared.add(
+                "历史同步失败：模块 \(module.id)（\(message)）"
+            )
+            // 404（账号历史接口暂不可用）/模块未实现
+            // history（如抖音未声明 history 能力）回落
+            // 本机同步，不算同步失败（安卓 322 同口径）
+            if message.contains("404") {
+                return localFallback("账号历史接口暂不可用")
+            }
+            if message.contains("未知")
+                || message.contains("未实现")
+                || message.contains("not implemented") {
+                return localFallback("该源暂未提供云端历史")
+            }
+            return "同步历史失败：\(message)"
+        }
+    }
+}
+
+/// 播放上报防抖：同一时刻只保留最后一轮，5 秒内
+/// 连写只推一轮（与安卓 scheduleHistoryPush 同口径）
+@MainActor
+final class HistoryPushDebouncer {
+    static let shared = HistoryPushDebouncer()
+    private var task: Task<Void, Never>?
+
+    func schedule(_ work: @escaping @MainActor () async -> Void) {
+        task?.cancel()
+        task = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            await work()
+        }
     }
 }

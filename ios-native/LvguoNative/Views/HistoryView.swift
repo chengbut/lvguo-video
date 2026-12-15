@@ -168,7 +168,7 @@ struct HistoryView: View {
                     (moduleStore.currentSourceId.isEmpty
                         || $0.source == moduleStore.currentSourceId)
                         && (!lockedFavoritesOnly || $0.favorite)
-                }.compactMap { URL(string: $0.coverURL) }
+                }.compactMap { CoverURL.make($0.coverURL) }
             )
         }
     }

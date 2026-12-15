@@ -51,7 +51,32 @@ struct LvguoNativeApp: App {
         )
         downloads.settingsChanged()
         _moduleStore = StateObject(wrappedValue: modules)
-        _historyStore = StateObject(wrappedValue: HistoryStore(dataDirectory: dataDirectory))
+        let history = HistoryStore(dataDirectory: dataDirectory)
+        // 播放上报（与安卓 scheduleHistoryPush 同口
+        // 径）：进度回写后 5 秒防抖，把该源本机历史
+        // 全量回推模块；无历史能力/未登录静默不推，
+        // 不打扰播放
+        history.onRecord = { [weak modules, weak history] source in
+            guard let modules, let history,
+                  let module = modules.modules
+                      .first(where: { $0.id == source }),
+                  module.manifest?.hasHistoryCapability == true
+            else { return }
+            HistoryPushDebouncer.shared.schedule {
+                guard let provider = modules.provider(for: source)
+                else { return }
+                if let profile = await provider.accountProfile(),
+                   !profile.loggedIn {
+                    return
+                }
+                let items = history.entries
+                    .filter { $0.source == source }
+                    .map { $0.toSyncJSON() }
+                guard !items.isEmpty else { return }
+                _ = await provider.pushHistory(items: items)
+            }
+        }
+        _historyStore = StateObject(wrappedValue: history)
         _settingsStore = StateObject(wrappedValue: SettingsStore(dataDirectory: dataDirectory))
         _downloadManager = StateObject(wrappedValue: downloads)
         _appearanceStore = StateObject(wrappedValue: appearance)

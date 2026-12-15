@@ -689,7 +689,7 @@ struct HomeView: View {
         let end = min(start + window, items.count)
         CoverImageCache.prefetch(
             urls: items[start..<end].compactMap {
-                URL(string: $0.coverURL)
+                CoverURL.make($0.coverURL)
             }
         )
     }

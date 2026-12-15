@@ -620,6 +620,7 @@ Label("管理屏蔽词", systemImage: "line.3.horizontal.decrease.circle")
 }
 .sheet(isPresented: $showWords) {
 DanmakuWordsEditor()
+.solidSheet()
 }
 }
 

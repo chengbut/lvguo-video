@@ -313,7 +313,7 @@ struct DramaDetailView: View {
                 } else {
                     // 自建封面加载器（修复轮 15，F1）：
                     // 内存/磁盘缓存 + 按显示尺寸降采样
-                    CoverImageView(url: URL(string: coverText))
+                    CoverImageView(url: CoverURL.make(coverText))
                 }
             }
             .frame(width: 100, height: 150)

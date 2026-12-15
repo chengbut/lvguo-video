@@ -8,6 +8,7 @@ import WebKit
 struct ResourcesView: View {
     @EnvironmentObject private var store: ModuleStore
     @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var historyStore: HistoryStore
     @State private var installURL = ""
     @State private var installing = false
     @State private var message: String?
@@ -16,6 +17,8 @@ struct ResourcesView: View {
     @State private var showModuleFilePicker = false
     /// 正在唤起登录的模块 id（修复轮 20 条目 8）
     @State private var invokingLoginId: String?
+    /// 正在同步历史的模块 id
+    @State private var syncingHistoryId: String?
     /// 模块自有登录页的呈现目标（修复轮 20 条目 8）
     @State private var loginWebTarget: ModuleLoginWebTarget?
     /// 最近一次打开登录页的模块 id（修复轮 39，关页
@@ -97,6 +100,7 @@ struct ResourcesView: View {
                 }
             }
             .navigationTitle("资源")
+            .coverSwipeBack()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 // 全屏呈现时的关页按钮（2.2.21）：只在
@@ -278,6 +282,23 @@ struct ResourcesView: View {
                     .buttonStyle(.plain)
                     .disabled(!module.enabled || invokingLoginId != nil)
                 }
+                // 所有源都加同步历史（与安卓 320 同口
+                // 径）：抖音没声明 history 能力旧版资源
+                // 页根本没有同步按钮，现每源无条件显示，
+                // 登录后点它拉云端合并、无云端同步本机
+                Button {
+                    Task { await invokeSyncHistory(module) }
+                } label: {
+                    if syncingHistoryId == module.id {
+                        capsuleLabel("同步中…", busy: true)
+                    } else {
+                        capsuleLabel(
+                            "同步历史", systemImage: "arrow.triangle.2.circlepath"
+                        )
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(!module.enabled || syncingHistoryId != nil)
                 Button(role: .destructive) {
                     pendingDelete = module
                 } label: {
@@ -334,6 +355,18 @@ struct ResourcesView: View {
         }
     }
 
+    /// 同步历史：共享入口 HistorySyncRunner（与「我
+    /// 的」页当前源、安卓 syncHistory 同一条逻辑）
+    private func invokeSyncHistory(_ module: InstalledModule) async {
+        syncingHistoryId = module.id
+        defer { syncingHistoryId = nil }
+        message = await HistorySyncRunner.run(
+            module: module,
+            provider: store.provider(for: module.id),
+            historyStore: historyStore
+        )
+    }
+
     /// 登录命令返回值的通用解读：字典带 url（http/https）
     /// → 打开模块自有登录页；带 message 或字符串 → 展示
     /// 文案；其余 → 视为流程已由模块接管
@@ -384,6 +417,14 @@ struct ResourcesView: View {
             let session = await provider.pullSession(payload: payload)
             if (session?["loggedIn"] as? Bool) == true {
                 Haptics.success()
+                // 登录后自动同步一次历史（与安卓同口径）
+                if let module = store.modules
+                    .first(where: { $0.id == moduleId }) {
+                    message = await HistorySyncRunner.run(
+                        module: module, provider: provider,
+                        historyStore: historyStore
+                    )
+                }
             }
         }
     }

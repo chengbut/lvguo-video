@@ -431,18 +431,28 @@ struct ModuleProvider {
         if manifest.hasHistorySyncEntry {
             return try await syncHistory()
         }
-        guard manifest.capabilities.contains("history") else {
+        guard manifest.hasHistoryCapability else {
             return nil
         }
         guard let raw = await accountEntry(action: "history") else {
             return nil
         }
         guard let dict = raw as? [String: Any] else { return raw }
-        if let ok = dict["ok"] as? Bool, !ok { return nil }
+        // 信封 ok=false 是模块明确失败（未登录/未实现
+        // history/404 等）：把真实原因抛给调用方展示
+        // 或回落本机，绝不吞成空数组冒充同步成功
+        // （与安卓 unwrapAccountEnvelope 同口径）
+        if let ok = dict["ok"] as? Bool, !ok {
+            let message = JSON.dictString(dict["error"])
+            throw ModuleValidationError(
+                message: message.isEmpty
+                    ? "模块账号入口返回失败" : message
+            )
+        }
         let data = dict["data"] ?? dict
-        if let dataDict = data as? [String: Any],
-           let items = dataDict["items"] {
-            return items
+        if let dataDict = data as? [String: Any] {
+            if let items = dataDict["items"] { return items }
+            if let items = dataDict["history"] { return items }
         }
         return data
     }

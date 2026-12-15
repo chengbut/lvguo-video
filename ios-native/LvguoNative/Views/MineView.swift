@@ -388,16 +388,16 @@ struct MineView: View {
                 .font(.subheadline.weight(.medium))
                 .lineLimit(1)
             Spacer(minLength: 8)
-            if module.manifest?.hasHistorySyncEntry == true
-                || module.manifest?.capabilities.contains("history") == true {
-                Button {
-                    Task { await invokeSyncHistory(module) }
-                } label: {
-                    capsuleLabel("同步历史", busy: syncingModuleId == module.id)
-                }
-                .buttonStyle(.plain)
-                .disabled(syncingModuleId != nil)
+            // 所有源都加同步历史（与安卓 320 同口径）：
+            // 抖音没声明 history 能力旧门控把按钮藏了，
+            // 现无条件显示，无云端历史的源同步本机
+            Button {
+                Task { await invokeSyncHistory(module) }
+            } label: {
+                capsuleLabel("同步历史", busy: syncingModuleId == module.id)
             }
+            .buttonStyle(.plain)
+            .disabled(syncingModuleId != nil)
             // 退出登录：仅已登录且模块有账号体系时出
             // 现（没声明登录的模块不显示）；先确认再退
             if loggedInModuleIds.contains(module.id),
@@ -597,59 +597,22 @@ struct MineView: View {
             if loggedInModuleIds.contains(module.id) {
                 Haptics.success()
             }
-            if module.manifest?.hasHistorySyncEntry == true
-                || module.manifest?.capabilities
-                    .contains("history") == true {
-                await invokeSyncHistory(module)
-            }
+            // 登录后自动同步一次（所有源，与安卓同口径）
+            await invokeSyncHistory(module)
         }
     }
 
-    /// 同步历史：调模块声明的同步命令，返回数组合并
-    /// 进本地历史，结果以文案告知并留痕
+    /// 同步历史：共享入口 HistorySyncRunner（与资源
+    /// 页每个源、安卓 syncHistory 同一条逻辑）
     private func invokeSyncHistory(_ module: InstalledModule) async {
-        guard let provider = moduleStore.provider(for: module.id) else {
-            loginNotice = LoginNotice(
-                text: "模块「\(module.name)」当前不可用，无法同步。"
-            )
-            return
-        }
         syncingModuleId = module.id
         defer { syncingModuleId = nil }
-        do {
-            let payload = try await provider.syncHistoryFlexible()
-            let parsed = ModuleHistorySync.entries(
-                from: payload, moduleId: module.id
-            )
-            let (merged, favorites) = historyStore.mergeSynced(parsed)
-            DiaryStore.shared.add(
-                "历史同步：模块 \(module.id) 返回 \(parsed.count) 条、并入 \(merged) 条（其中收藏 \(favorites) 条）"
-            )
-            // 回推（2.2.22 B2，双向同步的宿主侧）：拉完
-            // 把合并后的本地全量推给模块；推失败只记日
-            // 记，不改拉取结果与提示文案。拉取本身失败
-            // 时走下面的 catch，不推
-            let pushItems = historyStore.entries.map { $0.toSyncJSON() }
-            if let accepted = await provider.pushHistory(items: pushItems) {
-                DiaryStore.shared.add(
-                    "历史回推：向模块 \(module.id) 推送 \(pushItems.count) 条（接受 \(accepted) 条）"
-                )
-            } else {
-                DiaryStore.shared.add(
-                    "历史回推失败：模块 \(module.id)（未实现或返回异常），拉取结果不受影响"
-                )
-            }
-            loginNotice = LoginNotice(
-                text: merged > 0
-                    ? "已同步 \(merged) 条历史记录。"
-                    : "没有拿到可同步的历史记录（模块未返回数据，或条目不完整）。"
-            )
-        } catch {
-            DiaryStore.shared.add(
-                "历史同步失败：模块 \(module.id)（\(error)）"
-            )
-            loginNotice = LoginNotice(text: "同步历史失败：\(error)")
-        }
+        let text = await HistorySyncRunner.run(
+            module: module,
+            provider: moduleStore.provider(for: module.id),
+            historyStore: historyStore
+        )
+        loginNotice = LoginNotice(text: text)
     }
 
     /// 账号状态（修复轮 37）：单入口模块没有自有登录

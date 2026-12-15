@@ -44,7 +44,7 @@ private struct CoverFrameContent: View {
                 Image(systemName: "play.rectangle.on.rectangle")
                     .foregroundStyle(.secondary)
             } else {
-                CoverImageView(url: URL(string: coverURL))
+                CoverImageView(url: CoverURL.make(coverURL))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
             }

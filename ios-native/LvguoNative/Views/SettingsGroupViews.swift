@@ -1026,6 +1026,7 @@ struct ProxySettingsView: View {
             ProxyAddressEditor(target: target) { address in
                 saveProxyAddress(address, for: target)
             }
+            .solidSheet()
         }
     }
 
@@ -1099,9 +1100,7 @@ private struct ProxyAddressEditor: View {
             }
             .onAppear { address = target.initial }
         }
-        // 旧 Material 背景已撤（修复轮 15，G1）：iOS 26 的
-        // sheet 自带原生玻璃呈现，盖一层 .ultraThinMaterial
-        // 反而把质感压回旧系统
+        // 弹窗底色由调用处 solidSheet() 实体化
     }
 }
 

@@ -42,6 +42,18 @@ struct ModuleManifest: Equatable {
     /// 是否声明了历史同步命令
     var hasHistorySyncEntry: Bool { !historySyncEntry.isEmpty }
 
+    /// 历史同步能力（与安卓 hasHistoryCapability 同
+    /// 口径）：historySyncEntry 非空，或 capabilities
+    /// 含 history/account。抖音只声明 account/login
+    /// 没声明 history——旧门控只认 history 把同步按
+    /// 钮藏了，现按安卓口径认 account 也算有入口，
+    /// 模块未实现 history 时同步回落本机历史
+    var hasHistoryCapability: Bool {
+        hasHistorySyncEntry
+            || capabilities.contains("history")
+            || capabilities.contains("account")
+    }
+
     /// 模块是否有账号体系（退出登录/登录区门控的
     /// 单一口径，与安卓 hasAccountCapability 一致）：
     /// loginEntry/historySyncEntry 非空，或

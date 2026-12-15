@@ -66,6 +66,25 @@ struct ContentView: View {
                 .tag(TabSelectionStore.mine)
         }
         .environmentObject(tabSelection)
+        .nativeSwipeBack()
+        // 底部导航栏左右滑切换相邻页签（用户定）：
+        // 手势只挂在系统底栏上，不碰内容区滑动，
+        // 与左边缘返回手势互不冲突；切换震动走
+        // 下方 onChange 的 Haptics.selection()
+        .background(
+            TabBarSwipeInstaller(
+                visibleTags: appearance.historyTab
+                    ? [TabSelectionStore.home, TabSelectionStore.history,
+                       TabSelectionStore.favorites,
+                       TabSelectionStore.downloads, TabSelectionStore.mine]
+                    : [TabSelectionStore.home, TabSelectionStore.favorites,
+                       TabSelectionStore.downloads, TabSelectionStore.mine],
+                selected: tabSelection.selected,
+                onSwitch: { tabSelection.selected = $0 }
+            )
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+        )
         .tint(
             appearance.themeColor == .white
                 ? Color.secondary : appearance.themeColor.seed
@@ -103,6 +122,134 @@ struct ContentView: View {
             for window in windowScene.windows {
                 window.backgroundColor = color
             }
+        }
+    }
+}
+
+/// 底部导航栏横滑切换：把 UIPanGestureRecognizer
+/// 挂到系统 UITabBar 上（iOS 26 液态玻璃底栏），
+/// 左滑切下一个页签、右滑切上一个，边界停住不绕圈。
+/// 只作用于底栏区域：内容区上下滑（推荐流）、
+/// 左边缘右滑返回都不受影响。点按页签照常，
+/// 横滑识别后取消底栏触摸，避免松手误选指下页签。
+private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
+    var visibleTags: [Int]
+    var selected: Int
+    var onSwitch: (Int) -> Void
+
+    func makeUIViewController(context: Context) -> InstallerVC {
+        let vc = InstallerVC()
+        vc.visibleTags = visibleTags
+        vc.selected = selected
+        vc.onSwitch = onSwitch
+        return vc
+    }
+
+    func updateUIViewController(_ vc: InstallerVC, context: Context) {
+        vc.visibleTags = visibleTags
+        vc.selected = selected
+        vc.onSwitch = onSwitch
+        vc.installIfNeeded()
+    }
+
+    final class InstallerVC: UIViewController,
+        UIGestureRecognizerDelegate {
+        var visibleTags: [Int] = []
+        var selected = 0
+        var onSwitch: ((Int) -> Void)?
+        private var panGesture: UIPanGestureRecognizer?
+        private weak var installedOn: UITabBar?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            installIfNeeded()
+        }
+
+        func installIfNeeded() {
+            guard let tabBar = findTabBar(),
+                  installedOn !== tabBar else { return }
+            if let panGesture {
+                installedOn?.removeGestureRecognizer(panGesture)
+            }
+            let gesture = UIPanGestureRecognizer(
+                target: self, action: #selector(handlePan(_:))
+            )
+            gesture.delegate = self
+            gesture.cancelsTouchesInView = true
+            tabBar.addGestureRecognizer(gesture)
+            panGesture = gesture
+            installedOn = tabBar
+        }
+
+        private func findTabBar() -> UITabBar? {
+            var vc: UIViewController? = parent
+            while let current = vc {
+                if let tab = current as? UITabBarController {
+                    return tab.tabBar
+                }
+                vc = current.parent
+            }
+            for scene in UIApplication.shared.connectedScenes {
+                guard let windowScene = scene as? UIWindowScene
+                else { continue }
+                for window in windowScene.windows {
+                    if let tab = Self.findTabBarController(
+                        in: window.rootViewController
+                    ) {
+                        return tab.tabBar
+                    }
+                }
+            }
+            return nil
+        }
+
+        private static func findTabBarController(
+            in vc: UIViewController?
+        ) -> UITabBarController? {
+            guard let vc else { return nil }
+            if let tab = vc as? UITabBarController { return tab }
+            for child in vc.children {
+                if let found = findTabBarController(in: child) {
+                    return found
+                }
+            }
+            return findTabBarController(in: vc.presentedViewController)
+        }
+
+        @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+            guard gesture.state == .ended else { return }
+            let translation = gesture.translation(in: gesture.view)
+            let velocity = gesture.velocity(in: gesture.view)
+            let step: Int
+            if translation.x < -40 || velocity.x < -500 {
+                step = 1
+            } else if translation.x > 40 || velocity.x > 500 {
+                step = -1
+            } else {
+                return
+            }
+            guard let index = visibleTags.firstIndex(of: selected)
+            else { return }
+            let target = index + step
+            guard visibleTags.indices.contains(target) else { return }
+            onSwitch?(visibleTags[target])
+        }
+
+        /// 只认横向为主的滑动，纵向动作不抢
+        func gestureRecognizerShouldBegin(
+            _ gestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer
+            else { return true }
+            let velocity = pan.velocity(in: pan.view)
+            return abs(velocity.x) > abs(velocity.y) * 1.5
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            false
         }
     }
 }

@@ -2181,7 +2181,7 @@ private struct FeedCellView: View {
                 } else if !item.coverURL.isEmpty,
                           !isLandscapeContent {
                     CoverImageView(
-                        url: URL(string: item.coverURL),
+                        url: CoverURL.make(item.coverURL),
                         maxPixelSize: 720
                     )
                     // 封面按条目尺寸钉死（修复轮 20）：不再用
@@ -2271,7 +2271,7 @@ private struct FeedCellView: View {
                     .allowsHitTesting(false)
                 } else if !item.coverURL.isEmpty {
                     CoverImageView(
-                        url: URL(string: item.coverURL),
+                        url: CoverURL.make(item.coverURL),
                         maxPixelSize: 720
                     )
                     .frame(width: cellSize.width, height: cellSize.height)

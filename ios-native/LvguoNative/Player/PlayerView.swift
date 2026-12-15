@@ -1187,7 +1187,7 @@ struct PlayerPage: View {
         guard let cover = session?.coverURL, !cover.isEmpty else {
             return nil
         }
-        return URL(string: cover)
+        return CoverURL.make(cover)
     }
 
     private var backdropLayer: some View {
@@ -1522,6 +1522,7 @@ struct PlayerPage: View {
                 .opacity(0.02)
         }
         .statusBarHidden(true)
+        .coverSwipeBack()
         // 白屏兜底（修复轮 29）：播放页恒深色 + 黑底
         // 兜底——盖呈现的首帧布局未稳时也不许露出浅
         // 色空白（详情页点继续播放「白屏」截图对策）
