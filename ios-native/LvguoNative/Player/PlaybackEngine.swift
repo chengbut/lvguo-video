@@ -63,6 +63,10 @@ struct PlaybackRequest {
     /// （软件内核起播阈值/缓冲上限、系统内核前向缓冲
     /// 目标），播放页直开的请求不带标记、保持默认
     var isFeedContext: Bool = false
+    /// 锁集信息：有值时播放页不装载本请求，先静默
+    /// 找同剧免费版顶上，找不到只出非模态简短提示
+    /// 「该集暂无免费版」（播放路径零弹窗，用户定规）
+    var lockedInfo: LockedEpisodeInfo? = nil
 
     var isPlayable: Bool { url != nil || playlistText != nil }
 
@@ -2297,6 +2301,9 @@ final class PlaybackEngine: ObservableObject {
     @Published private(set) var isStalled = false
     @Published private(set) var loadingMessage = "正在准备播放"
     @Published private(set) var failureText = ""
+    /// 锁集结构化信息（模块 DOUYIN_LOCKED 透传）：失败页
+    /// 据此呈现解锁文案/官方页入口；新装载清零
+    @Published private(set) var lockedEpisode: LockedEpisodeInfo?
     /// 一次性提示（修复轮 18）：强制内核档下结构回退
     /// 时经此透出给播放页 toast（同时进日记），不静默
     /// 换核。页面消费后可不清，靠值变化触发一次提示
@@ -3140,6 +3147,7 @@ final class PlaybackEngine: ObservableObject {
         // 装载被外部释放不许毒到本次装载
         loadRetired = false
         failureText = ""
+        lockedEpisode = nil
         if !inRecoveryChain {
             // 新的一次用户播放：格式失败计数、定性与
             // 探针结果全部重置；恢复链内的重开保留
@@ -7711,7 +7719,15 @@ final class PlaybackEngine: ObservableObject {
     /// 入口延迟取址失败（修复轮 26）：播放页先进页再
     /// 取址，取不到地址时把失败呈现在失败页（带返回
     /// 出口），不再让入口页原地卡住或只弹一句错
-    func failInitialLoad(message: String) {
+    func failInitialLoad(message: String, locked: LockedEpisodeInfo? = nil) {
+        if let locked {
+            lockedEpisode = locked
+            DiaryStore.shared.add(
+                "锁集透传：《\(locked.title)》第 \(locked.episode)/\(locked.total) 集"
+                    + " · 解锁 \(locked.unlockType)/\(locked.unlockBtnText)"
+                    + " · 官方页 \(locked.officialPageUrl.isEmpty ? "无" : "有")"
+            )
+        }
         // 双保险（2.2.7 修复 1）：恢复链仍在预算内
         // 活跃时不落页——页级看门狗落锤前已先判一
         // 次，这里再拦一道，防任何入口绕过看门狗

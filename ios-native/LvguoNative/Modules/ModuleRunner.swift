@@ -1,13 +1,28 @@
 import Foundation
 import JavaScriptCore
 
+/// 锁集结构化信息（抖音源 DOUYIN_LOCKED）：模块抛错时
+/// 携带，宿主原样透传到播放失败路径呈现（解锁按钮文案/
+/// 官方页入口/剧目信息），不丢字段、不替源改写。
+struct LockedEpisodeInfo: Equatable {
+    var locked: Bool = true
+    var unlockType: String = ""
+    var unlockBtnText: String = ""
+    var officialPageUrl: String = ""
+    var title: String = ""
+    var episode: String = ""
+    var total: String = ""
+    var cover: String = ""
+    var intro: String = ""
+}
+
 enum ModuleError: Error, CustomStringConvertible, LocalizedError {
-    case js(message: String, loginRequired: Bool)
+    case js(message: String, loginRequired: Bool, locked: LockedEpisodeInfo?)
     case bridge(String)
 
     var description: String {
         switch self {
-        case .js(let message, _): return message
+        case .js(let message, _, _): return message
         case .bridge(let message): return message
         }
     }
@@ -18,8 +33,20 @@ enum ModuleError: Error, CustomStringConvertible, LocalizedError {
     var errorDescription: String? { description }
 
     var loginRequired: Bool {
-        if case .js(_, let required) = self { return required }
+        if case .js(_, let required, _) = self { return required }
         return false
+    }
+
+    var lockedEpisode: LockedEpisodeInfo? {
+        if case .js(_, _, let locked) = self { return locked }
+        return nil
+    }
+}
+
+extension Error {
+    /// 任意错误里提取锁集结构（非模块锁集错误为 nil）
+    var lockedEpisodeInfo: LockedEpisodeInfo? {
+        (self as? ModuleError)?.lockedEpisode
     }
 }
 
@@ -2062,6 +2089,7 @@ final class ModuleRuntime {
     private let queue = DispatchQueue(label: "lvguo.module.runtime")
     private var exceptionMessage: String?
     private var exceptionLoginRequired = false
+    private var exceptionLocked: LockedEpisodeInfo?
 
     init(
         manifest: ModuleManifest, code: String, stateDirectory: URL,
@@ -2081,6 +2109,7 @@ final class ModuleRuntime {
             guard let self, let exception else { return }
             var message = exception.toString() ?? "模块异常"
             var loginRequired = false
+            var lockedInfo: LockedEpisodeInfo?
             if exception.isObject {
                 if let detail = exception.objectForKeyedSubscript("message"),
                    !detail.isUndefined, !detail.isNull,
@@ -2091,9 +2120,49 @@ final class ModuleRuntime {
                    flag.isBoolean {
                     loginRequired = flag.toBool()
                 }
+                // 锁集结构化提取（仿 loginRequired）：模块抛
+                // DOUYIN_LOCKED 带 locked/unlock/officialPageUrl
+                // 等字段，全量透传不丢；locked 为真或 code/name
+                // 命中即认，字段缺失留空不合成
+                func text(_ key: String, of object: JSValue) -> String {
+                    guard let value = object.objectForKeyedSubscript(key),
+                          !value.isUndefined, !value.isNull else { return "" }
+                    if value.isNumber {
+                        let number = value.toDouble()
+                        return number == number.rounded()
+                            ? String(Int(number)) : String(number)
+                    }
+                    return value.toString() ?? ""
+                }
+                let code = text("code", of: exception)
+                let name = text("name", of: exception)
+                var lockedFlag = false
+                if let flag = exception.objectForKeyedSubscript("locked"),
+                   flag.isBoolean {
+                    lockedFlag = flag.toBool()
+                }
+                if lockedFlag || code == "DOUYIN_LOCKED"
+                    || name == "DOUYIN_LOCKED"
+                    || message.contains("DOUYIN_LOCKED") {
+                    var info = LockedEpisodeInfo()
+                    info.locked = true
+                    if let unlock = exception.objectForKeyedSubscript("unlock"),
+                       unlock.isObject {
+                        info.unlockType = text("type", of: unlock)
+                        info.unlockBtnText = text("btnText", of: unlock)
+                    }
+                    info.officialPageUrl = text("officialPageUrl", of: exception)
+                    info.title = text("title", of: exception)
+                    info.episode = text("episode", of: exception)
+                    info.total = text("total", of: exception)
+                    info.cover = text("cover", of: exception)
+                    info.intro = text("intro", of: exception)
+                    lockedInfo = info
+                }
             }
             self.exceptionMessage = message
             self.exceptionLoginRequired = loginRequired
+            self.exceptionLocked = lockedInfo
         }
 
         // 注入 __host_* 原生函数（签名只用字符串/数值，保证桥接稳定）
@@ -2180,7 +2249,7 @@ final class ModuleRuntime {
         context.evaluateScript(moduleHostShim)
         context.evaluateScript("__hostObject.source = '\(manifest.id)';")
         if let message = exceptionMessage {
-            throw ModuleError.js(message: message, loginRequired: false)
+            throw ModuleError.js(message: message, loginRequired: false, locked: nil)
         }
 
         // 与 Go parseModule 相同的包装方式加载模块代码
@@ -2188,7 +2257,7 @@ final class ModuleRuntime {
         guard let wrapper = context.evaluateScript(wrapperSource),
               !wrapper.isUndefined, !wrapper.isNull else {
             throw ModuleError.js(
-                message: exceptionMessage ?? "模块代码加载失败", loginRequired: false
+                message: exceptionMessage ?? "模块代码加载失败", loginRequired: false, locked: nil
             )
         }
         guard let moduleObject = context.evaluateScript("({ exports: {} })"),
@@ -2199,7 +2268,7 @@ final class ModuleRuntime {
         exceptionMessage = nil
         _ = wrapper.call(withArguments: [moduleObject, exports, hostObject])
         if let message = exceptionMessage {
-            throw ModuleError.js(message: message, loginRequired: exceptionLoginRequired)
+            throw ModuleError.js(message: message, loginRequired: exceptionLoginRequired, locked: exceptionLocked)
         }
         guard let liveExports = moduleObject.objectForKeyedSubscript("exports") else {
             throw ModuleError.bridge("模块 exports 丢失")
@@ -2243,9 +2312,10 @@ final class ModuleRuntime {
         let argsString = String(decoding: argsData, as: UTF8.self)
         exceptionMessage = nil
         exceptionLoginRequired = false
+        exceptionLocked = nil
         let result = invoker.call(withArguments: [function, argsString])
         if let message = exceptionMessage {
-            throw ModuleError.js(message: message, loginRequired: exceptionLoginRequired)
+            throw ModuleError.js(message: message, loginRequired: exceptionLoginRequired, locked: exceptionLocked)
         }
         guard let result, !result.isUndefined, !result.isNull else {
             return nil

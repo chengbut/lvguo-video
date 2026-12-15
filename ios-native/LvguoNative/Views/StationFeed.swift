@@ -345,6 +345,7 @@ enum StationPlaybackFactory {
             return request
         } catch {
             session.lastError = error.localizedDescription
+            session.lastLockedEpisode = error.lockedEpisodeInfo
             return nil
         }
     }
@@ -944,6 +945,9 @@ final class FeedShadowBox: ObservableObject {
         ) else {
             DiaryStore.shared.add(
                 "推荐流激活失败：《\(drama.title)》取址失败：\(newSession.lastError ?? "未知")"
+                    + (newSession.lastLockedEpisode.map {
+                        "（锁集：第 \($0.episode)/\($0.total) 集 · 解锁 \($0.unlockType)/\($0.unlockBtnText)）"
+                    } ?? "")
             )
             return .failed
         }

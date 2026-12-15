@@ -112,6 +112,7 @@ struct DramaItem: Identifiable, Equatable {
     var desc: String = ""
     var coverURL: String = ""
     var totalEpisodes: Int = 0
+    var actors: [String] = []
 
     private static let coverKeys = [
         "cover", "coverUrl", "cover_url", "image", "imageUrl", "image_url",
@@ -149,6 +150,20 @@ struct DramaItem: Identifiable, Equatable {
                 item.totalEpisodes = JSON.dictInt(dict[key])
                 break
             }
+        }
+        for key in ["actors", "actor", "cast", "starring"] {
+            if let list = dict[key] as? [Any] {
+                item.actors = list.map { JSON.dictString($0) }
+                    .filter { !$0.isEmpty }
+            } else {
+                let text = JSON.dictString(dict[key])
+                if !text.isEmpty {
+                    item.actors = text
+                        .split(whereSeparator: { ",，/、 ".contains($0) })
+                        .map(String.init).filter { !$0.isEmpty }
+                }
+            }
+            if !item.actors.isEmpty { break }
         }
         return item
     }
@@ -302,6 +317,10 @@ struct MediaPlan {
     /// 所选变体自带的 CENC 密钥（hex；红线同 MediaVariant）
     var decryptionKeyHex: String = ""
     var variants: [MediaVariant] = []
+    /// 锁集信息（DOUYIN_LOCKED）：有值即该集被锁，
+    /// 播放路径零弹窗——静默找同剧免费版顶上，
+    /// 找不到只简短提示，不装载本计划
+    var lockedInfo: LockedEpisodeInfo? = nil
 
     var isPlayable: Bool { !url.isEmpty || !playlistText.isEmpty }
 
@@ -414,8 +433,38 @@ struct MediaPlan {
         return variant
     }
 
+    /// 计划字典 → 锁集信息（线1 LockedEpisodeInfo
+    /// 同形）：认 locked 真值或 DOUYIN_LOCKED 代码，
+    /// unlock 子字典与顶层字段都认；非锁集为 nil
+    private static func lockedInfo(
+        from media: [String: Any]
+    ) -> LockedEpisodeInfo? {
+        let unlock = media["unlock"] as? [String: Any] ?? [:]
+        let flagged = JSON.dictBool(media["locked"])
+            || JSON.dictBool(unlock["locked"])
+            || JSON.dictString(media["code"]) == "DOUYIN_LOCKED"
+            || JSON.dictString(media["errorCode"]) == "DOUYIN_LOCKED"
+        guard flagged else { return nil }
+        var info = LockedEpisodeInfo()
+        info.unlockType = JSON.dictString(unlock["type"])
+        info.unlockBtnText = JSON.dictString(unlock["btnText"])
+        info.officialPageUrl = JSON.dictString(media["officialPageUrl"])
+        if info.officialPageUrl.isEmpty {
+            info.officialPageUrl = JSON.dictString(
+                unlock["officialPageUrl"]
+            )
+        }
+        info.title = JSON.dictString(media["title"])
+        info.episode = JSON.dictString(media["episode"])
+        info.total = JSON.dictString(media["total"])
+        info.cover = JSON.dictString(media["cover"])
+        info.intro = JSON.dictString(media["intro"])
+        return info
+    }
+
     static func parse(_ media: [String: Any]) -> MediaPlan {
         var plan = MediaPlan()
+        plan.lockedInfo = Self.lockedInfo(from: media)
         let rawVariants = media["variants"] as? [[String: Any]] ?? []
         // 变体条数上限（批次 D）：画质档位正常个位数，
         // 超限截断防解析与选流被超大数组拖慢

@@ -51,8 +51,12 @@ struct ModuleProvider {
     }
 
     /// search(page, query) → 同 catalogPage 的分页结构
-    func search(page: Int, query: String) async throws -> DramaPage {
-        let result = try await pool.call("search", arguments: [page, query])
+    func search(
+        page: Int, query: String, timeout: TimeInterval? = nil
+    ) async throws -> DramaPage {
+        let result = try await pool.call(
+            "search", arguments: [page, query], timeout: timeout
+        )
         return DramaPage.parse(result, fallbackSource: manifest.id)
     }
 
@@ -404,6 +408,18 @@ struct ModuleProvider {
         } catch {
             return nil
         }
+    }
+
+    /// 刷新账号权益（锁集「已解锁，刷新」次要动作）：
+    /// accountEntry 双通道调模块 refreshAccountEntitlement，
+    /// 模块不支持时静默无事，调用方随后重取流判结果
+    func refreshAccountEntitlement() async {
+        if await accountEntry(
+            action: "refreshAccountEntitlement"
+        ) != nil { return }
+        _ = try? await account(
+            command: "refreshAccountEntitlement", payload: nil
+        )
     }
 
     /// 历史同步（双通道版，修复轮 37）：优先清单声明

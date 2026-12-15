@@ -713,6 +713,16 @@ final class PlaybackSession {
     }
     /// handler 取址失败时的原始错误（播放页以 toast 透出）
     var lastError: String?
+    /// handler 取址撞锁集时的结构化信息（与 lastError 同步
+    /// 写入/清除，失败页据此呈现解锁入口）
+    var lastLockedEpisode: LockedEpisodeInfo?
+    /// 锁集同剧候选（55-79 中段匹配）：失败页出
+    /// 同剧行供点选，不弹确认卡、不提来源名；
+    /// ≥80 由详情页静默顶上，不进这里
+    var sameDramaMatches: [SameDramaMatch] = []
+    /// 点选同剧行：调用方取同集免费版请求回来装载
+    var onSameDramaSelect:
+        ((PlaybackSession, SameDramaMatch) async -> PlaybackRequest?)?
     /// 弹幕数据源：站源详情页注入（模块声明弹幕能力才有），
     /// 按集生成弹幕任务（与取流任务同源）；无则不渲染弹幕
     var danmakuProvider: ModuleProvider?
@@ -1923,7 +1933,8 @@ struct PlayerPage: View {
                     loadDanmaku()
                 case .failed:
                     engine.failInitialLoad(
-                        message: session?.lastError ?? "这一集加载失败"
+                        message: session?.lastError ?? "这一集加载失败",
+                        locked: session?.lastLockedEpisode
                     )
                 case .timedOut:
                     DiaryStore.shared.add("播放页取址 20 秒硬超时，落失败页")
@@ -2382,6 +2393,7 @@ struct PlayerPage: View {
         defer { switching = false }
         saveProgressNow()
         session.lastError = nil
+        session.lastLockedEpisode = nil
         if coverStyle != .none {
             // 切集瞬间先抓末帧（优化轮 ⑰）：必须赶在
             // onNext/onPrevious 触发新集加载之前——加载
@@ -2599,6 +2611,7 @@ struct PlayerPage: View {
         defer { switching = false }
         saveProgressNow()
         session.lastError = nil
+        session.lastLockedEpisode = nil
         let target = await session.onSelectEpisode?(session, index)
         await applySwitched(target, fallbackMessage: "这一集加载失败")
     }
@@ -3263,11 +3276,69 @@ struct PlayerPage: View {
                 Text("暂时无法播放")
                     .font(.headline)
                     .foregroundStyle(.white)
-                Text(engine.failureText)
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.85))
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
+                if engine.lockedEpisode == nil {
+                    Text(engine.failureText)
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                }
+                // 锁集呈现（新规矩）：播放路径零弹窗、
+                // 不弹官方解锁。只简短提示暂无免费版；
+                // 55-79 中段匹配出同剧行供点选，
+                // 文案统一抖音源语境、不提来源名
+                if engine.lockedEpisode != nil {
+                    VStack(spacing: 10) {
+                        Text("该集暂无免费版")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                        ForEach(
+                            (session?.sameDramaMatches ?? [])
+                                .filter { $0.score >= 55 && $0.score < 80 }
+                        ) { match in
+                            Button {
+                                Haptics.tap()
+                                Task {
+                                    guard let session,
+                                          let select =
+                                            session.onSameDramaSelect,
+                                          let next = await select(
+                                              session, match
+                                          )
+                                    else { return }
+                                    currentRequest = next
+                                    engine.load(
+                                        effectiveRequest(next),
+                                        autoplay: true
+                                    )
+                                    loadDanmaku()
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "play.circle.fill")
+                                    Text("看同剧免费版")
+                                        .font(.subheadline.weight(.medium))
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundStyle(
+                                            .white.opacity(0.6)
+                                        )
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 16)
+                                .frame(maxWidth: 420, minHeight: 48)
+                                .glassEffect(
+                                    .clear,
+                                    in: RoundedRectangle(cornerRadius: 16)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(PlayerPressButtonStyle())
+                        }
+                    }
+                    .onAppear { Haptics.error() }
+                }
                 HStack(spacing: 12) {
                     Button(activeRequest.isLocal ? "重试本地播放" : "重试") {
                         engine.retryFromUI(fromStart: false)
