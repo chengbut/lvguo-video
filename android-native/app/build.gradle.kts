@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 295 // 设置全弹窗可选:代理连接方式/站源代理/画质/倍速/比例/下载目录等轮换行改液态玻璃选项弹窗 无动作行去箭头
+        versionCode = 296 // 推荐流首条全池随机避近期首条(带流1条钉死修复)+竞速换位宽限;自动小窗仅播放界面退出
         versionName = "2.6.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

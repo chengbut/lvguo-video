@@ -180,6 +180,9 @@ fun formatTime(ms: Long): String {
 /** 退后台进小窗的桥：MainActivity.onUserLeaveHint 调用播放页登记的动作。 */
 object PipController {
     @Volatile var enterPip: (() -> Boolean)? = null
+    // 296 只有播放界面在场才允许自动小窗：离页清标记+关
+    // autoEnter 参数（旧版参数残留在Activity，首页退出也进小窗）
+    @Volatile var playerActive: Boolean = false
     val isInPip = androidx.compose.runtime.mutableStateOf(false)
     const val ACTION_PIP_CONTROL = "com.lvguo.video.PIP_CONTROL"
     const val EXTRA_PIP_ACTION = "pip_action"
@@ -823,8 +826,21 @@ fun PlayerScreen(
             }
         }
         PipController.enterPip = action
+        PipController.playerActive = true
         onDispose {
-            if (PipController.enterPip === action) PipController.enterPip = null
+            if (PipController.enterPip === action) {
+                PipController.enterPip = null
+                PipController.playerActive = false
+                // 关残留 autoEnter：离播放页后退后台不再自动小窗
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runCatching {
+                        context.findActivity()?.setPictureInPictureParams(
+                            PictureInPictureParams.Builder()
+                                .setAutoEnterEnabled(false).build(),
+                        )
+                    }
+                }
+            }
         }
     }
     // PiP 参数持续同步：真实视频比例（钳制 1/2.39..2.39）+ 三动作播控

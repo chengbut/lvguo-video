@@ -280,7 +280,8 @@ class MainActivity : ComponentActivity() {
     /** 退后台：播放页登记了自动小窗动作时进 PiP。 */
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        PipController.enterPip?.invoke()
+        // 296 只有播放界面退出才自动小窗，首页/详情/设置退出不进
+        if (PipController.playerActive) PipController.enterPip?.invoke()
     }
 
     override fun onPictureInPictureModeChanged(

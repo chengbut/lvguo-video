@@ -395,6 +395,33 @@ class AppState(context: Context) {
     // 结束竞速并回收外圈候选，后续恢复正常窗口。
     private var coldRaceActive = false
     private var coldRaceHeadId = ""
+    // 296 近期冷启动首条记忆（落盘12条）：池60带流常只有1条，
+    // 旧版首条只在带流条里选=同一视频钉死首位（日记6次同首条）。
+    // 首条改全池随机且避开近期首条，带流条只作竞速兜底候选。
+    private val recentHeadPrefs by lazy {
+        appContext.getSharedPreferences("feed_recent_heads", 0)
+    }
+    private fun recentHeadIds(): List<String> =
+        recentHeadPrefs.getString("ids", "")?.split("\n")
+            ?.filter { it.isNotEmpty() } ?: emptyList()
+    private fun noteRecentHead(id: String) {
+        if (id.isEmpty()) return
+        val next = (listOf(id) + recentHeadIds().filter { it != id })
+            .take(12)
+        recentHeadPrefs.edit().putString("ids", next.joinToString("\n"))
+            .apply()
+    }
+    /** 洗牌后避开近期首条：首条若是近期首条，与第一个非近期条换位。 */
+    private fun avoidRecentHead(items: List<UiDrama>): List<UiDrama> {
+        if (items.size < 2) return items
+        val recent = recentHeadIds().toSet()
+        if (items[0].id !in recent) return items
+        val idx = items.indexOfFirst { it.id !in recent }
+        if (idx <= 0) return items
+        return items.toMutableList().also {
+            val t = it[0]; it[0] = it[idx]; it[idx] = t
+        }
+    }
     // 285 快滑峰值：2s 内翻页>=3 次进暴增（窗口当前+5，
     // 外圈立即并行不等 900ms），停滑 4s 后回收到正常
     // 窗口当前+2 并取消外圈链，不常驻抢资源。
@@ -1005,9 +1032,12 @@ class AppState(context: Context) {
         // 278 缓存上屏也随机（旧版固定顺序，用户报不随机）
         val mapped = deduped(cached.items.map { cacheAndMap(it) })
         homeItems = if (homeMode == HomeMode.FEED) {
-            mapped.shuffled()
+            avoidRecentHead(mapped.shuffled())
         } else {
             mapped
+        }
+        if (homeMode == HomeMode.FEED) {
+            noteRecentHead(homeItems.firstOrNull()?.id ?: "")
         }
         feedPageIndex = 0
         feedPageItemId = homeItems.firstOrNull()?.id ?: ""
@@ -1052,30 +1082,41 @@ class AppState(context: Context) {
         val withStream = mapped.filter {
             pool.streams[it.id]?.variants?.isNotEmpty() == true
         }
-        val headPool = withStream.filter { !it.watched }
-            .ifEmpty { withStream }
-        val head = headPool.randomOrNull() ?: mapped.randomOrNull()
-        val headHasStream = head != null &&
-            pool.streams[head.id]?.variants?.isNotEmpty() == true
+        // 296 首条全池随机（未看+非近期首条优先），不再只选带流条；
+        // 带流条进竞速候选兜底，首条无流靠竞速先到先播
+        val recent = recentHeadIds().toSet()
+        val headPool = mapped.filter { !it.watched && it.id !in recent }
+            .ifEmpty { mapped.filter { it.id !in recent } }
+            .ifEmpty { mapped.filter { !it.watched } }
+            .ifEmpty { mapped }
+        val head = headPool.randomOrNull()
         // 285 首条无流（带密钥流不落盘，池60带流0）走竞速：
         // 候选位优先未看+有第1集种子（跳 detail 直 resolve，
         // 先到概率高），组内仍洗牌保随机；首条带流时纯洗牌
         // 正常口径不变
-        val rest = if (headHasStream) {
-            mapped.filter { it.id != head?.id }.shuffled()
-        } else {
-            mapped.filter { it.id != head?.id }.shuffled()
-                .sortedBy { item ->
-                    val seeded = pool.seeds.containsKey(item.id)
-                    when {
-                        !item.watched && seeded -> 0
-                        seeded -> 1
-                        !item.watched -> 2
-                        else -> 3
-                    }
+        val restSorted = mapped.filter { it.id != head?.id }.shuffled()
+            .sortedBy { item ->
+                val seeded = pool.seeds.containsKey(item.id)
+                val recentPenalty = if (item.id in recent) 4 else 0
+                recentPenalty + when {
+                    !item.watched && seeded -> 0
+                    seeded -> 1
+                    !item.watched -> 2
+                    else -> 3
                 }
+            }
+        // 带流兜底条塞进竞速候选区（第2-6位随机位），首条慢/失败时换位
+        val rest = restSorted.toMutableList()
+        val streamIdx = rest.indexOfFirst {
+            pool.streams[it.id]?.variants?.isNotEmpty() == true &&
+                it.id !in recent
+        }
+        if (streamIdx > 4) {
+            val item = rest.removeAt(streamIdx)
+            rest.add((1..4).random().coerceAtMost(rest.size), item)
         }
         homeItems = listOfNotNull(head) + rest
+        noteRecentHead(head?.id ?: "")
         itemsModuleId = moduleId
         homePage = 1
         homeHasMore = pool.hasMore
@@ -1107,7 +1148,8 @@ class AppState(context: Context) {
             pool.streams[head.id]?.variants?.isNotEmpty() == true
         DiaryStore.add(
             "冷启动流池上屏：池${mapped.size}条 带流${withStream.size}条 " +
-                "首条带流=$coldHeadHasStream（洗牌随机首条）",
+                "首条带流=$coldHeadHasStream 首条《${head?.title}》" +
+                "id=${head?.id} 避开近期首条${recent.size}条（全池随机）",
         )
         // 独占门内只预取首条封面，不与首播抢带宽
         CoverLoader.prefetch(listOfNotNull(head?.coverUrl))
@@ -1258,7 +1300,7 @@ class AppState(context: Context) {
             } else {
                 // 278 第一页 feed 恒洗牌随机，pager 回第一条
                 homeItems = if (homeMode == HomeMode.FEED) {
-                    fresh.shuffled()
+                    avoidRecentHead(fresh.shuffled())
                 } else {
                     fresh
                 }
@@ -2797,6 +2839,17 @@ class AppState(context: Context) {
             feedVariants[it.id]?.isNotEmpty() == true
         }
         if (ready != null) maybeColdRaceSwap(ready.id)
+        // 296 宽限期后复查：首条800ms还没出流且候选已就绪则换位
+        scope.launch {
+            delay(850L)
+            if (!coldRaceActive || feedPageIndex != 0) return@launch
+            val h = homeItems.firstOrNull() ?: return@launch
+            if (feedVariants[h.id]?.isNotEmpty() == true) return@launch
+            val r = homeItems.drop(1).take(5).firstOrNull {
+                feedVariants[it.id]?.isNotEmpty() == true
+            }
+            if (r != null) maybeColdRaceSwap(r.id)
+        }
     }
 
     /** 竞速结束回收：窗口回正常当前+2，外圈候选链取消
@@ -2844,10 +2897,17 @@ class AppState(context: Context) {
         val candidateIndex = homeItems.indexOfFirst {
             it.id == finishedId
         }
-        if (candidateIndex !in 1..3) return
+        if (candidateIndex !in 1..5) return
         val candidate = homeItems[candidateIndex]
         val headFailed = feedErrors.containsKey(head.id)
         if (candidate.watched && !headFailed) return
+        // 296 换位宽限：上屏800ms内不换（给随机首条出流机会，
+        // 否则带流兜底条秒换位又变回同一视频）；首条失败立即换。
+        // 近期首条不换位（除非首条已失败没得选）
+        if (!headFailed &&
+            System.currentTimeMillis() - coldCachePublishedAt < 800L
+        ) return
+        if (!headFailed && candidate.id in recentHeadIds()) return
         val swapped = homeItems.toMutableList()
         swapped[0] = candidate
         swapped[candidateIndex] = head
@@ -2855,6 +2915,7 @@ class AppState(context: Context) {
         feedCurrentId = candidate.id
         feedPageItemId = candidate.id
         coldHeadId = candidate.id
+        noteRecentHead(candidate.id)
         coldResolveDoneAt = System.currentTimeMillis()
         DiaryStore.add(
             "首开竞速先到先播：《${candidate.title}》换位首条，" +
