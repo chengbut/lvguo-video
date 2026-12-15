@@ -1,12 +1,12 @@
 {
   "id": "hgai",
   "name": "黄果短剧",
-  "version": "2.1.7",
+  "version": "2.1.8",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai-2.1.7.zip",
-  "sha256": "28dc948069d623aef5742c72098499a51816d8c81d2c615eb9ea8c1ffb89c8b2",
-  "size": 15695,
-  "released_at": "2026-12-15T10:49:52.403129+00:00",
-  "note": "2.1.7：搜索优化，联想短路径（已知好线单线2.5s/缓存5分钟/失败即空/不刷池），搜索总封顶12s"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai-2.1.8.zip",
+  "sha256": "100da35b32e81a2d9cfdf882050434ba145bddad37af599e446f5a8cf56d0caa",
+  "size": 16722,
+  "released_at": "2026-12-15T11:17:02.068760+00:00",
+  "note": "2.1.8：源保护，限速150ms/429熔断冷却/播放详情永不熔断"
 }

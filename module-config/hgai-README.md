@@ -6,6 +6,6 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai-latest.json
 
-当前版本 2.1.7，sha256 `28dc948069d623aef5742c72098499a51816d8c81d2c615eb9ea8c1ffb89c8b2`。
+当前版本 2.1.8，sha256 `100da35b32e81a2d9cfdf882050434ba145bddad37af599e446f5a8cf56d0caa`。
 
 更新方式：替换本目录下 `hgai.zip`（同时保留 `hgai-<版本>.zip`）并更新 `hgai-latest.json`，app 内置链接不用改。
