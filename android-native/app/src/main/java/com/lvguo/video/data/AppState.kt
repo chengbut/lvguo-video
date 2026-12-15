@@ -5069,12 +5069,31 @@ class AppState(context: Context) {
                 val data = withContext(Dispatchers.IO) {
                     val engine = moduleStore.engineFor(target.id)
                         ?: throw ModuleException("模块不可用")
-                    unwrapAccountEnvelope(
-                        engine.accountEntry(
-                            "sendCode",
-                            JSONObject().put("phone", phone.trim()),
-                        ),
-                    ) as? JSONObject
+                    // 324 抖音发码系统繁忙：自动重试一次
+                    // （参考 iOS 同模块可发，繁忙多为瞬时风控）
+                    var lastError: Exception? = null
+                    var result: JSONObject? = null
+                    for (attempt in 0..1) {
+                        try {
+                            result = unwrapAccountEnvelope(
+                                engine.accountEntry(
+                                    "sendCode",
+                                    JSONObject()
+                                        .put("phone", phone.trim()),
+                                ),
+                            ) as? JSONObject
+                            lastError = null
+                            break
+                        } catch (e: Exception) {
+                            lastError = e
+                            val busy = (e.message ?: "")
+                                .contains("繁忙")
+                            if (!busy || attempt == 1) break
+                            Thread.sleep(2_000)
+                        }
+                    }
+                    if (lastError != null) throw lastError
+                    result
                 }
                 val retrySec = data?.let {
                     ModuleJson.int(it.opt("retryTime"))
@@ -5089,8 +5108,23 @@ class AppState(context: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                smsLoginNotice = ""
-                smsLoginError = e.message ?: "发码失败，请稍后再试"
+                // 324 模块冷却文案「已发送，请N秒后再试」
+                // 不是失败：起倒计时、提示查收，不报错
+                val msg = e.message ?: ""
+                val waitSec = Regex("(\\d+)\\s*秒")
+                    .find(msg)?.groupValues?.get(1)
+                    ?.toIntOrNull()
+                if (msg.contains("已发送") && waitSec != null) {
+                    smsResendAtMs = System.currentTimeMillis() +
+                        waitSec * 1000L
+                    smsLoginError = ""
+                    smsLoginNotice = "验证码已发送，请查收短信"
+                } else {
+                    smsLoginNotice = ""
+                    smsLoginError = msg.ifBlank {
+                        "发码失败，请稍后再试"
+                    }
+                }
                 DiaryStore.add(
                     "原生短信登录：模块 ${target.id} 发码失败" +
                         "（${e.message}）",
