@@ -281,93 +281,63 @@ fun LoginWebViewScreen(
                             var vv=window.visualViewport;
                             var vw=(vv&&vv.width)||window.innerWidth||0;
                             var vh=(vv&&vv.height)||window.innerHeight||0;
-                            var vox=(vv&&vv.offsetLeft)||0;
-                            var voy=(vv&&vv.offsetTop)||0;
-                            if(!vw||!vh)return 0;
+                            if(!vw||!vh)return '0/0x0';
                             var set=function(el,p,v){
                             el.style.setProperty(p,v,'important');};
                             var inputs=document.querySelectorAll('input');
-                            var seen=[];var fixed=0;
+                            var fixed=0;var firstTop=-9999;
+                            var firstBottom=-9999;
                             for(var i=0;i<inputs.length;i++){
                             var input=inputs[i];
                             var ir=input.getBoundingClientRect();
                             if(ir.width<40||ir.height<10)continue;
+                            if(firstTop===-9999){
+                            firstTop=Math.round(ir.top);
+                            firstBottom=Math.round(ir.bottom);}
+                            // 找模态卡片：含输入框、够大、不是
+                            // 全屏遮罩的最外层祖先
                             var el=input.parentElement;var depth=0;
+                            var card=null;
                             while(el&&el!==document.body&&
-                            el!==document.documentElement&&depth<14){
+                            el!==document.documentElement&&depth<16){
                             depth++;
-                            if(seen.indexOf(el)<0){
-                            seen.push(el);
-                            var cs=window.getComputedStyle(el);
                             var r=el.getBoundingClientRect();
-                            var isFixed=cs.position==='fixed';
-                            var isFlex=(cs.display==='flex'||
-                            cs.display==='inline-flex');
-                            var flexCenter=isFlex&&
-                            (cs.alignItems==='center'||
-                            cs.justifyContent==='center');
-                            var flexCol=isFlex&&
-                            cs.flexDirection.indexOf('column')===0;
-                            var big=r.width>=200&&r.height>=120;
                             var full=r.width>=vw-2&&r.height>=vh-2;
-                            if(big&&full&&flexCenter){
-                            var now=input.getBoundingClientRect();
-                            // 345 卡片超高也触发(手机号行在
-                            // 屏内但顶部tab被裁同样救);column
-                            // 方向垂直居中在 justify-content
-                            if(now.top<8||now.bottom>vh||
-                            el.scrollHeight>vh){
-                            if(flexCol)
-                            set(el,'justify-content','flex-start');
-                            else
-                            set(el,'align-items','flex-start');
-                            set(el,'overflow-y','auto');
-                            set(el,'padding-top','8px');
-                            set(el,'box-sizing','border-box');
-                            fixed++;}
-                            }else if(big&&isFixed){
-                            // 344 不再改 top/left/transform：
-                            // 343 改位把模态顶到标题栏下只剩
-                            // 一条。窄视口下模态本就居中，
-                            // 只限宽高+内部滚动救手机号行。
-                            set(el,'max-width','calc(100vw - 16px)');
-                            // 345 min-height压过max-height会
-                            // 让限高失效;固定top偏移时按剩余
-                            // 高度限高,负margin顶出屏外才清
-                            set(el,'min-height','0');
-                            set(el,'max-height',
-                            'calc(100vh - '+
-                            Math.max(16,Math.min(vh-16,
-                            Math.max(8,r.top)+8))+'px)');
-                            set(el,'overflow-y','auto');
-                            set(el,'box-sizing','border-box');
-                            if(r.top<0&&
-                            parseFloat(cs.marginTop)<0)
-                            set(el,'margin-top','0');
-                            fixed++;
-                            }else if(big&&(r.height>vh-16||r.top<0)){
-                            set(el,'min-height','0');
-                            set(el,'max-height','calc(100vh - 16px)');
-                            set(el,'overflow-y','auto');
-                            set(el,'box-sizing','border-box');
-                            if(flexCol)
-                            set(el,'justify-content','flex-start');
-                            else if(flexCenter)
-                            set(el,'align-items','flex-start');
-                            fixed++;}
-                            }
+                            if(!full&&r.width>=220&&r.height>=160)
+                            card=el;
+                            if(full&&card)break;
                             el=el.parentElement;}
-                            }
-                            // 344 输入行仍出界时在限高滚动
-                            // 容器内滚到可见（不滚整页）
-                            for(var j=0;j<inputs.length;j++){
-                            var fr=inputs[j].getBoundingClientRect();
-                            if(fr.width>=40&&fr.height>=10&&
-                            (fr.top<8||fr.bottom>vh)){
-                            try{inputs[j].scrollIntoView(
-                            {block:'center'});}catch(e){}
-                            fixed++;break;}}
-                            return fixed+'/'+vw+'x'+vh;};
+                            if(!card)continue;
+                            var cr=card.getBoundingClientRect();
+                            // 已完整在屏内就不动，防打架闪烁
+                            if(cr.top>=0&&cr.bottom<=vh&&
+                            cr.left>=0&&cr.right<=vw)continue;
+                            // 346 确定性定位：fixed顶部居中、
+                            // 限宽限高、内部滚动；清transform/
+                            // margin（居中变换是顶没的元凶之一）
+                            set(card,'position','fixed');
+                            set(card,'top','16px');
+                            set(card,'left','50%');
+                            set(card,'right','auto');
+                            set(card,'bottom','auto');
+                            set(card,'transform','translateX(-50%)');
+                            set(card,'margin','0');
+                            set(card,'width','94vw');
+                            set(card,'max-width','94vw');
+                            set(card,'min-height','0');
+                            set(card,'max-height','calc(100vh - 32px)');
+                            set(card,'overflow-y','auto');
+                            set(card,'box-sizing','border-box');
+                            set(card,'z-index','2147483647');
+                            card.scrollTop=0;
+                            fixed++;
+                            var nr=input.getBoundingClientRect();
+                            firstTop=Math.round(nr.top);
+                            firstBottom=Math.round(nr.bottom);
+                            break;}
+                            return fixed+'/'+Math.round(vw)+'x'+
+                            Math.round(vh)+'/in'+firstTop+'-'+
+                            firstBottom;};
                             window.__lvguoFixLoginModal=fix;
                             var n=fix();
                             if(!window.__lvguoModalFixInstalled){
