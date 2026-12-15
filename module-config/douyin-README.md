@@ -1,4 +1,4 @@
-# 抖音短剧源（douyin）1.0.6
+# 抖音短剧源（douyin）1.0.7
 
 绿果模块：对齐抖音官方网页接口的短剧源。
 
@@ -11,11 +11,11 @@
 - 付费集：按账号官方权益播放，已购/广告解锁集正常取最高档；未解锁集结构化提示解锁方式并透传剧名/集号/总集数/封面/简介与官方解锁按钮文案（unlock.btnText），供宿主同剧换源/官方解锁入口，不绕过
 - 历史同步（1.0.4）：登录后云端观看历史 history/read 拉取与本机合并（收藏短剧/合集补齐），宿主 pushHistory 推回限速写 history/write，播放进度静默上报；未登录/云端失败回落本机不报错；manifest 声明 history 能力
 - 发码修复（1.0.3）：系统繁忙时回首页刷新 csrf、换候选参数退避重试（限 2 次）；失败不设已发送冷却、不误报「验证码已发送」，官方文案如实透传；验证码错误/4031 等业务拒绝不重试不扇出
-- 搜索方案对齐（1.0.6）：series拿到≥20条且标题命中跳过另两通道早退（翻页补拉结果不丢），page1按keyword+登录桶缓存fresh5分钟/stale24h（失败回stale不报错），扩词门槛收紧（<3条或无命中且<5条才扩），ttwid注册纳入deadline+5分钟负缓存，搜索限速1200ms不动、总预算9s、联想1.8s；风控熔断停扇出不变
+- 搜索方案对齐（1.0.7）：series拿到≥20条且标题命中跳过另两通道早退（翻页补拉结果不丢），page1按keyword+登录桶缓存fresh5分钟/stale24h（失败回stale不报错），扩词门槛收紧（<3条或无命中且<5条才扩），ttwid注册纳入deadline+5分钟负缓存，搜索限速1200ms不动、总预算9s、联想1.8s；风控熔断停扇出不变
 - 弹幕、源保护：限速、风控熔断停扇出、播放永不熔断、业务拒绝不扇出
 
 ## 包信息
-- version: 1.0.6
+- version: 1.0.7
 - sha256: d5b071efe508189b64af8b5804e3e736ff49e668e01941d8214e4b28ceab7784
 - size: 80973 bytes
 - zip 结构: douyin/main.js + douyin/manifest.json（单层目录）
@@ -23,3 +23,5 @@
 ## 未验项
 - 登录态真实搜索条数/画质梯队/付费字段命名需真机登录后验证（匿名实测搜索被官方 2483 拦）
 - 宿主需提供 WebView 登录 cookie 全量导出桥（iOS/Android 宿主线已排）
+
+- 封面修复（1.0.7）：官方 cover_url 为对象 {uri,url_list}，正确取 url_list[0]（此前 String(object)="[object Object]" 致网格全灰）；poster/thumbnail 别名双写，coverReferer/coverHeaders 透传 Referer https://www.douyin.com/（实测图床无防盗链，无头也 200）
