@@ -207,7 +207,14 @@ fun LoginWebViewScreen(
                     // 认 meta；overview 缩放会把整页缩到一屏
                     // 宽之外、输入框错位点不到，关掉。文字
                     // 缩放锁 100，防系统大字体撑破布局。
-                    settings.useWideViewPort = true
+                    // 344 桌面页关 wide viewport：开着时无
+                    // viewport meta 的桌面页按 980 CSS px
+                    // 排版，登录模态居中在 980 宽画布里，
+                    // 手机上只剩顶部一条、手机号行被顶没
+                    // （真机截图）。关掉后布局视口=WebView
+                    // dp 宽，同 iOS WKWebView 窄视口排版，
+                    // 模态按屏宽居中。移动页有 meta，保持开。
+                    settings.useWideViewPort = !desktopLoginPage
                     // 332 桌面页不用 overview 整页缩(与官方
                     // fixed 模态打架、顶部被裁):同 iOS
                     // WKWebView 默认排版+双指缩放+页面滚动；
@@ -308,25 +315,18 @@ fun LoginWebViewScreen(
                             set(el,'box-sizing','border-box');
                             fixed++;}
                             }else if(big&&isFixed){
-                            var w=Math.min(r.width,vw-16);
-                            set(el,'top',(voy+8)+'px');
-                            set(el,'bottom','auto');
-                            set(el,'left',
-                            (vox+Math.max(8,(vw-w)/2))+'px');
-                            set(el,'right','auto');
+                            // 344 不再改 top/left/transform：
+                            // 343 改位把模态顶到标题栏下只剩
+                            // 一条。窄视口下模态本就居中，
+                            // 只限宽高+内部滚动救手机号行。
                             set(el,'max-width','calc(100vw - 16px)');
                             set(el,'max-height','calc(100vh - 16px)');
                             set(el,'overflow-y','auto');
-                            set(el,'transform','none');
-                            set(el,'margin-top','0');
                             set(el,'box-sizing','border-box');
                             fixed++;
                             }else if(big&&(r.height>vh-16||r.top<0)){
                             set(el,'max-height','calc(100vh - 16px)');
                             set(el,'overflow-y','auto');
-                            set(el,'transform','none');
-                            set(el,'margin-top','8px');
-                            set(el,'margin-bottom','8px');
                             set(el,'box-sizing','border-box');
                             if(flexCenter)
                             set(el,'align-items','flex-start');
@@ -334,16 +334,16 @@ fun LoginWebViewScreen(
                             }
                             el=el.parentElement;}
                             }
+                            // 344 输入行仍出界时在限高滚动
+                            // 容器内滚到可见（不滚整页）
                             for(var j=0;j<inputs.length;j++){
                             var fr=inputs[j].getBoundingClientRect();
                             if(fr.width>=40&&fr.height>=10&&
                             (fr.top<8||fr.bottom>vh)){
                             try{inputs[j].scrollIntoView(
-                            {block:'start'});}catch(e){}
-                            try{window.scrollBy(0,fr.top-16);}
-                            catch(e){}
+                            {block:'center'});}catch(e){}
                             fixed++;break;}}
-                            return fixed;};
+                            return fixed+'/'+vw+'x'+vh;};
                             window.__lvguoFixLoginModal=fix;
                             var n=fix();
                             if(!window.__lvguoModalFixInstalled){
@@ -704,6 +704,8 @@ fun LoginWebViewScreen(
                     // 325 同位置换登录目标时设置跟新页走，
                     // 不沿用上一页的 UA/overview/缩放
                     view.settings.userAgentString = effectiveUa
+                    view.settings.useWideViewPort =
+                        !desktopLoginPage
                     view.settings.loadWithOverviewMode = false
                     view.settings.setSupportZoom(desktopLoginPage)
                     view.settings.builtInZoomControls =
