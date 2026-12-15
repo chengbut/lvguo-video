@@ -2413,7 +2413,8 @@ private fun ModuleCapsuleButton(
     }
 }
 
-/** 商店模块卡：名/版本/简介/成人标 + 安装/更新/已安装/设当前。 */
+/** 商店模块行（319 对齐 iOS 截图）：名 v版本 成人标 /
+ * 简介两行 / 大小 KB，右侧安装·更新·已安装胶囊。 */
 @Composable
 private fun StoreModuleCard(
     item: CatalogModuleItem,
@@ -2424,69 +2425,83 @@ private fun StoreModuleCard(
     val module = item.module
     val installing = item.installing
     GlassCard(Modifier.fillMaxWidth()) {
-        // 316 每源高度压缩:内垫16->12,简介3行->2行
-        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    module.name, fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (module.adult) AdultBadge()
-                if (installed?.isCurrent == true) CurrentBadge()
+        Row(
+            Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        module.name, fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    if (module.version.isNotEmpty()) {
+                        Text(
+                            "v${module.version}", fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                    if (module.adult) AdultBadge()
+                    if (installed?.isCurrent == true) CurrentBadge()
+                }
+                if (module.description.isNotEmpty()) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        module.description, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (module.sizeBytes > 0) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        "${(module.sizeBytes + 1023) / 1024} KB",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    )
+                }
+                if (item.error.isNotEmpty() && !installing) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        item.error, fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
-            Text(
-                listOf(
-                    module.id,
-                    module.version.takeIf { it.isNotEmpty() }
-                        ?.let { "v$it" } ?: "",
-                    installed?.version?.takeIf { it.isNotEmpty() }
-                        ?.let { "已装 v$it" } ?: "",
-                ).filter { it.isNotEmpty() }.joinToString(" · "),
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-            if (module.description.isNotEmpty()) {
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    module.description, fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Spacer(Modifier.height(6.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            Spacer(Modifier.width(12.dp))
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 when {
                     installing -> ModuleCapsuleButton(
                         text = if (item.state ==
                             CatalogModuleState.UPDATE_AVAILABLE
-                        ) {
-                            "更新中…"
-                        } else {
-                            "安装中…"
-                        },
+                        ) "更新中…" else "安装中…",
                         prominent = true, busy = true,
                         enabled = false, onClick = {},
                     )
                     item.state ==
                         CatalogModuleState.UPDATE_AVAILABLE ->
                         ModuleCapsuleButton(
-                            text = "更新到 v${module.version}",
-                            prominent = true, onClick = onInstall,
+                            text = "更新", prominent = true,
+                            onClick = onInstall,
                         )
                     item.state ==
                         CatalogModuleState.NOT_INSTALLED ->
                         ModuleCapsuleButton(
                             text = if (item.error.isNotEmpty()) {
-                                "重试安装"
+                                "重试"
                             } else {
                                 "安装"
                             },
@@ -2504,14 +2519,6 @@ private fun StoreModuleCard(
                         onClick = { onSetCurrent(installed) },
                     )
                 }
-            }
-            if (item.error.isNotEmpty() && !installing) {
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    item.error, fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.error,
-                    maxLines = 3, overflow = TextOverflow.Ellipsis,
-                )
             }
         }
     }
@@ -2542,6 +2549,9 @@ fun ResourcesScreen(
     onModuleLogin: (UiModuleItem) -> Unit = {},
 ) {
     var installUrl by remember { mutableStateOf("") }
+    // 319 iOS 式：资源页只列已安装，点「添加模块」
+    // 切到模块仓库（商店+手动安装）
+    var showAddModule by remember { mutableStateOf(false) }
     var pendingRemoveModule by remember { mutableStateOf<UiModuleItem?>(null) }
     // 模块商店（289）：行状态/安装中/失败全在 AppState
     // 强通道发布，UI 只留成人确认；打开资源页刷新一次
@@ -2601,23 +2611,29 @@ fun ResourcesScreen(
         )
     }
     Column(Modifier.fillMaxSize().lvEntrance()) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        // 319 对齐 iOS 截图：标题居中，右上「完成」胶囊
+        Box(
+            Modifier.fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
+            Text(
+                if (showAddModule) "添加站源模块" else "资源",
+                fontSize = 19.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.Center),
+            )
             Box(
-                Modifier.size(44.dp)
-                    .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                    .clickable { onBack() },
-                contentAlignment = Alignment.Center,
+                Modifier.align(
+                    if (showAddModule) Alignment.CenterStart
+                    else Alignment.CenterEnd,
+                ),
             ) {
-                LvIconView(
-                    LvIcon.CHEVRON_LEFT, size = 18.dp,
-                    tint = MaterialTheme.colorScheme.onSurface,
-                )
+                GlassChip(
+                    if (showAddModule) "取消" else "完成",
+                ) {
+                    if (showAddModule) showAddModule = false
+                    else onBack()
+                }
             }
-            Spacer(Modifier.width(10.dp))
-            Text("资源", fontSize = 19.sp, fontWeight = FontWeight.Bold)
         }
         LazyColumn(
             Modifier.fillMaxSize(),
@@ -2626,9 +2642,41 @@ fun ResourcesScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (!showAddModule) {
             item {
                 Text(
-                    "已安装模块", fontSize = 13.sp,
+                    "站源 · 模块管理", fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+                )
+            }
+            item {
+                GlassCard(Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clickable { showAddModule = true }
+                            .padding(horizontal = 18.dp, vertical = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement =
+                            Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            "＋", fontSize = 20.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                        Text(
+                            "添加模块", fontSize = 17.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+            item {
+                Text(
+                    "已安装模块", fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(start = 4.dp, top = 8.dp),
                 )
@@ -2693,8 +2741,12 @@ fun ResourcesScreen(
                                     }
                                 }
                                 Text(
-                                    listOf(m.id, m.version, m.desc)
-                                        .filter { it.isNotBlank() }
+                                    listOf(
+                                        m.id,
+                                        m.version.takeIf {
+                                            it.isNotBlank()
+                                        }?.let { "v$it" } ?: "",
+                                    ).filter { it.isNotBlank() }
                                         .joinToString(" · "),
                                     fontSize = 12.sp,
                                     color = MaterialTheme.colorScheme
@@ -2780,13 +2832,16 @@ fun ResourcesScreen(
                     }
                 }
             }
+            }
+            if (showAddModule) {
             item {
                 Row(
                     Modifier.padding(start = 4.dp, top = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "模块商店", fontSize = 13.sp,
+                        "模块仓库", fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
                     )
@@ -2903,9 +2958,20 @@ fun ResourcesScreen(
                         },
                     )
                     ModuleCapsuleButton(
-                        text = "选文件", onClick = onInstallFromFile,
+                        text = "选择本地文件", onClick = onInstallFromFile,
                     )
                 }
+            }
+            item {
+                Text(
+                    "模块来自 GitHub 仓库 chengbut/lvguo-video 的 " +
+                        "module-config 目录，点「安装」即下载安装；" +
+                        "仓库更新后这里会出现「更新」。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
             }
         }
     }

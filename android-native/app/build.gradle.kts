@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 318 // 已安装模块挪资源页顶部 含317震动商店防缓存
+        versionCode = 319 // 资源页对齐iOS截图 添加模块仓库 已安装列表
         versionName = "2.6.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
