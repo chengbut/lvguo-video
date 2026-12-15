@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 336 // 类别内容同步404头像:资料补拉失败记日记 模块4.0.12适配
+        versionCode = 337 // 模块自动更新:已装新版启动自动装+更新后同步历史
         versionName = "2.6.2"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

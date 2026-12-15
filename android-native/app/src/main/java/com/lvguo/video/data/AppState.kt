@@ -177,6 +177,8 @@ class AppState(context: Context) {
     /** 最近一次拉到的商店索引原始条目（publish 时拼已装状态）。 */
     private var catalogModules: List<CatalogModule> = emptyList()
     private var catalogInstallingIds: Set<String> = emptySet()
+    /** 337 本会话已自动更新尝试过的模块 id@版本，防失败循环重试。 */
+    private val autoModuleUpdateTried = mutableSetOf<String>()
     private var catalogInstallErrors: Map<String, String> = emptyMap()
     var categories by mutableStateOf<List<UiCategory>>(emptyList())
         private set
@@ -4686,6 +4688,28 @@ class AppState(context: Context) {
                     "模块商店索引已拉取：${list.size} 个模块" +
                         "（${list.joinToString("、") { it.name }}）",
                 )
+                // 337 已装模块有新版自动更新：此前只拉索引
+                // 不装，用户更新 app 后模块仍旧版，修复
+                // “没效果”（日记#288：336启动模块仍4.0.11）。
+                // 只更新已装的，不自动装新模块；每会话
+                // 每版本只试一次，失败留商店手动重试。
+                moduleCatalog.filter {
+                    it.state == CatalogModuleState.UPDATE_AVAILABLE
+                }.forEach { item ->
+                    val key = "${item.module.id}@${item.module.version}"
+                    if (autoModuleUpdateTried.add(key)) {
+                        DiaryStore.add(
+                            "模块自动更新：${item.module.id} " +
+                                "${item.installedVersion}→" +
+                                item.module.version,
+                        )
+                        installCatalogModule(
+                            item.module,
+                            isBootstrap = false,
+                            isAutoUpdate = true,
+                        )
+                    }
+                }
                 if (autoInstallDefault) {
                     // 首启默认源：第一个非成人条目（同
                     // ensureCurrentModule 自动选源口径，
@@ -4739,6 +4763,7 @@ class AppState(context: Context) {
     private fun installCatalogModule(
         module: CatalogModule,
         isBootstrap: Boolean,
+        isAutoUpdate: Boolean = false,
     ) {
         if (module.id in catalogInstallingIds) return
         val isUpdate = moduleCatalog.firstOrNull {
@@ -4789,6 +4814,17 @@ class AppState(context: Context) {
                         "「${manifest.name}」${manifest.version}",
                 )
                 afterInstall(manifest.id, manifest.name)
+                if (isAutoUpdate) {
+                    message = "模块「${manifest.name}」已自动更新到 " +
+                        "${manifest.version}，类别/同步/头像已刷新"
+                    // 337 更新后主动同步一次账号历史，
+                    // 不等用户再点同步才验证新版
+                    if (manifest.id == moduleStore.currentSourceId) {
+                        modules.firstOrNull {
+                            it.id == manifest.id
+                        }?.let { syncHistory(it) }
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
