@@ -1,12 +1,12 @@
 {
   "id": "douyin",
   "name": "抖音短剧",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.3.zip",
-  "sha256": "64a4551ef4a5914e0c1bd4f33c5208b53ad089e90ae25e00000c9214aea0e8a7",
-  "size": 72408,
-  "released_at": "2026-12-15T13:37:18.740376+00:00",
-  "note": "1.0.3 发码系统繁忙刷csrf换候选退避重试（限2次），失败不设已发送guard、不误报已发送，官方文案如实透传；业务拒绝不重试不扇出。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.4.zip",
+  "sha256": "899886cdb878919d200831d77a6bcaa1decb36747e93ec131fd89042640e5d81",
+  "size": 79348,
+  "released_at": "2026-12-15T14:47:14.479614+00:00",
+  "note": "1.0.4 历史同步：云端 history/read 拉取+收藏短剧/合集补齐、pushHistory 限速写 history/write、进度上报静默、未登录回落本机；manifest 声明 history。"
 }

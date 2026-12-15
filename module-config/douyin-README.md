@@ -1,4 +1,4 @@
-# 抖音短剧源（douyin）1.0.3
+# 抖音短剧源（douyin）1.0.4
 
 绿果模块：对齐抖音官方网页接口的短剧源。
 
@@ -9,13 +9,14 @@
 - 画质顶级：bit_rate 全档位透传 officialTiers，默认官方最高档（同档取最大码率），弃 dash 无声档与 ByteVC2 档，优先 play 重定向地址，备用 CDN 归并 backupUrls
 - 账号登录：宿主 WebView 打开抖音官方登录页，cookie 全量落盘（capabilities 声明 cookieExport）；备路验证码、Cookie 导入；会话保活、掉线恢复、权益刷新后立即重取（详情缓存键带 entitlementAt，解锁后不吃旧锁状态）；随官方升级适配（版本参数表/端点候选）
 - 付费集：按账号官方权益播放，已购/广告解锁集正常取最高档；未解锁集结构化提示解锁方式并透传剧名/集号/总集数/封面/简介与官方解锁按钮文案（unlock.btnText），供宿主同剧换源/官方解锁入口，不绕过
+- 历史同步（1.0.4）：登录后云端观看历史 history/read 拉取与本机合并（收藏短剧/合集补齐），宿主 pushHistory 推回限速写 history/write，播放进度静默上报；未登录/云端失败回落本机不报错；manifest 声明 history 能力
 - 发码修复（1.0.3）：系统繁忙时回首页刷新 csrf、换候选参数退避重试（限 2 次）；失败不设已发送冷却、不误报「验证码已发送」，官方文案如实透传；验证码错误/4031 等业务拒绝不重试不扇出
 - 弹幕、源保护：限速、风控熔断停扇出、播放永不熔断、业务拒绝不扇出
 
 ## 包信息
-- version: 1.0.3
-- sha256: 64a4551ef4a5914e0c1bd4f33c5208b53ad089e90ae25e00000c9214aea0e8a7
-- size: 72408 bytes
+- version: 1.0.4
+- sha256: 899886cdb878919d200831d77a6bcaa1decb36747e93ec131fd89042640e5d81
+- size: 79348 bytes
 - zip 结构: douyin/main.js + douyin/manifest.json（单层目录）
 
 ## 未验项
