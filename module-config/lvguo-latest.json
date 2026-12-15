@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.17",
+  "version": "4.0.18",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.17.zip",
-  "sha256": "1c4ec67511c016b0c9b039d1345b2f094d65a96d1f1662917e3d00fd11c9a181",
-  "size": 289005,
-  "released_at": "2026-12-15T18:09:57.460707+00:00",
-  "note": "4.0.17 资料空壳判定+假昵称+登录设备+历史limit1000，修同步404无头像。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.18.zip",
+  "sha256": "e5ce8ffe61d62bd3f40e19b1653b896edda3d02fafea574866ff36e5851770ec",
+  "size": 288849,
+  "released_at": "2026-12-15T20:05:52.314185+00:00",
+  "note": "4.0.18 解除同步写回每日60次上限，手动同步可继续写回；保留1.5~3.5s限速、风控冷却30分钟、单轮封顶200。"
 }
