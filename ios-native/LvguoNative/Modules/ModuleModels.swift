@@ -56,7 +56,8 @@ enum JSON {
         case let text as String:
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
         case let dict as [String: Any]:
-            for key in ["url", "src", "cover", "image", "pic"] {
+            for key in ["url", "src", "cover", "image", "pic",
+                        "url_list", "urlList"] {
                 let text = nativeText(dict[key], depth: depth + 1)
                 if !text.isEmpty {
                     return text
@@ -208,9 +209,32 @@ struct DramaItem: Identifiable, Equatable {
         if item.author.isEmpty {
             item.author = JSON.dictString(dict["authorName"])
         }
-        item.authorAvatar = JSON.nativeText(dict["authorAvatar"])
+        if item.author.isEmpty {
+            item.author = JSON.dictString(dict["nickname"])
+        }
+        // 头像别名双写兜底（抖音 1.0.14 authorAvatar/
+        // avatar/authorAvatarUrl 同值，旧版源只给其一）
+        for key in ["authorAvatar", "avatar",
+                    "authorAvatarUrl", "avatarUrl"] {
+            item.authorAvatar = JSON.nativeText(dict[key])
+            if !item.authorAvatar.isEmpty { break }
+        }
         item.authorSecUid = JSON.dictString(dict["authorSecUid"])
+        if item.authorSecUid.isEmpty {
+            item.authorSecUid = JSON.dictString(dict["secUid"])
+        }
+        if item.authorSecUid.isEmpty {
+            // authorId 可能是 secUid（非纯数字）或 uid
+            let authorId = JSON.dictString(dict["authorId"])
+            if !authorId.isEmpty,
+               !authorId.allSatisfy(\.isNumber) {
+                item.authorSecUid = authorId
+            }
+        }
         item.authorUid = JSON.dictString(dict["authorUid"])
+        if item.authorUid.isEmpty {
+            item.authorUid = JSON.dictString(dict["uid"])
+        }
         item.caption = JSON.dictString(dict["caption"])
         item.awemeId = JSON.dictString(dict["awemeId"])
         if item.awemeId.isEmpty {
@@ -218,7 +242,13 @@ struct DramaItem: Identifiable, Equatable {
         }
         item.likeCount = JSON.dictInt(
             dict["likeCount"] ?? dict["diggCount"])
-        item.commentCount = JSON.dictInt(dict["commentCount"])
+        item.commentCount = JSON.dictInt(
+            dict["commentCount"] ?? dict["comment_count"])
+        if item.commentCount == 0,
+           let stats = dict["statistics"] as? [String: Any] {
+            item.commentCount = JSON.dictInt(
+                stats["comment_count"] ?? stats["commentCount"])
+        }
         item.collectCount = JSON.dictInt(dict["collectCount"])
         item.shareCount = JSON.dictInt(dict["shareCount"])
         item.liked = JSON.dictBool(dict["liked"])
@@ -695,17 +725,30 @@ struct AuthorProfileData {
         }
         data.douyinId = JSON.dictString(dict["douyinId"])
         data.likeCount = JSON.dictInt(
-            dict["likeCount"] ?? dict["totalFavorited"])
-        data.followingCount = JSON.dictInt(dict["followingCount"])
-        data.followerCount = JSON.dictInt(dict["followerCount"])
-        data.workCount = JSON.dictInt(dict["workCount"])
+            dict["likeCount"] ?? dict["totalFavorited"]
+                ?? dict["total_favorited"])
+        data.followingCount = JSON.dictInt(
+            dict["followingCount"] ?? dict["following_count"])
+        data.followerCount = JSON.dictInt(
+            dict["followerCount"] ?? dict["follower_count"]
+                ?? dict["fansCount"] ?? dict["fans_count"])
+        data.workCount = JSON.dictInt(
+            dict["workCount"] ?? dict["aweme_count"]
+                ?? dict["awemeCount"])
         data.followingAuthor =
             JSON.dictBool(dict["followingAuthor"])
             || JSON.dictBool(dict["isFollowingAuthor"])
         data.authorSecUid = JSON.dictString(dict["authorSecUid"])
+        if data.authorSecUid.isEmpty {
+            data.authorSecUid = JSON.dictString(dict["secUid"])
+        }
         data.authorUid = JSON.dictString(dict["authorUid"])
+        if data.authorUid.isEmpty {
+            data.authorUid = JSON.dictString(dict["uid"])
+        }
         let rows = (dict["works"] as? [Any])
-            ?? (dict["items"] as? [Any]) ?? []
+            ?? (dict["items"] as? [Any])
+            ?? (dict["aweme_list"] as? [Any]) ?? []
         data.works = rows.prefix(200).compactMap { entry in
             (entry as? [String: Any]).map {
                 DramaItem.parse($0, fallbackSource: fallbackSource)

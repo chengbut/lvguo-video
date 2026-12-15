@@ -812,6 +812,47 @@ struct ModuleProvider {
             profile.followerCount = follower
             profile.hasFollowerCount = true
         }
+        // status 的关注/粉丝是旧资料快照：资料没刷
+        // 过时源回 0 占位，宿主照显就是假 0（真机
+        // 截图）。已登录且两数皆 0/缺失时调源
+        // myProfile（抖音 1.0.14）拿真值；myProfile
+        // ok 才认数（含真 0），拿不到就撤下展示，
+        // 不摆假 0
+        if profile.loggedIn, supportsShortVideo,
+           profile.followingCount == 0,
+           profile.followerCount == 0,
+           let mine = await shortAction(
+               "myProfile", payload: [:]),
+           JSON.dictBool(mine["ok"]) {
+            profile.followingCount = JSON.dictInt(
+                mine["followingCount"]
+                    ?? mine["following_count"])
+            profile.followerCount = JSON.dictInt(
+                mine["followerCount"]
+                    ?? mine["follower_count"]
+                    ?? mine["fansCount"])
+            profile.hasFollowingCount = true
+            profile.hasFollowerCount = true
+            if profile.name.isEmpty {
+                profile.name = JSON.dictString(
+                    mine["name"] ?? mine["nickname"])
+            }
+            if profile.avatarURL == nil {
+                let text = JSON.nativeText(
+                    mine["avatar"] ?? mine["authorAvatar"])
+                if let url = URL(string: text),
+                   url.scheme?.lowercased() == "https"
+                    || url.scheme?.lowercased() == "http" {
+                    profile.avatarURL = url
+                    avatarField = "myProfile.avatar"
+                }
+            }
+        } else if profile.loggedIn, supportsShortVideo,
+                  profile.followingCount == 0,
+                  profile.followerCount == 0 {
+            profile.hasFollowingCount = false
+            profile.hasFollowerCount = false
+        }
         DiaryStore.shared.add(
             "账号资料读取：模块 \(manifest.id)（\(profile.loggedIn ? "已登录" : "未登录")，有头像：\(profile.avatarURL == nil ? "否" : "是")\(avatarField.isEmpty ? "" : "（字段：\(avatarField)）")）"
         )

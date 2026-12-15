@@ -2199,14 +2199,30 @@ struct StationFeedView: View {
         for index in items.indices {
             guard let fresh = freshById[items[index].id],
                   !fresh.author.isEmpty
-                    || fresh.likeCount > 0
+                    || !fresh.authorAvatar.isEmpty
+                    || !fresh.authorSecUid.isEmpty
+                    || fresh.commentCount > 0
                     || !fresh.caption.isEmpty else { continue }
-            items[index].author = fresh.author
-            items[index].authorAvatar = fresh.authorAvatar
-            items[index].authorSecUid = fresh.authorSecUid
-            items[index].authorUid = fresh.authorUid
-            items[index].caption = fresh.caption
-            items[index].awemeId = fresh.awemeId
+            // 空值不覆盖已有真值（源偶发缺字段时
+            // 不把头像/secUid 抹掉致作者页变空）
+            if !fresh.author.isEmpty {
+                items[index].author = fresh.author
+            }
+            if !fresh.authorAvatar.isEmpty {
+                items[index].authorAvatar = fresh.authorAvatar
+            }
+            if !fresh.authorSecUid.isEmpty {
+                items[index].authorSecUid = fresh.authorSecUid
+            }
+            if !fresh.authorUid.isEmpty {
+                items[index].authorUid = fresh.authorUid
+            }
+            if !fresh.caption.isEmpty {
+                items[index].caption = fresh.caption
+            }
+            if !fresh.awemeId.isEmpty {
+                items[index].awemeId = fresh.awemeId
+            }
             items[index].likeCount = fresh.likeCount
             items[index].commentCount = fresh.commentCount
             items[index].collectCount = fresh.collectCount

@@ -276,13 +276,17 @@ struct HomeView: View {
     }
 
     /// 短视频模式固定分类（manifest homeFeed，如
-    /// recommend）；分类表未到/无此分类回空
+    /// shortVideo）：源分类表只列短剧分类、不含
+    /// homeFeed（抖音 1.0.14 categories 无 shortVideo），
+    /// 不能要求分类表含它才钉——旧版因此永不钉，
+    /// 短视频模式实际播短剧推荐流，作者/头像/评论
+    /// 数/secUid 全空。manifest 声明即钉，catalogPage
+    /// 按 homeFeed 拉短视频流
     private var shortVideoCategoryId: String {
         guard shortVideoOn,
               let manifest = store.currentModule?.manifest,
-              categories.contains(
-                where: { $0.id == manifest.shortVideoHomeFeed }
-              ) else { return "" }
+              !manifest.shortVideoHomeFeed.isEmpty
+        else { return "" }
         return manifest.shortVideoHomeFeed
     }
 
@@ -617,9 +621,7 @@ struct HomeView: View {
             // 短视频模式固定推荐流：缓存选中不是固定
             // 分类时缓存条目不顶上，改走分类拉取落固定类
             if shortVideoOn,
-               categories.contains(where: {
-                   $0.id == provider.manifest.shortVideoHomeFeed
-               }),
+               !provider.manifest.shortVideoHomeFeed.isEmpty,
                selectedCategory
                    != provider.manifest.shortVideoHomeFeed {
                 selectedCategory =

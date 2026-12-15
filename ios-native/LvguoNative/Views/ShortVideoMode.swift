@@ -70,6 +70,9 @@ struct ShortVideoOverlay: View {
     }
 
     @State private var following: Bool
+    /// 评论总数回填：条目 commentCount 缺失为 0 时，
+    /// 评论抽屉拉到 total 后回填右侧栏，不再显假 0
+    @State private var commentTotal: Int?
     @State private var showComments = false
     @State private var showAuthor = false
     @State private var notice: String?
@@ -159,7 +162,8 @@ struct ShortVideoOverlay: View {
                 }
                 railButton(
                     icon: "bubble.right.fill", tint: .white,
-                    count: item.commentCount, label: "评论"
+                    count: commentTotal ?? item.commentCount,
+                    label: "评论"
                 ) {
                     Haptics.tap()
                     showComments = true
@@ -188,7 +192,9 @@ struct ShortVideoOverlay: View {
             onAuthorSheetChange(open)
         }
         .sheet(isPresented: $showComments) {
-            ShortCommentsSheet(item: item, provider: provider)
+            ShortCommentsSheet(
+                item: item, provider: provider,
+                onTotal: { commentTotal = $0 })
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
@@ -289,6 +295,7 @@ struct ShortVideoOverlay: View {
 struct ShortCommentsSheet: View {
     let item: DramaItem
     let provider: ModuleProvider
+    var onTotal: (Int) -> Void = { _ in }
 
     @State private var comments: [ShortCommentItem] = []
     @State private var cursor = 0
@@ -454,7 +461,10 @@ struct ShortCommentsSheet: View {
         }
         hasMore = page.hasMore && page.cursor != cursor
         cursor = page.cursor
-        if page.total > 0 { total = page.total }
+        if page.total > 0 {
+            total = page.total
+            onTotal(page.total)
+        }
         if !page.message.isEmpty, comments.isEmpty {
             message = page.message
         }
@@ -666,15 +676,18 @@ struct AuthorProfileSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
             }
-            HStack(spacing: 28) {
-                stat(profile?.likeCount ?? 0, "获赞")
-                stat(profile?.followingCount ?? 0, "关注")
-                stat(profile?.followerCount ?? 0, "粉丝")
-                stat(profile?.workCount ?? 0, "作品")
-                Spacer()
+            // profile 未到不摆假 0（真机截图四格全 0）
+            if let profile {
+                HStack(spacing: 28) {
+                    stat(profile.likeCount, "获赞")
+                    stat(profile.followingCount, "关注")
+                    stat(profile.followerCount, "粉丝")
+                    stat(profile.workCount, "作品")
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 12)
             Divider()
         }
     }
@@ -729,7 +742,7 @@ struct AuthorProfileSheet: View {
                     ProgressView().padding(.vertical, 12)
                 }
             } else {
-                Text("暂无作品")
+                Text(profile == nil ? "作者资料加载中…" : "暂无作品")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 40)
