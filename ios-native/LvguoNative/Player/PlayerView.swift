@@ -27,6 +27,14 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     var onNeedsDirectAsset: (() -> Void)?
     /// 已请求准备、等 possible 翻真后补启动（修复轮 16）
     private var pendingStart = false
+    /// 启动请求在途（应用内小窗）：离场启动小窗时
+    /// isActive 还没翻真，托管/拆除守门须把在途也算
+    /// 「小窗进行中」，否则页面拆除会把刚启动的窗拆掉
+    private var startRequestInFlight = false
+    var isActiveOrStarting: Bool {
+        isActive || pendingStart || startRequestInFlight
+            || sceneDeferredStartManual != nil
+    }
     private var pendingWatchdog: DispatchWorkItem?
     private var possibleObservation: NSKeyValueObservation?
     private var startWatchdog: DispatchWorkItem?
@@ -216,6 +224,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
             return
         }
         lastStartManual = manual
+        startRequestInFlight = true
         DiaryStore.shared.add(
             "系统内核小窗启动请求（manual=\(manual) possible=\(isPossible)）")
         controller.startPictureInPicture()
@@ -223,6 +232,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         let watchdog = DispatchWorkItem { [weak self] in
             guard let self, !self.isActive else { return }
             self.sceneRetryInFlight = false
+            self.startRequestInFlight = false
             DiaryStore.shared.add(
                 "系统内核小窗启动 2.5 秒无响应（possible=\(self.isPossible)）")
             if self.lastStartManual {
@@ -273,6 +283,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
             guard let self, self.pendingStart, !self.isActive
             else { return }
             self.pendingStart = false
+            self.startRequestInFlight = false
             DiaryStore.shared.add("系统内核小窗：换直连后 6 秒仍不可用")
             self.onFailed?("小窗暂不可用")
         }
@@ -289,6 +300,10 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
 
     func stop() {
         DiaryStore.shared.add("系统内核小窗停止请求")
+        startRequestInFlight = false
+        pendingStart = false
+        pendingWatchdog?.cancel()
+        pendingWatchdog = nil
         clearSceneDeferredStart()
         sceneRetryInFlight = false
         // isActive 同步复位（2.3.0，症状 1 H2，与软件
@@ -309,7 +324,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     /// 播放器正在释放的窗口期被系统回调。小窗进行中
     /// 不拆（引擎与桥由 PlaybackKeepAlive 托管续命）
     func teardown() {
-        guard !isActive else { return }
+        guard !isActiveOrStarting else { return }
         startWatchdog?.cancel()
         startWatchdog = nil
         // 场景挂起补启一并作废（2.2.10）
@@ -347,6 +362,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         pendingWatchdog?.cancel()
         pendingWatchdog = nil
         pendingStart = false
+        startRequestInFlight = false
         isActive = true
         DiaryStore.shared.add("系统内核小窗已开始")
     }
@@ -355,6 +371,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         _ controller: AVPictureInPictureController
     ) {
         startWatchdog?.cancel()
+        startRequestInFlight = false
         isActive = false
         DiaryStore.shared.add("系统内核小窗已关闭")
         onStopped?()
@@ -399,6 +416,8 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
             return
         }
         sceneRetryInFlight = false
+        startRequestInFlight = false
+        pendingStart = false
         if lastStartManual {
             onFailed?("小窗启动失败，请重试")
         }
@@ -411,12 +430,87 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
 final class PlaybackKeepAlive {
     static let shared = PlaybackKeepAlive()
     private var engine: PlaybackEngine?
+    private var bridge: PiPBridge?
     private var softwareEngine: PlaybackEngine?
     private var softwareBridge: SoftwarePiPBridge?
+
+    /// 回到播放界面即刻收窗（应用内小窗规则）：新播
+    /// 放页出现时，旧页托管的小窗（非本页两桥）立即
+    /// 停止，续播交本页；本页自己的桥由页面 onAppear
+    /// 收，不在这里误停
+    func stopAdoptedPiPForPlayerReturn(
+        excludingSystem: PiPBridge,
+        excludingSoftware: SoftwarePiPBridge
+    ) {
+        if let bridge, bridge !== excludingSystem,
+           bridge.isActiveOrStarting {
+            DiaryStore.shared.add(
+                "回到播放界面：收起旧页应用内小窗")
+            bridge.stop()
+        }
+        if let softwareBridge,
+           softwareBridge !== excludingSoftware,
+           softwareBridge.isActiveOrStarting {
+            DiaryStore.shared.add(
+                "回到播放界面：收起旧页应用内小窗（软件内核）")
+            softwareBridge.stop()
+        }
+    }
+
+    /// 离场启动小窗失败兜底：启动在途时页面已走，
+    /// 失败不会有 didStop——3 秒后仍未成窗就暂停释
+    /// 放，防无界面引擎在应用内继续出声
+    private func watchAdoptedStart(
+        engine: PlaybackEngine?, software: Bool, elapsed: Int = 0
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            [weak self, weak engine] in
+            guard let self, let engine else { return }
+            // 换直连/重建待启动最长 6 秒：在途未定局时
+            // 每 3 秒复查、最多约 12 秒，定局未成窗才收
+            let starting = software
+                ? (self.softwareEngine === engine
+                    && self.softwareBridge?.isActiveOrStarting == true
+                    && self.softwareBridge?.isActive != true)
+                : (self.engine === engine
+                    && self.bridge?.isActiveOrStarting == true
+                    && self.bridge?.isActive != true)
+            if starting, elapsed + 3 < 12 {
+                self.watchAdoptedStart(
+                    engine: engine, software: software,
+                    elapsed: elapsed + 3)
+                return
+            }
+            if software {
+                guard self.softwareEngine === engine,
+                      let bridge = self.softwareBridge,
+                      !bridge.isActiveOrStarting else { return }
+                DiaryStore.shared.add(
+                    "应用内小窗启动未成窗，暂停释放托管（软件内核）")
+                bridge.autoStartEnabled = false
+                engine.pause()
+                bridge.runDeferredTeardown()
+                self.softwareEngine = nil
+                self.softwareBridge = nil
+            } else {
+                guard self.engine === engine,
+                      let bridge = self.bridge,
+                      !bridge.isActiveOrStarting else { return }
+                DiaryStore.shared.add(
+                    "应用内小窗启动未成窗，暂停释放托管")
+                bridge.autoStartEnabled = false
+                engine.pause()
+                self.engine = nil
+                self.bridge = nil
+            }
+        }
+    }
 
     func adopt(_ engine: PlaybackEngine, bridge: PiPBridge) {
         handoverWatch?.cancel()
         self.engine = engine
+        self.bridge = bridge
+        watchAdoptedStart(engine: engine, software: false)
         bridge.onStopped = { [weak self, weak engine, weak bridge] in
             // 点窗回 App（2.3.0，症状 2）：restore 代理已
             // 记下标记——用户要点回 App 里继续看，不静默
@@ -435,7 +529,9 @@ final class PlaybackKeepAlive {
                 return
             }
             engine?.pause()
+            bridge?.autoStartEnabled = false
             self?.engine = nil
+            self?.bridge = nil
         }
     }
 
@@ -447,6 +543,7 @@ final class PlaybackKeepAlive {
         handoverWatch?.cancel()
         softwareEngine = engine
         softwareBridge = bridge
+        watchAdoptedStart(engine: engine, software: true)
         bridge.onStopped = { [weak self, weak engine, weak bridge] in
             // 点窗回 App（2.3.0，症状 2）：与系统桥同口
             // 径——保持播放意图交前台接管，延迟拆除随看
@@ -463,6 +560,7 @@ final class PlaybackKeepAlive {
                 return
             }
             engine?.pause()
+            bridge?.autoStartEnabled = false
             bridge?.runDeferredTeardown()
             self?.softwareEngine = nil
             self?.softwareBridge = nil
@@ -501,7 +599,9 @@ final class PlaybackKeepAlive {
                     self.softwareEngine = nil
                     self.softwareBridge = nil
                 } else {
+                    self.bridge?.autoStartEnabled = false
                     self.engine = nil
+                    self.bridge = nil
                 }
                 return
             }
@@ -637,7 +737,7 @@ struct PlayerLayerView: UIViewRepresentable {
     static func dismantleUIView(
         _ view: PlayerContainerView, coordinator: ()
     ) {
-        let pipActive = view.pipBridge?.isActive == true
+        let pipActive = view.pipBridge?.isActiveOrStarting == true
         view.pipBridge?.teardown()
         if !pipActive {
             view.playerLayer.player = nil
@@ -1499,16 +1599,60 @@ struct PlayerPage: View {
             // failNow 据此拦页面已退出后的后台落页
             engine.notePlayerPageEntered()
             isOnScreen = true
+            // 回到播放界面小窗即刻消失（应用内小窗规
+            // 则）：本页小窗（离场时启动、浮在其他界
+            // 面）与旧页托管小窗一并收起，续播回本页
+            if pipBridge.isActiveOrStarting {
+                DiaryStore.shared.add(
+                    "回到播放界面：收起应用内小窗，页内续播")
+                pipBridge.stop()
+            }
+            if softwarePipBridge.isActiveOrStarting {
+                DiaryStore.shared.add(
+                    "回到播放界面：收起应用内小窗，页内续播（软件内核）")
+                softwarePipBridge.stop()
+            }
+            PlaybackKeepAlive.shared
+                .stopAdoptedPiPForPlayerReturn(
+                    excludingSystem: pipBridge,
+                    excludingSoftware: softwarePipBridge
+                )
             start()
+            resumeCheckIfNeeded(source: "回播放界面收窗续播")
+            scheduleDeferredResumeCheck()
         }
         .onDisappear {
             isOnScreen = false
+            // 应用内小窗（用户规则）：播放中离开播放
+            // 界面（退详情/切页签等，仍在应用内）手动
+            // 启动小窗浮在其他界面继续播，引擎交托管；
+            // 回播放界面 onAppear 即刻收窗续播。推荐流
+            // 本身不建桥、不自动弹（93 规则不变）；暂
+            // 停/未就绪/自动小窗关时不启动，走原关停
+            let wantsInAppPiP = settings.autoPictureInPicture
+                && !engine.isPaused && engine.phase == .ready
+                && !pipBridge.isActiveOrStarting
+                && !softwarePipBridge.isActiveOrStarting
+            if wantsInAppPiP {
+                DiaryStore.shared.add(
+                    "离开播放界面：启动应用内小窗继续播")
+                if engine.activeKernel == .software {
+                    softwarePipBridge.start(manual: false)
+                } else if pipBridge.isPossible {
+                    pipBridge.start(manual: false)
+                } else if engine.pipPreparationWorthwhile {
+                    pipBridge.startWithAssetPreparation()
+                } else {
+                    pipBridge.start(manual: false)
+                }
+            }
             // 离开播放界面关自动小窗（小窗规则）：小窗
-            // 已在播时不关（托管续播，关标志无意义且
-            // 可能干扰恢复）；未在播时两个桥自动标志
-            // 与引擎静默换直连一并关，退回推荐流/详情
-            // 后回桌面不弹小窗
-            if !pipBridge.isActive, !softwarePipBridge.isActive {
+            // 已在播/启动中时不关（托管续播，关标志无
+            // 意义且可能干扰恢复）；未在播时两个桥自
+            // 动标志与引擎静默换直连一并关，退回推荐
+            // 流/详情后回桌面不弹小窗
+            if !pipBridge.isActiveOrStarting,
+               !softwarePipBridge.isActiveOrStarting {
                 pipBridge.autoStartEnabled = false
                 softwarePipBridge.autoStartEnabled = false
                 engine.pipAutoEnabled = false
@@ -1519,7 +1663,8 @@ struct PlayerPage: View {
             // 灵动岛活动与锁屏正在播放随页收尾（修复
             // 轮 29）；小窗托管续播时不收——岛要陪后台
             // 播放存续，页面退出不等于播放结束
-            if !pipBridge.isActive, !softwarePipBridge.isActive {
+            if !pipBridge.isActiveOrStarting,
+               !softwarePipBridge.isActiveOrStarting {
                 activityManager.end()
             }
             engine.onSoftwarePiPActivity = nil
@@ -1531,10 +1676,10 @@ struct PlayerPage: View {
             // 管路径下引擎不关停，影子也必须放——待命
             // 打开不许跟着托管续命白占解码器
             engine.releaseEpisodeShadow(reason: "退出播放页")
-            if pipBridge.isActive {
+            if pipBridge.isActiveOrStarting {
                 PlaybackKeepAlive.shared.adopt(engine, bridge: pipBridge)
             }
-            if softwarePipBridge.isActive {
+            if softwarePipBridge.isActiveOrStarting {
                 PlaybackKeepAlive.shared.adoptSoftware(
                     engine, bridge: softwarePipBridge
                 )
@@ -1542,7 +1687,8 @@ struct PlayerPage: View {
             // 非小窗路径显式关停引擎（修复轮 15，返回
             // 闪退候选 3）：停播、卸条目、失效观察者、
             // 关停资源代理，不再靠销毁顺序兜底
-            if !pipBridge.isActive, !softwarePipBridge.isActive {
+            if !pipBridge.isActiveOrStarting,
+               !softwarePipBridge.isActiveOrStarting {
                 engine.shutdown()
             }
         }

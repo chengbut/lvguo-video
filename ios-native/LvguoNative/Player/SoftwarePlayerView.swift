@@ -799,6 +799,13 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         controller?.isPictureInPictureActive ?? false
     }
 
+    /// 小窗已在播或启动在途（应用内小窗）：离场启动
+    /// 时 isActive 未翻真，托管/拆除守门一并算进行中
+    var isActiveOrStarting: Bool {
+        isActive || pendingStart || startRequestInFlight
+            || sceneDeferredStartManual != nil
+    }
+
     func start() { start(manual: true) }
 
     /// 启动小窗：先核对小窗源；图层没变（控制器还是
@@ -2714,7 +2721,7 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             // 小窗桥的 deferredTeardownHandler 回调
             // teardownNow；页面还在时小窗不会 active 到
             // 这里（恢复 UI 走 delegate completionHandler）
-            if pipBridge?.isActive == true {
+            if pipBridge?.isActiveOrStarting == true {
                 DiaryStore.shared.add(
                     "软件内核小窗进行中退出播放页，内核拆除延迟到小窗关闭"
                 )

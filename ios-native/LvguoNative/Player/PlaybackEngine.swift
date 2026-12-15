@@ -8187,28 +8187,32 @@ final class PlaybackEngine: ObservableObject {
 
     // MARK: 截图
 
-    /// 保存当前帧到应用文件（对齐 Flutter 截图：成功回路径，失败抛错）
-    func captureScreenshot() async throws -> String {
+    /// 当前帧图（推荐流切条末帧交接用）：双内核统一
+    /// 出口，取不到回 nil 不抛错
+    func currentFrameImage() async -> UIImage? {
         if activeKernel == .software {
-            // 软件内核：取内核的当前帧接口（FFmpeg 解码帧）
-            guard let image = await softwareControl?.kernelSnapshot() else {
-                throw NSError(domain: "LvguoPlayback", code: -3,
-                              userInfo: [NSLocalizedDescriptionKey: "当前没有在播的画面"])
-            }
-            return try Self.saveScreenshotPNG(UIImage(cgImage: image))
+            guard let image = await softwareControl?.kernelSnapshot()
+            else { return nil }
+            return UIImage(cgImage: image)
         }
-        guard let item = player.currentItem else {
-            throw NSError(domain: "LvguoPlayback", code: -3,
-                          userInfo: [NSLocalizedDescriptionKey: "当前没有在播的画面"])
-        }
+        guard let item = player.currentItem else { return nil }
         let generator = AVAssetImageGenerator(asset: item.asset)
         generator.appliesPreferredTrackTransform = true
         generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
         generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
-        let result = try await generator.image(
+        guard let result = try? await generator.image(
             at: CMTime(seconds: currentTime, preferredTimescale: 600)
-        )
-        return try Self.saveScreenshotPNG(UIImage(cgImage: result.image))
+        ) else { return nil }
+        return UIImage(cgImage: result.image)
+    }
+
+    /// 保存当前帧到应用文件（对齐 Flutter 截图：成功回路径，失败抛错）
+    func captureScreenshot() async throws -> String {
+        guard let image = await currentFrameImage() else {
+            throw NSError(domain: "LvguoPlayback", code: -3,
+                          userInfo: [NSLocalizedDescriptionKey: "当前没有在播的画面"])
+        }
+        return try Self.saveScreenshotPNG(image)
     }
 
     private static func saveScreenshotPNG(_ image: UIImage) throws -> String {

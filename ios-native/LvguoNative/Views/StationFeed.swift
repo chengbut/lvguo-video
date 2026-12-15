@@ -718,6 +718,26 @@ final class FeedResolveCache {
 /// 阶段 + 首页导航挂起），条目只观察这一个开关
 final class FeedPlaybackGate: ObservableObject {
     @Published var suspended = false
+    /// 切条末帧交接（用户定：首页切视频不许黑屏/
+    /// 封面）：滑走条把末帧存这里，新条首帧上屏前
+    /// 盖这张图、首帧到即撤——画面连续不断。只在
+    /// 新条自身首帧前短暂顶替（盖图等待有 4 秒兜
+    /// 底撤除），不长期冻在旧条画面
+    @Published var handoffImage: UIImage?
+    var handoffSourceId = ""
+    var handoffAt = Date.distantPast
+    func storeHandoff(_ image: UIImage, sourceId: String) {
+        handoffImage = image
+        handoffSourceId = sourceId
+        handoffAt = Date()
+    }
+    /// 可用的交接帧：不是本条自己的、且新鲜（15 秒内）
+    func handoff(for itemId: String) -> UIImage? {
+        guard let handoffImage, handoffSourceId != itemId,
+              Date().timeIntervalSince(handoffAt) < 15
+        else { return nil }
+        return handoffImage
+    }
     // 切条末帧交接（修复轮 36）已于 2.2.15 停用
     // （线 B 取舍）：交接帧在推荐流内只服务跨剧切
     // 换——新条在自身首帧前全屏盖着上一部剧的末
@@ -2147,16 +2167,40 @@ private struct FeedCellView: View {
             // 出画前盖图在场时打底层同图不重复渲染：
             // 两层同为本条封面整屏图，旧版同时挂两份
             // CoverImageView 全屏解码绘制，纯浪费
-            if !item.coverURL.isEmpty, !isLandscapeContent,
-               !started || coverLifted {
-                CoverImageView(
-                    url: URL(string: item.coverURL), maxPixelSize: 720
-                )
-                // 封面按条目尺寸钉死（修复轮 20）：不再用
-                // maxWidth/.infinity 吃协商尺寸
-                .frame(width: cellSize.width, height: cellSize.height)
-                .clipped()
-                .coverBlur(source: provider.manifest.id, explore: true)
+            if !started || coverLifted {
+                if let handoff = gate.handoff(for: item.id),
+                   !coverLifted {
+                    // 上一条末帧打底：新条未起播前画面
+                    // 连续，不闪黑不闪封面
+                    Image(uiImage: handoff)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: cellSize.width,
+                               height: cellSize.height)
+                        .clipped()
+                } else if !item.coverURL.isEmpty,
+                          !isLandscapeContent {
+                    CoverImageView(
+                        url: URL(string: item.coverURL),
+                        maxPixelSize: 720
+                    )
+                    // 封面按条目尺寸钉死（修复轮 20）：不再用
+                    // maxWidth/.infinity 吃协商尺寸
+                    .frame(width: cellSize.width,
+                           height: cellSize.height)
+                    .clipped()
+                    .coverBlur(source: provider.manifest.id,
+                               explore: true)
+                } else if !started {
+                    // 无封面也绝不纯黑：深色渐变打底
+                    LinearGradient(
+                        colors: [Color(white: 0.16),
+                                 Color(white: 0.05)],
+                        startPoint: .top, endPoint: .bottom
+                    )
+                    .frame(width: cellSize.width,
+                           height: cellSize.height)
+                }
             }
             // 横屏上下留白直接留黑（2026-12-09），不渲染填充
             // 播放面：与全屏页同一套表面视图（系统内核
@@ -2206,8 +2250,25 @@ private struct FeedCellView: View {
             // 面（2.2.15 起不再用上一条末帧交接，理由
             // 见打底层注释）
             if started, !coverLifted {
-                if isLandscapeContent {
-                    Color.black.allowsHitTesting(false)
+                if let handoff = gate.handoff(for: item.id) {
+                    // 上一条末帧盖到本条首帧上屏为止
+                    Image(uiImage: handoff)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: cellSize.width,
+                               height: cellSize.height)
+                        .clipped()
+                        .allowsHitTesting(false)
+                } else if isLandscapeContent {
+                    // 横屏无交接帧：渐变打底不纯黑
+                    LinearGradient(
+                        colors: [Color(white: 0.16),
+                                 Color(white: 0.05)],
+                        startPoint: .top, endPoint: .bottom
+                    )
+                    .frame(width: cellSize.width,
+                           height: cellSize.height)
+                    .allowsHitTesting(false)
                 } else if !item.coverURL.isEmpty {
                     CoverImageView(
                         url: URL(string: item.coverURL),
@@ -2329,9 +2390,23 @@ private struct FeedCellView: View {
                 box.activationGeneration += 1
                 activating = false
                 resolving = false
-                // 末帧交接（修复轮 36）已于 2.2.15 停用
-                //（线 B）：滑走不再采末帧存闸门，新条
-                // 冷激活期只显示自己的封面
+                // 末帧交接（用户定：切视频不许黑屏/
+                // 封面）：滑走当刻采末帧存闸门，新条
+                // 首帧前盖它、首帧到即撤。采帧异步，
+                // 暂停不影响已解码帧的取出
+                if started, coverLifted {
+                    let captureEngine = engine
+                    let captureGate = gate
+                    let captureId = item.id
+                    Task {
+                        if let image = await captureEngine
+                            .currentFrameImage() {
+                            captureGate.storeHandoff(
+                                image, sourceId: captureId
+                            )
+                        }
+                    }
+                }
                 engine.pause()
                 // 旧条资源释放（修复轮 37）：pause 即停
                 // 软件内核解码推进 / 系统内核的继续取
@@ -2494,6 +2569,14 @@ private struct FeedCellView: View {
     /// 武装点，coverLifted 仍为假、守门都放行）
     private func armFirstFrameWait() {
         guard started, !coverLifted else { return }
+        // 首帧证据已在手（影子/滑回）：同步撤盖，
+        // 不进轮询、不闪一帧盖图
+        if firstFrameEvidence() {
+            coverLifted = true
+            coverShownAt = nil
+            if isActive { onCoverLifted() }
+            return
+        }
         coverWaitGeneration += 1
         let generation = coverWaitGeneration
         if coverShownAt == nil { coverShownAt = Date() }
@@ -2510,10 +2593,15 @@ private struct FeedCellView: View {
                     )
                     continue
                 }
+                // 前 1 秒 50 毫秒一拍（首帧多在此窗
+                // 到达，撤盖延迟压到一帧量级），之后
+                // 150 毫秒省电
+                let tick: TimeInterval = waited < 1.0
+                    ? 0.05 : 0.15
                 try? await Task.sleep(
-                    nanoseconds: 150_000_000
+                    nanoseconds: UInt64(tick * 1_000_000_000)
                 )
-                waited += 0.15
+                waited += tick
                 if waited >= 4.0 { break }
             }
             guard generation == coverWaitGeneration,
@@ -2642,6 +2730,15 @@ private struct FeedCellView: View {
                     engine.softwareControl?.kernelSetMuted(false)
                 }
                 let indexBeforeSync = session?.index
+                // 影子首帧已冻结在表面：盖图当刻撤除，
+                // 不等轮询——滑到即画面，零封面零黑屏
+                if takingOverShadow, shadowWasReady,
+                   !coverLifted {
+                    coverLifted = true
+                    coverWaitGeneration += 1
+                    coverShownAt = nil
+                    onCoverLifted()
+                }
                 box.syncFromHistory()
                 // 盖图未撤时补上首帧等待（修复轮 37）：
                 // 预热装载 / 挂起恢复走的都是这条续放
@@ -2694,9 +2791,13 @@ private struct FeedCellView: View {
         failed = false
         resolving = true
         // 盖图按本次装载重新武装（修复轮 37）：从这
-        // 一刻起计盖图耗时，等首帧证据撤除
-        coverLifted = false
-        coverShownAt = Date()
+        // 一刻起计盖图耗时，等首帧证据撤除。表面上
+        // 已有帧（滑回/重试）时不重新盖——盖回去就
+        // 是闪封面
+        if !firstFrameEvidence() {
+            coverLifted = false
+            coverShownAt = Date()
+        }
         armFirstFrameWait()
         defer {
             if generation == box.activationGeneration {
