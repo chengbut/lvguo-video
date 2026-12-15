@@ -1573,10 +1573,12 @@ fun MineScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    AccountCapsule("同步历史", dark = false) {
-                        onSyncHistory(currentModule)
-                    }
+                    // 328 只有红果/抖音等账号源显示登录+同步，
+                    // 其他源隐藏。
                     if (currentModule.hasLogin) {
+                        AccountCapsule("同步历史", dark = false) {
+                            onSyncHistory(currentModule)
+                        }
                         Spacer(Modifier.width(8.dp))
                         AccountCapsule(
                             if (currentModule.accountLoggedIn) {
@@ -2786,11 +2788,14 @@ fun ResourcesScreen(
                                     },
                                 )
                             }
-                            // 320 所有源都加同步历史
-                            ModuleCapsuleButton(
-                                text = "同步历史",
-                                onClick = { onSyncHistory(m) },
-                            )
+                            // 328 只有账号源（红果/抖音）显示
+                            // 同步历史+登录，其他源隐藏。
+                            if (m.hasLogin) {
+                                ModuleCapsuleButton(
+                                    text = "同步历史",
+                                    onClick = { onSyncHistory(m) },
+                                )
+                            }
                             if (m.hasLogin) {
                                 ModuleCapsuleButton(
                                     text = if (m.accountLoggedIn) {

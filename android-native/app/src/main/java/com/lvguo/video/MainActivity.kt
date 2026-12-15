@@ -1519,7 +1519,9 @@ fun LvguoApp(
                             onDelete = { appState.deleteHistory(it) },
                             onClearAll = { appState.clearHistory() },
                             onSyncHistory = appState.modules
-                                .firstOrNull { it.isCurrent }?.let { m ->
+                                .firstOrNull {
+                                    it.isCurrent && it.hasLogin
+                                }?.let { m ->
                                     { appState.syncHistory(m) }
                                 },
                             currentSourceId = appState.modules
