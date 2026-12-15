@@ -53,8 +53,8 @@ struct LvguoNativeApp: App {
         _moduleStore = StateObject(wrappedValue: modules)
         let history = HistoryStore(dataDirectory: dataDirectory)
         // 播放上报（与安卓 scheduleHistoryPush 同口
-        // 径）：进度回写后 5 秒防抖，把该源本机历史
-        // 全量回推模块；无历史能力/未登录静默不推，
+        // 径）：进度回写后 5 秒防抖，把刚记录的
+        // 一条回推模块；无历史能力/未登录静默不推，
         // 不打扰播放
         history.onRecord = { [weak modules, weak history] source in
             guard let modules, let history,
@@ -69,8 +69,13 @@ struct LvguoNativeApp: App {
                    !profile.loggedIn {
                     return
                 }
+                // 只推刚记录的最新一条（日记 294：播放
+                // 上报全量回推 300 条，模块限速写回超
+                // 60 秒超时报废实例）；全量增量同步走
+                // 同步按钮的 HistorySyncRunner
                 let items = history.entries
                     .filter { $0.source == source }
+                    .prefix(1)
                     .map { $0.toSyncJSON() }
                 guard !items.isEmpty else { return }
                 _ = await provider.pushHistory(items: items)

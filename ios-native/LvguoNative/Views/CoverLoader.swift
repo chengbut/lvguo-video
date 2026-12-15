@@ -10,6 +10,12 @@ enum CoverURL {
         var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return nil }
         if value.hasPrefix("//") { value = "https:" + value }
+        // http 封面会被 ATS 直接拦下整片灰格；图床
+        // 普遍支持 https，统一升级（模块偶尔回 http
+        // 地址，catalog/search 已转、account 路径未转）
+        if value.hasPrefix("http://") {
+            value = "https://" + value.dropFirst("http://".count)
+        }
         if let url = URL(string: value), url.host != nil { return url }
         let allowed = CharacterSet.urlFragmentAllowed
             .union(.urlQueryAllowed)
@@ -33,6 +39,52 @@ enum CoverURL {
 /// 全量重下，2.0.9 真机历史页整页灰格）；同一 URL 的
 /// 并发请求合并成一次。「清理缓存」连本层一并清。
 /// 占位与 coverBlur 修饰行为由调用点保持。
+/// 封面下载并发闸门：上限内直通，超限排队，
+/// 可见加载（高优先）排在预取（低优先）前面
+final class CoverDownloadGate {
+    private let limit: Int
+    private let lock = NSLock()
+    private var active = 0
+    private var highWaiters: [CheckedContinuation<Void, Never>] = []
+    private var lowWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(limit: Int) { self.limit = limit }
+
+    func acquire(highPriority: Bool) async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if active < limit, highWaiters.isEmpty, lowWaiters.isEmpty {
+                active += 1
+                lock.unlock()
+                continuation.resume()
+            } else if highPriority {
+                highWaiters.append(continuation)
+                lock.unlock()
+            } else {
+                lowWaiters.append(continuation)
+                lock.unlock()
+            }
+        }
+    }
+
+    func release() {
+        lock.lock()
+        // 有等待者时名额直接转交，active 不变
+        if !highWaiters.isEmpty {
+            let next = highWaiters.removeFirst()
+            lock.unlock()
+            next.resume()
+        } else if !lowWaiters.isEmpty {
+            let next = lowWaiters.removeFirst()
+            lock.unlock()
+            next.resume()
+        } else {
+            active = max(0, active - 1)
+            lock.unlock()
+        }
+    }
+}
+
 final class CoverImageCache {
     static let shared = CoverImageCache()
 
@@ -119,13 +171,21 @@ final class CoverImageCache {
                     Self.removeDiskData(for: url)
                 }
             }
-            if image == nil, let data = await Self.downloadCapped(url) {
-                image = Self.downsampledImage(
-                    data: data, maxPixelSize: maxPixelSize
+            if image == nil {
+                // 下载+解码一体判定：拿到数据却解不出
+                // （AVIF/错误页）也算失败，换请求头变体
+                // 重试，而不是拿着坏数据直接灰格
+                await Self.downloadGate.acquire(
+                    highPriority: priority != .background
                 )
-                // 只落盘能解出图的数据，错误页不进缓存
-                if image != nil {
-                    Self.storeDiskData(data, for: url)
+                let downloaded = await Self.downloadDecoded(
+                    url, maxPixelSize: maxPixelSize
+                )
+                Self.downloadGate.release()
+                if let downloaded {
+                    image = downloaded.image
+                    // 只落盘能解出图的数据，错误页不进缓存
+                    Self.storeDiskData(downloaded.data, for: url)
                 }
             }
             // 回填内存缓存在任务内完成：等待者醒来前
@@ -147,62 +207,116 @@ final class CoverImageCache {
         return loaded
     }
 
-    /// 单图字节封顶（夜班精简，内存）：旧版
-    /// URLSession.data 整份入内存无上限，图床回一
-    /// 张几十 MB 原图就整份囤住再降采样。流式累计
-    /// 超 12MB 立即放弃（封面正常远小于此），返回
-    /// nil 走占位，不占内存也不落盘
-    private static func downloadCapped(_ url: URL) async -> Data? {
-        // 带浏览器 UA + Referer：抖音等图床防盗链，
-        // 裸 URLSession 请求被 403，封面整片消失；
-        // 带 Referer 仍被拒时再裸请求重试一次
-        if let data = await downloadOnce(url, withReferer: true) {
-            return data
+    /// 下载并发闸门（对齐安卓 DOWNLOAD_CONCURRENCY=8）：
+    /// 可见格子+预取共用，可见优先于预取排队——旧版
+    /// 无封顶，整页格子+42 条预取同时打图床互相抢
+    /// 带宽，首屏封面反而最慢
+    private static let downloadGate = CoverDownloadGate(limit: 8)
+
+    private struct CoverRequestVariant {
+        var referer: String?
+        var userAgent: String
+    }
+
+    /// 字节系图床域名：封面 host 多为 douyinpic/
+    /// byteimg/bdxiguaimg 等，不含 "douyin" 字样的
+    /// 旧版 Referer 给成图床自身域名，防盗链直接
+    /// 403、裸请求重试同样被拒，抖音网格整片灰格
+    private static func isByteDanceImageHost(_ host: String) -> Bool {
+        let suffixes = [
+            "douyinpic.com", "byteimg.com", "bdxiguaimg.com",
+            "bytecdn.cn", "pstatp.com", "snssdk.com",
+            "douyinstatic.com", "ixigua.com", "toutiaocdn.com",
+        ]
+        return suffixes.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+
+    /// 请求头变体链：主变体（正确 Referer+Safari UA）
+    /// → 无 Referer+Chrome UA（对齐安卓封面口径，
+    /// 安卓无 Referer 可正常出图）→ 图床自身 Referer。
+    /// 任一变体拿到能解码的图即停，正常只发一次请求
+    private static func requestVariants(
+        for url: URL
+    ) -> [CoverRequestVariant] {
+        let host = url.host ?? ""
+        let primary = isByteDanceImageHost(host)
+            || host.contains("douyin")
+            ? "https://www.douyin.com/"
+            : "https://\(host)/"
+        let chromeUA = "Mozilla/5.0 (Linux; Android) "
+            + "AppleWebKit/537.36 (KHTML, like Gecko) "
+            + "Chrome/120.0 Mobile Safari/537.36"
+        var variants = [
+            CoverRequestVariant(
+                referer: primary,
+                userAgent: ModuleHostBridge.defaultUserAgent
+            ),
+            CoverRequestVariant(referer: nil, userAgent: chromeUA),
+        ]
+        let hostReferer = "https://\(host)/"
+        if hostReferer != primary {
+            variants.append(CoverRequestVariant(
+                referer: hostReferer,
+                userAgent: ModuleHostBridge.defaultUserAgent
+            ))
         }
-        return await downloadOnce(url, withReferer: false)
+        return variants
+    }
+
+    /// 下载并解码判定一体：HTTP 成功但解不出图
+    /// （AVIF/错误页/截断）也换变体重试。单图
+    /// 12MB 封顶（封面正常远小于此），超限放弃
+    private static func downloadDecoded(
+        _ url: URL, maxPixelSize: CGFloat
+    ) async -> (data: Data, image: UIImage)? {
+        for variant in requestVariants(for: url) {
+            guard let data = await downloadOnce(url, variant: variant),
+                  let image = downsampledImage(
+                      data: data, maxPixelSize: maxPixelSize
+                  ) else {
+                continue
+            }
+            return (data, image)
+        }
+        return nil
     }
 
     private static func downloadOnce(
-        _ url: URL, withReferer: Bool
+        _ url: URL, variant: CoverRequestVariant
     ) async -> Data? {
         let limit = 12 << 20
         var request = URLRequest(url: url)
+        // 8 秒超时对齐安卓：旧版无超时，死连接格子
+        // 长时间灰着还占在途表；忽略本地 HTTP 缓存，
+        // 防签名过期/错误响应被 URLCache 毒化复用
+        request.timeoutInterval = 8
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue(
-            ModuleHostBridge.defaultUserAgent,
-            forHTTPHeaderField: "User-Agent"
+            variant.userAgent, forHTTPHeaderField: "User-Agent"
         )
+        // 不声明 AVIF：抖音图床按 Accept 回 AVIF 时
+        // ImageIO 缩略图解码失败、整片灰格（安卓
+        // BitmapFactory 同样不吃 AVIF 且不声明）
         request.setValue(
-            "image/avif,image/webp,image/*,*/*;q=0.8",
+            "image/jpeg,image/png,image/webp,image/*,*/*;q=0.8",
             forHTTPHeaderField: "Accept"
         )
-        if withReferer, let host = url.host {
-            let referer = host.contains("douyin")
-                ? "https://www.douyin.com/"
-                : "https://\(host)/"
+        if let referer = variant.referer {
             request.setValue(referer, forHTTPHeaderField: "Referer")
         }
-        guard let (bytes, response) = try? await URLSession.shared
-            .bytes(for: request) else {
+        // 缓冲整读：旧版 AsyncBytes 逐字节 append，
+        // 一张几百 KB 封面几十万次迭代，整页并发时
+        // CPU 全耗在拼字节上、封面迟迟不上屏
+        guard let (data, response) = try? await URLSession.shared
+            .data(for: request) else {
             return nil
         }
         if let http = response as? HTTPURLResponse,
            !(200..<300).contains(http.statusCode) {
             return nil
         }
-        if response.expectedContentLength > Int64(limit) {
-            return nil
-        }
-        var data = Data()
-        data.reserveCapacity(256 << 10)
-        do {
-            for try await byte in bytes {
-                data.append(byte)
-                if data.count > limit { return nil }
-            }
-        } catch {
-            return nil
-        }
-        return data.isEmpty ? nil : data
+        guard !data.isEmpty, data.count <= limit else { return nil }
+        return data
     }
 
     /// 预取（修复轮 15，F4）：可见区外的封面先入缓存，
@@ -223,7 +337,7 @@ final class CoverImageCache {
             var index = 0
             while index < pending.count {
                 let batch = Array(
-                    pending[index..<min(index + 6, pending.count)]
+                    pending[index..<min(index + 4, pending.count)]
                 )
                 await withTaskGroup(of: Void.self) { group in
                     for url in batch {

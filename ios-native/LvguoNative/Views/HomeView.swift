@@ -53,6 +53,35 @@ struct HomeView: View {
     /// 首条起播；撤盖回调置位后放行。切源重置
     @State private var feedFirstFrameLifted = false
 
+    /// 冷启动种子（推荐流首开不转圈）：init 同步读落
+    /// 盘缓存作首帧状态——旧版首帧 items 空、loading
+    /// 假，先闪空态/网格骨架，等 .task 跑起来才恢复
+    /// 缓存进推荐流。种子命中首帧即推荐流封面秒显，
+    /// 后台刷新照常；未命中 loading 初始为真，首帧
+    /// 直接全屏骨架（见 body），不闪空态
+    @MainActor
+    init(seedModuleId: String = "", seedMode: StationViewMode = .feed) {
+        _stationMode = State(initialValue: seedMode)
+        if !seedModuleId.isEmpty,
+           let cached = HomeCatalogCache.load(moduleId: seedModuleId) {
+            let cats = cached.categories.filter {
+                $0.id != Self.legacyMixedCategoryId
+            }
+            _categories = State(initialValue: cats)
+            _selectedCategory = State(
+                initialValue: cats.contains {
+                    $0.id == cached.selectedCategory
+                } ? cached.selectedCategory : (cats.first?.id ?? "")
+            )
+            _items = State(initialValue: Self.deduped(cached.items))
+            _itemsModuleId = State(initialValue: seedModuleId)
+            _hasMore = State(initialValue: cached.hasMore)
+            _loading = State(initialValue: false)
+        } else {
+            _loading = State(initialValue: true)
+        }
+    }
+
     /// 首页冷启动路径的模块调用超时（修复轮 17）：20 秒。
     /// 全局 60 秒守门（ModuleRuntimePool）不动，只缩
     /// 首页的 categories + 第一页 catalogPage 两路——
@@ -91,6 +120,16 @@ struct HomeView: View {
                             }
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        floatingHeader(provider: provider)
+                    }
+                } else if stationMode == .feed,
+                          store.currentModule != nil,
+                          items.isEmpty, loading, errorText == nil {
+                    // 无缓存冷启动：推荐流全屏骨架（深色
+                    // 渐变 + 底部信息胶囊占位），不转圈、
+                    // 不闪网格骨架/空态；条目到货即切流
+                    ZStack(alignment: .top) {
+                        FeedColdSkeleton()
                         floatingHeader(provider: provider)
                     }
                 } else {
@@ -433,6 +472,7 @@ struct HomeView: View {
     private func reloadFromModule() async {
         errorText = nil
         guard let provider = store.currentProvider() else {
+            loading = false
             categories = []
             items = []
             selectedCategory = ""
@@ -837,6 +877,44 @@ struct HomeSkeletonGrid: View {
             }
         }
         .opacity(pulsing ? 0.55 : 1)
+        .animation(
+            .easeInOut(duration: 0.9)
+                .repeatForever(autoreverses: true),
+            value: pulsing
+        )
+        .onAppear { pulsing = true }
+    }
+}
+
+/// 推荐流冷启动骨架：全屏深色渐变 + 底部信息胶囊
+/// 占位条，呼吸透明度；与真实流同布局，条目到货
+/// 切流不跳变。绝不纯黑、绝不转圈
+private struct FeedColdSkeleton: View {
+    @State private var pulsing = false
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            LinearGradient(
+                colors: [Color(white: 0.16), Color(white: 0.05)],
+                startPoint: .top, endPoint: .bottom
+            )
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(.white.opacity(0.35))
+                    .frame(width: 140, height: 14)
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(.white.opacity(0.25))
+                    .frame(width: 44, height: 12)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(.white.opacity(0.18), in: Capsule())
+            .padding(.horizontal, 16)
+            .padding(.bottom, 96)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
+        .opacity(pulsing ? 0.7 : 1)
         .animation(
             .easeInOut(duration: 0.9)
                 .repeatForever(autoreverses: true),

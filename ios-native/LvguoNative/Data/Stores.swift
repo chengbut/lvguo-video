@@ -413,6 +413,10 @@ struct StationHistoryEntry: Identifiable {
     /// 瞬态标记，不进 toJSON/fromJSON、不落盘——合
     /// 并时模块给了才以模块为准，没给保留本机旧标记
     var favoriteFromModule: Bool = false
+    /// 单集视频 id（抖音 awemeId）：模块历史条目带回、
+    /// 回推时原样带上，模块靠它写回云端（缺了全被
+    /// skipped，日记 294 抖音 pushed=0 skipped=300）
+    var videoId: String = ""
 
     var id: String { dramaId }
     var finished: Bool { duration > 1 && position >= duration - 1 }
@@ -435,6 +439,7 @@ struct StationHistoryEntry: Identifiable {
             "duration": duration,
             "updatedAt": AppData.isoString(updatedAt),
             "favorite": favorite,
+            "videoId": videoId,
         ]
     }
 
@@ -468,6 +473,8 @@ struct StationHistoryEntry: Identifiable {
             "durationSeconds": duration,
             "updatedAt": AppData.isoString(updatedAt),
             "favorite": favorite,
+            "awemeId": videoId,
+            "videoId": videoId,
         ]
     }
 
@@ -485,6 +492,7 @@ struct StationHistoryEntry: Identifiable {
         entry.position = (dict["position"] as? NSNumber)?.doubleValue ?? 0
         entry.duration = (dict["duration"] as? NSNumber)?.doubleValue ?? 0
         entry.favorite = JSON.dictBool(dict["favorite"])
+        entry.videoId = JSON.dictString(dict["videoId"])
         entry.updatedAt = AppData.parseISODate(dict["updatedAt"]) ?? Date(timeIntervalSince1970: 0)
         return entry
     }
@@ -636,6 +644,9 @@ enum ModuleHistorySync {
             // 模块没给时间不打同步时刻冒充最新：记
             // epoch 0，合并时保留本机旧时间、新条目
             // 排最后（与安卓同口径，防假时间赢过真进度）
+            entry.videoId = ["awemeId", "videoId", "itemId"]
+                .lazy.map { JSON.dictString(dict[$0]) }
+                .first { !$0.isEmpty } ?? ""
             entry.updatedAt = Self.syncedDate(item: dict)
                 ?? Date(timeIntervalSince1970: 0)
             result.append(entry)
@@ -703,7 +714,11 @@ final class HistoryStore: ObservableObject {
     @Published private(set) var entries: [StationHistoryEntry] = []
 
     private let file: URL
-    static let limit = 300
+    /// 全局上限 1000（日记 294：旧 300 全局上限下本地
+    /// 独有 294 条受保护，云端 489 条只挤进 6 条、截掉
+    /// 483 条；单源云端已近 500，多源共用 300 必丢。
+    /// 与同步解析封顶 1000 同口径）
+    static let limit = 1000
 
     init(dataDirectory: URL) {
         file = dataDirectory.appendingPathComponent("history.json")
@@ -728,9 +743,9 @@ final class HistoryStore: ObservableObject {
         var entry = entry
         // 收藏保留（修复轮 27）：进度回写整条替换时，
         // 收藏标记从旧条目继承，不许被新条目冲掉
-        if let old = entries.first(where: { $0.dramaId == entry.dramaId }),
-           old.favorite {
-            entry.favorite = true
+        if let old = entries.first(where: { $0.dramaId == entry.dramaId }) {
+            if old.favorite { entry.favorite = true }
+            if entry.videoId.isEmpty { entry.videoId = old.videoId }
         }
         var next = entries.filter { $0.dramaId != entry.dramaId }
         next.insert(entry, at: 0)
@@ -807,6 +822,9 @@ final class HistoryStore: ObservableObject {
                 if entry.coverURL.isEmpty {
                     entry.coverURL = old.coverURL
                 }
+                if entry.videoId.isEmpty {
+                    entry.videoId = old.videoId
+                }
                 if entry.totalEpisodes <= 0 {
                     entry.totalEpisodes = old.totalEpisodes
                 }
@@ -853,7 +871,7 @@ final class HistoryStore: ObservableObject {
         guard merged > 0 else { return (0, 0) }
         // 截断修复（2.2.22 A1）：本地独有条目（本次
         // 同步 payload 里没有的 dramaId）永不被截断；
-        // 300 上限只截同步进来的条目。截断发生时前后
+        // 上限只截同步进来的条目。截断发生时前后
         // 各落一行日记，让日记能验证保留/截掉数。
         let localOnlyCount = next.filter { !mergedIds.contains($0.dramaId) }.count
         let syncedCount = next.count - localOnlyCount
@@ -974,10 +992,23 @@ enum HistorySyncRunner {
             DiaryStore.shared.add(
                 "历史同步：模块 \(module.id) 返回 \(parsed.count) 条、并入 \(merged) 条（其中收藏 \(favorites) 条）"
             )
-            // 回推只推该源条目（旧版推全部源，串源）；
-            // 推失败只记日记+文案说明，不改拉取结果
+            // 回推只推增量（日记 294：全量 300 条回推，
+            // 模块限速写回必超 60 秒 accountEntry 超时
+            // 报废实例）：云端已有且不旧于本机的不推，
+            // 只推云端没有/本机更新的；云端返回 0 条时
+            // 全推本机该源。推失败只记日记+文案说明，
+            // 不改拉取结果
+            let cloudById = Dictionary(
+                parsed.map { ($0.dramaId, $0.updatedAt) },
+                uniquingKeysWith: { first, _ in first }
+            )
             let pushItems = historyStore.entries
                 .filter { $0.source == module.id }
+                .filter { entry in
+                    guard let cloudAt = cloudById[entry.dramaId]
+                    else { return true }
+                    return entry.updatedAt > cloudAt
+                }
                 .map { $0.toSyncJSON() }
             var pushed: Int? = nil
             var pushFailed = false

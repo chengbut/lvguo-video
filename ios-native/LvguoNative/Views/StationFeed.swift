@@ -17,7 +17,13 @@ enum StationViewMode {
 /// 转圈；无缓存时才走加载态。只存第一页——分页结果
 /// 不进缓存（冷启动看到的是最新第一页即可，后续页
 /// 由刷新与滚动重新拉取）
+@MainActor
 enum HomeCatalogCache {
+    /// 进程内备忘：冷启动种子在 HomeView init 同步读
+    /// 一次，之后 body 重算/刷新重读都命中备忘，不
+    /// 反复读盘解析 JSON 卡首帧
+    private static var memo: [String: Payload] = [:]
+
     struct Payload {
         var categories: [CatalogCategory]
         var selectedCategory: String
@@ -36,6 +42,7 @@ enum HomeCatalogCache {
     }
 
     static func load(moduleId: String) -> Payload? {
+        if let hit = memo[moduleId] { return hit }
         guard let dict = AppData.readJSONDictionary(fileURL(moduleId: moduleId)),
               let rawItems = dict["items"] as? [Any] else {
             return nil
@@ -62,15 +69,18 @@ enum HomeCatalogCache {
                 id: id, name: JSON.dictString(category["name"])
             )
         }
-        return Payload(
+        let payload = Payload(
             categories: categories,
             selectedCategory: JSON.dictString(dict["selectedCategory"]),
             items: items,
             hasMore: JSON.dictBool(dict["hasMore"])
         )
+        memo[moduleId] = payload
+        return payload
     }
 
     static func save(moduleId: String, payload: Payload) {
+        memo[moduleId] = payload
         // 落盘挪后台：旧版在主线程同步序列化 + 写文件
         // （含 .bak 拷贝），首页第一页到货当刻正赶上
         // 渲染新条目，同步写盘直接卡一帧
@@ -2316,9 +2326,12 @@ private struct FeedCellView: View {
                             .foregroundStyle(.white.opacity(0.9))
                     }
                     if resolving {
-                        ProgressView()
-                            .controlSize(.small)
-                            .tint(.white)
+                        // 首开/切条解析中不转圈（用户定）：
+                        // 封面/末帧已盖满屏，信息胶囊只留
+                        // 一颗呼吸点示意在加载，不抢画面
+                        Circle()
+                            .fill(.white.opacity(0.85))
+                            .frame(width: 6, height: 6)
                     } else if failed {
                         Text("打开失败，重试")
                             .font(.caption)

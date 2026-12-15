@@ -614,6 +614,32 @@ struct DramaDetailView: View {
         return found.values.sorted { $0.season < $1.season }
     }
 
+    /// seasons() 项的显式季号：扁平字段优先、drama
+    /// 内嵌兜底，认 number/season/seasonNumber/
+    /// season_number/seasonIndex（与章节季别名同口径）；
+    /// Bool 不是季号（NSNumber 会把 true 读成 1），
+    /// 非正数不认。都没有返回 nil 走标题解析
+    private static func explicitSeasonNumber(
+        _ item: [String: Any]
+    ) -> Int? {
+        let drama = item["drama"] as? [String: Any]
+        for key in ["number", "season", "seasonNumber",
+                    "season_number", "seasonIndex"] {
+            for source in [item, drama] {
+                guard let value = source?[key],
+                      !(value is Bool), !(value is NSNull)
+                else { continue }
+                if let text = value as? String,
+                   let number = SeriesSeason.seasonNumber(from: text) {
+                    return number
+                }
+                let number = JSON.dictInt(value)
+                if number >= 1 { return number }
+            }
+        }
+        return nil
+    }
+
     /// 单条 seasons() 结果 → 菜单项：季号/标签从 remark/
     /// title 解析（remark 只有标记本身时用 seasonNumber），
     /// 条目用扁平字段覆盖完整 drama；id 与 sourceId 都拿
@@ -625,7 +651,14 @@ struct DramaDetailView: View {
         let remark = JSON.dictString(item["remark"])
         let season: Int
         let label: String
-        if let parsed = SeriesSeason.parse(title) {
+        if let number = Self.explicitSeasonNumber(item) {
+            // 模块给的权威季号优先（红果 seasons() 每项
+            // 带 number=index+1，标题常是专辑名不带季
+            // 标记、remark 是集数）：旧版忽略 number 只
+            // 解析标题，10 项只认出无标记的第一季建 1 季
+            season = number
+            label = "第 \(number) 季"
+        } else if let parsed = SeriesSeason.parse(title) {
             season = parsed.season
             label = parsed.label
         } else if let number = SeriesSeason.seasonNumber(from: remark) {

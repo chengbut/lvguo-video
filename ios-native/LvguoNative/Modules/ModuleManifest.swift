@@ -78,7 +78,17 @@ struct ModuleManifest: Equatable {
         // 记未知能力日记
         "loginPage", "qualityCheck", "dailySync",
         "syncBidirectional", "officialQuality",
+        // 抖音声明、宿主已消费：cookieExport（登录
+        // cookie 全量导出）、sendCode（原生短信弹窗
+        // 发码）；旧版未登记，每次解析清单都记一条
+        // 未知能力日记刷屏
+        "cookieExport", "sendCode",
     ]
+    /// 未知能力日记去重：清单每次 reload/安装校验
+    /// 都重新解析，同一模块同一组未知能力每次启动
+    /// 只记一条，不刷屏（parse 可能并发，加锁）
+    private static let unknownLogLock = NSLock()
+    private static var loggedUnknownKeys: Set<String> = []
     /// Go moduleIDPattern：^[a-z0-9][a-z0-9_-]{0,31}$
     private static let idPattern = try! NSRegularExpression(
         pattern: "^[a-z0-9][a-z0-9_-]{0,31}$"
@@ -136,11 +146,18 @@ struct ModuleManifest: Equatable {
             !Self.knownCapabilities.contains($0)
         }
         if !unknown.isEmpty {
-            DiaryStore.shared.add(
-                "模块 \(manifest.id) 声明了宿主未知的能力 "
-                    + "[\(unknown.joined(separator: ", "))]"
-                    + "，已忽略（不影响安装与使用）"
-            )
+            let key = manifest.id + "|"
+                + unknown.sorted().joined(separator: ",")
+            unknownLogLock.lock()
+            let firstTime = loggedUnknownKeys.insert(key).inserted
+            unknownLogLock.unlock()
+            if firstTime {
+                DiaryStore.shared.add(
+                    "模块 \(manifest.id) 声明了宿主未知的能力 "
+                        + "[\(unknown.joined(separator: ", "))]"
+                        + "，已忽略（不影响安装与使用）"
+                )
+            }
         }
         return manifest
     }

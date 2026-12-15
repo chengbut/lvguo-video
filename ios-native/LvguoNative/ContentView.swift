@@ -28,6 +28,8 @@ final class TabSelectionStore: ObservableObject {
 /// 「打开应用时显示收藏页」→ 启动初始页签（首页/收藏）。
 struct ContentView: View {
     @EnvironmentObject private var appearance: AppearanceStore
+    @EnvironmentObject private var moduleStore: ModuleStore
+    @EnvironmentObject private var settingsStore: SettingsStore
     @StateObject private var tabSelection: TabSelectionStore
 
     /// initialTab 只在启动时由 App 传入一次（见
@@ -41,7 +43,16 @@ struct ContentView: View {
 
     var body: some View {
         TabView(selection: $tabSelection.selected) {
-            HomeView()
+            // 冷启动种子：当前源 + 展示模式传给 HomeView
+            // init 同步读缓存，首帧即推荐流/网格内容，
+            // 不等 .task、不闪空态骨架
+            HomeView(
+                seedModuleId: moduleStore.currentModule != nil
+                    ? moduleStore.currentSourceId : "",
+                seedMode: settingsStore.moduleHomeMode(
+                    moduleStore.currentSourceId
+                ) == "grid" ? .grid : .feed
+            )
                 .tabItem { Label("首页", systemImage: "house.fill") }
                 .tag(TabSelectionStore.home)
             if appearance.historyTab {

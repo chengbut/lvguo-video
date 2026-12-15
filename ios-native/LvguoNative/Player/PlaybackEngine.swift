@@ -2737,6 +2737,15 @@ final class PlaybackEngine: ObservableObject {
     /// 上次强制重建表面时刻（2.3.3，问题 2）：与
     /// 次数上限互为兜底，两次重建至少间隔 3 秒
     private var lastSoftwareSurfaceRebuildAt = Date.distantPast
+    /// 离窗重建待确认标记（日记294）：离窗常是离开
+    /// 推荐流的第一信号，闸门暂停紧随其后；立即重建
+    /// 会新建会话在离窗状态自动播放、闸门暂停打在旧
+    /// 会话上，新会话心跳未上屏照播。重建延迟确认，
+    /// 期间意图消失即取消
+    private var softwareSurfaceRebuildPending = false
+    /// 未上屏首次检出时刻：重挂/重建后仍未上屏超
+    /// 5 秒即暂停，禁止离窗有声无画长期播放
+    private var softwareNotPresentedSince: Date?
     private var softwareLastHeartbeatAt = Date.distantPast
     /// 回环媒体代理（修复轮 7）：软件内核本次打开用的
     /// 注册 token，换打开/换内核时延迟注销（等旧表面
@@ -5459,6 +5468,29 @@ final class PlaybackEngine: ObservableObject {
               Date().timeIntervalSince(lastSoftwareSurfaceRebuildAt) >= 3
         else { return }
         guard softwareControl?.kernelIsPresented() == false else { return }
+        // 延迟确认（日记294）：离窗→重建→闸门挂起仅
+        // 差0.1秒，立即重建的新会话逃过暂停、离窗照播
+        // 60秒未上屏。等0.4秒复核意图仍在播且仍未
+        // 上屏才重建；离开页面时意图已消失，取消重建
+        guard !softwareSurfaceRebuildPending else { return }
+        softwareSurfaceRebuildPending = true
+        let generation = loadGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self else { return }
+            self.softwareSurfaceRebuildPending = false
+            guard generation == self.loadGeneration,
+                  self.activeKernel == .software,
+                  !self.softwarePipActuallyBlocking,
+                  self.intentToPlay, !self.isPaused,
+                  self.phase == .ready || self.phase == .loading,
+                  self.softwareSurfaceRebuildsThisLoad < 1,
+                  self.softwareControl?.kernelIsPresented() == false
+            else { return }
+            self.performSoftwareSurfaceRebuild(reason: reason)
+        }
+    }
+
+    private func performSoftwareSurfaceRebuild(reason: String) {
         softwareSurfaceRebuildsThisLoad += 1
         lastSoftwareSurfaceRebuildAt = Date()
         if var req = softwareRequest, currentTime > 1 {
@@ -5466,6 +5498,7 @@ final class PlaybackEngine: ObservableObject {
             softwareRequest = req
         }
         softwareNotPresentedLogged = false
+        softwareNotPresentedSince = nil
         softwareImmediatePresentationChecked = false
         softwareReadyAt = nil
         softwareFirstFrameSeen = false
@@ -5659,10 +5692,27 @@ final class PlaybackEngine: ObservableObject {
            !(softwareFirstFrameSeen
              && (softwareControl?.kernelIsPresented() ?? false)) {
             softwareNotPresentedLogged = true
+            softwareNotPresentedSince = Date()
             DiaryStore.shared.add(
                 "软件内核在播但画面未上屏（视图状态：\(softwareControl?.kernelViewStateDescription() ?? "无视图")）"
             )
             softwareControl?.kernelRehost()
+        }
+        // 未上屏兜底暂停（日记294）：重挂/重建后仍
+        // 离窗未上屏超5秒，暂停禁止有声无画长期播；
+        // 回到页面闸门恢复/用户点播再续。已上屏清标记
+        if softwareFirstFrameSeen,
+           softwareControl?.kernelIsPresented() == true {
+            softwareNotPresentedSince = nil
+        } else if phase == .ready, intentToPlay,
+                  !softwarePipActuallyBlocking,
+                  let since = softwareNotPresentedSince,
+                  Date().timeIntervalSince(since) > 5 {
+            softwareNotPresentedSince = nil
+            DiaryStore.shared.add(
+                "软件内核未上屏超5秒，暂停防离窗有声无画（\(softwareControl?.kernelViewStateDescription() ?? "无视图")）"
+            )
+            pause()
         }
         // 心跳（每 10 秒一行）：软件内核不再是黑箱，
         // 挂起时能看到位置停在哪、呈现状态如何

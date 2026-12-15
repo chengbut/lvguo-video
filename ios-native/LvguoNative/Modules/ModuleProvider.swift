@@ -428,33 +428,42 @@ struct ModuleProvider {
     /// 解开 {ok, data:{items}}（或 data 直接是数组）
     /// 后把条目数组交给调用方走既有解析合并
     func syncHistoryFlexible() async throws -> Any? {
+        let raw: Any?
         if manifest.hasHistorySyncEntry {
-            return try await syncHistory()
+            raw = try await syncHistory()
+        } else {
+            guard manifest.hasHistoryCapability else {
+                return nil
+            }
+            raw = await accountEntry(action: "history")
         }
-        guard manifest.hasHistoryCapability else {
-            return nil
+        // 双通道统一解信封（日记 294 抖音口径）：抖音
+        // 声明 historySyncEntry 走 account 通道，返回
+        // {ok,data:{ok,items:[50]}}，旧版这条路不解
+        // 信封，解析见不到 items 返回 0 条；红果裸数组
+        // 原样通过。ok=false 是模块明确失败（未登录/
+        // 未实现/404），把真实原因抛给调用方展示或
+        // 回落本机，绝不吞成空数组冒充同步成功
+        var node = raw
+        for _ in 0..<3 {
+            guard let dict = node as? [String: Any],
+                  dict["ok"] != nil || dict["data"] != nil
+            else { break }
+            if let ok = dict["ok"] as? Bool, !ok {
+                let message = JSON.dictString(dict["error"])
+                throw ModuleValidationError(
+                    message: message.isEmpty
+                        ? "模块账号入口返回失败" : message
+                )
+            }
+            guard let data = dict["data"] else { break }
+            node = data
         }
-        guard let raw = await accountEntry(action: "history") else {
-            return nil
+        if let dict = node as? [String: Any] {
+            if let items = dict["items"] { return items }
+            if let items = dict["history"] { return items }
         }
-        guard let dict = raw as? [String: Any] else { return raw }
-        // 信封 ok=false 是模块明确失败（未登录/未实现
-        // history/404 等）：把真实原因抛给调用方展示
-        // 或回落本机，绝不吞成空数组冒充同步成功
-        // （与安卓 unwrapAccountEnvelope 同口径）
-        if let ok = dict["ok"] as? Bool, !ok {
-            let message = JSON.dictString(dict["error"])
-            throw ModuleValidationError(
-                message: message.isEmpty
-                    ? "模块账号入口返回失败" : message
-            )
-        }
-        let data = dict["data"] ?? dict
-        if let dataDict = data as? [String: Any] {
-            if let items = dataDict["items"] { return items }
-            if let items = dataDict["history"] { return items }
-        }
-        return data
+        return node
     }
 
     /// 历史回推（2.2.22，双向同步的宿主侧）：把合并后
@@ -465,22 +474,41 @@ struct ModuleProvider {
     /// 该字段也按未实现处理。解包沿用 accountProfile
     /// 的方式（{ok,data} 信封或直接字典）
     func pushHistory(items: [[String: Any]]) async -> Int? {
-        let raw: Any?
-        do {
-            raw = try await pool.call(
-                "accountEntry",
-                arguments: ["pushHistory", ["items": items]]
-            )
-        } catch {
-            return nil
+        // 分批回推（日记 294：单次全量回推模块限速
+        // 写回超 60 秒，accountEntry 超时报废实例）：
+        // 每批 50 条、单批 45 秒守门，批间不并发；
+        // 任一批失败返回已接受数（全失败才 nil），
+        // 调用方下次同步按增量重试未推部分
+        var acceptedTotal = 0
+        var anyAccepted = false
+        var index = 0
+        while index < items.count {
+            let batch = Array(items[index..<min(index + 50, items.count)])
+            index += batch.count
+            let raw: Any?
+            do {
+                raw = try await pool.call(
+                    "accountEntry",
+                    arguments: ["pushHistory", ["items": batch]],
+                    timeout: 45
+                )
+            } catch {
+                return anyAccepted ? acceptedTotal : nil
+            }
+            guard let dict = raw as? [String: Any] else {
+                return anyAccepted ? acceptedTotal : nil
+            }
+            if let ok = dict["ok"] as? Bool, !ok {
+                return anyAccepted ? acceptedTotal : nil
+            }
+            let data = (dict["data"] as? [String: Any]) ?? dict
+            guard data["accepted"] != nil,
+                  !(data["accepted"] is NSNull)
+            else { return anyAccepted ? acceptedTotal : nil }
+            acceptedTotal += Int(JSON.dictInt(data["accepted"]))
+            anyAccepted = true
         }
-        guard let dict = raw as? [String: Any] else { return nil }
-        if let ok = dict["ok"] as? Bool, !ok { return nil }
-        let data = (dict["data"] as? [String: Any]) ?? dict
-        guard data["accepted"] != nil,
-              !(data["accepted"] is NSNull)
-        else { return nil }
-        return Int(JSON.dictInt(data["accepted"]))
+        return anyAccepted ? acceptedTotal : nil
     }
 
     /// 账号状态摘要（修复轮 37）：经单入口查 status，
