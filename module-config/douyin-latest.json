@@ -1,12 +1,12 @@
 {
   "id": "douyin",
   "name": "抖音短剧",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.7.zip",
-  "sha256": "6cde9a050d134a353df3f9f90b84c6e69777713e67acf160b98464e5fef59ff5",
-  "size": 81292,
-  "released_at": "2026-12-15T15:13:43.232222+00:00",
-  "note": "1.0.7封面修复：cover_url对象取url_list，网格全灰根因修复，poster/thumbnail别名+coverHeaders。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.8.zip",
+  "sha256": "9e7fef4ff303c9bdabf02c126f0f8a7103cf3d55761babc2a948942c9c5779fb",
+  "size": 83431,
+  "released_at": "2026-12-15T18:15:17.281596+00:00",
+  "note": "1.0.8推荐流/首开提速：推荐流页缓存+补拉、stale先上屏+warmup预热、feed内嵌梯子首播免detail、needsExtraMetadata=false、封面小图、预算收紧、ttwid封顶3.5s。"
 }
