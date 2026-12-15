@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 299 // 日记233,237,238,240,241修bug 播放页格式码补齐 mpv解码噪音不冒充真因 日记迁移锚点防全量重发 竞速全失败对齐6候选 近期首条同步落盘
+        versionCode = 299 // 首开竞速换位粘住赢家 8候选闸池扩8预热6
         versionName = "2.6.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

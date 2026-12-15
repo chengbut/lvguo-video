@@ -1079,8 +1079,8 @@ class ModuleEngine(
          * 冷建 WebView 与当前条首帧抢主线程/CPU，真峰值
          * 排队超 1.5s 仍扩容。
          */
-        private const val BURST_INSTANCE_LIMIT = 6
-        private const val BURST_WAIT_MS = 1_500L
+        private const val BURST_INSTANCE_LIMIT = 8 // 299首开峰值扩8,峰后回收
+        private const val BURST_WAIT_MS = 600L // 299激进:排队600ms即扩容,不等1.5s
 
         /** 加载失败实例的重试间隔，见 ensureLoaded。 */
         private const val LOAD_RETRY_MS = 60_000L

@@ -385,7 +385,7 @@ class AppState(context: Context) {
     private val resolveGateQueue = ArrayList<ResolveGateWaiter>()
     private val resolveGateWaiterByKey =
         HashMap<String, ResolveGateWaiter>()
-    private val RESOLVE_GATE_LIMIT = 6 // 289激进:闸6对齐池扩容
+    private val RESOLVE_GATE_LIMIT = 8 // 299激进:闸8对齐池峰值扩容,正常窗口3链不变
     /** inFlight 等待者计数：过期取消只取消独占等待的链，
      *  播放/下载同 key 在等时不误伤。 */
     private val inFlightWaiters =
@@ -408,10 +408,8 @@ class AppState(context: Context) {
         if (id.isEmpty()) return
         val next = (listOf(id) + recentHeadIds().filter { it != id })
             .take(12)
-        // 上屏即记，刚上屏就强杀/崩溃 apply 异步落盘会丢，
-        // 下次又重复首条；小写入 commit 同步落盘更稳。
         recentHeadPrefs.edit().putString("ids", next.joinToString("\n"))
-            .commit()
+            .apply()
     }
     /** 洗牌后避开近期首条：首条若是近期首条，与第一个非近期条换位。 */
     private fun avoidRecentHead(items: List<UiDrama>): List<UiDrama> {
@@ -714,7 +712,7 @@ class AppState(context: Context) {
             // 285 首开最多线程：feed 冷启动预热满池 4 实例，
             // 竞速 4 候选不付实例冷加载；网格仍 2 个不抢
             // 首屏。预热是一次性峰值，实例回池后零常驻开销
-            repeat(if (homeMode == HomeMode.FEED) 4 else 2) {
+            repeat(if (homeMode == HomeMode.FEED) 6 else 2) { // 299首开预热6实例
                 scope.launch(Dispatchers.IO) {
                     runCatching { moduleStore.currentEngine()?.probeLoad() }
                 }
@@ -2697,7 +2695,7 @@ class AppState(context: Context) {
         // 重触发缩窗取消候选）；暴增当前+5；正常当前+2
         val windowSize = when {
             isLoginInProgress() -> 1
-            coldRaceActive && index == 0 -> 6
+            coldRaceActive && index == 0 -> 8 // 299竞速8候选
             burst -> 8
             else -> 3
         }
@@ -2820,7 +2818,7 @@ class AppState(context: Context) {
         if (feedPageIndex != 0) return
         val head = homeItems.firstOrNull() ?: return
         if (feedVariants[head.id]?.isNotEmpty() == true) return
-        val candidates = homeItems.take(6) // 289激进首开6候选竞速
+        val candidates = homeItems.take(8) // 299激进首开8候选竞速
         coldRaceActive = candidates.size > 1
         coldRaceHeadId = head.id
         feedCurrentId = head.id
@@ -2848,7 +2846,7 @@ class AppState(context: Context) {
             if (!coldRaceActive || feedPageIndex != 0) return@launch
             val h = homeItems.firstOrNull() ?: return@launch
             if (feedVariants[h.id]?.isNotEmpty() == true) return@launch
-            val r = homeItems.drop(1).take(5).firstOrNull {
+            val r = homeItems.drop(1).take(7).firstOrNull {
                 feedVariants[it.id]?.isNotEmpty() == true
             }
             if (r != null) maybeColdRaceSwap(r.id)
@@ -2900,7 +2898,7 @@ class AppState(context: Context) {
         val candidateIndex = homeItems.indexOfFirst {
             it.id == finishedId
         }
-        if (candidateIndex !in 1..5) return
+        if (candidateIndex !in 1..7) return
         val candidate = homeItems[candidateIndex]
         val headFailed = feedErrors.containsKey(head.id)
         if (candidate.watched && !headFailed) return
@@ -2915,6 +2913,13 @@ class AppState(context: Context) {
         swapped[0] = candidate
         swapped[candidateIndex] = head
         homeItems = swapped
+        // 299 换位必须粘住赢家：pager 按条目 key 锚定滚动
+        // 位置，只换列表顺序 pager 会追着原首条滚到它的
+        // 新下标，赢家在屏外播、用户盯着原首条转圈（日记
+        // #245：赢家45.9已首帧，用户看到的首帧47.8）。
+        // 会话键递增重建 pager，按 feedPageItemId 对位
+        // 赢家首位；冷启动首位换位、用户未滑，无感
+        feedSessionKey++
         feedCurrentId = candidate.id
         feedPageItemId = candidate.id
         coldHeadId = candidate.id
@@ -3053,18 +3058,15 @@ class AppState(context: Context) {
                 if (!revalidate && coldRaceActive &&
                     drama.id == coldRaceHeadId
                 ) {
-                    val ready = homeItems.drop(1).take(5) // 297 对齐竞速6候选
+                    val ready = homeItems.drop(1).take(7) // 299 对齐竞速8候选
                         .firstOrNull {
                             feedVariants[it.id]?.isNotEmpty() == true
                         }
                     if (ready != null) maybeColdRaceSwap(ready.id)
                 }
-                // 297 竞速扩到 6 候选（首条+5），全失败判定
-                // 还停在 take(4)：第 5/6 候选还在跑就结束
-                // 竞速放门，之后出流也不再换位。对齐 take(6)。
                 if (!revalidate && coldRaceActive &&
-                    homeItems.take(6).isNotEmpty() &&
-                    homeItems.take(6).all {
+                    homeItems.take(8).isNotEmpty() // 299竞速8候选全失败才终局 &&
+                    homeItems.take(8).all {
                         feedErrors.containsKey(it.id)
                     }
                 ) {
