@@ -31,6 +31,7 @@ struct ContentView: View {
     @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var settingsStore: SettingsStore
     @StateObject private var tabSelection: TabSelectionStore
+    @ObservedObject private var followBadge = FollowBadgeStore.shared
 
     /// initialTab 只在启动时由 App 传入一次（见
     /// TabSelectionStore.init 的注释）；运行中切页
@@ -66,8 +67,22 @@ struct ContentView: View {
             // 原资源页签改放收藏（HistoryView 锁定模
             // 式，只显示收藏）；资源页移进「我的」
             //（见 MineView 的资源入口行）
-            HistoryView(lockedFavoritesOnly: true)
-                .tabItem { Label("收藏", systemImage: "star.fill") }
+            Group {
+                if moduleStore.currentModule?.manifest?.hasFollowCapability == true {
+                    FollowView()
+                } else {
+                    HistoryView(lockedFavoritesOnly: true)
+                }
+            }
+                .tabItem {
+                    Label(
+                        moduleStore.currentModule?.manifest?.hasFollowCapability == true
+                            ? "追剧" : "收藏",
+                        systemImage: moduleStore.currentModule?.manifest?
+                            .hasFollowCapability == true ? "heart.fill" : "star.fill"
+                    )
+                }
+                .badge(followBadge.updateCount)
                 .tag(TabSelectionStore.favorites)
             DownloadsView()
                 .tabItem { Label("下载", systemImage: "arrow.down.circle.fill") }
@@ -102,6 +117,15 @@ struct ContentView: View {
         )
         .preferredColorScheme(appearance.colorScheme)
         .onAppear { applyWindowBackground() }
+        .task(id: moduleStore.currentSourceId) {
+            if let provider = moduleStore.currentProvider(),
+               provider.supportsFollow,
+               let result = await provider.followList(force: false) {
+                followBadge.updateCount = result.updateCount
+            } else {
+                followBadge.updateCount = 0
+            }
+        }
         .onChange(of: appearance.pureBlack) { _, _ in
             applyWindowBackground()
         }

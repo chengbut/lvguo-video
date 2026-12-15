@@ -92,6 +92,8 @@ struct DramaDetailView: View {
     /// 能力的模块）：异步取、取到才换，取不到/失败
     /// 一律回退条目内联 cover，不阻塞首屏
     @State private var resolvedCoverURL: String?
+    @State private var followState: Bool?
+    @State private var followBusy = false
 
     /// 本页当前条目（切季后为所选季的条目）
     private var activeItem: DramaItem { currentItem ?? item }
@@ -168,6 +170,43 @@ struct DramaDetailView: View {
         }
     }
 
+    private func loadFollowState() async {
+        guard provider.supportsFollow else { return }
+        guard let result = await provider.isFollowing(
+            sourceId: displayDrama.sourceId
+        ) else { return }
+        followState = result != nil
+        if let item = result, item.hasUpdate {
+            await provider.followSeen(sourceId: item.sourceId)
+            FollowBadgeStore.shared.updateCount = max(
+                0, FollowBadgeStore.shared.updateCount - 1
+            )
+        }
+    }
+
+    private func toggleFollow() {
+        guard !followBusy else { return }
+        Haptics.selection()
+        followBusy = true
+        let target = !(followState ?? isFavorite)
+        let drama = displayDrama
+        Task {
+            defer { followBusy = false }
+            guard let followed = await provider.setFollow(
+                drama: drama, followed: target,
+                episode: historyEntry?.episodeNumber ?? 0
+            ) else {
+                message = "追剧操作失败，请重试"
+                return
+            }
+            followState = followed
+            if isFavorite != followed { toggleFavorite() }
+            if let result = await provider.followList(force: false) {
+                FollowBadgeStore.shared.updateCount = result.updateCount
+            }
+        }
+    }
+
     var body: some View {
         // displayDrama 只算一次往下传：旧版 header 内
         // 每处引用都重算合并、navigationTitle 再算一
@@ -216,6 +255,7 @@ struct DramaDetailView: View {
             }
         }
         .task { await loadDetail() }
+        .task(id: activeItem.sourceId) { await loadFollowState() }
         // 同剧预找不在进页即跑：旧版详情未回就全源
         // 搜索，与 detail/取址抢带宽和模块池，抖音
         // 详情/播放都被拖慢。改到选集回来、确有锁
@@ -371,6 +411,21 @@ struct DramaDetailView: View {
                             .regular.tint(.orange.opacity(0.4)),
                             in: Capsule()
                         )
+                }
+                if provider.supportsFollow {
+                    Button {
+                        toggleFollow()
+                    } label: {
+                        Label(
+                            (followState ?? isFavorite) ? "已追剧" : "追剧",
+                            systemImage: (followState ?? isFavorite)
+                                ? "heart.fill" : "heart"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(followBusy)
                 }
                 if !displayDrama.desc.isEmpty {
                     Text(displayDrama.desc)

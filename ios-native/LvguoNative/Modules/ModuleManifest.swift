@@ -38,6 +38,11 @@ struct ModuleManifest: Equatable {
     /// 则在宿主侧（ModuleHistorySync），模块只负责按自
     /// 己的账号体系产出记录；宿主不读模块账号凭据
     var historySyncEntry: String = ""
+    /// 追剧同步命令（抖音 1.0.12 followSyncEntry）
+    var followSyncEntry: String = ""
+    var hasFollowCapability: Bool {
+        !followSyncEntry.isEmpty || capabilities.contains("follow")
+    }
 
     /// 是否声明了历史同步命令
     var hasHistorySyncEntry: Bool { !historySyncEntry.isEmpty }
@@ -97,7 +102,7 @@ struct ModuleManifest: Equatable {
         // 桥（kind=search 专用，抖音 1.0.10 声明），
         // 宿主已消费，未就绪抛 page_fetch_unavailable
         // 供模块回落直连
-        "pageFetch",
+        "pageFetch", "follow", "favorites",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
@@ -156,6 +161,7 @@ struct ModuleManifest: Equatable {
         manifest.rankings = ModuleRanking.parseList(dict["rankings"])
         manifest.loginEntry = JSON.dictString(dict["loginEntry"])
         manifest.historySyncEntry = JSON.dictString(dict["historySyncEntry"])
+        manifest.followSyncEntry = JSON.dictString(dict["followSyncEntry"])
         try manifest.validate()
         let unknown = manifest.capabilities.filter {
             !Self.knownCapabilities.contains($0)

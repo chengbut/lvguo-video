@@ -559,6 +559,72 @@ struct ModuleProvider {
         return anyAccepted ? acceptedTotal : nil
     }
 
+    var supportsFollow: Bool { manifest.hasFollowCapability }
+
+    /// 追剧列表（抖音 1.0.12）：accountEntry followList，
+    /// force/manual 才拉云端，自动调用模块内节流。
+    func followList(force: Bool) async
+        -> (items: [FollowDramaItem], updateCount: Int)? {
+        guard supportsFollow else { return nil }
+        let action = manifest.followSyncEntry.isEmpty
+            ? "followList" : manifest.followSyncEntry
+        guard let raw = await accountEntry(
+            action: action,
+            payload: ["limit": 100, "force": force, "manual": force]
+        ), let data = Self.unwrapAccountEnvelope(raw) as? [String: Any],
+           data["message"] == nil else { return nil }
+        let rows = (data["items"] as? [Any]) ?? (data["follows"] as? [Any]) ?? []
+        let items = rows.prefix(200).compactMap {
+            ($0 as? [String: Any]).flatMap(FollowDramaItem.parse)
+        }
+        let count = data["updateCount"] != nil
+            ? JSON.dictInt(data["updateCount"])
+            : items.filter(\.hasUpdate).count
+        return (items, count)
+    }
+
+    func isFollowing(sourceId: String) async -> FollowDramaItem?? {
+        guard supportsFollow else { return nil }
+        guard let raw = await accountEntry(
+            action: "isFollowing", payload: ["sourceId": sourceId]
+        ), let data = Self.unwrapAccountEnvelope(raw) as? [String: Any],
+           data["message"] == nil else { return nil }
+        guard JSON.dictBool(data["followed"]),
+              let dict = data["item"] as? [String: Any] else {
+            return .some(nil)
+        }
+        return .some(FollowDramaItem.parse(dict))
+    }
+
+    /// 追剧/取消：本机先落盘，云端失败 pending 不报错。
+    @discardableResult
+    func setFollow(
+        drama: DramaItem, followed: Bool, episode: Int = 0
+    ) async -> Bool? {
+        guard supportsFollow else { return nil }
+        var payload: [String: Any] = [
+            "sourceId": drama.sourceId, "seriesId": drama.sourceId,
+            "title": drama.title, "name": drama.title,
+            "cover": drama.coverURL, "coverUrl": drama.coverURL,
+            "totalEpisodes": drama.totalEpisodes,
+            "latestEpisode": drama.totalEpisodes,
+            "follow": followed, "followed": followed,
+        ]
+        if episode > 0 { payload["episode"] = episode }
+        guard let raw = await accountEntry(
+            action: followed ? "follow" : "unfollow", payload: payload
+        ), let data = Self.unwrapAccountEnvelope(raw) as? [String: Any],
+           data["message"] == nil else { return nil }
+        return JSON.dictBool(data["followed"])
+    }
+
+    func followSeen(sourceId: String) async {
+        guard supportsFollow else { return }
+        _ = await accountEntry(
+            action: "followSeen", payload: ["sourceId": sourceId]
+        )
+    }
+
     /// 账号状态摘要（修复轮 37）：经单入口查 status，
     /// 只回「已登录（账号名）/ 未登录」一句给界面展示；
     /// 查不到返回 nil。账号名只进界面提示，不进日记
