@@ -640,7 +640,7 @@ fun HomeScreen(
         val headerButtonSize = if (feedOverlay) 36.dp else 38.dp
         // 305 网格模式顶部改悬浮胶囊（同下方导航栏）：删源名
         // 胶囊/标志/刷新等不起作用或重复控件，分类一排进胶囊
-        val gridTop = !searching && mode == HomeMode.GRID && !isTv
+        val gridTop = false // 323 网格改iOS流内页头，不悬浮
         // 307 类别按模块提供的原样原序（宿主不硬造、不重排
         // 题材）；首项为合成「推荐」，选种类后 catalogPage
         // 出该类别推荐，排序由源决定
@@ -655,7 +655,15 @@ fun HomeScreen(
                 start = 16.dp, end = 16.dp,
                 top = if (feedOverlay) 4.dp else 16.dp, bottom = 8.dp,
             ), verticalAlignment = Alignment.CenterVertically) {
-            if (sourceName.isNotBlank()) {
+            if (mode == HomeMode.GRID && !feedOverlay) {
+                // 323 iOS图：左大标题源名，右圆钮
+                Text(
+                    sourceName.ifBlank { "绿果视频" },
+                    fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            } else if (sourceName.isNotBlank()) {
                 Box(Modifier.height(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = true)
                     .padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
                     Text(sourceName, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
@@ -679,8 +687,8 @@ fun HomeScreen(
                 onResetSearch()
                 searching = true
             }
-            if (!feedOverlay) Spacer(Modifier.size(8.dp))
-            if (!feedOverlay) GlassIconButton(
+            if (!feedOverlay && mode != HomeMode.GRID) Spacer(Modifier.size(8.dp))
+            if (!feedOverlay && mode != HomeMode.GRID) GlassIconButton(
                 LvIcon.REFRESH, size = headerButtonSize,
                 contentDescription = "刷新",
             ) { onRefresh() }
@@ -708,16 +716,29 @@ fun HomeScreen(
                 items(sortedCategories, key = { it.id }) { c ->
                     Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
                         GlassChip(c.name, selected = !showRankings && c.id == selectedCategoryId, dense = true) {
-                            // 305 重点击已选分类 = 刷新（顶行刷新钮已删）
                             if (!showRankings && c.id == selectedCategoryId) onRefresh()
                             else { showRankings = false; onCategory(c) }
+                        }
+                    }
+                }
+                // 323 网格iOS样：榜单跟分类同排横滚
+                if (mode == HomeMode.GRID) {
+                    items(rankingBoards, key = { "r-" + it.id }) { b ->
+                        GlassChip(
+                            b.name.ifBlank { "榜单" },
+                            selected = showRankings &&
+                                b.id == selectedRankingBoardId,
+                            dense = true,
+                        ) {
+                            showRankings = true
+                            onSelectRankingBoard(b.id)
                         }
                     }
                 }
             }
             Spacer(Modifier.height(8.dp))
         }
-        if (rankingBoards.isNotEmpty()) {
+        if (rankingBoards.isNotEmpty() && mode != HomeMode.GRID) {
             LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(rankingBoards, key = { it.id }) { b ->

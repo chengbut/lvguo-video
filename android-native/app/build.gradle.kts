@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 322 // 我的iOS样 同步历史404回落 删商店层挪资源页
+        versionCode = 323 // 首页网格模仿iOS图
         versionName = "2.6.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
