@@ -1,12 +1,12 @@
 {
   "id": "douyin",
   "name": "抖音短剧",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.2.zip",
-  "sha256": "5254a68bfae54145d0de9bdc6b93f68bca98ba384862ee6695fd3ceeadd1f185",
-  "size": 71371,
-  "released_at": "2026-12-15T11:25:48.206529+00:00",
-  "note": "1.0.2 manifest加sendCode能力，宿主原生短信登录弹窗。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.3.zip",
+  "sha256": "64a4551ef4a5914e0c1bd4f33c5208b53ad089e90ae25e00000c9214aea0e8a7",
+  "size": 72408,
+  "released_at": "2026-12-15T13:37:18.740376+00:00",
+  "note": "1.0.3 发码系统繁忙刷csrf换候选退避重试（限2次），失败不设已发送guard、不误报已发送，官方文案如实透传；业务拒绝不重试不扇出。"
 }
