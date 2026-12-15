@@ -320,6 +320,11 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         pendingWatchdog = nil
         pendingStart = false
         possibleObservation = nil
+        // 拆除先摘自动小窗标志：控制器可能被系统短暂
+        // 续命，标志还开着会在非播放界面退后台时被
+        // 系统拿去自动进小窗（小窗规则：只限播放界面）
+        controller?.canStartPictureInPictureAutomaticallyFromInline
+            = false
         controller?.delegate = nil
         controller = nil
         isPossible = false
@@ -589,7 +594,10 @@ struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     let fit: VideoFitMode
     let videoSize: CGSize
-    let pipBridge: PiPBridge
+    /// 小窗桥（小窗规则）：只有播放界面传桥；推荐流
+    /// 等非播放界面传 nil——不建 PiP 控制器，退后台
+    /// 绝不自动进小窗
+    let pipBridge: PiPBridge?
     /// 背景透出（修复轮 18）：播放页垫了封面模糊背景
     /// 时容器底色改透明，让上下空白区透出模糊封面；
     /// 默认 false = 原纯黑底
@@ -604,18 +612,18 @@ struct PlayerLayerView: UIViewRepresentable {
         view.pipBridge = pipBridge
         // 补启校验的宿主取样（2.2.16）：桥靠它判页
         // 内表面是否已入窗呈上
-        pipBridge.hostView = view
-        pipBridge.attach(to: view.playerLayer)
+        pipBridge?.hostView = view
+        pipBridge?.attach(to: view.playerLayer)
         return view
     }
 
     func updateUIView(_ view: PlayerContainerView, context: Context) {
         if view.playerLayer.player !== player {
             view.playerLayer.player = player
-            pipBridge.attach(to: view.playerLayer)
+            pipBridge?.attach(to: view.playerLayer)
         }
         view.pipBridge = pipBridge
-        pipBridge.hostView = view
+        pipBridge?.hostView = view
         view.fit = fit
         view.videoSize = videoSize
         view.backgroundColor = backdropTransparent ? .clear : .black
@@ -776,6 +784,10 @@ struct PlayerPage: View {
     @StateObject private var danmakuController = DanmakuController()
     @StateObject private var pipBridge = PiPBridge()
     @StateObject private var softwarePipBridge = SoftwarePiPBridge()
+    /// 播放界面在场（小窗规则）：自动小窗只限播放
+    /// 界面在场时——离场（退回详情/推荐流）即关两个
+    /// 桥的自动标志，非播放界面退后台不弹小窗
+    @State private var isOnScreen = false
     /// 灵动岛 / 锁屏正在播放（修复轮 29）
     @StateObject private var activityManager =
         PlaybackActivityManager()
@@ -1486,9 +1498,21 @@ struct PlayerPage: View {
             // onDisappear 的 notePlayerPageExited 成对，
             // failNow 据此拦页面已退出后的后台落页
             engine.notePlayerPageEntered()
+            isOnScreen = true
             start()
         }
         .onDisappear {
+            isOnScreen = false
+            // 离开播放界面关自动小窗（小窗规则）：小窗
+            // 已在播时不关（托管续播，关标志无意义且
+            // 可能干扰恢复）；未在播时两个桥自动标志
+            // 与引擎静默换直连一并关，退回推荐流/详情
+            // 后回桌面不弹小窗
+            if !pipBridge.isActive, !softwarePipBridge.isActive {
+                pipBridge.autoStartEnabled = false
+                softwarePipBridge.autoStartEnabled = false
+                engine.pipAutoEnabled = false
+            }
             initialResolveTask?.cancel()
             loadingWatchdog?.cancel()
             deferredResumeCheck?.cancel()
@@ -1574,6 +1598,7 @@ struct PlayerPage: View {
                 )
             }
             if phase == .background,
+               isOnScreen,
                settings.backgroundPlaybackEnabled,
                settings.autoPictureInPicture,
                !engine.isPaused {
@@ -1664,10 +1689,12 @@ struct PlayerPage: View {
             }
         }
         .onChange(of: settings.autoPictureInPicture) { _, enabled in
-            pipBridge.autoStartEnabled = enabled
-            softwarePipBridge.autoStartEnabled = enabled
+            // 自动小窗只限播放界面在场（小窗规则）
+            let gated = enabled && isOnScreen
+            pipBridge.autoStartEnabled = gated
+            softwarePipBridge.autoStartEnabled = gated
             // 引擎侧静默换直连的开关同步（修复轮 16）
-            engine.pipAutoEnabled = enabled
+            engine.pipAutoEnabled = gated
         }
         .onChange(of: showSettings) { _, presented in
             // 面板关掉后重新计控件隐藏（修复轮 11 第 3 项）
@@ -1781,10 +1808,12 @@ struct PlayerPage: View {
         // 内核打开全链（那正是恢复时卡「正在检查可
         // 用变体」、位置归零的来源）
         if didStart {
-            pipBridge.autoStartEnabled = settings.autoPictureInPicture
+            pipBridge.autoStartEnabled =
+            settings.autoPictureInPicture && isOnScreen
             softwarePipBridge.autoStartEnabled
-                = settings.autoPictureInPicture
-            engine.pipAutoEnabled = settings.autoPictureInPicture
+                = settings.autoPictureInPicture && isOnScreen
+            engine.pipAutoEnabled =
+                settings.autoPictureInPicture && isOnScreen
             DiaryStore.shared.add("播放页恢复：start 防重入，跳过重载")
             return
         }
@@ -1796,8 +1825,10 @@ struct PlayerPage: View {
         // 自动小窗标志以本 App 设置为准同步到两个桥
         // （修复轮 12）：系统内核靠它走标准自动链路；
         // 软件内核侧桥会在每次重新接管时补上
-        pipBridge.autoStartEnabled = settings.autoPictureInPicture
-        softwarePipBridge.autoStartEnabled = settings.autoPictureInPicture
+        pipBridge.autoStartEnabled =
+            settings.autoPictureInPicture && isOnScreen
+        softwarePipBridge.autoStartEnabled =
+            settings.autoPictureInPicture && isOnScreen
         softwarePipBridge.onFailed = { message in
             showToast(message)
         }
@@ -1850,7 +1881,8 @@ struct PlayerPage: View {
                 engine?.softwareControl?.kernelIsPresented()
                     ?? false
             }
-        engine.pipAutoEnabled = settings.autoPictureInPicture
+        engine.pipAutoEnabled =
+            settings.autoPictureInPicture && isOnScreen
         engine.playbackRate = Float(settings.speed)
         engine.outroThreshold = settings.autoAdvance
             ? Double(settings.skipOutroSeconds) : 0

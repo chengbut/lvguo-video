@@ -704,6 +704,16 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         )
     }
 
+    /// 拆除时摘自动小窗标志（小窗规则：只限播放
+    /// 界面）：只摘控制器上的标志、不动 autoStartEnabled
+    /// 属性——表面重建后 refreshAutoStart 会按属性补回；
+    /// 控制器被系统短暂续命时也不会在非播放界面
+    /// 退后台自动进小窗
+    func disableAutoStartForTeardown() {
+        controller?.canStartPictureInPictureAutomaticallyFromInline
+            = false
+    }
+
     /// 把自动启动标志以本 App 设置为准刷到当前控制器
     func refreshAutoStart() {
         controller?.canStartPictureInPictureAutomaticallyFromInline
@@ -2156,7 +2166,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
     let engine: PlaybackEngine
     let fit: VideoFitMode
     let muted: Bool
-    let pipBridge: SoftwarePiPBridge
+    /// 小窗桥（小窗规则）：只有播放界面传桥；推荐流
+    /// 等非播放界面传 nil——不建 PiP 控制器、不跑帧
+    /// 旁路，退后台绝不自动进小窗
+    let pipBridge: SoftwarePiPBridge?
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -2364,23 +2377,23 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         func attach(
             container: SoftwarePlayerContainerView, request: PlaybackRequest,
             engine: PlaybackEngine, fit: VideoFitMode, muted: Bool,
-            pipBridge: SoftwarePiPBridge
+            pipBridge: SoftwarePiPBridge?
         ) {
             self.container = container
             self.engine = engine
             self.pipBridge = pipBridge
             // 小窗活动状态转引擎（优化轮 ⑦）：开启暂
             // 停卡死判定、关闭重置恢复基线
-            pipBridge.onActivityChanged = { [weak self] active in
+            pipBridge?.onActivityChanged = { [weak self] active in
                 self?.engine?.noteSoftwarePiPActivity(active)
             }
-            pipBridge.deferredTeardownHandler = { [weak self] in
+            pipBridge?.deferredTeardownHandler = { [weak self] in
                 self?.teardownNow()
             }
             // 延迟拆除期间的强持有（修复轮 15，候选 1）：
             // 桥被 PlaybackKeepAlive 托管续命时，coordinator
             // 随桥活到 teardownNow 执行完
-            pipBridge.deferredTeardownOwner = self
+            pipBridge?.deferredTeardownOwner = self
             container.onWindowAttached = { [weak self] in
                 guard let self else { return }
                 // 入窗复核：渲染视图必须在容器里且被约束
@@ -2473,7 +2486,11 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             // 间戳喂进 App 自有采样层，桥改绑自有层。
             // 旁路随会话建立，帧源现取现用（内核换渲
             // 染视图时旁路在节拍里自行跟随）
+            // 无小窗桥（推荐流等非播放界面）不建帧旁路：
+            // 旁路只为小窗供帧，流内跑它纯耗电耗帧
             pipTap?.stop()
+            pipTap = nil
+            if pipBridge != nil {
             let pipTap = SoftwarePiPFrameTap()
             pipTap.frameSourceProvider = { [weak self] in
                 guard let self,
@@ -2499,7 +2516,7 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             // 是 SwiftUI 真正摆上屏的那只视图，它的入
             // 窗状态才是可靠信号；自有层是否在吃帧由
             // 桥的采样层健康行单独取证（noteLayerHealth）
-            pipBridge.sourceProvider = { [weak self] in
+            pipBridge?.sourceProvider = { [weak self] in
                 guard let self,
                       let mePlayer = self.layer?.player as? KSMEPlayer,
                       let pipTap = self.pipTap,
@@ -2507,6 +2524,7 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 else { return nil }
                 return (layer: pipTap.sampleLayer,
                         player: mePlayer, tap: pipTap)
+            }
             }
             container.host(layer.player.view)
             // 渲染视图底色透明（修复轮 18）：竖屏播横屏
@@ -2547,7 +2565,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         /// bounds 不一致就同步。已入树时只同步尺寸，
         /// 不动内核既有布局；每次真动手都落日记取证
         private func syncPiPLayerLayout() {
-            guard let mePlayer = layer?.player as? KSMEPlayer,
+            // 无小窗桥不挂采样层（小窗规则：非播放界面
+            // 不为小窗做任何准备）
+            guard pipBridge != nil,
+                  let mePlayer = layer?.player as? KSMEPlayer,
                   let displayLayer = mePlayer.videoOutput?.displayLayer,
                   let hostView = layer?.player.view
             else { return }
@@ -2740,6 +2761,9 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             // 继续持有到小窗关闭，摘除后它的 start/stop
             // 只落在已自建的当前控制器上，不再探到新会话
             pipBridge?.sourceProvider = nil
+            // 拆除摘自动小窗标志（小窗规则）：防控制器
+            // 被系统续命时在非播放界面自动进小窗
+            pipBridge?.disableAutoStartForTeardown()
             // 自有层帧旁路随会话结束停（修复轮 22）：
             // 延迟拆除路径下 teardownNow 在小窗关闭后
             // 才执行，旁路在此之前一直供帧

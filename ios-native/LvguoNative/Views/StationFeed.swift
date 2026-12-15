@@ -2009,8 +2009,9 @@ private struct FeedCellView: View {
     /// 简介左右出界（2.0.3 图 1，与播放页轮 19 同源）
     let cellSize: CGSize
 
-    @StateObject private var pipBridge = PiPBridge()
-    @StateObject private var softwarePipBridge = SoftwarePiPBridge()
+    // 推荐流不建小窗桥（小窗规则）：自动小窗只限
+    // 播放界面，流内表面传 nil 桥、不建 PiP 控制器，
+    // 回桌面绝不弹小窗
 
     // 盒子状态的转发访问（2.2.15，A1）：渲染与激活
     // 逻辑仍按旧字段名读写，实际存储在盒子里——
@@ -2156,7 +2157,7 @@ private struct FeedCellView: View {
                         engine: engine,
                         fit: feedFit,
                         muted: engine.player.isMuted,
-                        pipBridge: softwarePipBridge
+                        pipBridge: nil
                     )
                     // 表面重建代次（2.3.3，问题 2）：容器
                     // 脱离 window 时引擎递增代次，强制
@@ -2173,7 +2174,7 @@ private struct FeedCellView: View {
                         player: engine.player,
                         fit: feedFit,
                         videoSize: engine.presentationSize,
-                        pipBridge: pipBridge
+                        pipBridge: nil
                     )
                     .frame(width: cellSize.width, height: cellSize.height)
                 }
