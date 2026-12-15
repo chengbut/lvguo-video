@@ -12,13 +12,13 @@
     },
     {
       "adult": true,
-      "description": "黄果短剧：国内子域直连优先，发布页多源自动发现最新线路，接口改版自动降级网页解析保播放，源保护限速熔断防接口被堵死（播放/详情永不熔断），JSON全量分类/专题/标签/三榜单/搜索联想，720p HLS，取流直达不探活",
+      "description": "黄果短剧：国内子域直连优先，发布页多源自动发现最新线路，接口改版自动降级网页解析保播放，源保护限速熔断防接口被堵死（播放/详情永不熔断），搜索提速缓存30分钟，JSON全量分类/专题/标签/三榜单/搜索联想，720p HLS，取流直达不探活",
       "id": "hgai",
       "name": "黄果短剧",
-      "sha256": "100da35b32e81a2d9cfdf882050434ba145bddad37af599e446f5a8cf56d0caa",
-      "size": 16722,
+      "sha256": "da2e9cd986a998504e9b79f07500a2aa26a2e7f4ee176242c042800b5c32a172",
+      "size": 16821,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip",
-      "version": "2.1.8"
+      "version": "2.1.9"
     },
     {
       "adult": true,
@@ -45,20 +45,20 @@
       "description": "抖音短剧源 1.0.2：manifest声明sendCode能力，宿主原生短信弹窗登录（手机号+验证码，官方页扫码兜底）；对齐抖音官方接口，分类/热播/热搜/题材，搜索三通道聚合，详情分集拉全，画质全档位默认最高档，付费集按账号权益播放、锁集透传供宿主同剧换源，弹幕，源保护限速熔断。",
       "id": "douyin",
       "name": "抖音短剧",
-      "sha256": "86860ca36ed8ad74196bcb85d94ad45ef14df0a56911dd34913a0a7ff3be42c1",
-      "size": 80179,
+      "sha256": "899886cdb878919d200831d77a6bcaa1decb36747e93ec131fd89042640e5d81",
+      "size": 79348,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-      "version": "1.0.5"
+      "version": "1.0.4"
     },
     {
+      "adult": false,
+      "description": "西饭短剧源 1.0.0：官方匿名接口，分类/推荐/榜单浏览，搜索聚合，详情分集拉全，只播官方免费解锁集（锁集标识不绕过），画质官方单档逐剧如实标注（实测720p-1080p），源保护限速熔断/版本参数自适应。作为抖音同剧免费版找源池成员。",
       "id": "xifan",
       "name": "西饭短剧",
-      "version": "1.0.0",
-      "description": "西饭短剧源 1.0.0：官方匿名接口，分类/推荐/榜单浏览，搜索聚合，详情分集拉全，只播官方免费解锁集（锁集标识不绕过），画质官方单档逐剧如实标注（实测720p-1080p），源保护限速熔断/版本参数自适应。作为抖音同剧免费版找源池成员。",
-      "adult": false,
-      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/xifan.zip",
       "sha256": "bcdc8a0eb62c72462dc1cf8ad98dd2bc3397ba058e8ca10cfc46299fa574e460",
-      "size": 7763
+      "size": 7763,
+      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/xifan.zip",
+      "version": "1.0.0"
     }
   ]
 }
