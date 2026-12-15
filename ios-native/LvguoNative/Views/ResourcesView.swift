@@ -85,18 +85,27 @@ struct ResourcesView: View {
                     }
                 }
 
-                Section("已安装模块") {
-                    if store.modules.isEmpty {
+                // 已安装模块按 manifest.adult 分组：
+                // 非 18+ 在前、18+ 在后，组内保持
+                // 原有顺序；空组不显示
+                if store.modules.isEmpty {
+                    Section("已安装模块") {
                         Text("还没有安装站源模块。点「添加模块」，选择本地文件或输入下载地址安装。")
                             .foregroundStyle(.secondary)
                     }
-                    ForEach(store.modules) { module in
-                        moduleRow(module)
-                            .listRowInsets(EdgeInsets(
-                                top: 6, leading: 14,
-                                bottom: 6, trailing: 14
-                            ))
-                    }
+                } else {
+                    installedModuleSection(
+                        title: "已安装模块 · 非 18+",
+                        modules: store.modules.filter {
+                            $0.manifest?.adult != true
+                        }
+                    )
+                    installedModuleSection(
+                        title: "已安装模块 · 18+",
+                        modules: store.modules.filter {
+                            $0.manifest?.adult == true
+                        }
+                    )
                 }
             }
             .navigationTitle("资源")
@@ -155,6 +164,39 @@ struct ResourcesView: View {
                 Text("该站源的追剧、观看记录和已下载视频会保留，但在重新安装前不再显示，正在下载的集会暂停。")
             }
         }
+    }
+
+    /// 已安装模块的一个分组（非 18+ / 18+）：
+    /// 空组整段不渲染
+    @ViewBuilder
+    private func installedModuleSection(
+        title: String, modules: [InstalledModule]
+    ) -> some View {
+        if !modules.isEmpty {
+            Section(title) {
+                ForEach(modules) { module in
+                    moduleRow(module)
+                        .listRowInsets(EdgeInsets(
+                            top: 6, leading: 14,
+                            bottom: 6, trailing: 14
+                        ))
+                }
+            }
+        }
+    }
+
+    /// 18+ 标记徽标（已安装行与仓库行共用）
+    private var adultBadge: some View {
+        Text("18+")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            // 内容层徽标不用玻璃（批次 B）
+            .background(
+                Color.orange.opacity(0.12),
+                in: Capsule()
+            )
     }
 
     /// 小胶囊按钮（同 MineView capsuleLabel 风格）：
@@ -220,6 +262,9 @@ struct ResourcesView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                        if module.manifest?.adult == true {
+                            adultBadge
+                        }
                         if isCurrent {
                             Text("当前")
                                 .font(.caption2.weight(.semibold))
@@ -550,59 +595,92 @@ struct ResourcesView: View {
     /// 中 / 拉取失败（可重试）/ 仓库为空 / 模块列表；
     /// 已有旧清单时重拉不清空列表，避免面板闪一下
     /// 变空白，失败也保留旧列表能继续装
+    @ViewBuilder
     private var catalogSection: some View {
-        Section {
-            if catalogModules.isEmpty,
-               catalogLoading || !catalogLoadAttempted {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("正在拉取模块仓库…")
-                        .foregroundStyle(.secondary)
-                }
-                .frame(minHeight: 44)
-                .transition(.opacity)
-            } else if catalogModules.isEmpty, let catalogError {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(catalogError)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Button {
-                        Task { await loadCatalog() }
-                    } label: {
-                        capsuleLabel("重试", systemImage: "arrow.clockwise")
+        if catalogModules.isEmpty {
+            Section {
+                if catalogLoading || !catalogLoadAttempted {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在拉取模块仓库…")
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain)
-                }
-                .transition(.opacity)
-            } else if catalogModules.isEmpty {
-                // 真空（拉到了但清单为空）也带重试钮：
-                // 关面板快速重开等竞态下不至于停在假
-                // 空状态没处点
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("仓库里暂时没有模块。")
-                        .foregroundStyle(.secondary)
-                    Button {
-                        Task { await loadCatalog() }
-                    } label: {
-                        capsuleLabel("重试", systemImage: "arrow.clockwise")
+                    .frame(minHeight: 44)
+                    .transition(.opacity)
+                } else if let catalogError {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(catalogError)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            Task { await loadCatalog() }
+                        } label: {
+                            capsuleLabel("重试", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                    .transition(.opacity)
+                } else {
+                    // 真空（拉到了但清单为空）也带重试钮：
+                    // 关面板快速重开等竞态下不至于停在假
+                    // 空状态没处点
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("仓库里暂时没有模块。")
+                            .foregroundStyle(.secondary)
+                        Button {
+                            Task { await loadCatalog() }
+                        } label: {
+                            capsuleLabel("重试", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .transition(.opacity)
                 }
-                .transition(.opacity)
-            } else {
-                ForEach(catalogModules) { module in
-                    catalogRow(module)
-                }
+            } header: {
+                Text("模块仓库")
+            } footer: {
+                Text("模块来自 GitHub 仓库 chengbut/lvguo-video 的 module-config 目录，点「安装」即下载安装；仓库更新后这里会出现「更新」。")
             }
-        } header: {
-            Text("模块仓库")
-        } footer: {
-            Text("模块来自 GitHub 仓库 chengbut/lvguo-video 的 module-config 目录，点「安装」即下载安装；仓库更新后这里会出现「更新」。")
+        } else {
+            // 仓库列表同样按清单 adult 分组：非 18+
+            // 在前、18+ 在后，组内保持清单顺序，
+            // 空组不显示；说明页脚只挂最后一组
+            catalogModuleSection(
+                title: "模块仓库 · 非 18+",
+                modules: catalogModules.filter { !$0.adult },
+                showFooter: catalogModules.allSatisfy { !$0.adult }
+            )
+            catalogModuleSection(
+                title: "模块仓库 · 18+",
+                modules: catalogModules.filter { $0.adult },
+                showFooter: catalogModules.contains { $0.adult }
+            )
         }
     }
 
-    /// 仓库里的一行：名字 + 版本（+ 成人徽标）/
+    /// 仓库列表的一个分组（非 18+ / 18+）
+    @ViewBuilder
+    private func catalogModuleSection(
+        title: String, modules: [CatalogModule],
+        showFooter: Bool
+    ) -> some View {
+        if !modules.isEmpty {
+            Section {
+                ForEach(modules) { module in
+                    catalogRow(module)
+                }
+            } header: {
+                Text(title)
+            } footer: {
+                if showFooter {
+                    Text("模块来自 GitHub 仓库 chengbut/lvguo-video 的 module-config 目录，点「安装」即下载安装；仓库更新后这里会出现「更新」。")
+                }
+            }
+        }
+    }
+
+    /// 仓库里的一行：名字 + 版本（+ 18+ 徽标）/
     /// 说明 / 大小，行尾按钮按安装状态走——未装
     /// 「安装」、装了但仓库版更新「更新」、已是最新
     /// 「已安装」禁用。状态直接读 store.modules，
@@ -624,18 +702,8 @@ struct ResourcesView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                    if module.adult == true {
-                        Text("成人")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            // 内容层徽标不用玻璃（与「当前」
-                            // 徽标同口径，批次 B）
-                            .background(
-                                Color.orange.opacity(0.12),
-                                in: Capsule()
-                            )
+                    if module.adult {
+                        adultBadge
                     }
                 }
                 // description 非可选、空串表示清单没给
