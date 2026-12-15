@@ -295,7 +295,7 @@ fun LoginWebViewScreen(
                             var flexCenter=(cs.display==='flex'||
                             cs.display==='inline-flex')&&
                             cs.alignItems==='center';
-                            var big=r.width>=200&&r.height>=200;
+                            var big=r.width>=200&&r.height>=120;
                             var full=r.width>=vw-2&&r.height>=vh-2;
                             if(big&&full&&flexCenter){
                             var now=input.getBoundingClientRect();
@@ -332,6 +332,15 @@ fun LoginWebViewScreen(
                             }
                             el=el.parentElement;}
                             }
+                            for(var j=0;j<inputs.length;j++){
+                            var fr=inputs[j].getBoundingClientRect();
+                            if(fr.width>=40&&fr.height>=10&&
+                            (fr.top<8||fr.bottom>vh)){
+                            try{inputs[j].scrollIntoView(
+                            {block:'start'});}catch(e){}
+                            try{window.scrollBy(0,fr.top-16);}
+                            catch(e){}
+                            fixed++;break;}}
                             return fixed;};
                             window.__lvguoFixLoginModal=fix;
                             var n=fix();

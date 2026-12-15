@@ -6656,7 +6656,7 @@ class AppState(context: Context) {
                     }
                     val manifest = engine.manifest
                     fun fetchHistory(): Any? {
-                        val payload = JSONObject().put("limit", 100)
+                        val payload = JSONObject().put("limit", 1000) // 342 云端489条，100拉不全
                         return when {
                             manifest.hasHistorySyncEntry ->
                                 engine.account(
@@ -6815,9 +6815,18 @@ class AppState(context: Context) {
         ) {
             return HistoryPushOutcome("unsupported")
         }
+        // 342 增量回推：只推水位后变更（首推水位0），单轮封顶
+        // 200 条最新；全量回推 300+ 条模块限速写回必超时。
+        val watermark = settingsStore.getString(
+            "historyPushWatermark:$moduleId",
+        ).toLongOrNull() ?: 0L
+        val changed = historyStore.entries
+            .filter { it.source == moduleId && it.updatedAt > watermark }
+            .sortedByDescending { it.updatedAt }
+            .take(200)
+        val maxSentAt = changed.maxOfOrNull { it.updatedAt } ?: watermark
         val items = JSONArray()
-        for (entry in historyStore.entries) {
-            if (entry.source != moduleId) continue
+        for (entry in changed) {
             items.put(
                 JSONObject()
                     .put("id", entry.resolvedSourceId)
@@ -6844,6 +6853,7 @@ class AppState(context: Context) {
         // 宿主墓碑仍拦本地复活。
         for ((dramaId, deletedAt) in historyStore.tombstones) {
             if (!dramaId.startsWith("$moduleId:")) continue
+            if (deletedAt <= watermark) continue
             val sourceId = dramaId.substringAfter(":", dramaId)
             items.put(
                 JSONObject()
@@ -6866,6 +6876,11 @@ class AppState(context: Context) {
             )
             return HistoryPushOutcome("failed", items.length())
         }
+        if (result.accepted > 0 && maxSentAt > watermark) {
+            settingsStore.put(
+                "historyPushWatermark:$moduleId", maxSentAt.toString(),
+            )
+        }
         return HistoryPushOutcome("ok", items.length(), result)
     }
 
@@ -6885,7 +6900,14 @@ class AppState(context: Context) {
             )
         }
         val data = dict.opt("data")
-        return if (data == null || data === JSONObject.NULL) dict else data
+        if (data == null || data === JSONObject.NULL) return dict
+        // 342 信封可能双层嵌套 {ok,data:{ok,data:{items}}}，递归解
+        val inner = data as? JSONObject
+        return if (inner != null && (inner.has("ok") || inner.has("data"))) {
+            unwrapAccountEnvelope(inner)
+        } else {
+            data
+        }
     }
 
     /**

@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 341 // 模块出错自愈 版本包地址避旧缓存 自动更新失败重试 安装探活重试
-        versionName = "2.6.2"
+        versionCode = 342 // 2.7.0 日记最后修复 同步头像抖音类别选季历史
+        versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

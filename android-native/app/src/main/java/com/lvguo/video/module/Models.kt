@@ -668,9 +668,27 @@ private fun seasonEntryFrom(
     val title = ModuleJson.str(item.opt("title"))
     val remark = ModuleJson.str(item.opt("remark"))
     val parsed = SeriesSeason.parse(title)
+    // 342 显式季号优先（对齐 iOS 日记修复）：红果 seasons()
+    // 每项带权威 number=index+1，标题常是专辑名不带季标记、
+    // remark 是集数；忽略 number 只解析标题时 10 项只建 1 季。
+    val explicit = listOf(
+        "number", "season", "seasonNumber", "season_number",
+        "seasonIndex", "season_index",
+    ).firstNotNullOfOrNull { key ->
+        val v = ModuleJson.int(item.opt(key))
+        v.takeIf { it in 1..999 }
+    } ?: item.optJSONObject("drama")?.let { drama ->
+        listOf("number", "season", "seasonNumber").firstNotNullOfOrNull { key ->
+            ModuleJson.int(drama.opt(key)).takeIf { it in 1..999 }
+        }
+    }
     val season: Int
     val label: String
     when {
+        explicit != null -> {
+            season = explicit
+            label = "第 $season 季"
+        }
         parsed != null -> {
             season = parsed.season
             label = parsed.label

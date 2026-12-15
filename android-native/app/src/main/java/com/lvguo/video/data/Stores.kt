@@ -128,7 +128,7 @@ data class HistoryEntry(
 
 /**
  * 历史/收藏存储：SharedPreferences + JSON 数组（对齐 iOS HistoryStore）。
- * 收藏是历史条目的标记位（favorites 为过滤视图），上限 300 条，
+ * 收藏是历史条目的标记位（favorites 为过滤视图），上限 1000 条（342：云端 489 条，300 会截断丢历史），
  * 截断时优先保护收藏条目。方法线程安全，可在任意线程调用。
  */
 class HistoryStore(context: Context) {
@@ -297,7 +297,7 @@ class HistoryStore(context: Context) {
         private const val PREFS_NAME = "lvguo_data"
         private const val KEY_HISTORY = "history"
         private const val KEY_TOMBSTONES = "history_tombstones"
-        const val LIMIT = 300
+        const val LIMIT = 1000
     }
 }
 
