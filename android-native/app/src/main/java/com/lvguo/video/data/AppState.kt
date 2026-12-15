@@ -47,6 +47,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -484,6 +485,11 @@ class AppState(context: Context) {
     private var homePage = 0
     private var homeGeneration = 0
     private var searchGeneration = 0
+    // 305 搜索/建议任务句柄：新请求取消旧的，阻塞调用走
+    // runInterruptible 才能真正中断 future.get 腾池位
+    private var searchJob: Job? = null
+    private var suggestionsJob: Job? = null
+    private var lastSuggestionsQuery = ""
     private var searchPage = 0
     private var detailRequestId = ""
     private var suggestionsGeneration = 0
@@ -1695,11 +1701,15 @@ class AppState(context: Context) {
         searchHistory = (listOf(q) + searchHistory.filter { it != q }).take(20)
         settingsStore.put("searchHistory", JSONArray(searchHistory).toString())
         val generation = ++searchGeneration
+        // 305 正式搜索先掐建议与旧搜索，不排队等过期请求
+        suggestionsJob?.cancel()
+        clearSearchSuggestions()
+        searchJob?.cancel()
         searchLoading = true
         searchError = ""
-        scope.launch {
+        searchJob = scope.launch {
             try {
-                val page = withContext(Dispatchers.IO) {
+                val page = runInterruptible(Dispatchers.IO) {
                     val engine = moduleStore.currentEngine()
                         ?: throw ModuleException(
                             "还没有可用的站源模块，先去「资源」页安装。"
@@ -1711,7 +1721,7 @@ class AppState(context: Context) {
                 searchPage = 1
                 searchHasMore = page.hasMore
                 searchError = page.warning
-                CoverLoader.prefetch(searchResults.map { it.coverUrl })
+                CoverLoader.prefetch(searchResults.take(12).map { it.coverUrl }) // 305 预取封顶12
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1749,7 +1759,7 @@ class AppState(context: Context) {
                 searchHasMore = page.hasMore
                 searchError = page.warning
                 // 只预取新一页（旧页封面已预取过，同 iOS 批次 B）
-                CoverLoader.prefetch(page.items.map { it.coverURL })
+                CoverLoader.prefetch(page.items.take(12).map { it.coverURL }) // 305 预取封顶12
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1810,15 +1820,20 @@ class AppState(context: Context) {
      */
     fun requestSearchSuggestions(query: String) {
         val q = query.trim()
+        // 305 同词去重 + 取消上一个建议任务（原只防抖不取消，
+        // 打字停顿几次过期建议占满 4 实例堵住正式搜索）
+        if (q == lastSuggestionsQuery && q.isNotEmpty()) return
+        lastSuggestionsQuery = q
         val generation = ++suggestionsGeneration
+        suggestionsJob?.cancel()
         if (q.isEmpty() || !currentModuleSupportsSuggestions) {
             searchSuggestions = emptyList()
             return
         }
-        scope.launch {
-            delay(250)
+        suggestionsJob = scope.launch {
+            delay(350)
             if (generation != suggestionsGeneration) return@launch
-            val items = withContext(Dispatchers.IO) {
+            val items = runInterruptible(Dispatchers.IO) {
                 runCatching {
                     moduleStore.currentEngine()?.suggestions(q).orEmpty()
                 }.getOrDefault(emptyList())
@@ -1831,6 +1846,8 @@ class AppState(context: Context) {
 
     fun clearSearchSuggestions() {
         suggestionsGeneration++
+        suggestionsJob?.cancel()
+        lastSuggestionsQuery = ""
         searchSuggestions = emptyList()
     }
 
@@ -2623,8 +2640,8 @@ class AppState(context: Context) {
             if (target !in 0 until total) continue
             launchNeighborPrefetch(
                 drama, target,
+                // 305 下一集恒优先于下下集（原正常档同为2靠序号）
                 priority = when {
-                    !burst -> 2
                     offset == 1 -> 1
                     offset == 2 -> 2
                     else -> 3

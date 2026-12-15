@@ -396,6 +396,7 @@ class MpvEngine private constructor(
         // Subprocess failed: init 盖住真因还白等一轮；
         // 本内核只播加密 MP4 直链，永不需要 yt-dlp
         setOption("ytdl", "no")
+        setOption("sid", "no") // 305 字幕显示已删
         setOption("cache", "yes")
         setOption("cache-secs", "30")
         setOption("demuxer-max-bytes", "32MiB")
@@ -408,7 +409,7 @@ class MpvEngine private constructor(
         // 持续门槛防闪烁（PlayerScreen bufferingShown）
         setOption("cache-pause-wait", "1")
         setOption("stream-buffer-size", "4MiB")
-        setOption("network-timeout", "20")
+        setOption("network-timeout", "12") // 305 死链快失败换源，原20s
         setOption("hr-seek", "no")
         // 不让 mpv 自己抢音频焦点策略/音量键，UI 层管
         setOption("keep-open", "no")
@@ -988,7 +989,7 @@ class MpvEngine private constructor(
         // 266 attach 后 300/800ms 复检：vo 重开/首帧信号
         // 都是异步的，attach 瞬间查不到不等于没画面，
         // 别等 UI 轮询/看门狗才撤海报
-        for (delayMs in longArrayOf(300L, 800L)) {
+        for (delayMs in longArrayOf(100L, 200L, 400L, 800L)) { // 305 首帧认帧加密，少晚一拍
             main.postDelayed({
                 if (!released && surfaceAttached &&
                     attachedSurface === surface
@@ -1312,11 +1313,6 @@ class MpvEngine private constructor(
         }
     }
 
-    fun setSubtitleDelayMs(ms: Long) {
-        if (!released) {
-            runCatching { mpv.setPropertyDouble("sub-delay", ms / 1000.0) }
-        }
-    }
 
     /**
      * 释放回单例池（256 起播优化）：libmpv 创建+init 是
@@ -1368,7 +1364,7 @@ class MpvEngine private constructor(
         runCatching { mpv.setPropertyString("vo", "null") }
         runCatching { mpv.detachSurface() }
         synchronized(poolLock) {
-            if (parkedEngines.size < 1 && this !in parkedEngines) {
+            if (parkedEngines.size < 2 && this !in parkedEngines) { // 305 停放2台，feed当前+下一页各一台免冷建
                 parked = true
                 parkedEngines.add(this)
                 return
@@ -1513,13 +1509,17 @@ class MpvEngine private constructor(
             }
         }
 
-        /** 应用启动后后台预热一个引擎进池，首播免 init 等待。 */
+        /** 应用启动后后台预热两台引擎进池，首播+预载免 init。 */
         fun prewarm(context: Context) {
             Thread {
-                synchronized(poolLock) {
-                    if (parkedEngines.isNotEmpty()) return@Thread
+                // 305 预热2台：feed 当前页与下一页预载各需一台，
+                // 原只预热1台，预载引擎现冷建文件载入慢一倍
+                repeat(2) {
+                    synchronized(poolLock) {
+                        if (parkedEngines.size >= 2) return@Thread
+                    }
+                    create(context, object : Listener {})?.release()
                 }
-                create(context, object : Listener {})?.release()
             }.apply { isDaemon = true; name = "mpv-prewarm" }.start()
         }
 

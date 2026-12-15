@@ -168,7 +168,16 @@ class ModuleEngine(
 
     /** search(page, query) → 同 catalogPage 的分页结构。 */
     fun search(page: Int, query: String): DramaPage =
-        DramaPage.parse(call("search", JSONArray().put(page).put(query)), manifest.id)
+        // 305 搜索卡：原默认 NORMAL 优先级+60s 超时，排在
+        // 过期建议/feed 预取后面且不能扩容。用户显式搜索
+        // 提 DETAIL（可扩容），超时 20s 快速失败可重试
+        DramaPage.parse(
+            call(
+                "search", JSONArray().put(page).put(query),
+                timeoutMs = 20_000L, priority = PRIORITY_DETAIL,
+            ),
+            manifest.id,
+        )
 
     /** detail(sourceId) → {drama, chapters}。 */
     fun detail(sourceId: String): DramaDetail {
@@ -281,7 +290,11 @@ class ModuleEngine(
      */
     fun suggestions(query: String): List<String> {
         if (!supportsSuggestions || query.isBlank()) return emptyList()
-        val result = call("suggestions", JSONArray().put(query))
+        // 305 建议最低优先+3s 短超时：过期建议不许占池堵搜索
+        val result = call(
+            "suggestions", JSONArray().put(query),
+            timeoutMs = 3_000L, priority = PRIORITY_LOW,
+        )
         val array = when (result) {
             is JSONArray -> result
             is JSONObject -> result.optJSONArray("items") ?: return emptyList()

@@ -53,7 +53,6 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
-import android.media.audiofx.Equalizer
 import android.os.Build
 import android.util.Rational
 import androidx.compose.foundation.background
@@ -97,8 +96,6 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -151,7 +148,6 @@ import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
-import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -212,7 +208,7 @@ private val VIDEO_FIT_KEYS = listOf(
 
 /**
  * 播放页（Media3 ExoPlayer）：播放/暂停、进度、±10秒、倍速、画质常显与切换、
- * 选集、8 档画面比例、字幕/音轨切换、EQ、定时停止、锁定、手势
+ * 选集、8 档画面比例、定时停止、锁定、手势
  * （双击快进退/长按倍速）、时钟叠加（286 右上不显网速）、跳片头片尾、横屏、小窗、
  * 后台播放（退后台进 PiP 或继续出声）。控件玻璃化。
  * variants 为空/不属于当前集时回调 onNeedVariants 让数据层 resolveMedia；
@@ -289,23 +285,23 @@ fun PlayerScreen(
     var aspectIndex by remember(videoFit) { mutableIntStateOf(VIDEO_FIT_KEYS.indexOf(videoFit).coerceAtLeast(0)) }
     var locked by remember { mutableStateOf(false) }
     var sleepMinutes by remember { mutableIntStateOf(0) }
-    var trackTick by remember { mutableIntStateOf(0) }
-    var showTracks by remember { mutableStateOf(false) }
-    var showEq by remember { mutableStateOf(false) }
-    // Batch 8：投屏面板 / 音频模式 / 字幕延迟 / TV 数字键选集
+    // 305 字幕/音轨功能与显示已删
+    // 305 均衡器功能与显示已删
+    // Batch 8：投屏面板 / 音频模式 / TV 数字键选集
     var showCast by remember { mutableStateOf(false) }
     var audioModeOverride by remember(request.drama.id) {
         mutableStateOf<Boolean?>(null)
     }
     var hasVideoTrack by remember { mutableStateOf(true) }
-    var subtitleDelayMs by remember(request.drama.id) { mutableLongStateOf(0L) }
-    var cueEvents by remember(request.drama.id) {
-        mutableStateOf<List<Pair<Long, List<String>>>>(emptyList())
-    }
     var tvNumberBuffer by remember { mutableStateOf("") }
     // iOS 对齐：overlay chrome 显隐 + 二级面板（齿轮设置 / 选集）
     var chromeVisible by remember { mutableStateOf(true) }
     var showSettings by remember { mutableStateOf(false) }
+    // 305 点画质只弹画质、点倍速只弹倍速（不再开整设置面板/轮换）
+    var showQualityPanel by remember { mutableStateOf(false) }
+    var showSpeedPanel by remember { mutableStateOf(false) }
+    // 305 音频模式状态引用（生命周期回调在 audioOnly 定义前注册）
+    val audioOnlyRef = remember { object { var v = false } }
     var showEpisodes by remember { mutableStateOf(false) }
     var interactionTick by remember { mutableIntStateOf(0) }
     fun pokeChrome() { chromeVisible = true; interactionTick++ }
@@ -718,25 +714,6 @@ fun PlayerScreen(
         }
     }
 
-    // EQ：绑 ExoPlayer 的 audioSession（设备不支持时静默无 EQ）
-    val equalizer = remember(player) {
-        runCatching {
-            Equalizer(0, player.audioSessionId).apply { enabled = true }
-        }.getOrNull()
-    }
-    var eqEnabled by remember { mutableStateOf(true) }
-    var eqLevels by remember(equalizer) {
-        mutableStateOf<List<Int>>(
-            if (equalizer == null) {
-                emptyList<Int>()
-            } else {
-                (0 until equalizer.numberOfBands.toInt()).map { band ->
-                    equalizer.getBandLevel(band.toShort()).toInt()
-                }
-            }
-        )
-    }
-
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             // mpv 播时系统内核已停住让位，其回调一律不许
@@ -791,24 +768,10 @@ fun PlayerScreen(
             override fun onTracksChanged(
                 tracks: androidx.media3.common.Tracks,
             ) {
-                trackTick++
                 // 音频模式判定（4.28）：有音轨无视频轨 = 纯音频源
                 hasVideoTrack = tracks.groups.any {
                     it.type == C.TRACK_TYPE_VIDEO && it.length > 0
                 }
-            }
-            override fun onCues(
-                cueGroup: androidx.media3.common.text.CueGroup,
-            ) {
-                // 字幕延迟（4.5）：cue 到达时按当前延迟排队，叠加层
-                // 到点再显示；延迟为 0 时走 PlayerView 内置字幕视图，
-                // 这里只记队列不渲染。负延迟做不到（cue 未到无从
-                // 提前显示，Media3 只输出当前 cue），故 UI 只给正延迟。
-                val texts = cueGroup.cues.mapNotNull {
-                    it.text?.toString()?.takeIf { text -> text.isNotBlank() }
-                }
-                val showAt = curPosMs() + subtitleDelayMs
-                cueEvents = (cueEvents + (showAt to texts)).takeLast(60)
             }
             override fun onPlayerError(error: PlaybackException) {
                 if (mpvEngine != null) return
@@ -836,7 +799,6 @@ fun PlayerScreen(
                 onProgress(chapterIndex, curPosMs(), durationMs)
             }
             player.removeListener(listener)
-            runCatching { equalizer?.release() }
             // player 归 PlaybackHolder 所有，退页不释放（后台/小窗续播）；
             // 显式返回/PiP 关闭由 onBack 路径 release
         }
@@ -962,6 +924,8 @@ fun PlayerScreen(
                         ?.isInPictureInPictureMode == true
                     when {
                         inPip -> Unit // 小窗中继续播
+                        // 305 音频模式不进小窗，后台直接续播
+                        audioOnlyRef.v -> Unit
                         // 271 ON_PAUSE 不暂停（弹窗/多窗误判），
                         // 只尝试进小窗；真后台 ON_STOP 才暂停
                         autoPip -> PipController.enterPip?.invoke()
@@ -981,7 +945,7 @@ fun PlayerScreen(
                         ?.isInPictureInPictureMode == true
                     appForeground = inPip
                     mpvEngine?.appForeground = inPip
-                    if (!backgroundPlay && !inPip) doPause()
+                    if (!backgroundPlay && !inPip && !audioOnlyRef.v) doPause() // 305 音频模式后台续播
                 }
                 else -> Unit
             }
@@ -1041,7 +1005,6 @@ fun PlayerScreen(
         }
         resetRecoveryBudget()
         failureText = ""; errorText = ""
-        cueEvents = emptyList()
         overrideVariant = null; overrideChapter = -1
         variantIndex = 0
         pendingStartMs = startMs
@@ -1618,7 +1581,6 @@ fun PlayerScreen(
                     request.drama.source.ifEmpty { null },
                 ),
             )
-            engine.setSubtitleDelayMs(subtitleDelayMs)
             return@LaunchedEffect
         }
         // 系统内核路径：先放掉 mpv（切集/换清晰度跨核时）
@@ -1786,16 +1748,13 @@ fun PlayerScreen(
             }
             // 267 轮询 500->250ms：进度/首帧判定/看门狗
             // 响应翻倍，仍远低于逐帧开销
-            delay(if (abAMs != null && abBMs != null || subtitleDelayMs > 0) 100L else 250L)
+            delay(if (abAMs != null && abBMs != null) 100L else 250L)
         }
     }
     LaunchedEffect(mpvEngine, appForeground) {
         mpvEngine?.appForeground = appForeground
     }
     LaunchedEffect(player, mpvEngine, speed) { applySpeed(speed) }
-    LaunchedEffect(mpvEngine, subtitleDelayMs) {
-        mpvEngine?.setSubtitleDelayMs(subtitleDelayMs)
-    }
 
     // 定时停止
     LaunchedEffect(sleepMinutes) {
@@ -1853,12 +1812,14 @@ fun PlayerScreen(
     // 仅播放中/就绪/未卡顿/无面板/未拖进度时隐藏，TV 不隐藏
     LaunchedEffect(
         chromeVisible, playing, buffering, scrubbing, locked,
-        showSettings, showEpisodes, showTracks, showEq, showCast,
+        showSettings, showEpisodes, showCast,
+        showQualityPanel, showSpeedPanel,
         failureText, recovering, interactionTick, isTv,
     ) {
         if (chromeVisible && playing && !buffering && !scrubbing &&
-            !locked && !showSettings && !showEpisodes && !showTracks &&
-            !showEq && !showCast && failureText.isBlank() &&
+            !locked && !showSettings && !showEpisodes &&
+            !showQualityPanel && !showSpeedPanel &&
+            !showCast && failureText.isBlank() &&
             !recovering && !isTv
         ) {
             delay(5_000)
@@ -1877,6 +1838,16 @@ fun PlayerScreen(
             listOf(".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg")
                 .any { url.endsWith(it) } ||
             (!hasVideoTrack && firstFrameSeen)
+    }
+    // 305 音频模式优化：同步引用给生命周期回调；音频时不
+    // 强制常亮（可息屏听），切回视频恢复常亮口径
+    LaunchedEffect(audioOnly, playing) {
+        audioOnlyRef.v = audioOnly
+        if (audioOnly) {
+            context.findActivity()?.window?.clearFlags(
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+            )
+        }
     }
     val aspect = ASPECT_OPTIONS[aspectIndex]
     // iOS 对齐：全屏黑底 + overlay chrome，安全区取系统栏/刘海并集
@@ -1931,9 +1902,8 @@ fun PlayerScreen(
                     update = {
                         it.setResizeMode(aspect.resizeMode)
                         if (it.player !== player) it.player = player
-                        // 字幕延迟>0 时藏内置字幕视图，改走延迟叠加层（4.5）
-                        it.subtitleView?.visibility =
-                            if (subtitleDelayMs > 0) View.GONE else View.VISIBLE
+                        // 305 字幕显示已删：内置字幕视图恒藏
+                        it.subtitleView?.visibility = View.GONE
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -2028,7 +1998,7 @@ fun PlayerScreen(
                                     true
                                 }
                                 KeyEvent.KEYCODE_MENU -> {
-                                    // 菜单键开/关设置面板（含字幕音轨/延迟）
+                                    // 菜单键开/关设置面板
                                     showSettings = !showSettings
                                     pokeChrome()
                                     true
@@ -2036,10 +2006,10 @@ fun PlayerScreen(
                                 KeyEvent.KEYCODE_BACK -> {
                                     when {
                                         showCast -> showCast = false
+                                        showQualityPanel -> showQualityPanel = false
+                                        showSpeedPanel -> showSpeedPanel = false
                                         showEpisodes -> showEpisodes = false
                                         showSettings -> showSettings = false
-                                        showTracks -> showTracks = false
-                                        showEq -> showEq = false
                                         locked -> locked = false
                                         else -> {
                                             releaseMpv(); PlaybackHolder.release(context)
@@ -2112,9 +2082,8 @@ fun PlayerScreen(
                     update = {
                         it.setResizeMode(aspect.resizeMode)
                         if (it.player !== player) it.player = player
-                        // 字幕延迟>0 时藏内置字幕视图，改走延迟叠加层（4.5）
-                        it.subtitleView?.visibility =
-                            if (subtitleDelayMs > 0) View.GONE else View.VISIBLE
+                        // 305 字幕显示已删：内置字幕视图恒藏
+                        it.subtitleView?.visibility = View.GONE
                     },
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -2137,8 +2106,8 @@ fun PlayerScreen(
                     if (request.drama.coverUrl.isNotBlank()) {
                         CoverImage(
                             request.drama.coverUrl, request.drama.title,
-                            Modifier.size(150.dp)
-                                .clip(RoundedCornerShape(16.dp)),
+                            Modifier.size(190.dp) // 305 音频封面加大
+                                .clip(RoundedCornerShape(20.dp)),
                         )
                         Spacer(Modifier.height(12.dp))
                     }
@@ -2154,34 +2123,17 @@ fun PlayerScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    Spacer(Modifier.height(8.dp))
                     Text(
-                        if (playing) "音频播放中" else "已暂停",
-                        color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp,
-                    )
-                }
-            }
-            // 字幕延迟叠加层（4.5）：延迟>0 时按排队时刻显示当前 cue
-            if (subtitleDelayMs > 0) {
-                val currentCues = cueEvents
-                    .lastOrNull { it.first <= positionMs }?.second.orEmpty()
-                if (currentCues.isNotEmpty()) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.align(Alignment.BottomCenter)
-                            .padding(bottom = (if (isLandscape) 118.dp else 172.dp) + safeBottom, start = 24.dp, end = 24.dp)
+                        if (playing) "音频播放中 · 可息屏/后台听" else "已暂停",
+                        color = Color.White, fontSize = 12.sp,
+                        modifier = Modifier
                             .background(
                                 Color.Black.copy(alpha = 0.55f),
-                                RoundedCornerShape(8.dp),
+                                RoundedCornerShape(50),
                             )
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        currentCues.forEach { text ->
-                            Text(
-                                text, color = Color.White, fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                    )
                 }
             }
             // 手势层（对齐 iOS 仲裁）：双击外侧 1/4 快进退/中间播停，
@@ -2648,7 +2600,7 @@ fun PlayerScreen(
                             Color.Black.copy(alpha = 0.65f),
                             RoundedCornerShape(50),
                         )
-                        .clickable { pokeChrome(); showSettings = true }
+                        .clickable { pokeChrome(); showQualityPanel = true } // 305 只弹画质
                         .padding(horizontal = 9.dp, vertical = 3.dp),
                 )
             }
@@ -2909,19 +2861,14 @@ fun PlayerScreen(
                         modifier = Modifier.weight(1f)
                             .padding(start = 2.dp, end = 8.dp),
                     )
-                    // 301 去右上时间,设置挪右下
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        Box(
-                            Modifier.size(44.dp).clickable {
-                                pokeChrome()
-                                buildPipParams()?.let { params ->
-                                    context.findActivity()
-                                        ?.let { runCatching { it.enterPictureInPictureMode(params) } }
-                                }
-                            },
-                            contentAlignment = Alignment.Center,
-                        ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
-                    }
+                    // 305 设置与小窗互换：设置上移顶栏右端
+                    // （横屏顶栏同样显示设置，底栏小窗在右端）
+                    Box(
+                        Modifier.size(44.dp).clickable {
+                            pokeChrome(); showSettings = true
+                        },
+                        contentAlignment = Alignment.Center,
+                    ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
                 }
                 // 锁定钮：左中，安全区 +10
                 Box(
@@ -2973,10 +2920,8 @@ fun PlayerScreen(
                             Modifier.heightIn(min = toolbarHeight)
                                 .widthIn(min = 44.dp)
                                 .clickable {
-                                    pokeChrome()
-                                    val speeds = listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
-                                    val next = speeds[(speeds.indexOf(speed) + 1) % speeds.size]
-                                    speed = next; onSpeedChange(next); gestureText = "倍速 ${next}x"
+                                    // 305 点倍速只弹倍速（原点击轮换）
+                                    pokeChrome(); showSpeedPanel = true
                                 }
                                 .padding(horizontal = 4.dp),
                             contentAlignment = Alignment.Center,
@@ -3031,14 +2976,19 @@ fun PlayerScreen(
                     }
                     @Composable
                     fun SliderRow() {
+                        // 305 进度条细一点，横屏更细；容器高保触摸面积
+                        val trackH = if (isLandscape) 2.dp else 3.dp
+                        val thumbW = if (isLandscape) 24.dp else 28.dp
+                        val thumbH = if (isLandscape) 10.dp else 14.dp
                         Box(
-                            Modifier.fillMaxWidth().height(36.dp),
+                            Modifier.fillMaxWidth()
+                                .height(if (isLandscape) 30.dp else 36.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            // 轨道 h4 白 .22 / 缓冲白 .45 / 已播主题色
+                            // 轨道白 .22 / 缓冲白 .45 / 已播自绘白
                             Box(
                                 Modifier.fillMaxWidth()
-                                    .height(4.dp)
+                                    .height(trackH)
                                     .background(
                                         Color.White.copy(alpha = 0.22f),
                                         RoundedCornerShape(50),
@@ -3050,11 +3000,11 @@ fun PlayerScreen(
                             } else 0f
                             Box(
                                 Modifier.fillMaxWidth()
-                                    .height(4.dp),
+                                    .height(trackH),
                             ) {
                                 Box(
                                     Modifier.fillMaxWidth(bufferedFraction)
-                                        .height(4.dp)
+                                        .height(trackH)
                                         .background(
                                             Color.White.copy(alpha = 0.45f),
                                             RoundedCornerShape(50),
@@ -3066,6 +3016,24 @@ fun PlayerScreen(
                             } else if (durationMs > 0) {
                                 positionMs.toFloat() / durationMs
                             } else 0f
+                            // 305 已播段自绘细轨，M3 轨道全透明
+                            // （默认轨道高盖不住/对不齐细轨道）
+                            Box(
+                                Modifier.fillMaxWidth()
+                                    .height(trackH),
+                            ) {
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth(
+                                            fraction.coerceIn(0f, 1f)
+                                        )
+                                        .height(trackH)
+                                        .background(
+                                            Color.White,
+                                            RoundedCornerShape(50),
+                                        )
+                                )
+                            }
                             Slider(
                                 value = if (scrubbing) {
                                     scrubValue
@@ -3084,17 +3052,16 @@ fun PlayerScreen(
                                 },
                                 colors = SliderDefaults.colors(
                                     thumbColor = Color.Transparent,
-                                    activeTrackColor = Color.White,
+                                    activeTrackColor = Color.Transparent, // 305 已播段自绘
                                     inactiveTrackColor = Color.Transparent,
                                 ),
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                                val thumbW = 36.dp
                                 Box(
                                     Modifier.align(Alignment.CenterStart)
                                         .offset(x = (maxWidth - thumbW) * fraction.coerceIn(0f, 1f))
-                                        .size(width = thumbW, height = 22.dp)
+                                        .size(width = thumbW, height = thumbH)
                                         .background(Color.White, RoundedCornerShape(50))
                                 )
                             }
@@ -3116,7 +3083,7 @@ fun PlayerScreen(
                             }
                             Box(
                                 Modifier.heightIn(min = 48.dp).widthIn(min = 44.dp)
-                                    .clickable { pokeChrome(); showSettings = true }
+                                    .clickable { pokeChrome(); showQualityPanel = true } // 305 只弹画质
                                     .padding(horizontal = 4.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -3146,6 +3113,13 @@ fun PlayerScreen(
                             Spacer(Modifier.size(4.dp))
                             FullscreenButton()
                             Spacer(Modifier.size(4.dp))
+                            // 305 设置与小窗互换位置
+                            Box(
+                                Modifier.size(width = 44.dp, height = 48.dp)
+                                    .clickable { pokeChrome(); showSettings = true },
+                                contentAlignment = Alignment.Center,
+                            ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
+                            Spacer(Modifier.size(4.dp))
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                 Box(
                                     Modifier.size(width = 44.dp, height = 48.dp)
@@ -3160,12 +3134,6 @@ fun PlayerScreen(
                                 ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
                             }
                             Spacer(Modifier.size(4.dp))
-                            Box(
-                                Modifier.size(width = 44.dp, height = 48.dp)
-                                    .clickable { pokeChrome(); showSettings = true },
-                                contentAlignment = Alignment.Center,
-                            ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
-                            Spacer(Modifier.size(4.dp))
                         }
                     } else {
                         Row(
@@ -3176,7 +3144,7 @@ fun PlayerScreen(
                             Spacer(Modifier.weight(1f))
                             Box(
                                 Modifier.heightIn(min = 44.dp).widthIn(min = 44.dp)
-                                    .clickable { pokeChrome(); showSettings = true }
+                                    .clickable { pokeChrome(); showQualityPanel = true } // 305 只弹画质
                                     .padding(horizontal = 4.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -3213,11 +3181,20 @@ fun PlayerScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Box(
-                                Modifier.size(44.dp)
-                                    .clickable { pokeChrome(); showSettings = true },
-                                contentAlignment = Alignment.Center,
-                            ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
+                            // 305 小窗下移底栏选集行右端（与设置互换）
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                Box(
+                                    Modifier.size(44.dp)
+                                        .clickable {
+                                            pokeChrome()
+                                            buildPipParams()?.let { params ->
+                                                context.findActivity()
+                                                    ?.let { runCatching { it.enterPictureInPictureMode(params) } }
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
+                            }
                         }
                     }
                 }
@@ -3231,6 +3208,113 @@ fun PlayerScreen(
                     detectTapGestures(onTap = {})
                 }
             )
+        }
+        // ===== 305 快捷小弹窗：点画质只弹画质、点倍速只弹倍速
+        if (showSpeedPanel || showQualityPanel) {
+            Box(
+                Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.35f))
+                    .clickable {
+                        showSpeedPanel = false; showQualityPanel = false
+                    }
+            )
+            Column(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .padding(
+                        start = 12.dp + sideStart, end = 12.dp + sideEnd,
+                        bottom = safeBottom + chromeHeight + 12.dp,
+                    )
+                    .glassSurface(
+                        RoundedCornerShape(24.dp),
+                        elevation = 2.dp, specular = true, solid = true,
+                    )
+                    .background(
+                        Color(0xFF14161A).copy(alpha = 0.94f),
+                        RoundedCornerShape(24.dp),
+                    )
+                    .border(
+                        1.dp, Color.White.copy(alpha = 0.16f),
+                        RoundedCornerShape(24.dp),
+                    )
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                CompositionLocalProvider(LocalContentColor provides Color.White) {
+                Text(
+                    if (showSpeedPanel) "倍速" else "画质",
+                    fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                )
+                Spacer(Modifier.height(10.dp))
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (showSpeedPanel) {
+                        listOf(0.5f, 0.75f, 1f, 1.1f, 1.25f, 1.5f, 2f, 3f)
+                            .forEach { sp ->
+                                PlayerSettingsChip(
+                                    "${sp}x", selected = speed == sp,
+                                ) {
+                                    speed = sp; onSpeedChange(sp)
+                                    showSpeedPanel = false
+                                }
+                            }
+                    } else if (variant != null) {
+                        if (request.chapterVariants.isEmpty() &&
+                            request.variants.size > 1 &&
+                            request.variantsChapterIndex == chapterIndex
+                        ) {
+                            val groups = request.variants.withIndex()
+                                .groupBy {
+                                    it.value.label
+                                        .ifBlank { "线路${it.index + 1}" }
+                                        .uppercase()
+                                }
+                            groups.values.forEach { group ->
+                                val label = group.first().value.label
+                                    .ifBlank {
+                                        "线路${group.first().index + 1}"
+                                    }
+                                PlayerSettingsChip(
+                                    if (group.size > 1) {
+                                        "$label ×${group.size}"
+                                    } else {
+                                        label
+                                    },
+                                    selected = label.equals(
+                                        variant.label, ignoreCase = true,
+                                    ),
+                                ) {
+                                    val cur = group.indexOfFirst {
+                                        it.index == variantIndex
+                                    }
+                                    val pick = if (cur >= 0) {
+                                        group[(cur + 1) % group.size]
+                                    } else {
+                                        group.first()
+                                    }
+                                    pendingStartMs = curPosMs()
+                                    overrideVariant = null
+                                    overrideChapter = -1
+                                    variantIndex = pick.index
+                                    loadTick++
+                                    // 同档多线路连点轮换，不关弹窗
+                                    if (group.size <= 1) {
+                                        showQualityPanel = false
+                                    }
+                                }
+                            }
+                        } else {
+                            PlayerSettingsChip(
+                                variant.label.ifBlank { "默认" },
+                                selected = true,
+                            ) { showQualityPanel = false }
+                        }
+                    }
+                }
+                }
+            }
         }
         // ===== 齿轮设置面板：286 深色实体液态玻璃（近不透明
         // 深底+高光边+描边），不再透白大板；锚底部控件上方
@@ -3439,7 +3523,7 @@ fun PlayerScreen(
                         valueRange = -100f..100f,
                         colors = SliderDefaults.colors(
                             thumbColor = Color.White,
-                            activeTrackColor = Color.White,
+                            activeTrackColor = Color.Transparent, // 305 已播段自绘
                             inactiveTrackColor = Color.White.copy(alpha = 0.25f),
                         ),
                         modifier = Modifier.weight(1f).height(40.dp),
@@ -3564,7 +3648,7 @@ fun PlayerScreen(
                 modifier = Modifier.padding(top = 10.dp),
             )
         }
-        // 更多：横屏/小窗/锁定/定时/字幕音轨/EQ
+        // 更多：横屏/小窗/锁定/定时
         FlowRow(
             Modifier.fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 4.dp),
@@ -3590,10 +3674,6 @@ fun PlayerScreen(
                 }) { Text("小窗") }
             }
             OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { locked = true; showSettings = false }) { Text("锁定") }
-            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { showTracks = !showTracks }) {
-                Text("字幕/音轨")
-            }
-            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { showEq = !showEq }) { Text("均衡器") }
             OutlinedButton(
                 modifier = Modifier.height(36.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { showCast = !showCast },
@@ -3601,6 +3681,11 @@ fun PlayerScreen(
             ) { Text("投屏") }
             OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {
                 audioModeOverride = !audioOnly
+                gestureText = if (!audioOnly) {
+                    "音频模式 · 可息屏后台听"
+                } else {
+                    "视频模式"
+                }
             }) { Text(if (audioOnly) "视频模式" else "音频模式") }
             OutlinedButton(
                 modifier = Modifier.height(36.dp),
@@ -3658,238 +3743,7 @@ fun PlayerScreen(
                 ) { sleepMinutes = minutes; sleepEndEpisode = false }
             }
         }
-        // 字幕 / 音轨切换（ExoPlayer track selector）
-        if (showTracks) {
-            Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(16.dp)).border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))) {
-                Column(Modifier.padding(14.dp)) {
-                    Text("音轨", fontWeight = FontWeight.Bold)
-                    val audioGroups = player.currentTracks.groups
-                        .filter { it.type == C.TRACK_TYPE_AUDIO }
-                    if (audioGroups.isEmpty()) {
-                        Text(
-                            if (mpvEngine != null) {
-                                "libmpv 内核暂不支持音轨/字幕切换"
-                            } else {
-                                "无可选音轨"
-                            },
-                            fontSize = 12.sp,
-                            color = Color.White.copy(alpha = 0.62f),
-                        )
-                    }
-                    audioGroups.forEach { group ->
-                        for (i in 0 until group.length) {
-                            val format = group.getTrackFormat(i)
-                            val label = listOf(
-                                format.label ?: "",
-                                format.language ?: "",
-                                if (format.channelCount > 0) {
-                                    "${format.channelCount} 声道"
-                                } else {
-                                    ""
-                                },
-                            ).filter { it.isNotBlank() }.joinToString(" · ")
-                                .ifBlank { "音轨 ${i + 1}" }
-                            Row(
-                                Modifier.fillMaxWidth().clickable {
-                                    player.trackSelectionParameters =
-                                        player.trackSelectionParameters
-                                            .buildUpon()
-                                            .setOverrideForType(
-                                                TrackSelectionOverride(
-                                                    group.mediaTrackGroup, i,
-                                                )
-                                            )
-                                            .build()
-                                    trackTick++
-                                }.padding(vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    if (group.isTrackSelected(i)) "● " else "○ ",
-                                    color = Color.White,
-                                )
-                                Text(label, fontSize = 13.sp)
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    Text("字幕", fontWeight = FontWeight.Bold)
-                    val textGroups = player.currentTracks.groups
-                        .filter { it.type == C.TRACK_TYPE_TEXT }
-                    Row(
-                        Modifier.fillMaxWidth().clickable {
-                            player.trackSelectionParameters =
-                                player.trackSelectionParameters.buildUpon()
-                                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                                    .build()
-                            trackTick++
-                        }.padding(vertical = 6.dp),
-                    ) {
-                        Text("○ ", color = Color.White)
-                        Text("关闭字幕", fontSize = 13.sp)
-                    }
-                    if (textGroups.isEmpty()) {
-                        Text(
-                            "该流无内嵌字幕轨", fontSize = 12.sp,
-                            color = Color.White.copy(alpha = 0.62f),
-                        )
-                    }
-                    textGroups.forEach { group ->
-                        for (i in 0 until group.length) {
-                            val format = group.getTrackFormat(i)
-                            val label = listOf(
-                                format.label ?: "", format.language ?: "",
-                            ).filter { it.isNotBlank() }.joinToString(" · ")
-                                .ifBlank { "字幕 ${i + 1}" }
-                            Row(
-                                Modifier.fillMaxWidth().clickable {
-                                    player.trackSelectionParameters =
-                                        player.trackSelectionParameters
-                                            .buildUpon()
-                                            .setTrackTypeDisabled(
-                                                C.TRACK_TYPE_TEXT, false,
-                                            )
-                                            .setOverrideForType(
-                                                TrackSelectionOverride(
-                                                    group.mediaTrackGroup, i,
-                                                )
-                                            )
-                                            .build()
-                                    trackTick++
-                                }.padding(vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    if (group.isTrackSelected(i)) "● " else "○ ",
-                                    color = Color.White,
-                                )
-                                Text(label, fontSize = 13.sp)
-                            }
-                        }
-                    }
-                    // 字幕延迟（4.5）：0~5 秒正延迟（cue 排队到点显示；
-                    // 负延迟 Media3 拿不到未来 cue，做不到不假装）
-                    Spacer(Modifier.height(10.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "字幕延迟", fontWeight = FontWeight.Bold,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            if (subtitleDelayMs == 0L) {
-                                "无"
-                            } else {
-                                "+${"%.1f".format(subtitleDelayMs / 1000.0)} 秒"
-                            },
-                            fontSize = 13.sp,
-                        )
-                        if (subtitleDelayMs > 0) {
-                            TextButton(onClick = { subtitleDelayMs = 0L }, colors = ButtonDefaults.textButtonColors(contentColor = Color.White)) {
-                                Text("重置")
-                            }
-                        }
-                    }
-                    Slider(
-                        value = subtitleDelayMs.toFloat(),
-                        onValueChange = { subtitleDelayMs = it.toLong() },
-                        valueRange = 0f..5_000f,
-                        steps = 49,
-                        colors = SliderDefaults.colors(
-                            thumbColor = Color.White,
-                            activeTrackColor = Color.White,
-                            inactiveTrackColor = Color.White.copy(alpha = 0.25f),
-                        ),
-                    )
-                    // trackTick 参与重组，轨道变化后刷新选中态
-                    if (trackTick < 0) Text("")
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-        }
-        // EQ（android.media.audiofx.Equalizer 绑 audioSession）
-        if (showEq) {
-            Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp).background(Color.White.copy(alpha = 0.06f), RoundedCornerShape(16.dp)).border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))) {
-                Column(Modifier.padding(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "均衡器", fontWeight = FontWeight.Bold,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(
-                            checked = eqEnabled,
-                            onCheckedChange = { enabled ->
-                                eqEnabled = enabled
-                                runCatching { equalizer?.enabled = enabled }
-                            },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color.Black,
-                                checkedTrackColor = Color.White,
-                                uncheckedThumbColor = Color.White.copy(alpha = 0.7f),
-                                uncheckedTrackColor = Color.White.copy(alpha = 0.2f),
-                            ),
-                        )
-                    }
-                    if (equalizer == null) {
-                        Text(
-                            "该设备不支持均衡器", fontSize = 12.sp,
-                            color = Color.White.copy(alpha = 0.62f),
-                        )
-                    } else {
-                        val range = equalizer.bandLevelRange
-                        val minLevel = range[0].toInt()
-                        val maxLevel = range[1].toInt()
-                        eqLevels.forEachIndexed { band, level ->
-                            val freqHz = equalizer.getCenterFreq(band.toShort()) / 1000
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    if (freqHz >= 1000) {
-                                        "${freqHz / 1000}kHz"
-                                    } else {
-                                        "${freqHz}Hz"
-                                    },
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.padding(end = 8.dp),
-                                )
-                                Slider(
-                                    value = level.toFloat(),
-                                    onValueChange = { value ->
-                                        val next = eqLevels.toMutableList()
-                                        next[band] = value.toInt()
-                                        eqLevels = next
-                                        runCatching {
-                                            equalizer.setBandLevel(
-                                                band.toShort(),
-                                                value.toInt().toShort(),
-                                            )
-                                        }
-                                    },
-                                    valueRange = minLevel.toFloat()..maxLevel.toFloat(),
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = Color.White,
-                                        activeTrackColor = Color.White,
-                                        inactiveTrackColor = Color.White.copy(alpha = 0.25f),
-                                    ),
-                                    modifier = Modifier.weight(1f),
-                                )
-                                Text(
-                                    "%.1f dB".format(level / 100.0),
-                                    fontSize = 12.sp,
-                                )
-                            }
-                        }
-                        TextButton(onClick = {
-                            eqLevels = eqLevels.map { 0 }
-                            eqLevels.indices.forEach { band ->
-                                runCatching {
-                                    equalizer.setBandLevel(band.toShort(), 0)
-                                }
-                            }
-                        }, colors = ButtonDefaults.textButtonColors(contentColor = Color.White)) { Text("重置") }
-                    }
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-        }
+        // 305 字幕/音轨面板已删
         // 276 设置内不再重复铺全部选集格（选集钮开专用面板），省屏
         if (request.drama.desc.isNotBlank()) {
             Text(

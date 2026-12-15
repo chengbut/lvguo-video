@@ -500,7 +500,7 @@ private fun EyeGlassButton(
 
 /** 首页加载骨架（对齐 iOS HomeSkeletonGrid）：无缓存冷启动时格子占位+呼吸透明度。 */
 @Composable
-private fun HomeSkeletonGrid(columns: Int) {
+private fun HomeSkeletonGrid(columns: Int, topPadding: androidx.compose.ui.unit.Dp = 8.dp) {
     val transition = rememberInfiniteTransition(label = "skeleton")
     val alpha by transition.animateFloat(
         initialValue = 1f,
@@ -519,7 +519,7 @@ private fun HomeSkeletonGrid(columns: Int) {
         GridCells.Fixed(columns),
         Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha },
         contentPadding = PaddingValues(
-            start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
+            start = 16.dp, end = 16.dp, top = topPadding, bottom = 96.dp,
         ),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -645,6 +645,23 @@ fun HomeScreen(
             mode == HomeMode.FEED && !isTv && hasModule &&
             items.isNotEmpty()
         val headerButtonSize = if (feedOverlay) 36.dp else 38.dp
+        // 305 网格模式顶部改悬浮胶囊（同下方导航栏）：删源名
+        // 胶囊/标志/刷新等不起作用或重复控件，分类一排进胶囊
+        val gridTop = !fileMode && !searching && mode == HomeMode.GRID && !isTv
+        // 305 题材分类置顶：悬疑/修仙/都市/校园等源里已有的
+        // 题材排前面（宿主不硬造分类，源没有就不出现；选中后
+        // 出什么序由源 catalogPage 决定，题材类一般热度序）
+        val sortedCategories = remember(categories) {
+            val genre = listOf(
+                "悬疑", "修仙", "都市", "校园", "古装", "逆袭",
+                "重生", "甜宠", "虐恋", "霸总", "玄幻", "武侠",
+                "言情", "喜剧", "动作", "科幻", "家庭", "职场",
+            )
+            categories.sortedBy { c ->
+                val i = genre.indexOfFirst { g -> c.name.contains(g) }
+                if (i >= 0) i else genre.size
+            }
+        }
         LaunchedEffect(feedOverlay) { onFeedOverlayChange(feedOverlay) }
         @Composable
         fun HomeHeader() {
@@ -661,9 +678,8 @@ fun HomeScreen(
                     Text(sourceName, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, color = MaterialTheme.colorScheme.onSurface)
                 }
-            } else {
-                Text("绿果视频", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             }
+            // 305 去「绿果视频」标志：源名为空时顶行左侧留空
             Spacer(Modifier.weight(1f))
             // feed 真全屏顶行只留源胶囊+搜索圆钮（iOS 截图口径），
             // 眼睛/刷新钮只在非 feed 页头出现
@@ -694,7 +710,7 @@ fun HomeScreen(
             // 滚到可见（Flutter CategoryTabs ensureVisible 同意）
             val categoryListState = rememberLazyListState()
             LaunchedEffect(selectedCategoryId) {
-                val idx = categories.indexOfFirst {
+                val idx = sortedCategories.indexOfFirst {
                     it.id == selectedCategoryId
                 }
                 if (idx >= 0) {
@@ -706,11 +722,12 @@ fun HomeScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(categories, key = { it.id }) { c ->
+                items(sortedCategories, key = { it.id }) { c ->
                     Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
                         GlassChip(c.name, selected = !showRankings && c.id == selectedCategoryId, dense = true) {
-                            showRankings = false
-                            onCategory(c)
+                            // 305 重点击已选分类 = 刷新（顶行刷新钮已删）
+                            if (!showRankings && c.id == selectedCategoryId) onRefresh()
+                            else { showRankings = false; onCategory(c) }
                         }
                     }
                 }
@@ -757,7 +774,7 @@ fun HomeScreen(
         }
     Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
-        if (!searching && !feedOverlay) HomeHeader()
+        if (!searching && !feedOverlay && !gridTop && !fileMode) HomeHeader() // 305 网格/文件模式删顶行
         if (fileMode) {
             val source = fileSource
             if (source == null) {
@@ -771,6 +788,7 @@ fun HomeScreen(
             } else {
                 Column(
                     Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                        .statusBarsPadding() // 305 顶行删后自避状态栏
                         .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp),
                     // iOS fileContent VStack spacing 20
                     verticalArrangement = Arrangement.spacedBy(20.dp),
@@ -1103,7 +1121,7 @@ fun HomeScreen(
             }
             return@Column
         }
-        if (!feedOverlay) HomeChips()
+        if (!feedOverlay && !gridTop) HomeChips() // 305 网格分类进悬浮胶囊
         if (showRankings) {
             when {
                 rankingLoading && rankingItems.isEmpty() -> Column(
@@ -1126,7 +1144,7 @@ fun HomeScreen(
                     })
                 else -> LazyVerticalStaggeredGrid(
                     StaggeredGridCells.Fixed(columns), Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = if (gridTop) 84.dp else 12.dp, bottom = 96.dp), // 305 避悬浮胶囊
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalItemSpacing = 18.dp) {
                     staggeredItemsIndexed(rankingItems, key = { _, it -> it.drama.id }) { index, item ->
@@ -1160,7 +1178,7 @@ fun HomeScreen(
                 description =
                     "去「资源」页从 URL 安装一个模块，或先装内置示例模块验证链路。",
             )
-            loading && items.isEmpty() -> HomeSkeletonGrid(columns)
+            loading && items.isEmpty() -> HomeSkeletonGrid(columns, if (gridTop) 84.dp else 8.dp)
             items.isEmpty() -> EmptyState(
                 "这个分类暂时没有内容",
                 "刷新", onRefresh,
@@ -1414,7 +1432,9 @@ fun HomeScreen(
                 },
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
+                    start = 16.dp, end = 16.dp,
+                    top = if (gridTop) 84.dp else 8.dp, // 305 避悬浮胶囊
+                    bottom = 96.dp,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -1484,6 +1504,117 @@ fun HomeScreen(
                             .tvFocusHighlight(RoundedCornerShape(50))) {
                         Text("重试")
                     }
+                }
+            }
+        }
+    }
+    if (gridTop) {
+        // 305 网格顶部悬浮液态玻璃胶囊（同下方导航栏：全圆角
+        // 实底玻璃+specular，左右边距 20）：分类一排横滚 +
+        // 榜单并排 + 右端搜索钮；statusBarsPadding 自避状态栏，
+        // 不重叠。源名胶囊/标志/刷新钮已删（重点击已选分类刷新）
+        Column(
+            Modifier.align(Alignment.TopStart).fillMaxWidth()
+                .statusBarsPadding()
+        ) {
+            Row(
+                Modifier.fillMaxWidth()
+                    .padding(start = 20.dp, end = 20.dp, top = 8.dp)
+                    .height(58.dp)
+                    .glassSurface(
+                        RoundedCornerShape(50), elevation = 8.dp,
+                        specular = true, solid = true,
+                    )
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val gridListState = rememberLazyListState()
+                LaunchedEffect(selectedCategoryId, showRankings) {
+                    val idx = sortedCategories.indexOfFirst {
+                        it.id == selectedCategoryId
+                    }
+                    if (idx >= 0 && !showRankings) {
+                        gridListState.animateScrollToItem(idx)
+                    }
+                }
+                LazyRow(
+                    state = gridListState,
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    items(sortedCategories, key = { "cat-" + it.id }) { c ->
+                        GlassChip(
+                            c.name,
+                            selected = !showRankings &&
+                                c.id == selectedCategoryId,
+                            small = true, dense = true,
+                        ) {
+                            if (!showRankings &&
+                                c.id == selectedCategoryId
+                            ) {
+                                onRefresh()
+                            } else {
+                                showRankings = false
+                                onCategory(c)
+                            }
+                        }
+                    }
+                    items(rankingBoards, key = { "rank-" + it.id }) { b ->
+                        GlassChip(
+                            b.name.ifBlank { "榜单" },
+                            selected = showRankings &&
+                                b.id == selectedRankingBoardId,
+                            small = true, dense = true,
+                        ) {
+                            showRankings = true
+                            onSelectRankingBoard(b.id)
+                        }
+                    }
+                }
+                if (showBlurButton) {
+                    EyeGlassButton(coverBlurred, size = 36.dp) {
+                        onToggleBlur()
+                    }
+                }
+                GlassIconButton(
+                    LvIcon.SEARCH, size = 36.dp,
+                    contentDescription = "搜索",
+                ) {
+                    query = ""
+                    onResetSearch()
+                    searching = true
+                }
+            }
+            if (warning.isNotBlank()) {
+                Row(
+                    Modifier.fillMaxWidth()
+                        .padding(
+                            start = 20.dp, end = 20.dp,
+                            top = 8.dp, bottom = 8.dp,
+                        )
+                        .glassSurface(
+                            RoundedCornerShape(16.dp),
+                            elevation = 2.dp, dense = true,
+                        )
+                        .background(
+                            MaterialTheme.colorScheme.error
+                                .copy(alpha = 0.14f),
+                            RoundedCornerShape(16.dp),
+                        )
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        warning, fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = onRefresh,
+                        modifier = Modifier
+                            .tvFocusHighlight(RoundedCornerShape(50)),
+                    ) { Text("重试") }
                 }
             }
         }
