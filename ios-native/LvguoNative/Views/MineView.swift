@@ -476,6 +476,15 @@ struct MineView: View {
     /// 余 → 视为流程已由模块接管
     private func handleLoginResult(_ result: Any?, module: InstalledModule) {
         if let dict = result as? [String: Any] {
+            // 防互踢（抖音 1.0.11）：已登录不开登录页
+            if (dict["alreadyLoggedIn"] as? Bool) == true {
+                Haptics.success()
+                loginNotice = LoginNotice(
+                    text: "模块「\(module.name)」已登录，无需重复登录。"
+                )
+                Task { await refreshLoginProfile() }
+                return
+            }
             let urlText = JSON.nativeText(dict["url"])
             if let url = URL(string: urlText),
                let scheme = url.scheme?.lowercased(),

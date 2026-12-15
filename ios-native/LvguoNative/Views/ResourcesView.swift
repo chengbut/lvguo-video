@@ -487,6 +487,13 @@ struct ResourcesView: View {
     /// 文案；其余 → 视为流程已由模块接管
     private func handleLoginResult(_ result: Any?, module: InstalledModule) {
         if let dict = result as? [String: Any] {
+            // 防互踢（抖音 1.0.11）：已登录不开登录页，
+            // 重复登录=新会话易挤掉官方 App
+            if (dict["alreadyLoggedIn"] as? Bool) == true {
+                Haptics.success()
+                message = "模块「\(module.name)」已登录，无需重复登录。"
+                return
+            }
             let urlText = JSON.nativeText(dict["url"])
             if let url = URL(string: urlText),
                let scheme = url.scheme?.lowercased(),
@@ -991,14 +998,25 @@ final class ModuleLoginSessionBox {
     /// cookie 串（与模块 importCookie 约定一致）+
     /// userAgent
     var payload: [String: Any] {
-        let header = cookies.compactMap { item -> String? in
+        // cookie 不分叉：同名只留最后一条（最新值），
+        // 防多域名变体同名 sessionid 并存交模块打架
+        var seen: Set<String> = []
+        var deduped: [[String: Any]] = []
+        for item in cookies.reversed() {
+            let name = item["name"] as? String ?? ""
+            if !name.isEmpty, seen.contains(name) { continue }
+            seen.insert(name)
+            deduped.append(item)
+        }
+        deduped.reverse()
+        let header = deduped.compactMap { item -> String? in
             guard let name = item["name"] as? String,
                   let value = item["value"] as? String
             else { return nil }
             return "\(name)=\(value)"
         }.joined(separator: "; ")
         return [
-            "cookies": cookies,
+            "cookies": deduped,
             "cookie": header,
             "userAgent": userAgent,
         ]

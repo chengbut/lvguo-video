@@ -155,6 +155,11 @@ final class WebFetchBridge: NSObject, WKNavigationDelegate {
     ) async {
         let store = webView.configuration.websiteDataStore
             .httpCookieStore
+        // cookie 不分叉：先清桥内旧 cookie 再种模块
+        // 本次的，页面身份只认模块一套，不留旧会话
+        for old in await store.allCookies() {
+            await store.deleteCookie(old)
+        }
         for pair in header.split(separator: ";") {
             let parts = pair.split(
                 separator: "=", maxSplits: 1
