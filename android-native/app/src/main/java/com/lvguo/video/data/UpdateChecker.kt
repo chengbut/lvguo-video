@@ -86,6 +86,8 @@ object UpdateChecker {
         val size: Long,
         /** "sha256:<hex>" 解析出的小写 hex；无则 null。 */
         val sha256: String?,
+        /** 资产 updated_at（ISO8601）；判镜像新旧用。 */
+        val updatedAt: String = "",
     )
 
     data class Update(
@@ -111,6 +113,19 @@ object UpdateChecker {
                     context.applicationContext.packageName, 0,
                 ).versionName ?: ""
         }.getOrDefault("")
+
+    fun currentVersionCode(context: Context): Long =
+        runCatching {
+            val info = context.applicationContext.packageManager
+                .getPackageInfo(
+                    context.applicationContext.packageName, 0,
+                )
+            if (Build.VERSION.SDK_INT >= 28) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION") info.versionCode.toLong()
+            }
+        }.getOrDefault(0L)
 
     fun checkEnabled(context: Context): Boolean =
         prefs(context).getBoolean(KEY_ENABLED, true)
@@ -174,18 +189,38 @@ object UpdateChecker {
     /** 检查更新入口（260 日记覆盖：结果必记一条，更新
      *  问题在日记里可查，不再静默）。 */
     fun check(context: Context, manual: Boolean): Result {
+        if (manual) {
+            // 手动检查即用户明确要更新：清掉坏包抑制，
+            // 免得自动检查一直被旧记录压住不提醒。
+            prefs(context).edit()
+                .remove(KEY_REJECTED_DIGEST).apply()
+        }
+        lastCheckDetail = ""
         val result = checkInternal(context, manual)
         DiaryStore.add(
-            "检查更新（${if (manual) "手动" else "自动"}）：" + when (result) {
-                is Result.Available ->
-                    "有新包 ${result.update.version}" +
-                        "（资产 ${result.update.asset?.name ?: "无"}）"
-                is Result.Failed -> "失败 ${result.message}"
-                else -> "已是最新"
-            },
+            "检查更新（${if (manual) "手动" else "自动"}）" +
+                "当前 ${currentVersion(context)}" +
+                "(${currentVersionCode(context)})：" +
+                when (result) {
+                    is Result.Available ->
+                        "有新包 ${result.update.version}" +
+                            "（资产 ${result.update.asset?.name ?: "无"}" +
+                            " digest=" +
+                            "${result.update.asset?.sha256?.take(12) ?: "无"}）"
+                    is Result.Failed -> "失败 ${result.message}"
+                    else -> "已是最新" +
+                        if (lastCheckDetail.isNotEmpty()) {
+                            "（$lastCheckDetail）"
+                        } else {
+                            ""
+                        }
+                },
         )
         return result
     }
+
+    @Volatile
+    private var lastCheckDetail: String = ""
 
     private fun checkInternal(context: Context, manual: Boolean): Result {
         if (!manual && !checkEnabled(context)) return Result.UpToDate
@@ -217,7 +252,10 @@ object UpdateChecker {
             return Result.Failed("更新服务器没有返回有效的版本号")
         }
         val cmp = compareVersions(version, current)
-        if (cmp < 0) return Result.UpToDate
+        if (cmp < 0) {
+            lastCheckDetail = "远端 tag $version 低于当前"
+            return Result.UpToDate
+        }
         val url = json.optString("html_url").trim()
         if (!url.startsWith(RELEASE_PREFIX)) {
             return Result.Failed(
@@ -229,6 +267,7 @@ object UpdateChecker {
             prefs(context).getString(KEY_REJECTED_DIGEST, null) ==
             asset.sha256
         ) {
+            lastCheckDetail = "该包此前校验失败被抑制，手动检查可重试"
             return Result.UpToDate
         }
         if (cmp == 0) {
@@ -241,6 +280,10 @@ object UpdateChecker {
                     context, version, asset, manual,
                 )
             ) {
+                lastCheckDetail =
+                    "同版本资产 digest=" +
+                        "${asset?.sha256?.take(12) ?: "无"}" +
+                        " 与已装包一致或无法判定"
                 return Result.UpToDate
             }
         } else if (!manual && version == ignoredVersion(context)) {
@@ -601,6 +644,7 @@ object UpdateChecker {
                 downloadUrl = downloadUrl,
                 size = item.optLong("size", 0L),
                 sha256 = digest,
+                updatedAt = item.optString("updated_at").trim(),
             )
         }
         return assets
@@ -750,12 +794,15 @@ object UpdateChecker {
      * size+sha256+包信息校验。
      */
     private fun fetchLatest(): String {
-        // 直连与镜像并行竞速、首个有效响应胜出：此前串行
-        // 逐条试，直连超时 8s + 镜像各 15s，最坏近一分钟
-        // 才报错/出结果。内容校验（tag/白名单）在各路内
-        // 与 check() 里照旧，竞速不放松校验。
-        val urls = listOf(LATEST_URL) +
-            MIRROR_PREFIXES.map { it + LATEST_URL }
+        // 直连与镜像并行竞速，但不再首个响应就胜出：
+        // 镜像可能回旧缓存（同 tag 旧资产），首胜会误判
+        // 已是最新、用户更新不了（302 修）。改为首个有效
+        // 响应后宽限 1.5s 收集其余线路，按 tag 版本 +
+        // 资产 updated_at 取最新一份；URL 带时间戳防
+        // 镜像/CDN 缓存旧 JSON。
+        val bust = "?lvguo_ts=" + System.currentTimeMillis()
+        val urls = listOf(LATEST_URL + bust) +
+            MIRROR_PREFIXES.map { it + LATEST_URL + bust }
         val executor = Executors.newFixedThreadPool(urls.size)
         try {
             val futures = urls.mapIndexed { index, url ->
@@ -766,10 +813,13 @@ object UpdateChecker {
                 )
             }
             val deadline = System.currentTimeMillis() + 20_000
+            var graceDeadline = Long.MAX_VALUE
             var lastError: Exception? = null
+            val bodies = mutableListOf<String>()
             val pending = futures.toMutableList()
             while (pending.isNotEmpty() &&
-                System.currentTimeMillis() < deadline
+                System.currentTimeMillis() <
+                minOf(deadline, graceDeadline)
             ) {
                 val iterator = pending.iterator()
                 var progressed = false
@@ -779,7 +829,11 @@ object UpdateChecker {
                     progressed = true
                     iterator.remove()
                     try {
-                        return future.get()
+                        bodies += future.get()
+                        if (graceDeadline == Long.MAX_VALUE) {
+                            graceDeadline =
+                                System.currentTimeMillis() + 1_500
+                        }
                     } catch (e: Exception) {
                         lastError =
                             e.cause as? Exception ?: e
@@ -789,10 +843,58 @@ object UpdateChecker {
                     Thread.sleep(50)
                 }
             }
-            throw lastError ?: Exception("网络错误")
+            // 取最新前先滤掉坏响应：tag 可解析且发布页
+            // 属本仓库才有资格比新鲜度，防坏镜像回更高
+            // tag + 非白名单地址确定性胜出、整批有效
+            // 响应被丢弃。
+            val validBodies = bodies.filter { body ->
+                val json = runCatching {
+                    JSONObject(body)
+                }.getOrNull() ?: return@filter false
+                val tag = json.optString("tag_name").trim()
+                    .removePrefix("v").removePrefix("V")
+                parseVersion(tag) != null &&
+                    json.optString("html_url").trim()
+                        .startsWith(RELEASE_PREFIX)
+            }
+            if (validBodies.isEmpty()) {
+                throw lastError
+                    ?: Exception("更新服务器没有返回有效数据")
+            }
+            return validBodies.maxWithOrNull(
+                compareBy<String> { freshnessVersion(it) }
+                    .thenBy { freshnessUpdatedAt(it) },
+            ) ?: validBodies.first()
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    /** 响应新鲜度键一：tag 版本（解析不了记空串垫底）。 */
+    private fun freshnessVersion(body: String): String {
+        val tag = runCatching {
+            JSONObject(body).optString("tag_name").trim()
+                .removePrefix("v").removePrefix("V")
+        }.getOrDefault("")
+        val parsed = parseVersion(tag) ?: return ""
+        // 补零拼串使字典序=版本序
+        return parsed.joinToString(".") {
+            it.toString().padStart(8, '0')
+        }
+    }
+
+    /** 响应新鲜度键二：assets 里最晚的 updated_at。 */
+    private fun freshnessUpdatedAt(body: String): String {
+        val array = runCatching {
+            JSONObject(body).optJSONArray("assets")
+        }.getOrNull() ?: return ""
+        var latest = ""
+        for (i in 0 until array.length()) {
+            val at = array.optJSONObject(i)
+                ?.optString("updated_at")?.trim() ?: continue
+            if (at > latest) latest = at
+        }
+        return latest
     }
 
     private fun fetchLatestFrom(
@@ -805,6 +907,7 @@ object UpdateChecker {
         conn.readTimeout = 15_000
         conn.setRequestProperty("Accept", "application/vnd.github+json")
         conn.setRequestProperty("User-Agent", "LvguoVideo Android")
+        conn.setRequestProperty("Cache-Control", "no-cache")
         try {
             val code = conn.responseCode
             if (code != HttpURLConnection.HTTP_OK) {

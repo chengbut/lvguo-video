@@ -415,8 +415,14 @@ object UpdateDownloader {
                     "已拒绝自动下载。可点「浏览器下载」手动下载安装。",
             )
         }
+        DiaryStore.add(
+            "更新下载开始：${update.version} ${asset.name}" +
+                " size=${asset.size}" +
+                " digest=${asset.sha256?.take(12)}",
+        )
         runCatching { downloadedFile(context, update) }.getOrNull()?.let { existing ->
             runCatching { onProgress(existing.length(), existing.length()) }
+            DiaryStore.add("更新下载：复用已下好校验通过的包")
             return DownloadResult.Success(existing)
         }
         synchronized(downloadLock) {
@@ -428,13 +434,23 @@ object UpdateDownloader {
             activeDownloadUrl = asset.downloadUrl
         }
         try {
-            return downloadLocked(
+            val locked = downloadLocked(
                 context, update, asset, isCancelled,
                 onProgress = { d, t ->
                     activeDownloaded = d; activeTotal = t
                     runCatching { onProgress(d, t) }
                 },
             )
+            when (locked) {
+                is DownloadResult.Success ->
+                    DiaryStore.add("更新下载完成：校验通过可安装")
+                is DownloadResult.Failed ->
+                    DiaryStore.add("更新下载失败：${locked.message}")
+                DownloadResult.Cancelled ->
+                    DiaryStore.add("更新下载取消：保留进度")
+                DownloadResult.Busy -> Unit
+            }
+            return locked
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             return if (isCancelled()) DownloadResult.Cancelled
@@ -1541,6 +1557,7 @@ object UpdateDownloader {
         file: File,
     ): Boolean {
         if (!verify(context, update, file)) {
+            DiaryStore.add("更新安装：安装包复验不通过，已删包")
             runCatching { file.delete() }
             return false
         }
@@ -1562,6 +1579,9 @@ object UpdateDownloader {
                 )
             }
             appContext.startActivity(intent)
+            DiaryStore.add(
+                "更新安装：已拉起系统安装器 ${update.version}",
+            )
             // 记录已装资产指纹：同 versionName 检查靠它
             // 判断「已是这一包」，防装完还反复提醒。
             UpdateChecker.recordInstalledAsset(context, update)

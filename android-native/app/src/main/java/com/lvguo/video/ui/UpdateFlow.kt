@@ -606,7 +606,17 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
         UpdateFlowState.UpToDate -> GlassAlertDialog(
             onDismissRequest = { flow.dismissDialog() },
             title = { Text("已是最新版本") },
-            text = { Text("当前已是最新版本。") },
+            text = {
+                Text(
+                    "当前已是最新版本：" +
+                        UpdateChecker.currentVersion(
+                            LocalContext.current,
+                        ) + "(" +
+                        UpdateChecker.currentVersionCode(
+                            LocalContext.current,
+                        ) + ")。",
+                )
+            },
             confirmButton = {
                 TextButton(onClick = { flow.dismissDialog() }) {
                     Text("知道了")
