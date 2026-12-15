@@ -3269,6 +3269,28 @@ final class PlaybackEngine: ObservableObject {
                     // 内核记忆、本链还没试过软件内核时）：
                     // 判定容器不受支持就不等系统内核失败，
                     // 直接切软件内核，省一轮注定失败的尝试
+                    // 探针判定系统支持容器（#269）：记忆的
+                    // 软件内核不覆盖探针结论——抖音 1440P
+                    // MP4 被记忆路由进软件内核，FFmpeg 硬解
+                    // 失败刷屏首帧超时；未就绪时切回系统
+                    // 内核（带密钥/强制档除外，系统失败后
+                    // 恢复链仍可回软件）
+                    if verdict.support == .supported,
+                       self.activeKernel == .software,
+                       self.phase != .ready,
+                       !self.triedAVPlayerThisChain,
+                       KernelPreferenceStore.current == .auto,
+                       let current = self.currentRequest,
+                       current.decryptionKeyHex.isEmpty {
+                        DiaryStore.shared.add(
+                            "路由：探针判定 \(verdict.container) 系统内核支持，切系统内核（不被来源记忆覆盖）"
+                        )
+                        var routed = current
+                        if self.currentTime > 1 {
+                            routed.startPosition = self.currentTime
+                        }
+                        self.installAVPlayer(routed, generation: generation)
+                    }
                     if verdict.support == .unsupported,
                        self.activeKernel == .avplayer,
                        self.phase != .ready,
@@ -3393,7 +3415,8 @@ final class PlaybackEngine: ObservableObject {
                 "路由：来源已记住\(memoryKernel.displayName)，优先使用"
             )
         }
-        if memoryKernel == .software, request.url != nil {
+        if memoryKernel == .software, request.url != nil,
+           probeVerdict?.support != .supported {
             startSoftwareKernel(request, generation: generation)
             return
         }

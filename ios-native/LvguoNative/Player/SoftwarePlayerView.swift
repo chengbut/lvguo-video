@@ -2088,6 +2088,9 @@ final class FFmpegDiaryLogHandler: LogHandler {
             let decodeSignature = text.contains("Failed to decode frame")
                 || text.contains("hardware accelerator failed")
                 || text.contains("output image buffer is null")
+                || text.contains("Could not find ref with POC")
+                || text.contains("vt decoder output null")
+                || text.contains("Error submitting packet to decoder")
             if decodeSignature {
                 hardwareDecodeErrorCount += 1
             }
