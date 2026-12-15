@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.9",
+  "version": "4.0.10",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.9.zip",
-  "sha256": "7619737c34e68ffeeb6045201e267880483a833fe7e3933c509cc54cb4114260",
-  "size": 282905,
-  "released_at": "2026-12-15T12:28:14+00:00",
-  "note": "4.0.9 搜索提速:结果充足单请求返回(串行7→1)/不重试退避/预算总8s单页5s联想1.2s/补季减半。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.10.zip",
+  "sha256": "a88381a4afd603369411b0768f1f3bc59fa8eaa84cb5950c082b7acf9747ab18",
+  "size": 282529,
+  "released_at": "2026-12-15T15:30:00.766651+00:00",
+  "note": "4.0.10 修类别404:内容接口404换分片再试,推荐流仍404降级真人剧目录,题材类别不再整组缺失。"
 }
