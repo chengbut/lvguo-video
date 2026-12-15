@@ -7,6 +7,13 @@ struct ModuleAccountProfile {
     var loggedIn: Bool = false
     var name: String = ""
     var avatarURL: URL?
+    /// 关注/粉丝数（我的页展示）：源 status 给了
+    /// 才有值，hasFollowingCount/hasFollowerCount 区分「源没给」与
+    /// 「给了 0」，没给不编造数字
+    var followingCount: Int = 0
+    var followerCount: Int = 0
+    var hasFollowingCount: Bool = false
+    var hasFollowerCount: Bool = false
 
     /// 顶部标题位用的名字：没给名字时回落通用标题
     var displayName: String { name.isEmpty ? "模块登录" : name }
@@ -646,29 +653,6 @@ struct ModuleProvider {
         return data
     }
 
-    func shortLike(item: DramaItem, like: Bool) async -> [String: Any]? {
-        await shortAction("shortLike", payload: [
-            "awemeId": item.awemeId, "sourceId": item.sourceId,
-            "like": like,
-        ])
-    }
-
-    func shortCollect(
-        item: DramaItem, collect: Bool
-    ) async -> [String: Any]? {
-        await shortAction("shortCollect", payload: [
-            "awemeId": item.awemeId, "sourceId": item.sourceId,
-            "collect": collect,
-        ])
-    }
-
-    func shortShare(item: DramaItem) async -> [String: Any]? {
-        await shortAction("shortShare", payload: [
-            "awemeId": item.awemeId, "sourceId": item.sourceId,
-            "title": item.title, "caption": item.caption,
-        ])
-    }
-
     func followAuthor(
         secUid: String, uid: String, follow: Bool
     ) async -> [String: Any]? {
@@ -790,6 +774,43 @@ struct ModuleProvider {
            let scheme = url.scheme?.lowercased(),
            scheme == "https" || scheme == "http" {
             profile.avatarURL = url
+        }
+        // 关注/粉丝数：status 顶层或嵌套
+        // profile/raw/user 里多别名兜底（抖音源
+        // profileOf 的 raw 带 following_count /
+        // follower_count）；followCount 是追剧数
+        // 不是关注人数，绝不认
+        let socialDicts: [[String: Any]] = [
+            data,
+            (data["profile"] as? [String: Any]) ?? [:],
+            (data["raw"] as? [String: Any]) ?? [:],
+            (data["user"] as? [String: Any]) ?? [:],
+        ]
+        func socialCount(_ keys: [String]) -> Int? {
+            // 见真值（>0）即回；null/0 占位不遮蔽
+            // 嵌套里的真值，全是 0 才回 0
+            var sawZero = false
+            for dict in socialDicts {
+                for key in keys {
+                    guard let raw = dict[key],
+                          !(raw is NSNull) else { continue }
+                    let value = JSON.dictInt(raw)
+                    if value > 0 { return value }
+                    sawZero = true
+                }
+            }
+            return sawZero ? 0 : nil
+        }
+        if let following = socialCount(
+            ["followingCount", "following_count"]) {
+            profile.followingCount = following
+            profile.hasFollowingCount = true
+        }
+        if let follower = socialCount(
+            ["followerCount", "follower_count",
+             "fansCount", "fans_count"]) {
+            profile.followerCount = follower
+            profile.hasFollowerCount = true
         }
         DiaryStore.shared.add(
             "账号资料读取：模块 \(manifest.id)（\(profile.loggedIn ? "已登录" : "未登录")，有头像：\(profile.avatarURL == nil ? "否" : "是")\(avatarField.isEmpty ? "" : "（字段：\(avatarField)）")）"

@@ -1,11 +1,13 @@
 import SwiftUI
 import UIKit
 
-/// 短视频模式呈现层（抖音 1.0.13）：源提供功能与
-/// 数据，宿主只呈现——右侧点赞/评论/收藏/分享栏、
-/// 底部作者文案、半屏评论、作者个人页。动作全部
-/// 经 provider accountEntry 交模块，失败/未登录只
-/// 呈现模块回的 message，不合成状态。
+/// 短视频模式呈现层（抖音 1.0.13）：与短剧严格
+/// 区分——短视频不带红心/收藏/分享、不带集数，
+/// 右侧只留头像关注 + 评论，底部作者文案、半屏
+/// 评论、作者个人页全屏。动作经 provider
+/// accountEntry 交模块，失败/未登录只呈现模块回
+/// 的 message，不合成状态。短剧的选集/追剧/收藏
+/// 只在短剧详情与推荐流胶囊里，不进短视频。
 
 enum ShortCount {
     static func text(_ value: Int) -> String {
@@ -46,25 +48,10 @@ struct ShortAvatarView: View {
     }
 }
 
-/// 系统分享面板包装（shortShare 回 shareUrl 后呈现）
-private struct ActivityShareView: UIViewControllerRepresentable {
-    let items: [Any]
-
-    func makeUIViewController(
-        context: Context
-    ) -> UIActivityViewController {
-        UIActivityViewController(
-            activityItems: items, applicationActivities: nil)
-    }
-
-    func updateUIViewController(
-        _ controller: UIActivityViewController, context: Context
-    ) {}
-}
-
 /// 右侧栏 + 底部作者文案（叠在推荐流条目上）。
-/// 状态初值取条目字段，点按乐观翻转、模块回包
-/// 校准；needLogin/失败回滚并提示模块文案
+/// 只留头像关注 + 评论（红心/收藏/分享已删）；
+/// 关注状态初值取条目字段，点按乐观翻转、模块
+/// 回包校准；needLogin/失败回滚并提示模块文案
 struct ShortVideoOverlay: View {
     let item: DramaItem
     let provider: ModuleProvider
@@ -72,25 +59,19 @@ struct ShortVideoOverlay: View {
     /// 作者页打开/关闭通知格子暂停/续播，防详情双声
     var onAuthorSheetChange: (Bool) -> Void = { _ in }
 
-    /// 点赞/收藏/关注状态进程缓存：格子被 LazyVStack
-    /// 回收重建后按条目 id 恢复，不 revert 成旧值
-    private struct RailState {
-        var liked: Bool
-        var likeCount: Int
-        var collected: Bool
-        var collectCount: Int
-        var following: Bool
+    /// 关注状态进程缓存：按作者键（secUid/uid），
+    /// 格子回收重建、同作者另一条视频都恢复同一
+    /// 关注态，不 revert 成条目旧值
+    private static var followingCache: [String: Bool] = [:]
+    private var followingCacheKey: String {
+        if !item.authorSecUid.isEmpty { return item.authorSecUid }
+        if !item.authorUid.isEmpty { return item.authorUid }
+        return item.id
     }
-    private static var railCache: [String: RailState] = [:]
 
-    @State private var liked: Bool
-    @State private var likeCount: Int
-    @State private var collected: Bool
-    @State private var collectCount: Int
     @State private var following: Bool
     @State private var showComments = false
     @State private var showAuthor = false
-    @State private var shareItems: [Any]?
     @State private var notice: String?
     @State private var busy: Set<String> = []
 
@@ -101,24 +82,12 @@ struct ShortVideoOverlay: View {
         self.provider = provider
         self.bottomInset = bottomInset
         self.onAuthorSheetChange = onAuthorSheetChange
-        let cached = Self.railCache[item.id]
-        _liked = State(initialValue: cached?.liked ?? item.liked)
-        _likeCount = State(
-            initialValue: cached?.likeCount ?? item.likeCount)
-        _collected = State(
-            initialValue: cached?.collected ?? item.collected)
-        _collectCount = State(
-            initialValue: cached?.collectCount ?? item.collectCount)
+        let cacheKey = !item.authorSecUid.isEmpty
+            ? item.authorSecUid
+            : (!item.authorUid.isEmpty ? item.authorUid : item.id)
         _following = State(
-            initialValue: cached?.following
+            initialValue: Self.followingCache[cacheKey]
                 ?? item.followingAuthor)
-    }
-
-    private func cacheRailState() {
-        Self.railCache[item.id] = RailState(
-            liked: liked, likeCount: likeCount,
-            collected: collected, collectCount: collectCount,
-            following: following)
     }
 
     var body: some View {
@@ -155,12 +124,12 @@ struct ShortVideoOverlay: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, 16)
             .padding(.trailing, 84)
-            // 信息胶囊（剧名/集数）在更下方，文案列
-            // 抬到胶囊上方不重叠
-            .padding(.bottom, bottomInset + 52)
+            // 短视频无剧名/集数胶囊，文案列直接落
+            // 到底栏上方
+            .padding(.bottom, bottomInset + 16)
             .allowsHitTesting(false)
 
-            // 右侧栏：头像+关注 / 点赞 / 评论 / 收藏 / 分享
+            // 右侧栏：只留头像+关注 / 评论
             VStack(spacing: 18) {
                 Spacer()
                 VStack(spacing: 2) {
@@ -189,30 +158,15 @@ struct ShortVideoOverlay: View {
                     }
                 }
                 railButton(
-                    icon: liked ? "heart.fill" : "heart",
-                    tint: liked ? .red : .white,
-                    count: likeCount, label: "点赞"
-                ) { toggleLike() }
-                railButton(
                     icon: "bubble.right.fill", tint: .white,
                     count: item.commentCount, label: "评论"
                 ) {
                     Haptics.tap()
                     showComments = true
                 }
-                railButton(
-                    icon: collected ? "star.fill" : "star",
-                    tint: collected ? .yellow : .white,
-                    count: collectCount, label: "收藏"
-                ) { toggleCollect() }
-                railButton(
-                    icon: "arrowshape.turn.up.right.fill",
-                    tint: .white,
-                    count: item.shareCount, label: "分享"
-                ) { share() }
             }
             .padding(.trailing, 10)
-            .padding(.bottom, bottomInset + 44)
+            .padding(.bottom, bottomInset + 16)
 
             if let notice {
                 Text(notice)
@@ -223,13 +177,13 @@ struct ShortVideoOverlay: View {
                     .background(
                         .black.opacity(0.65), in: Capsule())
                     .frame(maxWidth: .infinity)
-                    .padding(.bottom, bottomInset + 130)
+                    .padding(.bottom, bottomInset + 110)
                     .transition(.opacity)
             }
         }
-        .onChange(of: liked) { _, _ in cacheRailState() }
-        .onChange(of: collected) { _, _ in cacheRailState() }
-        .onChange(of: following) { _, _ in cacheRailState() }
+        .onChange(of: following) { _, value in
+            Self.followingCache[followingCacheKey] = value
+        }
         .onChange(of: showAuthor) { _, open in
             onAuthorSheetChange(open)
         }
@@ -238,7 +192,9 @@ struct ShortVideoOverlay: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $showAuthor) {
+        // 作者页全屏（详情全屏、导航透明，见
+        // AuthorProfileSheet 自带关闭钮）
+        .fullScreenCover(isPresented: $showAuthor) {
             AuthorProfileSheet(
                 provider: provider,
                 secUid: item.authorSecUid,
@@ -248,17 +204,6 @@ struct ShortVideoOverlay: View {
                 seedFollowing: following,
                 onFollowingChange: { following = $0 }
             )
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: Binding(
-            get: { shareItems != nil },
-            set: { if !$0 { shareItems = nil } }
-        )) {
-            if let shareItems {
-                ActivityShareView(items: shareItems)
-                    .presentationDetents([.medium, .large])
-            }
         }
     }
 
@@ -317,52 +262,6 @@ struct ShortVideoOverlay: View {
         Haptics.error()
     }
 
-    private func toggleLike() {
-        guard !busy.contains("like") else { return }
-        busy.insert("like")
-        let target = !liked
-        liked = target
-        likeCount = max(0, likeCount + (target ? 1 : -1))
-        Haptics.tap()
-        Task {
-            let data = await provider.shortLike(
-                item: item, like: target)
-            busy.remove("like")
-            applyResult(data, rollback: {
-                liked = !target
-                likeCount = max(
-                    0, likeCount + (target ? -1 : 1))
-            }, confirm: { data in
-                if data["liked"] != nil {
-                    liked = JSON.dictBool(data["liked"])
-                }
-            })
-        }
-    }
-
-    private func toggleCollect() {
-        guard !busy.contains("collect") else { return }
-        busy.insert("collect")
-        let target = !collected
-        collected = target
-        collectCount = max(0, collectCount + (target ? 1 : -1))
-        Haptics.tap()
-        Task {
-            let data = await provider.shortCollect(
-                item: item, collect: target)
-            busy.remove("collect")
-            applyResult(data, rollback: {
-                collected = !target
-                collectCount = max(
-                    0, collectCount + (target ? -1 : 1))
-            }, confirm: { data in
-                if data["collected"] != nil {
-                    collected = JSON.dictBool(data["collected"])
-                }
-            })
-        }
-    }
-
     private func toggleFollow() {
         guard !busy.contains("follow") else { return }
         busy.insert("follow")
@@ -381,24 +280,6 @@ struct ShortVideoOverlay: View {
                         data["followingAuthor"])
                 }
             })
-        }
-    }
-
-    private func share() {
-        Haptics.tap()
-        Task {
-            let data = await provider.shortShare(item: item)
-            let urlText = JSON.dictString(data?["shareUrl"])
-            let fallback = item.shareURL
-            let text = urlText.isEmpty ? fallback : urlText
-            guard let url = URL(string: text),
-                  url.scheme?.hasPrefix("http") == true else {
-                showNotice("暂无可分享链接")
-                return
-            }
-            let title = JSON.dictString(data?["title"])
-            shareItems = title.isEmpty
-                ? [url] : [title, url]
         }
     }
 }
@@ -551,13 +432,6 @@ struct ShortCommentsSheet: View {
                 .foregroundStyle(.secondary)
             }
             Spacer()
-            VStack(spacing: 2) {
-                Image(systemName: "heart")
-                    .font(.system(size: 14))
-                Text(ShortCount.text(comment.likeCount))
-                    .font(.caption2)
-            }
-            .foregroundStyle(.secondary)
         }
     }
 
@@ -656,9 +530,11 @@ struct ShortCommentsSheet: View {
     }
 }
 
-/// 作者个人页：封面/头像/获赞/关注/粉丝/简介/
-/// 抖音号 + 关注按钮 + 作品网格分页，点作品进详情
+/// 作者个人页（全屏、导航透明）：封面/头像/获赞/
+/// 关注/粉丝/简介/抖音号 + 关注按钮 + 作品网格
+/// 分页，点作品进全屏详情（无集数/选集）
 struct AuthorProfileSheet: View {
+    @Environment(\.dismiss) private var dismiss
     let provider: ModuleProvider
     let secUid: String
     let uid: String
@@ -671,6 +547,9 @@ struct AuthorProfileSheet: View {
     @State private var loading = true
     @State private var loadingMore = false
     @State private var followBusy = false
+    /// 点作品的全屏详情目标（短视频详情，不走
+    /// 短剧选集页的 push）
+    @State private var selectedWork: DramaItem?
 
     init(provider: ModuleProvider, secUid: String, uid: String,
          seedName: String, seedAvatar: String,
@@ -686,14 +565,39 @@ struct AuthorProfileSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        // 全屏 + 导航透明：不套 NavigationStack 的
+        // 不透明导航栏，封面出血到顶，关闭钮悬浮
+        ZStack(alignment: .topLeading) {
             ScrollView {
                 VStack(spacing: 0) {
                     header
                     worksGrid
                 }
             }
-            .toolbar(.hidden, for: .navigationBar)
+            .ignoresSafeArea(edges: .top)
+            Button {
+                Haptics.tap()
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(.black.opacity(0.35), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .padding(.leading, 16)
+            .accessibilityLabel("关闭作者主页")
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .fullScreenCover(item: $selectedWork) { work in
+            NavigationStack {
+                DramaDetailView(
+                    provider: provider, item: work,
+                    shortVideoDetail: true,
+                    onClose: { selectedWork = nil })
+            }
         }
         .task { await load() }
     }
@@ -798,33 +702,20 @@ struct AuthorProfileSheet: View {
                     spacing: 2
                 ) {
                     ForEach(works) { work in
-                        NavigationLink {
-                            DramaDetailView(
-                                provider: provider, item: work)
+                        Button {
+                            Haptics.tap()
+                            selectedWork = work
                         } label: {
-                            ZStack(alignment: .bottomLeading) {
-                                Color.clear
-                                    .aspectRatio(3 / 4,
-                                                 contentMode: .fit)
-                                    .overlay {
-                                        CoverImageView(
-                                            url: CoverURL.make(
-                                                work.coverURL),
-                                            maxPixelSize: 384)
-                                    }
-                                    .clipped()
-                                HStack(spacing: 3) {
-                                    Image(systemName: "heart.fill")
-                                        .font(.system(size: 10))
-                                    Text(ShortCount.text(
-                                        work.likeCount))
-                                        .font(.caption2.weight(
-                                            .semibold))
+                            Color.clear
+                                .aspectRatio(3 / 4,
+                                             contentMode: .fit)
+                                .overlay {
+                                    CoverImageView(
+                                        url: CoverURL.make(
+                                            work.coverURL),
+                                        maxPixelSize: 384)
                                 }
-                                .foregroundStyle(.white)
-                                .shadow(radius: 3)
-                                .padding(6)
-                            }
+                                .clipped()
                         }
                         .buttonStyle(.plain)
                         .onAppear {

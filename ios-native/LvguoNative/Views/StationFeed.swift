@@ -2658,7 +2658,30 @@ private struct FeedCellView: View {
             // 玻璃胶囊控件，点它进全屏，其余区域点按
             // 只暂停/播放。剧名过长在控件内横向滚动
             // （跑马灯）。命中只落在胶囊本身（content
-            // Shape 钉死），所见即所触、不留隐形热区
+            // Shape 钉死），所见即所触、不留隐形热区。
+            // 短视频模式严格区分：整颗短剧胶囊（剧名/
+            // 集数/进全屏）不出现，只留作者文案+关注
+            // 评论；失败时只留一颗重试胶囊（无集数）
+            if shortVideoMode {
+                if failed {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Spacer()
+                        Text("打开失败，重试")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                .black.opacity(0.45), in: Capsule())
+                            .contentShape(Capsule())
+                            .onTapGesture { handleInfoTap() }
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(
+                        width: cellSize.width, alignment: .leading)
+                    .padding(.bottom, feedBottomInset + 64)
+                }
+            } else {
             VStack(alignment: .leading, spacing: 6) {
                 Spacer()
                 HStack(spacing: 8) {
@@ -2710,6 +2733,7 @@ private struct FeedCellView: View {
             .padding(.horizontal, 16)
             .frame(width: cellSize.width, alignment: .leading)
             .padding(.bottom, feedBottomInset)
+            }
             if shortVideoMode {
                 ShortVideoOverlay(
                     item: item, provider: provider,

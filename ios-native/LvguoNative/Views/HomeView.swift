@@ -143,6 +143,27 @@ struct HomeView: View {
                         FeedColdSkeleton()
                         floatingHeader(provider: provider)
                     }
+                } else if shortVideoOn {
+                    // 短视频空/错态也不落网格：不露分类
+                    // 胶囊/集数格子，只留骨架+重试
+                    ZStack(alignment: .top) {
+                        FeedColdSkeleton()
+                        floatingHeader(provider: provider)
+                        VStack(spacing: 12) {
+                            Spacer()
+                            Text(errorText ?? "暂无短视频")
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.9))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 32)
+                            Button("重试") {
+                                Task { await reloadFromModule() }
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            Spacer()
+                        }
+                    }
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
                         headerRow(provider: provider)
@@ -175,6 +196,11 @@ struct HomeView: View {
             // 到安全区下沿。其余
             // 四个 Tab 根页改 .inline 小标题统一口径
             .toolbar(.hidden, for: .navigationBar)
+            // 短视频导航透明：底栏不带不透明底，
+            // 画面出血到底栏下（短剧/网格恢复系统底）
+            .toolbarBackground(
+                shortVideoOn ? .hidden : .automatic,
+                for: .tabBar)
             .task(id: store.currentSourceId) {
                 // 切到哪个模块就按哪个模块的「首页展示」
                 // 设置呈现（修复轮 29 追加/补修）
@@ -269,16 +295,28 @@ struct HomeView: View {
     }
 
     /// 悬浮页头：当前模块名胶囊 + 站源侧按钮（眼睛 /
-    /// 榜单 / 搜索），各自带玻璃、互不相连
+    /// 榜单 / 搜索），各自带玻璃、互不相连。短视频
+    /// 模式导航透明：名字与按钮去玻璃底、白字投影
+    /// 直接压画面（见 stationHeaderActions 同口径）
     private func floatingHeader(provider: ModuleProvider?) -> some View {
         HStack(spacing: 8) {
-            // 当前模块名字胶囊：与右侧按钮同高（36）
-            Text(currentSourceName)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-                .padding(.horizontal, 12)
-                .frame(height: 36)
-                .glassEffect(.clear.interactive(), in: Capsule())
+            if shortVideoOn {
+                Text(currentSourceName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .shadow(radius: 4)
+                    .lineLimit(1)
+                    .padding(.horizontal, 4)
+                    .frame(height: 36)
+            } else {
+                // 当前模块名字胶囊：与右侧按钮同高（36）
+                Text(currentSourceName)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .glassEffect(.clear.interactive(), in: Capsule())
+            }
             Spacer()
             stationHeaderActions(floating: true, provider: provider)
         }
@@ -302,7 +340,14 @@ struct HomeView: View {
                 Button {
                     blurState.toggle()
                 } label: {
-                    if floating {
+                    if floating, shortVideoOn {
+                        Image(systemName: blurState.mode == "off"
+                            ? "eye.slash" : "eye")
+                            .foregroundStyle(.white)
+                            .shadow(radius: 4)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Circle())
+                    } else if floating {
                         Image(systemName: blurState.mode == "off"
                             ? "eye.slash" : "eye")
                             .frame(width: 36, height: 36)
@@ -328,7 +373,13 @@ struct HomeView: View {
                 NavigationLink {
                     RankingsView(provider: provider)
                 } label: {
-                    if floating {
+                    if floating, shortVideoOn {
+                        Image(systemName: "chart.bar")
+                            .foregroundStyle(.white)
+                            .shadow(radius: 4)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Circle())
+                    } else if floating {
                         Image(systemName: "chart.bar")
                             .frame(width: 36, height: 36)
                             .glassEffect(.clear.interactive(), in: Circle())
@@ -350,7 +401,13 @@ struct HomeView: View {
             NavigationLink {
                 SearchView()
             } label: {
-                if floating {
+                if floating, shortVideoOn {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.white)
+                        .shadow(radius: 4)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Circle())
+                } else if floating {
                     Image(systemName: "magnifyingglass")
                         .frame(width: 36, height: 36)
                         .glassEffect(.clear.interactive(), in: Circle())
@@ -869,6 +926,13 @@ struct HomeView: View {
     /// 类别与下一页；缓存旧/无缓存才后台刷新第一页
     @MainActor
     private func selectCategory(_ categoryId: String) {
+        // 短视频固定推荐流：分类只许钉在 homeFeed，
+        // 任何入口都切不走
+        if shortVideoOn,
+           categoryId != store.currentModule?.manifest?
+            .shortVideoHomeFeed {
+            return
+        }
         guard selectedCategory != categoryId else { return }
         Haptics.selection()
         withAnimation(GlassAnim.select) {

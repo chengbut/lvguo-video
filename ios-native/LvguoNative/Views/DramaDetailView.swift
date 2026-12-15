@@ -22,6 +22,14 @@ private struct PlayerLaunch: Identifiable {
 struct DramaDetailView: View {
     let provider: ModuleProvider
     let item: DramaItem
+    /// 短视频详情（与短剧严格区分）：全屏呈现、
+    /// 导航透明、无集数/选季/选集/下载选集/收藏
+    /// 星标/追剧，只留标题简介 + 播放；关注只在
+    /// 短视频右侧栏与作者页，不在这里混短剧追剧
+    var shortVideoDetail: Bool = false
+    /// 全屏呈现时的关闭动作（短视频详情自带
+    /// 关闭钮，导航栏透明隐藏）
+    var onClose: (() -> Void)? = nil
 
     @EnvironmentObject private var historyStore: HistoryStore
     @EnvironmentObject private var appearance: AppearanceStore
@@ -152,7 +160,8 @@ struct DramaDetailView: View {
     }
 
     private func loadFollowState() async {
-        guard provider.supportsFollow else { return }
+        // 短视频详情不查短剧追剧状态
+        guard !shortVideoDetail, provider.supportsFollow else { return }
         guard let result = await provider.isFollowing(
             sourceId: displayDrama.sourceId
         ) else { return }
@@ -196,7 +205,8 @@ struct DramaDetailView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 header(drama: drama)
-                if seasons.count >= 2 || chapterSeasons.count > 1 {
+                if !shortVideoDetail,
+                   seasons.count >= 2 || chapterSeasons.count > 1 {
                     seasonPicker
                 }
                 if let errorText {
@@ -205,7 +215,11 @@ struct DramaDetailView: View {
                 if let message {
                     notice(message, isError: false)
                 }
-                if loading && chapters.isEmpty {
+                if shortVideoDetail {
+                    // 短视频无选集：集表只供底部播放
+                    // 按钮取址，不呈现集数列表
+                    EmptyView()
+                } else if loading && chapters.isEmpty {
                     episodeSkeleton
                         .transition(.opacity)
                 } else {
@@ -215,14 +229,43 @@ struct DramaDetailView: View {
                 }
             }
             .padding()
+            // 短视频详情关闭钮悬浮占位，头部卡不被压
+            .padding(.top, shortVideoDetail ? 36 : 0)
             .animation(
                 GlassAnim.fade,
                 value: loading && chapters.isEmpty
             )
             .animation(GlassAnim.fade, value: activeItem.id)
         }
-        .navigationTitle(drama.title)
+        .navigationTitle(shortVideoDetail ? "" : drama.title)
         .navigationBarTitleDisplayMode(.inline)
+        // 短视频详情导航透明：隐藏导航栏与底，
+        // 关闭走自带悬浮钮（见 overlay）
+        .toolbar(
+            shortVideoDetail ? .hidden : .automatic,
+            for: .navigationBar)
+        .toolbarBackground(
+            shortVideoDetail ? .hidden : .automatic,
+            for: .navigationBar)
+        .overlay(alignment: .topLeading) {
+            if shortVideoDetail, let onClose {
+                Button {
+                    Haptics.tap()
+                    onClose()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 34, height: 34)
+                        .background(
+                            .primary.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 16)
+                .padding(.top, 8)
+                .accessibilityLabel("关闭详情")
+            }
+        }
         // 全屏 push（对齐 Flutter：详情页在壳外全屏呈现）：
         // 隐藏底部 tab bar，否则详情页底部胶囊会与 tab bar
         // 双层叠加（真机 1.2 截图实证）
@@ -352,6 +395,7 @@ struct DramaDetailView: View {
                     Text(displayDrama.title)
                         .font(.headline)
                     Spacer(minLength: 0)
+                    if !shortVideoDetail {
                     // 收藏星标（修复轮 27）：点亮进历史页
                     // 的收藏；还没看过也能先收藏（建一条
                     // 无进度的历史条目承载标记）
@@ -365,8 +409,9 @@ struct DramaDetailView: View {
                                 ? appearance.themeColor.seed : .secondary)
                     }
                     .buttonStyle(.plain)
+                    }
                 }
-                if displayDrama.totalEpisodes > 0 {
+                if !shortVideoDetail, displayDrama.totalEpisodes > 0 {
                     Text("共 \(displayDrama.totalEpisodes) 集")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -374,7 +419,7 @@ struct DramaDetailView: View {
                 // 付费信息标识：选集里有 VIP/付费集时
                 // 头部一并标明集数（只标识不绕过）
                 let paidCount = chapters.filter { !$0.paidBadge.isEmpty }.count
-                if paidCount > 0 {
+                if !shortVideoDetail, paidCount > 0 {
                     let hasVIP = chapters.contains { $0.paidBadge == "VIP" }
                     Text(hasVIP ? "含 VIP 集 \(paidCount) 集" : "含付费集 \(paidCount) 集")
                         .font(.caption2.weight(.semibold))
@@ -385,7 +430,7 @@ struct DramaDetailView: View {
                             in: Capsule()
                         )
                 }
-                if provider.supportsFollow {
+                if !shortVideoDetail, provider.supportsFollow {
                     Button {
                         toggleFollow()
                     } label: {
@@ -801,6 +846,7 @@ struct DramaDetailView: View {
         let resume = resumeIndex
         let playTitle = mainPlayTitle(resumeIndex: resume)
         return HStack(spacing: 10) {
+            if !shortVideoDetail {
             Button {
                 downloadMode.toggle()
                 message = downloadMode ? "下载模式：点一集就下载这一集" : nil
@@ -815,6 +861,7 @@ struct DramaDetailView: View {
             }
             .buttonStyle(.plain)
             .glassEffect(.regular, in: Capsule())
+            }
 
             Button {
                 guard let index = resume else { return }
@@ -842,6 +889,10 @@ struct DramaDetailView: View {
     }
 
     private func mainPlayTitle(resumeIndex: Int?) -> String {
+        // 短视频去集数：只说播放/继续播放
+        if shortVideoDetail {
+            return historyEntry == nil ? "播放" : "继续播放"
+        }
         guard let index = resumeIndex else { return "播放" }
         let label = chapters[index].episodeLabel
         guard let entry = historyEntry else {
@@ -1038,7 +1089,7 @@ struct DramaDetailView: View {
         // 多季查找只做一次（修复轮 30）：切季复用结果。
         // 延后 600ms：选季行不挡首屏/点播，先让
         // detail 与入口预热取址跑完，不抢模块池
-        if !seasonLookupDone {
+        if !shortVideoDetail, !seasonLookupDone {
             seasonLookupDone = true
             Task {
                 try? await Task.sleep(nanoseconds: 600_000_000)
@@ -1121,11 +1172,14 @@ struct DramaDetailView: View {
         let sessionDrama = displayDrama
         let session = PlaybackSession()
         session.index = startIndex
-        session.canPrevious = startIndex > 0
-        session.canNext = startIndex < sessionChapters.count - 1
+        // 短视频无上下集/选集条：会话不露集数
+        session.canPrevious = !shortVideoDetail && startIndex > 0
+        session.canNext = !shortVideoDetail
+            && startIndex < sessionChapters.count - 1
         session.displayTitle = displayDrama.title
         session.coverURL = displayDrama.coverURL
-        session.episodeLabels = sessionChapters.map(\.episodeLabel)
+        session.episodeLabels = shortVideoDetail
+            ? [] : sessionChapters.map(\.episodeLabel)
         session.onProgress = { [self] session, position, duration in
             guard settings.recordHistory else { return }
             let entry = makeEntry(index: session.index, position: position, duration: duration)
@@ -1309,7 +1363,9 @@ struct DramaDetailView: View {
         // 标题/续播点、不装载，取址挪进页内做
         let placeholder = PlaybackRequest(
             url: nil,
-            title: "\(displayDrama.title) · \(chapter.episodeLabel)",
+            title: shortVideoDetail
+                ? displayDrama.title
+                : "\(displayDrama.title) · \(chapter.episodeLabel)",
             startPosition: start,
             sourceId: provider.manifest.id
         )

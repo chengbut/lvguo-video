@@ -331,6 +331,22 @@ struct MineView: View {
                     }
                     Spacer()
                 }
+                // 关注/粉丝（短视频账号口径）：源
+                // status 给了才显示，没给不摆假 0
+                if let profile = loggedInProfile,
+                   profile.loggedIn,
+                   profile.hasFollowingCount
+                    || profile.hasFollowerCount {
+                    HStack(spacing: 28) {
+                        if profile.hasFollowingCount {
+                            socialStat(profile.followingCount, "关注")
+                        }
+                        if profile.hasFollowerCount {
+                            socialStat(profile.followerCount, "粉丝")
+                        }
+                        Spacer()
+                    }
+                }
                 ForEach(modules) { module in
                     moduleLoginRow(module)
                 }
@@ -344,6 +360,17 @@ struct MineView: View {
                 RoundedRectangle(cornerRadius: 20)
                     .stroke(Color.primary.opacity(0.06), lineWidth: 1)
             )
+        }
+    }
+
+    /// 关注/粉丝数字（我的页账号卡）
+    private func socialStat(_ value: Int, _ label: String) -> some View {
+        VStack(spacing: 2) {
+            Text(ShortCount.text(value))
+                .font(.headline)
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
