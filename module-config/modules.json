@@ -12,13 +12,13 @@
     },
     {
       "adult": true,
-      "description": "黄果短剧：国内子域直连优先，发布页多源自动发现最新线路，接口改版自动降级网页解析保播放，源保护限速熔断防接口被堵死（播放/详情永不熔断），JSON全量分类/专题/标签/三榜单/搜索联想，720p HLS，取流直达不探活",
+      "description": "黄果短剧：国内子域直连优先，发布页多源自动发现最新线路，接口改版自动降级网页解析保播放，源保护限速熔断防接口被堵死（播放/详情永不熔断），搜索提速缓存30分钟，JSON全量分类/专题/标签/三榜单/搜索联想，720p HLS，取流直达不探活",
       "id": "hgai",
       "name": "黄果短剧",
-      "sha256": "100da35b32e81a2d9cfdf882050434ba145bddad37af599e446f5a8cf56d0caa",
-      "size": 16722,
+      "sha256": "da2e9cd986a998504e9b79f07500a2aa26a2e7f4ee176242c042800b5c32a172",
+      "size": 16821,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip",
-      "version": "2.1.8"
+      "version": "2.1.9"
     },
     {
       "adult": true,
