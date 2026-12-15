@@ -40,7 +40,7 @@ enum SameDramaMatcher {
             .first { $0.id == currentModuleId }?.manifest?.adult == true
         var candidates = store.modules.filter {
             $0.id != currentModuleId && $0.enabled && $0.isUsable
-                && (currentAdult || $0.manifest?.adult != true)
+                && (($0.manifest?.adult == true) == currentAdult) // 18+ 只在 18+ 间换、非 18+ 只在非 18+ 间换，绝不串
         }
         candidates.sort {
             let a = priority.firstIndex(of: $0.id) ?? priority.count
