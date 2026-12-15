@@ -82,6 +82,10 @@ enum JSON {
 struct CatalogCategory: Identifiable, Equatable {
     var id: String
     var name: String
+    /// 模块自带推荐分类标记（红果 4.0.4 起 categories
+    /// 首项「推荐流」带 recommendable/recommendId）：
+    /// 宿主据此不再自加合成「推荐」，免首页两个推荐
+    var recommendable: Bool = false
 
     static func parseList(_ value: Any?) -> [CatalogCategory] {
         if let array = value as? [Any] {
@@ -91,7 +95,10 @@ struct CatalogCategory: Identifiable, Equatable {
                 guard let dict = item as? [String: Any] else { return nil }
                 return CatalogCategory(
                     id: JSON.dictString(dict["id"]),
-                    name: JSON.dictString(dict["name"])
+                    name: JSON.dictString(dict["name"]),
+                    recommendable: JSON.dictBool(dict["recommendable"])
+                        || JSON.dictInt(dict["recommendable"]) != 0
+                        || !JSON.dictString(dict["recommendId"]).isEmpty
                 )
             }
         }
@@ -160,12 +167,43 @@ struct ChapterItem: Identifiable {
     var title: String = ""
     var episodeLabel: String = ""
     var referer: String = ""
+    /// VIP/付费标识（只标识不绕过）：模块 raw 里带
+    /// vip/lock/paid 等标记时为 "VIP" 或 "付费"，
+    /// 无标记为空串，选集格子据此挂徽标
+    var paidBadge: String = ""
     var raw: [String: Any] = [:]
+
+    /// 宽松真值：Bool、非零数字、"1"/"true"/"yes"
+    /// 都算标记成立（模块字段类型不固定）
+    private static func flag(_ dict: [String: Any], _ keys: [String]) -> Bool {
+        for key in keys {
+            switch dict[key] {
+            case let value as Bool where value:
+                return true
+            case let value as NSNumber where value.doubleValue != 0:
+                return true
+            case let value as String:
+                let text = value.trimmingCharacters(in: .whitespaces).lowercased()
+                if ["1", "true", "yes"].contains(text) { return true }
+            default:
+                continue
+            }
+        }
+        return false
+    }
 
     static func parse(_ dict: [String: Any], index: Int) -> ChapterItem {
         var item = ChapterItem()
         item.id = JSON.dictString(dict["id"])
         item.title = JSON.dictString(dict["title"])
+        if flag(dict, ["vip", "isVip", "is_vip", "vipOnly", "vip_only"]) {
+            item.paidBadge = "VIP"
+        } else if flag(dict, [
+            "lock", "locked", "isLocked", "is_locked",
+            "paid", "isPaid", "is_paid", "needPay", "need_pay",
+        ]) {
+            item.paidBadge = "付费"
+        }
         // videoUrl / pageUrl / mediaSize 已删（修复轮 32
         // 清理）：只写不读；模块原样回传走 raw 字典，不受影响
         item.referer = JSON.dictString(dict["referer"])

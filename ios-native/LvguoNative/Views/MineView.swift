@@ -21,6 +21,9 @@ struct MineView: View {
     /// 用户口径「登录了就抓取」）：唤起登录时若模块声
     /// 明了 historySyncEntry 就登记，网页页一关就同步
     @State private var syncAfterLoginId: String?
+    /// 本次登录页的会话收集盒（关页后 cookie 全量交
+    /// 模块；target 置 nil 后靠它留住快照）
+    @State private var lastLoginSession: ModuleLoginSessionBox?
     /// 已登录模块的账号资料（2.2.20）：顶部登录区显
     /// 示的头像 + 账号名；多个模块时取第一个已登录
     /// 的，都没登录时为 nil
@@ -133,10 +136,10 @@ struct MineView: View {
             .navigationTitle("我的")
             .navigationBarTitleDisplayMode(.inline)
             // 模块自有登录页（修复轮 35）：与资源页同一套
-            // 纯呈现网页页，宿主不读 Cookie、不注入脚本
+            // 网页页 UA 与模块取流对齐，关页 cookie 全量交模块 pullSession
             .sheet(item: $loginWebTarget, onDismiss: handleLoginSheetDismiss) { target in
                 NavigationStack {
-                    ModuleLoginWebView(url: target.url)
+                    ModuleLoginWebView(url: target.url, session: target.session)
                         .ignoresSafeArea(edges: .bottom)
                         .navigationTitle("模块登录")
                         .navigationBarTitleDisplayMode(.inline)
@@ -448,12 +451,13 @@ struct MineView: View {
             if let url = URL(string: urlText),
                let scheme = url.scheme?.lowercased(),
                scheme == "https" || scheme == "http" {
-                if module.manifest?.hasHistorySyncEntry == true
-                    || module.manifest?.capabilities
-                        .contains("history") == true {
-                    syncAfterLoginId = module.id
-                }
-                loginWebTarget = ModuleLoginWebTarget(url: url)
+                // 登录关页必调 pullSession（去 history
+                // 门控）：无历史能力的模块也要把登录会
+                // 话与 cookie 交回去
+                syncAfterLoginId = module.id
+                let target = ModuleLoginWebTarget(url: url)
+                lastLoginSession = target.session
+                loginWebTarget = target
                 return
             }
             let text = JSON.dictString(dict["message"])
@@ -536,16 +540,22 @@ struct MineView: View {
     private func handleLoginSheetDismiss() {
         guard let moduleId = syncAfterLoginId else { return }
         syncAfterLoginId = nil
+        let payload = lastLoginSession?.payload
+        lastLoginSession = nil
         guard let module = loginModules.first(where: { $0.id == moduleId })
         else { return }
         Task {
             if let provider = moduleStore.provider(for: module.id) {
-                _ = await provider.pullSession()
+                _ = await provider.pullSession(payload: payload)
             }
             // 关页后刷新顶部资料（2.2.20）：刚登上的
             // 账号头像 + 名字立即显示出来
             await refreshLoginProfile()
-            await invokeSyncHistory(module)
+            if module.manifest?.hasHistorySyncEntry == true
+                || module.manifest?.capabilities
+                    .contains("history") == true {
+                await invokeSyncHistory(module)
+            }
         }
     }
 

@@ -34,7 +34,8 @@ struct ModuleProvider {
             .map { category in
                 CatalogCategory(
                     id: category.id,
-                    name: category.name.isEmpty ? category.id : category.name
+                    name: category.name.isEmpty ? category.id : category.name,
+                    recommendable: category.recommendable
                 )
             }
     }
@@ -422,12 +423,30 @@ struct ModuleProvider {
     /// 把会话换回本地。宿主不经手会话内容，只记结
     /// 果（登录与否、模块内历史条数）。模块没这条
     /// 命令时静默返回 nil
-    func pullSession() async -> [String: Any]? {
+    /// payload 扩展（登录 cookie 全量导出轮）：宿主关
+    /// 页时把登录 WebView 的全部 cookie 与对齐后的 UA
+    /// 一并交给模块——cookies 为结构化数组（name/
+    /// value/domain/path/secure/httpOnly/expiresMs），
+    /// cookie 为与 importCookie 约定一致的
+    /// "name=value; ..." 串，userAgent 为登录页实际
+    /// 使用的 UA。旧模块忽略未知字段，行为不变；
+    /// 日记只记条数，绝不记 cookie 值
+    func pullSession(
+        payload: [String: Any]? = nil
+    ) async -> [String: Any]? {
+        if let payload,
+           let cookies = payload["cookies"] as? [[String: Any]] {
+            DiaryStore.shared.add(
+                "登录会话取回：向模块 \(manifest.id) 交付登录页 cookie \(cookies.count) 条"
+            )
+        }
         var raw: Any? = try? await account(
-            command: "pullSession", payload: nil
+            command: "pullSession", payload: payload
         )
         if raw == nil {
-            raw = await accountEntry(action: "pullSession")
+            raw = await accountEntry(
+                action: "pullSession", payload: payload
+            )
         }
         guard let unwrapped = Self.unwrapAccountEnvelope(raw),
               let dict = unwrapped as? [String: Any],
@@ -455,11 +474,13 @@ struct ModuleProvider {
     /// 事：查账号状态（status）、拉观看历史（history）。
     /// 登录本身（发码/验码）不在宿主侧发生。导出缺失
     /// 或调用失败一律返回 nil
-    func accountEntry(action: String) async -> Any? {
+    func accountEntry(
+        action: String, payload: [String: Any]? = nil
+    ) async -> Any? {
         do {
             return try await pool.call(
                 "accountEntry",
-                arguments: [action, [String: Any]()]
+                arguments: [action, payload ?? [String: Any]()]
             )
         } catch {
             return nil

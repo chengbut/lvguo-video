@@ -287,7 +287,7 @@ struct SearchView: View {
         defer { loading = false }
         do {
             let result = try await provider.search(page: 1, query: submittedQuery)
-            items = result.items
+            items = HomeView.deduped(result.items)
             page = 1
             hasMore = result.hasMore
             // 封面预取（修复轮 15，F4）
@@ -312,7 +312,10 @@ struct SearchView: View {
         do {
             let next = page + 1
             let result = try await provider.search(page: next, query: submittedQuery)
-            items.append(contentsOf: result.items)
+            // 分页追加按 drama id 去重（与榜单 deduped
+            // 同口径）：模块分页重叠时重复 id 进网格
+            // 会让 ForEach 身份错乱、点错条目
+            items = HomeView.deduped(items + result.items)
             page = next
             hasMore = result.hasMore
             errorText = result.warning.isEmpty ? nil : result.warning

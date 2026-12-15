@@ -777,6 +777,28 @@ struct HomeView: View {
         let hasSynthetic = categories.contains {
             $0.id == Self.mixedCategoryId
         }
+        // 模块自带推荐分类（红果 4.0.4「推荐流」带
+        // recommendable/recommendId；缓存分类丢标记，
+        // 名字前缀兜底）：宿主不再自加合成「推荐」，
+        // 免首页两个推荐；残留合成项摘掉，选中在合成
+        // 项上则迁到模块推荐分类
+        if let moduleRecommend = categories.first(where: {
+            $0.id != Self.mixedCategoryId
+                && ($0.recommendable
+                    || $0.name.trimmingCharacters(
+                        in: .whitespaces
+                    ).hasPrefix("推荐"))
+        }) {
+            if hasSynthetic {
+                categories.removeAll {
+                    $0.id == Self.mixedCategoryId
+                }
+                if selectedCategory == Self.mixedCategoryId {
+                    selectedCategory = moduleRecommend.id
+                }
+            }
+            return
+        }
         if mixedComponents().count >= 2 {
             if !hasSynthetic {
                 categories.insert(

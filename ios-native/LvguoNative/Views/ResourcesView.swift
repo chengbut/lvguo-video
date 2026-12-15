@@ -25,6 +25,9 @@ struct ResourcesView: View {
     /// 最近一次打开登录页的模块 id（修复轮 39，关页
     /// 后经会话桥取回会话用）
     @State private var lastLoginModuleId: String?
+    /// 本次登录页的会话收集盒（关页后 cookie 全量交
+    /// 模块；target 置 nil 后靠它留住快照）
+    @State private var lastLoginSession: ModuleLoginSessionBox?
     /// 模块仓库清单（GitHub module-config/modules.json
     /// 拉回的目录，面板每次打开重新拉，保证版本号是
     /// 仓库当前的，不拿旧清单骗「已安装」）
@@ -208,11 +211,11 @@ struct ResourcesView: View {
                     .presentationDetents([.medium, .large])
             }
             // 模块自有登录页（修复轮 20 条目 8）：页面归
-            // 模块，宿主只呈现——不读 Cookie、不注入脚本、
+            // 模块，UA 与取流对齐、关页 cookie 全量交模块，
             // 不留存页面里的任何输入
             .sheet(item: $loginWebTarget, onDismiss: handleLoginSheetDismiss) { target in
                 NavigationStack {
-                    ModuleLoginWebView(url: target.url)
+                    ModuleLoginWebView(url: target.url, session: target.session)
                         .ignoresSafeArea(edges: .bottom)
                         .navigationTitle("模块登录")
                         .navigationBarTitleDisplayMode(.inline)
@@ -437,7 +440,9 @@ struct ResourcesView: View {
                let scheme = url.scheme?.lowercased(),
                scheme == "https" || scheme == "http" {
                 lastLoginModuleId = module.id
-                loginWebTarget = ModuleLoginWebTarget(url: url)
+                let target = ModuleLoginWebTarget(url: url)
+                lastLoginSession = target.session
+                loginWebTarget = target
                 return
             }
             let text = JSON.dictString(dict["message"])
@@ -459,11 +464,13 @@ struct ResourcesView: View {
     private func handleLoginSheetDismiss() {
         guard let moduleId = lastLoginModuleId else { return }
         lastLoginModuleId = nil
+        let payload = lastLoginSession?.payload
+        lastLoginSession = nil
         Task {
             guard let provider = store.provider(for: moduleId) else {
                 return
             }
-            _ = await provider.pullSession()
+            _ = await provider.pullSession(payload: payload)
         }
     }
 
@@ -785,28 +792,134 @@ struct ResourcesView: View {
     }
 }
 
+/// 登录页会话收集盒（登录 cookie 全量导出轮）：登录
+/// WebView 每次 cookie 变化/页面加载完成就把当前全
+/// 部 cookie 快照进盒，关页（点完成或下滑）时由调用
+/// 方整盒交给模块 pullSession，不依赖关页时序再去
+/// 读 WebView。cookie 值只进模块 payload，不进日记、
+/// 不落盘
+final class ModuleLoginSessionBox {
+    /// 登录页实际使用的 UA：与模块取流 UA 对齐——模
+    /// 块 fetchText 未声明 UA 时宿主用的就是
+    /// ModuleHostBridge.defaultUserAgent（红果模块
+    /// webUserAgent 与之同值），登录页设同值，模块
+    /// 拿到的会话与后续取流同指纹；payload 里一并
+    /// 透传，模块可据此对齐自己声明的 UA
+    let userAgent = ModuleHostBridge.defaultUserAgent
+    private(set) var cookies: [[String: Any]] = []
+
+    func update(_ all: [HTTPCookie]) {
+        cookies = all.map { cookie in
+            var item: [String: Any] = [
+                "name": cookie.name,
+                "value": cookie.value,
+                "domain": cookie.domain,
+                "path": cookie.path,
+                "secure": cookie.isSecure,
+                "httpOnly": cookie.isHTTPOnly,
+            ]
+            if let expires = cookie.expiresDate {
+                item["expiresMs"] = Int64(
+                    expires.timeIntervalSince1970 * 1000
+                )
+            }
+            return item
+        }
+    }
+
+    /// 交给模块的 payload：cookies 结构化全量 +
+    /// cookie 串（与模块 importCookie 约定一致）+
+    /// userAgent
+    var payload: [String: Any] {
+        let header = cookies.compactMap { item -> String? in
+            guard let name = item["name"] as? String,
+                  let value = item["value"] as? String
+            else { return nil }
+            return "\(name)=\(value)"
+        }.joined(separator: "; ")
+        return [
+            "cookies": cookies,
+            "cookie": header,
+            "userAgent": userAgent,
+        ]
+    }
+}
+
 /// 模块登录页的呈现目标（修复轮 20 条目 8；修复轮
 /// 35 起「我的」页登录区共用，去 private）
 struct ModuleLoginWebTarget: Identifiable {
     let url: URL
+    let session = ModuleLoginSessionBox()
     var id: String { url.absoluteString }
 }
 
-/// 纯呈现的模块登录页（修复轮 20 条目 8；修复轮
-/// 35 起「我的」页登录区共用，去 private）：默认配置的
-/// WKWebView 只负责把模块自有页面打开，不读 Cookie、
-/// 不注入脚本、不挂消息通道，宿主接触不到页面里的
-/// 任何输入与凭据
+/// 模块登录页（修复轮 20 条目 8；登录 cookie 全量
+/// 导出轮改造）：独立非持久化数据存储（与其它网页
+/// 隔离，导出即本页全部 cookie，不串站），UA 与模
+/// 块取流对齐；不注入脚本、不挂消息通道，页面输入
+/// 宿主仍接触不到，只在关页时把 cookie 全量交模块
 struct ModuleLoginWebView: UIViewRepresentable {
     let url: URL
+    let session: ModuleLoginSessionBox
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(session: session)
+    }
 
     func makeUIView(context: Context) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
         let webView = WKWebView(
-            frame: .zero, configuration: WKWebViewConfiguration()
+            frame: .zero, configuration: configuration
         )
+        webView.customUserAgent = session.userAgent
+        webView.navigationDelegate = context.coordinator
+        configuration.websiteDataStore.httpCookieStore
+            .add(context.coordinator)
+        context.coordinator.cookieStore =
+            configuration.websiteDataStore.httpCookieStore
         webView.load(URLRequest(url: url))
         return webView
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    static func dismantleUIView(
+        _ uiView: WKWebView, coordinator: Coordinator
+    ) {
+        coordinator.harvest()
+        if let store = coordinator.cookieStore {
+            store.remove(coordinator)
+        }
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate,
+        WKHTTPCookieStoreObserver {
+        let session: ModuleLoginSessionBox
+        var cookieStore: WKHTTPCookieStore?
+
+        init(session: ModuleLoginSessionBox) {
+            self.session = session
+        }
+
+        func harvest() {
+            cookieStore?.getAllCookies { [session] all in
+                session.update(all)
+            }
+        }
+
+        func cookiesDidChange(
+            in cookieStore: WKHTTPCookieStore
+        ) {
+            self.cookieStore = cookieStore
+            harvest()
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFinish navigation: WKNavigation!
+        ) {
+            harvest()
+        }
+    }
 }

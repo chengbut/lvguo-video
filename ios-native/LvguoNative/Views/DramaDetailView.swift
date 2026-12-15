@@ -321,6 +321,20 @@ struct DramaDetailView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                // 付费信息标识：选集里有 VIP/付费集时
+                // 头部一并标明集数（只标识不绕过）
+                let paidCount = chapters.filter { !$0.paidBadge.isEmpty }.count
+                if paidCount > 0 {
+                    let hasVIP = chapters.contains { $0.paidBadge == "VIP" }
+                    Text(hasVIP ? "含 VIP 集 \(paidCount) 集" : "含付费集 \(paidCount) 集")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .glassEffect(
+                            .regular.tint(.orange.opacity(0.4)),
+                            in: Capsule()
+                        )
+                }
                 if !displayDrama.desc.isEmpty {
                     Text(displayDrama.desc)
                         .font(.caption)
@@ -826,6 +840,22 @@ struct DramaDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
+                    // VIP/付费徽标挂右上角小标，不遮集号
+                    // （只标识不绕过，点集行为不变）
+                    .overlay(alignment: .topTrailing) {
+                        if !chapter.paidBadge.isEmpty {
+                            Text(chapter.paidBadge)
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .glassEffect(
+                                    .regular.tint(.orange.opacity(0.45)),
+                                    in: Capsule()
+                                )
+                                .padding(4)
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .disabled(resolvingIndex != nil)
                 }
             }
