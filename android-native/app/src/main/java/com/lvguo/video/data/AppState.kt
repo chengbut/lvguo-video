@@ -1021,6 +1021,12 @@ class AppState(context: Context) {
         if (categories.none { it.id == selectedCategoryId }) {
             selectedCategoryId = categories.firstOrNull()?.id ?: ""
         }
+        // 331 类别行首日记：缓存类别顺序/选中可查，
+        // 类别「没改」时先看这里再看模块刷新行
+        DiaryStore.add(
+            "首页类别（缓存）：${categories.take(6).joinToString("、") { it.name }}" +
+                "…共${categories.size} 选中=$selectedCategoryId",
+        )
     }
 
     /** 缓存载荷上屏（同 iOS）。 */
@@ -1221,6 +1227,10 @@ class AppState(context: Context) {
             categories = stripLegacyMixedCategory(fresh.map {
                 UiCategory(it.id, it.name, it.group)
             })
+            DiaryStore.add(
+                "首页类别（模块刷新）：${categories.take(6).joinToString("、") { it.name }}" +
+                    "…共${categories.size} 选中=$selectedCategoryId",
+            )
             if (categories.none { it.id == selectedCategoryId }) {
                 selectedCategoryId =
                     categories.firstOrNull()?.id ?: ""

@@ -720,34 +720,19 @@ fun HomeScreen(
                 .distinctBy { it.name.trim() }
         }
         if (chipCategories.isNotEmpty() || chipBoards.isNotEmpty()) {
-            // 胶囊横排 spacing 8（iOS LazyHStack）；选中项自动
-            // 滚到可见（Flutter CategoryTabs ensureVisible 同意）
+            // 胶囊横排 spacing 8（iOS LazyHStack）。331 同 iOS：
+            // 绝不自动滚到选中项，行首恒为「推荐 发现 题材…」。
+            // 329 的 primed 守卫被榜单先上屏消耗（榜单同步读
+            // 清单、类别缓存异步上屏），随后 selectedCategoryId
+            // 变为缓存选中时 effect 重跑滚到选中项，推荐/发现/
+            // 题材被顶出屏外，用户看就是「类别根本没改」。
+            // 只保留手动横滑，点选也不滚动（iOS 同口径）。
+            // 类别就绪时整行换 key 重建：榜单先组合、类别随后
+            // 插入行首时，带 key 的 LazyRow 锚点保持会把首个
+            // 榜单项钉在原位、类别仍在屏外；重建后行首恒为
+            // 类别首项（推荐）。
+            key(chipCategories.isNotEmpty()) {
             val categoryListState = rememberLazyListState()
-            // 329 首屏不自动滚到选中项：顶部一行从「推荐 发现
-            // 题材…」开头同 iOS，选中在后面也不把开头顶走；
-            // 之后用户点选/切榜单才滚到可见。
-            var chipScrollPrimed by remember { mutableStateOf(false) }
-            LaunchedEffect(selectedCategoryId, selectedRankingBoardId, showRankings) {
-                if (!chipScrollPrimed) {
-                    chipScrollPrimed = true
-                    return@LaunchedEffect
-                }
-                val idx = if (showRankings) {
-                    val boardIdx = chipBoards.indexOfFirst {
-                        it.id == selectedRankingBoardId
-                    }
-                    if (boardIdx >= 0) {
-                        chipCategories.size + boardIdx
-                    } else -1
-                } else {
-                    chipCategories.indexOfFirst {
-                        it.id == selectedCategoryId
-                    }
-                }
-                if (idx >= 0) {
-                    categoryListState.animateScrollToItem(idx)
-                }
-            }
             LazyRow(
                 state = categoryListState,
                 contentPadding = PaddingValues(horizontal = 16.dp),
@@ -773,6 +758,7 @@ fun HomeScreen(
                         }
                     }
                 }
+            }
             }
             Spacer(Modifier.height(8.dp))
         }
