@@ -872,16 +872,37 @@ enum PageDataCache {
         "\(moduleId)|cat|\(category)"
     }
     static func searchKey(moduleId: String, query: String) -> String {
-        "\(moduleId)|search|\(query.lowercased())"
+        // 键先 trim 再小写：「 剧名 」与「剧名」同一缓存，
+        // 不因首尾空白各存一份、重搜不命中
+        let text = query.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        ).lowercased()
+        return "\(moduleId)|search|\(text)"
     }
     static func rankingKey(moduleId: String, ranking: String) -> String {
         "\(moduleId)|rank|\(ranking)"
     }
-    static func detailKey(moduleId: String, sourceId: String) -> String {
-        "\(moduleId)|detail|\(sourceId)"
+    static func detailKey(
+        moduleId: String, sourceId: String, title: String = ""
+    ) -> String {
+        // sourceId 为空时拼标题兜底：否则同源所有空 id
+        // 条目共用一个键，重进任意一部都串上另一部的选集
+        let id = sourceId.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+        if !id.isEmpty {
+            return "\(moduleId)|detail|\(id)"
+        }
+        let name = title.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        ).lowercased()
+        return "\(moduleId)|detail|title|\(name)"
     }
     static func suggestionsKey(moduleId: String, query: String) -> String {
-        "\(moduleId)|sug|\(query.lowercased())"
+        let text = query.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        ).lowercased()
+        return "\(moduleId)|sug|\(text)"
     }
 
     static func list(key: String) -> ListEntry? {

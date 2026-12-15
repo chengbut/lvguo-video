@@ -378,51 +378,108 @@ struct DramaDetailView: View {
     }
 
     /// 章节季标签（对齐安卓 chapterSeasonOf）：读模块
-    /// 原始 season 字段，字符串原样去空白、数字整数化；
-    /// 无字段为空串（不分组）
+    /// 原始 season 字段，别名 seasonNumber/season_index 等
+    /// 依次兜底（season 为空串也继续找别名）；字符串
+    /// 原样去空白、数字整数化；无字段为空串（不分组）
     private func chapterSeasonLabel(_ chapter: ChapterItem) -> String {
-        switch chapter.raw["season"] {
-        case let text as String:
-            return text.trimmingCharacters(in: .whitespaces)
-        case let number as NSNumber where !(chapter.raw["season"] is Bool):
-            let value = number.doubleValue
-            return value == value.rounded()
-                ? String(Int(value)) : String(value)
-        default:
-            return ""
+        for key in ["season", "seasonNumber", "season_index",
+                    "season_number", "seasonIndex"] {
+            switch chapter.raw[key] {
+            case let text as String:
+                let label = text.trimmingCharacters(
+                    in: .whitespacesAndNewlines
+                )
+                if !label.isEmpty { return label }
+            case let number as NSNumber
+                where !(chapter.raw[key] is Bool):
+                let value = number.doubleValue
+                return value == value.rounded()
+                    ? String(Int(value)) : String(value)
+            default:
+                continue
+            }
         }
+        return ""
     }
 
-    /// 章节季分组（出现顺序去重，同安卓 distinct）
+    /// 季标签归一键（去重/对号用，展示仍用原标签）：
+    /// 「第1季」「第一季」「S1」「Season 1」「1」同属
+    /// 第 1 季归一成同一键，不再各占一个选季胶囊；
+    /// 解析不出季号的标签去空白小写后原样比较
+    private func normalizedSeasonKey(_ label: String) -> String {
+        let text = label.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+        if let number = Int(text), number >= 1 {
+            return "season:\(number)"
+        }
+        if let number = SeriesSeason.seasonNumber(from: text) {
+            return "season:\(number)"
+        }
+        if let number = SeriesSeason.chineseNumber(text),
+           number >= 1 {
+            return "season:\(number)"
+        }
+        // 「1季」「1.0」这类裸写法同样归一
+        var bare = text.filter { !$0.isWhitespace }
+        if bare.hasSuffix("季") || bare.hasSuffix("部") {
+            bare = String(bare.dropLast())
+        }
+        if let number = Int(bare), number >= 1 {
+            return "season:\(number)"
+        }
+        if let value = Double(bare), value >= 1,
+           value == value.rounded() {
+            return "season:\(Int(value))"
+        }
+        if let number = SeriesSeason.chineseNumber(bare),
+           number >= 1 {
+            return "season:\(number)"
+        }
+        return bare.lowercased()
+    }
+
+    /// 章节季分组（出现顺序、按归一键去重，同安卓
+    /// distinct 口径再加标签归一；保留先出现的写法展示）
     private var chapterSeasons: [String] {
         var seen: [String] = []
+        var seenKeys: Set<String> = []
         for chapter in chapters {
             let label = chapterSeasonLabel(chapter)
-            if !label.isEmpty, !seen.contains(label) {
+            guard !label.isEmpty else { continue }
+            if seenKeys.insert(normalizedSeasonKey(label)).inserted {
                 seen.append(label)
             }
         }
         return seen
     }
 
-    /// 整合一行时补在跨条目季后面的章节季：同名季只
-    /// 留跨条目那个（安卓 330 去重口径）
+    /// 整合一行时补在跨条目季后面的章节季：同一季只
+    /// 留跨条目那个（安卓 330 去重口径，比较走归一键：
+    /// 跨条目「第1季」与章节「1」也算同一季不重复补）
     private var extraChapterSeasons: [String] {
         guard chapterSeasons.count > 1 else { return [] }
-        let crossLabels = Set(seasons.map {
-            $0.label.trimmingCharacters(in: .whitespaces)
-        })
+        var crossKeys = Set(seasons.map { "season:\($0.season)" })
+        for entry in seasons {
+            crossKeys.insert(normalizedSeasonKey(entry.label))
+        }
         return chapterSeasons.filter {
-            !crossLabels.contains(
-                $0.trimmingCharacters(in: .whitespaces))
+            !crossKeys.contains(normalizedSeasonKey($0))
         }
     }
 
-    /// 当前生效的章节季：选中值不在本条目分组里（切季
-    /// 换条目/刷新换集）时回落第一季，同安卓默认首季
+    /// 当前生效的章节季：选中值按归一键在本条目分组
+    /// 里对号（选中「1」、分组展示「第1季」也认），
+    /// 对不上（切季换条目/刷新换集）回落第一季
     private var effectiveChapterSeason: String {
-        chapterSeasons.contains(chapterSeason)
-            ? chapterSeason : (chapterSeasons.first ?? "")
+        let key = normalizedSeasonKey(chapterSeason)
+        if !chapterSeason.isEmpty,
+           let match = chapterSeasons.first(where: {
+               normalizedSeasonKey($0) == key
+           }) {
+            return match
+        }
+        return chapterSeasons.first ?? ""
     }
 
     /// 选集可见下标（保留原下标供播放/下载/历史对号）：
@@ -431,9 +488,10 @@ struct DramaDetailView: View {
         guard chapterSeasons.count > 1 else {
             return Array(chapters.indices)
         }
-        let season = effectiveChapterSeason
+        let seasonKey = normalizedSeasonKey(effectiveChapterSeason)
         return chapters.indices.filter {
-            chapterSeasonLabel(chapters[$0]) == season
+            normalizedSeasonKey(chapterSeasonLabel(chapters[$0]))
+                == seasonKey
         }
     }
 
@@ -860,7 +918,8 @@ struct DramaDetailView: View {
         // 后台刷新替换；未命中才走骨架
         let cacheKey = PageDataCache.detailKey(
             moduleId: provider.manifest.id,
-            sourceId: target.sourceId
+            sourceId: target.sourceId,
+            title: target.title
         )
         var restoredFromCache = false
         if let cached = PageDataCache.detail(key: cacheKey) {
