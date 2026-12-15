@@ -1655,6 +1655,11 @@ fun LvguoApp(
                                 )
                             },
                             onBossKey = { onBossKey() },
+                            onRelationAction = { m, action, extra, cb ->
+                                appState.moduleAccountActionJson(
+                                    m.id, action, extra, cb,
+                                )
+                            },
                         )
                         }
                         }
@@ -1812,9 +1817,23 @@ fun LvguoApp(
           // + 淡入（位移 350ms enter/exit、透明度 300ms standard；
           // 减动效时时长归零）。选中指示胶囊在 GlassBottomBar 内
           // 滑动（350ms easeOutBack），此处只报选中下标。
+          // 357 短视频模式下方导航栏渐渐透明（动画淡到半透，
+          // 不消失、仍可点；切出短视频/首页渐渐恢复）
+          val navAlpha by animateFloatAsState(
+              targetValue = if (
+                  appState.shortVideoMode && tab == Tab.HOME
+              ) {
+                  0.38f
+              } else {
+                  1f
+              },
+              animationSpec = tween(700),
+              label = "shortNavAlpha",
+          )
           AnimatedVisibility(
               visible = !isTv && playRequest == null && login == null && noSubPage, // 256: 进详情等子页藏底栏，免盖详情底部播放胶囊（iOS push 藏 tab bar）
-              modifier = Modifier.align(Alignment.BottomCenter),
+              modifier = Modifier.align(Alignment.BottomCenter)
+                  .graphicsLayer { alpha = navAlpha },
               // 262: 底栏显隐 350/300->250/150ms，玻璃+阴影
               // 在转场中逐帧重绘的时间减半，观感仍顺滑
               enter = slideInVertically(

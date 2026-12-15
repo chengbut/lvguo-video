@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 356 // 2.7.0 短视频模式 震动手势弹幕防互踢追剧
+        versionCode = 357 // 2.7.0 短视频新规 删红心收藏分享 头像关注 评论 个人页全屏 导航渐透 我的关注粉丝
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

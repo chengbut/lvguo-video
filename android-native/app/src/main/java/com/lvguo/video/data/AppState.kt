@@ -85,6 +85,9 @@ data class AccountProfile(
     /** status 原样状态文案（message/statusText，模块给了才有）。 */
     val statusText: String = "",
     val profilePending: Boolean = false,
+    /** 357 我的页顶部关注/粉丝数（源 status/myProfile 给，-1 没给）。 */
+    val followingCount: Long = -1,
+    val followerCount: Long = -1,
 ) {
     /** 界面一行摘要（对齐 iOS accountStatusSummary 文案）。 */
     val summaryText: String
@@ -915,6 +918,10 @@ class AppState(context: Context) {
                 accountName = accountProfiles[m.id]?.name ?: "",
                 accountAvatarUrl = accountProfiles[m.id]?.avatarUrl ?: "",
                 accountLoggedIn = accountProfiles[m.id]?.loggedIn == true,
+                followingCount = accountProfiles[m.id]
+                    ?.followingCount ?: -1,
+                followerCount = accountProfiles[m.id]
+                    ?.followerCount ?: -1,
                 hasShortVideo = m.manifest?.capabilities?.let {
                     it.contains("shortVideo") ||
                         it.contains("shortVideoMode")
@@ -1836,6 +1843,61 @@ class AppState(context: Context) {
         val extra = runCatching { JSONObject(extraJson) }
             .getOrDefault(JSONObject())
         shortVideoAction(drama, action, extra) { result ->
+            onResult(result?.toString() ?: "")
+        }
+    }
+
+    /** 357 我的页关注/粉丝：源动作转发（列表/取消关注/myProfile）。 */
+    fun moduleAccountActionJson(
+        moduleId: String, action: String, extraJson: String,
+        onResult: (String) -> Unit,
+    ) {
+        val engine = moduleStore.engineFor(moduleId)
+            ?: moduleStore.currentEngine()
+        if (engine == null) {
+            onResult("")
+            return
+        }
+        val extra = runCatching { JSONObject(extraJson) }
+            .getOrDefault(JSONObject())
+        scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    unwrapAccountEnvelope(
+                        engine.accountEntry(action, extra),
+                    ) as? JSONObject
+                }
+            }.getOrElse {
+                message = it.message ?: "操作失败"
+                null
+            }
+            val msg = result?.optString("message") ?: ""
+            if (msg.isNotBlank() &&
+                result?.optBoolean("ok", true) == false
+            ) {
+                message = msg
+            }
+            // myProfile 顺手回填关注/粉丝数到我的页顶部
+            if (action == "myProfile" && result != null) {
+                val old = accountProfiles[moduleId]
+                if (old != null) {
+                    accountProfiles[moduleId] = old.copy(
+                        followingCount = result.optLong(
+                            "followingCount", old.followingCount,
+                        ),
+                        followerCount = result.optLong(
+                            "followerCount", old.followerCount,
+                        ),
+                        name = result.optString("nickname")
+                            .ifEmpty { result.optString("name") }
+                            .ifEmpty { old.name },
+                        avatarUrl = result.optString("avatar")
+                            .ifEmpty { result.optString("avatarUrl") }
+                            .ifEmpty { old.avatarUrl },
+                    )
+                    publishModules()
+                }
+            }
             onResult(result?.toString() ?: "")
         }
     }
@@ -6687,6 +6749,19 @@ class AppState(context: Context) {
                 null
             }
         } ?: fallback?.historyCount ?: -1
+        fun firstLong(keys: List<String>): Long? {
+            for (candidate in candidates) {
+                for (key in keys) {
+                    if (candidate.has(key) &&
+                        candidate.opt(key) !== JSONObject.NULL
+                    ) {
+                        return candidate.optLong(key, -1)
+                            .takeIf { it >= 0 }
+                    }
+                }
+            }
+            return null
+        }
         return AccountProfile(
             loggedIn = loggedIn,
             name = if (loggedIn) name else "",
@@ -6706,6 +6781,26 @@ class AppState(context: Context) {
                 (firstBool("profilePending") == true ||
                     name.isBlank() ||
                     avatarUrlSuspicious(avatar)),
+            followingCount = if (loggedIn) {
+                firstLong(
+                    listOf(
+                        "followingCount", "following_count",
+                        "followCount",
+                    ),
+                ) ?: fallback?.followingCount ?: -1
+            } else {
+                -1
+            },
+            followerCount = if (loggedIn) {
+                firstLong(
+                    listOf(
+                        "followerCount", "follower_count",
+                        "fansCount", "fans_count",
+                    ),
+                ) ?: fallback?.followerCount ?: -1
+            } else {
+                -1
+            },
         )
     }
 

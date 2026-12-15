@@ -659,7 +659,7 @@ fun HomeScreen(
     var commentDrama by remember { mutableStateOf<UiDrama?>(null) }
     var profileDrama by remember { mutableStateOf<UiDrama?>(null) }
     var shortOverrides by remember {
-        mutableStateOf<Map<String, Triple<Boolean, Boolean, Boolean>>>(
+        mutableStateOf<Map<String, Boolean>>(
             emptyMap(),
         )
     }
@@ -1758,60 +1758,22 @@ fun HomeScreen(
                                 onRetry = stableOnRetry,
                                 onFirstFrame = stableOnFirstFrame,
                                 onProgress = stableOnProgress,
+                                shortVideoMode = shortVideoMode,
                             )
                             if (shortVideoMode) {
-                                val ov = shortOverrides[drama.id]
+                                // 357 短视频新规：删红心/收藏/分享，
+                                // 只留头像+关注+评论，与短剧严格区分
+                                val followingNow = shortOverrides[drama.id]
+                                    ?: drama.followingAuthor
                                 ShortVideoOverlay(
                                     drama = drama,
-                                    liked = ov?.first ?: drama.liked,
-                                    collected = ov?.second ?: drama.collected,
-                                    following = ov?.third
-                                        ?: drama.followingAuthor,
-                                    onLike = {
-                                        val next = !(ov?.first ?: drama.liked)
-                                        shortOverrides = shortOverrides +
-                                            (drama.id to Triple(
-                                                next,
-                                                ov?.second ?: drama.collected,
-                                                ov?.third
-                                                    ?: drama.followingAuthor,
-                                            ))
-                                        onShortVideoAction(
-                                            drama, "shortLike",
-                                            "{\"like\":" + next + "}",
-                                        ) {}
-                                    },
-                                    onCollect = {
-                                        val next =
-                                            !(ov?.second ?: drama.collected)
-                                        shortOverrides = shortOverrides +
-                                            (drama.id to Triple(
-                                                ov?.first ?: drama.liked,
-                                                next,
-                                                ov?.third
-                                                    ?: drama.followingAuthor,
-                                            ))
-                                        onShortVideoAction(
-                                            drama, "shortCollect",
-                                            "{\"collect\":" + next + "}",
-                                        ) {}
-                                    },
+                                    following = followingNow,
                                     onComment = { commentDrama = drama },
-                                    onShare = {
-                                        onShortVideoAction(
-                                            drama, "shortShare", "{}",
-                                        ) {}
-                                    },
                                     onProfile = { profileDrama = drama },
                                     onFollowAuthor = {
-                                        val next = !(ov?.third
-                                            ?: drama.followingAuthor)
+                                        val next = !followingNow
                                         shortOverrides = shortOverrides +
-                                            (drama.id to Triple(
-                                                ov?.first ?: drama.liked,
-                                                ov?.second ?: drama.collected,
-                                                next,
-                                            ))
+                                            (drama.id to next)
                                         onShortVideoAction(
                                             drama, "followAuthor",
                                             "{\"follow\":" + next + "}",
@@ -1994,6 +1956,8 @@ private fun FeedPage(
     onProgress: (Long, Long) -> Unit,
     /** 275 当前页首帧回报（独占门/分段日记在数据层）。 */
     onFirstFrame: () -> Unit = {},
+    /** 357 短视频模式：去掉最下面第几集块，不串短剧元素。 */
+    shortVideoMode: Boolean = false,
 ) {
     val variants = variantList.items
     val context = LocalContext.current
@@ -2649,7 +2613,7 @@ private fun FeedPage(
         // 栏高 66 + 间隔 10，胶囊恒在悬浮底栏上方，三键导航
         // 也不被压）。简介整段
         // 不显示（iOS 已删）。点胶囊进全屏播放（详情走网格/搜索）
-        Row(
+        if (!shortVideoMode) Row(
             Modifier.align(Alignment.BottomStart).fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(start = 16.dp, end = 16.dp, bottom = 86.dp),
@@ -2759,22 +2723,33 @@ private fun ShortRailButton(
 
 @Composable
 private fun ShortVideoOverlay(
-    drama: UiDrama, liked: Boolean, collected: Boolean,
-    following: Boolean, onLike: () -> Unit, onCollect: () -> Unit,
-    onComment: () -> Unit, onShare: () -> Unit,
-    onProfile: () -> Unit, onFollowAuthor: () -> Unit,
+    drama: UiDrama, following: Boolean,
+    onComment: () -> Unit, onProfile: () -> Unit,
+    onFollowAuthor: () -> Unit,
 ) {
+    // 357：删红心/收藏/分享；头像放左下作者行（点进个人页），
+    // 关注胶囊紧跟作者名保留，右侧只留评论。
     Box(Modifier.fillMaxSize()) {
         Column(
             Modifier.align(Alignment.BottomEnd)
                 .navigationBarsPadding()
-                .padding(end = 10.dp, bottom = 96.dp),
+                .padding(end = 10.dp, bottom = 110.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(contentAlignment = Alignment.BottomCenter) {
+            ShortRailButton("💬", drama.commentCount, false, onComment)
+        }
+        Column(
+            Modifier.align(Alignment.BottomStart)
+                .navigationBarsPadding()
+                .padding(start = 16.dp, end = 84.dp, bottom = 96.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Box(
-                    Modifier.size(52.dp).clip(RoundedCornerShape(50))
+                    Modifier.size(44.dp).clip(RoundedCornerShape(50))
                         .border(2.dp, Color.White, RoundedCornerShape(50))
                         .clickable { onProfile() },
                 ) {
@@ -2783,37 +2758,33 @@ private fun ShortVideoOverlay(
                         drama.author, Modifier.fillMaxSize(),
                     )
                 }
-                if (!following) {
-                    Box(
-                        Modifier.size(20.dp).clip(RoundedCornerShape(50))
-                            .background(Color(0xFFFE2C55))
-                            .clickable { onFollowAuthor() },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            "+", color = Color.White, fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
+                if (drama.author.isNotBlank()) {
+                    Text(
+                        "@" + drama.author, color = Color.White,
+                        fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                            .clickable { onProfile() },
+                    )
                 }
-            }
-            ShortRailButton("♥", drama.likeCount, liked, onLike)
-            ShortRailButton("💬", drama.commentCount, false, onComment)
-            ShortRailButton("★", drama.collectCount, collected, onCollect)
-            ShortRailButton("↗", drama.shareCount, false, onShare)
-        }
-        Column(
-            Modifier.align(Alignment.BottomStart)
-                .navigationBarsPadding()
-                .padding(start = 16.dp, end = 84.dp, bottom = 150.dp),
-        ) {
-            if (drama.author.isNotBlank()) {
-                Text(
-                    "@" + drama.author, color = Color.White,
-                    fontSize = 17.sp, fontWeight = FontWeight.Bold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.clickable { onProfile() },
-                )
+                Box(
+                    Modifier.clip(RoundedCornerShape(50))
+                        .background(
+                            if (following) {
+                                Color.White.copy(alpha = 0.25f)
+                            } else {
+                                Color(0xFFFE2C55)
+                            },
+                        )
+                        .clickable { onFollowAuthor() }
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        if (following) "已关注" else "关注",
+                        color = Color.White, fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold, maxLines = 1,
+                    )
+                }
             }
             val caption = drama.desc.ifBlank { drama.title }
             if (caption.isNotBlank()) {
@@ -2829,6 +2800,8 @@ private fun ShortVideoOverlay(
 @Composable
 private fun ShortSheetShell(
     title: String, onDismiss: () -> Unit,
+    // 357 详情全屏：个人页全屏，评论仍半屏
+    fullScreen: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     var visible by remember { mutableStateOf(true) }
@@ -2857,8 +2830,17 @@ private fun ShortSheetShell(
         ) {
         Column(
             Modifier.fillMaxWidth()
-                .fillMaxHeight(0.62f)
-                .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                .fillMaxHeight(if (fullScreen) 1f else 0.62f)
+                .then(
+                    if (fullScreen) Modifier.statusBarsPadding()
+                    else Modifier,
+                )
+                .clip(
+                    if (fullScreen) RoundedCornerShape(0.dp)
+                    else RoundedCornerShape(
+                        topStart = 20.dp, topEnd = 20.dp,
+                    ),
+                )
                 .background(MaterialTheme.colorScheme.surface)
                 .clickable(enabled = false) {}
                 .navigationBarsPadding()
@@ -3034,6 +3016,7 @@ private fun ShortProfileSheet(
         p?.optString("nickname")?.ifEmpty { drama.author }
             ?: drama.author.ifEmpty { "个人主页" },
         onDismiss,
+        fullScreen = true,
     ) {
         val cover = p?.optString("cover")?.ifEmpty {
             p.optString("coverUrl")

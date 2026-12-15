@@ -133,6 +133,9 @@ data class UiModuleItem(
     val accountLoggedIn: Boolean = false,
     val hasShortVideo: Boolean = false,
     val shortVideoMode: Boolean = false,
+    /** 357 我的页顶部关注/粉丝数，-1 = 源没给。 */
+    val followingCount: Long = -1,
+    val followerCount: Long = -1,
 )
 
 data class UiSettings(
@@ -1343,6 +1346,10 @@ fun MineScreen(
     onUnfollow: (String) -> Unit = {},
     onOpenFollow: (com.lvguo.video.data.FollowEntry) -> Unit = {},
     onBossKey: () -> Unit = {},
+    // 357 我的页关注/粉丝列表与取消关注（源提供功能）
+    onRelationAction: (
+        UiModuleItem, String, String, (String) -> Unit,
+    ) -> Unit = { _, _, _, cb -> cb("") },
 ) {
     // 330 进「我的」补刷账号资料（头像/昵称缺失时重试）
     LaunchedEffect(Unit) { onRefreshAccount() }
@@ -1453,6 +1460,223 @@ fun MineScreen(
         )
     }
     var showDanmakuSettings by remember { mutableStateOf(false) }
+    // 357 我的页关注/粉丝列表（源 followingList/followerList）
+    var relationKind by remember { mutableStateOf<String?>(null) }
+    var relationItems by remember {
+        mutableStateOf<List<org.json.JSONObject>>(emptyList())
+    }
+    var relationLoading by remember { mutableStateOf(false) }
+    var relationError by remember { mutableStateOf("") }
+    var relationCursor by remember {
+        mutableStateOf<org.json.JSONObject?>(null)
+    }
+    var relationHasMore by remember { mutableStateOf(false) }
+    fun loadRelation(
+        module: UiModuleItem, kind: String, more: Boolean,
+    ) {
+        if (relationLoading) return
+        relationLoading = true
+        if (!more) {
+            relationItems = emptyList()
+            relationError = ""
+            relationCursor = null
+            relationHasMore = false
+        }
+        val extra = org.json.JSONObject()
+        if (more) relationCursor?.let { extra.put("cursor", it) }
+        onRelationAction(
+            module,
+            if (kind == "following") "followingList"
+            else "followerList",
+            extra.toString(),
+        ) { text ->
+            relationLoading = false
+            runCatching {
+                val obj = org.json.JSONObject(text)
+                val arr = obj.optJSONArray("items")
+                    ?: obj.optJSONArray("users")
+                val list = mutableListOf<org.json.JSONObject>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { list.add(it) }
+                    }
+                }
+                relationItems = if (more) {
+                    relationItems + list
+                } else {
+                    list
+                }
+                relationCursor = obj.optJSONObject("cursor")
+                    ?: obj.optJSONObject("nextCursor")
+                relationHasMore = obj.optBoolean("hasMore")
+                if (relationItems.isEmpty()) {
+                    relationError = obj.optString("message")
+                        .ifEmpty {
+                            if (kind == "following") "暂无关注"
+                            else "暂无粉丝"
+                        }
+                }
+            }.onFailure { relationError = "列表加载失败" }
+        }
+    }
+    relationKind?.let { kind ->
+        val module = modules.firstOrNull { it.isCurrent }
+        GlassAlertDialog(
+            onDismissRequest = { relationKind = null },
+            title = {
+                Text(if (kind == "following") "关注" else "粉丝")
+            },
+            text = {
+                Column {
+                    if (relationLoading && relationItems.isEmpty()) {
+                        Box(
+                            Modifier.fillMaxWidth().padding(24.dp),
+                            Alignment.Center,
+                        ) { CircularProgressIndicator() }
+                    } else if (relationItems.isEmpty()) {
+                        Text(
+                            relationError.ifEmpty { "暂无数据" },
+                            fontSize = 14.sp,
+                        )
+                    }
+                    LazyColumn(
+                        Modifier.heightIn(max = 420.dp),
+                        verticalArrangement =
+                            Arrangement.spacedBy(12.dp),
+                    ) {
+                        items(
+                            relationItems.size,
+                            key = { index ->
+                                relationItems[index]
+                                    .optString("id")
+                                    .ifEmpty { index.toString() } +
+                                    "-" + index
+                            },
+                        ) { index ->
+                            val user = relationItems[index]
+                            val following = user.optBoolean(
+                                "followingAuthor",
+                                user.optBoolean("following"),
+                            )
+                            Row(
+                                verticalAlignment =
+                                    Alignment.CenterVertically,
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(10.dp),
+                            ) {
+                                Box(
+                                    Modifier.size(42.dp)
+                                        .clip(CircleShape),
+                                ) {
+                                    CoverImage(
+                                        user.optString("avatar")
+                                            .ifEmpty {
+                                                user.optString(
+                                                    "avatarUrl",
+                                                )
+                                            },
+                                        user.optString("nickname"),
+                                        Modifier.fillMaxSize(),
+                                    )
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        user.optString("nickname")
+                                            .ifEmpty {
+                                                user.optString("name")
+                                            }
+                                            .ifEmpty { "抖音用户" },
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow =
+                                            TextOverflow.Ellipsis,
+                                    )
+                                    val bio = user.optString("bio")
+                                        .ifEmpty {
+                                            user.optString("signature")
+                                        }
+                                    if (bio.isNotBlank()) {
+                                        Text(
+                                            bio, fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow =
+                                                TextOverflow.Ellipsis,
+                                            color = MaterialTheme
+                                                .colorScheme
+                                                .onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                if (following && module != null) {
+                                    AccountCapsule(
+                                        "取消关注", dark = false,
+                                        danger = true,
+                                    ) {
+                                        val payload =
+                                            org.json.JSONObject()
+                                                .put(
+                                                    "authorSecUid",
+                                                    user.optString(
+                                                        "authorSecUid",
+                                                    ).ifEmpty {
+                                                        user.optString(
+                                                            "secUid",
+                                                        )
+                                                    },
+                                                )
+                                                .put(
+                                                    "authorUid",
+                                                    user.optString(
+                                                        "authorUid",
+                                                    ).ifEmpty {
+                                                        user.optString(
+                                                            "uid",
+                                                        )
+                                                    },
+                                                )
+                                                .put("follow", false)
+                                        // 乐观移除，源失败提示文案
+                                        relationItems =
+                                            relationItems - user
+                                        onRelationAction(
+                                            module, "unfollowAuthor",
+                                            payload.toString(),
+                                        ) {}
+                                    }
+                                }
+                            }
+                        }
+                        if (relationHasMore && module != null) {
+                            item {
+                                TextButton(
+                                    enabled = !relationLoading,
+                                    onClick = {
+                                        loadRelation(
+                                            module, kind, true,
+                                        )
+                                    },
+                                ) {
+                                    Text(
+                                        if (relationLoading) {
+                                            "加载中…"
+                                        } else {
+                                            "加载更多"
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { relationKind = null }) {
+                    Text("关闭")
+                }
+            },
+        )
+    }
     // 我的页大卡手风琴：一次展开一张，null = 全部收起（截图态）
     var expandedSection by remember { mutableStateOf<String?>(null) }
     // 下载目录三档（5.12）+ 检查更新（9.10）自包含状态：
@@ -1576,6 +1800,68 @@ fun MineScreen(
                         overflow = TextOverflow.Ellipsis,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+            // 357 我的页最上面关注/粉丝数量，可点进列表
+            if (currentModule != null &&
+                currentModule.hasShortVideo &&
+                currentModule.accountLoggedIn
+            ) {
+                LaunchedEffect(currentModule.id) {
+                    onRelationAction(
+                        currentModule, "myProfile", "{}",
+                    ) {}
+                }
+                fun fmtCount(n: Long): String = when {
+                    n < 0 -> "—"
+                    n >= 100_000_000 ->
+                        String.format("%.1f亿", n / 100_000_000.0)
+                    n >= 10_000 ->
+                        String.format("%.1f万", n / 10_000.0)
+                    else -> n.toString()
+                }
+                Row(
+                    horizontalArrangement =
+                        Arrangement.spacedBy(36.dp),
+                ) {
+                    Column(
+                        Modifier.clickable {
+                            relationKind = "following"
+                            loadRelation(
+                                currentModule, "following", false,
+                            )
+                        }.padding(vertical = 2.dp),
+                    ) {
+                        Text(
+                            fmtCount(currentModule.followingCount),
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            "关注", fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                    Column(
+                        Modifier.clickable {
+                            relationKind = "followers"
+                            loadRelation(
+                                currentModule, "followers", false,
+                            )
+                        }.padding(vertical = 2.dp),
+                    ) {
+                        Text(
+                            fmtCount(currentModule.followerCount),
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            "粉丝", fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
                 }
             }
             if (currentModule != null) {
