@@ -3,12 +3,12 @@
     {
       "id": "lvguo",
       "name": "红果短剧",
-      "version": "4.0.5",
-      "description": "4.0.5 官方下架恢复:旧分集id重映射/空响应换身份+device_level变体/detail与player补content_type1004/1001/确认下架才报错+10分钟负缓存;含4.0.4短剧类型推荐。",
+      "version": "4.0.6",
+      "description": "4.0.6 源保护:非播放限速150ms/风控熔断降频/播放永不熔断/版本对齐官方7.4.5.32;含4.0.5下架恢复。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "sha256": "30aa40de62992b0509fd86d6e275f7e74f42a0c3ca27c097f5a4c48bdde5eafb",
-      "size": 280326
+      "sha256": "6bbda23a4479766c9fa71dba8c7082c871f6edc24c50e3914c86ef17a179a870",
+      "size": 281252
     },
     {
       "id": "hgai",
