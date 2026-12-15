@@ -3251,7 +3251,12 @@ struct PlayerPage: View {
                 streakDirection = direction
             }
             streakSeconds += 10
-            scheduleStreakCommit()
+            // 立即 seek（不再等 0.7 秒攒批，观感卡顿）：
+            // 引擎 currentTime 已钉到上次目标，连点在此
+            // 基础上累加；软件内核队列深度 1 只追最新，
+            // 系统内核 cancelPendingSeeks 后直达最新
+            engine.seek(to: engine.currentTime + direction * 10)
+            scheduleStreakClear()
         } else {
             Haptics.tap()
             engine.togglePlayPause()
@@ -3261,13 +3266,11 @@ struct PlayerPage: View {
 
     @State private var streakWork: DispatchWorkItem?
 
-    private func scheduleStreakCommit() {
+    /// 双击连点提示清零（seek 已即时发出，这里只
+    /// 管气泡停留 0.7 秒）
+    private func scheduleStreakClear() {
         streakWork?.cancel()
         let work = DispatchWorkItem {
-            let delta = streakDirection * streakSeconds
-            if delta != 0 {
-                engine.seek(to: engine.currentTime + delta)
-            }
             streakSeconds = 0
             streakDirection = 0
         }
@@ -3329,7 +3332,11 @@ struct PlayerPage: View {
             let span = min(engine.duration, 120)
             guard engine.duration > 0, span > 0 else { return }
             let delta = Double(value.translation.width / size.width) * span
-            dragSeekTarget = min(max(0, dragStartPosition + delta), engine.duration)
+            let raw = min(max(0, dragStartPosition + delta), engine.duration)
+            let q = (raw * 2).rounded() / 2
+            if dragSeekTarget == nil || abs((dragSeekTarget ?? 0) - q) >= 0.5 {
+                dragSeekTarget = q
+            }
         case .level(let brightness, let start):
             let fraction = min(max(0, start - Double(value.translation.height / size.height)), 1)
             if brightness {
@@ -4143,7 +4150,16 @@ struct PlayerPage: View {
             Slider(
                 value: Binding(
                     get: { displayPosition },
-                    set: { scrubValue = $0 }
+                    set: { value in
+                        // 量化 0.25 秒：拖动每帧写 @State
+                        // 会重算整个播放页（弹幕/玻璃层），
+                        // 是拖拽掉帧主因；0.25 秒步进滑块
+                        // 观感无差，松手 seek 用量化值
+                        let q = (value * 4).rounded() / 4
+                        if scrubValue == nil || abs((scrubValue ?? 0) - q) >= 0.25 {
+                            scrubValue = q
+                        }
+                    }
                 ),
                 in: 0...max(engine.duration, 1)
             ) { editing in

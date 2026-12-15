@@ -6994,9 +6994,13 @@ final class PlaybackEngine: ObservableObject {
         currentTime = target
         lastPosition = target
         lastProgressAt = Date()
+        // 连点/连拖时取消在飞 seek 直达最新目标，
+        // 容差前后各 1 秒走关键帧快落（zero 容差
+        // 精确 seek 是双击/拖拽落位慢的主因）
+        player.currentItem?.cancelPendingSeeks()
         player.seek(
             to: CMTime(seconds: target, preferredTimescale: 600),
-            toleranceBefore: .zero,
+            toleranceBefore: CMTime(seconds: 1, preferredTimescale: 600),
             toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600)
         ) { [weak self] _ in
             if let self, self.avSeekSerial == serial {
