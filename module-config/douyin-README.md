@@ -1,4 +1,4 @@
-# 抖音短剧源（douyin）1.0.10
+# 抖音短剧源（douyin）1.0.11
 
 绿果模块：对齐抖音官方网页接口的短剧源。
 
@@ -16,9 +16,9 @@
 - 弹幕、源保护：限速、风控熔断停扇出、播放永不熔断、业务拒绝不扇出
 
 ## 包信息
-- version: 1.0.10
-- sha256: 80332371b51bf8b4c5e913b0631c65ad2ccfb4568251621409cc1c1cdcdc1ba9
-- size: 85632 bytes
+- version: 1.0.11
+- sha256: 98c9b269d00ba7963cdb7ffa16002292df6d20181e91a2cfb5e03c121268f903
+- size: 88396 bytes
 - zip 结构: douyin/main.js + douyin/manifest.json（单层目录）
 
 ## 未验项
@@ -28,3 +28,5 @@
 - 封面修复（1.0.7）：官方 cover_url 为对象 {uri,url_list}，正确取 url_list[0]（此前 String(object)="[object Object]" 致网格全灰）；poster/thumbnail 别名双写，coverReferer/coverHeaders 透传 Referer https://www.douyin.com/（实测图床无防盗链，无头也 200）
 
 - 推荐流/首开提速（1.0.8）：推荐流与目录共用页缓存（此前 recommendations 零缓存，每次滑动打网络）+去重不足10条同调用补拉；目录/榜单 stale 先上屏（15分钟窗口零请求回缓存）+ warmup 预热推荐首屏与身份；feed 条目带当前集 chapter/previewChapter 与瘦身内嵌梯子（前4档/每档2URL），resolveMedia 可直用免先 detail 拉全集，drama 形态亦认；needsExtraMetadata=false 防宿主逐条补抓详情；封面 url_list 小图优先；首屏预算 15s→8s、单请求超时封顶 5s；ttwid 注册总封顶 3.5s/单候选 2.5s。
+
+- 会话互踢防护（1.0.11）：探活 5 分钟→6 小时（force 下限 30 分钟、manual 手动绕过），资料/权益/历史同步节流；明确掉线首次保留会话、间隔 10 分钟二次确认才清，不 GET 首页吸收轮换、不自动重登；已登录拒绝短信发码/验码重登（relogin 显式才行），同会话重复 pullSession 零请求；匿名 ttwid/msToken/s_v_web_id/UIFID 不混入登录会话；登录态冻结设备身份（不注册新 ttwid、不自造 msToken/verifyFp/webid、响应不覆盖 ttwid/s_v_web_id、不切换环境候选）；history/write 单次上限 20→5、同集 24h 去重、进度上报 10 分钟节流。

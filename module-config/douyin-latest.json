@@ -1,12 +1,12 @@
 {
   "id": "douyin",
   "name": "抖音短剧",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.10.zip",
-  "sha256": "80332371b51bf8b4c5e913b0631c65ad2ccfb4568251621409cc1c1cdcdc1ba9",
-  "size": 85632,
-  "released_at": "2026-12-15T18:21:58.891929+00:00",
-  "note": "1.0.10搜索验证码风控：阶梯冷却首次2分钟复发5/10分钟、冷却期重试不续期、验证码后不匿名重试、>=10条命中跳过video减扇出、联想限速500ms、文案带暂停分钟、host.pageFetch页面内fetch桥可选接入。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.11.zip",
+  "sha256": "98c9b269d00ba7963cdb7ffa16002292df6d20181e91a2cfb5e03c121268f903",
+  "size": 88396,
+  "released_at": "2026-12-15T20:38:48.590771+00:00",
+  "note": "1.0.11会话互踢防护：探活6小时节流、掉线首次保留不首页吸收不自动重登、已登录拒绝短信重登、登录态设备身份冻结、history/write去重节流。"
 }
