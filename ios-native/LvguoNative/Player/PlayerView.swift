@@ -4710,15 +4710,12 @@ struct PlaybackSettingsSheet: View {
                 }
             }
         }
-        // 设置 sheet 背景用原生液态玻璃材质（用户 2026-11-27
-        // 定：能用原生液态玻璃的地方要用），List 自带底色已
-        // 在上方 scrollContentBackground(.hidden) 让出
-        // 修复轮 15（G1 例外）：本 sheet 覆在视频画面上，
-        // 旧材质可能承担文字可读性，本轮保留不动，
-        // 待真机对比可读性后再定去留（见 README 轮 15）
-        .presentationBackground(.ultraThinMaterial)
+        // 弹窗加深实体（用户定）：不透明深底，
+        // 不透视频画面
+        .solidSheet()
         .sheet(isPresented: $showDanmakuSettings) {
             NavigationStack { DanmakuSettingsView() }
+                .solidSheet()
                 .onAppear { Haptics.tap() }
         }
         .onChange(of: eqBrightness) { _, _ in applyEQ() }
@@ -4869,8 +4866,7 @@ struct EpisodeGridSheet: View {
                 }
             }
         }
-        // 修复轮 15（G1 例外）：同播放设置面板，覆在视频
-        // 上承担可读性，本轮保留旧材质待真机对比
-        .presentationBackground(.ultraThinMaterial)
+        // 弹窗加深实体（用户定）：同播放设置面板
+        .solidSheet()
     }
 }

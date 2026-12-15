@@ -89,6 +89,10 @@ struct ResourcesView: View {
                     }
                     ForEach(store.modules) { module in
                         moduleRow(module)
+                            .listRowInsets(EdgeInsets(
+                                top: 6, leading: 14,
+                                bottom: 6, trailing: 14
+                            ))
                     }
                 }
             }
@@ -106,23 +110,20 @@ struct ResourcesView: View {
             .sheet(isPresented: $showAddModule) {
                 addModuleSheet
                     .presentationDetents([.medium, .large])
+                    .solidSheet()
                     .onAppear { Haptics.tap() }
             }
             // 模块自有登录页（修复轮 20 条目 8）：页面归
             // 模块，UA 与取流对齐、关页 cookie 全量交模块，
             // 不留存页面里的任何输入
             .sheet(item: $loginWebTarget, onDismiss: handleLoginSheetDismiss) { target in
-                NavigationStack {
-                    ModuleLoginWebView(url: target.url, session: target.session)
-                        .ignoresSafeArea(edges: .bottom)
-                        .navigationTitle("模块登录")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") { loginWebTarget = nil }
-                            }
-                        }
+                ModuleLoginPopupView(target: target) {
+                    loginWebTarget = nil
                 }
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .solidSheet()
+                .onAppear { Haptics.tap() }
             }
             .fileImporter(
                 isPresented: $showModuleFilePicker,
@@ -152,6 +153,44 @@ struct ResourcesView: View {
         }
     }
 
+    /// 小胶囊按钮（同 MineView capsuleLabel 风格）：
+    /// 单行不截断、fixedSize 锁定固有尺寸——.bordered
+    /// 在 List 行里被撑成巨大椭圆、三按钮并排还截断
+    /// 成「设…/模…/…」（真机截图）
+    private func capsuleLabel(
+        _ title: String, systemImage: String? = nil,
+        busy: Bool = false, destructive: Bool = false,
+        prominent: Bool = false
+    ) -> some View {
+        HStack(spacing: 5) {
+            if busy {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(prominent ? Color(.systemBackground) : nil)
+            } else if let systemImage {
+                Image(systemName: systemImage)
+                    .font(.footnote.weight(.semibold))
+            }
+            Text(title)
+                .font(.footnote.weight(.semibold))
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 11)
+        .frame(height: 28)
+        .foregroundStyle(
+            prominent ? Color(.systemBackground)
+                : destructive ? Color.red : Color.primary
+        )
+        .background(
+            prominent ? Color.primary
+                : destructive ? Color.red.opacity(0.10)
+                : Color.primary.opacity(0.08),
+            in: Capsule()
+        )
+        .contentShape(Capsule())
+    }
+
     private func moduleRow(_ module: InstalledModule) -> some View {
         // 「当前」徽标只认 currentSourceId + enabled：
         // 优化轮 ⑨：叠一层 module.enabled——存储层
@@ -166,12 +205,17 @@ struct ResourcesView: View {
         // 按钮，不再藏进省略号菜单；启用开关仍在行尾。
         // 「设为当前」只在可切换时出现（已启用且不是
         // 当前），「卸载」恒显示、走既有确认弹窗
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(module.name)
-                            .font(.body.weight(isCurrent ? .semibold : .regular))
+                            .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                            .lineLimit(1)
+                        Text("\(module.id) · v\(module.manifest?.version ?? "-")")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                         if isCurrent {
                             Text("当前")
                                 .font(.caption2.weight(.semibold))
@@ -184,9 +228,6 @@ struct ResourcesView: View {
                                 )
                         }
                     }
-                    Text("\(module.id) · v\(module.manifest?.version ?? "-")")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     if !module.loadError.isEmpty {
                         Text(module.loadError)
                             .font(.caption2)
@@ -204,7 +245,7 @@ struct ResourcesView: View {
                 )
                 .labelsHidden()
             }
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 if !isCurrent, module.enabled {
                     Button {
                         DiaryStore.shared.add(
@@ -215,11 +256,9 @@ struct ResourcesView: View {
                         // 优化轮 ⑩：按钮文字不许折行——旧版
                         // 「设为当前」折成两行把胶囊撑得比
                         // 单行的「卸载」高，同排必须等高
-                        Label("设为当前", systemImage: "checkmark.circle")
-                            .lineLimit(1)
-                            .frame(minHeight: 44)
+                        capsuleLabel("设为当前", systemImage: "checkmark.circle")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                     .disabled(!module.isUsable)
                 }
                 // 模块登录入口（修复轮 20 条目 8）：仅当
@@ -231,31 +270,20 @@ struct ResourcesView: View {
                         Task { await invokeModuleLogin(module) }
                     } label: {
                         if invokingLoginId == module.id {
-                            Label {
-                                Text("打开中…")
-                                    .lineLimit(1)
-                                    .frame(minHeight: 44)
-                            } icon: {
-                                ProgressView()
-                                    .controlSize(.small)
-                            }
+                            capsuleLabel("打开中…", busy: true)
                         } else {
-                            Label("模块登录", systemImage: "person.circle")
-                                .lineLimit(1)
-                                .frame(minHeight: 44)
+                            capsuleLabel("模块登录", systemImage: "person.circle")
                         }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                     .disabled(!module.enabled || invokingLoginId != nil)
                 }
                 Button(role: .destructive) {
                     pendingDelete = module
                 } label: {
-                    Label("卸载", systemImage: "trash")
-                        .lineLimit(1)
-                        .frame(minHeight: 44)
+                    capsuleLabel("卸载", systemImage: "trash", destructive: true)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
                 Spacer()
             }
             // 源下方设置（修复轮 29 追加，用户定）：这个
@@ -275,7 +303,7 @@ struct ResourcesView: View {
                     Text("网格").tag("grid")
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 200, minHeight: 44)
+                .frame(maxWidth: 168, minHeight: 30)
             }
         }
     }
@@ -318,6 +346,7 @@ struct ResourcesView: View {
                 lastLoginModuleId = module.id
                 let target = ModuleLoginWebTarget(
                     url: url, moduleId: module.id,
+                    title: module.name,
                     userAgent: JSON.dictString(dict["userAgent"])
                 )
                 lastLoginSession = target.session
@@ -496,11 +525,9 @@ struct ResourcesView: View {
                     Button {
                         Task { await loadCatalog() }
                     } label: {
-                        Label("重试", systemImage: "arrow.clockwise")
-                            .lineLimit(1)
-                            .frame(minHeight: 44)
+                        capsuleLabel("重试", systemImage: "arrow.clockwise")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                 }
                 .transition(.opacity)
             } else if catalogModules.isEmpty {
@@ -513,11 +540,9 @@ struct ResourcesView: View {
                     Button {
                         Task { await loadCatalog() }
                     } label: {
-                        Label("重试", systemImage: "arrow.clockwise")
-                            .lineLimit(1)
-                            .frame(minHeight: 44)
+                        capsuleLabel("重试", systemImage: "arrow.clockwise")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
                 }
                 .transition(.opacity)
             } else {
@@ -588,18 +613,17 @@ struct ResourcesView: View {
                 Task { await installFromCatalog(module) }
             } label: {
                 if isInstallingThis {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(minHeight: 44)
+                    capsuleLabel("安装中…", busy: true, prominent: true)
                         .transition(.opacity)
                 } else {
-                    Text(installed == nil ? "安装" : (hasUpdate ? "更新" : "已安装"))
-                        .lineLimit(1)
-                        .frame(minHeight: 44)
-                        .transition(.opacity)
+                    capsuleLabel(
+                        installed == nil ? "安装" : (hasUpdate ? "更新" : "已安装"),
+                        prominent: installed == nil || hasUpdate
+                    )
+                    .transition(.opacity)
                 }
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.plain)
             .animation(GlassAnim.fade, value: isInstallingThis)
             .animation(
                 GlassAnim.fade,
@@ -804,11 +828,16 @@ final class ModuleLoginSessionBox {
 /// 35 起「我的」页登录区共用，去 private）
 struct ModuleLoginWebTarget: Identifiable {
     let url: URL
+    let title: String
     let session: ModuleLoginSessionBox
     var id: String { url.absoluteString }
 
-    init(url: URL, moduleId: String, userAgent: String = "") {
+    init(
+        url: URL, moduleId: String, title: String = "",
+        userAgent: String = ""
+    ) {
         self.url = url
+        self.title = title
         session = ModuleLoginSessionBox(moduleId: moduleId)
         // 模块返回的 UA 优先：登录页与模块取流同一套
         // 指纹（抖音是桌面 Chrome UA，宿主强塞 iPhone
@@ -817,6 +846,75 @@ struct ModuleLoginWebTarget: Identifiable {
             in: .whitespacesAndNewlines
         )
         if !ua.isEmpty { session.userAgent = ua }
+    }
+}
+
+/// 模块登录原生弹窗（同安卓形态）：实体深底 +
+/// 原生标题/关闭/完成，内嵌登录 WebView（模块
+/// UA）；关闭与完成都走同一关页路径，cookie
+/// 导出/pullSession 逻辑不变
+struct ModuleLoginPopupView: View {
+    let target: ModuleLoginWebTarget
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .background(
+                            Color.white.opacity(0.12),
+                            in: Circle()
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(
+                        target.title.isEmpty
+                            ? "模块登录" : target.title
+                    )
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    Text("登录")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                Spacer()
+                Button("完成", action: onClose)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(
+                        Color.accentColor, in: Capsule()
+                    )
+                    .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .padding(.bottom, 12)
+            ModuleLoginWebView(
+                url: target.url, session: target.session
+            )
+            .clipShape(
+                RoundedRectangle(cornerRadius: 16)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 16)
+                    .strokeBorder(
+                        Color.white.opacity(0.10),
+                        lineWidth: 1
+                    )
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
+        }
+        .background(SolidPopup.background)
     }
 }
 

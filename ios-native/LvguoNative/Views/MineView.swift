@@ -137,17 +137,13 @@ struct MineView: View {
             // 模块自有登录页（修复轮 35）：与资源页同一套
             // 网页页 UA 与模块取流对齐，关页 cookie 全量交模块 pullSession
             .sheet(item: $loginWebTarget, onDismiss: handleLoginSheetDismiss) { target in
-                NavigationStack {
-                    ModuleLoginWebView(url: target.url, session: target.session)
-                        .ignoresSafeArea(edges: .bottom)
-                        .navigationTitle("模块登录")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") { loginWebTarget = nil }
-                            }
-                        }
+                ModuleLoginPopupView(target: target) {
+                    loginWebTarget = nil
                 }
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .solidSheet()
+                .onAppear { Haptics.tap() }
             }
             // 资源页全屏呈现（2.2.21）：见 showResources
             // 的注释——不用 NavigationLink 嵌套进栈
@@ -190,6 +186,12 @@ struct MineView: View {
             // 进页刷新顶部账号资料（2.2.20）：已登录
             // 就显示模块给的头像 + 账号名
             .onAppear {
+                Task { await refreshLoginProfile() }
+            }
+            // 切源后账号卡跟随当前源刷新（只显示当前源登录）
+            .onChange(of: moduleStore.currentSourceId) { _, _ in
+                loggedInProfile = nil
+                loggedInModuleIds = []
                 Task { await refreshLoginProfile() }
             }
         }
@@ -273,14 +275,15 @@ struct MineView: View {
 
     // MARK: - 模块登录区（修复轮 35）
 
-    /// 有账号体系的模块（「我的」页顶部登录区的数据
-    /// 源）：门控统一读数据层 supportsAccount（与
-    /// provider.supportsAccount 同一口径），不再手
-    /// 写一份；无账号体系的模块不出现
+    /// 顶部登录区数据源：门控统一读数据层
+    /// supportsAccount；只显示当前源的登录（用户定：切换哪个源就用
+    /// 哪个源的登录，不堆叠全部源，参考安卓端）：
+    /// 当前源没有账号体系时顶部账号卡整块不出现
     private var loginModules: [InstalledModule] {
-        moduleStore.modules.filter {
-            $0.manifest?.supportsAccount == true
-        }
+        guard let current = moduleStore.currentModule,
+              current.manifest?.supportsAccount == true
+        else { return [] }
+        return [current]
     }
 
     /// 顶部登录区：用户定放「我的」页最上面。登录页与
@@ -292,8 +295,8 @@ struct MineView: View {
     private var moduleLoginSection: some View {
         let modules = loginModules
         if !modules.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
                     if let avatarURL = loggedInProfile?.avatarURL {
                         // 已登录且模块给了头像（2.2.20）：圆
                         // 形头像；拉取失败时回退通用图标
@@ -304,23 +307,24 @@ struct MineView: View {
                                     .resizable()
                                     .scaledToFill()
                             default:
-                                Image(systemName: "person.circle")
-                                    .font(.title3)
+                                Image(systemName: "person.circle.fill")
+                                    .font(.system(size: 36))
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        .frame(width: 24, height: 24)
+                        .frame(width: 36, height: 36)
                         .clipShape(Circle())
                     } else {
-                        Image(systemName: "person.circle")
-                            .font(.title3)
+                        Image(systemName: "person.circle.fill")
+                            .font(.system(size: 36))
                             .foregroundStyle(.secondary)
-                            .frame(width: 24)
+                            .frame(width: 36, height: 36)
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(loggedInProfile?.displayName ?? "模块登录")
-                            .font(.body.weight(.medium))
-                        Text("登录模块账号、同步观看历史")
+                            .font(.body.weight(.semibold))
+                            .lineLimit(1)
+                        Text("当前源 · \(modules[0].name)")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -343,26 +347,55 @@ struct MineView: View {
         }
     }
 
+    /// 小胶囊按钮（顶部账号卡专用）：单行不换行不
+    /// 截断、fixedSize 锁定固有尺寸——之前用
+    /// .bordered + .large 时按钮被撑成巨大椭圆、
+    /// 文字还换行/截断（真机截图）
+    private func capsuleLabel(
+        _ title: String, busy: Bool,
+        prominent: Bool = false, destructive: Bool = false
+    ) -> some View {
+        Group {
+            if busy {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(prominent ? Color(.systemBackground) : nil)
+            } else {
+                Text(title)
+                    .font(.footnote.weight(.semibold))
+                    .lineLimit(1)
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 14)
+        .frame(height: 32)
+        .foregroundStyle(
+            prominent ? Color(.systemBackground)
+                : destructive ? Color.red : Color.primary
+        )
+        .background(
+            prominent ? Color.primary
+                : destructive ? Color.red.opacity(0.10)
+                : Color.primary.opacity(0.08),
+            in: Capsule()
+        )
+        .contentShape(Capsule())
+    }
+
     private func moduleLoginRow(_ module: InstalledModule) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Text(module.name)
                 .font(.subheadline.weight(.medium))
                 .lineLimit(1)
-            Spacer()
+            Spacer(minLength: 8)
             if module.manifest?.hasHistorySyncEntry == true
                 || module.manifest?.capabilities.contains("history") == true {
                 Button {
                     Task { await invokeSyncHistory(module) }
                 } label: {
-                    if syncingModuleId == module.id {
-                        ProgressView()
-                    } else {
-                        Text("同步历史")
-                            .font(.subheadline.weight(.medium))
-                    }
+                    capsuleLabel("同步历史", busy: syncingModuleId == module.id)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
+                .buttonStyle(.plain)
                 .disabled(syncingModuleId != nil)
             }
             // 退出登录：仅已登录且模块有账号体系时出
@@ -372,45 +405,34 @@ struct MineView: View {
                 Button(role: .destructive) {
                     pendingLogoutModule = module
                 } label: {
-                    if loggingOutModuleId == module.id {
-                        ProgressView()
-                    } else {
-                        Text("退出登录")
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(1)
-                    }
+                    capsuleLabel(
+                        "退出登录",
+                        busy: loggingOutModuleId == module.id,
+                        destructive: true
+                    )
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
+                .buttonStyle(.plain)
                 .disabled(loggingOutModuleId != nil)
             }
             if module.manifest?.hasLoginEntry == true {
                 Button {
                     Task { await invokeLogin(module) }
                 } label: {
-                    if invokingModuleId == module.id {
-                        ProgressView()
-                    } else {
-                        Text("登录")
-                            .font(.subheadline.weight(.medium))
-                    }
+                    capsuleLabel(
+                        "登录",
+                        busy: invokingModuleId == module.id,
+                        prominent: true
+                    )
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .buttonStyle(.plain)
                 .disabled(invokingModuleId != nil)
             } else if module.manifest?.capabilities.contains("login") == true {
                 Button {
                     Task { await invokeAccountStatus(module) }
                 } label: {
-                    if statusModuleId == module.id {
-                        ProgressView()
-                    } else {
-                        Text("账号状态")
-                            .font(.subheadline.weight(.medium))
-                    }
+                    capsuleLabel("账号状态", busy: statusModuleId == module.id)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
+                .buttonStyle(.plain)
                 .disabled(statusModuleId != nil)
             }
         }
@@ -457,6 +479,7 @@ struct MineView: View {
                 syncAfterLoginId = module.id
                 let target = ModuleLoginWebTarget(
                     url: url, moduleId: module.id,
+                    title: module.name,
                     userAgent: JSON.dictString(dict["userAgent"])
                 )
                 lastLoginSession = target.session

@@ -13,3 +13,23 @@ enum GlassAnim {
     static let select: Animation =
         .spring(response: 0.32, dampingFraction: 0.86)
 }
+
+/// 弹窗实体底（用户定：弹窗加深实体、不透）：
+/// 所有 sheet 统一不透明深色底 + 深色外观，
+/// 不再透出下层画面/文字，液态玻璃只留控件层。
+enum SolidPopup {
+    static let background = Color(
+        red: 0.075, green: 0.075, blue: 0.095
+    )
+}
+
+extension View {
+    /// sheet 实体化：深色不透底 + 深色外观 +
+    /// 列表自带底色让位给实体底
+    func solidSheet() -> some View {
+        self
+            .scrollContentBackground(.hidden)
+            .preferredColorScheme(.dark)
+            .presentationBackground(SolidPopup.background)
+    }
+}
