@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.15",
+  "version": "4.0.16",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.15.zip",
-  "sha256": "3d03ea7eb2827c81de58c5feb78fb6a814a1f6c87a140db989a36046ae07b92b",
-  "size": 287789,
-  "released_at": "2026-12-15T17:10:47.839413+00:00",
-  "note": "4.0.15 账号读四路降级扩到403/429/5xx/超时/暂不可用+每路超时封顶+空壳不记路线；题材少量补拉/landpage游标推算与防卡死。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.16.zip",
+  "sha256": "7272759b72f8084853a3fb71df4e667bbee746e344fb30cb9e6e875826d97134",
+  "size": 288187,
+  "released_at": "2026-12-15T17:43:46.000980+00:00",
+  "note": "4.0.16 风控限流不扇出+空壳负缓存+题材补拉封顶，修模块出错占池。"
 }
