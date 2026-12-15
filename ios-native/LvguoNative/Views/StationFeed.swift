@@ -1336,8 +1336,15 @@ final class FeedShadowBox: ObservableObject {
     }
 
     private func advanceEpisode(session: PlaybackSession) async {
+        // 闸门挂起不连播（离开首页声音还在响）：片
+        // 尾/播完回调与闸门暂停竞态时，旧版照样装
+        // 载下一集 autoplay，人在其他页签声音继
+        // 续、集数还往后走。挂起时直接收手，回首
+        // 页续播走既有激活路径
+        guard !context.gate.suspended else { return }
         guard let request = await session.onNext?(session)
         else { return }
+        guard !context.gate.suspended else { return }
         engine.load(request, autoplay: true, isSwitch: true)
     }
 
@@ -1369,7 +1376,7 @@ final class FeedShadowBox: ObservableObject {
                 guard let self else { return }
                 if let request = await session.onSelectEpisode?(
                     session, historyIndex
-                ) {
+                ), !self.context.gate.suspended {
                     self.engine.load(
                         self.effectiveRequest(request),
                         autoplay: true, isSwitch: true
@@ -1647,7 +1654,20 @@ struct StationFeedView: View {
             // 下或按「挂起暂缓」释放的影子，恢复时由
             // 父级统一重跑预热（取代旧版格子内的补预
             // 热钩子——影子已归父级持有，格子无此责）
-            if !suspended { syncShadowBoxes() }
+            if suspended {
+                // 宿主兜底暂停（离开首页声音还在响）：
+                // 只靠当前格子 onChange 暂停不可靠——
+                // 分页滑动中 activeId 未落定、格子视图
+                // 被回收时，出声的那只引擎可能不是
+                // isActive 格子。闸门挂起时父级把登记
+                // 表里全部正式条引擎一律暂停（影子待
+                // 命不动，恢复时 syncShadowBoxes 补预
+                // 热；正式条回来走既有续播路径）
+                for box in shadowRegistry.allBoxes
+                where !box.shadowEngaged {
+                    box.engine.pause()
+                }
+            } else { syncShadowBoxes() }
         }
         .onReceive(
             NotificationCenter.default.publisher(
@@ -2541,6 +2561,16 @@ private struct FeedCellView: View {
             }
             return
         }
+        // 闸门守卫（离开首页声音还在响）：入口统一
+        // 查挂起——调用方虽各有检查，但激活链内有
+        // 多处 await（等预热/取址/重试退避），等待
+        // 期间切走页签，落地后旧版照样 play() 出
+        // 声。挂起时先把引擎按回暂停再收手；回首页
+        // 闸门恢复会重新激活续播，策略不变
+        if gate.suspended {
+            engine.pause()
+            return
+        }
         // 影子自愈取消（2.2.6 线 4）：正式激活开始 =
         // 接管，待重试作废——激活路径自己会处理失败
         // 态整段重来，不需要影子再补一发
@@ -2612,6 +2642,11 @@ private struct FeedCellView: View {
                 // 其异步装载（autoplay: true）落地出声
                 // 在本行之后，同一 claim 已先行暂停对
                 // 方，不另设点
+                // 等预热期间切走页签：不许落地出声
+                if gate.suspended {
+                    engine.pause()
+                    return
+                }
                 engine.claimAudibleFocus()
                 engine.play()
                 if takingOverShadow, shadowWasReady,
