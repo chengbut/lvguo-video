@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 313 // 删文件源全部不留备份页面优化 抖音cookie交pullSession返回键导出
+        versionCode = 314 // 类别弹窗实体不透明按源显示切源关弹窗
         versionName = "2.6.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

@@ -1,5 +1,6 @@
 package com.lvguo.video.ui
 
+import androidx.compose.ui.draw.shadow
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -624,6 +625,8 @@ fun HomeScreen(
     var searching by remember { mutableStateOf(false) }
     var showRankings by remember { mutableStateOf(false) }
     var showCategoryPicker by remember { mutableStateOf(false) } // 307 类别弹窗
+    // 314 切源关类别弹窗，不拿旧源类别顶新源
+    LaunchedEffect(sourceName) { showCategoryPicker = false }
     var query by remember { mutableStateOf("") }
     val isTv = LocalIsTv.current
     val columns = gridColumns() // span lambda 非 Composable，先捕获列数
@@ -1449,9 +1452,12 @@ fun HomeScreen(
             showCategoryPicker = false
         }
         if (showCategoryPicker) {
-            // 308 点弹窗外关闭（透明层盖网格、不盖顶部胶囊）
+            // 314 遮罩压暗下层：弹窗实体不透明，不与海报
+            // 文字重叠混读；点外关闭
             Box(
-                Modifier.fillMaxSize().clickable(
+                Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.35f))
+                    .clickable(
                     interactionSource = remember {
                         MutableInteractionSource()
                     },
@@ -1523,15 +1529,32 @@ fun HomeScreen(
                 Column(
                     Modifier.fillMaxWidth()
                         .padding(start = 20.dp, end = 20.dp, top = 8.dp)
-                        .glassSurface(
-                            RoundedCornerShape(28.dp), elevation = 8.dp,
-                            specular = true, dense = true,
+                        // 314 实体弹窗：近不透明实底+细边+阴影，
+                        // 不再半透玻璃压海报重叠看不清
+                        .shadow(16.dp, RoundedCornerShape(28.dp))
+                        .clip(RoundedCornerShape(28.dp))
+                        .background(
+                            MaterialTheme.colorScheme.surface
+                                .copy(alpha = 0.98f),
                         )
-                        .heightIn(max = 360.dp)
+                        .border(
+                            1.dp,
+                            MaterialTheme.colorScheme.onSurface
+                                .copy(alpha = 0.08f),
+                            RoundedCornerShape(28.dp),
+                        )
+                        .heightIn(max = 420.dp)
                         .verticalScroll(rememberScrollState())
-                        .padding(14.dp),
+                        .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    // 314 按源显示：弹窗头标当前源名，类别
+                    // 只认当前源模块提供的原样原序
+                    Text(
+                        sourceName.ifBlank { "当前源" } + " · 类别",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                     if (categories.isEmpty() &&
                         rankingBoards.isEmpty()
                     ) {
@@ -1571,7 +1594,7 @@ fun HomeScreen(
                                             c.id ==
                                             selectedCategoryId,
                                         small = true,
-                                        dense = false,
+                                        dense = true,
                                     ) {
                                         showCategoryPicker = false
                                         if (!showRankings &&
@@ -1608,7 +1631,7 @@ fun HomeScreen(
                                     selected = showRankings &&
                                         b.id ==
                                         selectedRankingBoardId,
-                                    small = true, dense = false, // 307 弹窗内单层
+                                    small = true, dense = true,
                                 ) {
                                     showCategoryPicker = false
                                     showRankings = true
