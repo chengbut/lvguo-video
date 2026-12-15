@@ -170,9 +170,31 @@ class ModuleStore(context: Context) {
         val codeData = extractEntry(data, prefix + "main.js", ENTRY_LIMIT)
         val directory = File(modulesDirectory, manifest.id)
         directory.mkdirs()
-        File(directory, "manifest.json").writeBytes(manifestData)
-        File(directory, "main.js").writeBytes(codeData)
-        closeEngine(manifest.id) // 覆盖安装后旧引擎作废，下次取用重建
+        // 341 先作废旧引擎，再以临时文件+改名落盘；
+        // main.js 先换、manifest 最后换，避免崩溃/断电
+        // 留下新版本号配旧代码或半截文件导致模块出错。
+        closeEngine(manifest.id)
+        // 341 覆盖前留旧版备份：新版探活失败可回滚，
+        // 不把坏版钉死在盘上（旧版已丢、无从恢复）。
+        val oldCode = File(directory, "main.js")
+        val oldManifest = File(directory, "manifest.json")
+        if (oldCode.isFile && oldManifest.isFile) {
+            oldCode.copyTo(File(directory, "main.js.bak"), overwrite = true)
+            oldManifest.copyTo(
+                File(directory, "manifest.json.bak"), overwrite = true,
+            )
+        }
+        val codeTmp = File(directory, "main.js.tmp")
+        val manifestTmp = File(directory, "manifest.json.tmp")
+        try {
+            codeTmp.writeBytes(codeData)
+            manifestTmp.writeBytes(manifestData)
+            replaceFile(codeTmp, File(directory, "main.js"))
+            replaceFile(manifestTmp, File(directory, "manifest.json"))
+        } finally {
+            codeTmp.delete()
+            manifestTmp.delete()
+        }
         reload()
         val unknown = manifest.unknownCapabilities
         if (unknown.isNotEmpty()) {
@@ -256,6 +278,45 @@ class ModuleStore(context: Context) {
     }
 
     /** 最近一次创建当前模块引擎失败的原因（供首页展示诊断）。 */
+
+    /** 新版探活成功后删旧版备份。 */
+    @Synchronized
+    fun discardBackup(id: String) {
+        val directory = File(modulesDirectory, id)
+        File(directory, "main.js.bak").delete()
+        File(directory, "manifest.json.bak").delete()
+    }
+
+    /**
+     * 新版探活失败回滚旧版；无备份（首次安装）返回 false。
+     * main.js 先恢复、manifest 最后恢复，同安装口径。
+     */
+    @Synchronized
+    fun rollbackPackage(id: String): Boolean {
+        val directory = File(modulesDirectory, id)
+        val codeBak = File(directory, "main.js.bak")
+        val manifestBak = File(directory, "manifest.json.bak")
+        if (!codeBak.isFile || !manifestBak.isFile) return false
+        closeEngine(id)
+        replaceFile(codeBak, File(directory, "main.js"))
+        replaceFile(manifestBak, File(directory, "manifest.json"))
+        reload()
+        return true
+    }
+
+    /** 探活失败时作废引擎，下一次调用用全新实例重试。 */
+    @Synchronized
+    fun invalidateEngine(id: String) {
+        closeEngine(id)
+    }
+
+    private fun replaceFile(source: File, target: File) {
+        if (source.renameTo(target)) return
+        // 个别文件系统跨目录/目标存在时 rename 失败：
+        // 同目录临时文件正常不会走到这里，兜底复制后删源。
+        source.copyTo(target, overwrite = true)
+        source.delete()
+    }
 
     @Synchronized
     private fun closeEngine(id: String) {

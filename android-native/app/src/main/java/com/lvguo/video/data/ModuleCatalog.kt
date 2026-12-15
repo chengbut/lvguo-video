@@ -71,6 +71,8 @@ data class CatalogModuleItem(
     val installing: Boolean = false,
     /** 上次安装/更新失败原因；空 = 无失败。 */
     val error: String = "",
+    /** 341 本机目录存在但 manifest/main.js 损坏，需自动重装自愈。 */
+    val broken: Boolean = false,
 )
 
 object ModuleCatalog {
@@ -94,11 +96,25 @@ object ModuleCatalog {
     fun packageUrls(module: CatalogModule): List<String> {
         val raw = module.url.trim()
         if (!isGithubUrl(raw)) return listOf(raw)
-        // 317 同名 zip 覆盖更新，带时间戳防镜像回旧包
-        // （sha 校验虽能拦，全部线路都旧时只能等缓存过期）
-        val url = raw + "?lvguo_ts=" + System.currentTimeMillis()
-        return listOf(url) +
-            UpdateChecker.MIRROR_PREFIXES.map { it + url }
+        // 341 同名 zip（lvguo.zip）会被镜像/CDN 旧缓存
+        // 固化：清单已是新版、包却回旧版，size/sha 校验
+        // 全线失败，用户只看到「模块出错」。仓库同时有
+        // 不可变的版本包（lvguo-4.0.15.zip），优先竞速
+        // 版本包，再竞速同名包；两类都带时间戳防缓存。
+        val bases = ArrayList<String>()
+        val version = module.version.trim()
+        if (version.matches(Regex("[0-9]+(\\.[0-9]+)*")) &&
+            raw.endsWith("/" + module.id + ".zip")
+        ) {
+            bases += raw.removeSuffix(".zip") + "-" + version + ".zip"
+        }
+        bases += raw
+        val bust = "?lvguo_ts=" + System.currentTimeMillis()
+        return bases.flatMap { base ->
+            val url = base + bust
+            listOf(url) +
+                UpdateChecker.MIRROR_PREFIXES.map { it + url }
+        }.distinct()
     }
 
     private fun isGithubUrl(url: String): Boolean =

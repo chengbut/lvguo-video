@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 340 // 切类别取消旧请求类别缓存秒显分页退避资料节流头像自愈
+        versionCode = 341 // 模块出错自愈 版本包地址避旧缓存 自动更新失败重试 安装探活重试
         versionName = "2.6.2"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

@@ -180,6 +180,11 @@ class AppState(context: Context) {
     private var catalogInstallingIds: Set<String> = emptySet()
     /** 337 本会话已自动更新尝试过的模块 id@版本，防失败循环重试。 */
     private val autoModuleUpdateTried = mutableSetOf<String>()
+    /** 341 自动更新失败次数（id@版本）：镜像旧缓存/截断
+     *  是瞬时故障，不能一次失败就整会话不再更新。 */
+    private val autoModuleUpdateAttempts = mutableMapOf<String, Int>()
+    /** 341 定时重试撞上索引加载中时排队，不静默吞掉。 */
+    private var pendingCatalogRefresh = false
     private var catalogInstallErrors: Map<String, String> = emptyMap()
     var categories by mutableStateOf<List<UiCategory>>(emptyList())
         private set
@@ -909,6 +914,10 @@ class AppState(context: Context) {
         val installed = moduleStore.modules.associate {
             it.id to (it.manifest?.version ?: "")
         }
+        val brokenIds = moduleStore.modules
+            .filter { it.loadError.isNotEmpty() }
+            .map { it.id }
+            .toSet()
         moduleCatalog = catalogModules.map { module ->
             val installedVersion = installed[module.id]
             CatalogModuleItem(
@@ -919,6 +928,7 @@ class AppState(context: Context) {
                 ),
                 installing = module.id in catalogInstallingIds,
                 error = catalogInstallErrors[module.id] ?: "",
+                broken = module.id in brokenIds,
             )
         }
     }
@@ -4775,7 +4785,7 @@ class AppState(context: Context) {
         }
     }
 
-    private suspend fun afterInstall(moduleId: String, moduleName: String) {
+    private suspend fun afterInstall(moduleId: String, moduleName: String): String? {
         val becameCurrent = withContext(Dispatchers.IO) {
             val hadCurrent = moduleStore.currentModule != null
             if (!hadCurrent) moduleStore.setCurrent(moduleId)
@@ -4785,19 +4795,53 @@ class AppState(context: Context) {
         refreshAccountStatus(moduleId)
         // 安装后探活：把模块代码真正加载一遍，加载不了当场报原因
         // （此前只报「已安装」，进首页才看到空分类/取流失败）。
-        val loadError = withContext(Dispatchers.IO) {
+        var loadError = withContext(Dispatchers.IO) {
             runCatching { moduleStore.engineFor(moduleId)?.probeLoad() }
                 .getOrElse { it.message }
         }
         if (loadError != null) {
-            DiaryStore.add("模块「$moduleName」安装后加载失败：$loadError")
-            message = "已安装模块「$moduleName」，但加载失败：$loadError"
-            return
+            // 341 WebView 初始化超时等瞬时失败先作废引擎
+            // 用全新实例再探一次，不一次失败就判模块出错。
+            DiaryStore.add(
+                "模块「$moduleName」安装后首次加载失败，" +
+                    "作废引擎重试：$loadError",
+            )
+            loadError = withContext(Dispatchers.IO) {
+                moduleStore.invalidateEngine(moduleId)
+                runCatching {
+                    moduleStore.engineFor(moduleId)?.probeLoad()
+                }.getOrElse { it.message }
+            }
         }
-        message = "已安装模块「$moduleName」" + if (becameCurrent) {
-            "，已设为当前源"
+        if (loadError != null) {
+            DiaryStore.add("模块「$moduleName」安装后加载失败：$loadError")
+            // 341 探活失败回滚旧版，不把坏版钉死；无备份
+            // （首次安装）才保留并等自动重装/手动重试。
+            val rolledBack = withContext(Dispatchers.IO) {
+                moduleStore.rollbackPackage(moduleId)
+            }
+            if (rolledBack) {
+                DiaryStore.add("模块「$moduleName」已回滚到更新前版本")
+                publishModules()
+            }
+            message = "模块「$moduleName」新版加载失败：$loadError" +
+                if (rolledBack) "，已回滚旧版并将自动重试更新"
+                else "（稍后会自动重试）"
+            // 不再提前返回：清旧目录缓存并刷新，让下一次
+            // 调用走回滚/新引擎，而不是停在旧错误状态。
         } else {
-            "，在资源模块管理里点选它设为当前源"
+            if (modules.firstOrNull { it.id == moduleId }
+                    ?.enabled != false
+            ) {
+                withContext(Dispatchers.IO) {
+                    moduleStore.discardBackup(moduleId)
+                }
+            }
+            message = "已安装模块「$moduleName」" + if (becameCurrent) {
+                "，已设为当前源"
+            } else {
+                "，在资源模块管理里点选它设为当前源"
+            }
         }
         // 338 模块更新清落盘目录/流池缓存：此前只清内存，
         // refreshHome 又把旧类别表读回来固化，新版修复
@@ -4814,6 +4858,7 @@ class AppState(context: Context) {
             refreshHome()
             refreshRankingBoards()
         }
+        return loadError
     }
 
     /** 后台线程调用：下载模块 zip，上限与 ModuleStore.PACKAGE_LIMIT 一致。 */
@@ -4856,7 +4901,10 @@ class AppState(context: Context) {
     }
 
     private fun loadModuleCatalog(autoInstallDefault: Boolean) {
-        if (moduleCatalogLoading) return
+        if (moduleCatalogLoading) {
+            pendingCatalogRefresh = true
+            return
+        }
         moduleCatalogLoading = true
         moduleCatalogError = ""
         scope.launch {
@@ -4875,11 +4923,16 @@ class AppState(context: Context) {
                 // “没效果”（日记#288：336启动模块仍4.0.11）。
                 // 只更新已装的，不自动装新模块；每会话
                 // 每版本只试一次，失败留商店手动重试。
-                moduleCatalog.filter {
-                    it.state == CatalogModuleState.UPDATE_AVAILABLE
+                moduleCatalog.filter { item ->
+                    (item.state == CatalogModuleState.UPDATE_AVAILABLE ||
+                        item.broken) &&
+                        modules.firstOrNull { it.id == item.module.id }
+                            ?.enabled != false
                 }.forEach { item ->
                     val key = "${item.module.id}@${item.module.version}"
-                    if (autoModuleUpdateTried.add(key)) {
+                    if (item.module.id !in catalogInstallingIds &&
+                        autoModuleUpdateTried.add(key)
+                    ) {
                         DiaryStore.add(
                             "模块自动更新：${item.module.id} " +
                                 "${item.installedVersion}→" +
@@ -4927,6 +4980,10 @@ class AppState(context: Context) {
                 }
             } finally {
                 moduleCatalogLoading = false
+                if (pendingCatalogRefresh) {
+                    pendingCatalogRefresh = false
+                    refreshModuleCatalog()
+                }
             }
         }
     }
@@ -4995,8 +5052,33 @@ class AppState(context: Context) {
                     "模块商店${if (isUpdate) "更新" else "安装"}完成：" +
                         "「${manifest.name}」${manifest.version}",
                 )
-                afterInstall(manifest.id, manifest.name)
-                if (isAutoUpdate) {
+                val loadError = afterInstall(manifest.id, manifest.name)
+                if (loadError == null) {
+                    autoModuleUpdateAttempts.remove(
+                        "${module.id}@${module.version}",
+                    )
+                    catalogInstallErrors =
+                        catalogInstallErrors - module.id
+                }
+                if (loadError != null) {
+                    // 341 探活失败不报成功、不触发同步；
+                    // 已回滚旧版时排自动重试更新。
+                    catalogInstallErrors =
+                        catalogInstallErrors + (module.id to loadError)
+                    if (isAutoUpdate) {
+                        val key = "${module.id}@${module.version}"
+                        val attempt =
+                            (autoModuleUpdateAttempts[key] ?: 0) + 1
+                        autoModuleUpdateAttempts[key] = attempt
+                        if (attempt < 3) {
+                            autoModuleUpdateTried.remove(key)
+                            scope.launch {
+                                delay(attempt * 20_000L)
+                                refreshModuleCatalog()
+                            }
+                        }
+                    }
+                } else if (isAutoUpdate) {
                     message = "模块「${manifest.name}」已自动更新到 " +
                         "${manifest.version}，类别/同步/头像已刷新"
                     // 337 更新后主动同步一次账号历史，
@@ -5014,9 +5096,31 @@ class AppState(context: Context) {
                 catalogInstallErrors =
                     catalogInstallErrors + (module.id to reason)
                 DiaryStore.add(
-                    "模块商店安装「${module.name}」失败：$reason",
+                    "模块商店安装「${module.name}」" +
+                        "${module.version} 失败：$reason",
                 )
                 message = "安装模块「${module.name}」失败：$reason"
+                if (isAutoUpdate) {
+                    // 341 自动更新失败退避重试（最多 3 次）：
+                    // 旧版每会话只试一次，镜像回旧包/截断
+                    // 一次就整会话模块出错，只能手动点。
+                    val key = "${module.id}@${module.version}"
+                    val attempt =
+                        (autoModuleUpdateAttempts[key] ?: 0) + 1
+                    autoModuleUpdateAttempts[key] = attempt
+                    if (attempt < 3) {
+                        autoModuleUpdateTried.remove(key)
+                        val waitMs = attempt * 20_000L
+                        DiaryStore.add(
+                            "模块自动更新将在 ${waitMs / 1000} 秒后" +
+                                "重试（第 ${attempt + 1} 次）：$key",
+                        )
+                        scope.launch {
+                            delay(waitMs)
+                            refreshModuleCatalog()
+                        }
+                    }
+                }
             } finally {
                 catalogInstallingIds = catalogInstallingIds - module.id
                 publishModuleCatalog()
@@ -5031,7 +5135,37 @@ class AppState(context: Context) {
      * ModuleException，message 可直接展示、UI 可重试。
      */
     private fun downloadCatalogPackage(module: CatalogModule): ByteArray {
-        val urls = ModuleCatalog.packageUrls(module)
+        // 341 packageUrls 前一组是不可变版本包、后一组
+        // 是同名包：分组竞速，版本包全线失败才试同名包，
+        // 不一次开 16 条下载抢带宽。
+        val groups = ModuleCatalog.packageUrls(module)
+            .chunked(1 + UpdateChecker.MIRROR_PREFIXES.size)
+        var lastGroupError: Exception? = null
+        for ((groupIndex, urls) in groups.withIndex()) {
+            try {
+                return downloadCatalogPackageGroup(
+                    module, urls,
+                    if (groupIndex == 0 && groups.size > 1) 35_000
+                    else 60_000,
+                )
+            } catch (e: Exception) {
+                lastGroupError = e
+                DiaryStore.add(
+                    "模块包一组线路失败，换下一组：" +
+                        "${module.id}@${module.version} ${e.message}",
+                )
+            }
+        }
+        throw lastGroupError ?: ModuleException(
+            "下载模块「${module.name}」失败（可点重试）",
+        )
+    }
+
+    private fun downloadCatalogPackageGroup(
+        module: CatalogModule,
+        urls: List<String>,
+        timeoutMs: Long = 60_000,
+    ): ByteArray {
         val executor = Executors.newFixedThreadPool(urls.size)
         try {
             val futures = urls.map { url ->
@@ -5056,7 +5190,7 @@ class AppState(context: Context) {
                     },
                 )
             }
-            val deadline = System.currentTimeMillis() + 60_000
+            val deadline = System.currentTimeMillis() + timeoutMs
             var lastError: Exception? = null
             val pending = futures.toMutableList()
             while (pending.isNotEmpty() &&
