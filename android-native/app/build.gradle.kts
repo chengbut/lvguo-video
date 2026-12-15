@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 333 // 详情加载优化 网格首屏预取选集+5分钟免重拉+选季提前+耗时日记
+        versionCode = 334 // 残缺类别表不覆盖更全旧表 发码不重试烧配额 登录返回键单注册
         versionName = "2.6.2"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

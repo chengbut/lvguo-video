@@ -875,13 +875,14 @@ fun LvguoApp(
                 onDismiss = { appState.dismissSmsLogin() },
             )
         }
+        // 334 登录页返回键只走 ExtraScreens 的 cookie
+        // 导出关页，此处不再双注册空 cookie 关页
         BackHandler(
-            enabled = login != null || playRequest != null ||
+            enabled = login == null && (playRequest != null ||
                 detailDrama != null || showResources ||
-                showDiagnostics
+                showDiagnostics)
         ) {
             when {
-                login != null -> appState.onLoginClosed()
                 playRequest != null -> {
                     // 285 先弹簧退出，淡出完在 onExitFinished
                     // 才释放+关页，画面不硬切黑；退出中再按

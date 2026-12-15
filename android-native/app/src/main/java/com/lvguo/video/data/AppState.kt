@@ -1234,9 +1234,24 @@ class AppState(context: Context) {
             ) {
                 return false
             }
-            categories = stripLegacyMixedCategory(fresh.map {
+            val freshCats = stripLegacyMixedCategory(fresh.map {
                 UiCategory(it.id, it.name, it.group)
             })
+            // 334 残缺新表不覆盖更全的旧表：新表无题材组
+            // 而旧表有，保留旧表（题材行不消失）
+            val freshIncomplete = freshCats.any {
+                it.group == "推荐"
+            } && freshCats.none {
+                it.group == "短剧类型" || it.group == "题材"
+            }
+            val currentFuller = categories.any {
+                it.group == "短剧类型" || it.group == "题材"
+            }
+            if (!(freshIncomplete && currentFuller)) {
+                categories = freshCats
+            } else {
+                DiaryStore.add("首页类别新表残缺，保留更全旧表")
+            }
             DiaryStore.add(
                 "首页类别（模块刷新）：${categories.take(6).joinToString("、") { it.name }}" +
                     "…共${categories.size} 选中=$selectedCategoryId",
@@ -5231,29 +5246,16 @@ class AppState(context: Context) {
                         ?: throw ModuleException("模块不可用")
                     // 324 抖音发码系统繁忙：自动重试一次
                     // （参考 iOS 同模块可发，繁忙多为瞬时风控）
-                    var lastError: Exception? = null
-                    var result: JSONObject? = null
-                    for (attempt in 0..1) {
-                        try {
-                            result = unwrapAccountEnvelope(
-                                engine.accountEntry(
-                                    "sendCode",
-                                    JSONObject()
-                                        .put("phone", phone.trim()),
-                                ),
-                            ) as? JSONObject
-                            lastError = null
-                            break
-                        } catch (e: Exception) {
-                            lastError = e
-                            val busy = (e.message ?: "")
-                                .contains("繁忙")
-                            if (!busy || attempt == 1) break
-                            Thread.sleep(2_000)
-                        }
-                    }
-                    if (lastError != null) throw lastError
-                    result
+                    // 334 宿主不再重试发码：模块内已重试，
+                    // 宿主再打只烧日上限加重风控；繁忙直接
+                    // 自动切网页登录（见下方 catch）
+                    unwrapAccountEnvelope(
+                        engine.accountEntry(
+                            "sendCode",
+                            JSONObject()
+                                .put("phone", phone.trim()),
+                        ),
+                    ) as? JSONObject
                 }
                 val retrySec = data?.let {
                     ModuleJson.int(it.opt("retryTime"))
