@@ -314,9 +314,10 @@ extension PlaybackRequest {
                       )
               })
         else { return self }
+        let backupHost = backup.host ?? ""
         DiaryStore.shared.add(
             "403 主机记忆：\(logContext)主机 \(host) 近期 403，"
-                + "优先备用线路主机 \(backup.host ?? \"\") 起播"
+                + "优先备用线路主机 \(backupHost) 起播"
         )
         return switchedToBackup(backup)
     }
@@ -7222,9 +7223,10 @@ final class PlaybackEngine: ObservableObject {
             + usable.filter { ($0.host ?? "") == currentHost }
         guard let backup = ordered.first else { return nil }
         chainTriedBackupURLs.insert(backup.absoluteString)
+        let backupHost = backup.host ?? ""
         DiaryStore.shared.add(
             "恢复链：切同画质备用线路（\(current.quality)P，"
-                + "主机 \(currentHost) → \(backup.host ?? \"\")，"
+                + "主机 \(currentHost) → \(backupHost)，"
                 + "第 \(attempt) 次恢复）"
         )
         return current.switchedToBackup(backup)
