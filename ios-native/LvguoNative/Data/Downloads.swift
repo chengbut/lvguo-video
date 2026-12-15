@@ -3,6 +3,14 @@ import CryptoKit
 import Foundation
 import Network
 
+/// JSON 序列化小工具（原在文件源文件里，文件源删除后迁到此处）
+func serializeJSON(_ value: Any) -> String {
+    guard JSONSerialization.isValidJSONObject(value),
+          let data = try? JSONSerialization.data(withJSONObject: value),
+          let text = String(data: data, encoding: .utf8) else { return "" }
+    return text
+}
+
 /// 一个下载任务：站源集数。落盘形状自成一份
 /// （downloads.json），文件放在 downloads/<id>/ 目录里。
 struct DownloadJob: Identifiable {
