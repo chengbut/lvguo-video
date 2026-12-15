@@ -1163,10 +1163,16 @@ fun PlayerScreen(
                 it is androidx.media3.datasource.HttpDataSource
                     .InvalidResponseCodeException && it.responseCode == 403
             }
+        // 日记#238/240：ai2048 变体实播报
+        // PARSING_CONTAINER_UNSUPPORTED，首页 294 已按因跳
+        // 主机，播放页 isFormat 漏了两个 UNSUPPORTED 码，
+        // 落通用恢复链同主机同容器反复重装烧预算，补齐。
         val isFormat = error != null && error.errorCode in setOf(
             PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
         )
         // 失败不再换核：两核按流分工不可互换（加密 MP4
         // 只有 mpv 能解、其余只有系统内核的 ClearKey/硬解

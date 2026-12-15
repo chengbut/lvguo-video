@@ -234,7 +234,19 @@ class MpvEngine private constructor(
                 val isYtdlNoise = "ytdl" in prefix.lowercase(Locale.US) ||
                     clean.startsWith("Subprocess failed") ||
                     "youtube-dl failed" in lower
-                if (!isYtdlNoise) lastErrorLog = clean
+                // 日记#233/237：首帧后 hevc 缺参考帧/aac 坏帧
+                // 是边界（循环回头/seek/预载）可恢复噪音，
+                // 数百条/分钟，不许覆盖 lastErrorLog 冒充
+                // 真失败原因（同 ytdl 294 口径）；首帧前仍记，
+                // 那时持续报错可能是真解不了。日记聚合保留。
+                val isRecoverableDecodeNoise = firstFrameSeen && (
+                    "could not find ref with poc" in lower ||
+                        "error constructing the frame rps" in lower ||
+                        "illegal icc" in lower
+                    )
+                if (!isYtdlNoise && !isRecoverableDecodeNoise) {
+                    lastErrorLog = clean
+                }
                 diaryAggregated(
                     logSignature(prefix, clean),
                     "mpv日志[$prefix] $clean",

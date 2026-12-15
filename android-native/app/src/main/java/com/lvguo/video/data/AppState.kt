@@ -408,8 +408,10 @@ class AppState(context: Context) {
         if (id.isEmpty()) return
         val next = (listOf(id) + recentHeadIds().filter { it != id })
             .take(12)
+        // 上屏即记，刚上屏就强杀/崩溃 apply 异步落盘会丢，
+        // 下次又重复首条；小写入 commit 同步落盘更稳。
         recentHeadPrefs.edit().putString("ids", next.joinToString("\n"))
-            .apply()
+            .commit()
     }
     /** 洗牌后避开近期首条：首条若是近期首条，与第一个非近期条换位。 */
     private fun avoidRecentHead(items: List<UiDrama>): List<UiDrama> {
@@ -3057,9 +3059,12 @@ class AppState(context: Context) {
                         }
                     if (ready != null) maybeColdRaceSwap(ready.id)
                 }
+                // 297 竞速扩到 6 候选（首条+5），全失败判定
+                // 还停在 take(4)：第 5/6 候选还在跑就结束
+                // 竞速放门，之后出流也不再换位。对齐 take(6)。
                 if (!revalidate && coldRaceActive &&
-                    homeItems.take(4).isNotEmpty() &&
-                    homeItems.take(4).all {
+                    homeItems.take(6).isNotEmpty() &&
+                    homeItems.take(6).all {
                         feedErrors.containsKey(it.id)
                     }
                 ) {
