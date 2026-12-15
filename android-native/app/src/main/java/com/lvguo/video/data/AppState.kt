@@ -6083,6 +6083,13 @@ class AppState(context: Context) {
                                     "模块未返回账号资料",
                                 )
                             parseAccountProfile(profileData, profile)
+                        }.onFailure { e ->
+                            // 336 补拉失败原因记日记，不再静默
+                            // 无名无头像查无实据
+                            DiaryStore.add(
+                                "账号资料补全失败：模块 $moduleId" +
+                                    "（${e.message}）",
+                            )
                         }.getOrNull()
                         if (filled != null) {
                             profile = filled
