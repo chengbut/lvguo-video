@@ -1413,14 +1413,32 @@ class AppState(context: Context) {
 
     /**
      * 老缓存一次性迁移：309 起分类/推荐由源决定，宿主不合成
-     * 「推荐」；旧缓存分类表里的合成项残留直接摘掉（其余原序、
-     * 按 id 去重），选中回落模块首分类由调用方处理。
+     * 「推荐」；旧缓存分类表里的合成项残留直接摘掉（按 id
+     * 去重），选中回落模块首分类由调用方处理。
+     * 329 类别内容同 iOS：模块给的类别按组排——推荐组
+     * （推荐/发现）在前、短剧类型题材其次、其余（真人/漫/
+     * AI/听书等）原序在后；老缓存旧顺序也一并纠正。
+     * 组内保持模块原序，宿主不合成、不改名。
      */
     private fun stripLegacyMixedCategory(
         cats: List<UiCategory>,
-    ): List<UiCategory> =
-        cats.distinctBy { it.id }
+    ): List<UiCategory> {
+        fun rank(cat: UiCategory): Int = when {
+            cat.group == "推荐" || cat.group == "feed" -> 0
+            cat.group.isBlank() &&
+                (cat.name == "推荐" || cat.name == "发现") -> 0
+            cat.group == "短剧类型" || cat.group == "题材" ||
+                cat.group == "short-drama-type" -> 1
+            else -> 2
+        }
+        return cats.distinctBy { it.id }
             .filter { it.id != LEGACY_MIXED_CATEGORY_ID }
+            .withIndex()
+            .sortedWith(
+                compareBy({ rank(it.value) }, { it.index }),
+            )
+            .map { it.value }
+    }
 
     /** 条目按 id 去重，只留第一条（分页重叠时防网格 key 身份错乱）。 */
     private fun deduped(items: List<UiDrama>): List<UiDrama> {

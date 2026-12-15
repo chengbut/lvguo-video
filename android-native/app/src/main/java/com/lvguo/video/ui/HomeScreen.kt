@@ -646,8 +646,8 @@ fun HomeScreen(
         // 305 网格模式顶部改悬浮胶囊（同下方导航栏）：删源名
         // 胶囊/标志/刷新等不起作用或重复控件，分类一排进胶囊
         // 325 类别严格用模块 categories() 原样原序：宿主
-        // 不合成、不重排、不按组改写；榜单是独立能力，
-        // 不混进类别行。
+        // 不合成、不重排、不按组改写。329 类别+榜单合并
+        // 一行去重（类别在前、榜单在后，同名只留类别）。
         LaunchedEffect(feedOverlay) { onFeedOverlayChange(feedOverlay) }
         @Composable
         fun HomeHeader() {
@@ -699,13 +699,50 @@ fun HomeScreen(
         }
         @Composable
         fun HomeChips() {
-        if (categories.isNotEmpty()) {
-            // 分类胶囊横排 spacing 8（iOS LazyHStack）；选中项自动
+        // 329 类别+榜单合并一行去重：类别按模块原样原序在前，
+        // 榜单接在后面；同名只留一个（类别优先，如模块类别里
+        // 已有「总热播榜」时榜单板同名项不再重复出现），
+        // 类别/榜单各自内部也按 id+名称去重防重复 key。
+        val chipCategories = remember(categories) {
+            categories.filter { it.name.isNotBlank() }
+                .distinctBy { it.id }
+                .distinctBy { it.name.trim() }
+        }
+        val chipBoards = remember(rankingBoards, chipCategories) {
+            val categoryNames = chipCategories
+                .map { it.name.trim() }.toSet()
+            rankingBoards
+                .filter {
+                    it.name.isNotBlank() &&
+                        it.name.trim() !in categoryNames
+                }
+                .distinctBy { it.id }
+                .distinctBy { it.name.trim() }
+        }
+        if (chipCategories.isNotEmpty() || chipBoards.isNotEmpty()) {
+            // 胶囊横排 spacing 8（iOS LazyHStack）；选中项自动
             // 滚到可见（Flutter CategoryTabs ensureVisible 同意）
             val categoryListState = rememberLazyListState()
-            LaunchedEffect(selectedCategoryId) {
-                val idx = categories.indexOfFirst {
-                    it.id == selectedCategoryId
+            // 329 首屏不自动滚到选中项：顶部一行从「推荐 发现
+            // 题材…」开头同 iOS，选中在后面也不把开头顶走；
+            // 之后用户点选/切榜单才滚到可见。
+            var chipScrollPrimed by remember { mutableStateOf(false) }
+            LaunchedEffect(selectedCategoryId, selectedRankingBoardId, showRankings) {
+                if (!chipScrollPrimed) {
+                    chipScrollPrimed = true
+                    return@LaunchedEffect
+                }
+                val idx = if (showRankings) {
+                    val boardIdx = chipBoards.indexOfFirst {
+                        it.id == selectedRankingBoardId
+                    }
+                    if (boardIdx >= 0) {
+                        chipCategories.size + boardIdx
+                    } else -1
+                } else {
+                    chipCategories.indexOfFirst {
+                        it.id == selectedCategoryId
+                    }
                 }
                 if (idx >= 0) {
                     categoryListState.animateScrollToItem(idx)
@@ -716,7 +753,7 @@ fun HomeScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(categories, key = { it.id }) { c ->
+                items(chipCategories, key = { "cat:" + it.id }) { c ->
                     Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
                         GlassChip(c.name, selected = !showRankings && c.id == selectedCategoryId, dense = true) {
                             if (!showRankings && c.id == selectedCategoryId) onRefresh()
@@ -724,16 +761,10 @@ fun HomeScreen(
                         }
                     }
                 }
-            }
-            Spacer(Modifier.height(8.dp))
-        }
-        if (rankingBoards.isNotEmpty()) {
-            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(rankingBoards, key = { it.id }) { b ->
+                items(chipBoards, key = { "board:" + it.id }) { b ->
                     Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
                         GlassChip(
-                            b.name.ifBlank { "榜单" },
+                            b.name,
                             selected = showRankings && b.id == selectedRankingBoardId,
                             dense = true,
                         ) {
