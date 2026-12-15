@@ -956,6 +956,9 @@ struct PlayerPage: View {
     /// 长按序贯手势的落点已判定标记（修复轮 26）：一
     /// 次按下只判一次区，抬手复位
     @State private var boostPressTracked = false
+    /// 长按倍速结束时刻：抬手后同一次按下的单击/双击
+    /// 回调若迟到，凭它吞掉，不误 toggle 控件/播停
+    @State private var boostEndedAt: Date?
     @State private var scrubValue: Double?
     /// 进度条松手后的钉住释放计时（优化轮 ㉔）：seek
     /// 落位前 scrubValue 不清、滑块不回跳；引擎位置
@@ -3089,7 +3092,7 @@ struct PlayerPage: View {
                     .onEnded { value in handleDragEnded(value) }
             )
             .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.3, maximumDistance: 12)
+                LongPressGesture(minimumDuration: 0.45, maximumDistance: 12)
                     .sequenced(
                         before: DragGesture(
                             minimumDistance: 0, coordinateSpace: .local
@@ -3122,6 +3125,7 @@ struct PlayerPage: View {
         guard settings.longPressBoostEnabled, !locked, secondaryPanel == nil,
               engine.phase == .ready, !engine.isPaused else { return }
         boostActive = true
+        Haptics.selection()
         engine.applyTransientRate(Float(settings.boostSpeed))
         showControls()
     }
@@ -3130,18 +3134,20 @@ struct PlayerPage: View {
     private func endBoost() {
         guard boostActive else { return }
         boostActive = false
+        boostEndedAt = Date()
         engine.applyTransientRate(engine.playbackRate)
     }
 
-    /// 落点是否在长按倍速区内（修复轮 26，用户定）：
-    /// 横屏一律不触发；竖屏按设置——中央模式只有中央
-    /// 带（宽 = boostZoneWidth 占比）可触发，两侧模式
-    /// 只有左右各 boostZoneWidth 宽、垂直中间段
-    /// （25%–75%）的两条可触发
+    /// 落点是否在长按倍速区内（修复轮 26 立、2026-12-16
+    /// 手势分区重划）：长按靠时长与点按区分（0.45 秒），
+    /// 与双击区重叠不冲突；横竖屏都可触发，只避开控件
+    /// 区。按设置——中央模式只有中央带（宽 =
+    /// boostZoneWidth 占比）可触发，两侧模式只有左右各
+    /// boostZoneWidth 宽、垂直中间段（25%–75%）的两条
     private func boostZoneAllows(at point: CGPoint) -> Bool {
         let size = windowSize
         guard size.width > 0, size.height > 0 else { return false }
-        if size.width > size.height { return false }
+        if isControlsZone(point) { return false }
         let fraction = CGFloat(
             min(max(settings.boostZoneWidth, 0.1), 0.8)
         )
@@ -3193,6 +3199,10 @@ struct PlayerPage: View {
     private func handleSingleTap(at location: CGPoint) {
         // 二级面板开着时全屏手势一律让行，面板遮罩/行按钮独占
         guard secondaryPanel == nil else { return }
+        if boostActive { return }
+        if let boostEndedAt, Date().timeIntervalSince(boostEndedAt) < 0.3 {
+            return
+        }
         if isControlsZone(location) {
             noteControlsInteraction()
             return
@@ -3219,7 +3229,7 @@ struct PlayerPage: View {
     }
 
     private func handleDoubleTap(at location: CGPoint) {
-        guard secondaryPanel == nil else { return }
+        guard secondaryPanel == nil, !boostActive else { return }
         // 控件区双击让按钮处理，不播停/快进抢动作
         if isControlsZone(location) {
             noteControlsInteraction()
@@ -3243,9 +3253,16 @@ struct PlayerPage: View {
             noteControlsInteraction()
         }
         guard !locked else { return }
-        let width = UIScreen.main.bounds.width
-        if settings.doubleTapSeek, location.x < width / 4 || location.x > width * 3 / 4 {
-            let direction: Double = location.x < width / 4 ? -1 : 1
+        // 手势分区（2026-12-16 重划）：左 30% 双击快退、
+        // 中央 40% 双击播/停、右 30% 双击快进；长按倍速
+        // 靠 0.45 秒时长区分、与三区重叠不冲突。宽度取
+        // 窗口尺寸（横屏/分屏下 UIScreen 会错位）
+        let width = windowSize.width > 0
+            ? windowSize.width : UIScreen.main.bounds.width
+        if settings.doubleTapSeek,
+           location.x < width * 0.3 || location.x > width * 0.7 {
+            let direction: Double = location.x < width * 0.3 ? -1 : 1
+            Haptics.tap()
             if streakDirection != direction {
                 streakSeconds = 0
                 streakDirection = direction

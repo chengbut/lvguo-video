@@ -853,10 +853,10 @@ struct PlaybackSettingsView: View {
                     }
                 }
                 .disabled(!settings.longPressBoostEnabled)
-                // 长按倍速区域（修复轮 26，用户定）：模式
-                // 二选一 + 宽度可调；倍速区外上下滑换集；
-                // 横屏默认无长按倍速（左右亮度/音量、中
-                // 间区域上下滑换集）
+                // 长按倍速区域（修复轮 26 立、2026-12-16
+                // 重划）：模式二选一 + 宽度可调，横竖屏都
+                // 可触发；双击左/右 30% 快退/快进、中央
+                // 40% 播停，长按靠时长区分不冲突
                 Picker("长按倍速区域", selection: $settings.boostZone) {
                     Text("中央区域").tag("center")
                     Text("两侧中间条").tag("sides")
