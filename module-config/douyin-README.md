@@ -1,4 +1,4 @@
-# 抖音短剧源（douyin）1.0.11
+# 抖音短剧源（douyin）1.0.12
 
 绿果模块：对齐抖音官方网页接口的短剧源。
 
@@ -16,9 +16,9 @@
 - 弹幕、源保护：限速、风控熔断停扇出、播放永不熔断、业务拒绝不扇出
 
 ## 包信息
-- version: 1.0.11
-- sha256: 98c9b269d00ba7963cdb7ffa16002292df6d20181e91a2cfb5e03c121268f903
-- size: 88396 bytes
+- version: 1.0.12
+- sha256: e62642c15affec314ad1169aab2a850ed1d4334ef616b59c99015b842fa8f745
+- size: 94553 bytes
 - zip 结构: douyin/main.js + douyin/manifest.json（单层目录）
 
 ## 未验项
@@ -30,3 +30,5 @@
 - 推荐流/首开提速（1.0.8）：推荐流与目录共用页缓存（此前 recommendations 零缓存，每次滑动打网络）+去重不足10条同调用补拉；目录/榜单 stale 先上屏（15分钟窗口零请求回缓存）+ warmup 预热推荐首屏与身份；feed 条目带当前集 chapter/previewChapter 与瘦身内嵌梯子（前4档/每档2URL），resolveMedia 可直用免先 detail 拉全集，drama 形态亦认；needsExtraMetadata=false 防宿主逐条补抓详情；封面 url_list 小图优先；首屏预算 15s→8s、单请求超时封顶 5s；ttwid 注册总封顶 3.5s/单候选 2.5s。
 
 - 会话互踢防护（1.0.11）：探活 5 分钟→6 小时（force 下限 30 分钟、manual 手动绕过），资料/权益/历史同步节流；明确掉线首次保留会话、间隔 10 分钟二次确认才清，不 GET 首页吸收轮换、不自动重登；已登录拒绝短信发码/验码重登（relogin 显式才行），同会话重复 pullSession 零请求；匿名 ttwid/msToken/s_v_web_id/UIFID 不混入登录会话；登录态冻结设备身份（不注册新 ttwid、不自造 msToken/verifyFp/webid、响应不覆盖 ttwid/s_v_web_id、不切换环境候选）；history/write 单次上限 20→5、同集 24h 去重、进度上报 10 分钟节流。
+
+- 追剧功能（1.0.12）：followList 官方收藏短剧/合集与本机追剧合并（未登录本机可用、logout 不清）；follow/unfollow 写官方收藏接口候选（series/collect、mix/collect、series/cancel/collect/multi 兜底，业务拒绝不扇出、失败 pendingSync 本机落盘下轮补推不报错）；新集标记 latestEpisode/hasUpdate/newEpisodeCount/updateBadge，followSeen 清角标；取消墓碑同步不复活；自动同步 30 分钟节流、同状态重复零请求防互踢；manifest 声明 follow/favorites 能力与 followSyncEntry=followList。

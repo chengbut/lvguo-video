@@ -1,12 +1,12 @@
 {
   "id": "douyin",
   "name": "抖音短剧",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.11.zip",
-  "sha256": "98c9b269d00ba7963cdb7ffa16002292df6d20181e91a2cfb5e03c121268f903",
-  "size": 88396,
-  "released_at": "2026-12-15T20:38:48.590771+00:00",
-  "note": "1.0.11会话互踢防护：探活6小时节流、掉线首次保留不首页吸收不自动重登、已登录拒绝短信重登、登录态设备身份冻结、history/write去重节流。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.12.zip",
+  "sha256": "e62642c15affec314ad1169aab2a850ed1d4334ef616b59c99015b842fa8f745",
+  "size": 94553,
+  "released_at": "2026-12-15T21:03:32.354886+00:00",
+  "note": "1.0.12追剧功能：followList官方收藏+本机合并、follow/unfollow官方收藏接口候选失败pending补推、新集标记hasUpdate/newEpisodeCount、未登录本机追剧、同步节流防互踢。"
 }
