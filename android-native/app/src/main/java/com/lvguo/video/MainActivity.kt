@@ -1209,6 +1209,9 @@ fun LvguoApp(
                         onRemove = { appState.removeModule(it) },
                         onModuleLogin = { appState.moduleAccountAction(it) },
                         onSyncHistory = { appState.syncHistory(it) },
+                        onSetShortVideoMode = { m, on ->
+                            appState.setShortVideoMode(m.id, on)
+                        },
                     )
                     detail != null -> {
                         val last = appState.historyItems
@@ -1363,6 +1366,12 @@ fun LvguoApp(
                             hasMore = appState.homeHasMore,
                             warning = appState.homeWarning,
                             initialMode = appState.homeMode,
+                            shortVideoMode = appState.shortVideoMode,
+                            onShortVideoAction = { drama, action, extra, cb ->
+                                appState.shortVideoActionJson(
+                                    drama, action, extra, cb,
+                                )
+                            },
                             searchResults = appState.searchResults,
                             searchHistory = appState.searchHistory,
                             feedVariants = appState.feedVariants,

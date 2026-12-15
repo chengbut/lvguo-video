@@ -8,6 +8,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.RepeatMode
@@ -37,12 +39,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -164,6 +168,12 @@ data class UiDrama(
     val title: String = "", val desc: String = "", val coverUrl: String = "",
     val totalEpisodes: Int = 0, val score: String = "", val year: String = "",
     val tags: List<String> = emptyList(), val watched: Boolean = false,
+    val author: String = "", val authorId: String = "",
+    val authorAvatar: String = "", val awemeId: String = "",
+    val likeCount: Long = 0, val commentCount: Long = 0,
+    val collectCount: Long = 0, val shareCount: Long = 0,
+    val liked: Boolean = false, val collected: Boolean = false,
+    val followingAuthor: Boolean = false,
 )
 
 data class UiChapter(
@@ -637,8 +647,21 @@ fun HomeScreen(
     onLoadMoreRankings: () -> Unit = {},
     searchSuggestions: List<String> = emptyList(),
     onQueryChange: (String) -> Unit = {},
+    shortVideoMode: Boolean = false,
+    onShortVideoAction: (UiDrama, String, String, (String) -> Unit) -> Unit =
+        { _, _, _, cb -> cb("") },
 ) {
     var mode by remember(initialMode) { mutableStateOf(initialMode) }
+    LaunchedEffect(shortVideoMode) {
+        if (shortVideoMode) mode = HomeMode.FEED
+    }
+    var commentDrama by remember { mutableStateOf<UiDrama?>(null) }
+    var profileDrama by remember { mutableStateOf<UiDrama?>(null) }
+    var shortOverrides by remember {
+        mutableStateOf<Map<String, Triple<Boolean, Boolean, Boolean>>>(
+            emptyMap(),
+        )
+    }
     var searching by remember { mutableStateOf(false) }
     // 325 切源重置榜单页：旧源榜单页不残留到新源
     var showRankings by remember(sourceId, rankingBoards.map { it.id }) {
@@ -1339,7 +1362,7 @@ fun HomeScreen(
             }
             return@Column
         }
-        if (!feedOverlay) HomeChips() // 305 网格分类进悬浮胶囊
+        if (!feedOverlay) if (!shortVideoMode) HomeChips() // 305 网格分类进悬浮胶囊
         // 354 手势容器：只包内容区（胶囊行/页头在外，横滑
         // 胶囊行与内容区横滑切类互不抢；纵向网格滚动照常，
         // 只有滚到顶的向下 overscroll 进下拉刷新）。推荐流
@@ -1718,6 +1741,7 @@ fun HomeScreen(
                                 remember(pageVariants) {
                                     FeedVariantList(pageVariants)
                                 }
+                            Box(Modifier.fillMaxSize()) {
                             FeedPage(
                                 drama = drama,
                                 pageHeight = pageHeight,
@@ -1734,6 +1758,67 @@ fun HomeScreen(
                                 onFirstFrame = stableOnFirstFrame,
                                 onProgress = stableOnProgress,
                             )
+                            if (shortVideoMode) {
+                                val ov = shortOverrides[drama.id]
+                                ShortVideoOverlay(
+                                    drama = drama,
+                                    liked = ov?.first ?: drama.liked,
+                                    collected = ov?.second ?: drama.collected,
+                                    following = ov?.third
+                                        ?: drama.followingAuthor,
+                                    onLike = {
+                                        val next = !(ov?.first ?: drama.liked)
+                                        shortOverrides = shortOverrides +
+                                            (drama.id to Triple(
+                                                next,
+                                                ov?.second ?: drama.collected,
+                                                ov?.third
+                                                    ?: drama.followingAuthor,
+                                            ))
+                                        onShortVideoAction(
+                                            drama, "shortLike",
+                                            "{\"like\":" + next + "}",
+                                        ) {}
+                                    },
+                                    onCollect = {
+                                        val next =
+                                            !(ov?.second ?: drama.collected)
+                                        shortOverrides = shortOverrides +
+                                            (drama.id to Triple(
+                                                ov?.first ?: drama.liked,
+                                                next,
+                                                ov?.third
+                                                    ?: drama.followingAuthor,
+                                            ))
+                                        onShortVideoAction(
+                                            drama, "shortCollect",
+                                            "{\"collect\":" + next + "}",
+                                        ) {}
+                                    },
+                                    onComment = { commentDrama = drama },
+                                    onShare = {
+                                        onShortVideoAction(
+                                            drama, "shortShare", "{}",
+                                        ) {}
+                                    },
+                                    onProfile = { profileDrama = drama },
+                                    onFollowAuthor = {
+                                        val next = !(ov?.third
+                                            ?: drama.followingAuthor)
+                                        shortOverrides = shortOverrides +
+                                            (drama.id to Triple(
+                                                ov?.first ?: drama.liked,
+                                                ov?.second ?: drama.collected,
+                                                next,
+                                            ))
+                                        onShortVideoAction(
+                                            drama, "followAuthor",
+                                            "{\"follow\":" + next + "}",
+                                        ) {}
+                                    },
+                                )
+                            }
+                            }
                         }
                         } // CompositionLocalProvider（285 touchSlop）
                     }
@@ -1806,6 +1891,24 @@ fun HomeScreen(
         // 354 下拉刷新指示悬浮内容区顶部（不占布局、不挡触摸）
         PullRefreshIndicator()
         } // 354 手势容器 Box
+    }
+    commentDrama?.let { drama ->
+        ShortCommentSheet(
+            drama = drama,
+            onDismiss = { commentDrama = null },
+            onAction = onShortVideoAction,
+        )
+    }
+    profileDrama?.let { drama ->
+        ShortProfileSheet(
+            drama = drama,
+            onDismiss = { profileDrama = null },
+            onAction = onShortVideoAction,
+            onOpenDrama = {
+                profileDrama = null
+                onOpenDrama(it)
+            },
+        )
     }
     if (feedOverlay) {
         // 真全屏悬浮层：只有顶行（源胶囊+搜索）；分类/榜单胶囊
@@ -2607,6 +2710,401 @@ private fun FeedPage(
                 LvIconView(
                     LvIcon.CHEVRON_RIGHT, size = 12.dp, tint = Color.White,
                 )
+            }
+        }
+    }
+}
+
+
+private fun formatCount(n: Long): String = when {
+    n >= 100_000_000 -> String.format("%.1f亿", n / 100_000_000.0)
+    n >= 10_000 -> String.format("%.1f万", n / 10_000.0)
+    n > 0 -> n.toString()
+    else -> ""
+}
+
+@Composable
+private fun ShortRailButton(
+    label: String, count: Long, active: Boolean, onClick: () -> Unit,
+) {
+    val scale by animateFloatAsState(
+        targetValue = if (active) 1.14f else 1f,
+        animationSpec = tween(180), label = "shortRailScale",
+    )
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.clickable { onClick() }.padding(vertical = 4.dp),
+    ) {
+        Box(
+            Modifier.size(48.dp)
+                .graphicsLayer { scaleX = scale; scaleY = scale }
+                .clip(RoundedCornerShape(50))
+                .background(Color.Black.copy(alpha = 0.35f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                label, color = if (active) Color(0xFFFE2C55) else Color.White,
+                fontSize = 22.sp, fontWeight = FontWeight.Bold,
+            )
+        }
+        if (count > 0) {
+            Text(
+                formatCount(count), color = Color.White, fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ShortVideoOverlay(
+    drama: UiDrama, liked: Boolean, collected: Boolean,
+    following: Boolean, onLike: () -> Unit, onCollect: () -> Unit,
+    onComment: () -> Unit, onShare: () -> Unit,
+    onProfile: () -> Unit, onFollowAuthor: () -> Unit,
+) {
+    Box(Modifier.fillMaxSize()) {
+        Column(
+            Modifier.align(Alignment.BottomEnd)
+                .navigationBarsPadding()
+                .padding(end = 10.dp, bottom = 96.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(contentAlignment = Alignment.BottomCenter) {
+                Box(
+                    Modifier.size(52.dp).clip(RoundedCornerShape(50))
+                        .border(2.dp, Color.White, RoundedCornerShape(50))
+                        .clickable { onProfile() },
+                ) {
+                    CoverImage(
+                        drama.authorAvatar.ifEmpty { drama.coverUrl },
+                        drama.author, Modifier.fillMaxSize(),
+                    )
+                }
+                if (!following) {
+                    Box(
+                        Modifier.size(20.dp).clip(RoundedCornerShape(50))
+                            .background(Color(0xFFFE2C55))
+                            .clickable { onFollowAuthor() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            "+", color = Color.White, fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+            ShortRailButton("♥", drama.likeCount, liked, onLike)
+            ShortRailButton("💬", drama.commentCount, false, onComment)
+            ShortRailButton("★", drama.collectCount, collected, onCollect)
+            ShortRailButton("↗", drama.shareCount, false, onShare)
+        }
+        Column(
+            Modifier.align(Alignment.BottomStart)
+                .navigationBarsPadding()
+                .padding(start = 16.dp, end = 84.dp, bottom = 150.dp),
+        ) {
+            if (drama.author.isNotBlank()) {
+                Text(
+                    "@" + drama.author, color = Color.White,
+                    fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.clickable { onProfile() },
+                )
+            }
+            val caption = drama.desc.ifBlank { drama.title }
+            if (caption.isNotBlank()) {
+                Text(
+                    caption, color = Color.White, fontSize = 15.sp,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShortSheetShell(
+    title: String, onDismiss: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    var visible by remember { mutableStateOf(true) }
+    val scope = rememberCoroutineScope()
+    fun close() {
+        if (!visible) return
+        visible = false
+        scope.launch { delay(220); onDismiss() }
+    }
+    BackHandler { close() }
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(180)),
+        exit = fadeOut(tween(200)),
+    ) {
+    Box(
+        Modifier.fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.35f))
+            .clickable { close() },
+    ) {
+        AnimatedVisibility(
+            visible = visible,
+            modifier = Modifier.align(Alignment.BottomCenter),
+            enter = slideInVertically(tween(280)) { it } + fadeIn(tween(200)),
+            exit = slideOutVertically(tween(220)) { it } + fadeOut(tween(180)),
+        ) {
+        Column(
+            Modifier.fillMaxWidth()
+                .fillMaxHeight(0.62f)
+                .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .clickable(enabled = false) {}
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    title, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { close() }) { Text("关闭") }
+            }
+            content()
+        }
+        }
+    }
+    }
+}
+
+@Composable
+private fun ShortCommentSheet(
+    drama: UiDrama, onDismiss: () -> Unit,
+    onAction: (UiDrama, String, String, (String) -> Unit) -> Unit,
+) {
+    var items by remember(drama.id) {
+        mutableStateOf<List<org.json.JSONObject>>(emptyList())
+    }
+    var loading by remember(drama.id) { mutableStateOf(true) }
+    var error by remember(drama.id) { mutableStateOf("") }
+    var draft by remember(drama.id) { mutableStateOf("") }
+    LaunchedEffect(drama.id) {
+        onAction(drama, "shortComments", "{}") { text ->
+            loading = false
+            runCatching {
+                val obj = org.json.JSONObject(text)
+                val arr = obj.optJSONArray("items")
+                    ?: obj.optJSONArray("comments")
+                val list = mutableListOf<org.json.JSONObject>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { list.add(it) }
+                    }
+                }
+                items = list
+                if (list.isEmpty()) {
+                    error = obj.optString("message")
+                        .ifEmpty { "暂无评论" }
+                }
+            }.onFailure { error = "评论加载失败" }
+        }
+    }
+    ShortSheetShell(
+        "评论 " + formatCount(drama.commentCount), onDismiss,
+    ) {
+        if (loading) {
+            Box(Modifier.fillMaxWidth().padding(24.dp), Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        } else if (items.isEmpty()) {
+            Text(error.ifEmpty { "暂无评论" }, fontSize = 14.sp)
+        }
+        LazyColumn(
+            Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            items(items.size) { index ->
+                val c = items[index]
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(
+                        Modifier.size(36.dp).clip(RoundedCornerShape(50)),
+                    ) {
+                        CoverImage(
+                            c.optString("avatar"), c.optString("nickname"),
+                            Modifier.fillMaxSize(),
+                        )
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            c.optString("nickname")
+                                .ifEmpty { "抖音用户" },
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                        Text(c.optString("text"), fontSize = 15.sp)
+                        val meta = listOf(
+                            c.optString("time"), c.optString("ip"),
+                        ).filter { it.isNotBlank() }.joinToString(" · ")
+                        if (meta.isNotBlank()) {
+                            Text(
+                                meta, fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                        }
+                    }
+                    val likes = c.optLong("likeCount")
+                    if (likes > 0) {
+                        Text("♥ " + formatCount(likes), fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = draft, onValueChange = { draft = it },
+                placeholder = { Text("爱评论的人，运气不会差") },
+                modifier = Modifier.weight(1f), singleLine = true,
+                shape = RoundedCornerShape(50),
+            )
+            TextButton(
+                enabled = draft.isNotBlank(),
+                onClick = {
+                    val text = draft.trim()
+                    draft = ""
+                    onAction(
+                        drama, "shortCommentPost",
+                        org.json.JSONObject().put("text", text).toString(),
+                    ) {}
+                },
+            ) { Text("发送") }
+        }
+    }
+}
+
+@Composable
+private fun ShortProfileSheet(
+    drama: UiDrama, onDismiss: () -> Unit,
+    onAction: (UiDrama, String, String, (String) -> Unit) -> Unit,
+    onOpenDrama: (UiDrama) -> Unit,
+) {
+    var profile by remember(drama.id) {
+        mutableStateOf<org.json.JSONObject?>(null)
+    }
+    var works by remember(drama.id) {
+        mutableStateOf<List<UiDrama>>(emptyList())
+    }
+    LaunchedEffect(drama.id) {
+        onAction(drama, "authorProfile", "{}") { text ->
+            runCatching {
+                val obj = org.json.JSONObject(text)
+                profile = obj
+                val arr = obj.optJSONArray("works")
+                    ?: obj.optJSONArray("items")
+                val list = mutableListOf<UiDrama>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val w = arr.optJSONObject(i) ?: continue
+                        list.add(
+                            UiDrama(
+                                id = w.optString("id"),
+                                source = drama.source,
+                                sourceId = w.optString("sourceId"),
+                                title = w.optString("title"),
+                                coverUrl = w.optString("cover")
+                                    .ifEmpty { w.optString("coverUrl") },
+                                author = drama.author,
+                                authorId = drama.authorId,
+                                authorAvatar = drama.authorAvatar,
+                            ),
+                        )
+                    }
+                }
+                works = list
+            }
+        }
+    }
+    val p = profile
+    ShortSheetShell(
+        p?.optString("nickname")?.ifEmpty { drama.author }
+            ?: drama.author.ifEmpty { "个人主页" },
+        onDismiss,
+    ) {
+        val cover = p?.optString("cover")?.ifEmpty {
+            p.optString("coverUrl")
+        }?.ifEmpty { p.optString("background") } ?: ""
+        if (cover.isNotBlank()) {
+            Box(
+                Modifier.fillMaxWidth().height(110.dp)
+                    .clip(RoundedCornerShape(14.dp)),
+            ) {
+                CoverImage(cover, drama.author, Modifier.fillMaxSize())
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(Modifier.size(64.dp).clip(RoundedCornerShape(50))) {
+                CoverImage(
+                    p?.optString("avatar")?.ifEmpty { drama.authorAvatar }
+                        ?: drama.authorAvatar,
+                    drama.author, Modifier.fillMaxSize(),
+                )
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    p?.optString("nickname")?.ifEmpty { drama.author }
+                        ?: drama.author,
+                    fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                )
+                val stats = listOf(
+                    formatCount(p?.optLong("likeCount") ?: 0) + " 获赞",
+                    formatCount(p?.optLong("followingCount") ?: 0) + " 关注",
+                    formatCount(p?.optLong("followerCount") ?: 0) + " 粉丝",
+                ).joinToString("  ")
+                val dyId = p?.optString("douyinId") ?: ""
+                if (dyId.isNotBlank()) {
+                    Text(
+                        "抖音号：" + dyId, fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(stats, fontSize = 13.sp)
+            }
+        }
+        val bio = p?.optString("bio") ?: ""
+        if (bio.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(bio, fontSize = 14.sp, maxLines = 3)
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "作品 " + (p?.optInt("workCount")?.takeIf { it > 0 }
+                ?: works.size),
+            fontSize = 15.sp, fontWeight = FontWeight.Bold,
+        )
+        LazyVerticalGrid(
+            GridCells.Fixed(3), Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            contentPadding = PaddingValues(top = 8.dp, bottom = 16.dp),
+        ) {
+            items(works, key = { it.id.ifEmpty { it.sourceId } }) { work ->
+                Box(
+                    Modifier.aspectRatio(0.75f)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { onOpenDrama(work) },
+                ) {
+                    CoverImage(
+                        work.coverUrl, work.title, Modifier.fillMaxSize(),
+                    )
+                }
             }
         }
     }

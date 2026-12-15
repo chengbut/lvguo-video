@@ -131,6 +131,8 @@ data class UiModuleItem(
     val accountName: String = "",
     val accountAvatarUrl: String = "",
     val accountLoggedIn: Boolean = false,
+    val hasShortVideo: Boolean = false,
+    val shortVideoMode: Boolean = false,
 )
 
 data class UiSettings(
@@ -2665,6 +2667,7 @@ private fun InstalledModuleCard(
     onModuleLogin: (UiModuleItem) -> Unit,
     onSyncHistory: (UiModuleItem) -> Unit,
     onUpdateRequest: (CatalogModuleItem) -> Unit,
+    onSetShortVideoMode: (UiModuleItem, Boolean) -> Unit = { _, _ -> },
 ) {
     val m = module
     val isCurrentSource = m.isCurrent && m.enabled
@@ -2776,6 +2779,23 @@ private fun InstalledModuleCard(
                     small = true,
                 ) { onSetModuleHomeMode(m, "grid") }
             }
+            if (m.hasShortVideo) {
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        "短视频模式", fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = m.shortVideoMode,
+                        onCheckedChange = { onSetShortVideoMode(m, it) },
+                    )
+                }
+            }
         }
     }
 }
@@ -2807,6 +2827,7 @@ fun ResourcesScreen(
     onRemove: (UiModuleItem) -> Unit = {},
     onModuleLogin: (UiModuleItem) -> Unit = {},
     onSyncHistory: (UiModuleItem) -> Unit = {},
+    onSetShortVideoMode: (UiModuleItem, Boolean) -> Unit = { _, _ -> },
 ) {
     var showStore by remember { mutableStateOf(false) }
     var installUrl by remember { mutableStateOf("") }
@@ -3147,6 +3168,7 @@ fun ResourcesScreen(
                         onSetCurrent = onSetCurrent,
                         onToggleEnabled = onToggleEnabled,
                         onSetModuleHomeMode = onSetModuleHomeMode,
+                        onSetShortVideoMode = onSetShortVideoMode,
                         onRemoveRequest = {
                             pendingRemoveModule = it
                         },
@@ -3178,6 +3200,7 @@ fun ResourcesScreen(
                         onSetCurrent = onSetCurrent,
                         onToggleEnabled = onToggleEnabled,
                         onSetModuleHomeMode = onSetModuleHomeMode,
+                        onSetShortVideoMode = onSetShortVideoMode,
                         onRemoveRequest = {
                             pendingRemoveModule = it
                         },

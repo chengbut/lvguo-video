@@ -175,14 +175,14 @@ fun DanmakuOverlay(
         val widthPx = with(density) { maxWidth.toPx() }
         val heightPx = with(density) { maxHeight.toPx() }
         val fontSize = 16f * prefs.scale
-        val laneHeightPx = with(density) { (fontSize + 10f).dp.toPx() }
+        val laneHeightPx = with(density) { (fontSize + 10f).sp.toPx() }
         val laneCount = maxOf(
             1, (heightPx * prefs.coverageFraction / laneHeightPx).toInt(),
         )
         val travelSec = 9.0 / prefs.speed
         // 全集轨道分配缓存（对齐 iOS computeLanes）：只取决于
         // 条目集/轨道数/宽度/字号/速度，算一次复用
-        val lanes = remember(items, laneCount, widthPx, prefs.scale, prefs.speed) {
+        val lanes = remember(items, laneCount, widthPx, prefs.scale, prefs.speed, density.density, density.fontScale) {
             computeDanmakuLanes(items, laneCount, widthPx, prefs.scale, travelSec, density.density * density.fontScale)
         }
         val textMeasurer = rememberTextMeasurer()
@@ -244,7 +244,10 @@ fun DanmakuOverlay(
             for (index in low until items.size) {
                 val item = items[index]
                 if (item.timeMs > nowMs) break
-                if (shown >= 80) break
+                // 355: 轨道满时放不下的条目 lane=-1 直接不画，
+                // 不再哈希硬塞重叠；上限随轨道数走
+                if (lanes.getOrElse(index) { -1 } < 0) continue
+                if (shown >= laneCount * 20) break
                 shown++
                 val text = item.displayText
                 if (layoutCache.size > 400) layoutCache.clear()
@@ -287,23 +290,30 @@ private fun computeDanmakuLanes(
     widthPx: Float, scale: Float, travelSec: Double,
     densityScale: Float = 1f,
 ): List<Int> {
-    val laneFreeAt = LongArray(laneCount) { Long.MIN_VALUE }
+    // 355 防追尾：固定时长划过 => 文本越长速度越快，短在前
+    // 长在后必追尾。准入间隔须同时满足两端：前车尾巴进屏、
+    // 且前车尾巴出屏时后车头还没进屏。轨道满返回 -1 不绘制
+    // （超密必然丢弃一部分，这是物理容量，所有弹幕实现同理），
+    // 绝不哈希硬塞。
+    val lastBirth = LongArray(laneCount) { Long.MIN_VALUE }
+    val lastWidth = FloatArray(laneCount)
     val lanes = ArrayList<Int>(items.size)
     for (item in items) {
-        // 261: 乘密度/字号缩放，旧版 dp 量级与 px 比低估约 3 倍同轨重叠
         val textWidth = (item.displayText.length * 16f * scale * 0.98f + 8f) * densityScale
         var lane = -1
         for (candidate in 0 until laneCount) {
-            if (item.timeMs >= laneFreeAt[candidate]) {
-                lane = candidate
-                break
-            }
+            if (lastBirth[candidate] == Long.MIN_VALUE) { lane = candidate; break }
+            val deltaSec = (item.timeMs - lastBirth[candidate]) / 1000.0
+            val need = travelSec * maxOf(
+                lastWidth[candidate] / (widthPx + lastWidth[candidate]),
+                textWidth / (widthPx + textWidth),
+            ) + 0.4
+            if (deltaSec >= need) { lane = candidate; break }
         }
-        if (lane < 0) {
-            lane = ((item.id.hashCode() % laneCount) + laneCount) % laneCount
+        if (lane >= 0) {
+            lastBirth[lane] = item.timeMs
+            lastWidth[lane] = textWidth
         }
-        val spacing = (textWidth / (widthPx + textWidth)) * travelSec
-        laneFreeAt[lane] = item.timeMs + ((spacing + 0.4) * 1000).toLong()
         lanes.add(lane)
     }
     return lanes

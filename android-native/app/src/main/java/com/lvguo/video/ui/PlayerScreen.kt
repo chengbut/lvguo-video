@@ -2162,7 +2162,8 @@ fun PlayerScreen(
                         .pointerInput(
                             longPressSpeed, speed, swipeLevels, swipeEpisodes,
                             doubleTapSeek, longPressBoostEnabled, boostZone,
-                            boostZoneWidth, isLandscape, chapterIndex,
+                            boostZoneWidth, isLandscape, isLandscapeVideo,
+                            chapterIndex,
                             episodeSettling, pageHeightPx,
                         ) {
                             coroutineScope {
@@ -2173,11 +2174,35 @@ fun PlayerScreen(
                                             chromeVisible = !chromeVisible
                                             interactionTick++
                                         },
-                                        onDoubleTap = {
-                                            // 301 全屏双击播放/暂停
-                                            doToggle()
-                                            gestureText =
-                                                if (playing) "暂停" else "播放"
+                                        onDoubleTap = { offset ->
+                                            // 355 三场景（横版竖屏/
+                                            // 横版横屏/竖版竖屏）统一
+                                            // 左30%快退/中央40%播停/
+                                            // 右30%快进，立即 seek
+                                            // 不攒批，连点累加
+                                            val fraction =
+                                                offset.x / size.width
+                                            when {
+                                                !doubleTapSeek ||
+                                                    fraction in 0.3f..0.7f -> {
+                                                    doToggle()
+                                                    gestureText =
+                                                        if (playing) {
+                                                            "暂停"
+                                                        } else {
+                                                            "播放"
+                                                        }
+                                                }
+                                                fraction < 0.3f -> {
+                                                    doSeekBy(-10_000L)
+                                                    gestureText = "快退 10 秒"
+                                                }
+                                                else -> {
+                                                    doSeekBy(10_000L)
+                                                    gestureText = "快进 10 秒"
+                                                }
+                                            }
+                                            interactionTick++
                                         },
                                         onLongPress = { offset ->
                                             // 301 竖版左右15%长按2倍速
@@ -3040,8 +3065,8 @@ fun PlayerScreen(
                                     positionMs.toFloat() / durationMs
                                 } else 0f,
                                 onValueChange = {
+                                    // 355 拖拽不每帧 tick 全页
                                     scrubbing = true; scrubValue = it
-                                    interactionTick++
                                 },
                                 onValueChangeFinished = {
                                     if (durationMs > 0) {

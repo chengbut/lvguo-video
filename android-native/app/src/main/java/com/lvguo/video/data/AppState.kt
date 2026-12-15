@@ -327,6 +327,14 @@ class AppState(context: Context) {
         private set
     var moduleHomeModes by mutableStateOf<Map<String, String>>(emptyMap())
         private set
+    /** 355 每源短视频模式开关（源声明 shortVideo 才有）。 */
+    var shortVideoModes by mutableStateOf<Map<String, Boolean>>(emptyMap())
+        private set
+    val shortVideoMode: Boolean
+        get() = shortVideoModes[moduleStore.currentSourceId] == true &&
+            manifestFor(moduleStore.currentSourceId)?.capabilities?.let {
+                it.contains("shortVideo") || it.contains("shortVideoMode")
+            } == true
     var diagnosticsText by mutableStateOf("")
         private set
     var backupFilePath by mutableStateOf("")
@@ -724,6 +732,12 @@ class AppState(context: Context) {
         }
         downloads = downloadStore.items()
         moduleHomeModes = settingsStore.moduleHomeModes
+        shortVideoModes = runCatching {
+            val obj = JSONObject(
+                settingsStore.getString("shortVideoModes", "{}"),
+            )
+            obj.keys().asSequence().associateWith { obj.optBoolean(it) }
+        }.getOrDefault(emptyMap())
         scope.launch {
             // 287 不再内置模块：已装模块原样保留（老用户
             // 内置装的 ai2048/taiav 不删、不动用户数据）；
@@ -901,6 +915,11 @@ class AppState(context: Context) {
                 accountName = accountProfiles[m.id]?.name ?: "",
                 accountAvatarUrl = accountProfiles[m.id]?.avatarUrl ?: "",
                 accountLoggedIn = accountProfiles[m.id]?.loggedIn == true,
+                hasShortVideo = m.manifest?.capabilities?.let {
+                    it.contains("shortVideo") ||
+                        it.contains("shortVideoMode")
+                } == true,
+                shortVideoMode = shortVideoModes[m.id] == true,
             )
         }
         publishModuleCatalog()
@@ -1786,6 +1805,77 @@ class AppState(context: Context) {
 
     fun moduleHomeMode(moduleId: String): String =
         if (moduleHomeModes[moduleId] == "grid") "grid" else "feed"
+
+    fun setShortVideoMode(moduleId: String, enabled: Boolean) {
+        val next = shortVideoModes + (moduleId to enabled)
+        shortVideoModes = next
+        settingsStore.put(
+            "shortVideoModes",
+            JSONObject(next).toString(),
+        )
+        if (moduleId == moduleStore.currentSourceId && enabled) {
+            homeMode = HomeMode.FEED
+            settingsStore.put("homeMode", "feed")
+            // 首页固定推荐流：切到源给的推荐/发现类，无则第一类
+            val rec = categories.firstOrNull {
+                it.name.contains("推荐") || it.name.contains("发现")
+            } ?: categories.firstOrNull()
+            if (rec != null && rec.id != selectedCategoryId) {
+                selectCategory(rec)
+            } else {
+                refreshHome()
+            }
+        }
+        publishModules()
+    }
+
+    fun shortVideoActionJson(
+        drama: UiDrama, action: String, extraJson: String,
+        onResult: (String) -> Unit,
+    ) {
+        val extra = runCatching { JSONObject(extraJson) }
+            .getOrDefault(JSONObject())
+        shortVideoAction(drama, action, extra) { result ->
+            onResult(result?.toString() ?: "")
+        }
+    }
+
+    /** 355 短视频源动作：实际功能源提供，宿主只转发呈现。 */
+    fun shortVideoAction(
+        drama: UiDrama,
+        action: String,
+        extra: JSONObject = JSONObject(),
+        onResult: (JSONObject?) -> Unit = {},
+    ) {
+        val engine = engineFor(drama) ?: run { onResult(null); return }
+        scope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val payload = JSONObject(extra.toString())
+                        .put("sourceId", sourceIdOf(drama))
+                        .put("awemeId", drama.awemeId)
+                        .put("authorId", drama.authorId)
+                        .put("title", drama.title)
+                    unwrapAccountEnvelope(
+                        engine.accountEntry(action, payload),
+                    ) as? JSONObject
+                }
+            }.getOrElse {
+                message = it.message ?: "操作失败"
+                null
+            }
+            if (action == "shortShare") {
+                val url = result?.optString("shareUrl")
+                    ?.ifEmpty { result.optString("url") } ?: ""
+                if (url.isNotBlank()) message = url
+            }
+            val msg = result?.optString("message") ?: ""
+            if (msg.isNotBlank() && result?.optBoolean("ok", true) == false) {
+                message = msg
+            }
+            onResult(result)
+        }
+    }
 
 
     // MARK: - 搜索（对齐 iOS SearchView：分页/最近搜索/页内错误重试）
@@ -4446,10 +4536,113 @@ class AppState(context: Context) {
 
     fun isFollowing(dramaId: String): Boolean = followStore.isFollowing(dramaId)
 
+    /** 355 追剧源同步：源声明 follow 才调，失败本机为准不报错。 */
+    private fun syncFollowToSource(
+        source: String, sourceId: String, action: String,
+        drama: UiDrama? = null,
+    ) {
+        val manifest = manifestFor(source) ?: return
+        if ("follow" !in manifest.capabilities &&
+            "favorites" !in manifest.capabilities
+        ) return
+        val engine = moduleStore.engineFor(source) ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                unwrapAccountEnvelope(
+                    engine.accountEntry(
+                        action,
+                        JSONObject()
+                            .put("sourceId", sourceId)
+                            .put("title", drama?.title ?: "")
+                            .put("cover", drama?.coverUrl ?: "")
+                            .put(
+                                "totalEpisodes",
+                                drama?.totalEpisodes ?: 0,
+                            ),
+                    ),
+                )
+            }
+        }
+    }
+
+    /** 355 拉源追剧列表合并本机（hasUpdate/updateBadge 认源字段）。 */
+    private fun mergeSourceFollows() {
+        val sources = moduleStore.modules
+            .filter { m ->
+                m.enabled && m.manifest?.capabilities?.any {
+                    it == "follow" || it == "favorites"
+                } == true
+            }.map { it.id }
+        for (source in sources) {
+            val engine = moduleStore.engineFor(source) ?: continue
+            runCatching {
+                val data = unwrapAccountEnvelope(
+                    engine.accountEntry("followList", JSONObject()),
+                ) as? JSONObject ?: return@runCatching
+                val items = data.optJSONArray("items")
+                    ?: data.optJSONArray("follows") ?: return@runCatching
+                for (i in 0 until items.length()) {
+                    val item = items.optJSONObject(i) ?: continue
+                    val sourceId = ModuleJson.str(item.opt("sourceId"))
+                        .ifEmpty {
+                            ModuleJson.str(item.opt("id"))
+                                .substringAfter(':', "")
+                        }
+                    if (sourceId.isEmpty()) continue
+                    val dramaId = "$source:$sourceId"
+                    val latest = maxOf(
+                        ModuleJson.int(item.opt("latestEpisode")),
+                        ModuleJson.int(item.opt("latestEpisodes")),
+                        ModuleJson.int(item.opt("totalEpisodes")),
+                        ModuleJson.int(item.opt("totalEpisode")),
+                    )
+                    val existing = followStore.entryFor(dramaId)
+                    val newCount = ModuleJson.int(
+                        item.opt("newEpisodeCount"),
+                    )
+                    val known = when {
+                        existing != null -> existing.knownEpisodes
+                        ModuleJson.bool(item.opt("hasUpdate")) &&
+                            latest > 0 -> maxOf(0, latest - maxOf(1, newCount))
+                        else -> latest
+                    }
+                    followStore.follow(
+                        FollowEntry(
+                            dramaId = dramaId, source = source,
+                            sourceId = sourceId,
+                            title = ModuleJson.str(item.opt("title")),
+                            coverUrl = ModuleJson.nativeText(
+                                item.opt("cover"),
+                            ).ifEmpty {
+                                ModuleJson.nativeText(item.opt("coverUrl"))
+                            },
+                            knownEpisodes = known,
+                            latestEpisodes = maxOf(latest, known),
+                        ),
+                    )
+                    // follow() 对已存在条目不更新集数，补 update
+                    followStore.entryFor(dramaId)?.let { cur ->
+                        followStore.update(
+                            cur.copy(
+                                knownEpisodes = known,
+                                latestEpisodes = maxOf(latest, known),
+                                lastCheckedAt = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     /** 关注/取关切换（详情页按钮）；关注时已知集数取当前条目集数。 */
     fun toggleFollow(drama: UiDrama) {
         if (followStore.isFollowing(drama.id)) {
             followStore.unfollow(drama.id)
+            syncFollowToSource(
+                drama.source.ifEmpty { moduleStore.currentSourceId },
+                sourceIdOf(drama), "unfollow", drama,
+            )
             message = "已取消追剧「${drama.title}」"
         } else {
             val known = maxOf(
@@ -4467,18 +4660,34 @@ class AppState(context: Context) {
                     latestEpisodes = known,
                 )
             )
+            syncFollowToSource(
+                drama.source.ifEmpty { moduleStore.currentSourceId },
+                sourceIdOf(drama), "follow", drama,
+            )
             message = "已加入追剧「${drama.title}」，有新集会在更新列表里提醒"
         }
         publishFollows()
     }
 
     fun unfollow(dramaId: String) {
-        if (followStore.unfollow(dramaId)) publishFollows()
+        val entry = followStore.entryFor(dramaId)
+        if (followStore.unfollow(dramaId)) {
+            if (entry != null) {
+                syncFollowToSource(entry.source, entry.sourceId, "unfollow")
+            }
+            publishFollows()
+        }
     }
 
     /** 打开更新条目后调用：已知集数追平最新，更新标记消失。 */
     fun markFollowSeen(dramaId: String) {
-        if (followStore.markSeen(dramaId)) publishFollows()
+        val entry = followStore.entryFor(dramaId)
+        if (followStore.markSeen(dramaId)) {
+            if (entry != null) {
+                syncFollowToSource(entry.source, entry.sourceId, "followSeen")
+            }
+            publishFollows()
+        }
     }
 
     /**
@@ -4512,11 +4721,12 @@ class AppState(context: Context) {
         } else {
             followStore.dueEntries()
         }
-        if (due.isEmpty()) return
+        if (due.isEmpty() && !force) return
         followCheckRunning = true
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
+                    mergeSourceFollows()
                     for (entry in due) {
                         val now = System.currentTimeMillis()
                         val drama = UiDrama(
@@ -5457,10 +5667,15 @@ class AppState(context: Context) {
             message = "「${target.name}」不支持账号登录/历史同步"
             return
         }
-        if (!forceLogin &&
-            accountProfiles[target.id]?.loggedIn == true
-        ) {
-            logoutModuleAccount(target)
+        if (accountProfiles[target.id]?.loggedIn == true) {
+            if (!forceLogin) {
+                logoutModuleAccount(target)
+            } else {
+                // 355 防互踢：已登录不再开登录页/短信弹窗
+                // 建新会话挤官方；换号先退出再登录
+                message = "「${target.name}」已登录，换号请先退出登录"
+                refreshAccountStatus(target.id)
+            }
             return
         }
         // 312 原生短信登录优先：sendCode/login 直连模块
@@ -5536,6 +5751,12 @@ class AppState(context: Context) {
                         "模块登录返回：非字典类型"
                     },
                 )
+                // 355 防互踢：源回 alreadyLoggedIn 不开页
+                if (ModuleJson.bool(dict?.opt("alreadyLoggedIn"))) {
+                    message = "「${target.name}」已登录"
+                    refreshAccountStatus(target.id)
+                    return@launch
+                }
                 val rawUrl = ModuleJson.str(dict?.opt("url"))
                 val text = ModuleJson.str(dict?.opt("message"))
                 when {
@@ -6074,6 +6295,13 @@ class AppState(context: Context) {
                 refreshAccountStatus(request.moduleId)
                 when {
                     outcome.loggedIn -> {
+                        // 355 cookie 只留模块一份：导入确认后
+                        // 清 WebView 副本，防两份会话分叉互踢
+                        manifestFor(request.moduleId)?.let { mf ->
+                            if ("cookieExport" in mf.capabilities) {
+                                clearWebViewCookies(mf.hosts)
+                            }
+                        }
                         if (hasHistoryCapability(
                                 manifestFor(request.moduleId),
                             )
@@ -7672,6 +7900,12 @@ class AppState(context: Context) {
         desc = desc,
         coverUrl = coverURL,
         totalEpisodes = totalEpisodes,
+        author = author, authorId = authorId,
+        authorAvatar = authorAvatar, awemeId = awemeId,
+        likeCount = likeCount, commentCount = commentCount,
+        collectCount = collectCount, shareCount = shareCount,
+        liked = liked, collected = collected,
+        followingAuthor = followingAuthor,
         watched = historyStore.entryFor(id) != null,
     )
 

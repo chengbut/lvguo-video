@@ -120,6 +120,18 @@ data class DramaItem(
     val desc: String = "",
     val coverURL: String = "",
     val totalEpisodes: Int = 0,
+    // 355 短视频模式（源提供，宿主只呈现）：作者/头像/计数/状态
+    val author: String = "",
+    val authorId: String = "",
+    val authorAvatar: String = "",
+    val awemeId: String = "",
+    val likeCount: Long = 0,
+    val commentCount: Long = 0,
+    val collectCount: Long = 0,
+    val shareCount: Long = 0,
+    val liked: Boolean = false,
+    val collected: Boolean = false,
+    val followingAuthor: Boolean = false,
 ) {
     companion object {
         private val COVER_KEYS = listOf(
@@ -149,6 +161,21 @@ data class DramaItem(
                     break
                 }
             }
+            val authorObj = dict.optJSONObject("author")
+            val stats = dict.optJSONObject("statistics")
+                ?: dict.optJSONObject("stats")
+                ?: dict.optJSONObject("statis")
+            fun count(vararg keys: String): Long {
+                for (key in keys) {
+                    val v = ModuleJson.long(dict.opt(key))
+                    if (v != 0L) return v
+                    val sv = ModuleJson.long(stats?.opt(key))
+                    if (sv != 0L) return sv
+                }
+                return 0L
+            }
+            fun flag(vararg keys: String): Boolean =
+                keys.any { ModuleJson.bool(dict.opt(it)) }
             return DramaItem(
                 id = id,
                 source = source,
@@ -158,6 +185,39 @@ data class DramaItem(
                     .ifEmpty { ModuleJson.str(dict.opt("intro")) },
                 coverURL = cover,
                 totalEpisodes = total,
+                author = ModuleJson.str(dict.opt("authorName"))
+                    .ifEmpty { ModuleJson.str(authorObj?.opt("nickname")) }
+                    .ifEmpty { ModuleJson.str(authorObj?.opt("name")) }
+                    .ifEmpty {
+                        (dict.opt("author") as? String) ?: ""
+                    },
+                authorId = ModuleJson.str(dict.opt("authorId"))
+                    .ifEmpty { ModuleJson.str(dict.opt("secUid")) }
+                    .ifEmpty { ModuleJson.str(authorObj?.opt("sec_uid")) }
+                    .ifEmpty { ModuleJson.str(authorObj?.opt("uid")) },
+                authorAvatar = ModuleJson.nativeText(dict.opt("authorAvatar"))
+                    .ifEmpty {
+                        ModuleJson.nativeText(authorObj?.opt("avatar"))
+                    }
+                    .ifEmpty {
+                        ModuleJson.nativeText(authorObj?.opt("avatar_thumb"))
+                    }
+                    .ifEmpty {
+                        ModuleJson.nativeText(authorObj?.opt("avatar_medium"))
+                    },
+                awemeId = ModuleJson.str(dict.opt("awemeId"))
+                    .ifEmpty { ModuleJson.str(dict.opt("aweme_id")) },
+                likeCount = count("likeCount", "digg_count", "diggCount"),
+                commentCount = count("commentCount", "comment_count"),
+                collectCount = count(
+                    "collectCount", "collect_count", "favoriteCount",
+                ),
+                shareCount = count("shareCount", "share_count"),
+                liked = flag("liked", "isLiked", "digged"),
+                collected = flag("collected", "isCollected", "favorited"),
+                followingAuthor = flag(
+                    "followingAuthor", "isFollowingAuthor", "followedAuthor",
+                ),
             )
         }
     }

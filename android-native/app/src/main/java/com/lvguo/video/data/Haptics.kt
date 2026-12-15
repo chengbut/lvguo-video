@@ -71,10 +71,10 @@ object LvHaptics {
     }
 
     /** 轻震一下；50ms 内重复触发合并（多指/弹窗+主窗同触）。 */
-    fun tick() {
+    fun tick(force: Boolean = false) {
         if (!enabled) return
         val now = System.currentTimeMillis()
-        if (now - lastTickMs < 50L) return
+        if (!force && now - lastTickMs < 50L) return
         lastTickMs = now
         val v = resolveVibrator()
         if (!loggedOnce) {
@@ -94,23 +94,36 @@ object LvHaptics {
             if (!v.hasVibrator()) return
             // 强度无极：时长 30..90ms、幅度 90..255 连续
             // 映射；默认 50% = 60ms/172，明确可感
-            val level = intensity.coerceIn(0f, 1f)
-            val durationMs = (30f + level * 60f).toLong()
+            val level = intensity.coerceIn(0.15f, 1f)
+            val durationMs = (45f + level * 65f).toLong()
             val amplitude = if (v.hasAmplitudeControl()) {
-                (90f + level * 165f).toInt().coerceIn(1, 255)
+                (160f + level * 95f).toInt().coerceIn(1, 255)
             } else {
                 VibrationEffect.DEFAULT_AMPLITUDE
             }
-            val effect = VibrationEffect.createOneShot(
-                durationMs, amplitude,
-            )
+            // 355: USAGE_TOUCH 受系统触摸震动开关/强度缩放，
+            // 用户系统里调低时 app 幅度再大也无感；改 USAGE_MEDIA
+            // 不受触摸设置与静音影响。API30+ 优先 OEM 调校的
+            // PRIMITIVE_CLICK，点击感最明确，滑杆调 scale。
+            val effect = if (
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                v.areAllPrimitivesSupported(
+                    VibrationEffect.Composition.PRIMITIVE_CLICK,
+                )
+            ) {
+                VibrationEffect.startComposition()
+                    .addPrimitive(
+                        VibrationEffect.Composition.PRIMITIVE_CLICK,
+                        (0.4f + 0.6f * level).coerceIn(0f, 1f),
+                    ).compose()
+            } else {
+                VibrationEffect.createOneShot(durationMs, amplitude)
+            }
             if (Build.VERSION.SDK_INT >=
                 Build.VERSION_CODES.TIRAMISU
             ) {
-                // 明确触摸用途，避免部分 ROM 按未知用途
-                // 把震动强度压到近乎无感
                 val attrs = VibrationAttributes.Builder()
-                    .setUsage(VibrationAttributes.USAGE_TOUCH)
+                    .setUsage(VibrationAttributes.USAGE_MEDIA)
                     .build()
                 v.vibrate(effect, attrs)
             } else {

@@ -101,6 +101,8 @@ data class ModuleManifest(
             // 日记误报「未知能力」
             "loginPage", "qualityCheck", "dailySync",
             "syncBidirectional", "officialQuality", "cookieExport", "sendCode",
+            "pageFetch", "follow", "favorites", "shortVideo",
+            "shortVideoMode",
         )
 
         private val ID_PATTERN = Regex("^[a-z0-9][a-z0-9_-]{0,31}$")
