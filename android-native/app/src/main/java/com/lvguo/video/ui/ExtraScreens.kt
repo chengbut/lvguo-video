@@ -301,14 +301,25 @@ fun LoginWebViewScreen(
                             var cs=window.getComputedStyle(el);
                             var r=el.getBoundingClientRect();
                             var isFixed=cs.position==='fixed';
-                            var flexCenter=(cs.display==='flex'||
-                            cs.display==='inline-flex')&&
-                            cs.alignItems==='center';
+                            var isFlex=(cs.display==='flex'||
+                            cs.display==='inline-flex');
+                            var flexCenter=isFlex&&
+                            (cs.alignItems==='center'||
+                            cs.justifyContent==='center');
+                            var flexCol=isFlex&&
+                            cs.flexDirection.indexOf('column')===0;
                             var big=r.width>=200&&r.height>=120;
                             var full=r.width>=vw-2&&r.height>=vh-2;
                             if(big&&full&&flexCenter){
                             var now=input.getBoundingClientRect();
-                            if(now.top<8||now.bottom>vh){
+                            // 345 卡片超高也触发(手机号行在
+                            // 屏内但顶部tab被裁同样救);column
+                            // 方向垂直居中在 justify-content
+                            if(now.top<8||now.bottom>vh||
+                            el.scrollHeight>vh){
+                            if(flexCol)
+                            set(el,'justify-content','flex-start');
+                            else
                             set(el,'align-items','flex-start');
                             set(el,'overflow-y','auto');
                             set(el,'padding-top','8px');
@@ -320,15 +331,28 @@ fun LoginWebViewScreen(
                             // 一条。窄视口下模态本就居中，
                             // 只限宽高+内部滚动救手机号行。
                             set(el,'max-width','calc(100vw - 16px)');
-                            set(el,'max-height','calc(100vh - 16px)');
+                            // 345 min-height压过max-height会
+                            // 让限高失效;固定top偏移时按剩余
+                            // 高度限高,负margin顶出屏外才清
+                            set(el,'min-height','0');
+                            set(el,'max-height',
+                            'calc(100vh - '+
+                            Math.max(16,Math.min(vh-16,
+                            Math.max(8,r.top)+8))+'px)');
                             set(el,'overflow-y','auto');
                             set(el,'box-sizing','border-box');
+                            if(r.top<0&&
+                            parseFloat(cs.marginTop)<0)
+                            set(el,'margin-top','0');
                             fixed++;
                             }else if(big&&(r.height>vh-16||r.top<0)){
+                            set(el,'min-height','0');
                             set(el,'max-height','calc(100vh - 16px)');
                             set(el,'overflow-y','auto');
                             set(el,'box-sizing','border-box');
-                            if(flexCenter)
+                            if(flexCol)
+                            set(el,'justify-content','flex-start');
+                            else if(flexCenter)
                             set(el,'align-items','flex-start');
                             fixed++;}
                             }
