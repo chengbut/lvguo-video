@@ -6295,7 +6295,7 @@ class AppState(context: Context) {
             ?: fallback?.avatarUrl?.takeIf {
                 !avatarUrlSuspicious(it)
             }
-            ?: fallback?.avatarUrl ?: 
+            ?: fallback?.avatarUrl ?: ""
         val historyCount = candidates.firstNotNullOfOrNull {
             if (it.has("historyCount")) {
                 ModuleJson.int(it.opt("historyCount"))
