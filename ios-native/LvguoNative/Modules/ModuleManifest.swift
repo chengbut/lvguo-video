@@ -54,6 +54,13 @@ struct ModuleManifest: Equatable {
             || capabilities.contains("historySync")
     }
 
+    /// 是否声明 host.pageFetch 页面内 fetch 桥：
+    /// 只认 capabilities 含 pageFetch，未声明的
+    /// 模块调用直接抛 page_fetch_unavailable
+    var hasPageFetchCapability: Bool {
+        capabilities.contains("pageFetch")
+    }
+
     /// 模块是否有账号体系（退出登录/登录区门控的
     /// 单一口径，与安卓 hasAccountCapability 一致）：
     /// loginEntry/historySyncEntry 非空，或
@@ -86,6 +93,11 @@ struct ModuleManifest: Equatable {
         // warmup：进首页后台预热（抖音 1.0.8 身份+
         // 推荐首屏缓存），宿主已消费
         "warmup", "webFetch",
+        // pageFetch：host.pageFetch 页面内同源 fetch
+        // 桥（kind=search 专用，抖音 1.0.10 声明），
+        // 宿主已消费，未就绪抛 page_fetch_unavailable
+        // 供模块回落直连
+        "pageFetch",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动

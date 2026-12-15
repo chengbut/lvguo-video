@@ -695,6 +695,80 @@ final class ModuleHostBridge {
         )
     }
 
+    // MARK: - host.pageFetch
+
+    /// host.pageFetch 契约（对齐 WebFetchBridge 与
+    /// 抖音模块 1.0.10 的可选接入）：
+    /// - 只服务 kind=search 的同源页面内 fetch，
+    ///   不当通用代理；manifest 须声明 pageFetch；
+    /// - 成功原样回 {status, headers, body, url}，
+    ///   非 2xx/风控响应也不改写，分类归模块；
+    /// - 桥未就绪（未声明能力、手动代理、页面未
+    ///   加载、超时、超限、非 https）统一抛
+    ///   code=page_fetch_unavailable，模块据此回
+    ///   落直连，其余路径不双打；
+    /// - timeoutMs 原样透传页面 AbortController
+    ///   （钳 1–30 秒，缺省 12 秒），不套 webFetch
+    ///   回退的 6–12 秒口径，免吃掉搜索预算。
+    func pageFetchEnvelope(_ json: String) -> String {
+        func unavailable() -> String {
+            envelope([
+                "error": "页面 fetch 未就绪",
+                "code": "page_fetch_unavailable",
+            ])
+        }
+        guard let payload = parsePayload(json),
+              manifest.hasPageFetchCapability,
+              JSON.dictString(payload["kind"]) == "search"
+        else { return unavailable() }
+        let urlString = JSON.dictString(payload["url"])
+        guard let url = URL(string: urlString),
+              url.scheme == "https",
+              let host = url.host, !host.isEmpty,
+              manifest.allowsHost(host)
+        else { return unavailable() }
+        // pageUrl 给了就须与目标同 origin：桥只在
+        // 目标 origin 页面内 fetch，跨源不冒充
+        let pageURLString = JSON.dictString(payload["pageUrl"])
+        if !pageURLString.isEmpty {
+            guard let pageURL = URL(string: pageURLString),
+                  pageURL.scheme == url.scheme,
+                  pageURL.host?.lowercased() == host.lowercased()
+            else { return unavailable() }
+        }
+        let credentials = JSON.dictString(payload["credentials"])
+        guard credentials.isEmpty || credentials == "include"
+        else { return unavailable() }
+        let method = JSON.dictString(payload["method"]).uppercased()
+        guard method == "GET" || method == "POST"
+        else { return unavailable() }
+        var headerDict: [String: String] = [:]
+        if let headers = payload["headers"] as? [String: Any] {
+            for (name, value) in headers {
+                headerDict[name] = JSON.dictString(value)
+            }
+        }
+        let timeoutMs = JSON.dictInt(payload["timeoutMs"])
+        let timeout = timeoutMs > 0
+            ? min(30, max(1, Double(timeoutMs) / 1000.0)) : 12
+        let limitValue = JSON.dictInt(payload["limit"])
+        let limit = limitValue > 0
+            ? min(limitValue, 64 << 20) : 4 << 20
+        guard let web = WebFetchBridge.perform(
+            moduleId: manifest.id, url: url, method: method,
+            headers: headerDict,
+            bodyText: payload["bodyText"] as? String,
+            timeout: timeout, limit: limit,
+            waitLimit: timeout + 0.5
+        ) else { return unavailable() }
+        return envelope([
+            "status": web.status,
+            "headers": web.headers,
+            "body": String(decoding: web.body, as: UTF8.self),
+            "url": web.finalURL,
+        ])
+    }
+
     /// 页面 fetch 结果按 host.fetch 同口径打包信封
     private func webEnvelope(
         _ web: WebFetchResult, host: String,
@@ -1449,6 +1523,7 @@ function __throwFetchError(env) {
   e.body = env.bodyText !== undefined ? env.bodyText : (env.body || '');
   e.blocked = !!env.blocked;
   e.oversized = !!env.oversized;
+  e.code = env.code || '';
   e.backoff = false;
   throw e;
 }
@@ -2066,6 +2141,35 @@ var __hostObject = {
     request.webFetch = true;
     return __hostObject.fetch(request);
   },
+  pageFetch: function (request) {
+    request = request || {};
+    var payload = {
+      kind: request.kind || 'search',
+      method: request.method || 'GET',
+      url: String(request.url || ''),
+      headers: request.headers || {},
+      timeoutMs: request.timeoutMs || 0,
+      limit: request.limit || 0,
+      pageUrl: request.pageUrl || '',
+      credentials: request.credentials || ''
+    };
+    if (request.body !== undefined && request.body !== null) {
+      if (typeof request.body !== 'string') {
+        var unavailable = new Error('页面 fetch 未就绪');
+        unavailable.code = 'page_fetch_unavailable';
+        throw unavailable;
+      }
+      payload.bodyText = request.body;
+    }
+    var env = JSON.parse(__host_pageFetch(JSON.stringify(payload)));
+    if (env.error) { __throwFetchError(env); }
+    return {
+      status: env.status,
+      headers: env.headers || {},
+      body: env.body || '',
+      url: env.url || ''
+    };
+  },
   fetchText: function (request) {
     request = request || {};
     var env = JSON.parse(__host_fetchText(JSON.stringify({
@@ -2315,6 +2419,10 @@ final class ModuleRuntime {
             bridge.fetchEnvelope(json)
         }
         context.setObject(fetchBlock, forKeyedSubscript: "__host_fetch" as NSString)
+        let pageFetchBlock: @convention(block) (String) -> String = { json in
+            bridge.pageFetchEnvelope(json)
+        }
+        context.setObject(pageFetchBlock, forKeyedSubscript: "__host_pageFetch" as NSString)
         let fetchTextBlock: @convention(block) (String) -> String = { json in
             bridge.fetchTextEnvelope(json)
         }

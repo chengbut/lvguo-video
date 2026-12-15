@@ -56,7 +56,8 @@ final class WebFetchBridge: NSObject, WKNavigationDelegate {
         headers: [String: String],
         bodyText: String?,
         timeout: TimeInterval,
-        limit: Int
+        limit: Int,
+        waitLimit: TimeInterval? = nil
     ) -> WebFetchResult? {
         guard !Thread.isMainThread else { return nil }
         // WKWebView 不吃手动代理配置：配了手动代理就
@@ -79,7 +80,10 @@ final class WebFetchBridge: NSObject, WKNavigationDelegate {
         // 页面首载（≤8 秒）+ fetch 本身（timeout）+
         // 排队余量；超时放弃后队列仍串行收尾，不并发
         // 踩同一页面
-        let wait = max(10, timeout + 12)
+        // waitLimit 给定（host.pageFetch）时总等待
+        // 不超模块预算：页面未就绪先回不可用供回
+        // 落，队列任务继续把页面备好，下次即用
+        let wait = waitLimit ?? max(10, timeout + 12)
         guard semaphore.wait(timeout: .now() + wait) == .success else {
             return nil
         }
