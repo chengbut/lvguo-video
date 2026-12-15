@@ -391,7 +391,7 @@ struct DramaDetailView: View {
                 )
                 if !label.isEmpty { return label }
             case let number as NSNumber
-                where !(chapter.raw[key] is Bool):
+                where !Self.isBooleanValue(number):
                 let value = number.doubleValue
                 return value == value.rounded()
                     ? String(Int(value)) : String(value)
@@ -614,6 +614,13 @@ struct DramaDetailView: View {
         return found.values.sorted { $0.season < $1.season }
     }
 
+    /// 真布尔判定：NSNumber(1) is Bool 在 Swift 里为真
+    /// （桥接转换），用 is Bool 排除会把季号 1 误杀；
+    /// 按 CFBoolean 类型 id 判，数字 1 不受影响
+    private static func isBooleanValue(_ value: Any) -> Bool {
+        CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID()
+    }
+
     /// seasons() 项的显式季号：扁平字段优先、drama
     /// 内嵌兜底，认 number/season/seasonNumber/
     /// season_number/seasonIndex（与章节季别名同口径）；
@@ -627,7 +634,7 @@ struct DramaDetailView: View {
                     "season_number", "seasonIndex"] {
             for source in [item, drama] {
                 guard let value = source?[key],
-                      !(value is Bool), !(value is NSNull)
+                      !isBooleanValue(value), !(value is NSNull)
                 else { continue }
                 if let text = value as? String,
                    let number = SeriesSeason.seasonNumber(from: text) {
