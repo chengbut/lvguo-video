@@ -146,10 +146,13 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ vc: InstallerVC, context: Context) {
+        let selectionChanged = vc.selected != selected
         vc.visibleTags = visibleTags
         vc.selected = selected
         vc.onSwitch = onSwitch
         vc.installIfNeeded()
+        // 点按/横滑切换：选中按钮弹性缩放，外框不动
+        if selectionChanged { vc.animateSelectionScale() }
     }
 
     final class InstallerVC: UIViewController,
@@ -179,6 +182,75 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
             tabBar.addGestureRecognizer(gesture)
             panGesture = gesture
             installedOn = tabBar
+            applyScales(progress: 0, animated: false)
+        }
+
+        /// 底栏内部按钮（系统私有子视图，按横坐标排序）。
+        /// 只对按钮做 transform 缩放，不动底栏外框/布局。
+        private func tabButtons() -> [UIView] {
+            guard let tabBar = installedOn else { return [] }
+            let buttons = tabBar.subviews.filter {
+                $0 is UIControl
+                    || String(describing: type(of: $0))
+                        .contains("TabBarButton")
+            }
+            return buttons.sorted { $0.frame.minX < $1.frame.minX }
+        }
+
+        private var selectedIndex: Int? {
+            visibleTags.firstIndex(of: selected)
+        }
+
+        /// 动态缩放：选中按钮放大 1.08；横滑进度中
+        /// 当前按钮随进度收回 1.0、相邻目标按钮
+        /// 随进度放大到 1.12，液态玻璃弹性感。
+        /// progress: -1...1，负=左滑去下一个。
+        func applyScales(progress: CGFloat, animated: Bool) {
+            let buttons = tabButtons()
+            guard buttons.count == visibleTags.count,
+                  let current = selectedIndex else { return }
+            let amount = min(abs(progress), 1)
+            let target = progress < 0 ? current + 1 : current - 1
+            let apply = {
+                for (i, button) in buttons.enumerated() {
+                    var scale: CGFloat = 1
+                    if i == current {
+                        scale = 1.08 - 0.08 * amount
+                    } else if i == target,
+                              buttons.indices.contains(target) {
+                        scale = 1 + 0.12 * amount
+                    }
+                    button.transform = CGAffineTransform(
+                        scaleX: scale, y: scale
+                    )
+                }
+            }
+            if animated {
+                UIView.animate(
+                    withDuration: 0.45, delay: 0,
+                    usingSpringWithDamping: 0.55,
+                    initialSpringVelocity: 0.6,
+                    options: [.allowUserInteraction, .beginFromCurrentState],
+                    animations: apply
+                )
+            } else {
+                apply()
+            }
+        }
+
+        /// 切换落定：选中按钮先弹到 1.16 再弹性
+        /// 回到 1.08，其余回到 1.0。
+        func animateSelectionScale() {
+            let buttons = tabButtons()
+            guard buttons.count == visibleTags.count,
+                  let current = selectedIndex else { return }
+            for (i, button) in buttons.enumerated() {
+                let peak: CGFloat = i == current ? 1.16 : 1
+                button.transform = CGAffineTransform(
+                    scaleX: peak, y: peak
+                )
+            }
+            applyScales(progress: 0, animated: true)
         }
 
         private func findTabBar() -> UITabBar? {
@@ -217,8 +289,18 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
         }
 
         @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
-            guard gesture.state == .ended else { return }
             let translation = gesture.translation(in: gesture.view)
+            // 滑动中：相邻按钮随进度动态缩放，外框不动
+            if gesture.state == .changed {
+                applyScales(
+                    progress: max(-1, min(1, translation.x / 80)),
+                    animated: false
+                )
+                return
+            }
+            guard gesture.state == .ended
+                || gesture.state == .cancelled
+                || gesture.state == .failed else { return }
             let velocity = gesture.velocity(in: gesture.view)
             let step: Int
             if translation.x < -40 || velocity.x < -500 {
@@ -226,12 +308,17 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
             } else if translation.x > 40 || velocity.x > 500 {
                 step = -1
             } else {
+                // 没滑够：弹性回位
+                applyScales(progress: 0, animated: true)
                 return
             }
             guard let index = visibleTags.firstIndex(of: selected)
             else { return }
             let target = index + step
-            guard visibleTags.indices.contains(target) else { return }
+            guard visibleTags.indices.contains(target) else {
+                applyScales(progress: 0, animated: true)
+                return
+            }
             onSwitch?(visibleTags[target])
         }
 
