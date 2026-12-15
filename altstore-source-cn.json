@@ -16,11 +16,11 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "87",
+          "buildVersion": "91",
           "date": "2026-12-15",
           "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v2.6.1/lvguo-2.6.1-ios-unsigned.ipa",
-          "localizedDescription": "2.6.1：抖音源登录支持（cookie导出）、锁集无感同剧免费版、震动开关无极强度、宿主只做接口清理",
-          "size": 14848951,
+          "localizedDescription": "2.6.1：抖音登录弹窗、文件源全删、锁集无感同剧、震动无极、页面压缩优化",
+          "size": 14487875,
           "version": "2.6.1"
         },
         {
