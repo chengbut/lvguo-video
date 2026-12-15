@@ -1715,7 +1715,8 @@ fun MineScreen(
     }
     UpdateFlowDialog(updateFlow)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        PageHeader("我的")
+        // 360 顶部紧凑：不再留54dp标题行，账号卡直接顶上
+        Spacer(Modifier.height(4.dp))
         // 312 账号卡只显示当前源一个：切换源就用该源登录，
         // 不再把多个源的登录行堆叠在一张卡里（太丑）。
         // 当前源无登录能力时只摆当前源名+无需登录，无按钮。
@@ -1724,7 +1725,7 @@ fun MineScreen(
         // 当前源，第二行源名+同步历史+登录/退出。
         Column(
             Modifier.fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .padding(horizontal = 16.dp, vertical = 2.dp)
                 .clip(RoundedCornerShape(28.dp))
                 .background(iosCardColor())
                 .border(
@@ -1733,8 +1734,8 @@ fun MineScreen(
                         .copy(alpha = 0.05f),
                     RoundedCornerShape(28.dp),
                 )
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (currentModule != null &&
@@ -1804,10 +1805,12 @@ fun MineScreen(
             }
             // 357 我的页最上面关注/粉丝数量，可点进列表
             if (currentModule != null &&
-                currentModule.hasShortVideo &&
-                currentModule.accountLoggedIn
+                currentModule.hasShortVideo
             ) {
-                LaunchedEffect(currentModule.id) {
+                LaunchedEffect(
+                    currentModule.id,
+                    currentModule.accountLoggedIn,
+                ) {
                     onRelationAction(
                         currentModule, "myProfile", "{}",
                     ) {}

@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 359 // 2.7.0 文案评论头像随导航消失下沉 评论头像进主页
+        versionCode = 360 // 2.7.0 我的页顶部紧凑 关注粉丝数量显示
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

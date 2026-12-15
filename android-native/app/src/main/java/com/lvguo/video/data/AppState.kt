@@ -1891,35 +1891,71 @@ class AppState(context: Context) {
                     ) as? JSONObject
                 }
             }.getOrElse {
-                message = it.message ?: "操作失败"
+                // 360 myProfile 是进页静默探活，未登录/失败不弹提示
+                if (action != "myProfile") {
+                    message = it.message ?: "操作失败"
+                }
                 null
             }
             val msg = result?.optString("message") ?: ""
-            if (msg.isNotBlank() &&
+            if (action != "myProfile" && msg.isNotBlank() &&
                 result?.optBoolean("ok", true) == false
             ) {
                 message = msg
             }
-            // myProfile 顺手回填关注/粉丝数到我的页顶部
+            // myProfile 顺手回填关注/粉丝数到我的页顶部。
+            // 360 资料还没建（old=null）也建，不丢数量；
+            // 字段认驼峰/下划线别名与 profile/user 嵌套。
             if (action == "myProfile" && result != null) {
                 val old = accountProfiles[moduleId]
-                if (old != null) {
-                    accountProfiles[moduleId] = old.copy(
-                        followingCount = result.optLong(
-                            "followingCount", old.followingCount,
+                    ?: AccountProfile()
+                val nests = listOfNotNull(
+                    result,
+                    result.optJSONObject("profile"),
+                    result.optJSONObject("user"),
+                )
+                fun countOf(keys: List<String>): Long? =
+                    nests.firstNotNullOfOrNull { nest ->
+                        keys.firstNotNullOfOrNull { key ->
+                            if (nest.has(key) &&
+                                nest.opt(key) !== JSONObject.NULL
+                            ) {
+                                nest.optLong(key, -1)
+                                    .takeIf { it >= 0 }
+                            } else {
+                                null
+                            }
+                        }
+                    }
+                fun textOf(keys: List<String>): String =
+                    nests.firstNotNullOfOrNull { nest ->
+                        keys.firstNotNullOfOrNull { key ->
+                            nest.optString(key)
+                                .takeIf { it.isNotBlank() }
+                        }
+                    } ?: ""
+                accountProfiles[moduleId] = old.copy(
+                    loggedIn = old.loggedIn ||
+                        result.optBoolean("loggedIn", false),
+                    followingCount = countOf(
+                        listOf(
+                            "followingCount", "following_count",
+                            "followCount",
                         ),
-                        followerCount = result.optLong(
-                            "followerCount", old.followerCount,
+                    ) ?: old.followingCount,
+                    followerCount = countOf(
+                        listOf(
+                            "followerCount", "follower_count",
+                            "fansCount", "fans_count",
                         ),
-                        name = result.optString("nickname")
-                            .ifEmpty { result.optString("name") }
-                            .ifEmpty { old.name },
-                        avatarUrl = result.optString("avatar")
-                            .ifEmpty { result.optString("avatarUrl") }
-                            .ifEmpty { old.avatarUrl },
-                    )
-                    publishModules()
-                }
+                    ) ?: old.followerCount,
+                    name = textOf(listOf("nickname", "name"))
+                        .ifEmpty { old.name },
+                    avatarUrl = textOf(
+                        listOf("avatar", "avatarUrl"),
+                    ).ifEmpty { old.avatarUrl },
+                )
+                publishModules()
             }
             onResult(result?.toString() ?: "")
         }
