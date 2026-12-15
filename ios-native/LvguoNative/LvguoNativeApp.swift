@@ -6,7 +6,6 @@ struct LvguoNativeApp: App {
     @Environment(\.scenePhase) private var scenePhase
     /// 全 App 共享的存储：资源页管理、首页/详情/历史/下载消费同一份
     @StateObject private var moduleStore: ModuleStore
-    @StateObject private var fileStore: FileSourceStore
     @StateObject private var historyStore: HistoryStore
     @StateObject private var settingsStore: SettingsStore
     @StateObject private var downloadManager: DownloadManager
@@ -15,8 +14,6 @@ struct LvguoNativeApp: App {
     @StateObject private var downloadPreferencesStore: DownloadPreferencesStore
     @StateObject private var danmakuPreferencesStore: DanmakuPreferencesStore
     @StateObject private var coverBlurState: CoverBlurState
-    /// 刮削片库（修复轮 27）
-    @StateObject private var libraryStore: LibraryStore
 
     init() {
         // 崩溃取证（2.3.0 闪退修复）：MetricKit 订阅越早越好——
@@ -30,7 +27,7 @@ struct LvguoNativeApp: App {
         PlaybackEngine.configureAudioSessionCategory()
         // 旧 Flutter 版数据迁移已移除（修复轮 32，用户
         // 定）：当年同包名覆盖安装时把旧版的模块/历史/
-        // 设置/文件源搬进原生存储，数据早已搬完、旧版也
+        // 设置搬进原生存储，数据早已搬完、旧版也
         // 已弃用，Migration 整模块删除。已搬入的数据在
         // 原生存储里，不受影响
         let dataDirectory = AppData.directory
@@ -47,15 +44,13 @@ struct LvguoNativeApp: App {
         // 放）：后台 evaluate 整份模块代码，与首屏
         // 渲染并行，首页首调直接用热实例
         modules.prewarmCurrentRuntime()
-        let files = FileSourceStore(dataDirectory: dataDirectory)
         let downloads = DownloadManager(dataDirectory: dataDirectory)
-        downloads.installResolvers(moduleStore: modules, fileStore: files)
+        downloads.installResolvers(moduleStore: modules)
         downloads.installSettings(
             resourceSettings: resources, downloadPreferences: downloadPrefs
         )
         downloads.settingsChanged()
         _moduleStore = StateObject(wrappedValue: modules)
-        _fileStore = StateObject(wrappedValue: files)
         _historyStore = StateObject(wrappedValue: HistoryStore(dataDirectory: dataDirectory))
         _settingsStore = StateObject(wrappedValue: SettingsStore(dataDirectory: dataDirectory))
         _downloadManager = StateObject(wrappedValue: downloads)
@@ -68,9 +63,6 @@ struct LvguoNativeApp: App {
         _coverBlurState = StateObject(
             wrappedValue: CoverBlurState(appearance: appearance)
         )
-        _libraryStore = StateObject(
-            wrappedValue: LibraryStore(dataDirectory: dataDirectory)
-        )
         // 日记自动上报装配（2.2.6 线 3）：装 DiaryStore
         // 落失败页钩子 + 启动补发未发送日记；开关/令牌
         // 不满足时全程静默
@@ -81,7 +73,6 @@ struct LvguoNativeApp: App {
         WindowGroup {
             ContentView(initialTab: appearanceStore.launchOnFavorites ? 2 : 0)
                 .environmentObject(moduleStore)
-                .environmentObject(fileStore)
                 .environmentObject(historyStore)
                 .environmentObject(settingsStore)
                 .environmentObject(downloadManager)
@@ -90,7 +81,6 @@ struct LvguoNativeApp: App {
                 .environmentObject(downloadPreferencesStore)
                 .environmentObject(danmakuPreferencesStore)
                 .environmentObject(coverBlurState)
-                .environmentObject(libraryStore)
                 // 日记上报回前台补检（2.2.7）：回到前台
                 // 时有待发标记立即补发，不等下次冷启动
                 .onChange(of: scenePhase) { _, newPhase in

@@ -5,7 +5,7 @@ import SwiftUI
 // MARK: - 代理（线程安全快照）
 
 /// 代理配置的线程安全快照：ResourceSettingsStore 每次保存时
-/// 同步到这里，各网络层（模块 fetch / 播放资源代理 / 文件源 /
+/// 同步到这里，各网络层（模块 fetch / 播放资源代理 /
 /// 下载）建 URLSession 时读它。generation 每次变更递增，
 /// 长寿会话据此判断要不要重建——代理改完不用重启即生效。
 enum ProxySettings {
@@ -114,7 +114,7 @@ enum ProxySettings {
 }
 
 /// 下载网络策略快照（仅 Wi-Fi 下载）：ResourceSettingsStore
-/// 保存时同步到这里，DownloadManager 与 FTP 通道读取。
+/// 保存时同步到这里，DownloadManager 读取。
 enum DownloadPolicy {
     private static let lock = NSLock()
     private static var wifiOnly = false

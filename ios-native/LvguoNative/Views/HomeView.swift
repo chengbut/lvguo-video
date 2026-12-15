@@ -1,36 +1,14 @@
 import SwiftUI
 
-/// 源类（2.3.1）：分段控件随历史页切换删除，枚举保留
-/// 给首页跟随逻辑用——首页与历史页、收藏页都按它走
-/// 资源页「设为当前」的统一当前
-enum SourceKind: String {
-    case station = "站源"
-    case file = "文件源"
-}
-
-/// 首页：站源模式接当前模块的真实数据（分类 + 列表），
-/// 文件源模式列出已配置的文件源（与资源页同一份数据），
-/// 点开进浏览页 / HTTP 直链直接播（对齐 Flutter 版信息架构）。
+/// 首页：当前模块的推荐流 / 分类网格（榜单、搜索在页头）。
 struct HomeView: View {
     @EnvironmentObject private var store: ModuleStore
-    @EnvironmentObject private var fileStore: FileSourceStore
-    @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var blurState: CoverBlurState
-    /// 首页跟随的源类（修复轮 29 追加，用户定）：不再
-    /// 是首页本地状态——跟随资源页「设为当前」的统一
-    /// 当前（最后设的那类赢，存在设置里）；首页分段
-    /// 切换也写回同一处，两边始终一致
-    private var sourceKind: SourceKind {
-        settings.homeFollowKind == "file" ? .file : .station
-    }
-
-    /// 首页页头呈现的当前源名字（修复轮 29 追加）
+    /// 首页页头呈现的当前模块名字
     private var currentSourceName: String {
-        sourceKind == .station
-            ? (store.currentModule?.name ?? "站源")
-            : (fileStore.currentSource?.name ?? "文件源")
+        store.currentModule?.name ?? "站源"
     }
 
     @State private var categories: [CatalogCategory] = []
@@ -94,9 +72,9 @@ struct HomeView: View {
         return NavigationStack {
             Group {
                 // 推荐流真全屏沉浸（修复轮 18）：流独占
-                // 整屏（含安全区），页头三件套改悬浮胶囊
-                // 组叠在画面顶部、不占布局高度；切回网格
-                // /文件源时恢复原来的页头在流内布局
+                // 整屏（含安全区），页头改悬浮胶囊叠在
+                // 画面顶部、不占布局高度；网格模式恢复
+                // 页头在流内布局
                 if showsFeed, let provider {
                     ZStack(alignment: .top) {
                         StationFeedView(
@@ -117,26 +95,16 @@ struct HomeView: View {
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            headerRow(provider: provider)
-                            // 「站源/文件源」分段已删（修复轮
-                            // 32，用户点名）：与资源页「设为
-                            // 当前」重复——首页只跟随资源页
-                            // 的决定，不再自带切换开关（切
-                            // 到网格源时它冒出来、流源时又
-                            // 不在，正是用户说的「切换其他
-                            // 源会自动出现」）
-                        }
-                        .padding()
+                        headerRow(provider: provider)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 8)
+                            .padding(.bottom, 8)
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
-                                if sourceKind == .station {
-                                    stationContent(provider: provider)
-                                } else {
-                                    fileContent
-                                }
+                                stationContent(provider: provider)
                             }
-                            .padding()
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 16)
                             .animation(
                                 GlassAnim.fade, value: homeContentState
                             )
@@ -144,22 +112,13 @@ struct HomeView: View {
                     }
                 }
             }
-            .animation(.easeInOut(duration: 0.2), value: sourceKind)
             .onAppear {
                 navSuspended = false
-                // 持续刮削回查（修复轮 29）：每次打开
-                // App 进首页时，把刮过的文件夹回查一
-                // 遍，有新文件自动后台重刮（进程内只
-                // 查一轮，细节见 LibraryStore）
-                library.kickContinuousScrape(
-                    sources: fileStore.sources,
-                    tmdbKeys: settings.effectiveTmdbKeys
-                )
             }
             // 紧凑自定义头（修复轮 15，UI-1）：系统大标题栏
             // 约 120pt、内容自屏幕约 21% 处才开始；隐藏
-            // 系统标题栏、自绘一行「标题 + 搜索」与分段
-            // 控件同屏，内容起点上移到安全区下沿。其余
+            // 系统标题栏、自绘一行页头，内容起点上移
+            // 到安全区下沿。其余
             // 四个 Tab 根页改 .inline 小标题统一口径
             .toolbar(.hidden, for: .navigationBar)
             .task(id: store.currentSourceId) {
@@ -195,25 +154,14 @@ struct HomeView: View {
                     hasMore = false
                 }
             }
-            .onChange(of: settings.homeFollowKind) { _, newKind in
-                DiaryStore.shared.add(
-                    "首页跟随：源类变为 \(newKind == "file" ? "文件源" : "站源")"
-                        + "，当前文件源「\(fileStore.currentSource?.name ?? "无")」"
-                )
-            }
-            .onChange(of: fileStore.currentSourceId) { _, _ in
-                DiaryStore.shared.add(
-                    "首页跟随：当前文件源变为「\(fileStore.currentSource?.name ?? "无")」"
-                )
-            }
         }
     }
 
-    /// 推荐流可展示条件：站源模式 + 流模式 + 有模块
+    /// 推荐流可展示条件：流模式 + 有模块
     /// 且已有条目（缓存秒显或刷新到货）；否则回落到
     /// ScrollView 分支展示加载/空/错误态与网格
     private var showsFeed: Bool {
-        sourceKind == .station && stationMode == .feed
+        stationMode == .feed
             && store.currentModule != nil && !items.isEmpty
             && itemsModuleId == store.currentSourceId
     }
@@ -226,26 +174,11 @@ struct HomeView: View {
             == "grid" ? .grid : .feed
     }
 
-    /// 悬浮页头（修复轮 18 首版为散落的胶囊组；修复
-    /// 轮 19 收成一个容器；修复轮 21 再拆开，条目 1/2）：
-    /// 2.0.4 真机反馈——整块容器还是太大、压人物额头，
-    /// 用户定：删掉「首页」标题行，其余上移，并拆成
-    /// 一个个独立小胶囊（分段一个、推荐流一个、网格
-    /// 一个、搜索一个），不要一整块玻璃容器。现为单
-    /// 行：分段（compact 收紧内边距）+ 模式切换 + 眼睛
-    /// /搜索，各自带玻璃、互不相连；轮 20 测得单行放
-    /// 不下是旧尺寸（分段横向内边距 18、切换钮 10），
-    /// compact 后总宽收进屏宽。各胶囊透明度保持各自
-    /// 原观感：分段/切换钮原本就是 .regular 胶囊贴在
-    /// 容器上、沿用 .regular；眼睛/搜索原本直接落在
-    /// .clear 容器上、现落 .clear 玻璃圆钮
+    /// 悬浮页头：当前模块名胶囊 + 站源侧按钮（眼睛 /
+    /// 榜单 / 搜索），各自带玻璃、互不相连
     private func floatingHeader(provider: ModuleProvider?) -> some View {
         HStack(spacing: 8) {
-            // 当前源名字胶囊（修复轮 29 追加；补修再调）：
-            // 与右侧按钮同高（36）、同字号口径，不再是
-            // 一颗小一号的胶囊；推荐流/网格切换已撤出
-            // 页头（与资源页该源下方的「首页展示」设置
-            // 重复，用户定只留资源页一处）
+            // 当前模块名字胶囊：与右侧按钮同高（36）
             Text(currentSourceName)
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
@@ -253,15 +186,13 @@ struct HomeView: View {
                 .frame(height: 36)
                 .glassEffect(.clear.interactive(), in: Capsule())
             Spacer()
-            if sourceKind == .station {
-                stationHeaderActions(floating: true, provider: provider)
-            }
+            stationHeaderActions(floating: true, provider: provider)
         }
         .padding(.horizontal, 16)
         .padding(.top, 4)
     }
 
-    /// 站源侧页头按钮（封面模糊眼睛 + 搜索）：悬浮
+    /// 页头按钮（封面模糊眼睛 + 搜索）：悬浮
     /// 页头与流内页头共用。floating 决定外观——修复
     /// 轮 21 前悬浮时图标直接落整块容器玻璃上，容器
     /// 拆掉后各钮自带玻璃圆底：悬浮用 .clear（它们原
@@ -346,27 +277,22 @@ struct HomeView: View {
         }
     }
 
-    /// 自定义页头（流内版，网格/文件源模式）：只剩
-    /// 站源侧按钮一行（搜索/眼睛靠右）。悬浮版已由
+    /// 自定义页头（流内版，网格模式）：模块名 +
+    /// 页头按钮一行（搜索/眼睛靠右）。悬浮版已由
     /// floatingHeader 独立承载（修复轮 19），不再走
     /// 这里。「首页」标题行删除（修复轮 21，条目 1）：
     /// 与悬浮页头同口径——底部 Tab 已标「首页」，页
     /// 头标题纯占高，删后其余控件整体上移
     private func headerRow(provider: ModuleProvider?) -> some View {
         HStack(spacing: 8) {
-            // 当前源名字（修复轮 29 追加）：跟随资源页
-            // 设的当前源；搜索按钮保留原位（右侧不动）
+            // 当前模块名字；搜索按钮保留原位（右侧不动）
             Text(currentSourceName)
                 .font(.headline)
                 .lineLimit(1)
             Spacer()
-            if sourceKind == .station {
-                stationHeaderActions(floating: false, provider: provider)
-            }
+            stationHeaderActions(floating: false, provider: provider)
         }
     }
-
-    // MARK: - 站源模式
 
     @ViewBuilder
     private func stationContent(provider: ModuleProvider?) -> some View {
@@ -488,49 +414,6 @@ struct HomeView: View {
                     .padding(.vertical, 10)
                     .glassEffect(.regular, in: Capsule())
                 }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var fileContent: some View {
-        if fileStore.sources.isEmpty {
-            ContentUnavailableView(
-                "还没有文件源",
-                systemImage: "folder.badge.plus",
-                description: Text("去「资源」页添加 WebDAV / FTP / HTTP 直链，或天翼 / 移动云盘。")
-            )
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 24)
-        } else if let current = fileStore.currentSource {
-            // 首页跟随当前文件源（修复轮 29 追加）：只呈
-            // 这一个源；呈现方式按资源页该源下方的设置
-            // ——片库网格（刮削海报墙）或文件列表（打开
-            // 浏览）。其余源在资源页里
-            VStack(alignment: .leading, spacing: 20) {
-                if settings.fileHomeMode(current.id) == "grid" {
-                    let libShows = library.shows(forSource: current.id)
-                    if !libShows.isEmpty {
-                        LibrarySectionView(source: current, shows: libShows)
-                    } else {
-                        // 空片库引导（修复轮 32）：把刮削入
-                        // 口说到明处——点下方卡片进文件浏览，
-                        // 长按一个文件夹选「刮削片库」（或
-                        // 工具栏魔杖），刮完这里就是海报墙；
-                        // 刮过的文件夹之后每次打开自动回查
-                        Text("这个源还没有片库。点下方卡片进文件浏览，长按一个文件夹选「刮削片库」，刮完这里就是海报墙。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                NavigationLink {
-                    FileSourceOpenView(source: current)
-                } label: {
-                    FileSourceRow(source: current, isCurrent: true)
-                        .padding(14)
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16))
             }
         }
     }

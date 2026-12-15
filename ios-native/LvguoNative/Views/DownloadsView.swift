@@ -2,8 +2,7 @@ import SwiftUI
 
 /// 下载页：任务列表（进度/完成/失败/删除），下完点开本地播放。
 /// 任务重试时由 DownloadManager 的取址器重新取址（App 启动
-/// 时在 installResolvers 里注入：站源 resolveMedia、文件源
-/// 定位符取址、FTP 走 RETR 通道）。
+/// 时在 installResolvers 里注入站源 resolveMedia）。
 struct DownloadsView: View {
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var appearance: AppearanceStore
@@ -104,7 +103,7 @@ struct DownloadsView: View {
 
     private func jobRow(_ job: DownloadJob) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: job.kind == "station" ? "tv" : "doc")
+            Image(systemName: "tv")
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 3) {
                 Text(job.title)

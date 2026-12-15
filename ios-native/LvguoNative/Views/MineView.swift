@@ -6,7 +6,6 @@ import SwiftUI
 /// 外观 / 播放 / 弹幕 / 下载 / 存储 / 代理 / 诊断（摸鱼组是
 /// 桌面端专属，iOS 上原版也不显示）。底栏历史页签被外观
 /// 设置关掉时，这里补一个观看记录入口（原版语义）。
-/// 「数据」保留迁移状态行：文件源计数常显，方便截图判读迁移。
 struct MineView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var moduleStore: ModuleStore
@@ -53,7 +52,7 @@ struct MineView: View {
                     buttonEntry(
                         icon: "square.stack.3d.up.fill",
                         title: "资源",
-                        subtitle: "站源模块与文件源管理"
+                        subtitle: "站源模块管理"
                     ) {
                         showResources = true
                     }

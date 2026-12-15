@@ -1610,9 +1610,9 @@ final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
     private var totalLength: Int64 = -1
     private var status = 0
     private var finished = false
-    /// 本步已收字节到上限、主动停下载（云盘修复）：
+    /// 本步已收字节到上限、主动停下载：
     /// 服务器无视 Range 回 200 全量时，旧版要把整个
-    /// 文件收进内存才收尾——云盘大文件直接把内存
+    /// 文件收进内存才收尾——大文件直接把内存
     /// 与带宽吃爆、还和播放器抢同一条链路
     private var capReached = false
     /// 本步字节上限：盒头步进只需文件头一带（8MB
@@ -1705,7 +1705,7 @@ final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
         }
     }
 
-    /// 外部取消（云盘修复）：新一次播放开始时引擎把
+    /// 外部取消：新一次播放开始时引擎把
     /// 上一轮的审计探针全部作废——停下载、不回调
     /// 结论（结论在引擎侧本就按 generation 丢弃，
     /// 这里连网络与内存占用一并止住）
@@ -2738,7 +2738,7 @@ final class PlaybackEngine: ObservableObject {
     private var softwareProxyToken: String?
     /// 缓冲首次越过 0 已记日记（每次软件内核尝试重置）
     private var softwareBufferedLogged = false
-    /// 变体审计探针登记（云盘修复）：审计探针自持、
+    /// 变体审计探针登记：审计探针自持、
     /// 原先无人登记，新一次 load 开始时统一 cancel，
     /// 避免恢复重开一轮就多挂一轮远端下载
     private var auditProbes: [MP4StructureProbe] = []
@@ -3087,7 +3087,7 @@ final class PlaybackEngine: ObservableObject {
         shadowTakeoverPending = false
         shadowTakeoverConfirmed = false
         shadowTakeoverStartedAt = nil
-        // 上一轮的变体审计探针全部作废（云盘修复）：
+        // 上一轮的变体审计探针全部作废：
         // 它们自持且不随播放切换自动停，恢复重开一轮
         // 就多挂一轮远端下载，与播放器抢带宽
         for probe in auditProbes {
@@ -4608,7 +4608,7 @@ final class PlaybackEngine: ObservableObject {
         // readyToPlay 为首帧/上屏证据（与播放页切集
         // 卡口径一致：帧随至）
         noteFirstFrameEvidence()
-        // 恢复预算不在这里清零（云盘修复）：「打开
+        // 恢复预算不在这里清零：「打开
         // 成功」不等于「播得动」——地址能开却撑不住
         // 播放时（ready 后立刻 FailedToPlayToEnd），
         // 旧版在这里清零会让恢复阶梯每轮都从满预算
@@ -5679,7 +5679,7 @@ final class PlaybackEngine: ObservableObject {
                   softwareControl?.kernelIsPresented() ?? false else { return }
         }
         chainSuccessRecorded = true
-        // 真播出进度才清恢复预算（云盘修复）：与上面的
+        // 真播出进度才清恢复预算：与上面的
         // 成功判定同一口径（位置越过起始点 1 秒、软件
         // 内核另有首帧与上屏证据）。旧版在 item
         // readyToPlay 时无条件清零，能开不能播的地址
@@ -6181,7 +6181,7 @@ final class PlaybackEngine: ObservableObject {
     /// 换变体。开火下限 waited 满 4 秒且风暴形态持
     /// 续采样满 1.6 秒才成立（2.2.8 审查修正）：健
     /// 康慢起播在解封装探测期同样零缓冲零帧（真机
-    /// 云盘 MKV 首帧 4.9 秒、其间字节早过 1MB），
+    /// 远端 MKV 首帧 4.9 秒、其间字节早过 1MB），
     /// 下限过低会误杀健康起播、把好变体记进链内排
     /// 除；4 秒仍比原 8 秒超时快一半。与延长口径的分工：缓冲有
     /// 增长（流活着、只是慢）走延长；缓冲恒零 +
@@ -6902,8 +6902,8 @@ final class PlaybackEngine: ObservableObject {
         }
         guard recoveryAttempts < 6, onRecover != nil else {
             // 恢复预算耗尽仍没打开、软件内核还没试过：
-            // 先换软件内核同计划再试一次（云盘修复）。
-            // 云盘直链这类地址系统内核打不开时，旧版
+            // 先换软件内核同计划再试一次。
+            // 直链类地址系统内核打不开时，旧版
             // Flutter 靠 FFmpeg 系播放器打开，原生这边
             // 对应的就是软件内核；此前只有格式类失败
             // 才换内核，普通打开失败把 6 次刷新全花在

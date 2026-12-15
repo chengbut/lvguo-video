@@ -1,40 +1,19 @@
 import SwiftUI
 
-/// 历史页：站源/文件源分段切换（v2.0.0 定版的信息架构）。
-/// 站源侧照搬 Flutter history_page.dart：搜索 + 来源筛选片 +
-/// 今天/昨天/更早 分段的海报网格（封面 2:3、集数进度条、
-/// 「看到第 X 集 / 共 Y 集」文案、来源标签），点条目进详情页，
-/// 由详情页的「继续播放」按集号定位续播集——Flutter 就是这个
-/// 流程。旧版在这里拿迁移来的数组下标直接定位并直接取址播放，
-/// 集号与下标对不上时误报「这一集已经不存在了」，已废除。
-/// 修复轮 26（用户定）：站源历史按源分开显示、不再混排
-/// （无「全部来源」档，选哪个源只显示哪个源）；每个条目
-/// 封面带「继续播放」按钮，点按直接续播进播放页。
-/// 文件侧保持记录列表 + 按定位符重新取址续播。
-/// 2.2.21（用户定）：本页与收藏页签共用同一结构——
-/// 锁定模式（lockedFavoritesOnly）只显示收藏、不分
-/// 来源、没有开关；历史页签恒显示全部（修复轮 27
-/// 的「只显示收藏」开关已删，用户定「历史签页还在
-/// 全部显示」）。
+/// 历史页：当前模块的观看记录——搜索 + 今天/昨天/更早
+/// 分段的海报网格（封面 2:3、集数进度条、「看到第 X 集 /
+/// 共 Y 集」文案、来源标签），点条目进详情页，封面按钮
+/// 直接续播。锁定模式（lockedFavoritesOnly）为收藏页签，
+/// 只显示收藏；历史页签显示全部。
 struct HistoryView: View {
     @EnvironmentObject private var moduleStore: ModuleStore
-    @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var historyStore: HistoryStore
-    @EnvironmentObject private var fileStore: FileSourceStore
     @EnvironmentObject private var settings: SettingsStore
-
-    /// 跟随的源类（2.3.1）：删掉本站的分段切换，
-    /// 跟首页同款口径走资源页「设为当前」的统一当前
-    /// （最后设的那类赢）；锁定模式（收藏页）同样走它
-    private var sourceKind: SourceKind {
-        settings.homeFollowKind == "file" ? .file : .station
-    }
     @State private var notice: String?
-    @State private var resumingId: String?
     @State private var playRequest: PlaybackRequest?
     @State private var playSession: PlaybackSession?
-    /// 站源续播的延迟取址（修复轮 26）：resumeStation
-    /// 存、播放页页内执行；文件续播置空
+    /// 续播的延迟取址（修复轮 26）：resumeStation
+    /// 存、播放页页内执行
     @State private var pendingResumeResolve: (() async -> PlaybackRequest?)?
     @State private var resumingStationId: String?
     @State private var showPlayer = false
@@ -58,32 +37,23 @@ struct HistoryView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal)
                 }
-                if sourceKind == .station {
-                    stationContent
-                } else {
-                    fileList
-                }
+                stationContent
             }
             .navigationTitle(lockedFavoritesOnly ? "收藏" : "历史")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        // 清空只清当前源（2.3.1）：站源调按源
-                        // 清、文件调按源清，绝不能走全清（会
-                        // 误删其他源的历史）；锁定模式下语义
-                        // 是取消收藏、不是删记录
+                        // 清空只清当前模块（绝不能走全清，
+                        // 会误删其他源的历史）；锁定模式下
+                        // 语义是取消收藏、不是删记录
                         if lockedFavoritesOnly {
                             Button("清空当前源收藏", role: .destructive) {
                                 clearCurrentFavorites()
                             }
-                        } else if sourceKind == .station {
+                        } else {
                             Button("清空当前源历史", role: .destructive) {
                                 historyStore.clear(source: moduleStore.currentSourceId)
-                            }
-                        } else {
-                            Button("清空当前文件源记录", role: .destructive) {
-                                fileStore.clearProgress(sourceId: currentFileSourceId)
                             }
                         }
                     } label: {
@@ -101,7 +71,7 @@ struct HistoryView: View {
                         initialResolve: pendingResumeResolve
                     )
                 } else {
-                    // 兜底（修复轮 16，同云盘播放链）：
+                    // 兜底（修复轮 16）：
                     // 地址没准备好时不留空白盖
                     ContentUnavailableView {
                         Label("没能打开播放", systemImage: "play.slash")
@@ -114,8 +84,6 @@ struct HistoryView: View {
             }
         }
     }
-
-    // MARK: - 站源
 
     private enum Period: String, CaseIterable {
         case today = "今天"
@@ -156,14 +124,6 @@ struct HistoryView: View {
         moduleStore.currentModule?.name ?? "站源"
     }
 
-    /// 当前文件源 id（2.3.1）：currentSourceId 为空
-    /// 时按 currentSource 的回落口径取第一个现存源
-    private var currentFileSourceId: String {
-        fileStore.currentSourceId.isEmpty
-            ? (fileStore.currentSource?.id ?? "")
-            : fileStore.currentSourceId
-    }
-
     /// 按当前源过滤（2.3.1）：站源只显示当前模块的
     /// 条目；没有当前模块时不过滤（全部显示，点进
     /// 去按条目提示模块不在）
@@ -184,23 +144,12 @@ struct HistoryView: View {
             || sourceName(entry.source).lowercased().contains(keyword)
     }
 
-    /// 清空当前源收藏（2.3.1）：只取消收藏标记，不删
-    /// 记录——站源逐条调 setFavorite，文件逐条调
-    /// fileStore.setFavorite；绝不能走全清
+    /// 清空当前源收藏：只取消收藏标记，不删记录
     private func clearCurrentFavorites() {
-        if sourceKind == .station {
-            for entry in historyStore.entries
-            where entry.source == moduleStore.currentSourceId
-                && entry.favorite {
-                historyStore.setFavorite(dramaId: entry.dramaId, favorite: false)
-            }
-        } else {
-            guard !currentFileSourceId.isEmpty else { return }
-            for record in fileStore.records
-            where record.progress.favorite
-                && record.progress.sourceId == currentFileSourceId {
-                fileStore.setFavorite(key: record.key, favorite: false)
-            }
+        for entry in historyStore.entries
+        where entry.source == moduleStore.currentSourceId
+            && entry.favorite {
+            historyStore.setFavorite(dramaId: entry.dramaId, favorite: false)
         }
     }
 
@@ -423,208 +372,6 @@ struct HistoryView: View {
                 description: Text("「\(sourceName(entry.source))」不在了，装回来才能接着看。")
             )
             .navigationTitle(entry.title)
-        }
-    }
-
-    // MARK: - 文件
-
-    /// 当前文件源的播放记录（2.3.1）：只取当前源的，
-    /// 锁定模式再只取已收藏的
-    private var visibleFileRecords: [FileHistoryRecord] {
-        guard !currentFileSourceId.isEmpty else { return [] }
-        let keyword = query
-            .trimmingCharacters(in: .whitespaces).lowercased()
-        return fileStore.records.filter { record in
-            let progress = record.progress
-            guard progress.sourceId == currentFileSourceId,
-                  !lockedFavoritesOnly || progress.favorite
-            else { return false }
-            if keyword.isEmpty { return true }
-            return progress.title.lowercased().contains(keyword)
-                || progress.sourceName.lowercased().contains(keyword)
-        }
-    }
-
-    @ViewBuilder
-    private var fileList: some View {
-        // 文件侧补搜索（批次 B 完善）：与站源侧同一
-        // 搜索框、同一 query，记录多了也能找
-        searchField
-        if fileStore.currentSource == nil {
-            ContentUnavailableView(
-                "还没有文件源",
-                systemImage: "folder.badge.plus",
-                description: Text("去「资源」页添加文件源。")
-            )
-        } else if visibleFileRecords.isEmpty {
-            if !query.trimmingCharacters(in: .whitespaces).isEmpty {
-                ContentUnavailableView(
-                    "没有匹配的记录",
-                    systemImage: "magnifyingglass",
-                    description: Text("换个关键词试试。")
-                )
-            } else if lockedFavoritesOnly {
-                ContentUnavailableView(
-                    "这个文件源还没有收藏",
-                    systemImage: "star",
-                    description: Text("在文件浏览里长按文件收藏，或在历史里左滑收藏。")
-                )
-            } else {
-                ContentUnavailableView(
-                    "这个文件源还没有播放记录",
-                    systemImage: "clock",
-                    description: Text("播过的文件会记在这里，点开就能接着播。")
-                )
-            }
-        } else {
-            List {
-                ForEach(visibleFileRecords) { record in
-                    fileRow(record)
-                }
-            }
-            .listStyle(.plain)
-            // 切源回顶（2.3.1）：源一切换即重建列表、回到顶部
-            .id("history-file-\(fileStore.currentSourceId)")
-        }
-    }
-
-    private func fileRow(_ record: FileHistoryRecord) -> some View {
-        let progress = record.progress
-        return Button {
-            Task { await resumeFile(record) }
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "movieclapper")
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(progress.title.isEmpty ? "文件" : progress.title)
-                        .font(.body.weight(.medium))
-                        .lineLimit(1)
-                    Text([
-                        progress.sourceName,
-                        progressText(progress.position, progress.duration),
-                    ].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if progress.duration > 0 {
-                        ProgressView(value: min(1, progress.position / progress.duration))
-                            // 修复轮 27：进度条改跟随主题色
-                            .tint(appearance.themeColor.seed)
-                    }
-                }
-                Spacer()
-                if resumingId == record.key {
-                    ProgressView()
-                } else {
-                    Image(systemName: "play.circle")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .swipeActions(edge: .trailing) {
-            Button("删除", role: .destructive) {
-                fileStore.removeProgress(record.key)
-            }
-        }
-        .swipeActions(edge: .leading) {
-            // 收藏开关（2.3.1 记录级收藏）：锁定模式下
-            // 取消收藏即该行消失（过滤条件不再满足）
-            Button(record.progress.favorite ? "取消收藏" : "收藏") {
-                fileStore.setFavorite(
-                    key: record.key, favorite: !record.progress.favorite
-                )
-            }
-            .tint(appearance.themeColor.seed)
-        }
-    }
-
-    private func progressText(_ position: Double, _ duration: Double) -> String {
-        if duration > 1, position >= duration - 1 {
-            return "已看完"
-        }
-        if position > 0 {
-            return "看到 \(clockText(position))"
-        }
-        return "未开始"
-    }
-
-    private func resumeFile(_ record: FileHistoryRecord) async {
-        notice = nil
-        let progress = record.progress
-        guard let source = fileStore.sourceById(progress.sourceId) else {
-            notice = "这个文件源已被删除，无法续播"
-            return
-        }
-        resumingId = record.key
-        defer { resumingId = nil }
-        let session = PlaybackSession()
-        session.displayTitle = progress.title
-        session.onRefresh = { [source] _ in
-            // 恢复时重新取址（云盘/直链地址可能已过期）
-            if source.type == .http {
-                guard let url = URL(string: progress.url.isEmpty ? source.url : progress.url)
-                else { return nil }
-                return PlaybackRequest(url: url, title: progress.title)
-            }
-            let client = createFileSourceClient(source)
-            let entry = FileEntry(
-                name: progress.title,
-                href: progress.ref.isEmpty ? progress.url : progress.ref,
-                isDirectory: false
-            )
-            guard let target = try? await client.target(entry),
-                  let url = URL(string: target.url) else { return nil }
-            return PlaybackRequest(url: url, headers: target.headers, title: progress.title)
-        }
-        session.onProgress = { [fileStore, source] _, position, duration in
-            fileStore.saveProgress(
-                record.key,
-                position: position,
-                duration: duration,
-                title: progress.title,
-                sourceName: source.name,
-                sourceId: source.id,
-                ref: progress.ref
-            )
-        }
-        do {
-            let request: PlaybackRequest
-            if source.type == .http {
-                guard let url = URL(string: progress.url.isEmpty ? source.url : progress.url) else {
-                    notice = "地址无效"
-                    return
-                }
-                request = PlaybackRequest(
-                    url: url, title: progress.title,
-                    startPosition: progress.finished ? 0 : progress.position
-                )
-            } else {
-                let client = createFileSourceClient(source)
-                let entry = FileEntry(
-                    name: progress.title,
-                    href: progress.ref.isEmpty ? progress.url : progress.ref,
-                    isDirectory: false
-                )
-                let target = try await client.target(entry)
-                guard let url = URL(string: target.url) else {
-                    notice = "播放地址无效"
-                    return
-                }
-                request = PlaybackRequest(
-                    url: url, headers: target.headers, title: progress.title,
-                    startPosition: progress.finished ? 0 : progress.position
-                )
-            }
-            playSession = session
-            playRequest = request
-            // 文件续播地址已备好，不走延迟取址（修复轮 26）
-            pendingResumeResolve = nil
-            showPlayer = true
-        } catch {
-            notice = error.localizedDescription
         }
     }
 }

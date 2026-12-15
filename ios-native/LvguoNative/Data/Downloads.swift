@@ -3,13 +3,12 @@ import CryptoKit
 import Foundation
 import Network
 
-/// 一个下载任务：站源集数或文件源文件。落盘形状自成一份
+/// 一个下载任务：站源集数。落盘形状自成一份
 /// （downloads.json），文件放在 downloads/<id>/ 目录里。
 struct DownloadJob: Identifiable {
     var id: String
-    var kind: String = "station"       // station / file
     var title: String = ""
-    var subtitle: String = ""           // 集号文本或文件名
+    var subtitle: String = ""           // 集号文本
     var fileName: String = ""           // 完成后的本地文件名（HLS 未合并时为 playlist.m3u8，合并后为 media.mp4）
     var isHLS: Bool = false
     /// 状态集对齐 Flutter DownloadJob：queued / downloading /
@@ -30,19 +29,16 @@ struct DownloadJob: Identifiable {
     var chapterJSON: String = ""
     var episodeIndex: Int = 0
     var episodeTotal: Int = 0
-    // 文件源重取址信息
-    var fileSourceId: String = ""
-    var fileRef: String = ""
     // 已解析地址（首次入队时解析，作兜底）
     var resolvedURL: String = ""
     var resolvedHeadersJSON: String = ""
-    /// 按站源分类保存时的子目录名（站源 = 模块 id，文件源 = 源 id）；
+    /// 按站源分类保存时的子目录名（模块 id）；
     /// 空 = 直接放在 downloads 根下（旧任务与未开启分类时）
     var sourceGroup: String = ""
     /// 规则命名算出的保存名（不含扩展名，修复轮 11 第 10 项）：
     /// 站源集数为「剧名-第X季-第X集」/「剧名-第X集」；
-    /// 空 = 按旧规则（直链尾名 / HLS 的 media.mp4 / 文件源
-    /// 的原文件名）。最终文件名 = saveBase + 实际扩展名，
+    /// 空 = 按旧规则（直链尾名 / HLS 的 media.mp4）。
+    /// 最终文件名 = saveBase + 实际扩展名，
     /// 在 applyResolved / convertHLS 落定时拼
     var saveBase: String = ""
 
@@ -68,7 +64,7 @@ struct DownloadJob: Identifiable {
 
     func toJSON() -> [String: Any] {
         [
-            "id": id, "kind": kind, "title": title, "subtitle": subtitle,
+            "id": id, "title": title, "subtitle": subtitle,
             "fileName": fileName, "isHLS": isHLS, "state": state,
             "note": note,
             "bytes": bytes, "total": total,
@@ -77,7 +73,6 @@ struct DownloadJob: Identifiable {
             "moduleId": moduleId, "dramaJSON": dramaJSON,
             "chapterJSON": chapterJSON, "episodeIndex": episodeIndex,
             "episodeTotal": episodeTotal,
-            "fileSourceId": fileSourceId, "fileRef": fileRef,
             "resolvedURL": resolvedURL, "resolvedHeadersJSON": resolvedHeadersJSON,
             "sourceGroup": sourceGroup, "saveBase": saveBase,
         ]
@@ -86,8 +81,6 @@ struct DownloadJob: Identifiable {
     static func fromJSON(_ dict: [String: Any]) -> DownloadJob? {
         var job = DownloadJob(id: JSON.dictString(dict["id"]))
         guard !job.id.isEmpty else { return nil }
-        let kind = JSON.dictString(dict["kind"])
-        job.kind = kind.isEmpty ? "station" : kind
         job.title = JSON.dictString(dict["title"])
         job.subtitle = JSON.dictString(dict["subtitle"])
         job.fileName = JSON.dictString(dict["fileName"])
@@ -108,8 +101,6 @@ struct DownloadJob: Identifiable {
         job.chapterJSON = JSON.dictString(dict["chapterJSON"])
         job.episodeIndex = JSON.dictInt(dict["episodeIndex"])
         job.episodeTotal = JSON.dictInt(dict["episodeTotal"])
-        job.fileSourceId = JSON.dictString(dict["fileSourceId"])
-        job.fileRef = JSON.dictString(dict["fileRef"])
         job.resolvedURL = JSON.dictString(dict["resolvedURL"])
         job.resolvedHeadersJSON = JSON.dictString(dict["resolvedHeadersJSON"])
         job.sourceGroup = JSON.dictString(dict["sourceGroup"])
@@ -120,6 +111,13 @@ struct DownloadJob: Identifiable {
 
 /// 用户暂停信号：run 收尾时据此把任务转 paused 而不是 failed
 struct DownloadPausedError: Error {}
+
+/// 下载错误：文案直接展示给用户。
+struct DownloadFailure: Error, LocalizedError {
+    var message: String
+    var errorDescription: String? { message }
+    init(_ message: String) { self.message = message }
+}
 
 /// 下载管理：按资源设置的并发数执行（默认 2），进度落盘，
 /// 失败可重试（站源重试会重新走 resolveMedia 取址，凭据
@@ -168,8 +166,6 @@ final class DownloadManager: ObservableObject {
 
     /// 站源重新取址（App 启动时 installResolvers 注入）
     var stationResolver: ((DownloadJob) async -> (url: String, headers: [String: String])?)?
-    /// 文件源重新取址（App 启动时 installResolvers 注入）
-    var fileResolver: ((DownloadJob) async -> (url: String, headers: [String: String])?)?
 
     init(dataDirectory: URL) {
         // 下载位置（存储页可改）：support 应用内部 / documents
@@ -238,9 +234,8 @@ final class DownloadManager: ObservableObject {
         }
     }
 
-    /// App 启动时注入取址器并启动泵：站源走模块 resolveMedia，
-    /// 文件源按定位符重新取址，FTP 文件走 RETR 流式通道。
-    func installResolvers(moduleStore: ModuleStore, fileStore: FileSourceStore) {
+    /// App 启动时注入取址器并启动泵：站源走模块 resolveMedia。
+    func installResolvers(moduleStore: ModuleStore) {
         stationResolver = { job in
             guard let provider = moduleStore.provider(for: job.moduleId),
                   let dramaData = job.dramaJSON.data(using: .utf8),
@@ -260,27 +255,6 @@ final class DownloadManager: ObservableObject {
             } catch {
                 return nil
             }
-        }
-        fileResolver = { job in
-            guard let source = fileStore.sourceById(job.fileSourceId),
-                  !(source.type == .ftp && !source.nativeMode) else { return nil }
-            let entry = FileEntry(name: job.title, href: job.fileRef, isDirectory: false)
-            do {
-                let target = try await createFileSourceClient(source).target(entry)
-                return (target.url, target.headers)
-            } catch {
-                return nil
-            }
-        }
-        ftpDownloader = { job, destination, progress in
-            guard let source = fileStore.sourceById(job.fileSourceId),
-                  source.type == .ftp, !source.nativeMode else {
-                throw FileSourceFailure("文件源不存在或不是 FTP")
-            }
-            let entry = FileEntry(name: job.title, href: job.fileRef, isDirectory: false)
-            try await FtpSourceClient(source: source).download(
-                entry, to: destination, progress: progress
-            )
         }
         pump()
     }
@@ -339,7 +313,7 @@ final class DownloadManager: ObservableObject {
             return
         }
         guard runningIds.isEmpty else {
-            throw FileSourceFailure("有正在下载的任务，请先暂停全部下载再迁移")
+            throw DownloadFailure("有正在下载的任务，请先暂停全部下载再迁移")
         }
         let fileManager = FileManager.default
         try fileManager.createDirectory(
@@ -400,7 +374,7 @@ final class DownloadManager: ObservableObject {
             }
         }
         guard !chosenURL.isEmpty, URL(string: chosenURL) != nil else {
-            throw FileSourceFailure(
+            throw DownloadFailure(
                 plan.playlistText.isEmpty
                     ? "模块没有返回可下载地址"
                     : "模块只返回了播放列表文本，暂不支持下载"
@@ -411,10 +385,9 @@ final class DownloadManager: ObservableObject {
         // 的加密文件——入队时直接拒绝并提示，不再静默
         // 产出坏文件。不带密钥的变体照常入队
         guard chosenKeyHex.isEmpty else {
-            throw FileSourceFailure("加密内容暂不支持下载")
+            throw DownloadFailure("加密内容暂不支持下载")
         }
         var job = DownloadJob(id: Self.newId())
-        job.kind = "station"
         job.title = drama.title
         job.subtitle = chapter.episodeLabel.isEmpty
             ? "第 \(index + 1) 集" : "第 \(chapter.episodeLabel) 集"
@@ -438,30 +411,7 @@ final class DownloadManager: ObservableObject {
         return job
     }
 
-    @discardableResult
-    func enqueueFile(source: FileSource, entry: FileEntry) async throws -> DownloadJob {
-        var job = DownloadJob(id: Self.newId())
-        job.kind = "file"
-        job.title = entry.name
-        job.subtitle = source.name
-        job.fileName = entry.name
-        job.fileSourceId = source.id
-        job.fileRef = entry.href
-        job.total = entry.size
-        if resourceSettings?.downloadBySource == true {
-            job.sourceGroup = Self.sanitizedGroup(source.id)
-        }
-        if source.type != .ftp || source.nativeMode {
-            let target = try await createFileSourceClient(source).target(entry)
-            applyResolved(&job, url: target.url, headers: target.headers)
-        }
-        jobs.insert(job, at: 0)
-        save()
-        pump()
-        return job
-    }
-
-    /// 分类子目录名清洗（模块/源 id 一般已安全，兜底处理）
+    /// 分类子目录名清洗（模块 id 一般已安全，兜底处理）
     static func sanitizedGroup(_ raw: String) -> String {
         let cleaned = raw
             .replacingOccurrences(of: "/", with: "_")
@@ -566,9 +516,7 @@ final class DownloadManager: ObservableObject {
 
     /// 暂停（对齐 Flutter 的 pause）：排队中的直接转 paused；
     /// 正在下的取消当前传输、转 paused（HLS 已落盘分片保留，
-    /// 继续时跳过；普通文件重新下）。例外：FTP 下载走自实现
-    /// 通道、无法中途取消，暂停对它在传完当前文件后以
-    /// 「已完成」落地（不会误标 paused）。
+    /// 继续时跳过；普通文件重新下）。
     func pause(_ job: DownloadJob) {
         guard job.state == "queued" || job.state == "downloading" else { return }
         if job.state == "queued" {
@@ -622,22 +570,15 @@ final class DownloadManager: ObservableObject {
         }
     }
 
-    /// 本地播放失败时的在线回退请求（站源重新取址 / 文件源
-    /// 重新 target），供播放页的「改为在线播放」与恢复取址用
+    /// 本地播放失败时的在线回退请求（站源重新取址），
+    /// 供播放页的「改为在线播放」与恢复取址用
     func fallbackRequest(for job: DownloadJob) async -> PlaybackRequest? {
-        if job.kind == "station", let stationResolver,
+        if let stationResolver,
            let resolved = await stationResolver(job),
            let url = URL(string: resolved.url) {
             return PlaybackRequest(
                 url: url, headers: resolved.headers,
                 title: "\(job.title) \(job.subtitle)"
-            )
-        }
-        if job.kind == "file", let fileResolver,
-           let resolved = await fileResolver(job),
-           let url = URL(string: resolved.url) {
-            return PlaybackRequest(
-                url: url, headers: resolved.headers, title: job.title
             )
         }
         return nil
@@ -692,9 +633,7 @@ final class DownloadManager: ObservableObject {
             return
         }
         do {
-            if job.kind == "file", await isFtpJob(job) {
-                try await runFtp(job)
-            } else if job.isHLS {
+            if job.isHLS {
                 try await runHLS(job)
             } else {
                 try await runDirect(job)
@@ -787,38 +726,13 @@ final class DownloadManager: ObservableObject {
         }
     }
 
-    private func isFtpJob(_ job: DownloadJob) async -> Bool {
-        // FTP 的 RETR 下载不能走 HTTP：由 fileResolver 所在页面判定
-        // 不便，这里按解析地址为空且 kind=file 粗判，再由 runFtp
-        // 内部用 fileFtpDownloader 注入完成（见下）。
-        job.kind == "file" && ftpDownloader != nil && job.resolvedURL.isEmpty
-    }
-
-    /// FTP 下载执行体（由持有 FileSourceStore 的页面注入，
-    /// 避免 DownloadManager 反向依赖文件源存储）
-    var ftpDownloader: ((DownloadJob, URL, @escaping (Int64) -> Void) async throws -> Void)?
-
-    private func runFtp(_ job: DownloadJob) async throws {
-        guard let ftpDownloader else {
-            throw FileSourceFailure("FTP 下载通道未就绪")
-        }
-        let directory = jobDirectory(job.id)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let destination = directory.appendingPathComponent(job.fileName)
-        try await ftpDownloader(job, destination) { [weak self] written in
-            Task { @MainActor [weak self] in
-                self?.update(job.id, persist: false) { $0.bytes = written }
-            }
-        }
-    }
-
     /// 普通文件：URLSession 下载（带进度、带请求头）
     private func runDirect(_ job: DownloadJob) async throws {
         var current = job
         if current.resolvedURL.isEmpty {
-            guard let resolver = fileResolver,
+            guard let resolver = stationResolver,
                   let resolved = await resolver(current) else {
-                throw FileSourceFailure("无法取得下载地址")
+                throw DownloadFailure("无法取得下载地址")
             }
             applyResolved(&current, url: resolved.url, headers: resolved.headers)
             update(current.id) { target in
@@ -829,7 +743,7 @@ final class DownloadManager: ObservableObject {
             }
         }
         guard let url = URL(string: current.resolvedURL) else {
-            throw FileSourceFailure("下载地址无效")
+            throw DownloadFailure("下载地址无效")
         }
         var request = URLRequest(url: url)
         request.allowsCellularAccess = !DownloadPolicy.wifiOnlyDownloads
@@ -870,8 +784,7 @@ final class DownloadManager: ObservableObject {
     private func runHLS(_ job: DownloadJob) async throws {
         var current = job
         // 站源重试时优先重新取址（凭据可能已过期）
-        if current.kind == "station",
-           let resolver = stationResolver,
+        if let resolver = stationResolver,
            let resolved = await resolver(current) {
             applyResolved(&current, url: resolved.url, headers: resolved.headers)
             update(current.id) { target in
@@ -880,7 +793,7 @@ final class DownloadManager: ObservableObject {
             }
         }
         guard let playlistURL = URL(string: current.resolvedURL) else {
-            throw FileSourceFailure("播放列表地址无效")
+            throw DownloadFailure("播放列表地址无效")
         }
         let headers = current.resolvedHeaders
         var playlist = try await fetchText(
@@ -889,7 +802,7 @@ final class DownloadManager: ObservableObject {
         var mediaURL = playlistURL
         if playlist.contains("#EXT-X-STREAM-INF") {
             guard let variant = Self.pickVariant(playlist, base: playlistURL) else {
-                throw FileSourceFailure("播放列表里没有可用的清晰度")
+                throw DownloadFailure("播放列表里没有可用的清晰度")
             }
             mediaURL = variant
             playlist = try await fetchText(
@@ -897,7 +810,7 @@ final class DownloadManager: ObservableObject {
             )
         }
         if playlist.contains("METHOD="), !playlist.contains("METHOD=NONE") {
-            throw FileSourceFailure("加密的播放列表暂不支持下载")
+            throw DownloadFailure("加密的播放列表暂不支持下载")
         }
         let directory = jobDirectory(job.id)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -931,12 +844,12 @@ final class DownloadManager: ObservableObject {
             rewrittenLines.append(fileName)
         }
         guard segmentIndex > 0 else {
-            throw FileSourceFailure("播放列表里没有分片")
+            throw DownloadFailure("播放列表里没有分片")
         }
         // 分片数上限（批次 D）：正常整集远不及此，
         // 防畸形播放列表让下载无限跑下去
         guard segmentIndex <= 20000 else {
-            throw FileSourceFailure("播放列表分片过多")
+            throw DownloadFailure("播放列表分片过多")
         }
         // 断点续传：已完整落盘的分片先计数（分片都是原子写，
         // 存在且非空即完整），循环里直接跳过
@@ -1006,7 +919,7 @@ final class DownloadManager: ObservableObject {
     }
 
     /// HLS 拉取用的会话：按（代理 generation + 模块）缓存，
-    /// 代理改动自动换新会话；全局代理对文件源任务同样生效。
+    /// 代理改动自动换新会话。
     private var dataSessions: [String: URLSession] = [:]
 
     private func dataSession(moduleId: String) -> URLSession {
@@ -1047,11 +960,11 @@ final class DownloadManager: ObservableObject {
         ).download(for: request)
         guard let http = response as? HTTPURLResponse else {
             try? FileManager.default.removeItem(at: location)
-            throw FileSourceFailure("服务器响应异常")
+            throw DownloadFailure("服务器响应异常")
         }
         guard (200...299).contains(http.statusCode) else {
             try? FileManager.default.removeItem(at: location)
-            throw FileSourceFailure(
+            throw DownloadFailure(
                 "分片下载失败（HTTP \(http.statusCode)）"
             )
         }
@@ -1076,22 +989,22 @@ final class DownloadManager: ObservableObject {
         ).download(for: request)
         defer { try? FileManager.default.removeItem(at: location) }
         guard let http = response as? HTTPURLResponse else {
-            throw FileSourceFailure("服务器响应异常")
+            throw DownloadFailure("服务器响应异常")
         }
         guard (200...299).contains(http.statusCode) else {
-            throw FileSourceFailure("播放列表拉取失败（HTTP \(http.statusCode)）")
+            throw DownloadFailure("播放列表拉取失败（HTTP \(http.statusCode)）")
         }
         let size = (try? FileManager.default.attributesOfItem(
             atPath: location.path
         ))?[.size] as? Int ?? 0
         guard size <= 4 << 20 else {
-            throw FileSourceFailure("播放列表过大")
+            throw DownloadFailure("播放列表过大")
         }
         let data = try await Task.detached(priority: .userInitiated) {
             try Data(contentsOf: location)
         }.value
         guard let text = String(data: data, encoding: .utf8) else {
-            throw FileSourceFailure("播放列表不是文本")
+            throw DownloadFailure("播放列表不是文本")
         }
         return text
     }
@@ -1237,7 +1150,7 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
         if identifier == nil {
             lock.lock()
             if let entry = pendingByJob.removeValue(forKey: jobId) {
-                entry.continuation.resume(throwing: FileSourceFailure("下载已取消"))
+                entry.continuation.resume(throwing: DownloadFailure("下载已取消"))
             }
             lock.unlock()
         }
@@ -1261,7 +1174,7 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
         if let http = downloadTask.response as? HTTPURLResponse,
            !(200...299).contains(http.statusCode) {
             entry.continuation.resume(
-                throwing: FileSourceFailure("服务器返回 \(http.statusCode)")
+                throwing: DownloadFailure("服务器返回 \(http.statusCode)")
             )
             return
         }

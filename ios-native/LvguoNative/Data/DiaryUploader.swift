@@ -3,8 +3,7 @@ import Security
 import UIKit
 
 /// 日记上报令牌的 Keychain 存取（2.2.6 线 3）：App 内此前
-/// 没有 Keychain 存取层（云盘凭据走 FileSources 的 JSON
-/// 落盘，不是同一套），故在此新建最小实现专供上报令牌。
+/// 没有 Keychain 存取层，故在此新建最小实现专供上报令牌。
 /// 令牌只进 Keychain，绝不进 UserDefaults / 设置 JSON 明文
 enum DiaryUploadKeychain {
     private static let service = "com.lvguo.video.diary-upload"

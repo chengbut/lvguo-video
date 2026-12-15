@@ -42,7 +42,7 @@ enum AppData {
 
     // 后台合并落盘（批次 C）：原先每次 save 都在调用方
     // 线程（多为 @MainActor 的 Store）同步做 JSON 序列化
-    // + .bak 拷贝 + 原子写，播放进度/历史/刮削逐部入库
+    // + .bak 拷贝 + 原子写，播放进度/历史逐部入库
     // 时反复卡主线程。现改为串行后台队列执行，同一文件
     // 在写期间的新请求只保留最新一份（合并），顺序与
     // 最终内容与同步版一致；readJSON / 备份导出恢复前
@@ -160,7 +160,7 @@ enum AppData {
         if let date = isoFormatter.date(from: text) { return date }
         if let date = plainISOFormatter.date(from: text) { return date }
         // Dart 常见形态：2026-11-27T08:00:00.000（无时区，按本地时间理解）
-        // 格式化器缓存复用（批次 C）：历史/片库整表解析时
+        // 格式化器缓存复用（批次 C）：历史整表解析时
         // 原先每条新建两个格式化器；DateFormatter 非线程
         // 安全，缓存实例的读用锁串行
         localFormatterLock.lock()
@@ -236,46 +236,16 @@ final class SettingsStore: ObservableObject {
             }
         }
     }
-    /// TMDB API Key 列表（2.3.2 多 Key 槽，刮削片库用）：
-    /// 用户在「片库设置」里自填多个（themoviedb.org 免费
-    /// 申请的 v3 Key），按顺序尝试；空 = 刮削只走
-    /// Bangumi。只存本机设置文件，不外传
-    @Published var tmdbApiKeys: [String] { didSet { save() } }
-
-    /// 刮削用的 Key 列表（2.3.2）：仅用户自加的 Key，
-    /// 按添加顺序、去重去空；无内置兜底
-    var effectiveTmdbKeys: [String] {
-        var seen: Set<String> = []
-        var result: [String] = []
-        for key in tmdbApiKeys {
-            let trimmed = key.trimmingCharacters(in: .whitespaces)
-            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
-                result.append(trimmed)
-            }
-        }
-        return result
-    }
-    /// 首页跟随的源类（修复轮 29 追加，用户定）：资源页
-    /// 里不管文件源还是模块源点「设为当前」，最后设的
-    /// 那类赢——首页跟随它呈现。"module" / "file"
-    @Published var homeFollowKind: String { didSet { save() } }
     /// 每个模块在首页的展示方式（修复轮 29 追加）：
     /// moduleId → "feed"（推荐流，默认）/ "grid"（网格）；
     /// 在资源页该源下方的设置里改
     @Published var moduleHomeModes: [String: String] { didSet { save() } }
-    /// 每个文件源在首页的展示方式（修复轮 29 追加）：
-    /// sourceId → "grid"（片库网格，默认）/ "list"（文件列表）
-    @Published var fileHomeModes: [String: String] { didSet { save() } }
 
     /// 模块首页展示方式读取（缺省推荐流）
     func moduleHomeMode(_ id: String) -> String {
         moduleHomeModes[id] == "grid" ? "grid" : "feed"
     }
 
-    /// 文件源首页展示方式读取（缺省片库网格）
-    func fileHomeMode(_ id: String) -> String {
-        fileHomeModes[id] == "list" ? "list" : "grid"
-    }
     private let file: URL
     private var loading = true
 
@@ -321,23 +291,7 @@ final class SettingsStore: ObservableObject {
         let storedKernel = JSON.dictString(dict["kernelPreference"])
         kernelPreference = KernelPreference(rawValue: storedKernel) != nil
             ? storedKernel : KernelPreference.auto.rawValue
-        // 多 Key 槽（2.3.2）：读用户 Key 列表；旧单 Key
-        // 非空则作为第一个并入、然后丢弃旧字段（下次
-        // save() 起旧键不再落盘）
-        var storedKeys = (dict["tmdbApiKeys"] as? [Any] ?? [])
-            .compactMap { $0 as? String }
-        let legacyKey = JSON.dictString(dict["tmdbApiKey"])
-            .trimmingCharacters(in: .whitespaces)
-        if !legacyKey.isEmpty, !storedKeys.contains(legacyKey) {
-            storedKeys.insert(legacyKey, at: 0)
-        }
-        tmdbApiKeys = storedKeys
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        homeFollowKind = JSON.dictString(dict["homeFollowKind"]) == "file"
-            ? "file" : "module"
         moduleHomeModes = dict["moduleHomeModes"] as? [String: String] ?? [:]
-        fileHomeModes = dict["fileHomeModes"] as? [String: String] ?? [:]
         // 引擎侧镜像在 init 同步一次（didSet 在 init 里
         // 不触发）：引擎读到的偏好与设置页始终一致
         KernelPreferenceStore.sync(
@@ -371,10 +325,7 @@ final class SettingsStore: ObservableObject {
             "boostZoneWidth": boostZoneWidth,
             "videoFit": videoFit,
             "kernelPreference": kernelPreference,
-            "tmdbApiKeys": tmdbApiKeys,
-            "homeFollowKind": homeFollowKind,
             "moduleHomeModes": moduleHomeModes,
-            "fileHomeModes": fileHomeModes,
         ], to: file)
     }
 }

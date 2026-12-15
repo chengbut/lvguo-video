@@ -31,8 +31,7 @@ extension View {
     }
 }
 
-/// 封面框内层（CoverFrame / VariableCoverFrame 共用，
-/// 原两处逐字重复）：底色 + 占位图标 / 封面图定界裁切
+/// 封面框内层：底色 + 占位图标 / 封面图定界裁切
 private struct CoverFrameContent: View {
     let coverURL: String
     let cornerRadius: CGFloat
@@ -76,61 +75,5 @@ struct CoverFrame: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
-    }
-}
-
-/// 可变宽高比封面框（2.3.1 瀑布流）：封面按真实比例
-/// 撑高，不定死 2:3；宽高比从缓存图量得（image.size），
-/// 未载入前按 2:3 占位，钳制在 2:3～16:9 之间，无封面
-/// 固定 2:3。只供片库瀑布流用；CoverFrame 不动（站源、
-/// 历史、搜索三处共用，仍要 2:3 定死防串格）。
-/// 量比与 CoverImageView 共用同一份缓存图（在途请求
-/// 合并，不会重复下载）；量到比之前先复位 2:3，格子
-/// 复用时不留旧图的比例。
-struct VariableCoverFrame: View {
-    let coverURL: String
-    var cornerRadius: CGFloat = 10
-
-    @State private var aspectRatio: CGFloat = 2.0 / 3.0
-
-    var body: some View {
-        Color.clear
-            .aspectRatio(aspectRatio, contentMode: .fit)
-            .overlay {
-                CoverFrameContent(
-                    coverURL: coverURL, cornerRadius: cornerRadius
-                )
-            }
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-            .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
-            .task(id: coverURL) { await measure() }
-    }
-
-    @MainActor
-    private func measure() async {
-        guard let url = URL(string: coverURL), !coverURL.isEmpty else {
-            aspectRatio = 2.0 / 3.0
-            return
-        }
-        // 缓存命中直接量比、不先复位 2:3：旧版无条件
-        // 复位再恢复，瀑布流格子每次重现都先塌回 2:3
-        // 再撑开，整列跟着跳；未命中才复位占位（防
-        // 复用时留旧图比例）
-        if let cached = CoverImageCache.shared.image(for: url) {
-            apply(cached)
-            return
-        }
-        aspectRatio = 2.0 / 3.0
-        if let loaded = await CoverImageCache.shared.load(
-            url: url, maxPixelSize: 384
-        ), !Task.isCancelled {
-            apply(loaded)
-        }
-    }
-
-    private func apply(_ image: UIImage) {
-        guard image.size.height > 0 else { return }
-        let ratio = image.size.width / image.size.height
-        aspectRatio = min(max(ratio, 2.0 / 3.0), 16.0 / 9.0)
     }
 }
