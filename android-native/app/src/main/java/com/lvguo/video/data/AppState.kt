@@ -357,6 +357,8 @@ class AppState(context: Context) {
     // 死循环，统一换 ConcurrentHashMap（in-flight 表同理）
     private val dramaRaw = ConcurrentHashMap<String, DramaItem>()
     private val chaptersRaw = ConcurrentHashMap<String, List<ChapterItem>>()
+    // 333 详情新鲜度：5 分钟内进详情免重拉（模块侧同口径缓存）
+    private val detailFetchedAt = ConcurrentHashMap<String, Long>()
     // 279 落盘第1集种子（跳过detail）
     private val feedSeeds = ConcurrentHashMap<String, ChapterItem>()
     // "dramaId#chapter" -> (变体, 取址时刻)；新鲜度 300 秒（对齐 iOS episodeCache）
@@ -1054,6 +1056,7 @@ class AppState(context: Context) {
         coldHeadId = homeItems.firstOrNull()?.id ?: ""
         coldHeadHasStream = false
         prefetchHomeCovers()
+        prefetchGridDetails(homeItems)
         // 285 目录缓存无流：上屏瞬间起竞速，不等 pager
         // 组合后 onFeedPageChanged 才取流（打开就播）
         startColdRaceIfNeeded()
@@ -1337,6 +1340,7 @@ class AppState(context: Context) {
             homeHasMore = hasMore
             homeWarning = warning
             prefetchHomeCovers()
+            prefetchGridDetails(homeItems)
             scheduleFeedPoolSave()
             // 285 无缓存首开：目录现拉回来瞬间起竞速（冷
             // 分段未记完才算首开，手动刷新/切分类不暴增）
@@ -1416,6 +1420,9 @@ class AppState(context: Context) {
                     homeWarning = page.warning
                 }
                 prefetchHomeCovers()
+                prefetchGridDetails(
+                    page.items.map { cacheAndMap(it) },
+                )
                 scheduleFeedPoolSave()
             } catch (e: CancellationException) {
                 throw e
@@ -1827,9 +1834,26 @@ class AppState(context: Context) {
      *  同剧只打一次，不再重复抢实例池。 */
     fun prefetchDetail(drama: UiDrama) {
         if (chaptersRaw[drama.id]?.isNotEmpty() == true) return
+        if (detailInFlight.size >= 3) return
         scope.launch {
             runCatching { fetchDetailShared(drama) }
             // 预取失败静默，进详情时正常加载
+        }
+    }
+
+    /** 333 网格首屏详情预取：前 9 条错峰预拉选集，
+     *  点进详情直接展示不等网络。只网格模式，feed
+     *  模式带宽留给首帧；in-flight 合并防重复打。 */
+    private fun prefetchGridDetails(items: List<UiDrama>) {
+        if (homeMode != HomeMode.GRID) return
+        items.take(9).forEachIndexed { index, drama ->
+            if (chaptersRaw[drama.id]?.isNotEmpty() == true) {
+                return@forEachIndexed
+            }
+            scope.launch {
+                delay(index * 120L)
+                prefetchDetail(drama)
+            }
         }
     }
 
@@ -1859,9 +1883,23 @@ class AppState(context: Context) {
         detailChapters = chaptersRaw[drama.id]?.map { it.toUi() } ?: emptyList()
         // 已预取到选集：立即展示，后台静默刷新，不转圈
         detailLoading = detailChapters.isEmpty()
+        // 333 选集 5 分钟内新鲜：免重拉，详情秒开且
+        // 不与续播预热抢实例池
+        val fetchedAt = detailFetchedAt[drama.id] ?: 0L
+        if (detailChapters.isNotEmpty() &&
+            System.currentTimeMillis() - fetchedAt < 300_000L
+        ) {
+            detailLoading = false
+            return
+        }
+        val startedAt = System.currentTimeMillis()
         scope.launch {
             try {
                 val detail = fetchDetailShared(drama)
+                DiaryStore.add(
+                    "详情加载：${System.currentTimeMillis() - startedAt}ms" +
+                        " 集数=${detail.second.size}",
+                )
                 if (detailRequestId != drama.id) return@launch
                 detailDrama = cacheAndMap(detail.first)
                 detailChapters = detail.second.map { it.toUi() }
@@ -1912,6 +1950,7 @@ class AppState(context: Context) {
         dramaRaw[drama.id] = merged
         if (merged.id != drama.id) dramaRaw[merged.id] = merged
         chaptersRaw[drama.id] = detail.chapters
+        detailFetchedAt[drama.id] = System.currentTimeMillis()
         // 311 抖音剧详情一到就后台预找免费同剧映射：
         // 有锁集才找，找好缓存，滑/切到锁集零等待顶播
         if (isDouyinDrama(drama) &&
