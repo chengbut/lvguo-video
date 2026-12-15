@@ -123,6 +123,7 @@ struct HomeView: View {
                             initialPage: page,
                             initialHasMore: hasMore,
                             navSuspended: navSuspended,
+                            shortVideoMode: shortVideoOn,
                             onFirstFrameLifted: {
                                 feedFirstFrameLifted = true
                                 // 闸放行后补全量封面预取
@@ -184,6 +185,12 @@ struct HomeView: View {
             .onChange(of: settings.moduleHomeModes) { _, _ in
                 applyStationMode()
             }
+            // 源设置开关（短视频模式）变更：首页立即
+            // 跟随——开则固定推荐流分类，关回原展示
+            .onChange(of: settings.moduleSwitchSettings) { _, _ in
+                applyStationMode()
+                enforceShortVideoCategory()
+            }
             // 切源即时收口（修复轮 31）：当前模块一变，
             // 不等 .task 重载，先按新源设置落模式并清掉
             // 旧源条目——旧版只靠 .task(id:) 重跑，从资
@@ -223,8 +230,42 @@ struct HomeView: View {
     /// 格只由资源页该源下方的设置决定，页头切换钮已
     /// 撤；切模块时与设置变更时都经这里重应用
     private func applyStationMode() {
+        // 短视频模式开：首页固定推荐流，盖过网格设置
+        if shortVideoOn {
+            stationMode = .feed
+            return
+        }
         stationMode = settings.moduleHomeMode(store.currentSourceId)
             == "grid" ? .grid : .feed
+    }
+
+    /// 当前源短视频模式是否开（抖音 1.0.13：清单
+    /// 声明 + 源设置开关，宿主只呈现）
+    private var shortVideoOn: Bool {
+        guard let manifest = store.currentModule?.manifest,
+              manifest.hasShortVideoMode else { return false }
+        return settings.moduleSwitch(
+            manifest.id, key: manifest.shortVideoSettingKey,
+            default: manifest.shortVideoDefault)
+    }
+
+    /// 短视频模式固定分类（manifest homeFeed，如
+    /// recommend）；分类表未到/无此分类回空
+    private var shortVideoCategoryId: String {
+        guard shortVideoOn,
+              let manifest = store.currentModule?.manifest,
+              categories.contains(
+                where: { $0.id == manifest.shortVideoHomeFeed }
+              ) else { return "" }
+        return manifest.shortVideoHomeFeed
+    }
+
+    /// 开短视频模式后把选中分类钉到固定推荐流
+    private func enforceShortVideoCategory() {
+        let fixed = shortVideoCategoryId
+        guard !fixed.isEmpty, selectedCategory != fixed
+        else { return }
+        selectCategory(fixed)
     }
 
     /// 悬浮页头：当前模块名胶囊 + 站源侧按钮（眼睛 /
@@ -516,6 +557,18 @@ struct HomeView: View {
                 : (categories.first?.id ?? "")
             items = Self.deduped(cached.items)
             itemsModuleId = provider.manifest.id
+            // 短视频模式固定推荐流：缓存选中不是固定
+            // 分类时缓存条目不顶上，改走分类拉取落固定类
+            if shortVideoOn,
+               categories.contains(where: {
+                   $0.id == provider.manifest.shortVideoHomeFeed
+               }),
+               selectedCategory
+                   != provider.manifest.shortVideoHomeFeed {
+                selectedCategory =
+                    provider.manifest.shortVideoHomeFeed
+                items = []
+            }
             page = 1
             hasMore = cached.hasMore
             restoredFromCache = true
@@ -582,7 +635,9 @@ struct HomeView: View {
             categories = try await provider.categories(
                 timeout: Self.homeCallTimeout
             )
-            selectedCategory = categories.first?.id ?? ""
+            selectedCategory = shortVideoCategoryId.isEmpty
+                ? (categories.first?.id ?? "")
+                : shortVideoCategoryId
             if !selectedCategory.isEmpty {
                 // loadFirstPage 自己管理 loading，这里先放下外层标记避免叠加
                 loading = false
@@ -617,6 +672,8 @@ struct HomeView: View {
             )
             if !fresh.isEmpty {
                 categories = fresh
+                // 分类表晚到：短视频固定推荐流补钉
+                enforceShortVideoCategory()
             }
         } catch {
             if Self.isCancellation(error) {

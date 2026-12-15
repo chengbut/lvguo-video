@@ -58,6 +58,30 @@ enum HomeCatalogCache {
                 coverURL: JSON.dictString(item["coverURL"]),
                 totalEpisodes: JSON.dictInt(item["totalEpisodes"])
             )
+            // 短视频字段随缓存恢复：冷启动秒显右侧栏
+            // 不空作者/计数，刷新到货再校准
+            drama.author = JSON.dictString(item["author"])
+            drama.authorAvatar =
+                JSON.dictString(item["authorAvatar"])
+            drama.authorSecUid =
+                JSON.dictString(item["authorSecUid"])
+            drama.authorUid = JSON.dictString(item["authorUid"])
+            drama.caption = JSON.dictString(item["caption"])
+            drama.awemeId = JSON.dictString(item["awemeId"])
+            drama.likeCount = JSON.dictInt(item["likeCount"])
+            drama.commentCount =
+                JSON.dictInt(item["commentCount"])
+            drama.collectCount =
+                JSON.dictInt(item["collectCount"])
+            drama.shareCount = JSON.dictInt(item["shareCount"])
+            drama.liked = JSON.dictBool(item["liked"])
+            drama.collected = JSON.dictBool(item["collected"])
+            drama.followingAuthor =
+                JSON.dictBool(item["followingAuthor"])
+            drama.musicTitle = JSON.dictString(item["musicTitle"])
+            drama.musicAuthor =
+                JSON.dictString(item["musicAuthor"])
+            drama.shareURL = JSON.dictString(item["shareURL"])
             // 内嵌梯子随缓存恢复（新鲜门在首播判定
             // 处把关，过期自动回落详情）
             if let chapter = item["previewChapter"]
@@ -117,6 +141,22 @@ enum HomeCatalogCache {
                     "desc": item.desc,
                     "coverURL": item.coverURL,
                     "totalEpisodes": item.totalEpisodes,
+                    "author": item.author,
+                    "authorAvatar": item.authorAvatar,
+                    "authorSecUid": item.authorSecUid,
+                    "authorUid": item.authorUid,
+                    "caption": item.caption,
+                    "awemeId": item.awemeId,
+                    "likeCount": item.likeCount,
+                    "commentCount": item.commentCount,
+                    "collectCount": item.collectCount,
+                    "shareCount": item.shareCount,
+                    "liked": item.liked,
+                    "collected": item.collected,
+                    "followingAuthor": item.followingAuthor,
+                    "musicTitle": item.musicTitle,
+                    "musicAuthor": item.musicAuthor,
+                    "shareURL": item.shareURL,
                 ]
                 if let data = item.previewChapterData,
                    let chapter = (try? JSONSerialization
@@ -1757,6 +1797,9 @@ struct StationFeedView: View {
     /// 首页导航挂起（修复轮 18）：页头点搜索等推入
     /// 子页时由 HomeView 置位，流暂停；回到首页复位
     var navSuspended: Bool = false
+    /// 短视频模式（抖音 1.0.13 开关开）：条目叠右侧
+    /// 栏/底部作者文案，动作走模块 accountEntry
+    var shortVideoMode: Bool = false
     /// 首帧撤盖通知（冷启动首条无感播放）：本视图
     /// 首条（或滑到的当前条）首帧撤盖时回调一次，
     /// HomeView 据此放行分类/第一页并行刷新与全量
@@ -1839,6 +1882,7 @@ struct StationFeedView: View {
                             ),
                             gate: gate,
                             cellSize: proxy.size,
+                            shortVideoMode: shortVideoMode,
                             onCoverLifted: {
                                 noteFirstFrameLifted()
                             }
@@ -2147,6 +2191,33 @@ struct StationFeedView: View {
             syncShadowBoxes()
             return
         }
+        // 同 id 条目字段合并：冷启动旧缓存无短视频
+        // 字段（作者/计数全空），刷新到货同 id 时补齐
+        let freshById = Dictionary(
+            newItems.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        for index in items.indices {
+            guard let fresh = freshById[items[index].id],
+                  !fresh.author.isEmpty
+                    || fresh.likeCount > 0
+                    || !fresh.caption.isEmpty else { continue }
+            items[index].author = fresh.author
+            items[index].authorAvatar = fresh.authorAvatar
+            items[index].authorSecUid = fresh.authorSecUid
+            items[index].authorUid = fresh.authorUid
+            items[index].caption = fresh.caption
+            items[index].awemeId = fresh.awemeId
+            items[index].likeCount = fresh.likeCount
+            items[index].commentCount = fresh.commentCount
+            items[index].collectCount = fresh.collectCount
+            items[index].shareCount = fresh.shareCount
+            items[index].liked = fresh.liked
+            items[index].collected = fresh.collected
+            items[index].followingAuthor = fresh.followingAuthor
+            items[index].musicTitle = fresh.musicTitle
+            items[index].musicAuthor = fresh.musicAuthor
+            items[index].shareURL = fresh.shareURL
+        }
         var seen = Set(items.map(\.id))
         let fresh = newItems.filter {
             seen.insert($0.id).inserted
@@ -2321,6 +2392,7 @@ private struct FeedCellView: View {
     /// 撑宽，信息层按撑大后的宽度排版、居中后剧名与
     /// 简介左右出界（2.0.3 图 1，与播放页轮 19 同源）
     let cellSize: CGSize
+    var shortVideoMode: Bool = false
 
     // 推荐流不建小窗桥（小窗规则）：自动小窗只限
     // 播放界面，流内表面传 nil 桥、不建 PiP 控制器，
@@ -2351,6 +2423,7 @@ private struct FeedCellView: View {
         nonmutating set { box.failed = newValue }
     }
     @State private var openingFull = false
+    @State private var shortSheetWasPlaying = false
     /// 画面区点按暂停/播放的中央闪现图标（修复轮 28）
     @State private var flashSymbol: String?
     @State private var flashGeneration = 0
@@ -2377,6 +2450,7 @@ private struct FeedCellView: View {
         isActive: Bool, isNext: Bool, isNextNext: Bool,
         box: FeedShadowBox,
         gate: FeedPlaybackGate, cellSize: CGSize,
+        shortVideoMode: Bool = false,
         onCoverLifted: @escaping () -> Void = {}
     ) {
         self.item = item
@@ -2388,6 +2462,7 @@ private struct FeedCellView: View {
         _engine = ObservedObject(wrappedValue: box.engine)
         _gate = ObservedObject(wrappedValue: gate)
         self.cellSize = cellSize
+        self.shortVideoMode = shortVideoMode
         self.onCoverLifted = onCoverLifted
     }
 
@@ -2635,6 +2710,22 @@ private struct FeedCellView: View {
             .padding(.horizontal, 16)
             .frame(width: cellSize.width, alignment: .leading)
             .padding(.bottom, feedBottomInset)
+            if shortVideoMode {
+                ShortVideoOverlay(
+                    item: item, provider: provider,
+                    bottomInset: feedBottomInset,
+                    onAuthorSheetChange: { open in
+                        // 作者页打开暂停本条（详情播放
+                        // 防双声），关闭且仍当前条续播
+                        if open {
+                            shortSheetWasPlaying = engine.isPlaying
+                            engine.pause()
+                        } else if shortSheetWasPlaying,
+                                  isActive, !gate.suspended {
+                            engine.play()
+                        }
+                    })
+            }
             if let flashSymbol {
                 Image(systemName: flashSymbol)
                     .font(.system(size: 40, weight: .semibold))

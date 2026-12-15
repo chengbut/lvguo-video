@@ -246,6 +246,24 @@ final class SettingsStore: ObservableObject {
         moduleHomeModes[id] == "grid" ? "grid" : "feed"
     }
 
+    /// 源设置开关值（抖音 1.0.13 manifest.settings）：
+    /// "moduleId/key" → Bool，未设过用清单 default
+    @Published var moduleSwitchSettings: [String: Bool] {
+        didSet { save() }
+    }
+
+    func moduleSwitch(
+        _ moduleId: String, key: String, default fallback: Bool
+    ) -> Bool {
+        moduleSwitchSettings["\(moduleId)/\(key)"] ?? fallback
+    }
+
+    func setModuleSwitch(
+        _ moduleId: String, key: String, value: Bool
+    ) {
+        moduleSwitchSettings["\(moduleId)/\(key)"] = value
+    }
+
     private let file: URL
     private var loading = true
 
@@ -292,6 +310,8 @@ final class SettingsStore: ObservableObject {
         kernelPreference = KernelPreference(rawValue: storedKernel) != nil
             ? storedKernel : KernelPreference.auto.rawValue
         moduleHomeModes = dict["moduleHomeModes"] as? [String: String] ?? [:]
+        moduleSwitchSettings =
+            dict["moduleSwitchSettings"] as? [String: Bool] ?? [:]
         // 引擎侧镜像在 init 同步一次（didSet 在 init 里
         // 不触发）：引擎读到的偏好与设置页始终一致
         KernelPreferenceStore.sync(
@@ -326,6 +346,7 @@ final class SettingsStore: ObservableObject {
             "videoFit": videoFit,
             "kernelPreference": kernelPreference,
             "moduleHomeModes": moduleHomeModes,
+            "moduleSwitchSettings": moduleSwitchSettings,
         ], to: file)
     }
 }

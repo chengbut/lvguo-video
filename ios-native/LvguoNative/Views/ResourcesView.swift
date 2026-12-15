@@ -440,6 +440,54 @@ struct ResourcesView: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 168, minHeight: 30)
+                // 短视频模式开时首页固定推荐流，展示
+                // 选择暂不生效，禁用防误解
+                .disabled(
+                    module.manifest?.hasShortVideoMode == true
+                    && settings.moduleSwitch(
+                        module.id,
+                        key: module.manifest?
+                            .shortVideoSettingKey ?? "",
+                        default: module.manifest?
+                            .shortVideoDefault ?? false))
+            }
+            // 源设置开关（抖音 1.0.13 manifest.settings）：
+            // 清单声明什么呈现什么，如短视频模式开关
+            ForEach(
+                (module.manifest?.settingItems ?? [])
+                    .filter { $0.type == "switch" }
+            ) { item in
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if !item.detail.isEmpty {
+                            Text(item.detail)
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(2)
+                        }
+                    }
+                    Spacer()
+                    Toggle(
+                        item.label,
+                        isOn: Binding(
+                            get: {
+                                settings.moduleSwitch(
+                                    module.id, key: item.key,
+                                    default: item.defaultBool)
+                            },
+                            set: {
+                                settings.setModuleSwitch(
+                                    module.id, key: item.key,
+                                    value: $0)
+                                Haptics.selection()
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                }
             }
         }
     }

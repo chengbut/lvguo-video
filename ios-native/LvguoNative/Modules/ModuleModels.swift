@@ -119,6 +119,25 @@ struct DramaItem: Identifiable, Equatable {
     /// 不再逐条先拉 detail。随首页缓存落盘，首播
     /// 判定带 60 分钟新鲜门（签名 URL 过期回详情）
     var previewChapterData: Data? = nil
+    /// 短视频模式字段（抖音 1.0.13 feed 条目，源提供
+    /// 宿主只呈现）：作者/文案/计数/状态。普通源不带
+    /// 时全空/零，短视频右侧栏与底部信息据此呈现
+    var author: String = ""
+    var authorAvatar: String = ""
+    var authorSecUid: String = ""
+    var authorUid: String = ""
+    var caption: String = ""
+    var awemeId: String = ""
+    var likeCount: Int = 0
+    var commentCount: Int = 0
+    var collectCount: Int = 0
+    var shareCount: Int = 0
+    var liked: Bool = false
+    var collected: Bool = false
+    var followingAuthor: Bool = false
+    var musicTitle: String = ""
+    var musicAuthor: String = ""
+    var shareURL: String = ""
 
     /// 内嵌当前集解析（无内嵌/形状不对返回 nil）
     var previewChapter: ChapterItem? {
@@ -185,6 +204,32 @@ struct DramaItem: Identifiable, Equatable {
             }
             if !item.actors.isEmpty { break }
         }
+        item.author = JSON.dictString(dict["author"])
+        if item.author.isEmpty {
+            item.author = JSON.dictString(dict["authorName"])
+        }
+        item.authorAvatar = JSON.nativeText(dict["authorAvatar"])
+        item.authorSecUid = JSON.dictString(dict["authorSecUid"])
+        item.authorUid = JSON.dictString(dict["authorUid"])
+        item.caption = JSON.dictString(dict["caption"])
+        item.awemeId = JSON.dictString(dict["awemeId"])
+        if item.awemeId.isEmpty {
+            item.awemeId = JSON.dictString(dict["videoId"])
+        }
+        item.likeCount = JSON.dictInt(
+            dict["likeCount"] ?? dict["diggCount"])
+        item.commentCount = JSON.dictInt(dict["commentCount"])
+        item.collectCount = JSON.dictInt(dict["collectCount"])
+        item.shareCount = JSON.dictInt(dict["shareCount"])
+        item.liked = JSON.dictBool(dict["liked"])
+            || JSON.dictBool(dict["isLiked"])
+        item.collected = JSON.dictBool(dict["collected"])
+            || JSON.dictBool(dict["isCollected"])
+        item.followingAuthor = JSON.dictBool(dict["followingAuthor"])
+            || JSON.dictBool(dict["isFollowingAuthor"])
+        item.musicTitle = JSON.dictString(dict["musicTitle"])
+        item.musicAuthor = JSON.dictString(dict["musicAuthor"])
+        item.shareURL = JSON.dictString(dict["shareUrl"])
         // 内嵌当前集（chapter/previewChapter/firstChapter
         // 任一）：必须带可播梯子（video.bit_rate /
         // video.play_addr）或直链 videoUrl 才保留，
@@ -362,8 +407,7 @@ struct MediaPlan {
     var decryptionKeyHex: String = ""
     var variants: [MediaVariant] = []
     /// 锁集信息（DOUYIN_LOCKED）：有值即该集被锁，
-    /// 播放路径零弹窗——静默找同剧免费版顶上，
-    /// 找不到只简短提示，不装载本计划
+    /// 播放路径零弹窗、只简短提示，不装载本计划
     var lockedInfo: LockedEpisodeInfo? = nil
 
     var isPlayable: Bool { !url.isEmpty || !playlistText.isEmpty }
@@ -562,5 +606,114 @@ struct MediaPlan {
             plan.variants = [outer]
         }
         return plan
+    }
+}
+
+/// 短视频评论条目（抖音 1.0.13 shortComments）
+struct ShortCommentItem: Identifiable, Equatable {
+    var id: String = ""
+    var text: String = ""
+    var nickname: String = ""
+    var authorSecUid: String = ""
+    var authorUid: String = ""
+    var avatar: String = ""
+    var likeCount: Int = 0
+    var replyCount: Int = 0
+    var ipLabel: String = ""
+    var timeText: String = ""
+    var replyToName: String = ""
+
+    static func parse(_ dict: [String: Any]) -> ShortCommentItem? {
+        var item = ShortCommentItem()
+        item.id = JSON.dictString(dict["id"])
+        if item.id.isEmpty {
+            item.id = JSON.dictString(dict["commentId"])
+        }
+        item.text = JSON.dictString(dict["text"])
+        guard !item.id.isEmpty || !item.text.isEmpty else { return nil }
+        if item.id.isEmpty { item.id = item.text }
+        item.nickname = JSON.dictString(dict["nickname"])
+        if item.nickname.isEmpty {
+            item.nickname = JSON.dictString(dict["author"])
+        }
+        item.authorSecUid = JSON.dictString(dict["authorSecUid"])
+        item.authorUid = JSON.dictString(dict["authorUid"])
+        item.avatar = JSON.nativeText(dict["avatar"])
+        if item.avatar.isEmpty {
+            item.avatar = JSON.nativeText(dict["authorAvatar"])
+        }
+        item.likeCount = JSON.dictInt(
+            dict["likeCount"] ?? dict["diggCount"])
+        item.replyCount = JSON.dictInt(dict["replyCount"])
+        item.ipLabel = JSON.dictString(
+            dict["ipLabel"] ?? dict["ip"])
+        item.timeText = JSON.dictString(
+            dict["timeText"] ?? dict["time"])
+        item.replyToName = JSON.dictString(dict["replyToName"])
+        return item
+    }
+}
+
+/// 作者个人页（抖音 1.0.13 authorProfile）：封面/
+/// 头像/获赞/关注/粉丝/简介/抖音号 + 作品网格
+struct AuthorProfileData {
+    var nickname: String = ""
+    var avatar: String = ""
+    var cover: String = ""
+    var bio: String = ""
+    var douyinId: String = ""
+    var likeCount: Int = 0
+    var followingCount: Int = 0
+    var followerCount: Int = 0
+    var workCount: Int = 0
+    var followingAuthor: Bool = false
+    var authorSecUid: String = ""
+    var authorUid: String = ""
+    var works: [DramaItem] = []
+    var cursor: String = "0"
+    var hasMore: Bool = false
+
+    static func parse(
+        _ dict: [String: Any], fallbackSource: String
+    ) -> AuthorProfileData {
+        var data = AuthorProfileData()
+        data.nickname = JSON.dictString(dict["nickname"])
+        if data.nickname.isEmpty {
+            data.nickname = JSON.dictString(dict["name"])
+        }
+        data.avatar = JSON.nativeText(dict["avatar"])
+        if data.avatar.isEmpty {
+            data.avatar = JSON.nativeText(dict["authorAvatar"])
+        }
+        data.cover = JSON.nativeText(dict["cover"])
+        if data.cover.isEmpty {
+            data.cover = JSON.nativeText(dict["coverUrl"])
+        }
+        data.bio = JSON.dictString(dict["bio"])
+        if data.bio.isEmpty {
+            data.bio = JSON.dictString(dict["signature"])
+        }
+        data.douyinId = JSON.dictString(dict["douyinId"])
+        data.likeCount = JSON.dictInt(
+            dict["likeCount"] ?? dict["totalFavorited"])
+        data.followingCount = JSON.dictInt(dict["followingCount"])
+        data.followerCount = JSON.dictInt(dict["followerCount"])
+        data.workCount = JSON.dictInt(dict["workCount"])
+        data.followingAuthor =
+            JSON.dictBool(dict["followingAuthor"])
+            || JSON.dictBool(dict["isFollowingAuthor"])
+        data.authorSecUid = JSON.dictString(dict["authorSecUid"])
+        data.authorUid = JSON.dictString(dict["authorUid"])
+        let rows = (dict["works"] as? [Any])
+            ?? (dict["items"] as? [Any]) ?? []
+        data.works = rows.prefix(200).compactMap { entry in
+            (entry as? [String: Any]).map {
+                DramaItem.parse($0, fallbackSource: fallbackSource)
+            }
+        }
+        data.cursor = JSON.dictString(dict["cursor"])
+        if data.cursor.isEmpty { data.cursor = "0" }
+        data.hasMore = JSON.dictBool(dict["hasMore"])
+        return data
     }
 }

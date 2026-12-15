@@ -63,9 +63,8 @@ struct PlaybackRequest {
     /// （软件内核起播阈值/缓冲上限、系统内核前向缓冲
     /// 目标），播放页直开的请求不带标记、保持默认
     var isFeedContext: Bool = false
-    /// 锁集信息：有值时播放页不装载本请求，先静默
-    /// 找同剧免费版顶上，找不到只出非模态简短提示
-    /// 「该集暂无免费版」（播放路径零弹窗，用户定规）
+    /// 锁集信息：有值时播放页不装载本请求，只出
+    /// 简短提示「该集已锁定」（源不交叉、零弹窗）
     var lockedInfo: LockedEpisodeInfo? = nil
 
     var isPlayable: Bool { url != nil || playlistText != nil }

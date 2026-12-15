@@ -19,15 +19,6 @@ private struct PlayerLaunch: Identifiable {
     let initialResolve: (() async -> PlaybackRequest?)?
 }
 
-/// 一次播放的取址上下文：默认当前源；锁集静默顶上
-/// 免费版时换成同剧所在源的 provider/drama/chapters，
-/// 界面标题与历史仍记当前剧，用户不感知切源
-private struct PlayCtx {
-    let provider: ModuleProvider
-    let drama: DramaItem
-    let chapters: [ChapterItem]
-}
-
 struct DramaDetailView: View {
     let provider: ModuleProvider
     let item: DramaItem
@@ -38,7 +29,6 @@ struct DramaDetailView: View {
     @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var downloadPreferences:
         DownloadPreferencesStore
-    @EnvironmentObject private var moduleStore: ModuleStore
 
     @State private var drama: DramaItem?
     @State private var chapters: [ChapterItem] = []
@@ -61,8 +51,6 @@ struct DramaDetailView: View {
     /// 地址过期风险内；超时按正常取址
     @State private var warmedTask: Task<PlaybackRequest?, Never>?
     @State private var warmedAt: Date?
-    @State private var sameTask: Task<Void, Never>?
-    @State private var sameKey = ""
     @State private var downloadMode = false
     @State private var selectedGroup = 0
     @State private var errorExpanded = false
@@ -81,13 +69,6 @@ struct DramaDetailView: View {
     /// 覆盖新季选集（旧版无守门，慢响应回来页面顶着
     /// 新季标题播旧季集数）
     @State private var detailGeneration = 0
-    /// 同剧免费版映射（详情打开即后台预找并缓存）：
-    /// ≥80 点锁集静默同集播放，55-79 只出同剧行
-    /// 供点选，播放路径零弹窗；<55 无匹配
-    @State private var sameMatches: [SameDramaMatch] = []
-    @State private var sameChecked = false
-    @State private var silentCtx: PlayCtx?
-    @State private var silentCtxKey = ""
     /// 模块 coverAddress 解析出的封面地址（声明 cover
     /// 能力的模块）：异步取、取到才换，取不到/失败
     /// 一律回退条目内联 cover，不阻塞首屏
@@ -218,9 +199,6 @@ struct DramaDetailView: View {
                 if seasons.count >= 2 || chapterSeasons.count > 1 {
                     seasonPicker
                 }
-                if let match = sameDramaRowMatch {
-                    sameDramaRow(match)
-                }
                 if let errorText {
                     errorNotice(errorText)
                 }
@@ -256,11 +234,6 @@ struct DramaDetailView: View {
         }
         .task { await loadDetail() }
         .task(id: activeItem.sourceId) { await loadFollowState() }
-        // 同剧预找不在进页即跑：旧版详情未回就全源
-        // 搜索，与 detail/取址抢带宽和模块池，抖音
-        // 详情/播放都被拖慢。改到选集回来、确有锁
-        // 集时延后调度（见 loadDetail 末尾）；无锁集
-        // 不找，点播撞锁时 playLocked 兜底现找
         // 封面分档（cover 能力）：进页异步问模块要封
         // 面地址（ai2048 走 image/proxy 解密图、taiav
         // 补全相对地址），显示框 100×150，加载器按
@@ -1072,11 +1045,6 @@ struct DramaDetailView: View {
                 await lookupSeasons()
             }
         }
-        // 确有锁集才预找同剧（延后 800ms 让预热取址
-        // 先行）；无锁集零搜索、零抢带宽
-        if hasLockedEpisodes {
-            schedulePrefindSameDrama(delayMs: 800)
-        }
     }
 
     /// 入口预热（2.2.3）：详情加载完、首集（续播目
@@ -1146,40 +1114,18 @@ struct DramaDetailView: View {
     /// 组装一次播放会话：进度回调写历史，上下集/选集 handler
     /// 自行推进 session.index 并重新取址；取址失败把原始错误
     /// 写进 session.lastError，播放页会原样透出（不再静默吞掉）。
-    private func makeSession(startIndex: Int, ctx: PlayCtx? = nil) -> PlaybackSession {
-        let ctx = ctx ?? PlayCtx(provider: provider, drama: displayDrama, chapters: chapters)
-        // 下一集预取/切集同理：当前源锁集且已有静默
-        // 映射时走免费版上下文，播放路径零弹窗
-        let effectiveCtx: (Int) -> PlayCtx = { [self] index in
-            if ctx.provider.manifest.id == provider.manifest.id,
-               chapters.indices.contains(index),
-               !chapters[index].paidBadge.isEmpty,
-               let best = sameMatches.first, best.score >= 80,
-               let silentCtx, silentCtxKey == best.id,
-               silentCtx.chapters.indices.contains(index) {
-                return silentCtx
-            }
-            return ctx
-        }
+    private func makeSession(startIndex: Int) -> PlaybackSession {
+        // 源不交叉：会话只认当前源，集表/剧目取
+        // 进页快照，切季不串到正在播的会话
+        let sessionChapters = chapters
+        let sessionDrama = displayDrama
         let session = PlaybackSession()
         session.index = startIndex
         session.canPrevious = startIndex > 0
-        session.canNext = startIndex < ctx.chapters.count - 1
+        session.canNext = startIndex < sessionChapters.count - 1
         session.displayTitle = displayDrama.title
         session.coverURL = displayDrama.coverURL
-        session.episodeLabels = ctx.chapters.map(\.episodeLabel)
-        // 锁集失败页同剧行（55-79 点选）：候选与点选
-        // 取址注入会话，播放页只呈现行、不感知来源
-        session.sameDramaMatches = sameMatches
-        session.onSameDramaSelect = { [self] session, match in
-            guard let matchCtx = await ctxForMatch(match),
-                  matchCtx.chapters.indices.contains(session.index)
-            else { return nil }
-            return await resolveRequest(
-                index: session.index, startPosition: 0,
-                session: session, ctx: matchCtx
-            )
-        }
+        session.episodeLabels = sessionChapters.map(\.episodeLabel)
         session.onProgress = { [self] session, position, duration in
             guard settings.recordHistory else { return }
             let entry = makeEntry(index: session.index, position: position, duration: duration)
@@ -1187,54 +1133,54 @@ struct DramaDetailView: View {
         }
         session.onNext = { [self] session in
             let next = session.index + 1
-            guard ctx.chapters.indices.contains(next) else { return nil }
+            guard sessionChapters.indices.contains(next) else { return nil }
             session.index = next
             session.canPrevious = true
-            session.canNext = next < ctx.chapters.count - 1
+            session.canNext = next < sessionChapters.count - 1
             // 预解析命中（修复轮 25）：切集跳过取址
             if let cached = session.cachedEpisode(next) { return cached }
-            return await resolveRequest(index: next, startPosition: 0, session: session, ctx: effectiveCtx(next))
+            return await resolveRequest(index: next, startPosition: 0, session: session, chapters: sessionChapters, drama: sessionDrama)
         }
         session.onPrevious = { [self] session in
             let previous = session.index - 1
-            guard ctx.chapters.indices.contains(previous) else { return nil }
+            guard sessionChapters.indices.contains(previous) else { return nil }
             session.index = previous
             session.canPrevious = previous > 0
             session.canNext = true
             // 预解析命中（修复轮 25）：切集跳过取址
             if let cached = session.cachedEpisode(previous) { return cached }
-            return await resolveRequest(index: previous, startPosition: 0, session: session, ctx: ctx)
+            return await resolveRequest(index: previous, startPosition: 0, session: session, chapters: sessionChapters, drama: sessionDrama)
         }
         session.onSelectEpisode = { [self] session, index in
-            guard ctx.chapters.indices.contains(index) else { return nil }
+            guard sessionChapters.indices.contains(index) else { return nil }
             session.index = index
             session.canPrevious = index > 0
-            session.canNext = index < ctx.chapters.count - 1
+            session.canNext = index < sessionChapters.count - 1
             // 预解析命中（修复轮 25）：选集跳过取址
             if let cached = session.cachedEpisode(index) { return cached }
-            return await resolveRequest(index: index, startPosition: 0, session: session, ctx: ctx)
+            return await resolveRequest(index: index, startPosition: 0, session: session, chapters: sessionChapters, drama: sessionDrama)
         }
         session.onRefresh = { [self] session in
-            await resolveRequest(index: session.index, startPosition: 0, session: session, ctx: ctx)
+            await resolveRequest(index: session.index, startPosition: 0, session: session, chapters: sessionChapters, drama: sessionDrama)
         }
         // 相邻集预解析（修复轮 25）：只取址存缓存，
         // 不推进 index；失败静默（切集时会正常再取）
         session.onPrefetchEpisode = { [self] session, index in
-            guard ctx.chapters.indices.contains(index),
+            guard sessionChapters.indices.contains(index),
                   session.cachedEpisode(index) == nil else { return }
             if let request = await resolveRequest(
                 index: index, startPosition: 0, session: session,
-                ctx: effectiveCtx(index)
+                chapters: sessionChapters, drama: sessionDrama
             ) {
                 session.episodeCache[index] = (request, Date())
             }
         }
         // 弹幕数据源：模块声明弹幕能力才注入（与原版一致——
         // 弹幕只对有弹幕数据的源可用，其余源渲染层保持空）
-        if ctx.provider.supportsDanmaku {
-            session.danmakuProvider = ctx.provider
-            let drama = ctx.drama
-            let allChapters = ctx.chapters
+        if provider.supportsDanmaku {
+            session.danmakuProvider = provider
+            let drama = sessionDrama
+            let allChapters = sessionChapters
             session.danmakuTaskForEpisode = { index in
                 guard allChapters.indices.contains(index) else { return nil }
                 return ModuleProvider.mediaTask(
@@ -1248,18 +1194,15 @@ struct DramaDetailView: View {
 
     private func resolveRequest(
         index: Int, startPosition: Double, session: PlaybackSession,
-        ctx: PlayCtx? = nil
+        chapters: [ChapterItem], drama: DramaItem
     ) async -> PlaybackRequest? {
-        let ctx = ctx ?? PlayCtx(
-            provider: provider, drama: displayDrama, chapters: chapters
-        )
-        guard ctx.chapters.indices.contains(index) else { return nil }
+        guard chapters.indices.contains(index) else { return nil }
         do {
-            let plan = try await ctx.provider.resolveMedia(
-                drama: ctx.drama,
-                chapter: ctx.chapters[index],
+            let plan = try await provider.resolveMedia(
+                drama: drama,
+                chapter: chapters[index],
                 index: index,
-                total: ctx.chapters.count
+                total: chapters.count
             )
             // 锁集计划不装载：先判 lockedInfo 写会话
             // 并返回 nil（带 url 也不当正常计划播；
@@ -1271,9 +1214,9 @@ struct DramaDetailView: View {
             }
             guard let request = requestFromPlan(
                 plan,
-                title: "\(displayDrama.title) · \(ctx.chapters[index].episodeLabel)",
+                title: "\(drama.title) · \(chapters[index].episodeLabel)",
                 start: startPosition,
-                sourceId: ctx.provider.manifest.id
+                sourceId: provider.manifest.id
             ) else {
                 session.lastError = "模块没有返回可播放地址"
                 return nil
@@ -1331,18 +1274,15 @@ struct DramaDetailView: View {
 
     private func play(
         chapter: ChapterItem, index: Int,
-        startPosition: Double? = nil, ctx: PlayCtx? = nil
+        startPosition: Double? = nil
     ) {
-        // 锁集静默找同剧免费版顶上：≥80 直接同集播，
-        // 55-79 不自动换（详情同剧行供点选），找不到
-        // 只提示暂无免费版；播放路径零弹窗、不弹解锁
-        if ctx == nil, !chapter.paidBadge.isEmpty {
-            Task { await playLocked(chapter: chapter, index: index) }
+        // 源不交叉：锁集只提示已锁定，不去别的源
+        // 找同剧；播放路径零弹窗、不弹解锁
+        if !chapter.paidBadge.isEmpty {
+            message = "该集已锁定"
             return
         }
-        let ctx = ctx ?? PlayCtx(
-            provider: provider, drama: displayDrama, chapters: chapters
-        )
+        let playDrama = displayDrama
         errorText = nil
         // 续播点（对齐 Flutter _startAt）：显式传入优先；
         // 否则只有「正是历史里那一集（按集号比对）且没看完」
@@ -1361,7 +1301,7 @@ struct DramaDetailView: View {
             "点播放：《\(displayDrama.title)》第 \(chapter.episodeLabel) 集"
                 + "，续播点 \(Int(start)) 秒"
         )
-        let session = makeSession(startIndex: index, ctx: ctx)
+        let session = makeSession(startIndex: index)
         // 延迟首播（修复轮 26）：先进播放页再取址——
         // 旧版在详情页等 resolveMedia 完才推页，取址
         // 几秒就原地卡几秒（2.0.9 真机「点继续播放会
@@ -1371,14 +1311,13 @@ struct DramaDetailView: View {
             url: nil,
             title: "\(displayDrama.title) · \(chapter.episodeLabel)",
             startPosition: start,
-            sourceId: ctx.provider.manifest.id
+            sourceId: provider.manifest.id
         )
         // 入口预热命中：同集且预热未过期（180 秒）
         // 直接等/用同一取址任务，不重复 resolveMedia；
         // 预热失败或过期才走正常取址
         let warmKey = "\(activeItem.id)|\(index)"
-        let warmTask = (ctx.provider.manifest.id == provider.manifest.id
-            && warmedStartKey == warmKey) ? warmedTask : nil
+        let warmTask = warmedStartKey == warmKey ? warmedTask : nil
         let warmAt = warmedAt
         let resolve: () async -> PlaybackRequest? = {
             if let warmTask, let warmAt,
@@ -1389,11 +1328,11 @@ struct DramaDetailView: View {
                 return warmed
             }
             do {
-                let plan = try await ctx.provider.resolveMedia(
-                    drama: ctx.drama,
+                let plan = try await provider.resolveMedia(
+                    drama: playDrama,
                     chapter: chapter,
                     index: index,
-                    total: ctx.chapters.count
+                    total: chapters.count
                 )
                 // 锁集计划不装载：写会话返回 nil，
                 // 带 url 也不当正常计划播（不双写）
@@ -1406,7 +1345,7 @@ struct DramaDetailView: View {
                     plan,
                     title: "\(displayDrama.title) · \(chapter.episodeLabel)",
                     start: start,
-                    sourceId: ctx.provider.manifest.id
+                    sourceId: provider.manifest.id
                 ) else {
                     session.lastError = "模块没有返回可播放地址"
                     return nil
@@ -1430,131 +1369,6 @@ struct DramaDetailView: View {
     }
 
 
-    // MARK: - 同剧免费版（无感）
-
-    private var hasLockedEpisodes: Bool {
-        chapters.contains { !$0.paidBadge.isEmpty }
-    }
-
-    /// 55-79 才出同剧行供点选；≥80 静默不露行
-    private var sameDramaRowMatch: SameDramaMatch? {
-        guard hasLockedEpisodes,
-              let best = sameMatches.first,
-              best.score >= 55, best.score < 80 else { return nil }
-        return best
-    }
-
-    private func sameDramaRow(_ match: SameDramaMatch) -> some View {
-        Button {
-            Haptics.selection()
-            Task { await playViaMatch(match) }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "play.circle.fill")
-                Text("找到同剧免费版")
-                    .font(.subheadline.weight(.medium))
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(.plain)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14))
-    }
-
-    /// 调度同剧预找：同条目只跑一份，延后执行让
-    /// 详情/预热取址先行；playLocked 需要时可等
-    /// 同一任务，不重复全源搜索
-    private func schedulePrefindSameDrama(delayMs: UInt64 = 0) {
-        let key = activeItem.id
-        if sameKey == key, sameTask != nil || sameChecked { return }
-        sameKey = key
-        sameTask = Task { [self] in
-            if delayMs > 0 {
-                try? await Task.sleep(
-                    nanoseconds: delayMs * 1_000_000
-                )
-            }
-            guard !Task.isCancelled, activeItem.id == key else {
-                if sameKey == key { sameKey = ""; sameTask = nil }
-                return
-            }
-            await prefindSameDrama()
-            if sameKey == key { sameTask = nil }
-        }
-    }
-
-    private func prefindSameDrama() async {
-        sameChecked = false
-        sameMatches = []
-        silentCtx = nil
-        silentCtxKey = ""
-        var drama = displayDrama
-        if drama.source.isEmpty { drama.source = provider.manifest.id }
-        if drama.totalEpisodes <= 0 { drama.totalEpisodes = chapters.count }
-        let matches = await SameDramaMatcher.findMatches(
-            for: drama,
-            currentModuleId: provider.manifest.id,
-            store: moduleStore
-        )
-        guard activeItem.id == drama.id else { return }
-        sameMatches = matches
-        sameChecked = true
-        if let best = matches.first, best.score >= 80 {
-            _ = await ctxForMatch(best)
-        }
-    }
-
-    /// 同剧所在源的取址上下文（详情只拉一次缓存）
-    private func ctxForMatch(_ match: SameDramaMatch) async -> PlayCtx? {
-        if silentCtxKey == match.id, let silentCtx { return silentCtx }
-        guard let target = moduleStore.provider(for: match.moduleId),
-              let detail = try? await target.detail(
-                  sourceId: match.item.sourceId
-              ),
-              !detail.chapters.isEmpty
-        else { return nil }
-        let ctx = PlayCtx(
-            provider: target, drama: detail.drama,
-            chapters: detail.chapters
-        )
-        silentCtx = ctx
-        silentCtxKey = match.id
-        return ctx
-    }
-
-    /// 点锁集：≥80 静默同集播；其余只提示暂无免费版
-    private func playLocked(chapter: ChapterItem, index: Int) async {
-        if !sameChecked {
-            schedulePrefindSameDrama()
-            await sameTask?.value
-        }
-        guard let best = sameMatches.first, best.score >= 80,
-              let ctx = await ctxForMatch(best),
-              ctx.chapters.indices.contains(index)
-        else {
-            message = "该集暂无免费版"
-            return
-        }
-        play(chapter: ctx.chapters[index], index: index, ctx: ctx)
-    }
-
-    /// 同剧行点选（55-79）：从首个锁集或续播集播起
-    private func playViaMatch(_ match: SameDramaMatch) async {
-        guard let ctx = await ctxForMatch(match) else {
-            message = "该集暂无免费版"
-            return
-        }
-        let start = resumeIndex ?? chapters.firstIndex {
-            !$0.paidBadge.isEmpty
-        } ?? 0
-        let index = min(start, ctx.chapters.count - 1)
-        play(chapter: ctx.chapters[index], index: index, ctx: ctx)
-    }
 
     private func enqueueDownload(chapter: ChapterItem, index: Int) async {
         // VIP 集与「默认包含 VIP 集」偏好（原版批量选集同语义）：

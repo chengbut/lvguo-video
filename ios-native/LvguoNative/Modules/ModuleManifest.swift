@@ -43,6 +43,21 @@ struct ModuleManifest: Equatable {
     var hasFollowCapability: Bool {
         !followSyncEntry.isEmpty || capabilities.contains("follow")
     }
+    /// 短视频模式声明（抖音 1.0.13）：manifest.
+    /// shortVideoMode {settingKey, default, homeFeed,
+    /// entry, actions} + settings 开关项。宿主只呈现：
+    /// 开关开时首页固定 homeFeed 分类推荐流，右侧栏/
+    /// 评论/作者页动作经 accountEntry 交模块
+    var shortVideoSettingKey: String = ""
+    var shortVideoDefault: Bool = false
+    var shortVideoHomeFeed: String = ""
+    var shortVideoActions: [String] = []
+    /// manifest.settings 开关项（源设置，宿主渲染）
+    var settingItems: [ModuleSettingItem] = []
+    var hasShortVideoMode: Bool {
+        capabilities.contains("shortVideoMode")
+            && !shortVideoSettingKey.isEmpty
+    }
 
     /// 是否声明了历史同步命令
     var hasHistorySyncEntry: Bool { !historySyncEntry.isEmpty }
@@ -103,6 +118,7 @@ struct ModuleManifest: Equatable {
         // 宿主已消费，未就绪抛 page_fetch_unavailable
         // 供模块回落直连
         "pageFetch", "follow", "favorites",
+        "shortVideo", "shortVideoMode",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
@@ -162,6 +178,19 @@ struct ModuleManifest: Equatable {
         manifest.loginEntry = JSON.dictString(dict["loginEntry"])
         manifest.historySyncEntry = JSON.dictString(dict["historySyncEntry"])
         manifest.followSyncEntry = JSON.dictString(dict["followSyncEntry"])
+        if let mode = dict["shortVideoMode"] as? [String: Any] {
+            manifest.shortVideoSettingKey =
+                JSON.dictString(mode["settingKey"])
+            manifest.shortVideoDefault =
+                JSON.dictBool(mode["default"])
+            manifest.shortVideoHomeFeed =
+                JSON.dictString(mode["homeFeed"])
+            manifest.shortVideoActions = Array(
+                JSON.dictStringArray(mode["actions"]).prefix(16)
+            )
+        }
+        manifest.settingItems =
+            ModuleSettingItem.parseList(dict["settings"])
         try manifest.validate()
         let unknown = manifest.capabilities.filter {
             !Self.knownCapabilities.contains($0)
@@ -275,4 +304,36 @@ struct ModuleValidationError: Error, CustomStringConvertible, LocalizedError {
     var message: String
     var description: String { message }
     var errorDescription: String? { message }
+}
+
+/// manifest.settings 的一项源设置：目前只渲染
+/// type=switch（抖音 1.0.13 短视频模式开关），
+/// 其余类型解析保留但不呈现，防宿主合成未知控件
+struct ModuleSettingItem: Identifiable, Equatable {
+    var key: String = ""
+    var type: String = ""
+    var label: String = ""
+    var detail: String = ""
+    var defaultBool: Bool = false
+    var id: String { key }
+
+    static func parseList(_ value: Any?) -> [ModuleSettingItem] {
+        var seen = Set<String>()
+        return (value as? [Any] ?? []).prefix(16).compactMap { entry in
+            guard let dict = entry as? [String: Any] else { return nil }
+            let key = JSON.dictString(dict["key"])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, seen.insert(key).inserted else {
+                return nil
+            }
+            var item = ModuleSettingItem()
+            item.key = key
+            item.type = JSON.dictString(dict["type"])
+            let label = JSON.dictString(dict["label"])
+            item.label = label.isEmpty ? key : label
+            item.detail = JSON.dictString(dict["description"])
+            item.defaultBool = JSON.dictBool(dict["default"])
+            return item
+        }
+    }
 }

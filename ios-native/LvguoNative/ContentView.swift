@@ -42,6 +42,22 @@ struct ContentView: View {
         )
     }
 
+    /// 冷启动种子模式：短视频开关开固定推荐流，
+    /// 首帧不闪网格
+    private var seedStationMode: StationViewMode {
+        if let manifest = moduleStore.currentModule?.manifest,
+           manifest.hasShortVideoMode,
+           settingsStore.moduleSwitch(
+               manifest.id,
+               key: manifest.shortVideoSettingKey,
+               default: manifest.shortVideoDefault) {
+            return .feed
+        }
+        return settingsStore.moduleHomeMode(
+            moduleStore.currentSourceId
+        ) == "grid" ? .grid : .feed
+    }
+
     var body: some View {
         TabView(selection: $tabSelection.selected) {
             // 冷启动种子：当前源 + 展示模式传给 HomeView
@@ -50,9 +66,7 @@ struct ContentView: View {
             HomeView(
                 seedModuleId: moduleStore.currentModule != nil
                     ? moduleStore.currentSourceId : "",
-                seedMode: settingsStore.moduleHomeMode(
-                    moduleStore.currentSourceId
-                ) == "grid" ? .grid : .feed
+                seedMode: seedStationMode
             )
                 .tabItem { Label("首页", systemImage: "house.fill") }
                 .tag(TabSelectionStore.home)

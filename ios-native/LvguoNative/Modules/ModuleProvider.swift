@@ -625,6 +625,115 @@ struct ModuleProvider {
         )
     }
 
+    // MARK: - 短视频模式（抖音 1.0.13）
+
+    var supportsShortVideo: Bool { manifest.hasShortVideoMode }
+
+    /// 短视频动作统一通道：accountEntry 解信封后回
+    /// data 字典（含 ok/needLogin/message 等模块
+    /// 自述字段，宿主只呈现不合成）；未声明/失败回 nil
+    func shortAction(
+        _ action: String, payload: [String: Any]
+    ) async -> [String: Any]? {
+        guard supportsShortVideo,
+              manifest.shortVideoActions.isEmpty
+                || manifest.shortVideoActions.contains(action),
+              let raw = await accountEntry(
+                action: action, payload: payload
+              ),
+              let data = Self.unwrapAccountEnvelope(raw)
+                as? [String: Any] else { return nil }
+        return data
+    }
+
+    func shortLike(item: DramaItem, like: Bool) async -> [String: Any]? {
+        await shortAction("shortLike", payload: [
+            "awemeId": item.awemeId, "sourceId": item.sourceId,
+            "like": like,
+        ])
+    }
+
+    func shortCollect(
+        item: DramaItem, collect: Bool
+    ) async -> [String: Any]? {
+        await shortAction("shortCollect", payload: [
+            "awemeId": item.awemeId, "sourceId": item.sourceId,
+            "collect": collect,
+        ])
+    }
+
+    func shortShare(item: DramaItem) async -> [String: Any]? {
+        await shortAction("shortShare", payload: [
+            "awemeId": item.awemeId, "sourceId": item.sourceId,
+            "title": item.title, "caption": item.caption,
+        ])
+    }
+
+    func followAuthor(
+        secUid: String, uid: String, follow: Bool
+    ) async -> [String: Any]? {
+        await shortAction("followAuthor", payload: [
+            "authorSecUid": secUid, "authorUid": uid,
+            "follow": follow,
+        ])
+    }
+
+    /// 评论分页：replyId 非空拉楼中楼
+    func shortComments(
+        item: DramaItem, cursor: Int, replyId: String = ""
+    ) async -> (items: [ShortCommentItem], cursor: Int,
+                hasMore: Bool, total: Int, message: String)? {
+        var payload: [String: Any] = [
+            "awemeId": item.awemeId, "sourceId": item.sourceId,
+            "cursor": cursor, "count": 20,
+        ]
+        if !replyId.isEmpty { payload["replyId"] = replyId }
+        guard let data = await shortAction(
+            "shortComments", payload: payload
+        ) else { return nil }
+        let rows = (data["items"] as? [Any])
+            ?? (data["comments"] as? [Any]) ?? []
+        let items = rows.prefix(100).compactMap {
+            ($0 as? [String: Any]).flatMap(ShortCommentItem.parse)
+        }
+        return (items, JSON.dictInt(data["cursor"]),
+                JSON.dictBool(data["hasMore"]),
+                JSON.dictInt(data["total"]),
+                JSON.dictString(data["message"]))
+    }
+
+    func shortCommentPost(
+        item: DramaItem, text: String, replyId: String = "",
+        replyToId: String = ""
+    ) async -> [String: Any]? {
+        var payload: [String: Any] = [
+            "awemeId": item.awemeId, "sourceId": item.sourceId,
+            "text": text,
+        ]
+        if !replyId.isEmpty { payload["replyId"] = replyId }
+        if !replyToId.isEmpty {
+            payload["replyToId"] = replyToId
+        }
+        return await shortAction(
+            "shortCommentPost", payload: payload)
+    }
+
+    /// 作者个人页：cursor 非 "0" 翻作品页
+    func authorProfile(
+        secUid: String, uid: String = "",
+        cursor: String = "0"
+    ) async -> AuthorProfileData? {
+        guard let data = await shortAction(
+            "authorProfile", payload: [
+                "authorSecUid": secUid, "authorUid": uid,
+                "authorId": secUid,
+                "cursor": Int(cursor) ?? 0, "count": 18,
+            ]
+        ) else { return nil }
+        return AuthorProfileData.parse(
+            data, fallbackSource: manifest.id)
+    }
+
     /// 账号状态摘要（修复轮 37）：经单入口查 status，
     /// 只回「已登录（账号名）/ 未登录」一句给界面展示；
     /// 查不到返回 nil。账号名只进界面提示，不进日记
