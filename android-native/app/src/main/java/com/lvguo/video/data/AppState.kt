@@ -2315,10 +2315,10 @@ class AppState(context: Context) {
         val douyinCount = chaptersRaw[drama.id]?.size
             ?: drama.totalEpisodes
         val douyinSeason = agg6Season(drama.title)
-        // agg6源序红果→黄果→ai2048→taiav；成人标源
-        // 已装且启用即用户自选，纳入找源（跟随开关口径）
+        // 找源顺序：红果→西饭→黄果→ai2048→taiav；
+        // 成人标源已装且启用即用户自选，纳入找源
         val sourceOrder = listOf(
-            "lvguo", "hgai", "ai2048", "taiav",
+            "lvguo", "xifan", "hgai", "ai2048", "taiav",
         )
         val modules = moduleStore.modules.filter {
             it.enabled && it.isUsable && it.id != "douyin"
