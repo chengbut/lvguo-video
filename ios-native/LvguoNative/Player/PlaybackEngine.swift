@@ -79,6 +79,98 @@ struct PlaybackRequest {
     }
 }
 
+/// 代理 -12881 失败记忆（兜底快修）：某来源/主机经资源
+/// 代理打开时被 AVPlayer 以 -12881 custom url not
+/// redirect 拒收过，下次同来源/主机直接走直链+请求头，
+/// 省掉先失败一轮的 2-3 秒。落盘方式与来源内核记忆
+/// （KernelMemoryStore）同口径：AppData 目录 JSON、键
+/// 复用 KernelMemoryStore.key（src:<模块id> 优先，
+/// 其次 host:<主机名>）、条数封顶。记忆带 24 小时过期，
+/// 且代理一旦成功打开即清除——主修分片 UTI 纠正后代理
+/// 应能播，记忆只作兜底，不把能走代理的源永久打入直链
+enum ProxyFailureMemoryStore {
+    private static let lock = NSLock()
+    private static var storage: [String: Double]?
+    private static let ttl: TimeInterval = 24 * 3600
+    private static let maxEntries = 256
+
+    private static var fileURL: URL {
+        AppData.directory
+            .appendingPathComponent("proxy-failure-memory.json")
+    }
+
+    /// 读表（惰性加载 + 过期清理）：调用方须已持 lock
+    private static func loadLocked() -> [String: Double] {
+        if let storage { return storage }
+        var dict: [String: Double] = [:]
+        if let raw = AppData.readJSONDictionary(fileURL) {
+            let now = Date().timeIntervalSince1970
+            for (key, value) in raw {
+                guard key.count <= 256,
+                      let stamp = (value as? NSNumber)?.doubleValue,
+                      now - stamp < ttl else { continue }
+                dict[key] = stamp
+            }
+        }
+        storage = dict
+        return dict
+    }
+
+    private static func saveLocked(_ dict: [String: Double]) {
+        storage = dict
+        AppData.writeJSON(dict, to: fileURL)
+    }
+
+    /// 该请求是否命中未过期的代理失败记忆
+    static func shouldSkipProxy(for request: PlaybackRequest) -> Bool {
+        let key = KernelMemoryStore.key(for: request)
+        guard !key.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        var dict = loadLocked()
+        guard let stamp = dict[key] else { return false }
+        if Date().timeIntervalSince1970 - stamp >= ttl {
+            dict[key] = nil
+            saveLocked(dict)
+            return false
+        }
+        return true
+    }
+
+    /// 记一次代理 -12881 失败（同键刷新时间戳）
+    static func record(for request: PlaybackRequest) {
+        let key = KernelMemoryStore.key(for: request)
+        guard !key.isEmpty, key.count <= 256 else { return }
+        lock.lock()
+        var dict = loadLocked()
+        dict[key] = Date().timeIntervalSince1970
+        if dict.count > maxEntries {
+            // 超限淘汰最旧的（host 键随 CDN 主机名增长）
+            let victims = dict
+                .sorted { $0.value < $1.value }
+                .prefix(dict.count - maxEntries)
+            for victim in victims where victim.key != key {
+                dict[victim.key] = nil
+            }
+        }
+        saveLocked(dict)
+        lock.unlock()
+    }
+
+    /// 代理成功打开即清除该来源/主机的失败记忆
+    static func clear(for request: PlaybackRequest) {
+        let key = KernelMemoryStore.key(for: request)
+        guard !key.isEmpty else { return }
+        lock.lock()
+        var dict = loadLocked()
+        if dict[key] != nil {
+            dict[key] = nil
+            saveLocked(dict)
+        }
+        lock.unlock()
+    }
+}
+
 // MARK: - 带头资源代理
 
 /// AVAssetResourceLoaderDelegate：把带 credentials 头的媒体
@@ -140,6 +232,13 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
     /// 改写时记录的子资源角色（key → 改写后地址 → 角色），
     /// 供子请求诊断日志标注密钥/初始化段/媒体组等路径类型
     private var roles: [String: [String: String]] = [:]
+    /// 改写时判定的分片容器（key → "TS"/"fMP4"），供流式
+    /// 子请求填 contentType 时纠正伪装 mime（见 didReceive
+    /// response 的 UTI 纠正：无扩展名分片 + octet-stream
+    /// 一类伪装 Content-Type 映射出 public.data/动态 UTI，
+    /// AVPlayer 自定义 scheme 下无法认定 TS 分片，
+    /// -12881 custom url not redirect 拒收）
+    private var containers: [String: String] = [:]
     /// 分片成功计数（按 key）：日志采样，避免刷满日记
     private var segmentOKCounts: [String: Int] = [:]
     /// 内容信息 UTI 日志去重（按资源 key + 路径种类，
@@ -225,6 +324,7 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         lock.lock()
         entries.removeValue(forKey: key)
         roles.removeValue(forKey: key)
+        containers.removeValue(forKey: key)
         segmentOKCounts.removeValue(forKey: key)
         contentTypeLogged = contentTypeLogged.filter { !$0.hasPrefix(key) }
         lock.unlock()
@@ -251,6 +351,7 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         wholeLoads.removeAll()
         entries.removeAll()
         roles.removeAll()
+        containers.removeAll()
         let session = sessionStorage
         sessionStorage = nil
         lock.unlock()
@@ -579,7 +680,42 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         let contentType = (http.value(forHTTPHeaderField: "Content-Type")?
             .split(separator: ";").first.map(String.init) ?? "")
             .trimmingCharacters(in: .whitespaces)
-        if let type = UTType(mimeType: contentType) {
+        let mappedType = contentType.isEmpty
+            ? nil : UTType(mimeType: contentType)
+        // 分片 UTI 纠正（-12881 根修）：taiav/ai2048 一类源
+        // 分片无扩展名、Content-Type 伪装成 octet-stream/
+        // linguist/mp2t，映射出 public.data 或动态 UTI，
+        // AVPlayer 在自定义 scheme 下无法认定这是 TS 分片，
+        // -12881 custom url not redirect 直接拒收，每集白
+        // 等 2-3 秒切直链。改写时已记录角色：子资源/分片/
+        // 初始化段且映射为 public.data/动态 UTI/空时，改填
+        // 容器 UTI（容器判定见 rewritePlaylist；无扩展名判
+        // 不出时 HLS 分片默认 TS，有初始化段的 fMP4 已在
+        // 改写时记下）。密钥/播放列表角色不动，正常 mime
+        // 映射（如 video/mp2t、mpegurl）不误伤
+        lock.lock()
+        let role = state.request.request.url
+            .flatMap { roles[state.key]?[$0.absoluteString] }
+        let container = containers[state.key]
+        lock.unlock()
+        let isSegmentRole = role == "子资源" || role == "分片"
+            || role == "初始化段"
+        let mappedID = mappedType?.identifier
+        let isDisguised = mappedID == nil
+            || mappedID == "public.data"
+            || (mappedID?.hasPrefix("dyn.") ?? false)
+        if isSegmentRole, isDisguised {
+            let corrected = container == "fMP4"
+                ? (UTType(filenameExtension: "mp4")?.identifier
+                    ?? "public.mpeg-4")
+                : (UTType(filenameExtension: "ts")?.identifier
+                    ?? "public.mpeg-2-transport-stream")
+            info.contentType = corrected
+            logContentTypeOnce(
+                key: state.key, kind: "|stream",
+                line: "内容信息：UTI \(corrected)（分片伪装 mime 纠正，源 Content-Type \(contentType.isEmpty ? "无" : contentType)，容器 \(container ?? "TS(默认)")）"
+            )
+        } else if let type = mappedType {
             info.contentType = type.identifier
             logContentTypeOnce(
                 key: state.key, kind: "|stream",
@@ -986,10 +1122,19 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
                 previousWasStreamInf = false
             }
         }
+        // 容器判定落表供分片 UTI 纠正读：扩展名判得出用
+        // 判定值；判不出（无扩展名分片）但有初始化段 =
+        // fMP4；都没有不落表，填 UTI 时按 HLS 默认 TS
+        if container.isEmpty, counts.maps > 0 {
+            container = "fMP4"
+        }
         lock.lock()
         var existing = roles[key] ?? [:]
         existing.merge(wrappedRoles) { _, new in new }
         roles[key] = existing
+        if !container.isEmpty, containers[key] == nil {
+            containers[key] = container
+        }
         lock.unlock()
         var summaryParts = ["子地址 \(counts.total)"]
         if counts.variants > 0 { summaryParts.append("变体 \(counts.variants)") }
@@ -3403,6 +3548,24 @@ final class PlaybackEngine: ObservableObject {
     ) -> (asset: AVURLAsset, loaderKey: String?, usedProxy: Bool)? {
         let needsProxy = !request.headers.isEmpty
             || request.playlistText != nil
+        // 代理 -12881 失败记忆兜底：同来源/主机近期被
+        // 代理拒收过且有直链地址时，直接带头直连，省掉
+        // 先失败一轮；只有播放列表文本的计划没有直链可
+        // 走，仍走代理（记忆 24 小时过期、代理成功即清，
+        // 见 ProxyFailureMemoryStore）
+        if needsProxy, request.playlistText == nil,
+           let url = request.url, !request.isLocal,
+           ProxyFailureMemoryStore.shouldSkipProxy(for: request) {
+            DiaryStore.shared.add(
+                "路由：该来源代理曾 -12881 失败，直接走直链+请求头"
+            )
+            var options: [String: Any] = [:]
+            if !request.headers.isEmpty {
+                options["AVURLAssetHTTPHeaderFieldsKey"] =
+                    request.headers
+            }
+            return (AVURLAsset(url: url, options: options), nil, false)
+        }
         if needsProxy, request.isPlayable {
             let key = resourceLoader.register(
                 PlaybackResourceLoader.Entry(
@@ -4135,6 +4298,13 @@ final class PlaybackEngine: ObservableObject {
                         // 试一次；直连也失败才进恢复预算
                         self.triedDirectFallback = true
                         self.proxyFailureRaw = raw
+                        // -12881 记入失败记忆：下次同来源/主机
+                        // 直接走直链，省掉先失败一轮（24 小时过期、
+                        // 代理成功即清，只作 UTI 主修的兜底）
+                        if raw.contains("-12881")
+                            || raw.contains("custom url not redirect") {
+                            ProxyFailureMemoryStore.record(for: request)
+                        }
                         DiaryStore.shared.add("代理打开失败，改走直链+请求头重试：\(raw)")
                         self.installDirectFallback(generation: generation)
                     } else if !self.proxyFailureRaw.isEmpty {
@@ -4190,6 +4360,12 @@ final class PlaybackEngine: ObservableObject {
         _ item: AVPlayerItem, generation: Int
     ) {
         phase = .ready
+        // 代理条目成功打开：清除该来源/主机的 -12881
+        // 失败记忆，后续恢复正常走代理（记忆只作兜底）
+        if currentLoadUsedProxy, !triedDirectFallback,
+           let request = currentRequest {
+            ProxyFailureMemoryStore.clear(for: request)
+        }
         // 首帧证据（2.2.2 线 C）：系统内核以条目
         // readyToPlay 为首帧/上屏证据（与播放页切集
         // 卡口径一致：帧随至）
@@ -4322,6 +4498,10 @@ final class PlaybackEngine: ObservableObject {
             options["AVURLAssetHTTPHeaderFieldsKey"] = request.headers
         }
         let asset = AVURLAsset(url: url, options: options)
+        // 已是直连条目：清代理标记，自动画中画的静默切换
+        // 不再重复打开同一地址（pipNeedsDirectAsset 随之
+        // 不成立，小窗直接可用）
+        currentLoadUsedProxy = false
         phase = .loading
         installItem(asset: asset, generation: generation)
     }
@@ -4331,8 +4511,9 @@ final class PlaybackEngine: ObservableObject {
     /// 自动画中画开启时，代理条目就绪后静默换直连条目：
     /// 一链只换一次，换后小窗（手动与自动）才成为可能
     private func maybeSwapToDirectAssetForPiP(generation: Int) {
+        // 已走过直连兜底（当前条目就是直连）不重复切换
         guard pipAutoEnabled, pipNeedsDirectAsset,
-              !pipDirectSwapDone else { return }
+              !pipDirectSwapDone, !triedDirectFallback else { return }
         pipDirectSwapDone = true
         DiaryStore.shared.add(
             "路由：自动画中画已开，带头直链计划换直连条目以启用小窗"

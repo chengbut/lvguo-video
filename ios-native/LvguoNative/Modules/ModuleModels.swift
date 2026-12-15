@@ -558,6 +558,25 @@ struct MediaPlan {
         plan.url = effective.url
         plan.backupUrls = effective.backupUrls
         plan.playlistText = effective.playlistText
+        // 选流丢列表文本兜底：finishMedia 把拉好的播放
+        // 列表注入外层 playlist，所选变体没带 playlist
+        // 时不能丢——丢了播放器只能自己重拉列表走代理
+        //（taiav 密钥签名有时效、counts 有限，反复拉
+        // 列表/密钥有害）。仅当变体 url 与外层相同
+        //（同一条流）或外层无 url 时回落外层文本；
+        // url 不同不回落，防拿错列表播错流
+        if plan.playlistText.isEmpty, !outer.playlistText.isEmpty,
+           outer.url.isEmpty || effective.url == outer.url {
+            plan.playlistText = outer.playlistText
+            // 同步补进 variants 里的所选条目：切画质/
+            // 恢复按变体重开时同样别丢这份文本
+            if let index = plan.variants.firstIndex(where: {
+                $0.url == effective.url && $0.quality == effective.quality
+                    && $0.playlistText.isEmpty
+            }) {
+                plan.variants[index].playlistText = outer.playlistText
+            }
+        }
         plan.quality = effective.quality
         plan.durationMs = effective.durationMs
         plan.headers = effective.headers
