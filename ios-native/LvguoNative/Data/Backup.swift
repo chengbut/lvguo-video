@@ -74,18 +74,19 @@ struct ZipWriter {
         let components = Calendar.current.dateComponents(
             [.year, .month, .day, .hour, .minute, .second], from: date
         )
-        let year = max(1980, components.year ?? 1980)
-        let dosTime = UInt16(
-            ((components.hour ?? 0) << 11)
-                | ((components.minute ?? 0) << 5)
-                | ((components.second ?? 0) / 2)
-        )
-        let dosDate = UInt16(
-            ((year - 1980) << 9)
-                | ((components.month ?? 1) << 5)
-                | (components.day ?? 1)
-        )
-        return (dosTime, dosDate)
+        let year: Int = max(1980, components.year ?? 1980)
+        let hour: Int = components.hour ?? 0
+        let minute: Int = components.minute ?? 0
+        let second: Int = components.second ?? 0
+        let month: Int = components.month ?? 1
+        let day: Int = components.day ?? 1
+        var timeValue: Int = hour << 11
+        timeValue |= minute << 5
+        timeValue |= second / 2
+        var dateValue: Int = (year - 1980) << 9
+        dateValue |= month << 5
+        dateValue |= day
+        return (UInt16(timeValue), UInt16(dateValue))
     }
 
     static func crc32(_ data: Data) -> UInt32 {
