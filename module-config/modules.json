@@ -32,13 +32,13 @@
     },
     {
       "adult": true,
-      "description": "Taiav。v1.1.8 搜索提速：缓存新鲜期30分钟、空结果缓存、快线优先、解析去双份、无结果页识别；含v1.1.7搜索预算与v1.1.6播放列表下发主variant、v1.1.5取流预算池/语义校验换线/stale兜底/官方变化自适应，720p HLS",
+      "description": "Taiav。v1.1.9 搜索提速：stale直返、perBase 3s+失败线冷却、本地标题索引联想、不触发逐条补抓详情；含v1.1.8-v1.1.5全部优化，720p HLS",
       "id": "taiav",
       "name": "Taiav",
-      "sha256": "61a5cd290cb30b15ebc7b321f871d1cbaca36d7da7e92a681fcd572b6524a06d",
-      "size": 20647,
+      "sha256": "efb5062a7e6a6b8835999708e83ac8a24e1b401636da362051ddc8532e79984d",
+      "size": 21472,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
-      "version": "1.1.8"
+      "version": "1.1.9"
     },
     {
       "adult": false,
