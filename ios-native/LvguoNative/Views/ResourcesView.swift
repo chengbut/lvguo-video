@@ -2,6 +2,69 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
 
+/// 胶囊按钮流式布局：固有宽度排不下就换行。
+/// 资源行最多四胶囊（设为当前/模块登录/同步历史/
+/// 卸载），fixedSize 总宽超行宽时旧 HStack 把整行
+/// 撑宽、左右被 List 裁掉（真机截图绿果行）
+private struct CapsuleFlowLayout: Layout {
+    var spacing: CGFloat = 8
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var widest: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > maxWidth {
+                widest = max(widest, x - spacing)
+                x = 0
+                y += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        widest = max(widest, x > 0 ? x - spacing : 0)
+        return CGSize(
+            width: min(widest, maxWidth),
+            height: y + rowHeight
+        )
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX,
+               x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: x, y: y),
+                proposal: ProposedViewSize(size)
+            )
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
 /// 资源页：站源模块管理（安装 / 启用停用 / 设为当前 / 卸载），
 /// 添加面板内含模块仓库。文案对齐 Flutter modules_page.dart
 /// （动作叫「卸载」不叫「删除」，空状态文案同 Flutter）。
@@ -258,12 +321,16 @@ struct ResourcesView: View {
                         Text(module.name)
                             .font(.subheadline.weight(isCurrent ? .semibold : .regular))
                             .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
                         Text("\(module.id) · v\(module.manifest?.version ?? "-")")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                         if module.manifest?.adult == true {
                             adultBadge
+                                .fixedSize()
                         }
                         if isCurrent {
                             Text("当前")
@@ -275,6 +342,7 @@ struct ResourcesView: View {
                                     Color.primary.opacity(0.08),
                                     in: Capsule()
                                 )
+                                .fixedSize()
                         }
                     }
                     if !module.loadError.isEmpty {
@@ -284,7 +352,7 @@ struct ResourcesView: View {
                             .lineLimit(2)
                     }
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Toggle(
                     "",
                     isOn: Binding(
@@ -293,8 +361,9 @@ struct ResourcesView: View {
                     )
                 )
                 .labelsHidden()
+                .fixedSize()
             }
-            HStack(spacing: 8) {
+            CapsuleFlowLayout(spacing: 8, lineSpacing: 6) {
                 if !isCurrent, module.enabled {
                     Button {
                         DiaryStore.shared.add(
@@ -352,7 +421,6 @@ struct ResourcesView: View {
                     capsuleLabel("卸载", systemImage: "trash", destructive: true)
                 }
                 .buttonStyle(.plain)
-                Spacer()
             }
             // 源下方设置（修复轮 29 追加，用户定）：这个
             // 模块在首页怎么呈现——推荐流还是网格
