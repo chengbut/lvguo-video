@@ -338,6 +338,18 @@ class AppState(context: Context) {
             manifestFor(moduleStore.currentSourceId)?.capabilities?.let {
                 it.contains("shortVideo") || it.contains("shortVideoMode")
             } == true
+    /** 358 短视频模式固定向源要 shortVideo 类别，永不拿短剧推荐类。 */
+    private fun effectiveHomeCategoryId(): String =
+        if (shortVideoMode) "shortVideo" else selectedCategoryId
+
+    /** 358 短视频只刷短视频：源混入短剧/未标记条目一律滤掉。 */
+    private fun shortOnly(items: List<UiDrama>): List<UiDrama> =
+        if (!shortVideoMode) {
+            items
+        } else {
+            items.filter { it.contentType == "shortVideo" }
+        }
+
     var diagnosticsText by mutableStateOf("")
         private set
     var backupFilePath by mutableStateOf("")
@@ -983,7 +995,8 @@ class AppState(context: Context) {
             val moduleId = moduleStore.currentSourceId
             var restoredFromCache = false
             var restoredFeedPool = false
-            if (moduleId.isNotEmpty() &&
+            // 358 短视频模式不恢复短剧目录/流池缓存，防冷启动先刷出短剧
+            if (moduleId.isNotEmpty() && !shortVideoMode &&
                 (homeItems.isEmpty() || itemsModuleId != moduleId)
             ) {
                 val (cached, pool) = withContext(Dispatchers.IO) {
@@ -1257,6 +1270,7 @@ class AppState(context: Context) {
      * 落盘层统一做，这里只给快照。
      */
     private fun scheduleFeedPoolSave() {
+        if (shortVideoMode) return // 358 不污染短剧流池
         val moduleId = moduleStore.currentSourceId
         if (moduleId.isEmpty() || itemsModuleId != moduleId) return
         if (homeItems.isEmpty() || selectedCategoryId.isEmpty()) return
@@ -1465,13 +1479,13 @@ class AppState(context: Context) {
         // 类别内容卡等网络
         val moduleId = moduleStore.currentSourceId
         val cachedPage = categoryPageCache[
-            "$moduleId|${category.id}"
-        ]?.takeIf { it.items.isNotEmpty() }
+            "$moduleId|${effectiveHomeCategoryId()}"
+        ]?.takeIf { shortOnly(it.items).isNotEmpty() }
         if (cachedPage != null) {
             homeItems = if (homeMode == HomeMode.FEED) {
-                avoidRecentHead(cachedPage.items.shuffled())
+                avoidRecentHead(shortOnly(cachedPage.items).shuffled())
             } else {
-                cachedPage.items
+                shortOnly(cachedPage.items)
             }
             itemsModuleId = moduleId
             homePage = 1
@@ -1519,7 +1533,7 @@ class AppState(context: Context) {
     ) {
         val engine = moduleStore.currentEngine() ?: return
         val moduleId = moduleStore.currentSourceId
-        val categoryId = selectedCategoryId
+        val categoryId = effectiveHomeCategoryId()
         homeLoading = true
         try {
             val page = runInterruptible(Dispatchers.IO) {
@@ -1529,7 +1543,13 @@ class AppState(context: Context) {
             val hasMore = page.hasMore
             val warning = page.warning
             if (generation != homeGeneration) return
-            val fresh = deduped(rawItems.map { cacheAndMap(it) })
+            val fresh = shortOnly(deduped(rawItems.map { cacheAndMap(it) }))
+            if (shortVideoMode && fresh.size != rawItems.size) {
+                DiaryStore.add(
+                    "短视频过滤非短视频条目：" +
+                        "${rawItems.size - fresh.size}条，剩${fresh.size}条",
+                )
+            }
             if (mergeTail && homeItems.isNotEmpty()) {
                 val existingIds = homeItems.mapTo(HashSet()) { it.id }
                 val newOnes = fresh
@@ -1603,7 +1623,8 @@ class AppState(context: Context) {
                     CatalogCategory(it.id, it.name, it.group)
                 }
             }
-            withContext(Dispatchers.IO) {
+            // 358 短视频条目不落短剧目录缓存，关模式不串
+            if (!shortVideoMode) withContext(Dispatchers.IO) {
                 CatalogCache.save(
                     appContext,
                     moduleId,
@@ -1643,7 +1664,7 @@ class AppState(context: Context) {
             return
         }
         val generation = homeGeneration
-        val categoryId = selectedCategoryId
+        val categoryId = effectiveHomeCategoryId()
         homeLoading = true
         homeLoadMoreJob = scope.launch {
             try {
@@ -1656,7 +1677,9 @@ class AppState(context: Context) {
                 if (generation != homeGeneration) return@launch
                 homePage = nextPage
                 val beforeCount = homeItems.size
-                appendHomeItems(page.items.map { cacheAndMap(it) })
+                appendHomeItems(
+                    shortOnly(page.items.map { cacheAndMap(it) }),
+                )
                 // 343 空页/全重复页新增0条就停，防连环续拉打模块
                 homeHasMore = page.hasMore &&
                     homeItems.size > beforeCount
@@ -1667,7 +1690,7 @@ class AppState(context: Context) {
                 homeWarning = page.warning
                 prefetchHomeCovers()
                 prefetchGridDetails(
-                    page.items.map { cacheAndMap(it) },
+                    shortOnly(page.items.map { cacheAndMap(it) }),
                 )
                 scheduleFeedPoolSave()
             } catch (e: CancellationException) {
@@ -1820,18 +1843,18 @@ class AppState(context: Context) {
             "shortVideoModes",
             JSONObject(next).toString(),
         )
-        if (moduleId == moduleStore.currentSourceId && enabled) {
-            homeMode = HomeMode.FEED
-            settingsStore.put("homeMode", "feed")
-            // 首页固定推荐流：切到源给的推荐/发现类，无则第一类
-            val rec = categories.firstOrNull {
-                it.name.contains("推荐") || it.name.contains("发现")
-            } ?: categories.firstOrNull()
-            if (rec != null && rec.id != selectedCategoryId) {
-                selectCategory(rec)
-            } else {
-                refreshHome()
+        if (moduleId == moduleStore.currentSourceId) {
+            // 358 开/关都清旧池：短视频与短剧永不串刷
+            homeItems = emptyList()
+            homeHasMore = false
+            homePage = 0
+            feedPageIndex = 0
+            feedPageItemId = ""
+            if (enabled) {
+                homeMode = HomeMode.FEED
+                settingsStore.put("homeMode", "feed")
             }
+            refreshHome()
         }
         publishModules()
     }
@@ -8001,6 +8024,8 @@ class AppState(context: Context) {
         collectCount = collectCount, shareCount = shareCount,
         liked = liked, collected = collected,
         followingAuthor = followingAuthor,
+        contentType = contentType,
+        showEpisodeBar = showEpisodeBar,
         watched = historyStore.entryFor(id) != null,
     )
 

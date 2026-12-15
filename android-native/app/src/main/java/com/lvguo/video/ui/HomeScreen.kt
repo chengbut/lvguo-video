@@ -175,6 +175,8 @@ data class UiDrama(
     val collectCount: Long = 0, val shareCount: Long = 0,
     val liked: Boolean = false, val collected: Boolean = false,
     val followingAuthor: Boolean = false,
+    val contentType: String = "",
+    val showEpisodeBar: Boolean = true,
 )
 
 data class UiChapter(
@@ -651,6 +653,8 @@ fun HomeScreen(
     shortVideoMode: Boolean = false,
     onShortVideoAction: (UiDrama, String, String, (String) -> Unit) -> Unit =
         { _, _, _, cb -> cb("") },
+    // 358 评论/个人页打开上报，主界面藏下方导航栏
+    onShortSheetChange: (Boolean) -> Unit = {},
 ) {
     var mode by remember(initialMode) { mutableStateOf(initialMode) }
     LaunchedEffect(shortVideoMode) {
@@ -658,6 +662,9 @@ fun HomeScreen(
     }
     var commentDrama by remember { mutableStateOf<UiDrama?>(null) }
     var profileDrama by remember { mutableStateOf<UiDrama?>(null) }
+    LaunchedEffect(commentDrama, profileDrama) {
+        onShortSheetChange(commentDrama != null || profileDrama != null)
+    }
     var shortOverrides by remember {
         mutableStateOf<Map<String, Boolean>>(
             emptyMap(),

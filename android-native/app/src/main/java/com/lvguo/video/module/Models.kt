@@ -132,6 +132,9 @@ data class DramaItem(
     val liked: Boolean = false,
     val collected: Boolean = false,
     val followingAuthor: Boolean = false,
+    // 358 严格区分：源标记 shortVideo/drama，宿主短视频模式只收 shortVideo
+    val contentType: String = "",
+    val showEpisodeBar: Boolean = true,
 ) {
     companion object {
         private val COVER_KEYS = listOf(
@@ -218,6 +221,27 @@ data class DramaItem(
                 followingAuthor = flag(
                     "followingAuthor", "isFollowingAuthor", "followedAuthor",
                 ),
+                contentType = ModuleJson.str(dict.opt("contentType"))
+                    .ifEmpty { ModuleJson.str(dict.opt("contentKind")) }
+                    .ifEmpty { ModuleJson.str(dict.opt("mediaType")) }
+                    .let {
+                        if (it == "shortVideo" ||
+                            ModuleJson.bool(dict.opt("isShortVideo"))
+                        ) {
+                            "shortVideo"
+                        } else if (it == "drama" ||
+                            ModuleJson.bool(dict.opt("isDrama"))
+                        ) {
+                            "drama"
+                        } else {
+                            it
+                        }
+                    },
+                showEpisodeBar = if (dict.has("showEpisodeBar")) {
+                    ModuleJson.bool(dict.opt("showEpisodeBar"))
+                } else {
+                    ModuleJson.str(dict.opt("contentType")) != "shortVideo"
+                },
             )
         }
     }

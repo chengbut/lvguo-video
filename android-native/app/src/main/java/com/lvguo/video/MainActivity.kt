@@ -503,6 +503,8 @@ fun LvguoApp(
         )
     }
     var lastSharedBackup by remember { mutableStateOf("") }
+    // 358 短视频评论/个人页打开时下方导航栏消失
+    var shortSheetOpen by remember { mutableStateOf(false) }
     // 285 详情/播放器退出转场：记正退出的页 key，弹簧淡出
     // 下沉完才真关页（fade-through，底层随即淡入上浮）
     var exitingKey by remember { mutableStateOf<Any?>(null) }
@@ -1414,6 +1416,7 @@ fun LvguoApp(
                             onLoadMore = { appState.loadMoreHome() },
                             onModeChange = { appState.updateHomeMode(it) },
                             onFeedOverlayChange = { homeFeedOverlay = it },
+                            onShortSheetChange = { shortSheetOpen = it },
                             onFeedPageChanged = { appState.onFeedPageChanged(it) },
                             onFeedRetry = { appState.retryFeed(it) },
                             onFeedFirstFrame = {
@@ -1831,7 +1834,7 @@ fun LvguoApp(
               label = "shortNavAlpha",
           )
           AnimatedVisibility(
-              visible = !isTv && playRequest == null && login == null && noSubPage, // 256: 进详情等子页藏底栏，免盖详情底部播放胶囊（iOS push 藏 tab bar）
+              visible = !isTv && playRequest == null && login == null && noSubPage && !shortSheetOpen, // 256: 进详情等子页藏底栏，免盖详情底部播放胶囊（iOS push 藏 tab bar）
               modifier = Modifier.align(Alignment.BottomCenter)
                   .graphicsLayer { alpha = navAlpha },
               // 262: 底栏显隐 350/300->250/150ms，玻璃+阴影

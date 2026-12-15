@@ -60,6 +60,12 @@ object CatalogCache {
                     desc = ModuleJson.str(item.opt("desc")),
                     coverURL = ModuleJson.str(item.opt("coverURL")),
                     totalEpisodes = ModuleJson.int(item.opt("totalEpisodes")),
+                    contentType = ModuleJson.str(item.opt("contentType")),
+                    showEpisodeBar = if (item.has("showEpisodeBar")) {
+                        ModuleJson.bool(item.opt("showEpisodeBar"))
+                    } else {
+                        ModuleJson.str(item.opt("contentType")) != "shortVideo"
+                    },
                 )
             )
         }
@@ -111,6 +117,8 @@ object CatalogCache {
                                 .put("desc", item.desc)
                                 .put("coverURL", item.coverURL)
                                 .put("totalEpisodes", item.totalEpisodes)
+                                .put("contentType", item.contentType)
+                                .put("showEpisodeBar", item.showEpisodeBar)
                         )
                     }
                 },
@@ -219,6 +227,12 @@ object CatalogCache {
                     desc = ModuleJson.str(item.opt("desc")),
                     coverURL = ModuleJson.str(item.opt("coverURL")),
                     totalEpisodes = ModuleJson.int(item.opt("totalEpisodes")),
+                    contentType = ModuleJson.str(item.opt("contentType")),
+                    showEpisodeBar = if (item.has("showEpisodeBar")) {
+                        ModuleJson.bool(item.opt("showEpisodeBar"))
+                    } else {
+                        ModuleJson.str(item.opt("contentType")) != "shortVideo"
+                    },
                 )
             )
         }
@@ -328,6 +342,8 @@ object CatalogCache {
                                 .put("desc", item.desc)
                                 .put("coverURL", item.coverURL)
                                 .put("totalEpisodes", item.totalEpisodes)
+                                .put("contentType", item.contentType)
+                                .put("showEpisodeBar", item.showEpisodeBar)
                         )
                     }
                 },
