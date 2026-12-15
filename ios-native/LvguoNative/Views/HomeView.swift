@@ -317,7 +317,12 @@ struct HomeView: View {
                                 withAnimation(GlassAnim.select) {
                                     selectedCategory = category.id
                                 }
-                                Task { await loadFirstPage() }
+                                applyCachedCategory(category.id)
+                                Task {
+                                    await loadFirstPage(
+                                        keepItemsOnFailure: true
+                                    )
+                                }
                             } label: {
                                 Text(category.name)
                                     .font(.subheadline.weight(
@@ -452,6 +457,13 @@ struct HomeView: View {
             page = 1
             hasMore = cached.hasMore
             restoredFromCache = true
+            PageDataCache.storeList(
+                key: PageDataCache.catalogKey(
+                    moduleId: provider.manifest.id,
+                    category: selectedCategory
+                ),
+                items: items, hasMore: hasMore
+            )
             prefetchCovers()
         } else {
             categories = []
@@ -609,7 +621,15 @@ struct HomeView: View {
             itemsModuleId = provider.manifest.id
             page = 1
             hasMore = result.hasMore
+            PageDataCache.storeList(
+                key: PageDataCache.catalogKey(
+                    moduleId: provider.manifest.id,
+                    category: category
+                ),
+                items: items, hasMore: hasMore
+            )
             prefetchCovers()
+            prefetchNeighborCategory()
             // 首页载荷落盘（修复轮 17）：下次冷启动秒显
             HomeCatalogCache.save(
                 moduleId: provider.manifest.id,
@@ -675,6 +695,72 @@ struct HomeView: View {
     /// 定，删头部会让正在看的位置整体跳变，条目本
     /// 身只是字符串字段、常驻数 MB 级，切断预取放
     /// 大链已拿到主要收益
+    /// 切分类缓存先行：命中内存缓存立即上屏（后台
+    /// 刷新替换）；未命中清旧分类条目走骨架，不再
+    /// 顶着旧分类内容等网络
+    @MainActor
+    private func applyCachedCategory(_ categoryId: String) {
+        page = 1
+        errorText = nil
+        if let cached = PageDataCache.list(
+            key: PageDataCache.catalogKey(
+                moduleId: store.currentSourceId,
+                category: categoryId
+            )
+        ), !cached.items.isEmpty {
+            items = cached.items
+            itemsModuleId = store.currentSourceId
+            hasMore = cached.hasMore
+            prefetchCovers()
+        } else {
+            items = []
+            hasMore = false
+        }
+    }
+
+    /// 预加载相邻分类第一页（只网格模式、只一条、
+    /// 延迟 0.8 秒避开当前页封面/渲染）：切过去即
+    /// 缓存秒显。已有缓存不发请求，源保护不扇出
+    @MainActor
+    private func prefetchNeighborCategory() {
+        guard stationMode == .grid,
+              let provider = store.currentProvider(),
+              let index = categories.firstIndex(
+                  where: { $0.id == selectedCategory }
+              ) else { return }
+        let moduleId = provider.manifest.id
+        let current = selectedCategory
+        let neighbor = [index + 1, index - 1]
+            .filter { categories.indices.contains($0) }
+            .map { categories[$0].id }
+            .first {
+                PageDataCache.list(
+                    key: PageDataCache.catalogKey(
+                        moduleId: moduleId, category: $0
+                    )
+                ) == nil
+            }
+        guard let neighbor else { return }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard store.currentSourceId == moduleId,
+                  selectedCategory == current,
+                  !loading, !loadingMore else { return }
+            if let result = try? await provider.catalogPage(
+                page: 1, category: neighbor,
+                timeout: Self.homeCallTimeout
+            ) {
+                PageDataCache.storeList(
+                    key: PageDataCache.catalogKey(
+                        moduleId: moduleId, category: neighbor
+                    ),
+                    items: Self.deduped(result.items),
+                    hasMore: result.hasMore
+                )
+            }
+        }
+    }
+
     private func prefetchCovers() {
         guard !items.isEmpty else { return }
         if page <= 1 { lastVisibleIndex = 0 }
@@ -728,7 +814,7 @@ private struct DramaCell: View, Equatable {
 /// 首页加载骨架（修复轮 17）：与真实网格同列宽的占位
 /// 格子（封面块 + 标题条），轻微呼吸透明度；只在无
 /// 缓存冷启动的加载期出现，有缓存时直接秒显内容
-private struct HomeSkeletonGrid: View {
+struct HomeSkeletonGrid: View {
     @State private var pulsing = false
 
     var body: some View {
@@ -757,5 +843,90 @@ private struct HomeSkeletonGrid: View {
             value: pulsing
         )
         .onAppear { pulsing = true }
+    }
+}
+
+/// 页面数据内存缓存（界面加载优化）：分类/榜单/
+/// 搜索第一页、详情选集、搜索联想按源隔离缓存
+/// 10 分钟。命中先上屏、后台刷新替换（内容及时
+/// 靠刷新、不靠等网络）；条数封顶防常驻膨胀。
+/// 只在主线程读写（各页加载链都在 MainActor）
+@MainActor
+enum PageDataCache {
+    struct ListEntry {
+        var items: [DramaItem]
+        var hasMore: Bool
+        var savedAt: Date
+    }
+    struct DetailEntry {
+        var drama: DramaItem
+        var chapters: [ChapterItem]
+        var savedAt: Date
+    }
+    private static var lists: [String: ListEntry] = [:]
+    private static var details: [String: DetailEntry] = [:]
+    private static var suggestions: [String: (words: [String], savedAt: Date)] = [:]
+    private static let ttl: TimeInterval = 600
+
+    static func catalogKey(moduleId: String, category: String) -> String {
+        "\(moduleId)|cat|\(category)"
+    }
+    static func searchKey(moduleId: String, query: String) -> String {
+        "\(moduleId)|search|\(query.lowercased())"
+    }
+    static func rankingKey(moduleId: String, ranking: String) -> String {
+        "\(moduleId)|rank|\(ranking)"
+    }
+    static func detailKey(moduleId: String, sourceId: String) -> String {
+        "\(moduleId)|detail|\(sourceId)"
+    }
+    static func suggestionsKey(moduleId: String, query: String) -> String {
+        "\(moduleId)|sug|\(query.lowercased())"
+    }
+
+    static func list(key: String) -> ListEntry? {
+        guard let entry = lists[key],
+              Date().timeIntervalSince(entry.savedAt) < ttl
+        else { return nil }
+        return entry
+    }
+    static func storeList(key: String, items: [DramaItem], hasMore: Bool) {
+        guard !items.isEmpty else { return }
+        lists[key] = ListEntry(items: items, hasMore: hasMore, savedAt: Date())
+        if lists.count > 80 {
+            for old in lists.sorted(by: { $0.value.savedAt < $1.value.savedAt }).prefix(20) {
+                lists.removeValue(forKey: old.key)
+            }
+        }
+    }
+    static func detail(key: String) -> DetailEntry? {
+        guard let entry = details[key],
+              Date().timeIntervalSince(entry.savedAt) < ttl
+        else { return nil }
+        return entry
+    }
+    static func storeDetail(key: String, drama: DramaItem, chapters: [ChapterItem]) {
+        guard !chapters.isEmpty else { return }
+        details[key] = DetailEntry(drama: drama, chapters: chapters, savedAt: Date())
+        if details.count > 60 {
+            for old in details.sorted(by: { $0.value.savedAt < $1.value.savedAt }).prefix(15) {
+                details.removeValue(forKey: old.key)
+            }
+        }
+    }
+    static func suggestionWords(key: String) -> [String]? {
+        guard let entry = suggestions[key],
+              Date().timeIntervalSince(entry.savedAt) < ttl
+        else { return nil }
+        return entry.words
+    }
+    static func storeSuggestions(key: String, words: [String]) {
+        guard !words.isEmpty else { return }
+        suggestions[key] = (words, Date())
+        if suggestions.count > 80 {
+            for old in suggestions.sorted(by: { $0.value.savedAt < $1.value.savedAt }).prefix(20) {
+                suggestions.removeValue(forKey: old.key)
+            }
+        }
     }
 }

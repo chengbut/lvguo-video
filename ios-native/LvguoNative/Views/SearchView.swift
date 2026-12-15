@@ -19,6 +19,8 @@ struct SearchView: View {
     /// 联想请求代次：旧请求结果不许覆盖新输入
     /// （同安卓 suggestionsGeneration 口径）
     @State private var suggestionsGeneration = 0
+    /// 搜索请求代次：连搜两词旧响应不许覆盖新词结果
+    @State private var searchGeneration = 0
 
     private var recentsFile: URL {
         store.dataDirectory.appendingPathComponent("recent-searches.json")
@@ -39,9 +41,8 @@ struct SearchView: View {
                 if submittedQuery.isEmpty {
                     recentsSection
                 } else if loading && items.isEmpty {
-                    ProgressView("正在搜索…")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 40)
+                    HomeSkeletonGrid()
+                        .transition(.opacity)
                 } else if let errorText, items.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("搜索失败")
@@ -83,7 +84,10 @@ struct SearchView: View {
                         columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
                         spacing: 14
                     ) {
-                        ForEach(items) { item in
+                        ForEach(
+                            Array(items.enumerated()),
+                            id: \.element.id
+                        ) { index, item in
                             NavigationLink {
                                 DramaDetailView(provider: provider, item: item)
                             } label: {
@@ -92,6 +96,14 @@ struct SearchView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            // 预拉下一页：滚近尾部即拉，
+                            // 不等点「加载更多」
+                            .onAppear {
+                                if hasMore, !loadingMore,
+                                   index >= items.count - 6 {
+                                    Task { await loadMore() }
+                                }
+                            }
                         }
                     }
                     if hasMore {
@@ -200,6 +212,14 @@ struct SearchView: View {
             suggestions = []
             return
         }
+        // 联想缓存命中即上屏，不等防抖与网络
+        let cacheKey = PageDataCache.suggestionsKey(
+            moduleId: provider.manifest.id, query: text
+        )
+        if let cached = PageDataCache.suggestionWords(key: cacheKey) {
+            suggestions = cached
+            return
+        }
         // 防抖：停手 300ms 才发请求，期间继续输入
         // 本任务被 .task(id:) 取消，睡眠直接抛错作废
         do {
@@ -222,6 +242,7 @@ struct SearchView: View {
                 .filter { !$0.isEmpty && seen.insert($0).inserted }
                 .prefix(10)
                 .map { $0 }
+            PageDataCache.storeSuggestions(key: cacheKey, words: next)
             withAnimation(GlassAnim.fade) {
                 suggestions = next
             }
@@ -283,36 +304,64 @@ struct SearchView: View {
     @MainActor
     private func loadFirst() async {
         guard let provider = store.currentProvider() else { return }
+        searchGeneration += 1
+        let generation = searchGeneration
+        let queryText = submittedQuery
+        let cacheKey = PageDataCache.searchKey(
+            moduleId: provider.manifest.id, query: queryText
+        )
+        // 缓存先行：同词重搜/返回秒显，后台刷新替换；
+        // 未命中清旧结果走骨架，不顶旧词内容
+        let cached = PageDataCache.list(key: cacheKey)
+        if let cached, !cached.items.isEmpty {
+            items = cached.items
+            page = 1
+            hasMore = cached.hasMore
+        } else {
+            items = []
+            hasMore = false
+        }
         loading = true
         errorText = nil
-        defer { loading = false }
+        defer { if generation == searchGeneration { loading = false } }
         do {
-            let result = try await provider.search(page: 1, query: submittedQuery)
+            let result = try await provider.search(page: 1, query: queryText)
+            guard generation == searchGeneration,
+                  submittedQuery == queryText else { return }
             items = HomeView.deduped(result.items)
             page = 1
             hasMore = result.hasMore
-            // 封面预取（修复轮 15，F4）
+            PageDataCache.storeList(
+                key: cacheKey, items: items, hasMore: hasMore
+            )
+            // 封面只预取首屏窗口，不全量抢带宽
             CoverImageCache.prefetch(
-                urls: items.compactMap { CoverURL.make($0.coverURL) }
+                urls: items.prefix(42).compactMap {
+                    CoverURL.make($0.coverURL)
+                }
             )
             if !result.warning.isEmpty {
                 errorText = result.warning
             }
         } catch {
-            errorText = error.localizedDescription
-            items = []
-            hasMore = false
+            guard generation == searchGeneration else { return }
+            if items.isEmpty {
+                errorText = error.localizedDescription
+                hasMore = false
+            }
         }
     }
 
     @MainActor
     private func loadMore() async {
         guard let provider = store.currentProvider(), hasMore, !loadingMore else { return }
+        let queryText = submittedQuery
         loadingMore = true
         defer { loadingMore = false }
         do {
             let next = page + 1
-            let result = try await provider.search(page: next, query: submittedQuery)
+            let result = try await provider.search(page: next, query: queryText)
+            guard submittedQuery == queryText else { return }
             // 分页追加按 drama id 去重（与榜单 deduped
             // 同口径）：模块分页重叠时重复 id 进网格
             // 会让 ForEach 身份错乱、点错条目

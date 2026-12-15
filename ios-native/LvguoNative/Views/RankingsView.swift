@@ -121,9 +121,7 @@ struct RankingsView: View {
     @ViewBuilder
     private var content: some View {
         if loading && items.isEmpty {
-            ProgressView("正在加载榜单…")
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
+            HomeSkeletonGrid()
                 .transition(.opacity)
         } else if let errorText, items.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
@@ -248,9 +246,20 @@ struct RankingsView: View {
         // 的 defer 带代次守门不会误清新榜的，这里先
         // 复位防新榜「加载更多」一直转圈禁用
         loadingMore = false
-        items = []
+        // 缓存先行：切回已看榜单秒显，后台刷新替换；
+        // 未命中清旧榜走骨架
+        let cacheKey = PageDataCache.rankingKey(
+            moduleId: provider.manifest.id, ranking: rankingId
+        )
+        if let cached = PageDataCache.list(key: cacheKey),
+           !cached.items.isEmpty {
+            items = cached.items
+            hasMore = cached.hasMore
+        } else {
+            items = []
+            hasMore = false
+        }
         page = 1
-        hasMore = false
         errorText = nil
         defer {
             if generation == firstPageGeneration {
@@ -265,13 +274,18 @@ struct RankingsView: View {
                   rankingId == selectedRankingId else { return }
             items = HomeView.deduped(result.items)
             hasMore = result.hasMore
+            PageDataCache.storeList(
+                key: cacheKey, items: items, hasMore: hasMore
+            )
             if !result.warning.isEmpty, items.isEmpty {
                 errorText = result.warning
             }
         } catch {
             guard generation == firstPageGeneration,
                   !HomeView.isCancellation(error) else { return }
-            errorText = "\(error)"
+            if items.isEmpty {
+                errorText = "\(error)"
+            }
         }
     }
 
