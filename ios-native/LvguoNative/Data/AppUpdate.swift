@@ -274,6 +274,7 @@ private struct StreamingZipWriter {
     init(handle: FileHandle) { self.handle = handle }
 
     mutating func add(name: String, data: Data) throws {
+        let handle = self.handle
         try writeEntry(name: name, size: data.count,
                        crc: Self.crc32(data) ^ 0xFFFF_FFFF,
                        executable: false) {
@@ -295,6 +296,7 @@ private struct StreamingZipWriter {
             crc = Self.crc32(chunk, seed: crc)
         }
         try reader.seek(toOffset: 0)
+        let handle = self.handle
         try writeEntry(
             name: name, size: size, crc: crc ^ 0xFFFF_FFFF,
             executable: permissions & 0o111 != 0) {
