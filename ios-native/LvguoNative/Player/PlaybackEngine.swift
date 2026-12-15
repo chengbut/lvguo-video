@@ -1587,6 +1587,10 @@ final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
         var video: TrackInfo?
         var audio: TrackInfo?
         var failureNote: String = ""
+        /// 探针实测 HTTP 状态（首条无感播放）：403
+        /// 时审计侧记 Host403MemoryStore，后续起播
+        /// 直接避让该主机，不再先撞一轮 403
+        var httpStatus: Int = 0
 
         var encrypted: Bool {
             (video?.encrypted ?? false) || (audio?.encrypted ?? false)
@@ -1686,6 +1690,8 @@ final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
     private func finish(_ findings: Findings) {
         guard !finished else { return }
         finished = true
+        var findings = findings
+        findings.httpStatus = status
         session?.invalidateAndCancel()
         session = nil
         let completion = self.completion
@@ -3948,10 +3954,21 @@ final class PlaybackEngine: ObservableObject {
         let pending = firstByURL.filter {
             cachedVariantVerdict(for: $0.key) == nil
         }
+        // 预热探针限 2 个（首条无感播放）：所选变体
+        // 优先、其余按序号，剩下的切集 load 时门控
+        // 实探补齐——预热本是后台活，不许一排探针
+        // 和当前播放抢带宽
+        let orderedPending = pending.values.sorted {
+            ($0.isSelected ? 0 : 1, $0.number)
+                < ($1.isSelected ? 0 : 1, $1.number)
+        }.prefix(2)
         let jobs: [(key: String, target: VariantAuditTarget, url: URL)] =
-            pending.compactMap { key, target in
+            orderedPending.compactMap { target in
                 guard let url = target.url else { return nil }
-                return (key: key, target: target, url: url)
+                return (
+                    key: url.absoluteString,
+                    target: target, url: url
+                )
             }
         guard !jobs.isEmpty else {
             DiaryStore.shared.add(
@@ -3966,6 +3983,9 @@ final class PlaybackEngine: ObservableObject {
                 url: job.url, headers: job.target.headers,
                 sourceId: request.sourceId
             ) { findings in
+                if findings.httpStatus == 403 {
+                    Host403MemoryStore.record(host: job.url.host)
+                }
                 storeVariantVerdict(
                     verdict(from: findings), for: job.key
                 )
@@ -4076,7 +4096,20 @@ final class PlaybackEngine: ObservableObject {
                 completion?(verdicts, allFromCache)
             }
         }
-        for group in byURL.values {
+        // 探针并发限 2（首条无感播放）：所选变体组
+        // 先探、其余排队，探完一个补一个——旧版全部
+        // 变体探针并发齐发，和首条起播抢带宽/连接；
+        // 门控快速决策只等所选结论，其余本就是后台
+        // 审计，排队不拖决策。缓存命中/链内 403 跳
+        // 过不占探针名额，照常异步送达
+        var probeQueue: [([VariantAuditTarget], URL)] = []
+        let orderedGroups = byURL.values.sorted { a, b in
+            let aSel = a.contains { $0.isSelected }
+            let bSel = b.contains { $0.isSelected }
+            if aSel != bSel { return aSel }
+            return (a.first?.number ?? 0) < (b.first?.number ?? 0)
+        }
+        for group in orderedGroups {
             guard let first = group.first, let url = first.url else { continue }
             // 链内探针经济（2.2.10）：该主机在本链已
             // 被实播 403 判死（chainHTTP403Hosts）时，
@@ -4111,19 +4144,39 @@ final class PlaybackEngine: ObservableObject {
                 continue
             }
             allFromCache = false
-            let probe = MP4StructureProbe.start(
-                url: url, headers: first.headers, sourceId: sourceId
-            ) { findings in
-                let verdict = Self.verdict(from: findings)
-                Self.storeVariantVerdict(
-                    verdict, for: url.absoluteString
-                )
-                deliver(group, verdict, findings)
-            }
-            // 探针自持至结论送达（见 MP4StructureProbe.start）；
-            // 引擎另登记一份，新一次 load 时统一作废
-            auditProbes.append(probe)
+            probeQueue.append((group, url))
         }
+        var probesInFlight = 0
+        func startNextProbes() {
+            while probesInFlight < 2, !probeQueue.isEmpty {
+                let (group, url) = probeQueue.removeFirst()
+                guard let first = group.first else { continue }
+                probesInFlight += 1
+                let probe = MP4StructureProbe.start(
+                    url: url, headers: first.headers,
+                    sourceId: sourceId
+                ) { findings in
+                    // 探针实测 403 记主机记忆（首条无感
+                    // 播放）：后续起播/预解析直接避让该
+                    // 主机切备用，不再先撞一轮
+                    if findings.httpStatus == 403 {
+                        Host403MemoryStore.record(host: url.host)
+                    }
+                    let verdict = Self.verdict(from: findings)
+                    Self.storeVariantVerdict(
+                        verdict, for: url.absoluteString
+                    )
+                    probesInFlight -= 1
+                    deliver(group, verdict, findings)
+                    startNextProbes()
+                }
+                // 探针自持至结论送达（见
+                // MP4StructureProbe.start）；引擎另登记
+                // 一份，新一次 load 时统一作废
+                auditProbes.append(probe)
+            }
+        }
+        startNextProbes()
     }
 
     /// 明文优先门控（优化轮改快速决策）：探针并发跑，
@@ -7293,7 +7346,7 @@ final class PlaybackEngine: ObservableObject {
                 }
                 self.recovering = false
                 self.inRecoveryChain = true
-                self.load(switched, autoplay: true, isSwitch: false)
+                self.load(switched, autoplay: self.intentToPlay, isSwitch: false)
                 return
             }
             let recover = self.onRecover
@@ -7480,7 +7533,7 @@ final class PlaybackEngine: ObservableObject {
                     fresh.forceSoftwareDecode = true
                 }
                 self.inRecoveryChain = true
-                self.load(fresh, autoplay: true, isSwitch: false)
+                self.load(fresh, autoplay: self.intentToPlay, isSwitch: false)
             } else if self.chainFormatFatal {
                 self.failNow(reason: reason, raw: raw)
             } else if self.recoveryAttempts < 6 {
@@ -7868,15 +7921,15 @@ final class PlaybackEngine: ObservableObject {
                 self.recovering = false
                 if var fresh {
                     fresh.startPosition = position
-                    self.load(fresh, autoplay: true)
+                    self.load(fresh, autoplay: self.intentToPlay)
                 } else if var current = self.currentRequest {
                     current.startPosition = position
-                    self.load(current, autoplay: true)
+                    self.load(current, autoplay: self.intentToPlay)
                 }
             }
         } else if var current = currentRequest {
             current.startPosition = position
-            load(current, autoplay: true)
+            load(current, autoplay: intentToPlay)
         }
     }
 

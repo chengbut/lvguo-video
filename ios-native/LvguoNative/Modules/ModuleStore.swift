@@ -155,6 +155,7 @@ final class ModuleStore: ObservableObject {
         saveLibraryState()
         if wasDisabled { reload() }
         scheduleNonCurrentPoolRelease()
+        prewarmCurrentRuntime()
     }
 
     /// 非当前模块池延迟释放（夜班精简）：旧版切走
@@ -364,6 +365,16 @@ final class ModuleStore: ObservableObject {
         providers[manifest.id] = provider
         runtimeErrors[manifest.id] = nil
         return provider
+    }
+
+    /// 冷启动预热当前模块运行时（首条无感播放）：
+    /// App 启动后台建 JS 实例 evaluate 整份代码，
+    /// 首页首调（分类/第一页/首条详情取址）不再串
+    /// 行付 evaluate 耗时。不阻塞 UI、失败静默；
+    /// 切源后新当前模块同样预热（setCurrent 调用）
+    func prewarmCurrentRuntime() {
+        guard let provider = currentProvider() else { return }
+        provider.pool.prewarm()
     }
 
     /// 最近一次创建当前模块运行时失败的原因（供首页展示诊断）

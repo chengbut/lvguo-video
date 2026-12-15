@@ -2295,6 +2295,11 @@ final class ModuleRuntimePool {
     private static let idleTrimDelay: TimeInterval = 300
     private var waiters: [Waiter] = []
     private let lock = NSLock()
+    /// 冷启动预热在途（首条无感播放）：App 启动即
+    /// 后台建 1 个实例 evaluate 整份模块代码，首
+    /// 次真调用等它落地直接用，不再串行付 evaluate
+    /// 耗时，也不与预热各建一份抢 CPU
+    private var prewarmTask: Task<Void, Never>?
 
     /// 排队等待者：continuation 只经 claim 认领一次
     /// （唤醒 / 超时 / 取消三路竞争，先到者赢）；
@@ -2454,12 +2459,50 @@ final class ModuleRuntimePool {
         }
     }
 
-    private func acquire() async throws -> ModuleRuntime {
+    /// 冷启动预热：后台建 1 个实例入池（evaluate
+    /// 整份模块代码），失败静默（首次真调用照常自
+    /// 建并透出错误）。已有空闲/在途预热不重复建
+    func prewarm() {
+        lock.lock()
+        guard idle.isEmpty, prewarmTask == nil,
+              created < limit else {
+            lock.unlock()
+            return
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            if let runtime = try? await self.acquire(
+                isPrewarm: true
+            ) {
+                self.release(runtime)
+                DiaryStore.shared.add(
+                    "模块运行时预热完成：\(self.manifest.id)"
+                )
+            }
+            self.lock.lock()
+            self.prewarmTask = nil
+            self.lock.unlock()
+            self.signalWaiter()
+        }
+        prewarmTask = task
+        lock.unlock()
+    }
+
+    private func acquire(
+        isPrewarm: Bool = false
+    ) async throws -> ModuleRuntime {
         while true {
             lock.lock()
             if let entry = idle.popLast() {
                 lock.unlock()
                 return entry.runtime
+            }
+            // 预热在途且池中无空闲：等预热实例落地
+            // 直接用，避免与预热各 evaluate 一份
+            if !isPrewarm, let prewarmTask {
+                lock.unlock()
+                await prewarmTask.value
+                continue
             }
             if created < limit {
                 created += 1

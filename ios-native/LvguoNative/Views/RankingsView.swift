@@ -34,6 +34,15 @@ struct RankingsView: View {
         provider.rankingBoards
     }
 
+    /// 四态键：驱动状态容器 opacity 过渡动画
+    private var contentState: String {
+        if rankings.isEmpty { return "none" }
+        if loading && items.isEmpty { return "loading" }
+        if items.isEmpty && errorText != nil { return "error" }
+        if items.isEmpty && !loading { return "empty" }
+        return "content"
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -48,12 +57,14 @@ struct RankingsView: View {
                     )
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
+                    .transition(.opacity)
                 } else {
                     rankingChips
                     content
                 }
             }
             .padding()
+            .animation(GlassAnim.fade, value: contentState)
         }
         .navigationTitle("榜单")
         .navigationBarTitleDisplayMode(.inline)
@@ -77,7 +88,9 @@ struct RankingsView: View {
                     Button {
                         guard selectedRankingId != ranking.id
                         else { return }
-                        selectedRankingId = ranking.id
+                        withAnimation(GlassAnim.select) {
+                            selectedRankingId = ranking.id
+                        }
                         Task { await loadFirstPage() }
                     } label: {
                         Text(ranking.title.isEmpty
@@ -110,6 +123,7 @@ struct RankingsView: View {
             ProgressView("正在加载榜单…")
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 40)
+                .transition(.opacity)
         } else if let errorText, items.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text("榜单加载失败")

@@ -42,6 +42,19 @@ struct ResourcesView: View {
     /// 行的按钮都禁用——同时只装一个，防连点把同一
     /// 模块的安装链跑两遍互相覆盖
     @State private var installingCatalogId: String?
+
+    /// 仓库四态键：驱动面板内部 opacity 过渡
+    private var catalogState: String {
+        if catalogModules.isEmpty,
+           catalogLoading || !catalogLoadAttempted {
+            return "loading"
+        }
+        if catalogModules.isEmpty, catalogError != nil {
+            return "error"
+        }
+        if catalogModules.isEmpty { return "empty" }
+        return "list"
+    }
     /// 全屏呈现时的关页回调（2.2.21）：「我的」里经
     /// fullScreenCover 打开时给，底栏页签打开时为
     /// nil——本页自带 NavigationStack，关页按钮挂在
@@ -192,6 +205,7 @@ struct ResourcesView: View {
             }
             .sheet(isPresented: $showAddModule) {
                 addModuleSheet
+                    .presentationDetents([.medium, .large])
             }
             // 模块自有登录页（修复轮 20 条目 8）：页面归
             // 模块，宿主只呈现——不读 Cookie、不注入脚本、
@@ -505,8 +519,10 @@ struct ResourcesView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                    .transition(.opacity)
                 }
             }
+            .animation(GlassAnim.fade, value: catalogState)
             // 面板一打开就拉仓库清单（.task 随 sheet 出
             // 现触发、关掉自动取消）；每次打开都重拉，
             // 仓库刚更新的版本不用重启 app 就能看到
@@ -576,6 +592,7 @@ struct ResourcesView: View {
                         .foregroundStyle(.secondary)
                 }
                 .frame(minHeight: 44)
+                .transition(.opacity)
             } else if catalogModules.isEmpty, let catalogError {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(catalogError)
@@ -590,6 +607,7 @@ struct ResourcesView: View {
                     }
                     .buttonStyle(.bordered)
                 }
+                .transition(.opacity)
             } else if catalogModules.isEmpty {
                 // 真空（拉到了但清单为空）也带重试钮：
                 // 关面板快速重开等竞态下不至于停在假
@@ -606,6 +624,7 @@ struct ResourcesView: View {
                     }
                     .buttonStyle(.bordered)
                 }
+                .transition(.opacity)
             } else {
                 ForEach(catalogModules) { module in
                     catalogRow(module)
@@ -677,13 +696,20 @@ struct ResourcesView: View {
                     ProgressView()
                         .controlSize(.small)
                         .frame(minHeight: 44)
+                        .transition(.opacity)
                 } else {
                     Text(installed == nil ? "安装" : (hasUpdate ? "更新" : "已安装"))
                         .lineLimit(1)
                         .frame(minHeight: 44)
+                        .transition(.opacity)
                 }
             }
             .buttonStyle(.bordered)
+            .animation(GlassAnim.fade, value: isInstallingThis)
+            .animation(
+                GlassAnim.fade,
+                value: installed == nil ? 0 : (hasUpdate ? 1 : 2)
+            )
             // 已是最新、正在装别的行、或手动 URL 正在
             // 装时都禁用：同时只跑一条安装链
             .disabled(

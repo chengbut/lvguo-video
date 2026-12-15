@@ -511,6 +511,32 @@ final class FeedResolveCache {
     private var storage: [String: Entry] = [:]
     private var inFlight: [String: Task<PlaybackRequest?, Never>] = [:]
 
+    /// 冷启动首帧闸（首条无感播放）：首条撤盖前预
+    /// 解析只缓存地址、不发门控探针与整集预下——
+    /// 两者都和首条起播抢带宽/连接。撤盖后由父级
+    /// releaseDeferredWarm 一次性放行积压的预热
+    var deferWarmUntilFirstFrame = true
+    private var pendingWarm: [PlaybackRequest] = []
+
+    /// 首帧撤盖后放行积压预热（门控探针 + 整集预
+    /// 下），之后新预解析照常即时预热
+    func releaseDeferredWarm() {
+        guard deferWarmUntilFirstFrame else { return }
+        deferWarmUntilFirstFrame = false
+        let pending = pendingWarm
+        pendingWarm = []
+        for request in pending {
+            PlaybackEngine.warmVariantGate(for: request)
+            LocalFileServer.shared.warmProxyFull(for: request)
+        }
+        if !pending.isEmpty {
+            DiaryStore.shared.add(
+                "冷启动首帧闸放行：积压预热 \(pending.count) 条"
+                    + "（门控探针 + 整集预下）"
+            )
+        }
+    }
+
     private static let freshness: TimeInterval = 300
 
     /// 预取失败退避（修复轮 35，请求节制）：同一模块
@@ -595,9 +621,23 @@ final class FeedResolveCache {
                 // 预热同口径（2.2.3 补线）：地址一到
                 // 手就把门控探完、整条流预下到本地，
                 // 滑到这条时全是热的；两个 API 都异
-                // 步静默，失败不影响预解析结果
-                PlaybackEngine.warmVariantGate(for: resolved.request)
-                LocalFileServer.shared.warmProxyFull(for: resolved.request)
+                // 步静默，失败不影响预解析结果。冷启
+                // 动首帧闸未放行时只积压不发（首条自
+                // 己的整集预下同样推迟——它和首条起
+                // 播抢同一条链路），撤盖后统一放行
+                if self.deferWarmUntilFirstFrame {
+                    let key = resolved.request.url?.absoluteString
+                    if !self.pendingWarm.contains(where: {
+                        $0.url?.absoluteString == key
+                    }) {
+                        self.pendingWarm.append(resolved.request)
+                    }
+                } else {
+                    PlaybackEngine.warmVariantGate(for: resolved.request)
+                    LocalFileServer.shared.warmProxyFull(
+                        for: resolved.request
+                    )
+                }
             }
             return resolved?.request
         }
@@ -1377,6 +1417,11 @@ struct StationFeedView: View {
     /// 首页导航挂起（修复轮 18）：页头点搜索等推入
     /// 子页时由 HomeView 置位，流暂停；回到首页复位
     var navSuspended: Bool = false
+    /// 首帧撤盖通知（冷启动首条无感播放）：本视图
+    /// 首条（或滑到的当前条）首帧撤盖时回调一次，
+    /// HomeView 据此放行分类/第一页并行刷新与全量
+    /// 封面预取——撤盖前只保首条起播
+    var onFirstFrameLifted: () -> Void = {}
 
     @EnvironmentObject private var tabSelection: TabSelectionStore
     @EnvironmentObject private var historyStore: HistoryStore
@@ -1397,6 +1442,11 @@ struct StationFeedView: View {
     /// 变化时靠它区分「同分类新到货」与「切了分类」
     @State private var boundCategoryId = ""
     @State private var activeId: String?
+    /// 冷启动首帧闸（首条无感播放）：撤盖前不扩池、
+    /// 不预取 +1/+2 详情/地址、不影子预热、不整集
+    /// 预下（resolveCache 侧积压），全部带宽与 JS
+    /// 池只供首条详情+取址+起播；撤盖后一次性放行
+    @State private var firstFrameLifted = false
     @State private var detailCache = FeedDetailCache()
     @State private var resolveCache = FeedResolveCache()
     @StateObject private var gate = FeedPlaybackGate()
@@ -1448,7 +1498,10 @@ struct StationFeedView: View {
                                 for: item, context: shadowContext
                             ),
                             gate: gate,
-                            cellSize: proxy.size
+                            cellSize: proxy.size,
+                            onCoverLifted: {
+                                noteFirstFrameLifted()
+                            }
                         )
                         .frame(
                             width: proxy.size.width,
@@ -1495,36 +1548,63 @@ struct StationFeedView: View {
                             forDramaId: first.id)
                     )
                 }
-                prefetchNextAndMaybeLoadMore()
-                // 影子调度首发（2.2.15，A3）：首条的紧邻
-                // 两条由父级直接发起预热，不等格子视图
-                // 实例化（+2 格子多半还没建）
+                // 冷启动首帧闸：+1/+2 预取、影子预热、
+                // 扩池全部推迟到首条撤盖后（见
+                // noteFirstFrameLifted）——旧版首屏一出
+                // 现就四路并发（扩池三页 + 两条预取 +
+                // 双影子 + 整集预下），与首条详情/取
+                // 址抢 JS 池和带宽，首帧被拖到 2 秒外
                 syncShadowBoxes()
-                // 扩池（修复轮 29，用户定「拉推荐是宿
-                // 主的事」）：第一页池子太小、每次打开
-                // 就那几部来回——后台多拉两页并进池，
-                // 再把未播部分按未看优先重新洗牌（当
-                // 前条与已播部分不动），每次打开 lineup
-                // 都不一样，且不打扰正在播的条
-                Task { await widenPool() }
             }
             updateGate()
+            // 首帧闸兜底：首条失败或 8 秒无首帧信号
+            // 时也放行后台活（与盖图超时兜底同量级），
+            // 不让扩池/预取永久积压
+            if !firstFrameLifted {
+                Task {
+                    try? await Task.sleep(
+                        nanoseconds: 8_000_000_000
+                    )
+                    noteFirstFrameLifted()
+                }
+            }
         }
         .onDisappear {
             gate.suspended = true
         }
         .onChange(of: activeId) { _, newId in
             if let newId { FeedSeenStore.markSeen(newId) }
-            prefetchNextAndMaybeLoadMore()
+            // 首帧闸未放行时滑条也不启动预取/影子
+            // （当前条自己起播优先，撤盖后统一补）
+            if firstFrameLifted {
+                prefetchNextAndMaybeLoadMore()
+            }
             syncShadowBoxes()
         }
         .onChange(of: initialItems) { _, newItems in
             handleFreshInitialItems(newItems)
         }
+        .onChange(of: provider.manifest.id) { _, _ in
+            // 切源重关首帧闸：本视图实例跨源存活，
+            // 旧源已放行的闸不许带到新源首条；8 秒
+            // 兜底与 onAppear 同口径重排
+            firstFrameLifted = false
+            resolveCache.deferWarmUntilFirstFrame = true
+            Task {
+                try? await Task.sleep(
+                    nanoseconds: 8_000_000_000
+                )
+                noteFirstFrameLifted()
+            }
+        }
         .onChange(of: scenePhase) { _, _ in updateGate() }
         .onChange(of: tabSelection.selected) { _, _ in updateGate() }
         .onChange(of: navSuspended) { _, _ in updateGate() }
         .onChange(of: gate.suspended) { _, suspended in
+            DiaryStore.shared.add(
+                suspended ? "推荐流闸门挂起：离开推荐流，当前条暂停"
+                    : "推荐流闸门恢复：回到推荐流，当前条续播"
+            )
             // 闸门恢复补调度（2.2.15，A3）：挂起期被挡
             // 下或按「挂起暂缓」释放的影子，恢复时由
             // 父级统一重跑预热（取代旧版格子内的补预
@@ -1547,6 +1627,25 @@ struct StationFeedView: View {
                 }
             }
         }
+    }
+
+    /// 首帧撤盖放行（冷启动首条无感播放）：当前条
+    /// 盖图撤除时由格子回调，只放行一次——积压的
+    /// 整集预下/门控探针、+1/+2 预取、影子预热、
+    /// 扩池在此统一启动，并通知 HomeView 放行刷新
+    /// 与全量封面预取。首条失败/久无首帧时靠
+    /// onAppear 的兜底定时放行，不让后台活永久积压
+    private func noteFirstFrameLifted() {
+        guard !firstFrameLifted else { return }
+        firstFrameLifted = true
+        DiaryStore.shared.add(
+            "冷启动首帧闸放行：扩池/预取/影子预热启动"
+        )
+        resolveCache.releaseDeferredWarm()
+        prefetchNextAndMaybeLoadMore()
+        syncShadowBoxes()
+        Task { await widenPool() }
+        onFirstFrameLifted()
     }
 
     /// 挂起条件汇总（修复轮 18）：导航推入子页 /
@@ -1675,9 +1774,11 @@ struct StationFeedView: View {
                         forDramaId: first.id)
                 )
             }
-            prefetchNextAndMaybeLoadMore()
+            if firstFrameLifted {
+                prefetchNextAndMaybeLoadMore()
+                Task { await widenPool() }
+            }
             syncShadowBoxes()
-            Task { await widenPool() }
             return
         }
         var seen = Set(items.map(\.id))
@@ -1687,7 +1788,9 @@ struct StationFeedView: View {
         guard !fresh.isEmpty else { return }
         items.append(contentsOf: fresh)
         reorderUpcoming()
-        prefetchNextAndMaybeLoadMore()
+        if firstFrameLifted {
+            prefetchNextAndMaybeLoadMore()
+        }
         DiaryStore.shared.add(
             "推荐流并入首页新到货 \(fresh.count) 条，"
                 + "池共 \(items.count) 条"
@@ -1798,7 +1901,10 @@ struct StationFeedView: View {
                 for: ahead, context: shadowContext
             )
             box.noteBecameCandidate(offset: offset)
-            box.startPreheat()
+            // 冷启动首帧闸：撤盖前只登记候选、不预热
+            if firstFrameLifted {
+                box.startPreheat()
+            }
         }
         if items.indices.contains(index - 1),
            let prevBox = shadowRegistry.existingBox(
@@ -1834,6 +1940,9 @@ private struct FeedCellView: View {
     /// 同生命周期，init 时从盒子取定
     @ObservedObject var engine: PlaybackEngine
     @ObservedObject var gate: FeedPlaybackGate
+    /// 首帧撤盖回调（冷启动首条无感播放）：当前条
+    /// 盖图撤除时通知父级放行后台活
+    var onCoverLifted: () -> Void = {}
     /// 条目实测尺寸（修复轮 20）：由外层 GeometryReader
     /// 传入，条目内封面 / 双内核表面 / 信息层一律按它
     /// 钉死——旧版各层吃 ZStack 协商尺寸，播放表面的
@@ -1895,7 +2004,8 @@ private struct FeedCellView: View {
         item: DramaItem, provider: ModuleProvider,
         isActive: Bool, isNext: Bool, isNextNext: Bool,
         box: FeedShadowBox,
-        gate: FeedPlaybackGate, cellSize: CGSize
+        gate: FeedPlaybackGate, cellSize: CGSize,
+        onCoverLifted: @escaping () -> Void = {}
     ) {
         self.item = item
         self.provider = provider
@@ -1906,6 +2016,7 @@ private struct FeedCellView: View {
         _engine = ObservedObject(wrappedValue: box.engine)
         _gate = ObservedObject(wrappedValue: gate)
         self.cellSize = cellSize
+        self.onCoverLifted = onCoverLifted
     }
 
     /// 底部信息区避让高度（修复轮 19）：条目整屏出血，
@@ -2338,6 +2449,10 @@ private struct FeedCellView: View {
                   engine.phase != .idle else { return }
             let hadEvidence = firstFrameEvidence()
             coverLifted = true
+            // 冷启动首帧闸：当前条撤盖即通知父级放行
+            // 后台活（超时兜底撤盖同样放行——首条已
+            // 在播或已放弃等待，后台活不再抢首帧）
+            if isActive { onCoverLifted() }
             let elapsed = coverShownAt.map {
                 Int(Date().timeIntervalSince($0) * 1000)
             } ?? 0

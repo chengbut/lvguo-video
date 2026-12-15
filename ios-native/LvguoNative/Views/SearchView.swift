@@ -32,6 +32,9 @@ struct SearchView: View {
                 // 已提交的词不再联想，改了输入才重新出
                 if showsSuggestions {
                     suggestionsSection
+                        .transition(
+                            .opacity.combined(with: .move(edge: .top))
+                        )
                 }
                 if submittedQuery.isEmpty {
                     recentsSection
@@ -112,6 +115,7 @@ struct SearchView: View {
                 }
             }
             .padding()
+            .animation(GlassAnim.fade, value: showsSuggestions)
         }
         .navigationTitle("搜索")
         .navigationBarTitleDisplayMode(.inline)
@@ -212,11 +216,14 @@ struct SearchView: View {
                   query.trimmingCharacters(in: .whitespacesAndNewlines) == text
             else { return }
             var seen = Set<String>()
-            suggestions = items
+            let next = items
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty && seen.insert($0).inserted }
                 .prefix(10)
                 .map { $0 }
+            withAnimation(GlassAnim.fade) {
+                suggestions = next
+            }
         } catch {
             if generation == suggestionsGeneration {
                 suggestions = []

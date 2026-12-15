@@ -43,6 +43,10 @@ struct LvguoNativeApp: App {
             dataDirectory: dataDirectory
         )
         let modules = ModuleStore()
+        // 冷启动预热当前模块 JS 运行时（首条无感播
+        // 放）：后台 evaluate 整份模块代码，与首屏
+        // 渲染并行，首页首调直接用热实例
+        modules.prewarmCurrentRuntime()
         let files = FileSourceStore(dataDirectory: dataDirectory)
         let downloads = DownloadManager(dataDirectory: dataDirectory)
         downloads.installResolvers(moduleStore: modules, fileStore: files)

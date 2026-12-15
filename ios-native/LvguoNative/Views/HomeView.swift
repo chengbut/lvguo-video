@@ -42,6 +42,16 @@ struct HomeView: View {
 
     @State private var categories: [CatalogCategory] = []
     @State private var selectedCategory = ""
+
+    /// 首页四态键：驱动骨架/空/内容 opacity 过渡
+    private var homeContentState: String {
+        if store.currentModule == nil { return "none" }
+        if loading && items.isEmpty { return "loading" }
+        if items.isEmpty && errorText == nil && !loading {
+            return "empty"
+        }
+        return "content"
+    }
     @State private var items: [DramaItem] = []
     /// 网格最近可见条目下标（夜班精简）：封面预取
     /// 只预取可见区后约 30 条，不再全量预取把缓存
@@ -72,6 +82,11 @@ struct HomeView: View {
     /// （搜索）时置位、流暂停；回到首页（根视图重新
     /// 出现）时复位恢复。只传给推荐流，网格不播不受影响
     @State private var navSuspended = false
+    /// 冷启动首帧闸（首条无感播放）：推荐流首条撤
+    /// 盖前，分类/第一页并行刷新与全量封面预取推
+    /// 迟（封面只预取前 6 条），带宽与 JS 池只供
+    /// 首条起播；撤盖回调置位后放行。切源重置
+    @State private var feedFirstFrameLifted = false
 
     /// 首页冷启动路径的模块调用超时（修复轮 17）：20 秒。
     /// 全局 60 秒守门（ModuleRuntimePool）不动，只缩
@@ -104,7 +119,12 @@ struct HomeView: View {
                             initialItems: items,
                             initialPage: page,
                             initialHasMore: hasMore,
-                            navSuspended: navSuspended
+                            navSuspended: navSuspended,
+                            onFirstFrameLifted: {
+                                feedFirstFrameLifted = true
+                                // 闸放行后补全量封面预取
+                                prefetchCovers()
+                            }
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         floatingHeader(provider: provider)
@@ -131,6 +151,9 @@ struct HomeView: View {
                                 }
                             }
                             .padding()
+                            .animation(
+                                GlassAnim.fade, value: homeContentState
+                            )
                         }
                     }
                 }
@@ -176,6 +199,7 @@ struct HomeView: View {
                     "首页跟随：当前模块变为「\(store.currentModule?.name ?? newId)」"
                 )
                 applyStationMode()
+                feedFirstFrameLifted = false
                 if itemsModuleId != newId {
                     items = []
                     itemsModuleId = newId
@@ -377,7 +401,9 @@ struct HomeView: View {
                         ForEach(categories) { category in
                             Button {
                                 guard selectedCategory != category.id else { return }
-                                selectedCategory = category.id
+                                withAnimation(GlassAnim.select) {
+                                    selectedCategory = category.id
+                                }
                                 Task { await loadFirstPage() }
                             } label: {
                                 Text(category.name)
@@ -417,6 +443,7 @@ struct HomeView: View {
                 // 骨架占位（修复轮 17）：无缓存冷启动时
                 // 显示格子骨架，不再整屏只有一个转圈
                 HomeSkeletonGrid()
+                    .transition(.opacity)
             } else if items.isEmpty && errorText == nil && !loading {
                 ContentUnavailableView(
                     "这个分类暂时没有内容",
@@ -425,6 +452,7 @@ struct HomeView: View {
                 )
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
+                .transition(.opacity)
             } else if let provider {
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
@@ -584,6 +612,36 @@ struct HomeView: View {
         loading = !restoredFromCache
         defer { loading = false }
         if restoredFromCache, !selectedCategory.isEmpty {
+            // 冷启动首帧闸（首条无感播放）：有缓存时
+            // 推荐流已按缓存首条起播，分类/第一页并
+            // 行刷新推迟到首条撤盖后——旧版开屏即两
+            // 路刷新与首条详情/取址抢 JS 池和带宽。
+            // 8 秒兜底放行（首条失败/无信号不永久积
+            // 压）；切源后旧刷新作废。网格模式无首帧
+            // 概念，照常立即刷新
+            if showsFeed, !feedFirstFrameLifted {
+                let sourceId = provider.manifest.id
+                Task { @MainActor in
+                    for _ in 0..<80 {
+                        if feedFirstFrameLifted
+                            || Task.isCancelled { break }
+                        try? await Task.sleep(
+                            nanoseconds: 100_000_000
+                        )
+                    }
+                    guard store.currentSourceId == sourceId
+                    else { return }
+                    DiaryStore.shared.add(
+                        "冷启动首帧闸放行：分类/第一页刷新启动"
+                    )
+                    let categoryTask = Task {
+                        await refreshCategories()
+                    }
+                    await loadFirstPage(keepItemsOnFailure: true)
+                    await categoryTask.value
+                }
+                return
+            }
             // 并行刷新（修复轮 27，治「打开软件卡」）：
             // 有缓存时分类已知——第一页刷新与分类刷新
             // 两路并发，不再串行等 categories() 回来才
@@ -1068,7 +1126,12 @@ struct HomeView: View {
         let start = page <= 1
             ? 0
             : min(lastVisibleIndex, items.count - 1)
-        let end = min(start + 42, items.count)
+        // 冷启动首帧闸：推荐流撤盖前封面只预取前
+        // 6 条（首条封面 + 紧邻几条够看），不与首
+        // 条视频抢带宽；撤盖回调再补全量窗口
+        let window = showsFeed && !feedFirstFrameLifted
+            ? 6 : 42
+        let end = min(start + window, items.count)
         CoverImageCache.prefetch(
             urls: items[start..<end].compactMap {
                 URL(string: $0.coverURL)

@@ -158,11 +158,19 @@ struct DramaDetailView: View {
                     ProgressView("正在加载详情…")
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 32)
+                        .transition(.opacity)
                 } else {
                     episodeList
+                        .id(activeItem.id)
+                        .transition(.opacity)
                 }
             }
             .padding()
+            .animation(
+                GlassAnim.fade,
+                value: loading && chapters.isEmpty
+            )
+            .animation(GlassAnim.fade, value: activeItem.id)
         }
         .navigationTitle(drama.title)
         .navigationBarTitleDisplayMode(.inline)
@@ -372,13 +380,15 @@ struct DramaDetailView: View {
         _ target: (season: Int, label: String, entry: DramaItem)
     ) {
         guard target.entry.id != activeItem.id else { return }
-        currentItem = target.entry
-        drama = nil
-        chapters = []
-        selectedGroup = 0
-        errorText = nil
-        message = nil
-        resolvingIndex = nil
+        withAnimation(GlassAnim.select) {
+            currentItem = target.entry
+            drama = nil
+            chapters = []
+            selectedGroup = 0
+            errorText = nil
+            message = nil
+            resolvingIndex = nil
+        }
         Task { await loadDetail() }
     }
 

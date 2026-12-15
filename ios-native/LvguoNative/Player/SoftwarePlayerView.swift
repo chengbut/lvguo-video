@@ -2443,12 +2443,19 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             eqSaturation = eq.saturation
             let layerOptions = SoftwarePlayerSurface.makeOptions(for: request)
             applyEQToOptions(layerOptions)
+            // attach 按引擎意图起播：离开推荐流闸门
+            // 已暂停时表面重建/重挂不许复活播放
+            //（旧版恒 isAutoPlay，离窗重建与闸门暂
+            // 停竞态时暂停后又自己播起来）
             let layer = KSPlayerLayer(
-                url: url, isAutoPlay: true,
+                url: url, isAutoPlay: !engine.isPaused,
                 options: layerOptions,
                 delegate: self
             )
             self.layer = layer
+            if engine.isPaused {
+                kernelPause()
+            }
             currentURL = url
             finished = false
             firstFrameReported = false
