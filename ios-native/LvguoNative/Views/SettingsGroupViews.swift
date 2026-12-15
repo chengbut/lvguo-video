@@ -643,6 +643,10 @@ struct StorageSettingsView: View {
     @State private var confirmDeleteAll = false
     @State private var notice: String?
     @State private var errorText: String?
+    @State private var updateInfo: AppUpdateInfo?
+    @State private var updateStatus: String?
+    @State private var updateBusy = false
+    @State private var mergedIPAURL: URL?
     @State private var showFolderPicker = false
 
     private var dataDirectory: URL { AppData.directory }
@@ -1150,6 +1154,51 @@ struct DiagnosticsView: View {
                         + "\(activeJobs) 个"
                 )
             }
+
+            GlassSettingsCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("应用更新")
+                        Spacer()
+                        Button(updateBusy ? "处理中…" : "检查更新") {
+                            checkAppUpdate()
+                        }
+                        .disabled(updateBusy)
+                        .font(.subheadline)
+                    }
+                    if let updateStatus {
+                        Text(updateStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let info = updateInfo,
+                       AppUpdate.isNewer(info) {
+                        HStack(spacing: 10) {
+                            if info.hasDelta,
+                               info.deltaFromBuild
+                                   == AppUpdate.currentBuild {
+                                Button("增量更新") {
+                                    downloadDelta(info)
+                                }
+                                .disabled(updateBusy)
+                            }
+                            if let full = AppUpdate
+                                .fullDownloadURL(info) {
+                                Link("全量下载", destination: full)
+                            }
+                        }
+                        .font(.subheadline)
+                    }
+                    if let mergedIPAURL {
+                        ShareLink(item: mergedIPAURL) {
+                            Text("发送到 SideStore 安装")
+                                .font(.subheadline)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
             GlassSettingsCard {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -1287,6 +1336,52 @@ struct DiagnosticsView: View {
             }
         }
     }
+    private func checkAppUpdate() {
+        updateBusy = true
+        updateStatus = "检查中…"
+        Task {
+            do {
+                let info = try await AppUpdate.check()
+                updateInfo = info
+                if AppUpdate.isNewer(info) {
+                    let delta = info.hasDelta
+                        && info.deltaFromBuild
+                            == AppUpdate.currentBuild
+                    updateStatus = "新版本 \(info.version)"
+                        + "（\(info.build)）"
+                        + (delta ? "，可增量更新" : "，全量下载")
+                } else {
+                    updateStatus = "已是最新版本"
+                }
+            } catch {
+                updateStatus = "检查失败："
+                    + error.localizedDescription
+            }
+            updateBusy = false
+        }
+    }
+
+    private func downloadDelta(_ info: AppUpdateInfo) {
+        updateBusy = true
+        mergedIPAURL = nil
+        Task {
+            do {
+                let url = try await AppUpdate.downloadDeltaIPA(
+                    info) { status in
+                    Task { @MainActor in updateStatus = status }
+                }
+                mergedIPAURL = url
+                updateStatus = "增量包已合并，发送到 SideStore "
+                    + "覆盖安装（数据保留）"
+            } catch {
+                updateStatus = "增量失败（"
+                    + error.localizedDescription
+                    + "），请用全量下载"
+            }
+            updateBusy = false
+        }
+    }
+
 }
 
 /// 播放调试日记页，对齐 Flutter DiaryView：失败行标红，
@@ -1373,4 +1468,5 @@ struct PlaybackDiaryView: View {
         return Self.failurePattern?.firstMatch(in: entry, range: range)
             != nil
     }
+
 }
