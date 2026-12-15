@@ -22,13 +22,13 @@
     },
     {
       "adult": true,
-      "description": "2048AI短剧：搜索优化（联想/正式统一缓存、联想2.5s、搜索上限12s），取流双代理线/稳定性/画质，官方变化自适应，动态分类+三榜单",
+      "description": "2048AI短剧：搜索提速（缓存15分钟/预算5s上限8s/源保护熔断），联想正式统一缓存，取流双代理线，官方变化自适应，动态分类+三榜单",
       "id": "ai2048",
       "name": "2048AI短剧",
-      "sha256": "440dd08e88e018ca68a6174af55f81bef9fc31ad7b22feb53cc9941f781d0e2c",
-      "size": 13924,
+      "sha256": "20a576e7e6de568903f4ef48c9dd3fe99322b5a3cd36d0281b9abbddd840710c",
+      "size": 14708,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
-      "version": "1.0.13"
+      "version": "1.0.14"
     },
     {
       "adult": true,

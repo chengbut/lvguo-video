@@ -1,12 +1,12 @@
 {
   "id": "ai2048",
   "name": "2048AI短剧",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048-1.0.13.zip",
-  "sha256": "440dd08e88e018ca68a6174af55f81bef9fc31ad7b22feb53cc9941f781d0e2c",
-  "size": 13924,
-  "released_at": "2026-12-15T10:49:51.144606+00:00",
-  "note": "1.0.13 搜索优化：联想与正式搜索统一缓存互预热、联想预算2.5s、搜索总上限12s、域名发现只在快速全败时触发"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048-1.0.14.zip",
+  "sha256": "20a576e7e6de568903f4ef48c9dd3fe99322b5a3cd36d0281b9abbddd840710c",
+  "size": 14708,
+  "released_at": "2026-12-15T15:06:08.175548+00:00",
+  "note": "1.0.14 搜索提速：结果缓存新鲜期15分钟、搜索预算5s/上限8s、源保护429熔断+联想限速（播放详情永不熔断）"
 }
