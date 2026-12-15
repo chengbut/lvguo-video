@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "模块出错修复",
+      "description": "写回解除上限",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "1c4ec67511c016b0c9b039d1345b2f094d65a96d1f1662917e3d00fd11c9a181",
-      "size": 289005,
+      "sha256": "e5ce8ffe61d62bd3f40e19b1653b896edda3d02fafea574866ff36e5851770ec",
+      "size": 288849,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.17"
+      "version": "4.0.18"
     },
     {
       "adult": true,
