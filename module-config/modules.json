@@ -45,10 +45,10 @@
       "description": "抖音短剧源 1.0.0：对齐抖音官方接口，分类/热播/热搜/题材浏览，搜索三通道聚合（整剧+合集+单集反推，抖音能找到的短剧都能搜到），详情分集拉全，画质全档位透传默认官方最高档，账号登录（官方网页登录/验证码/Cookie 导入，会话保活，随官方升级适配），付费集按账号权益播放，弹幕，源保护限速熔断。",
       "id": "douyin",
       "name": "抖音短剧",
-      "sha256": "fae41bd3a5c5b8f720e661511b66c26462ebd1a9660f21f1014fca5313a1e95b",
-      "size": 69667,
+       "sha256": "2c536c068ac4bc17f6587f7c3db4153c02a1a82c1c4884693593f55755b9b57c",
+       "size": 71285,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-      "version": "1.0.0"
+       "version": "1.0.1"
     }
   ]
 }
