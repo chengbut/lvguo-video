@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 302 // 更新不了修：镜像旧缓存防呆 取最新资产 手动清抑制 更新全程日记
+        versionCode = 303 // 更新镜像换线 删死线ddlc等 换gh-proxy.org等 多镜像竞速防失效
         versionName = "2.6.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

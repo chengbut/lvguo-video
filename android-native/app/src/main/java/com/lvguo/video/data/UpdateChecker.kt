@@ -65,18 +65,22 @@ object UpdateChecker {
      * （用户实测 github.com:443 连接 15s 超时），镜像
      * 只作传输：检查结果仍走 tag/资产地址白名单，安装
      * 包另有 size+sha256+包信息校验，镜像篡改/截断会
-     * 被拦下。2026-12-11 实测可用：gh-proxy.com、
-     * gh.noki.icu、ghproxy.vip、ghproxy.net。
+     * 被拦下。303（2026-12-15）实测换线：gh.ddlc.top
+     * DNS 死、ghproxy.net 超时、mirror.ghproxy.com
+     * 断连、ghps.cc 403，四条死线全删；换入实测
+     * API+APK Range 双通的 gh-proxy.org，及 APK
+     * Range 通的 gh.idayer.com、ghproxy.xyz。检查/
+     * 下载/模块商店共用本表多线竞速，任一失效自动
+     * 切其余线路，原有更新不依赖单镜像。
      */
     val MIRROR_PREFIXES = listOf(
         "https://gh-proxy.com/",
-        "https://ghfast.top/",
+        "https://gh-proxy.org/",
         "https://gh.noki.icu/",
+        "https://ghfast.top/",
         "https://ghproxy.vip/",
-        "https://ghproxy.net/",
-        "https://mirror.ghproxy.com/",
-        "https://ghps.cc/",
-        "https://gh.ddlc.top/",
+        "https://gh.idayer.com/",
+        "https://ghproxy.xyz/",
     )
 
     /** 发布资产里的一个安装包（GitHub assets[] 一项）。 */
