@@ -42,13 +42,13 @@
     },
     {
       "adult": false,
-      "description": "抖音短剧 1.0.8 推荐流首开提速",
+      "description": "抖音短剧 1.0.10 详情播放提速搜索风控优化",
       "id": "douyin",
       "name": "抖音短剧",
-      "sha256": "9e7fef4ff303c9bdabf02c126f0f8a7103cf3d55761babc2a948942c9c5779fb",
-      "size": 83431,
+      "sha256": "80332371b51bf8b4c5e913b0631c65ad2ccfb4568251621409cc1c1cdcdc1ba9",
+      "size": 85632,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-      "version": "1.0.8"
+      "version": "1.0.10"
     },
     {
       "id": "xifan",
