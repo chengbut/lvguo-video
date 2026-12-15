@@ -2335,7 +2335,14 @@ class HostBridge(
                 readTimeout = timeoutMs
                 instanceFollowRedirects = followRedirects
                 for ((name, value) in headers) setRequestProperty(name, value)
-                if (body != null) {
+                // 350 空body的GET/HEAD绝不开输出流:
+                // HttpURLConnection doOutput=true会把GET
+                // 静默改成POST,红果账号读接口只认GET,
+                // 四路全404(同步/头像一直坏,iOS无此问题)。
+                // POST空body保持原语义照常开流。
+                if (body != null && (body.isNotEmpty() ||
+                        (method != "GET" && method != "HEAD"))
+                ) {
                     doOutput = true
                     outputStream.use { it.write(body) }
                 }
