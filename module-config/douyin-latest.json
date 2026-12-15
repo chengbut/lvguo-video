@@ -1,12 +1,12 @@
 {
   "id": "douyin",
   "name": "抖音短剧",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.1.zip",
-  "sha256": "2c536c068ac4bc17f6587f7c3db4153c02a1a82c1c4884693593f55755b9b57c",
-  "size": 71285,
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.2.zip",
+  "sha256": "5254a68bfae54145d0de9bdc6b93f68bca98ba384862ee6695fd3ceeadd1f185",
+  "size": 71371,
   "released_at": "2026-12-15T11:25:48.206529+00:00",
-  "note": "1.0.1：hosts 补裸域 douyin.com、capabilities 补 cookieExport；锁集结构化错误透传剧名/集号/总集数/封面/简介与官方解锁 btn_text 供宿主同剧换源；详情缓存键带 entitlementAt 解锁后不吃旧锁状态。"
+  "note": "1.0.2 manifest加sendCode能力，宿主原生短信登录弹窗。"
 }
