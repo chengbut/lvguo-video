@@ -35,6 +35,16 @@ struct HomeView: View {
     @State private var hasMore = false
     @State private var loading = false
     @State private var loadingMore = false
+    /// 下一页预拉缓存（网格加载优化）：第一页/每一页
+    /// 到货后后台预拉下一页，滚到尾部直接拼上不转
+    /// 圈；单路串行、只网格模式，不扇出打源
+    @State private var prefetchedNextCategory = ""
+    @State private var prefetchedNextPage = 0
+    @State private var prefetchedNextItems: [DramaItem] = []
+    @State private var prefetchedNextHasMore = false
+    @State private var prefetchingNext = false
+    /// 左右滑切类别防连发：一次滑动只切一格
+    @State private var lastCategorySwipe = Date.distantPast
     /// 第一页请求代次：连点分类/切源时旧请求后到不
     /// 许覆盖新分类条目（旧版无守门，慢响应回来会把
     /// 已切走的分类内容顶回首页、与选中分类对不上）
@@ -350,22 +360,13 @@ struct HomeView: View {
             .padding(.vertical, 24)
         } else {
             if !categories.isEmpty {
+              ScrollViewReader { chipProxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     // 分类多时懒加载横排，只建可见胶囊
                     LazyHStack(spacing: 8) {
                         ForEach(categories) { category in
                             Button {
-                                guard selectedCategory != category.id else { return }
-                                Haptics.selection()
-                                withAnimation(GlassAnim.select) {
-                                    selectedCategory = category.id
-                                }
-                                applyCachedCategory(category.id)
-                                Task {
-                                    await loadFirstPage(
-                                        keepItemsOnFailure: true
-                                    )
-                                }
+                                selectCategory(category.id)
                             } label: {
                                 Text(category.name)
                                     .font(.subheadline.weight(
@@ -381,10 +382,18 @@ struct HomeView: View {
                                     : .regular,
                                 in: Capsule()
                             )
+                            .id(category.id)
                         }
                     }
                     .padding(.vertical, 2)
                 }
+                // 左右滑切类别后胶囊条跟随滚动到选中项
+                .onChange(of: selectedCategory) { _, newId in
+                    withAnimation(GlassAnim.select) {
+                        chipProxy.scrollTo(newId, anchor: .center)
+                    }
+                }
+              }
             }
 
             if let errorText {
@@ -441,12 +450,21 @@ struct HomeView: View {
                                 lastVisibleIndex, index
                             )
                             if hasMore, !loadingMore,
-                               index >= items.count - 6 {
+                               index >= max(0, items.count - 12) {
                                 Task { await loadNextPage() }
                             }
                         }
                     }
                 }
+                // 左右滑切换类别（只网格区，避开分类胶囊
+                // 横滚）：横向占优且位移够大才切，纵向
+                // 滚动不受影响
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 40)
+                        .onEnded { value in
+                            handleCategorySwipe(value.translation)
+                        }
+                )
                 if hasMore {
                     Button {
                         Task { await loadNextPage() }
@@ -509,6 +527,7 @@ struct HomeView: View {
                 items: items, hasMore: hasMore
             )
             prefetchCovers()
+            schedulePrefetchNextPage()
         } else {
             categories = []
             items = []
@@ -674,6 +693,7 @@ struct HomeView: View {
             )
             prefetchCovers()
             prefetchNeighborCategory()
+            schedulePrefetchNextPage()
             // 首页载荷落盘（修复轮 17）：下次冷启动秒显
             HomeCatalogCache.save(
                 moduleId: provider.manifest.id,
@@ -711,12 +731,28 @@ struct HomeView: View {
     @MainActor
     private func loadNextPage() async {
         guard let provider = store.currentProvider(), hasMore, !loadingMore else { return }
+        let category = selectedCategory
+        let next = page + 1
+        // 预拉命中：直接拼上，不转圈、不等网络
+        if prefetchedNextCategory == category,
+           prefetchedNextPage == next,
+           !prefetchedNextItems.isEmpty {
+            items = Self.deduped(items + prefetchedNextItems)
+            page = next
+            hasMore = prefetchedNextHasMore
+            prefetchedNextItems = []
+            prefetchedNextPage = 0
+            prefetchCovers()
+            schedulePrefetchNextPage()
+            return
+        }
         loadingMore = true
         defer { loadingMore = false }
-        let category = selectedCategory
         do {
-            let next = page + 1
-            let result = try await provider.catalogPage(page: next, category: category)
+            let result = try await provider.catalogPage(
+                page: next, category: category,
+                timeout: Self.homeCallTimeout
+            )
             // 加载更多期间切了分类：旧页不许拼进新分类
             guard selectedCategory == category,
                   itemsModuleId == provider.manifest.id else { return }
@@ -724,9 +760,88 @@ struct HomeView: View {
             page = next
             hasMore = result.hasMore
             prefetchCovers()
+            schedulePrefetchNextPage()
         } catch {
-            errorText = error.localizedDescription
+            // 已有内容时分页失败不顶错误横幅，只记日记，
+            // 用户再滚/点加载更多可重试
+            if items.isEmpty {
+                errorText = error.localizedDescription
+            } else {
+                DiaryStore.shared.add(
+                    "首页加载更多失败，保留现有内容：\(error.localizedDescription)"
+                )
+            }
         }
+    }
+
+    /// 后台预拉下一页（只网格、单路串行、延迟 0.4
+    /// 秒避开当前页封面渲染）：滚到尾部时 loadNextPage
+    /// 直接消费缓存。切类别/切源后旧预拉作废
+    @MainActor
+    private func schedulePrefetchNextPage() {
+        guard stationMode == .grid, hasMore, !prefetchingNext, !loadingMore,
+              let provider = store.currentProvider() else { return }
+        let category = selectedCategory
+        let next = page + 1
+        guard !(prefetchedNextCategory == category
+            && prefetchedNextPage == next
+            && !prefetchedNextItems.isEmpty) else { return }
+        let moduleId = provider.manifest.id
+        prefetchingNext = true
+        Task { @MainActor in
+            defer { prefetchingNext = false }
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard store.currentSourceId == moduleId,
+                  selectedCategory == category,
+                  page + 1 == next, hasMore, !loadingMore else { return }
+            if let result = try? await provider.catalogPage(
+                page: next, category: category,
+                timeout: Self.homeCallTimeout
+            ), selectedCategory == category,
+               store.currentSourceId == moduleId {
+                prefetchedNextCategory = category
+                prefetchedNextPage = next
+                prefetchedNextItems = Self.deduped(result.items)
+                prefetchedNextHasMore = result.hasMore
+            }
+        }
+    }
+
+    /// 切类别统一入口（点胶囊/左右滑共用）：缓存新
+    /// 鲜（90 秒内）直接上屏不再发请求，只预拉相邻
+    /// 类别与下一页；缓存旧/无缓存才后台刷新第一页
+    @MainActor
+    private func selectCategory(_ categoryId: String) {
+        guard selectedCategory != categoryId else { return }
+        Haptics.selection()
+        withAnimation(GlassAnim.select) {
+            selectedCategory = categoryId
+        }
+        prefetchedNextItems = []
+        prefetchedNextPage = 0
+        if applyCachedCategory(categoryId) {
+            prefetchNeighborCategory()
+            schedulePrefetchNextPage()
+        } else {
+            Task { await loadFirstPage(keepItemsOnFailure: true) }
+        }
+    }
+
+    /// 左右滑切类别：左滑下一类、右滑上一类；横向
+    /// 位移 >70 且两倍于纵向才算，防与纵滚/点按误触
+    @MainActor
+    private func handleCategorySwipe(_ translation: CGSize) {
+        guard stationMode == .grid, categories.count > 1,
+              abs(translation.width) > 70,
+              abs(translation.width) > abs(translation.height) * 2,
+              Date().timeIntervalSince(lastCategorySwipe) > 0.5,
+              let index = categories.firstIndex(
+                  where: { $0.id == selectedCategory }
+              ) else { return }
+        let target = translation.width < 0 ? index + 1 : index - 1
+        guard categories.indices.contains(target) else { return }
+        lastCategorySwipe = Date()
+        selectCategory(categories[target].id)
     }
 
     /// 封面预取（修复轮 15，F4；夜班精简改窗口式）：
@@ -742,8 +857,10 @@ struct HomeView: View {
     /// 切分类缓存先行：命中内存缓存立即上屏（后台
     /// 刷新替换）；未命中清旧分类条目走骨架，不再
     /// 顶着旧分类内容等网络
+    /// 返回缓存是否新鲜（90 秒内）：新鲜则切类别
+    /// 不再发第一页请求，左右滑来回切零等待
     @MainActor
-    private func applyCachedCategory(_ categoryId: String) {
+    private func applyCachedCategory(_ categoryId: String) -> Bool {
         page = 1
         errorText = nil
         if let cached = PageDataCache.list(
@@ -756,15 +873,18 @@ struct HomeView: View {
             itemsModuleId = store.currentSourceId
             hasMore = cached.hasMore
             prefetchCovers()
+            return Date().timeIntervalSince(cached.savedAt) < 90
         } else {
             items = []
             hasMore = false
+            return false
         }
     }
 
-    /// 预加载相邻分类第一页（只网格模式、只一条、
-    /// 延迟 0.8 秒避开当前页封面/渲染）：切过去即
-    /// 缓存秒显。已有缓存不发请求，源保护不扇出
+    /// 预加载相邻分类第一页（只网格模式、左右两边
+    /// 串行各一条、延迟 0.8 秒避开当前页封面/渲染）：
+    /// 左右滑切过去即缓存秒显。已有缓存不发请求，
+    /// 串行不扇出、源保护
     @MainActor
     private func prefetchNeighborCategory() {
         guard stationMode == .grid,
@@ -774,33 +894,35 @@ struct HomeView: View {
               ) else { return }
         let moduleId = provider.manifest.id
         let current = selectedCategory
-        let neighbor = [index + 1, index - 1]
+        let neighbors = [index + 1, index - 1]
             .filter { categories.indices.contains($0) }
             .map { categories[$0].id }
-            .first {
+            .filter {
                 PageDataCache.list(
                     key: PageDataCache.catalogKey(
                         moduleId: moduleId, category: $0
                     )
                 ) == nil
             }
-        guard let neighbor else { return }
+        guard !neighbors.isEmpty else { return }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 800_000_000)
-            guard store.currentSourceId == moduleId,
-                  selectedCategory == current,
-                  !loading, !loadingMore else { return }
-            if let result = try? await provider.catalogPage(
-                page: 1, category: neighbor,
-                timeout: Self.homeCallTimeout
-            ) {
-                PageDataCache.storeList(
-                    key: PageDataCache.catalogKey(
-                        moduleId: moduleId, category: neighbor
-                    ),
-                    items: Self.deduped(result.items),
-                    hasMore: result.hasMore
-                )
+            for neighbor in neighbors {
+                guard store.currentSourceId == moduleId,
+                      selectedCategory == current,
+                      !loading, !loadingMore else { return }
+                if let result = try? await provider.catalogPage(
+                    page: 1, category: neighbor,
+                    timeout: Self.homeCallTimeout
+                ) {
+                    PageDataCache.storeList(
+                        key: PageDataCache.catalogKey(
+                            moduleId: moduleId, category: neighbor
+                        ),
+                        items: Self.deduped(result.items),
+                        hasMore: result.hasMore
+                    )
+                }
             }
         }
     }
