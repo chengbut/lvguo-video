@@ -2519,7 +2519,8 @@ private fun StoreModuleCard(
 
 /**
  * 资源页（对齐 iOS ResourcesView）：只剩站源模块与商店——
- * 商店安装/更新、手动安装、已安装模块管理（设当前/启停/
+ * 已安装模块在顶部（318 挪入资源页首位），商店随后、
+ * 手动安装最后；已安装管理（设当前/启停/
  * 首页展示/登录/卸载，卸载先确认并说明保留数据）。
  */
 @Composable
@@ -2625,133 +2626,6 @@ fun ResourcesScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item {
-                Row(
-                    Modifier.padding(start = 4.dp, top = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "模块商店", fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    GlassChip("刷新") { onRefreshCatalog() }
-                }
-            }
-            if (catalogLoading && catalogItems.isEmpty()) {
-                item {
-                    Row(
-                        Modifier.padding(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CircularProgressIndicator(
-                            Modifier.size(18.dp), strokeWidth = 2.dp,
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            "正在拉取模块索引…", fontSize = 14.sp,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                        )
-                    }
-                }
-            } else if (catalogError.isNotEmpty() &&
-                catalogItems.isEmpty()
-            ) {
-                item {
-                    GlassCard(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(16.dp)) {
-                            Text(
-                                "模块索引拉取失败", fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                catalogError, fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme
-                                    .onSurfaceVariant,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            Button(onClick = onRefreshCatalog) {
-                                Text("重试")
-                            }
-                        }
-                    }
-                }
-            } else if (catalogItems.isEmpty()) {
-                item {
-                    Text(
-                        "商店暂无模块。", fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme
-                            .onSurfaceVariant,
-                        modifier = Modifier.padding(4.dp),
-                    )
-                }
-            }
-            if (catalogError.isNotEmpty() &&
-                catalogItems.isNotEmpty()
-            ) {
-                item {
-                    Text(
-                        "索引刷新失败，显示上次列表：$catalogError",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.error,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(4.dp),
-                    )
-                }
-            }
-            items(
-                catalogItems,
-                key = { "s-" + it.module.id },
-            ) { item ->
-                StoreModuleCard(
-                    item = item,
-                    installed = modules.firstOrNull {
-                        it.id == item.module.id
-                    },
-                    onInstall = {
-                        if (item.module.adult) {
-                            pendingAdultInstall = item
-                        } else {
-                            startStoreInstall(item)
-                        }
-                    },
-                    onSetCurrent = onSetCurrent,
-                )
-            }
-            item {
-                Text(
-                    "手动安装", fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 4.dp, top = 8.dp),
-                )
-            }
-            item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        installUrl, { installUrl = it }, Modifier.weight(1f),
-                        placeholder = { Text("模块包 URL（.zip）") },
-                        singleLine = true,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    ModuleCapsuleButton(
-                        text = "安装", prominent = true,
-                        onClick = {
-                            if (installUrl.isNotBlank()) {
-                                onInstallFromUrl(installUrl.trim())
-                                installUrl = ""
-                            }
-                        },
-                    )
-                    ModuleCapsuleButton(
-                        text = "选文件", onClick = onInstallFromFile,
-                    )
-                }
-            }
             item {
                 Text(
                     "已安装模块", fontSize = 13.sp,
@@ -2904,6 +2778,133 @@ fun ResourcesScreen(
                             }
                         }
                     }
+                }
+            }
+            item {
+                Row(
+                    Modifier.padding(start = 4.dp, top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "模块商店", fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    GlassChip("刷新") { onRefreshCatalog() }
+                }
+            }
+            if (catalogLoading && catalogItems.isEmpty()) {
+                item {
+                    Row(
+                        Modifier.padding(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(
+                            Modifier.size(18.dp), strokeWidth = 2.dp,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            "正在拉取模块索引…", fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                }
+            } else if (catalogError.isNotEmpty() &&
+                catalogItems.isEmpty()
+            ) {
+                item {
+                    GlassCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp)) {
+                            Text(
+                                "模块索引拉取失败", fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                catalogError, fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Button(onClick = onRefreshCatalog) {
+                                Text("重试")
+                            }
+                        }
+                    }
+                }
+            } else if (catalogItems.isEmpty()) {
+                item {
+                    Text(
+                        "商店暂无模块。", fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        modifier = Modifier.padding(4.dp),
+                    )
+                }
+            }
+            if (catalogError.isNotEmpty() &&
+                catalogItems.isNotEmpty()
+            ) {
+                item {
+                    Text(
+                        "索引刷新失败，显示上次列表：$catalogError",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(4.dp),
+                    )
+                }
+            }
+            items(
+                catalogItems,
+                key = { "s-" + it.module.id },
+            ) { item ->
+                StoreModuleCard(
+                    item = item,
+                    installed = modules.firstOrNull {
+                        it.id == item.module.id
+                    },
+                    onInstall = {
+                        if (item.module.adult) {
+                            pendingAdultInstall = item
+                        } else {
+                            startStoreInstall(item)
+                        }
+                    },
+                    onSetCurrent = onSetCurrent,
+                )
+            }
+            item {
+                Text(
+                    "手动安装", fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 4.dp, top = 8.dp),
+                )
+            }
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        installUrl, { installUrl = it }, Modifier.weight(1f),
+                        placeholder = { Text("模块包 URL（.zip）") },
+                        singleLine = true,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    ModuleCapsuleButton(
+                        text = "安装", prominent = true,
+                        onClick = {
+                            if (installUrl.isNotBlank()) {
+                                onInstallFromUrl(installUrl.trim())
+                                installUrl = ""
+                            }
+                        },
+                    )
+                    ModuleCapsuleButton(
+                        text = "选文件", onClick = onInstallFromFile,
+                    )
                 }
             }
         }

@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 317 // 震动修无感 时长幅度加强 懒重试
+        versionCode = 318 // 已安装模块挪资源页顶部 含317震动商店防缓存
         versionName = "2.6.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
