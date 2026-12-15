@@ -435,7 +435,7 @@ var y: Double
 }
 
 private func laneCount(size: CGSize) -> Int {
-    let laneHeight = 16 * preferences.scale + 10
+    let laneHeight = max(26, 16 * preferences.scale * 1.45)
     return max(
         1, Int(size.height * preferences.coverageFraction / laneHeight)
     )
@@ -447,34 +447,87 @@ private func laneKey(size: CGSize) -> String {
         + "|\(preferences.speed)|\(preferences.coverage)"
 }
 
-/// 全集轨道分配（与旧版逐帧算法完全一致，只是
-/// 算一次缓存）：按出生顺序贪心放进「上一条已
-/// 离开安全间隔」的轨道
+/// 弹幕文本宽度估算（轨道分配与定位共用同一口径）：
+/// ASCII 约 0.6em、其余（汉字/emoji）约 1.05em，
+/// 再留描边/加粗余量，宁可估宽不估窄——估窄
+/// 是同轨道追尾重叠的来源之一
+nonisolated private static func textWidth(
+    _ text: String, scale: Double
+) -> Double {
+    var em = 0.0
+    for scalar in text.unicodeScalars {
+        if scalar == " " {
+            em += 0.35
+        } else if scalar.isASCII {
+            em += 0.6
+        } else {
+            em += 1.05
+        }
+    }
+    return em * 16 * scale + 16
+}
+
+/// 轨道占用状态：上一条的出生时刻与宽度。
+/// 防重叠要同时满足两条（长弹幕像素速度更快，
+/// 只保证「尾巴进屏」不够，后条会中途追尾）：
+/// 1. 入口间隔：前条尾巴完全进屏并留间隙后，
+///    后条头部才能进屏；
+/// 2. 追尾间隔：前条离屏时刻，后条头部仍在
+///    屏内右侧留间隙（等价于全程不追上）。
+private struct LaneState {
+    var lastBirthMS = -Double.greatestFiniteMagnitude
+    var lastWidth = 0.0
+}
+
+/// 为一条弹幕挑轨道：挑不到返回 -1（丢弃该条，
+/// 宁可少显示也不重叠；旧版哈希硬塞必重叠）
+nonisolated private static func assignLane(
+    birthMS: Double, width textW: Double,
+    screenWidth: Double, travel: Double,
+    lanes: inout [LaneState]
+) -> Int {
+    let gap = 24.0 // 同轨道前后最小像素间隙
+    for candidate in lanes.indices {
+        let state = lanes[candidate]
+        if state.lastBirthMS == -Double.greatestFiniteMagnitude {
+            lanes[candidate] = LaneState(
+                lastBirthMS: birthMS, lastWidth: textW
+            )
+            return candidate
+        }
+        let delta = (birthMS - state.lastBirthMS) / 1000
+        // 入口：前条尾巴进屏 gap 像素所需时间
+        let entryNeed = travel
+            * (state.lastWidth + gap) / (screenWidth + state.lastWidth)
+        // 追尾：前条离屏时后条头部距左缘 >= gap
+        let catchNeed = travel
+            * (textW + gap) / (screenWidth + textW)
+        if delta >= max(entryNeed, catchNeed) + 0.15 {
+            lanes[candidate] = LaneState(
+                lastBirthMS: birthMS, lastWidth: textW
+            )
+            return candidate
+        }
+    }
+    return -1
+}
+
+/// 全集轨道分配：按出生顺序贪心放进满足入口+
+/// 追尾双间隔的轨道；全满的条目记 -1 不显示
 nonisolated private static func computeLanes(
     items: [DanmakuItem], laneCount: Int,
     width: Double, scale: Double, speed: Double
 ) -> [Int] {
     let travel = baseTravel / speed
-    var laneFreeAt: [Double] = Array(
-        repeating: -Double.greatestFiniteMagnitude, count: laneCount
-    )
+    var states = Array(repeating: LaneState(), count: laneCount)
     var lanes: [Int] = []
     lanes.reserveCapacity(items.count)
     for item in items {
-        let textWidth = Double(item.displayText.count)
-            * 16 * scale * 0.98 + 8
-        var lane = -1
-        for candidate in 0..<laneCount
-        where Double(item.timeMS) >= laneFreeAt[candidate] {
-            lane = candidate
-            break
-        }
-        if lane < 0 {
-            lane = (item.id.hashValue % laneCount + laneCount) % laneCount
-        }
-        let spacing = (textWidth / (width + textWidth)) * travel
-        laneFreeAt[lane] = Double(item.timeMS) + (spacing + 0.4) * 1000
-        lanes.append(lane)
+        lanes.append(assignLane(
+            birthMS: Double(item.timeMS),
+            width: textWidth(item.displayText, scale: scale),
+            screenWidth: width, travel: travel, lanes: &states
+        ))
     }
     return lanes
 }
@@ -484,7 +537,7 @@ at time: Double, size: CGSize, lanes: [Int]?
 ) -> [VisibleEntry] {
 let travel = Self.baseTravel / preferences.speed
 let nowMS = time * 1000
-let laneHeight = 16 * preferences.scale + 10
+let laneHeight = max(26, 16 * preferences.scale * 1.45)
 let count = laneCount(size: size)
 let items = controller.items
 // 条目按 timeMS 排序（process 保证）：二分定位
@@ -502,34 +555,27 @@ while low < high {
 }
 // 缓存未就绪（首帧/刚旋转）时窗口内临时贪心
 // 分配，缓存算好后下一帧切回全集口径
-var laneFreeAt: [Double] = Array(
-    repeating: -Double.greatestFiniteMagnitude, count: count
-)
+var laneStates = Array(repeating: LaneState(), count: count)
 var entries: [VisibleEntry] = []
 for index in low..<items.count {
     let item = items[index]
     if Double(item.timeMS) > nowMS { break }
     let age = (nowMS - Double(item.timeMS)) / 1000
-    let textWidth = Double(item.displayText.count)
-        * 16 * preferences.scale * 0.98 + 8
+    let textWidth = Self.textWidth(
+        item.displayText, scale: preferences.scale
+    )
     let lane: Int
     if let lanes, index < lanes.count {
-        lane = min(max(lanes[index], 0), count - 1)
+        lane = lanes[index]
     } else {
-        var picked = -1
-        for candidate in 0..<count
-        where Double(item.timeMS) >= laneFreeAt[candidate] {
-            picked = candidate
-            break
-        }
-        if picked < 0 {
-            picked = (item.id.hashValue % count + count) % count
-        }
-        let spacing = (textWidth / (size.width + textWidth)) * travel
-        laneFreeAt[picked] =
-            Double(item.timeMS) + (spacing + 0.4) * 1000
-        lane = picked
+        lane = Self.assignLane(
+            birthMS: Double(item.timeMS), width: textWidth,
+            screenWidth: size.width, travel: travel,
+            lanes: &laneStates
+        )
     }
+    // 轨道全满被丢弃的条目不显示，防重叠
+    if lane < 0 || lane >= count { continue }
     let progress = age / travel
     let x = size.width + textWidth / 2
         - progress * (size.width + textWidth)
