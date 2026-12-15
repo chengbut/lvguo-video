@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.11",
+  "version": "4.0.12",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.11.zip",
-  "sha256": "6d2136e20beed8b7399e0061e265233e0e3e5456508a75df08b021f2fe5f858e",
-  "size": 284225,
-  "released_at": "2026-12-15T15:48:45.273213+00:00",
-  "note": "4.0.11 内置题材兜底表(官方实测167项):题材接口404时类别恒为推荐/发现/都市日常/都市脑洞/剧情…与iOS一致;题材页404降级出内容。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.12.zip",
+  "sha256": "c7667f8895d2740147b4bfb413e5dd661740b678216a8ef0a89d2ed88bf1d41f",
+  "size": 285066,
+  "released_at": "2026-12-15T16:11:53.478644+00:00",
+  "note": "4.0.12 题材页404降级landpage题材维度出对应内容;账号读404四路降级修同步/头像;头像稳定地址优先。"
 }
