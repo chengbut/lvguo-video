@@ -64,8 +64,47 @@ import androidx.compose.ui.viewinterop.AndroidView
 fun LoginWebViewScreen(
     moduleName: String,
     url: String,
-    onClose: () -> Unit = {},
+    // 309 登录桥：UA 与模块 fetch 一致（模块给的或宿主
+    // 默认 UA）；cookieHosts 非空时关页导出该域 Cookie
+    userAgent: String = "",
+    cookieHosts: List<String> = emptyList(),
+    onClose: (String, String) -> Unit = { _, _ -> },
 ) {
+    val effectiveUa = userAgent.ifEmpty {
+        com.lvguo.video.module.HostBridge.DEFAULT_USER_AGENT
+    }
+    fun closeWithCookies() {
+        if (cookieHosts.isEmpty()) {
+            onClose("", effectiveUa)
+            return
+        }
+        // 全量导出声明域 Cookie（通配域展开 www/裸域），
+        // 按名去重后拼 header 交数据层转模块 importCookie；
+        // 值不进日记、不落盘
+        val manager = CookieManager.getInstance()
+        manager.flush()
+        val merged = LinkedHashMap<String, String>()
+        for (host in cookieHosts) {
+            val bare = host.removePrefix("*.")
+            for (candidate in listOf(bare, "www.$bare")) {
+                val header = manager.getCookie(
+                    "https://$candidate/",
+                ) ?: continue
+                for (part in header.split(";")) {
+                    val kv = part.trim()
+                    val eq = kv.indexOf('=')
+                    if (eq > 0) {
+                        merged[kv.substring(0, eq)] =
+                            kv.substring(eq + 1)
+                    }
+                }
+            }
+        }
+        val cookieHeader = merged.entries.joinToString("; ") {
+            it.key + "=" + it.value
+        }
+        onClose(cookieHeader, effectiveUa)
+    }
     var loadError by remember { mutableStateOf("") }
     var loginWebViewRef by remember { mutableStateOf<WebView?>(null) }
     var autoRetryCount by remember { mutableStateOf(0) }
@@ -78,7 +117,7 @@ fun LoginWebViewScreen(
         ) {
             Box(
                 Modifier.glassSurface(RoundedCornerShape(50), elevation = 2.dp)
-                    .clickable { onClose() }
+                    .clickable { closeWithCookies() }
                     .padding(horizontal = 14.dp, vertical = 11.dp)
             ) { Text("完成", fontSize = 15.sp, fontWeight = FontWeight.Medium) }
             Spacer(Modifier.width(12.dp))
@@ -139,10 +178,10 @@ fun LoginWebViewScreen(
                     // 点了新窗口链接会毫无反应、登录流程直接断掉
                     settings.setSupportMultipleWindows(true)
                     settings.javaScriptCanOpenWindowsAutomatically = true
-                    // 去掉 WebView 的 "; wv" 标记：部分登录服务
-                    // 对内嵌 WebView UA 直接拒绝发码/验码
-                    settings.userAgentString = settings.userAgentString
-                        .replace("; wv", "")
+                    // 309 UA 一致：登录 WebView 与模块 fetch/
+                    // 播放同 UA，会话不因 UA 跳变被风控/失效；
+                    // 也不带 "; wv" 内嵌标记
+                    settings.userAgentString = effectiveUa
                     val loginWebView = this
                     CookieManager.getInstance().apply {
                         setAcceptCookie(true)

@@ -265,16 +265,38 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * 306 操作震动：主窗口任何触摸（点按/滑动/长按/双击的
-     * 每次按下）都震一下，设置「操作震动」开关控制；弹窗
-     * 独立窗口由 Modifier.hapticTouch() 补。
-     */
+    // 309 滑动不震：只认点按（按下后位移不超触摸阈值、
+    // 抬起时震），滑动/拖拽/多指手势全程不震
+    private var hapticDownX = 0f
+    private var hapticDownY = 0f
+    private var hapticTapCandidate = false
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (ev.actionMasked == MotionEvent.ACTION_DOWN ||
-            ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN
-        ) {
-            com.lvguo.video.data.LvHaptics.tick()
+        val slop = android.view.ViewConfiguration.get(this)
+            .scaledTouchSlop.toFloat()
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                hapticDownX = ev.x
+                hapticDownY = ev.y
+                hapticTapCandidate = true
+            }
+            MotionEvent.ACTION_POINTER_DOWN ->
+                hapticTapCandidate = false
+            MotionEvent.ACTION_MOVE -> {
+                if (kotlin.math.abs(ev.x - hapticDownX) > slop ||
+                    kotlin.math.abs(ev.y - hapticDownY) > slop
+                ) {
+                    hapticTapCandidate = false
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (hapticTapCandidate) {
+                    com.lvguo.video.data.LvHaptics.tick()
+                }
+                hapticTapCandidate = false
+            }
+            MotionEvent.ACTION_CANCEL ->
+                hapticTapCandidate = false
         }
         return super.dispatchTouchEvent(ev)
     }
@@ -1046,7 +1068,11 @@ fun LvguoApp(
                     login != null -> LoginWebViewScreen(
                         moduleName = login.moduleName,
                         url = login.url,
-                        onClose = { appState.onLoginClosed() },
+                        userAgent = login.userAgent,
+                        cookieHosts = login.cookieHosts,
+                        onClose = { cookie, ua ->
+                            appState.onLoginClosed(cookie, ua)
+                        },
                     )
                     req != null -> {
                         val effective = if (

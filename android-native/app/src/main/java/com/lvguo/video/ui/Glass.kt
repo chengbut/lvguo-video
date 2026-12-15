@@ -44,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToDown
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -731,11 +732,41 @@ fun GlassBottomBar(
  * 遍监听按下补震；不消费事件，点击/滑动照常。
  */
 fun Modifier.hapticTouch(): Modifier = pointerInput(Unit) {
+    // 309 滑动不震：同主窗口口径，只认点按抬起震，
+    // 位移超阈值/多指即取消候选
     awaitPointerEventScope {
+        var downPosition: androidx.compose.ui.geometry.Offset? =
+            null
+        var candidate = false
         while (true) {
             val event = awaitPointerEvent(PointerEventPass.Initial)
-            if (event.changes.any { it.changedToDown() }) {
-                com.lvguo.video.data.LvHaptics.tick()
+            val changes = event.changes
+            when {
+                changes.size > 1 -> candidate = false
+                changes.any { it.changedToDown() } -> {
+                    downPosition = changes.first().position
+                    candidate = true
+                }
+                changes.any { it.changedToUp() } -> {
+                    if (candidate) {
+                        com.lvguo.video.data.LvHaptics.tick()
+                    }
+                    candidate = false
+                    downPosition = null
+                }
+                candidate && downPosition != null -> {
+                    val pos = changes.first().position
+                    val slop = viewConfiguration.touchSlop
+                    if (kotlin.math.abs(
+                            pos.x - downPosition.x,
+                        ) > slop ||
+                        kotlin.math.abs(
+                            pos.y - downPosition.y,
+                        ) > slop
+                    ) {
+                        candidate = false
+                    }
+                }
             }
         }
     }

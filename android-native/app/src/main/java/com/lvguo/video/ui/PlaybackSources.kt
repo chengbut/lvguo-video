@@ -454,7 +454,9 @@ private class ProxyHttpDataSource(
         close()
         transferInitializing(dataSpec)
         var currentUrl = dataSpec.uri.toString()
-        val originalHost = runCatching { URL(currentUrl).host }.getOrNull()
+        // 309 重定向 cookie 按上一跳主机判定（CDN A->B->B
+        // 第二跳同主机应带 cookie，旧版比原始主机误剥）
+        var previousHost: String? = null
         var redirects = 0
         while (true) {
             val conn = ProxySettings.openHttp(currentUrl, sourceId)
@@ -464,8 +466,11 @@ private class ProxyHttpDataSource(
             conn.readTimeout = 15_000
             // 手动跟随重定向（含跨协议）；自动跟随不跨 http/https
             conn.instanceFollowRedirects = false
-            val sameHost = runCatching { URL(currentUrl).host }.getOrNull() ==
-                originalHost
+            val currentHost =
+                runCatching { URL(currentUrl).host }.getOrNull()
+            val sameHost = previousHost == null ||
+                currentHost == previousHost
+            previousHost = currentHost
             defaultProperties.forEach { (k, v) ->
                 // 跨主机重定向不带 Cookie/Authorization，防凭证外泄
                 if (sameHost ||

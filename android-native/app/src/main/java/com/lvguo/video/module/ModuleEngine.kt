@@ -101,7 +101,7 @@ class ModuleEngine(
     private val appContext: AndroidContext,
 ) {
     /** provider 级共享状态：缓存/票据/日志/exclusive 锁（同 iOS ModuleSharedState）。 */
-    private val bridge = HostBridge(manifest, stateDirectory)
+    private val bridge = HostBridge(manifest, stateDirectory, appContext)
 
     /** Rhino 加载已确认失败：后续实例直接走 WebView，不再重复解析报错。 */
     @Volatile private var rhinoLoadFailed = false
@@ -1186,6 +1186,7 @@ private object DeadlineContextFactory : ContextFactory() {
 class HostBridge(
     private val manifest: ModuleManifest,
     private val stateDirectory: File,
+    private val appContext: AndroidContext? = null,
 ) {
     private val logs = ArrayDeque<String>()
     private val cache = ConcurrentHashMap<String, Pair<String, Long>>()
@@ -1307,12 +1308,36 @@ class HostBridge(
                 val acceptable = anyStatus || acceptedByList ||
                     (outcome.status in 200..299 && !blocked)
                 if (!acceptable) {
-                    envelope(
-                        "error" to responseErrorText(host, outcome.status, reason),
-                        "status" to outcome.status,
-                        "bodyText" to String(outcome.data, Charsets.UTF_8),
-                        "blocked" to blocked,
-                    )
+                    // 309 anyStatus 审计：错误信封也带响应头
+                    // （小写键数组），anyStatus=false 时模块
+                    // 仍能从异常读 set-cookie/location
+                    val errorHeaderObj = JSONObject()
+                    val errorMerged =
+                        LinkedHashMap<String, JSONArray>()
+                    for ((k, v) in outcome.headers) {
+                        val arr = errorMerged.getOrPut(
+                            k.lowercase(),
+                        ) { JSONArray() }
+                        for (value in v) arr.put(value)
+                    }
+                    for ((k, v) in errorMerged) {
+                        errorHeaderObj.put(k, v)
+                    }
+                    JSONObject()
+                        .put(
+                            "error",
+                            responseErrorText(
+                                host, outcome.status, reason,
+                            ),
+                        )
+                        .put("status", outcome.status)
+                        .put(
+                            "bodyText",
+                            String(outcome.data, Charsets.UTF_8),
+                        )
+                        .put("blocked", blocked)
+                        .put("headers", errorHeaderObj)
+                        .toString()
                 } else {
                     val result = JSONObject()
                         .put("status", outcome.status)
@@ -1340,6 +1365,132 @@ class HostBridge(
                 }
             }
         }
+    }
+
+    /**
+     * 309 搜索 WebView 桥 host.webViewFetch({url, script?,
+     * timeoutMs?, userAgent?, cookie?})：隐藏 WebView 真
+     * 渲染页面（官方搜索页 JS 渲染/风控页兜底），同步等
+     * 加载完成回 {body, url}；script 给了就求值取字符串
+     * 结果，没给取 outerHTML。UA 与模块 fetch 一致（缺省
+     * DEFAULT_USER_AGENT），cookie 可注入登录态。域名
+     * 仍走清单白名单，超时封顶 12s，模块线程阻塞等待、
+     * WebView 在主线程建/毁。
+     */
+    fun webViewFetchEnvelope(json: Any?): String {
+        val payload = parsePayload(json)
+            ?: return envelope("error" to "请求参数无效")
+        val urlString = ModuleJson.str(payload.opt("url"))
+        val url = try { URL(urlString) } catch (e: Exception) { null }
+        val host = url?.host.orEmpty()
+        if (url == null || host.isEmpty()) {
+            return envelope("error" to "请求地址无效")
+        }
+        if (!manifest.allowsHost(host)) {
+            return envelope("error" to "模块清单未声明访问 $host")
+        }
+        val context = appContext
+            ?: return envelope("error" to "WebView 桥不可用")
+        val script = ModuleJson.str(payload.opt("script"))
+            .ifEmpty { "document.documentElement.outerHTML" }
+        val userAgent = ModuleJson.str(payload.opt("userAgent"))
+            .ifEmpty { DEFAULT_USER_AGENT }
+        val cookie = ModuleJson.str(payload.opt("cookie"))
+        val timeoutMs = ModuleJson.int(payload.opt("timeoutMs"))
+            .let { if (it > 0) minOf(it, 12_000) else 10_000 }
+        val latch = CountDownLatch(1)
+        var resultBody = ""
+        var resultUrl = urlString
+        var resultError = ""
+        var webViewRef: WebView? = null
+        Handler(Looper.getMainLooper()).post {
+            try {
+                val webView = WebView(context)
+                webViewRef = webView
+                webView.settings.javaScriptEnabled = true
+                webView.settings.domStorageEnabled = true
+                webView.settings.allowFileAccess = false
+                webView.settings.allowContentAccess = false
+                webView.settings.userAgentString = userAgent
+                val cookieManager =
+                    android.webkit.CookieManager.getInstance()
+                cookieManager.setAcceptCookie(true)
+                cookieManager.setAcceptThirdPartyCookies(
+                    webView, true,
+                )
+                if (cookie.isNotEmpty()) {
+                    for (part in cookie.split(";")) {
+                        val kv = part.trim()
+                        if (kv.contains("=")) {
+                            cookieManager.setCookie(urlString, kv)
+                        }
+                    }
+                    cookieManager.flush()
+                }
+                var evaluated = false
+                webView.webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(
+                        view: WebView?, finishedUrl: String?,
+                    ) {
+                        if (evaluated) return
+                        evaluated = true
+                        resultUrl = finishedUrl ?: urlString
+                        view?.evaluateJavascript(script) { value ->
+                            resultBody = try {
+                                org.json.JSONTokener(value ?: "")
+                                    .nextValue()?.toString() ?: ""
+                            } catch (e: Exception) {
+                                value ?: ""
+                            }
+                            latch.countDown()
+                        } ?: latch.countDown()
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: android.webkit.WebResourceError?,
+                    ) {
+                        if (request?.isForMainFrame == true &&
+                            !evaluated
+                        ) {
+                            evaluated = true
+                            resultError = "WebView 加载失败：" +
+                                (error?.description?.toString()
+                                    ?: "网络错误")
+                            latch.countDown()
+                        }
+                    }
+                }
+                webView.loadUrl(urlString)
+            } catch (e: Exception) {
+                resultError = "WebView 桥失败：${e.message}"
+                latch.countDown()
+            }
+        }
+        val finished = try {
+            latch.await(
+                timeoutMs.toLong(),
+                java.util.concurrent.TimeUnit.MILLISECONDS,
+            )
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        Handler(Looper.getMainLooper()).post {
+            webViewRef?.stopLoading()
+            webViewRef?.destroy()
+        }
+        if (!finished) {
+            return envelope("error" to "WebView 桥超时")
+        }
+        if (resultError.isNotEmpty()) {
+            return envelope("error" to resultError)
+        }
+        return envelope(
+            "body" to resultBody.take(4 shl 20),
+            "url" to resultUrl,
+        )
     }
 
     // MARK: - host.fetchText（对齐 Go fetchProviderRequest 的候选/重试口径，简化版）
@@ -2255,6 +2406,8 @@ class WebBridge(private val bridge: HostBridge) {
         bridge.fetchEnvelope(json)
     @JavascriptInterface fun fetchTextEnvelope(json: String): String =
         bridge.fetchTextEnvelope(json)
+    @JavascriptInterface fun webViewFetchEnvelope(json: String): String =
+        bridge.webViewFetchEnvelope(json)
     @JavascriptInterface fun fetchPlaylistEnvelope(json: String): String =
         bridge.fetchPlaylistEnvelope(json)
     @JavascriptInterface fun webMediaEnvelope(
@@ -2391,6 +2544,7 @@ function __throwFetchError(env) {
   e.status = env.status || 0;
   e.body = env.bodyText !== undefined ? env.bodyText : (env.body || '');
   e.blocked = !!env.blocked;
+  e.headers = env.headers || {};
   e.oversized = !!env.oversized;
   e.backoff = false;
   throw e;
@@ -2801,6 +2955,18 @@ var __hostObject = {
       noCache: !!request.noCache,
       body: request.body || '',
       mirrors: request.mirrors || []
+    })));
+    if (env.error) { throw new Error(env.error); }
+    return { body: env.body || '', url: env.url || '' };
+  },
+  webViewFetch: function (request) {
+    request = request || {};
+    var env = JSON.parse(__bridge.webViewFetchEnvelope(JSON.stringify({
+      url: String(request.url || ''),
+      script: request.script || '',
+      timeoutMs: request.timeoutMs || 0,
+      userAgent: request.userAgent || '',
+      cookie: request.cookie || ''
     })));
     if (env.error) { throw new Error(env.error); }
     return { body: env.body || '', url: env.url || '' };

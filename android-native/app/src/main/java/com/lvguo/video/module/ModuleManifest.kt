@@ -100,7 +100,7 @@ data class ModuleManifest(
             // 对应动作 loginPage/dailySync 等），认下来免得安装
             // 日记误报「未知能力」
             "loginPage", "qualityCheck", "dailySync",
-            "syncBidirectional", "officialQuality",
+            "syncBidirectional", "officialQuality", "cookieExport",
         )
 
         private val ID_PATTERN = Regex("^[a-z0-9][a-z0-9_-]{0,31}$")

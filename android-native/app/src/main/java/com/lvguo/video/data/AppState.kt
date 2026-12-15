@@ -62,7 +62,15 @@ import java.util.Date
 import java.util.Locale
 
 /** 模块登录页请求（宿主只开 WebView，不读 cookie/令牌）。 */
-data class LoginRequest(val moduleId: String, val moduleName: String, val url: String)
+data class LoginRequest(
+    val moduleId: String, val moduleName: String, val url: String,
+    // 309 登录桥：WebView 与模块 fetch 同 UA（模块 loginPage
+    // 可给 userAgent，缺省宿主默认 UA）；cookieHosts 非空时
+    // 关页导出该域 Cookie 交模块 importCookie（模块声明
+    // cookieExport 能力或 loginPage 回 cookieExport:true）
+    val userAgent: String = "",
+    val cookieHosts: List<String> = emptyList(),
+)
 
 /** 模块账号展示资料（status 查询结果，只进界面不落盘）。 */
 data class AccountProfile(
@@ -1013,26 +1021,12 @@ class AppState(context: Context) {
 
     /** 缓存分类表+选中上屏（含混排合成项维护与老版本缓存选中迁移）。 */
     private fun applyCachedCategories(cached: CatalogCache.Payload) {
-        val cachePredatesMixed = cached.categories.none {
-            it.id == MIXED_CATEGORY_ID
-        }
         categories = applyMixedCategory(cached.categories.map {
             UiCategory(it.id, it.name, it.group)
         })
         selectedCategoryId = cached.selectedCategory
-        // 老版本缓存（无合成项）默认选中是第一个真实分类，升级后改选
-        // 合成「推荐」；新版本缓存尊重用户原选中不动（同 iOS 2.2.14）
-        if (cachePredatesMixed &&
-            selectedCategoryId != MIXED_CATEGORY_ID &&
-            categories.any { it.id == MIXED_CATEGORY_ID }
-        ) {
-            val firstReal = categories.firstOrNull {
-                it.id != MIXED_CATEGORY_ID
-            }
-            if (firstReal != null && selectedCategoryId == firstReal.id) {
-                selectedCategoryId = MIXED_CATEGORY_ID
-            }
-        }
+        // 309 宿主不合成推荐：旧缓存选中合成项时回落
+        // 模块第一个分类
         if (categories.none { it.id == selectedCategoryId }) {
             selectedCategoryId = categories.firstOrNull()?.id ?: ""
         }
@@ -1590,24 +1584,11 @@ class AppState(context: Context) {
     private fun applyMixedCategory(
         cats: List<UiCategory>,
     ): List<UiCategory> {
-        val cats = cats.distinctBy { it.id }
-        val componentCount = mixedComponents(cats).size
-        val hasSynthetic = cats.any { it.id == MIXED_CATEGORY_ID }
-        // 308 类别按模块提供的来：模块自带推荐（红果
-        // recommend/黄果热门推荐）时不再合成第二个「推荐」
-        val moduleHasRecommend = cats.any {
-            it.id != MIXED_CATEGORY_ID && it.name.contains("推荐")
-        }
-        return when {
-            moduleHasRecommend && hasSynthetic ->
-                cats.filter { it.id != MIXED_CATEGORY_ID }
-            moduleHasRecommend -> cats
-            componentCount >= 2 && !hasSynthetic ->
-                listOf(UiCategory(MIXED_CATEGORY_ID, "推荐")) + cats
-            componentCount < 2 && hasSynthetic ->
-                cats.filter { it.id != MIXED_CATEGORY_ID }
-            else -> cats
-        }
+        // 309 分类/推荐由源决定：宿主不合成、不改写，
+        // 只呈现模块给的分类（原序）；旧缓存里的合成
+        // 「推荐」残留直接摘掉，选中回落由调用方处理
+        return cats.distinctBy { it.id }
+            .filter { it.id != MIXED_CATEGORY_ID }
     }
 
     /** 多页条目 1:1:1 轮流交错合并（对齐 iOS interleaved）。 */
@@ -4608,7 +4589,24 @@ class AppState(context: Context) {
                                 },
                         )
                         message = null
-                        loginRequest = LoginRequest(target.id, target.name, url)
+                        val loginUa = ModuleJson.str(
+                            dict?.opt("userAgent"),
+                        ).ifEmpty {
+                            ModuleJson.str(dict?.opt("ua"))
+                        }
+                        val wantCookieExport =
+                            dict?.optBoolean("cookieExport") == true ||
+                                dict?.optBoolean("exportCookies") == true ||
+                                "cookieExport" in manifest.capabilities
+                        loginRequest = LoginRequest(
+                            target.id, target.name, url,
+                            userAgent = loginUa,
+                            cookieHosts = if (wantCookieExport) {
+                                manifest.hosts
+                            } else {
+                                emptyList()
+                            },
+                        )
                     }
                     text.isNotEmpty() -> message = text
                     result is String && result.isNotEmpty() -> message = result
@@ -4696,6 +4694,41 @@ class AppState(context: Context) {
             .joinToString(", ")
     }
 
+    /**
+     * 清 WebView CookieManager 中声明域的全部 cookie：
+     * 读出 cookie 名后逐个写过期值（裸域/www/通配域都
+     * 清），返回清掉的条数。值不进日记。
+     */
+    private fun clearWebViewCookies(hosts: List<String>): Int {
+        val manager = android.webkit.CookieManager.getInstance()
+        var cleared = 0
+        for (host in hosts) {
+            val bare = host.removePrefix("*.")
+            for (candidate in listOf(bare, "www.$bare")) {
+                val header = manager.getCookie(
+                    "https://$candidate/",
+                ) ?: continue
+                for (part in header.split(";")) {
+                    val name = part.trim()
+                        .substringBefore("=").trim()
+                    if (name.isEmpty()) continue
+                    for (domain in listOf(candidate, ".$bare")) {
+                        manager.setCookie(
+                            "https://$candidate/",
+                            name + "=; Domain=" + domain +
+                                "; Path=/; Max-Age=0; " +
+                                "Expires=Thu, 01 Jan 1970 " +
+                                "00:00:00 GMT",
+                        )
+                    }
+                    cleared++
+                }
+            }
+        }
+        manager.flush()
+        return cleared
+    }
+
     /** 退出登录：调模块 logout 后以 status 复查为准，不假报成功。 */
     private fun logoutModuleAccount(module: UiModuleItem) {
         // 无账号能力不调 logout/status（残留资料直接清）
@@ -4728,6 +4761,23 @@ class AppState(context: Context) {
                     "已退出「${module.name}」登录"
                 }
                 if (!stillLoggedIn) {
+                    // 309 退出清 cookie：cookieExport 模块
+                    // （抖音）登录态在 WebView CookieManager
+                    // 里，退出必须连 WebView cookie 一起清，
+                    // 否则下次打开登录页仍是已登录、换号
+                    // 不了。按声明域逐个过期清掉，只记条数
+                    val manifest = manifestFor(module.id)
+                    if (manifest != null &&
+                        "cookieExport" in manifest.capabilities
+                    ) {
+                        val cleared = clearWebViewCookies(
+                            manifest.hosts,
+                        )
+                        DiaryStore.add(
+                            "退出清 WebView cookie：模块 " +
+                                module.id + " 条数=" + cleared,
+                        )
+                    }
                     // 界面立刻落到未登录，不等 status 刷新回来
                     // 才变（期间按钮文案/头像残留会误导）；保活
                     // 计时清零，下次登录后重新探测
@@ -4751,7 +4801,10 @@ class AppState(context: Context) {
      * 验明 loggedIn 才算登录成功并同步历史；没取回就把模块
      * 给的真实原因摆出来，不假报、不拿同步的模糊文案糊弄。
      */
-    fun onLoginClosed() {
+    fun onLoginClosed(
+        cookieHeader: String = "",
+        cookieUserAgent: String = "",
+    ) {
         val request = loginRequest ?: return
         loginRequest = null
         // 确认期间继续算登录进行中：feed 预载保持让路，
@@ -4804,7 +4857,27 @@ class AppState(context: Context) {
                         timeoutOutcome
                     }
                 }
-                var outcome = pullWithinBudget()
+                // 309 cookie 导出：登录页 Cookie 交模块
+                // importCookie 落盘会话（值不进日记，只记
+                // 条数）；导入成功即已登录，不再 pullSession
+                var outcome = PullSessionOutcome(false)
+                var imported = false
+                if (cookieHeader.isNotBlank()) {
+                    outcome = withContext(Dispatchers.IO) {
+                        importCookieBlocking(
+                            request.moduleId, cookieHeader,
+                            cookieUserAgent,
+                        )
+                    }
+                    DiaryStore.add(
+                        "登录 cookie 导出：模块 ${request.moduleId} " +
+                            "条数=" + cookieHeader.split(";")
+                                .count { it.contains("=") } +
+                            " 导入=" + outcome.loggedIn,
+                    )
+                    imported = outcome.loggedIn
+                }
+                if (!imported) outcome = pullWithinBudget()
                 // 有界退避（日记 #216/#223：登录页主框架
                 // 502 后会话迟迟不到，旧版只对 no-session
                 // 隔 2s/5s 重试、502 类 error 一次就停，
@@ -4920,6 +4993,53 @@ class AppState(context: Context) {
      * 判断就都拿不到分类。日记只记 reason/error/
      * serviceVersion，绝不记票据/会话值。
      */
+    /**
+     * 309 登录桥 cookie 导入：account("importCookie",
+     * {cookie, userAgent})，缺失退 accountEntry 同名动作；
+     * 返回 loggedIn 判定同 pullSession 口径。cookie 值
+     * 只进模块调用，绝不进日记/落盘（模块自己落盘会话）。
+     */
+    private fun importCookieBlocking(
+        moduleId: String,
+        cookieHeader: String,
+        userAgent: String,
+    ): PullSessionOutcome {
+        val engine = moduleStore.engineFor(moduleId)
+            ?: return PullSessionOutcome(false, "模块不可用")
+        val payload = JSONObject()
+            .put("cookie", cookieHeader)
+            .put("userAgent", userAgent)
+        val raw = try {
+            try {
+                engine.account("importCookie", payload)
+            } catch (e: Exception) {
+                if (e.message?.contains("超时") == true) throw e
+                engine.accountEntry("importCookie", payload)
+            }
+        } catch (e: Exception) {
+            return PullSessionOutcome(
+                false, e.message ?: "cookie 导入失败",
+            )
+        }
+        val nested = (raw as? JSONObject)?.optJSONObject("data")
+        val data = nested ?: try {
+            unwrapAccountEnvelope(raw)
+        } catch (e: Exception) {
+            null
+        }
+        val dict = data as? JSONObject
+        val loggedIn = dict?.optBoolean("loggedIn") == true ||
+            ModuleJson.str(dict?.opt("userId")).isNotEmpty()
+        return PullSessionOutcome(
+            loggedIn,
+            error = if (loggedIn) "" else {
+                ModuleJson.str(dict?.opt("error"))
+                    .ifEmpty { "cookie 导入未确认登录" }
+            },
+            reason = ModuleJson.str(dict?.opt("reason")),
+        )
+    }
+
     private fun pullSessionBlocking(moduleId: String): PullSessionOutcome {
         // 无登录能力模块不调 account/accountEntry
         // pullSession、不刷失败日记（日记 #216/#223）

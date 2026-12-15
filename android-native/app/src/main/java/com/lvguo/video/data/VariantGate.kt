@@ -430,7 +430,7 @@ object VariantGate {
         sourceId: String?,
     ): Fetched {
         var currentUrl = url
-        val originalHost = hostOf(url)
+        var previousHost: String? = null // 309 同播放源口径
         var redirects = 0
         while (true) {
             val conn = ProxySettings.openHttp(currentUrl, sourceId)
@@ -438,7 +438,10 @@ object VariantGate {
                 conn.connectTimeout = CONNECT_TIMEOUT_MS
                 conn.readTimeout = READ_TIMEOUT_MS
                 conn.instanceFollowRedirects = false
-                val sameHost = hostOf(currentUrl) == originalHost
+                val currentHost = hostOf(currentUrl)
+                val sameHost = previousHost == null ||
+                    currentHost == previousHost
+                previousHost = currentHost
                 headers.forEach { (name, value) ->
                     // Range 由探测自己定，Host/Content-Length 交给连接层
                     if (name.isNotBlank() && value.isNotBlank() &&
