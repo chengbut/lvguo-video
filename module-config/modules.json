@@ -13,12 +13,12 @@
     {
       "id": "hgai",
       "name": "黄果短剧",
-      "version": "2.1.7",
+      "version": "2.1.8",
       "description": "黄果短剧：国内子域直连优先，发布页多源自动发现最新线路（根域轮换不用改包），JSON 接口全量分类/专题/标签/三榜单/搜索联想，720p HLS 播放，取流直达不探活",
       "adult": true,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/hgai.zip",
-      "sha256": "28dc948069d623aef5742c72098499a51816d8c81d2c615eb9ea8c1ffb89c8b2",
-      "size": 15695
+      "sha256": "100da35b32e81a2d9cfdf882050434ba145bddad37af599e446f5a8cf56d0caa",
+      "size": 16722
     },
     {
       "id": "ai2048",
