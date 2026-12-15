@@ -540,7 +540,7 @@ fun GlassBottomBar(
             scaleX = dragScale; scaleY = dragScale
         }
         .navigationBarsPadding()
-        .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+        .padding(start = 20.dp, end = 20.dp, bottom = 10.dp) // 301 微信式悬浮胶囊边距
         .shadow(
             8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
             ambientColor = Color.Black.copy(alpha = if (dark) 0.25f else 0.12f),
@@ -554,7 +554,7 @@ fun GlassBottomBar(
                 when {
                     dark && realBlur -> Color.Black.copy(alpha = 0.08f)
                     dark -> Color.Black.copy(alpha = 0.55f)
-                    realBlur -> Color.White.copy(alpha = 0.08f)
+                    realBlur -> Color.White.copy(alpha = 0.20f) // 301 奶白磨砂
                     else -> Color.White.copy(alpha = 0.72f)
                 }
             ),
@@ -564,7 +564,7 @@ fun GlassBottomBar(
             // 273 Kyant 口径：真玻璃只给底栏/搜索等静态面，
             // blur 压到 8dp（2-8 档）保流畅；视频上走假玻璃
             // （glassSurface 渐变+折射边，不做 backdrop 采样）
-            blurRadius = 8.dp,
+            blurRadius = 12.dp, // 301 微信式磨砂
             noiseFactor = 0f,
         )
     }
@@ -628,7 +628,7 @@ fun GlassBottomBar(
                     // 动画值在布局/绘制相位读，不逐帧重组整条底栏
                     .offset { IntOffset(indicatorX.roundToPx(), 0) }
                     .width(segment - 10.dp)
-                    .height(44.dp)
+                    .height(48.dp) // 301 选中药丸
                     .graphicsLayer {
                         alpha = indicatorAlpha
                         scaleX = pillScale; scaleY = pillScale
@@ -641,7 +641,7 @@ fun GlassBottomBar(
                         if (dark) {
                             Color.White.copy(alpha = 0.20f)
                         } else {
-                            Color.Black.copy(alpha = 0.10f)
+                            Color.Black.copy(alpha = 0.07f) // 301 浅灰药丸
                         },
                         indicatorShape,
                     )
@@ -685,7 +685,7 @@ fun GlassBottomBar(
             )
         }
         Row(
-            Modifier.height(54.dp).pointerInput(tabCount, selectedIndex) {
+            Modifier.height(58.dp) /*301胶囊高*/.pointerInput(tabCount, selectedIndex) {
                 if (tabCount <= 0 || selectedIndex < 0) return@pointerInput
                 val segmentPx = size.width.toFloat() / tabCount
                 val insetPx = 5.dp.toPx()

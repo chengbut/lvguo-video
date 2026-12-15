@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 301 // 日记244-249后台切集挂起 首帧作废旧恢复链
+        versionCode = 301 // 播放页改造去暂停去时钟双击暂停长按2倍速切集去封面 返回白屏修 微信胶囊 日记244-249
         versionName = "2.6.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

@@ -437,13 +437,16 @@ private fun LvPageTransition(
                 if (exiting) onExitFinished()
             }
             exiting -> {
-                progress.animateTo(
-                    0f,
-                    spring(
-                        dampingRatio = 0.9f,
-                        stiffness = Spring.StiffnessMedium,
-                    ),
-                )
+                // 301 退出弹簧卡住会白屏久等:500ms超时强制收尾
+                kotlinx.coroutines.withTimeoutOrNull(500L) {
+                    progress.animateTo(
+                        0f,
+                        spring(
+                            dampingRatio = 0.9f,
+                            stiffness = Spring.StiffnessMedium,
+                        ),
+                    )
+                }
                 onExitFinished()
             }
             else -> {
@@ -964,6 +967,14 @@ fun LvguoApp(
             }
             Box(
                 Modifier.weight(1f).fillMaxSize()
+                    // 301 播放进出转场底衬黑:淡出不再露近白底白屏
+                    .then(
+                        if (playRequest != null || exitingKey != null) {
+                            Modifier.background(Color.Black)
+                        } else {
+                            Modifier
+                        },
+                    )
                     .then(
                         when {
                             immersive || isTv -> Modifier
