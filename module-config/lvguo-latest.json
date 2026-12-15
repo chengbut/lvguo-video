@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.3",
+  "version": "4.0.4",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.3.zip",
-  "sha256": "fec821e797a1315ff8dd557785c782e99428162672e946749f332387b310bb67",
-  "size": 278327,
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.4.zip",
+  "sha256": "7a8bdb8beff752376544e283e37292f2fcf1c2d5103ac9d2c918b5a3da85f22c",
+  "size": 278985,
   "released_at": "2026-12-14T17:47:16.673132+00:00",
-  "note": "4.0.3 app侧清单:搜索总预算12s/结果充足跳过听书/补季砍半/联想2s/每页20条;网格分类kind/group+题材页24条按热度排;含4.0.2登录优化与4.0.1取流提速。"
+  "note": "4.0.4 推荐按短剧类型提供:categories短剧类型优先+recommendable/recommendId,recommendations认全部官方分类id选类型出该类型推荐;含4.0.3搜索提速网格分类。"
 }
