@@ -3948,6 +3948,23 @@ final class PlaybackEngine: ObservableObject {
     private static let variantVerdictCacheLock = NSLock()
     private static let variantVerdictCacheTTL: TimeInterval = 300
     private static let variantVerdictCacheLimit = 64
+    /// 主机明文记忆：同一 CDN 主机累计 ≥3 次明文
+    /// 且从未见加密，后续集数门控不等探针先行打开
+    /// （探针转后台回写）。抖音每集新签名 URL，
+    /// 按 URL 缓存永远未命中，旧版每集都等结构探
+    /// 针多步 Range 往返才打开；主机口径才跨集
+    /// 生效。见过加密的主机永久不走此路，加密源
+    /// 行为不变
+    private static var hostPlaintextCount: [String: Int] = [:]
+    private static var hostEncryptedSeen: Set<String> = []
+
+    private static func hostGateBypass(for url: URL?) -> Bool {
+        guard let host = url?.host else { return false }
+        variantVerdictCacheLock.lock()
+        defer { variantVerdictCacheLock.unlock() }
+        return (hostPlaintextCount[host] ?? 0) >= 3
+            && !hostEncryptedSeen.contains(host)
+    }
 
     /// 查缓存：过期即删并按未命中处理
     private static func cachedVariantVerdict(
@@ -3973,6 +3990,17 @@ final class PlaybackEngine: ObservableObject {
     ) {
         if case .unknown = verdict { return }
         variantVerdictCacheLock.lock()
+        if let host = URL(string: urlString)?.host {
+            switch verdict {
+            case .plaintext:
+                hostPlaintextCount[host, default: 0] += 1
+            case .encrypted:
+                hostEncryptedSeen.insert(host)
+                hostPlaintextCount[host] = 0
+            case .unknown:
+                break
+            }
+        }
         defer { variantVerdictCacheLock.unlock() }
         if variantVerdictCache[urlString] == nil,
            variantVerdictCache.count >= variantVerdictCacheLimit {
@@ -4422,6 +4450,15 @@ final class PlaybackEngine: ObservableObject {
         if selected.hasKey {
             DiaryStore.shared.add(
                 "变体审计：所选变体 #\(selected.number) \(selected.label) 自带密钥，不等探针结论先行打开（其余审计转后台）"
+            )
+            decide(nil, false)
+        } else if Self.hostGateBypass(for: selected.url) {
+            // 主机明文记忆命中：不等探针先行打开，
+            // 探针照常后台跑完回写（若这集真加密，
+            // 播放失败恢复链换变体/内核兜底，且该
+            // 主机从此不再走此路）
+            DiaryStore.shared.add(
+                "变体审计：主机明文记忆命中，不等探针结论先行打开（其余审计转后台）"
             )
             decide(nil, false)
         }

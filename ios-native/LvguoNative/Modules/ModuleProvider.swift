@@ -39,6 +39,18 @@ struct ModuleProvider {
             }
     }
 
+    /// warmup() → 进首页后台预热（抖音 1.0.8：身份
+    /// 注册 + 推荐首屏缓存刷新，首开 catalog 直接
+    /// 命中）。可选导出：模块没导出/失败一律静默
+    /// （不声明 warmup 能力的旧模块也试一次，抖音
+    /// 1.0.8 清单未声明该能力但已导出函数）；15 秒
+    /// 封顶，超时报废实例不拖首页
+    func warmup() async {
+        _ = try? await pool.call(
+            "warmup", arguments: [], timeout: 15
+        )
+    }
+
     /// catalogPage(page, category) → {items, hasMore, warning}（Go moduleCatalogPage）
     /// timeout（修复轮 17）：同 categories，首页路径专用
     func catalogPage(

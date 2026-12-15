@@ -501,8 +501,10 @@ final class ModuleHostBridge {
         var request = URLRequest(url: url)
         let method = JSON.dictString(payload["method"]).uppercased()
         request.httpMethod = method.isEmpty ? "GET" : method
+        var headerDict: [String: String] = [:]
         if let headers = payload["headers"] as? [String: Any] {
             for (name, value) in headers {
+                headerDict[name] = JSON.dictString(value)
                 request.setValue(JSON.dictString(value), forHTTPHeaderField: name)
             }
         }
@@ -535,6 +537,26 @@ final class ModuleHostBridge {
         let followRedirects = JSON.dictBool(payload["followRedirects"])
         let acceptStatus = (payload["acceptStatus"] as? [Any] ?? [])
             .map { JSON.dictInt($0) }
+        let webFetchRequested = JSON.dictBool(payload["webFetch"])
+        // 显式 host.webFetch：先走页面内 fetch，失败
+        // 回落直连，不让新桥成为单点
+        if webFetchRequested, !binary,
+           manifest.capabilities.contains("webFetch")
+               || isDouyinSearch(
+                   url: url,
+                   method: request.httpMethod ?? "GET"
+               ),
+           let web = tryWebFetch(
+               url: url, method: request.httpMethod ?? "GET",
+               headers: headerDict,
+               bodyText: payload["bodyText"] as? String,
+               timeout: request.timeoutInterval, limit: limit
+           ) {
+            return webEnvelope(
+                web, host: host, anyStatus: anyStatus,
+                acceptStatus: acceptStatus
+            )
+        }
 
         switch perform(
             request, timeout: request.timeoutInterval,
@@ -546,6 +568,25 @@ final class ModuleHostBridge {
                 "oversized": true,
             ])
         case .failure(let message, _):
+            // 抖音搜索直连失败：同请求改页面内 fetch
+            // 重试一次（页面上下文与 Cookie 身份一致）
+            if isDouyinSearch(url: url, method: request.httpMethod ?? "GET"),
+               !binary,
+               let web = tryWebFetch(
+                   url: url, method: request.httpMethod ?? "GET",
+                   headers: headerDict,
+                   bodyText: payload["bodyText"] as? String,
+                   timeout: request.timeoutInterval, limit: limit
+               ), !Self.isVerifyRisk(
+                   status: web.status, headers: web.headers,
+                   body: web.body
+               ) {
+                appendLog("抖音搜索直连失败，页面内 fetch 成功")
+                return webEnvelope(
+                    web, host: host, anyStatus: anyStatus,
+                    acceptStatus: acceptStatus
+                )
+            }
             return envelope(["error": "\(manifest.name)连接失败：\(message)"])
         case .success(let data, let response):
             let status = response.statusCode
@@ -571,6 +612,29 @@ final class ModuleHostBridge {
                 && (try? JSONSerialization.jsonObject(with: data)) != nil
             let acceptable = anyStatus || acceptedByList
                 || ((200...299).contains(status) && !blocked)
+            // 抖音搜索风控（403/bdturing/verify_check/
+            // 空包）：同签名请求改页面内 fetch 重试一次；
+            // 页面也回风控则原样交回模块熔断，不连环重试
+            if isDouyinSearch(url: url, method: request.httpMethod ?? "GET"),
+               !binary,
+               Self.isVerifyRisk(
+                   status: status, headers: headers, body: data
+               ),
+               let web = tryWebFetch(
+                   url: url, method: request.httpMethod ?? "GET",
+                   headers: headerDict,
+                   bodyText: payload["bodyText"] as? String,
+                   timeout: request.timeoutInterval, limit: limit
+               ), !Self.isVerifyRisk(
+                   status: web.status, headers: web.headers,
+                   body: web.body
+               ) {
+                appendLog("抖音搜索直连风控，页面内 fetch 成功")
+                return webEnvelope(
+                    web, host: host, anyStatus: anyStatus,
+                    acceptStatus: acceptStatus
+                )
+            }
             guard acceptable else {
                 return envelope([
                     "error": Self.responseErrorText(
@@ -591,6 +655,81 @@ final class ModuleHostBridge {
             }
             return envelope(result)
         }
+    }
+
+    /// 抖音搜索请求判定：只对搜索类 GET 做页面内
+    /// fetch 回退，播放/登录/详情不走隐藏页
+    private func isDouyinSearch(url: URL, method: String) -> Bool {
+        manifest.id == "douyin"
+            && method.uppercased() == "GET"
+            && url.host?.lowercased() == "www.douyin.com"
+            && url.path.contains("search")
+    }
+
+    /// 搜索风控信号：403、bdturing 头、verify_check、
+    /// 空包（签名/身份不一致时抖音常回空包）
+    private static func isVerifyRisk(
+        status: Int, headers: [String: [String]], body: Data
+    ) -> Bool {
+        if status == 403 { return true }
+        for (name, values) in headers
+        where name.lowercased() == "x-vc-bdturing-parameters"
+            && values.contains(where: { !$0.isEmpty }) {
+            return true
+        }
+        let text = String(decoding: body.prefix(64 * 1024), as: UTF8.self)
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return text.contains("verify_check")
+    }
+
+    private func tryWebFetch(
+        url: URL, method: String, headers: [String: String],
+        bodyText: String?, timeout: TimeInterval, limit: Int
+    ) -> WebFetchResult? {
+        WebFetchBridge.perform(
+            moduleId: manifest.id, url: url, method: method,
+            headers: headers, bodyText: bodyText,
+            timeout: min(12, max(6, timeout)), limit: limit
+        )
+    }
+
+    /// 页面 fetch 结果按 host.fetch 同口径打包信封
+    private func webEnvelope(
+        _ web: WebFetchResult, host: String,
+        anyStatus: Bool, acceptStatus: [Int]
+    ) -> String {
+        var headerFields: [AnyHashable: Any] = [:]
+        for (name, values) in web.headers {
+            headerFields[name] = values.joined(separator: ", ")
+        }
+        let reason = Self.blockReason(
+            headers: headerFields, body: web.body
+        )
+        let blocked = !reason.isEmpty
+        let acceptedByList = !blocked
+            && acceptStatus.contains(web.status)
+            && (try? JSONSerialization.jsonObject(
+                with: web.body)) != nil
+        let acceptable = anyStatus || acceptedByList
+            || ((200...299).contains(web.status) && !blocked)
+        guard acceptable else {
+            return envelope([
+                "error": Self.responseErrorText(
+                    host: host, status: web.status, reason: reason
+                ),
+                "status": web.status,
+                "bodyText": String(decoding: web.body, as: UTF8.self),
+                "blocked": blocked,
+            ])
+        }
+        return envelope([
+            "status": web.status,
+            "headers": web.headers,
+            "blocked": blocked,
+            "bodyText": String(decoding: web.body, as: UTF8.self),
+        ])
     }
 
     /// 响应拦截判定，逐行对齐 Go catalogResponseBlockReason：
@@ -1905,7 +2044,8 @@ var __hostObject = {
       followRedirects: !!request.followRedirects,
       ticket: request.ticket || 0,
       background: !!request.background,
-      direct: !!request.direct
+      direct: !!request.direct,
+      webFetch: !!request.webFetch
     };
     if (request.body !== undefined && request.body !== null) {
       if (typeof request.body === 'string') { payload.bodyText = request.body; }
@@ -1920,6 +2060,11 @@ var __hostObject = {
       blocked: !!env.blocked,
       oversized: !!env.oversized
     };
+  },
+  webFetch: function (request) {
+    request = request || {};
+    request.webFetch = true;
+    return __hostObject.fetch(request);
   },
   fetchText: function (request) {
     request = request || {};

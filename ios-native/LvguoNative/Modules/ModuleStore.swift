@@ -34,6 +34,11 @@ final class ModuleStore: ObservableObject {
     private var pools: [String: ModuleRuntimePool] = [:]
     private var providers: [String: ModuleProvider] = [:]
     private var runtimeErrors: [String: String] = [:]
+    /// warmup 节流记账（抖音 1.0.8 配合）：同模块
+    /// 5 分钟内只后台预热一次、在途不重复发——
+    /// 进首页/切标签回来都触发，靠这里收口不打爆源
+    private var lastWarmupAt: [String: Date] = [:]
+    private var warmupInFlight: Set<String> = []
     /// 内存警告观察者（夜班精简）：警告时清封面内
     /// 存层 + 回收全部空闲 JS 实例 + 清 host.cache
     private var memoryWarningObserver: NSObjectProtocol?
@@ -375,6 +380,24 @@ final class ModuleStore: ObservableObject {
     func prewarmCurrentRuntime() {
         guard let provider = currentProvider() else { return }
         provider.pool.prewarm()
+    }
+
+    /// 进首页后台调模块 warmup（抖音 1.0.8：身份+
+    /// 推荐首屏缓存预热，首开直接命中）。不阻塞
+    /// 首页加载、失败静默；同模块 5 分钟节流，
+    /// 切源后新当前模块首次进首页照常预热
+    func warmupCurrentModuleInBackground() {
+        guard let provider = currentProvider() else { return }
+        let id = provider.manifest.id
+        guard !warmupInFlight.contains(id) else { return }
+        if let last = lastWarmupAt[id],
+           Date().timeIntervalSince(last) < 300 { return }
+        warmupInFlight.insert(id)
+        lastWarmupAt[id] = Date()
+        Task { [weak self] in
+            await provider.warmup()
+            self?.warmupInFlight.remove(id)
+        }
     }
 
     /// 最近一次创建当前模块运行时失败的原因（供首页展示诊断）

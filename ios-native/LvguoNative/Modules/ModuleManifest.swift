@@ -83,6 +83,9 @@ struct ModuleManifest: Equatable {
         // 发码）；旧版未登记，每次解析清单都记一条
         // 未知能力日记刷屏
         "cookieExport", "sendCode",
+        // warmup：进首页后台预热（抖音 1.0.8 身份+
+        // 推荐首屏缓存），宿主已消费
+        "warmup", "webFetch",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动

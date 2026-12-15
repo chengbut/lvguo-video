@@ -113,6 +113,26 @@ struct DramaItem: Identifiable, Equatable {
     var coverURL: String = ""
     var totalEpisodes: Int = 0
     var actors: [String] = []
+    /// 列表条目内嵌的当前集（抖音 1.0.8 chapter /
+    /// previewChapter，带瘦身播放梯子 video.bit_rate）：
+    /// 原始 JSON 保留，推荐流首播直接 resolveMedia，
+    /// 不再逐条先拉 detail。随首页缓存落盘，首播
+    /// 判定带 60 分钟新鲜门（签名 URL 过期回详情）
+    var previewChapterData: Data? = nil
+
+    /// 内嵌当前集解析（无内嵌/形状不对返回 nil）
+    var previewChapter: ChapterItem? {
+        guard let previewChapterData,
+              let dict = (try? JSONSerialization.jsonObject(
+                  with: previewChapterData
+              )) as? [String: Any] else { return nil }
+        let episode = JSON.dictInt(
+            dict["currentEpisode"] ?? dict["episode"]
+        )
+        return ChapterItem.parse(
+            dict, index: max(0, episode - 1)
+        )
+    }
 
     private static let coverKeys = [
         "cover", "coverUrl", "cover_url", "image", "imageUrl", "image_url",
@@ -164,6 +184,27 @@ struct DramaItem: Identifiable, Equatable {
                 }
             }
             if !item.actors.isEmpty { break }
+        }
+        // 内嵌当前集（chapter/previewChapter/firstChapter
+        // 任一）：必须带可播梯子（video.bit_rate /
+        // video.play_addr）或直链 videoUrl 才保留，
+        // 否则首播直用只会白试一轮；体积封顶防模块
+        // 把整剧详情塞进列表条目拖垮内存
+        for key in ["chapter", "previewChapter", "firstChapter"] {
+            guard let chapter = dict[key] as? [String: Any]
+            else { continue }
+            let video = chapter["video"] as? [String: Any]
+            let hasLadder = (video?["bit_rate"] as? [Any])?
+                .isEmpty == false
+                || video?["play_addr"] is [String: Any]
+            let hasDirect = JSON.dictString(chapter["videoUrl"])
+                .hasPrefix("http")
+            guard hasLadder || hasDirect,
+                  let data = try? JSONSerialization.data(
+                      withJSONObject: chapter
+                  ), data.count <= 256 << 10 else { continue }
+            item.previewChapterData = data
+            break
         }
         return item
     }

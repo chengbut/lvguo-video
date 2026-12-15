@@ -153,6 +153,10 @@ struct HomeView: View {
             }
             .onAppear {
                 navSuspended = false
+                // 进首页后台 warmup（抖音 1.0.8 预热
+                // 身份+推荐首屏缓存）：不阻塞加载，
+                // 同模块 5 分钟节流在 store 内收口
+                store.warmupCurrentModuleInBackground()
             }
             // 紧凑自定义头（修复轮 15，UI-1）：系统大标题栏
             // 约 120pt、内容自屏幕约 21% 处才开始；隐藏

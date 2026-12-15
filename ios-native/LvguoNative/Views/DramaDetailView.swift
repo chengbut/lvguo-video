@@ -54,6 +54,15 @@ struct DramaDetailView: View {
     /// id|集下标），同键只热一次；切季换条目后键变
     /// 化，会对新首集再热一次
     @State private var warmedStartKey: String?
+    /// 入口预热取址任务与完成时刻：点播同一集直接
+    /// 复用/等待同一任务，不再重复 resolveMedia
+    /// （旧版预热结果丢弃、点播冷起再取一遍，抖音
+    /// 取址慢时等于等两遍）。180 秒内有效，签名
+    /// 地址过期风险内；超时按正常取址
+    @State private var warmedTask: Task<PlaybackRequest?, Never>?
+    @State private var warmedAt: Date?
+    @State private var sameTask: Task<Void, Never>?
+    @State private var sameKey = ""
     @State private var downloadMode = false
     @State private var selectedGroup = 0
     @State private var errorExpanded = false
@@ -207,8 +216,11 @@ struct DramaDetailView: View {
             }
         }
         .task { await loadDetail() }
-        // 打开即后台预找同剧映射并缓存，点锁集直接播
-        .task(id: activeItem.id) { await prefindSameDrama() }
+        // 同剧预找不在进页即跑：旧版详情未回就全源
+        // 搜索，与 detail/取址抢带宽和模块池，抖音
+        // 详情/播放都被拖慢。改到选集回来、确有锁
+        // 集时延后调度（见 loadDetail 末尾）；无锁集
+        // 不找，点播撞锁时 playLocked 兜底现找
         // 封面分档（cover 能力）：进页异步问模块要封
         // 面地址（ai2048 走 image/proxy 解密图、taiav
         // 补全相对地址），显示框 100×150，加载器按
@@ -995,12 +1007,20 @@ struct DramaDetailView: View {
         // 入口预热（2.2.3）：首集一确定就后台取址
         // 预热，赶在用户点开之前把冷起成本花掉
         warmStartEpisode()
-        // 多季查找只做一次（修复轮 30）：切季复用结果
+        // 多季查找只做一次（修复轮 30）：切季复用结果。
+        // 延后 600ms：选季行不挡首屏/点播，先让
+        // detail 与入口预热取址跑完，不抢模块池
         if !seasonLookupDone {
             seasonLookupDone = true
-            // 独立任务：详情页 .task 随点播/离页取消时选季不陪葬
-            // （CancellationError 静默失败、永不重试的根源）
-            Task { await lookupSeasons() }
+            Task {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                await lookupSeasons()
+            }
+        }
+        // 确有锁集才预找同剧（延后 800ms 让预热取址
+        // 先行）；无锁集零搜索、零抢带宽
+        if hasLockedEpisodes {
+            schedulePrefindSameDrama(delayMs: 800)
         }
     }
 
@@ -1017,30 +1037,35 @@ struct DramaDetailView: View {
         let key = "\(activeItem.id)|\(index)"
         guard warmedStartKey != key else { return }
         warmedStartKey = key
+        warmedAt = Date()
         let chapter = chapters[index]
         let total = chapters.count
-        Task {
+        let drama = displayDrama
+        let warmProvider = provider
+        warmedTask = Task { [self] in
             do {
-                let plan = try await provider.resolveMedia(
-                    drama: displayDrama,
+                let plan = try await warmProvider.resolveMedia(
+                    drama: drama,
                     chapter: chapter,
                     index: index,
                     total: total
                 )
                 guard let request = requestFromPlan(
                     plan,
-                    title: "\(displayDrama.title) · \(chapter.episodeLabel)",
+                    title: "\(drama.title) · \(chapter.episodeLabel)",
                     start: 0
-                ) else { return }
+                ) else { return nil }
                 PlaybackEngine.warmVariantGate(for: request)
                 LocalFileServer.shared.warmProxyFull(for: request)
                 DiaryStore.shared.add(
-                    "入口预热：《\(displayDrama.title)》"
+                    "入口预热：《\(drama.title)》"
                         + "第 \(chapter.episodeLabel) 集已取址，"
                         + "门控与整流预下已在后台进行"
                 )
+                return request
             } catch {
                 // 静默：点开时正常取址兜底
+                return nil
             }
         }
     }
@@ -1293,7 +1318,21 @@ struct DramaDetailView: View {
             startPosition: start,
             sourceId: ctx.provider.manifest.id
         )
+        // 入口预热命中：同集且预热未过期（180 秒）
+        // 直接等/用同一取址任务，不重复 resolveMedia；
+        // 预热失败或过期才走正常取址
+        let warmKey = "\(activeItem.id)|\(index)"
+        let warmTask = (ctx.provider.manifest.id == provider.manifest.id
+            && warmedStartKey == warmKey) ? warmedTask : nil
+        let warmAt = warmedAt
         let resolve: () async -> PlaybackRequest? = {
+            if let warmTask, let warmAt,
+               Date().timeIntervalSince(warmAt) < 180,
+               var warmed = await warmTask.value {
+                warmed.startPosition = start
+                DiaryStore.shared.add("点播放·复用入口预热取址")
+                return warmed
+            }
             do {
                 let plan = try await ctx.provider.resolveMedia(
                     drama: ctx.drama,
@@ -1372,9 +1411,28 @@ struct DramaDetailView: View {
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14))
     }
 
-    /// 详情打开即后台预找映射并缓存（匹配器内含
-    /// 30 天映射缓存）；无锁集也找，锁标记缺失时
-    /// 点播撞锁仍能顶上
+    /// 调度同剧预找：同条目只跑一份，延后执行让
+    /// 详情/预热取址先行；playLocked 需要时可等
+    /// 同一任务，不重复全源搜索
+    private func schedulePrefindSameDrama(delayMs: UInt64 = 0) {
+        let key = activeItem.id
+        if sameKey == key, sameTask != nil || sameChecked { return }
+        sameKey = key
+        sameTask = Task { [self] in
+            if delayMs > 0 {
+                try? await Task.sleep(
+                    nanoseconds: delayMs * 1_000_000
+                )
+            }
+            guard !Task.isCancelled, activeItem.id == key else {
+                if sameKey == key { sameKey = ""; sameTask = nil }
+                return
+            }
+            await prefindSameDrama()
+            if sameKey == key { sameTask = nil }
+        }
+    }
+
     private func prefindSameDrama() async {
         sameChecked = false
         sameMatches = []
@@ -1416,7 +1474,10 @@ struct DramaDetailView: View {
 
     /// 点锁集：≥80 静默同集播；其余只提示暂无免费版
     private func playLocked(chapter: ChapterItem, index: Int) async {
-        if !sameChecked { await prefindSameDrama() }
+        if !sameChecked {
+            schedulePrefindSameDrama()
+            await sameTask?.value
+        }
         guard let best = sameMatches.first, best.score >= 80,
               let ctx = await ctxForMatch(best),
               ctx.chapters.indices.contains(index)

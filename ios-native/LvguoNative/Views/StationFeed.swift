@@ -49,7 +49,7 @@ enum HomeCatalogCache {
         }
         let items = rawItems.compactMap { entry -> DramaItem? in
             guard let item = entry as? [String: Any] else { return nil }
-            return DramaItem(
+            var drama = DramaItem(
                 id: JSON.dictString(item["id"]),
                 source: JSON.dictString(item["source"]),
                 sourceId: JSON.dictString(item["sourceId"]),
@@ -58,6 +58,14 @@ enum HomeCatalogCache {
                 coverURL: JSON.dictString(item["coverURL"]),
                 totalEpisodes: JSON.dictInt(item["totalEpisodes"])
             )
+            // 内嵌梯子随缓存恢复（新鲜门在首播判定
+            // 处把关，过期自动回落详情）
+            if let chapter = item["previewChapter"]
+                as? [String: Any] {
+                drama.previewChapterData = try? JSONSerialization
+                    .data(withJSONObject: chapter)
+            }
+            return drama
         }
         guard !items.isEmpty else { return nil }
         let categories = (dict["categories"] as? [Any] ?? []).compactMap {
@@ -95,8 +103,8 @@ enum HomeCatalogCache {
                 ["id": $0.id, "name": $0.name]
             },
             "selectedCategory": payload.selectedCategory,
-            "items": payload.items.map { item in
-                [
+            "items": payload.items.map { item -> [String: Any] in
+                var dict: [String: Any] = [
                     "id": item.id,
                     "source": item.source,
                     "sourceId": item.sourceId,
@@ -104,7 +112,14 @@ enum HomeCatalogCache {
                     "desc": item.desc,
                     "coverURL": item.coverURL,
                     "totalEpisodes": item.totalEpisodes,
-                ] as [String: Any]
+                ]
+                if let data = item.previewChapterData,
+                   let chapter = (try? JSONSerialization
+                       .jsonObject(with: data))
+                       as? [String: Any] {
+                    dict["previewChapter"] = chapter
+                }
+                return dict
             },
             "hasMore": payload.hasMore,
             "savedAt": AppData.isoString(Date()),
@@ -328,6 +343,70 @@ enum StationPlaybackFactory {
         return session
     }
 
+    /// 内嵌当前集可用判定（抖音 1.0.8）：条目带
+    /// chapter 内嵌梯子，且与续播目标一致才直用——
+    /// 无历史播内嵌集；有历史只在历史集号正是内
+    /// 嵌集且没看完时直用（带进度），其余情况内
+    /// 嵌集不是要播的那集，老实走 detail 定集
+    static func usablePreviewChapter(
+        item: DramaItem, entry: StationHistoryEntry?
+    ) -> ChapterItem? {
+        guard let chapter = item.previewChapter else { return nil }
+        // 梯子新鲜门：fetchedAt 超 60 分钟签名地址
+        // 大概率过期，不直用（模块侧同口径）；无时
+        // 间戳的内嵌集照常试，失败回落详情
+        let fetchedAt = JSON.dictInt64(chapter.raw["fetchedAt"])
+        if fetchedAt > 0,
+           Date().timeIntervalSince1970 * 1000
+               - Double(fetchedAt) > 3_600_000 {
+            return nil
+        }
+        guard let entry else { return chapter }
+        guard !entry.finished,
+              Int(chapter.episodeLabel) != nil,
+              Int(chapter.episodeLabel) == Int(entry.episodeLabel)
+        else { return nil }
+        return chapter
+    }
+
+    /// 内嵌集的集下标（0 基）：集号解析不出按第 1 集
+    static func previewIndex(_ chapter: ChapterItem) -> Int {
+        max(0, (Int(chapter.episodeLabel) ?? 1) - 1)
+    }
+
+    /// 内嵌梯子直取址：不拉 detail，chapter 原样
+    /// 回传模块 resolveMedia（模块认 chapter.video
+    /// 内嵌梯子零请求出计划）；index/total 按真实
+    /// 集号/总集数给，不冒充单集剧
+    static func resolvePreviewRequest(
+        provider: ModuleProvider, item: DramaItem,
+        chapter: ChapterItem, entry: StationHistoryEntry?,
+        session: PlaybackSession
+    ) async -> PlaybackRequest? {
+        let index = previewIndex(chapter)
+        let start = (entry != nil && entry?.finished == false)
+            ? (entry?.position ?? 0) : 0
+        do {
+            let plan = try await provider.resolveMedia(
+                drama: item, chapter: chapter, index: index,
+                total: max(item.totalEpisodes, index + 1)
+            )
+            guard let request = requestFromPlan(
+                plan, provider: provider,
+                title: "\(item.title) · \(chapter.episodeLabel)",
+                start: start
+            ) else {
+                session.lastError = "模块没有返回可播放地址"
+                return nil
+            }
+            return request
+        } catch {
+            session.lastError = error.localizedDescription
+            session.lastLockedEpisode = error.lockedEpisodeInfo
+            return nil
+        }
+    }
+
     /// 取址（与详情页 resolveRequest 一致）：失败把
     /// 原始错误写进 session.lastError 并返回 nil
     static func resolveRequest(
@@ -431,8 +510,12 @@ final class FeedDetailCache {
         return value
     }
 
-    /// 预取下一条详情（不解析媒体）
+    /// 预取下一条详情（不解析媒体）。条目带内嵌
+    /// 梯子时不预取详情（抖音 1.0.8：首播直用内
+    /// 嵌集，逐条补 detail 正是要省掉的那一跳；
+    /// 详情只在激活后后台升级会话时拉当前一条）
     func prefetch(_ item: DramaItem, provider: ModuleProvider) {
+        guard item.previewChapter == nil else { return }
         guard storage[item.id] == nil, inFlight[item.id] == nil
         else { return }
         Task { _ = await detail(for: item, provider: provider) }
@@ -697,6 +780,24 @@ final class FeedResolveCache {
         item: DramaItem, provider: ModuleProvider,
         detailCache: FeedDetailCache, entry: StationHistoryEntry?
     ) async -> (request: PlaybackRequest, index: Int)? {
+        // 内嵌梯子优先（抖音 1.0.8）：预解析直接
+        // resolveMedia 内嵌集，不先拉 detail；失败
+        // 再回落详情路径（梯子过期/锁集确认等）
+        if let chapter = StationPlaybackFactory
+            .usablePreviewChapter(item: item, entry: entry) {
+            let scratch = PlaybackSession()
+            if let request = await StationPlaybackFactory
+                .resolvePreviewRequest(
+                    provider: provider, item: item,
+                    chapter: chapter, entry: entry,
+                    session: scratch
+                ) {
+                return (
+                    request,
+                    StationPlaybackFactory.previewIndex(chapter)
+                )
+            }
+        }
         guard let detail = await detailCache.detail(
             for: item, provider: provider
         ), !detail.chapters.isEmpty else { return nil }
@@ -805,6 +906,10 @@ final class FeedShadowBox: ObservableObject {
     @Published var started = false
     @Published var resolving = false
     @Published var failed = false
+    /// 当前会话是内嵌集单集会话（抖音 1.0.8 首播
+    /// 直用梯子）：详情后台到货后升级为完整选集
+    /// 会话，升级只做一次
+    var previewOnlySession = false
 
     /// 激活代次（修复轮 18 自格子迁入）：每次整段
     /// 激活自增，滑走也自增；在途的旧激活/预热在
@@ -893,6 +998,116 @@ final class FeedShadowBox: ObservableObject {
         )
     }
 
+    // MARK: 内嵌梯子首播（抖音 1.0.8）
+
+    /// 内嵌集激活：预解析缓存优先，其次直取址；
+    /// 返回 nil = 内嵌失败可回落详情路径，锁集直
+    /// 接 .failed 不重复打详情。装载成功后后台拉
+    /// 详情升级完整选集会话（不挡首帧）
+    @MainActor
+    fileprivate func attemptPreviewActivation(
+        generation: Int, autoplay: Bool,
+        chapter: ChapterItem, entry: StationHistoryEntry?
+    ) async -> FeedActivationOutcome? {
+        let provider = context.provider
+        let index = StationPlaybackFactory.previewIndex(chapter)
+        var request = context.resolveCache.take(
+            item: item, index: index
+        )
+        if request == nil {
+            await context.resolveCache.awaitInFlight(id: item.id)
+            guard generation == activationGeneration
+            else { return .deferred }
+            request = context.resolveCache.take(
+                item: item, index: index
+            )
+        }
+        let newSession = StationPlaybackFactory.makeSession(
+            provider: provider, drama: item, chapters: [chapter],
+            startIndex: 0, historyStore: context.historyStore,
+            settings: context.settings
+        )
+        if request == nil {
+            request = await StationPlaybackFactory
+                .resolvePreviewRequest(
+                    provider: provider, item: item,
+                    chapter: chapter, entry: entry,
+                    session: newSession
+                )
+            guard generation == activationGeneration
+            else { return .deferred }
+            if request == nil {
+                if newSession.lastLockedEpisode != nil {
+                    session = newSession
+                    previewOnlySession = true
+                    DiaryStore.shared.add(
+                        "推荐流激活失败：《\(item.title)》内嵌集锁集"
+                    )
+                    return .failed
+                }
+                DiaryStore.shared.add(
+                    "推荐流内嵌梯子取址失败：《\(item.title)》，回落详情"
+                )
+                return nil
+            }
+        }
+        guard let request else { return nil }
+        guard !context.gate.suspended else { return .deferred }
+        drama = item
+        chapters = [chapter]
+        session = newSession
+        previewOnlySession = true
+        wireEngine(session: newSession)
+        DiaryStore.shared.add(
+            "推荐流激活：《\(item.title)》内嵌梯子直播第 "
+                + "\(chapter.episodeLabel) 集，跳过详情"
+        )
+        if autoplay { engine.claimAudibleFocus() }
+        engine.load(effectiveRequest(request), autoplay: autoplay)
+        upgradePreviewSessionInBackground(chapter: chapter)
+        return .loaded
+    }
+
+    /// 播后后台拉详情升级会话：完整选集/上下集
+    /// 能力补齐，引擎装载不动、播放不中断。用户
+    /// 已滑走/会话已换则只进详情缓存不升级
+    @MainActor
+    func upgradePreviewSessionInBackground(
+        chapter: ChapterItem
+    ) {
+        let provider = context.provider
+        Task { @MainActor [weak self] in
+            guard let self,
+                  let detail = await self.context.detailCache
+                    .detail(for: self.item, provider: provider),
+                  !detail.chapters.isEmpty,
+                  self.previewOnlySession, self.started
+            else { return }
+            let index = detail.chapters.firstIndex {
+                $0.episodeLabel == chapter.episodeLabel
+            } ?? StationPlaybackFactory.resumeIndex(
+                chapters: detail.chapters,
+                entry: self.context.historyStore
+                    .entry(forDramaId: detail.drama.id)
+            )
+            self.drama = detail.drama
+            self.chapters = detail.chapters
+            let full = StationPlaybackFactory.makeSession(
+                provider: provider, drama: detail.drama,
+                chapters: detail.chapters, startIndex: index,
+                historyStore: self.context.historyStore,
+                settings: self.context.settings
+            )
+            self.session = full
+            self.previewOnlySession = false
+            self.wireEngine(session: full)
+            DiaryStore.shared.add(
+                "推荐流会话升级：《\(self.item.title)》详情到货"
+                    + "（共 \(detail.chapters.count) 集）"
+            )
+        }
+    }
+
     // MARK: 激活尝试（自格子迁入，语义逐项不变）
 
     /// 一次完整的激活尝试（修复轮 23 从
@@ -907,6 +1122,20 @@ final class FeedShadowBox: ObservableObject {
         generation: Int, autoplay: Bool
     ) async -> FeedActivationOutcome {
         let provider = context.provider
+        // 内嵌梯子首播（抖音 1.0.8）：条目带当前集
+        // 梯子且与续播目标一致时，不拉 detail 直接
+        // 取址装载；详情改播后后台拉、升级选集会话
+        let previewEntry = context.historyStore
+            .entry(forDramaId: item.id)
+        if let chapter = StationPlaybackFactory
+            .usablePreviewChapter(item: item, entry: previewEntry) {
+            let outcome = await attemptPreviewActivation(
+                generation: generation, autoplay: autoplay,
+                chapter: chapter, entry: previewEntry
+            )
+            if let outcome { return outcome }
+            // 内嵌取址失败（非锁集）：回落详情路径
+        }
         DiaryStore.shared.add("推荐流激活开始：《\(item.title)》拉详情")
         guard let detail = await context.detailCache.detail(
             for: item, provider: provider
@@ -932,6 +1161,7 @@ final class FeedShadowBox: ObservableObject {
             settings: context.settings
         )
         session = newSession
+        previewOnlySession = false
         wireEngine(session: newSession)
         // 预解析复用（修复轮 23）：命中新鲜缓存（集号
         // 一致）直接装载，省掉整段取址等待；有在途预
@@ -1058,15 +1288,26 @@ final class FeedShadowBox: ObservableObject {
     @MainActor
     private func loadShadowFromCaches(generation: Int) async {
         let provider = context.provider
+        let entry = context.historyStore.entry(forDramaId: item.id)
+        // 内嵌梯子（抖音 1.0.8）：影子预开也不等
+        // 详情，预解析走内嵌集、会话先单集，激活
+        // 后后台升级完整选集（同正式激活口径）
+        let preview = StationPlaybackFactory
+            .usablePreviewChapter(item: item, entry: entry)
         context.detailCache.prefetch(item, provider: provider)
         context.resolveCache.prefetch(
             item: item, provider: provider,
             detailCache: context.detailCache,
-            entry: context.historyStore.entry(forDramaId: item.id)
+            entry: entry
         )
-        guard let detail = await context.detailCache.detail(
+        let detail: (drama: DramaItem, chapters: [ChapterItem])
+        if let preview {
+            detail = (drama: item, chapters: [preview])
+        } else if let fetched = await context.detailCache.detail(
             for: item, provider: provider
-        ), !detail.chapters.isEmpty else {
+        ), !fetched.chapters.isEmpty {
+            detail = fetched
+        } else {
             noteShadowCacheMiss()
             return
         }
@@ -1092,19 +1333,25 @@ final class FeedShadowBox: ObservableObject {
         }
         drama = detail.drama
         chapters = detail.chapters
-        let entry = context.historyStore.entry(forDramaId: drama.id)
-        let index = StationPlaybackFactory.resumeIndex(
-            chapters: chapters, entry: entry
-        )
+        let index = preview != nil ? 0
+            : StationPlaybackFactory.resumeIndex(
+                chapters: chapters, entry: entry
+            )
         let newSession = StationPlaybackFactory.makeSession(
             provider: provider, drama: drama, chapters: chapters,
             startIndex: index, historyStore: context.historyStore,
             settings: context.settings
         )
         session = newSession
+        previewOnlySession = preview != nil
         wireEngine(session: newSession)
+        // 预解析缓存按真实集下标存（内嵌集 ep-1），
+        // 单集会话下标恒 0，两处口径在此对齐
+        let cacheIndex = preview.map {
+            StationPlaybackFactory.previewIndex($0)
+        } ?? index
         guard let request = context.resolveCache.take(
-            item: item, index: index
+            item: item, index: cacheIndex
         ) else {
             noteShadowCacheMiss()
             return
@@ -2785,6 +3032,13 @@ private struct FeedCellView: View {
                 }
                 engine.claimAudibleFocus()
                 engine.play()
+                // 内嵌单集会话接管后后台升级完整选集
+                if box.previewOnlySession,
+                   let chapter = chapters.first {
+                    box.upgradePreviewSessionInBackground(
+                        chapter: chapter
+                    )
+                }
                 if takingOverShadow, shadowWasReady,
                    session?.index == indexBeforeSync {
                     box.logShadowTakeover(
