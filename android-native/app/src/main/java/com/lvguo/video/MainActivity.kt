@@ -612,7 +612,13 @@ fun LvguoApp(
     // 横屏、竖版锁竖屏），这里不抢。退播放页 playRequest
     // 变空即恢复自定义方向。TV 恒横屏不参与
     LaunchedEffect(playRequest == null, settings.screenOrientation, isTv) {
-        if (isTv || playRequest != null) return@LaunchedEffect
+        if (playRequest != null) return@LaunchedEffect
+        if (isTv) {
+            // 300 切电视模式清掉手机模式残留方向锁
+            (context as? Activity)?.requestedOrientation =
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            return@LaunchedEffect
+        }
         (context as? Activity)?.requestedOrientation = when (
             settings.screenOrientation
         ) {
@@ -856,6 +862,8 @@ fun LvguoApp(
         // 控制器记在根组合，切页不中断下载。
         val updateFlow = com.lvguo.video.ui.rememberUpdateFlow()
         LaunchedEffect(Unit) {
+            // 300 查更新延后8s,不与冷启动首播抢带宽(日记#245竞速中查更新)
+            delay(8_000L)
             updateFlow.startCheck(
                 manual = false, autoDownload = true, silent = true,
             )

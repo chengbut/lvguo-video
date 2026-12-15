@@ -234,19 +234,7 @@ class MpvEngine private constructor(
                 val isYtdlNoise = "ytdl" in prefix.lowercase(Locale.US) ||
                     clean.startsWith("Subprocess failed") ||
                     "youtube-dl failed" in lower
-                // 日记#233/237：首帧后 hevc 缺参考帧/aac 坏帧
-                // 是边界（循环回头/seek/预载）可恢复噪音，
-                // 数百条/分钟，不许覆盖 lastErrorLog 冒充
-                // 真失败原因（同 ytdl 294 口径）；首帧前仍记，
-                // 那时持续报错可能是真解不了。日记聚合保留。
-                val isRecoverableDecodeNoise = firstFrameSeen && (
-                    "could not find ref with poc" in lower ||
-                        "error constructing the frame rps" in lower ||
-                        "illegal icc" in lower
-                    )
-                if (!isYtdlNoise && !isRecoverableDecodeNoise) {
-                    lastErrorLog = clean
-                }
+                if (!isYtdlNoise) lastErrorLog = clean
                 diaryAggregated(
                     logSignature(prefix, clean),
                     "mpv日志[$prefix] $clean",
@@ -475,10 +463,16 @@ class MpvEngine private constructor(
     private fun reportVideoSize() {
         // 285 旧代尺寸不许报给新代 UI（比例错乱）
         if (suppressEndFileCount > 0 || !loadActive) return
-        val w = runCatching { mpv.getPropertyInt("video-params/w") }
-            .getOrNull() ?: 0
-        val h = runCatching { mpv.getPropertyInt("video-params/h") }
-            .getOrNull() ?: 0
+        // 300 显示尺寸 dw/dh 含旋转/比例修正,横竖判定认它;
+        // 取不到回落编码尺寸 w/h
+        val w = runCatching { mpv.getPropertyInt("video-params/dw") }
+            .getOrNull()?.takeIf { it > 0 }
+            ?: runCatching { mpv.getPropertyInt("video-params/w") }
+                .getOrNull() ?: 0
+        val h = runCatching { mpv.getPropertyInt("video-params/dh") }
+            .getOrNull()?.takeIf { it > 0 }
+            ?: runCatching { mpv.getPropertyInt("video-params/h") }
+                .getOrNull() ?: 0
         if (w > 0 && h > 0) post { listener.onVideoSize(w, h) }
     }
 

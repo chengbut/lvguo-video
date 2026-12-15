@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 299 // 首开竞速换位粘住赢家 8候选闸池扩8预热6
+        versionCode = 300 // TV方向守卫 旋转元数据 预热真扩容 首条挑种子 查更新延后
         versionName = "2.6.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

@@ -772,9 +772,13 @@ fun PlayerScreen(
             override fun onVideoSizeChanged(
                 videoSize: androidx.media3.common.VideoSize,
             ) {
-                if (videoSize.height > 0) {
-                    videoAspect = videoSize.width *
+                if (videoSize.height > 0 && videoSize.width > 0) {
+                    // 300 旋转元数据:90/270度显示比例取倒数
+                    val raw = videoSize.width *
                         videoSize.pixelWidthHeightRatio / videoSize.height
+                    videoAspect = if (
+                        videoSize.unappliedRotationDegrees % 180 == 90
+                    ) 1f / raw else raw
                 }
             }
             override fun onTracksChanged(
@@ -810,10 +814,15 @@ fun PlayerScreen(
         player.addListener(listener)
         // 298 影子接管换 player 时尺寸回调不重放，从现值播种，
         // 免横竖判定卡在未知、横屏按钮一直禁用
-        if (mpvEngine == null && player.videoSize.height > 0) {
-            videoAspect = player.videoSize.width *
+        if (mpvEngine == null && player.videoSize.height > 0 &&
+            player.videoSize.width > 0
+        ) {
+            val raw = player.videoSize.width *
                 player.videoSize.pixelWidthHeightRatio /
                 player.videoSize.height
+            videoAspect = if (
+                player.videoSize.unappliedRotationDegrees % 180 == 90
+            ) 1f / raw else raw
         }
         onDispose {
             if (recordHistory) {
@@ -1019,9 +1028,9 @@ fun PlayerScreen(
         // 285 新集时长未知先清零：不清则旧集时长残留，跳片尾/
         // 提前结束判定会拿旧时长算新集（进度 UI 均有 >0 守卫）
         durationMs = 0L
-        // 298 新集横竖未知先清，尺寸到达再判（竖版锁竖屏；
-        // 横版保持当前方向，用户已切横屏不打回）
-        videoAspect = 0f
+        // 300 切集不清 videoAspect:同尺寸新集尺寸回调可能
+        // 不重放,清了横屏按钮永久禁用;同剧比例通常一致,
+        // 新集竖版尺寸到达即锁回竖屏
         // 285 播完门闩预置（须在影子接管改 loadStartedAt 之前，
         // 记的是旧装载标记）：旧流迟到 ended 吞掉，见 endedGate
         endedGate.chapter = target
@@ -1163,16 +1172,10 @@ fun PlayerScreen(
                 it is androidx.media3.datasource.HttpDataSource
                     .InvalidResponseCodeException && it.responseCode == 403
             }
-        // 日记#238/240：ai2048 变体实播报
-        // PARSING_CONTAINER_UNSUPPORTED，首页 294 已按因跳
-        // 主机，播放页 isFormat 漏了两个 UNSUPPORTED 码，
-        // 落通用恢复链同主机同容器反复重装烧预算，补齐。
         val isFormat = error != null && error.errorCode in setOf(
             PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
-            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
-            PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
         )
         // 失败不再换核：两核按流分工不可互换（加密 MP4
         // 只有 mpv 能解、其余只有系统内核的 ClearKey/硬解
@@ -2990,7 +2993,7 @@ fun PlayerScreen(
                     fun FullscreenButton() {
                         // 298 横版可切横屏/回竖屏；竖版锁竖屏，
                         // 按钮保留但禁用变淡，点了给提示不转
-                        val canToggle = isLandscape || isLandscapeVideo
+                        val canToggle = !isTv && (isLandscape || isLandscapeVideo) // 300 TV不参与方向
                         Box(
                             Modifier.size(width = 44.dp, height = toolbarHeight)
                                 .clickable {
@@ -3563,12 +3566,12 @@ fun PlayerScreen(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             // 298 横屏只给横版视频；竖版锁竖屏按钮禁用
-            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), enabled = isLandscapeVideo, onClick = {
+            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), enabled = isLandscapeVideo && !isTv, onClick = {
                 landscapeByUser = true
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }) { Text("横屏") }
-            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {
+            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), enabled = !isTv, onClick = {
                 landscapeByUser = false
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT

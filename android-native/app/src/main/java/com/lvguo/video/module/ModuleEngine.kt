@@ -444,7 +444,9 @@ class ModuleEngine(
      */
     fun probeLoad(): String? {
         val instance = try {
-            acquireInstance()
+            // 300 预热给扩容资格:常态4外第5/6个排队600ms
+            // 后真扩容冷建,不再空转排队复用暖实例
+            acquireInstance(priority = PRIORITY_DETAIL)
         } catch (e: Exception) {
             return e.message ?: "模块引擎不可用"
         }

@@ -1089,7 +1089,10 @@ class AppState(context: Context) {
             .ifEmpty { mapped.filter { it.id !in recent } }
             .ifEmpty { mapped.filter { !it.watched } }
             .ifEmpty { mapped }
-        val head = headPool.randomOrNull()
+        // 300 首条优先有种子条(跳detail直resolve),无种子
+        // 首条结构性慢一截;近期避让已在headPool内
+        val head = headPool.filter { pool.seeds.containsKey(it.id) }
+            .ifEmpty { headPool }.randomOrNull()
         // 285 首条无流（带密钥流不落盘，池60带流0）走竞速：
         // 候选位优先未看+有第1集种子（跳 detail 直 resolve，
         // 先到概率高），组内仍洗牌保随机；首条带流时纯洗牌
