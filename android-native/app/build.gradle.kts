@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 337 // 模块自动更新:已装新版启动自动装+更新后同步历史
+        versionCode = 338 // 模块自动更新+更新清落盘缓存防旧类别固化
         versionName = "2.6.2"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

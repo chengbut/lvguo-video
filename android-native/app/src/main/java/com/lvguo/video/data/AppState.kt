@@ -4623,6 +4623,12 @@ class AppState(context: Context) {
         } else {
             "，在资源模块管理里点选它设为当前源"
         }
+        // 338 模块更新清落盘目录/流池缓存：此前只清内存，
+        // refreshHome 又把旧类别表读回来固化，新版修复
+        // 看不见。当前源与非当前源都清。
+        withContext(Dispatchers.IO) {
+            CatalogCache.clear(appContext, moduleId)
+        }
         // 325 覆盖更新当前源也要刷：类别/榜单用新版模块
         // 的，不停在旧版表里等重启。
         if (becameCurrent ||
