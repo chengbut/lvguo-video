@@ -3368,6 +3368,12 @@ class AppState(context: Context) {
         settingsStore.pureBlack = next.pureBlack
         settingsStore.themeColorName = next.themeColor
         settingsStore.displayMode = next.displayMode
+        settingsStore.put(
+            "screenOrientation",
+            next.screenOrientation.takeIf {
+                it in listOf("auto", "portrait", "landscape")
+            } ?: "portrait",
+        )
         settingsStore.put("followSystemColor", next.followSystemColor)
         // 外观三件套 + 封面模糊（iOS AppearanceStore 键名/口径）
         settingsStore.put("historyTab", next.historyTab)
@@ -3586,6 +3592,11 @@ class AppState(context: Context) {
         pureBlack = settingsStore.pureBlack,
         themeColor = settingsStore.themeColorName,
         displayMode = settingsStore.displayMode,
+        // 298 非播放界面默认竖屏（未设置过即竖屏）
+        screenOrientation = settingsStore
+            .getString("screenOrientation", "portrait")
+            .takeIf { it in listOf("auto", "portrait", "landscape") }
+            ?: "portrait",
         followSystemColor = settingsStore.getBoolean("followSystemColor", false),
         historyTab = settingsStore.getBoolean("historyTab", true),
         launchOnFavorites = settingsStore.getBoolean(

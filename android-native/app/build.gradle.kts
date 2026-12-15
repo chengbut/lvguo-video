@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 297 // 竞速失败换位对齐6候选 fresh首条记近期记忆
+        versionCode = 298 // 横版默认竖屏可切横屏 竖版锁竖屏 非播放界面方向自定义
         versionName = "2.6.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

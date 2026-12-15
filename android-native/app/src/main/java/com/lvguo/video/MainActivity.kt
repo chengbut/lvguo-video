@@ -1,6 +1,8 @@
 package com.lvguo.video
 
+import android.app.Activity
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
@@ -605,6 +607,20 @@ fun LvguoApp(
         onSurfaceVariant = if (dark) Color(0xFF98989F) else Color(0xFF6C6C70),
         surfaceVariant = if (dark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA),
     )
+    // 298 界面方向：非播放界面按自定义锁定横/竖/自动；
+    // 进播放页后交给 PlayerScreen 自管（横版默认竖屏可切
+    // 横屏、竖版锁竖屏），这里不抢。退播放页 playRequest
+    // 变空即恢复自定义方向。TV 恒横屏不参与
+    LaunchedEffect(playRequest == null, settings.screenOrientation, isTv) {
+        if (isTv || playRequest != null) return@LaunchedEffect
+        (context as? Activity)?.requestedOrientation = when (
+            settings.screenOrientation
+        ) {
+            "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
     val visibleTabs = Tab.entries.filter {
         it != Tab.HISTORY || settings.historyTab
     }

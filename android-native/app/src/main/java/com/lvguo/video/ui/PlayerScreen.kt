@@ -336,6 +336,29 @@ fun PlayerScreen(
     var eqContrast by remember { mutableIntStateOf(0) }
     var eqSaturation by remember { mutableIntStateOf(0) }
     var videoAspect by remember { mutableFloatStateOf(0f) }
+    // 298 播放方向：横版(>1)默认竖屏、用户可切横屏；竖版
+    // (<=1)锁定竖屏不可切横屏；未知(0)先竖屏等尺寸到达。
+    // 非播放界面的自定义方向在 MainActivity 管，这里不读
+    var landscapeByUser by remember(request.drama.id) {
+        mutableStateOf(false)
+    }
+    val isLandscapeVideo = videoAspect > 1f
+    LaunchedEffect(request.drama.id, isTv) {
+        // 每次进播放页默认竖屏（TV 恒横屏不参与）
+        if (!isTv) {
+            landscapeByUser = false
+            context.findActivity()?.requestedOrientation =
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        }
+    }
+    LaunchedEffect(videoAspect, isTv) {
+        // 竖版尺寸一到立刻锁回竖屏（切集换成竖版也一样）
+        if (!isTv && videoAspect > 0f && videoAspect <= 1f) {
+            landscapeByUser = false
+            context.findActivity()?.requestedOrientation =
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        }
+    }
     var overrideVariant by remember { mutableStateOf<UiVariant?>(null) }
     var overrideChapter by remember { mutableIntStateOf(-1) }
     var loadTick by remember { mutableIntStateOf(0) }
@@ -785,6 +808,13 @@ fun PlayerScreen(
             }
         }
         player.addListener(listener)
+        // 298 影子接管换 player 时尺寸回调不重放，从现值播种，
+        // 免横竖判定卡在未知、横屏按钮一直禁用
+        if (mpvEngine == null && player.videoSize.height > 0) {
+            videoAspect = player.videoSize.width *
+                player.videoSize.pixelWidthHeightRatio /
+                player.videoSize.height
+        }
         onDispose {
             if (recordHistory) {
                 onProgress(chapterIndex, curPosMs(), durationMs)
@@ -989,6 +1019,9 @@ fun PlayerScreen(
         // 285 新集时长未知先清零：不清则旧集时长残留，跳片尾/
         // 提前结束判定会拿旧时长算新集（进度 UI 均有 >0 守卫）
         durationMs = 0L
+        // 298 新集横竖未知先清，尺寸到达再判（竖版锁竖屏；
+        // 横版保持当前方向，用户已切横屏不打回）
+        videoAspect = 0f
         // 285 播完门闩预置（须在影子接管改 loadStartedAt 之前，
         // 记的是旧装载标记）：旧流迟到 ended 吞掉，见 endedGate
         endedGate.chapter = target
@@ -2949,19 +2982,38 @@ fun PlayerScreen(
                     }
                     @Composable
                     fun FullscreenButton() {
+                        // 298 横版可切横屏/回竖屏；竖版锁竖屏，
+                        // 按钮保留但禁用变淡，点了给提示不转
+                        val canToggle = isLandscape || isLandscapeVideo
                         Box(
                             Modifier.size(width = 44.dp, height = toolbarHeight)
                                 .clickable {
                                     pokeChrome()
+                                    if (!canToggle) {
+                                        gestureText = "竖版视频锁定竖屏"
+                                        return@clickable
+                                    }
+                                    landscapeByUser = !isLandscape
                                     context.findActivity()?.requestedOrientation =
                                         if (isLandscape) {
-                                            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                                         } else {
                                             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                                         }
                                 },
                             contentAlignment = Alignment.Center,
-                        ) { PlayerLabeledGlyph(PlayerGlyphKind.FULLSCREEN, if (isLandscape) "竖屏" else "横屏") }
+                        ) {
+                            Box(
+                                Modifier.graphicsLayer {
+                                    alpha = if (canToggle) 1f else 0.35f
+                                },
+                            ) {
+                                PlayerLabeledGlyph(
+                                    PlayerGlyphKind.FULLSCREEN,
+                                    if (isLandscape) "竖屏" else "横屏",
+                                )
+                            }
+                        }
                     }
                     @Composable
                     fun SliderRow() {
@@ -3504,13 +3556,16 @@ fun PlayerScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {
+            // 298 横屏只给横版视频；竖版锁竖屏按钮禁用
+            OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), enabled = isLandscapeVideo, onClick = {
+                landscapeByUser = true
                 context.findActivity()?.requestedOrientation =
                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }) { Text("横屏") }
             OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {
+                landscapeByUser = false
                 context.findActivity()?.requestedOrientation =
-                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
             }) { Text("竖屏") }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 OutlinedButton(modifier = Modifier.height(36.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = {

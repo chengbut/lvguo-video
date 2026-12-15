@@ -189,6 +189,10 @@ data class UiSettings(
     val pureBlack: Boolean = false,
     val themeColor: String = "orange",   // white/orange/rose/amber/teal/blue/violet（9.2 七色板同 iOS）
     val displayMode: String = "auto",    // auto/television/phone/pad（11.2/9.3 同 iOS）
+    // 298 非播放界面方向：默认锁定竖屏，可改自动/锁定横屏；
+    // 播放界面不受此控制（横版默认竖屏可切横屏、竖版锁
+    // 竖屏，PlayerScreen 自管）
+    val screenOrientation: String = "portrait",
     val followSystemColor: Boolean = false, // 系统取色（9.3，Android 12+）
     // 外观（对齐 iOS AppearanceStore 键名/默认值）
     val historyTab: Boolean = true,
@@ -1741,6 +1745,21 @@ fun MineScreen(
                 "auto" to "自动识别设备", "television" to "电视",
                 "phone" to "手机", "pad" to "平板",
             )) { onSettingsChange(settings.copy(displayMode = it)) }
+            // 298 界面方向：只管非播放界面；播放界面横版默认
+            // 竖屏可切横屏、竖版锁竖屏，不受这里控制
+            ChoiceRow("界面方向", when (settings.screenOrientation) {
+                "portrait" -> "锁定竖屏"; "landscape" -> "锁定横屏"
+                else -> "自动"
+            }, listOf(
+                "auto" to "自动", "portrait" to "锁定竖屏",
+                "landscape" to "锁定横屏",
+            )) { onSettingsChange(settings.copy(screenOrientation = it)) }
+            Text(
+                "只控制非播放界面；播放时横版视频默认竖屏、可切横屏，竖版视频锁定竖屏。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+            )
             // 外观三件套 + 封面模糊（对照 iOS AppearanceSettingsView 文案/顺序）
             SwitchRow(
                 "在主页底栏显示历史",
