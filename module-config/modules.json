@@ -5,10 +5,10 @@
       "description": "模块出错修复",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "7272759b72f8084853a3fb71df4e667bbee746e344fb30cb9e6e875826d97134",
-      "size": 288187,
+      "sha256": "1c4ec67511c016b0c9b039d1345b2f094d65a96d1f1662917e3d00fd11c9a181",
+      "size": 289005,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.16"
+      "version": "4.0.17"
     },
     {
       "adult": true,
