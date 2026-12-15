@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "87",
+          "date": "2026-12-15",
+          "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.6.1/lvguo-2.6.1-ios-unsigned.ipa",
+          "localizedDescription": "2.6.1：抖音源登录支持（cookie导出）、锁集无感同剧免费版、震动开关无极强度、宿主只做接口清理",
+          "size": 14848951,
+          "version": "2.6.1"
+        },
+        {
           "buildVersion": "82",
           "date": "2026-12-15",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.6.0/lvguo-2.6.0-ios-unsigned.ipa",
