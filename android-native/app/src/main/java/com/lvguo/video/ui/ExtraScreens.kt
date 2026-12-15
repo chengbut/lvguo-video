@@ -135,10 +135,9 @@ fun LoginWebViewScreen(
     // 顶部手机号行裁出屏外),移动页保持 imePadding。
     Column(
         Modifier.fillMaxSize()
-            .then(
-                if (desktopLoginPage) Modifier
-                else Modifier.imePadding(),
-            )
+            // 343 MainActivity 登录页已排除 IME，这里单次
+            // imePadding 收缩，键盘不盖验证码行/登录按钮
+            .imePadding()
             .lvEntrance(),
     ) {
         Row(
@@ -272,8 +271,11 @@ fun LoginWebViewScreen(
                         val script = """
                             (function(){try{
                             var fix=function(){
-                            var vw=window.innerWidth||0;
-                            var vh=window.innerHeight||0;
+                            var vv=window.visualViewport;
+                            var vw=(vv&&vv.width)||window.innerWidth||0;
+                            var vh=(vv&&vv.height)||window.innerHeight||0;
+                            var vox=(vv&&vv.offsetLeft)||0;
+                            var voy=(vv&&vv.offsetTop)||0;
                             if(!vw||!vh)return 0;
                             var set=function(el,p,v){
                             el.style.setProperty(p,v,'important');};
@@ -307,10 +309,10 @@ fun LoginWebViewScreen(
                             fixed++;}
                             }else if(big&&isFixed){
                             var w=Math.min(r.width,vw-16);
-                            set(el,'top','8px');
+                            set(el,'top',(voy+8)+'px');
                             set(el,'bottom','auto');
                             set(el,'left',
-                            Math.max(8,(vw-w)/2)+'px');
+                            (vox+Math.max(8,(vw-w)/2))+'px');
                             set(el,'right','auto');
                             set(el,'max-width','calc(100vw - 16px)');
                             set(el,'max-height','calc(100vh - 16px)');
@@ -353,9 +355,12 @@ fun LoginWebViewScreen(
                             try{fix();}catch(e){}},120);};
                             try{new MutationObserver(schedule)
                             .observe(document.documentElement,
-                            {childList:true,subtree:true});
+                            {childList:true,subtree:true,attributes:true,attributeFilter:['class','style']});
                             }catch(e){}
                             window.addEventListener('resize',schedule);
+                            document.addEventListener('focusin',schedule,true);
+                            document.addEventListener('click',schedule,true);
+                            if(window.visualViewport)window.visualViewport.addEventListener('resize',schedule);
                             [300,800,1500,3000,6000].forEach(
                             function(ms){setTimeout(schedule,ms);});
                             }

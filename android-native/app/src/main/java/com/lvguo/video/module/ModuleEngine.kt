@@ -165,7 +165,10 @@ class ModuleEngine(
 
     /** categories(force) → 分类数组或 {items, incomplete}。 */
     fun categories(force: Boolean = false): List<CatalogCategory> {
-        val result = call("categories", JSONArray().put(force))
+        val result = call(
+            "categories", JSONArray().put(force),
+            timeoutMs = 20_000L, priority = PRIORITY_DETAIL,
+        ) // 343 类别同搜索：DETAIL可扩容，60s NORMAL会卡骨架
         return CatalogCategory.parseList(result)
             .filter { it.id.isNotEmpty() }
             .map { it.copy(name = it.name.ifEmpty { it.id }) }
@@ -173,7 +176,12 @@ class ModuleEngine(
 
     /** catalogPage(page, category) → {items, hasMore, warning}。 */
     fun catalogPage(page: Int, category: String): DramaPage =
-        DramaPage.parse(call("catalogPage", JSONArray().put(page).put(category)), manifest.id)
+        DramaPage.parse(
+            call(
+                "catalogPage", JSONArray().put(page).put(category),
+                timeoutMs = 20_000L, priority = PRIORITY_DETAIL,
+            ), manifest.id,
+        )
 
     /** search(page, query) → 同 catalogPage 的分页结构。 */
     fun search(page: Int, query: String): DramaPage =

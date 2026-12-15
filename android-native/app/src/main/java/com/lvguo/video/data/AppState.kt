@@ -1628,8 +1628,11 @@ class AppState(context: Context) {
                 }
                 if (generation != homeGeneration) return@launch
                 homePage = nextPage
+                val beforeCount = homeItems.size
                 appendHomeItems(page.items.map { cacheAndMap(it) })
-                homeHasMore = page.hasMore
+                // 343 空页/全重复页新增0条就停，防连环续拉打模块
+                homeHasMore = page.hasMore &&
+                    homeItems.size > beforeCount
                 // 340 成功清退避与旧失败提示（模块 warning
                 // 原样保留）；网格自动触发据失败前缀停
                 homeLoadMoreFailures = 0
@@ -6404,7 +6407,16 @@ class AppState(context: Context) {
                 "username", "displayName", "user_name",
                 "screen_name",
             ),
-        ).ifBlank { fallback?.name ?: "" }
+        ).let { parsed ->
+            // 343 模块假昵称不遮蔽 raw 真昵称
+            if (parsed == "红果用户") {
+                firstText(listOf("user_name", "nickname", "screen_name"))
+                    .takeIf { it.isNotBlank() && it != "红果用户" }
+                    ?: ""
+            } else {
+                parsed
+            }
+        }.ifBlank { fallback?.name?.takeIf { it != "红果用户" } ?: "" }
         // 330 头像优先稳定大图：红果 avatar_url 带签名会过期
         // （过期后图床 403、头像空白），expand_avatar_url /
         // avatarLarge 是稳定地址，必须排在签名地址前面。
@@ -6423,9 +6435,18 @@ class AppState(context: Context) {
         val avatarCandidates = avatarKeys.mapNotNull { key ->
             firstText(listOf(key)).takeIf { it.isNotBlank() }
         }.distinct()
-        val avatar = avatarCandidates.firstOrNull {
+        val avatar = (avatarCandidates.firstOrNull {
             !avatarUrlSuspicious(it)
-        } ?: avatarCandidates.firstOrNull()
+        } ?: avatarCandidates.firstOrNull())?.let { raw ->
+            // 343 头像规范化：协议相对补 https、http 升 https
+            // （http 图床 301 跨协议重定向加载器不跟，永久占位）
+            when {
+                raw.startsWith("//") -> "https:$raw"
+                raw.startsWith("http://") ->
+                    "https://" + raw.removePrefix("http://")
+                else -> raw
+            }
+        }
             ?: fallback?.avatarUrl?.takeIf {
                 !avatarUrlSuspicious(it)
             }

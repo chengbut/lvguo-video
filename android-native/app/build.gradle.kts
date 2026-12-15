@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 342 // 2.7.0 日记最后修复 同步头像抖音类别选季历史
+        versionCode = 343 // 2.7.0 类别超时优先级 抖音视口键盘 头像规范化
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
