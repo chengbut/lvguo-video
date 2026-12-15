@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.14",
+  "version": "4.0.15",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.14.zip",
-  "sha256": "200f60d5d49a91962f682ad6cd441e0a235d81278bcd81d7006f295f232dcb79",
-  "size": 285195,
-  "released_at": "2026-12-15T16:58:36.610352+00:00",
-  "note": "4.0.14 类别分页游标/404直达降级/同步退避/账号读全签名优先。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.15.zip",
+  "sha256": "3d03ea7eb2827c81de58c5feb78fb6a814a1f6c87a140db989a36046ae07b92b",
+  "size": 287789,
+  "released_at": "2026-12-15T17:10:47.839413+00:00",
+  "note": "4.0.15 账号读四路降级扩到403/429/5xx/超时/暂不可用+每路超时封顶+空壳不记路线；题材少量补拉/landpage游标推算与防卡死。"
 }

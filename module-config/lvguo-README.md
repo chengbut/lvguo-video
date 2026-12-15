@@ -6,6 +6,6 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-latest.json
 
-当前版本 4.0.13，sha256 `43d86b666ced2a1085e8b8e3be0189f9ebf0cf46c0012a8117008ccd6ea5cc42`。
+当前版本 4.0.15，sha256 `3d03ea7eb2827c81de58c5feb78fb6a814a1f6c87a140db989a36046ae07b92b`，size 287789。
 
 更新方式：替换本目录下 `lvguo.zip`（同时保留 `lvguo-<版本>.zip`）并更新 `lvguo-latest.json`，app 内置链接不用改。
