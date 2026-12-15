@@ -548,6 +548,7 @@ class MpvEngine private constructor(
                         diaryAggregated(
                             "bg-pending-load",
                             "mpv后台切集挂起：等回前台attach再载入",
+                            main,
                         )
                         main.postDelayed(wait, SURFACE_WAIT_MS)
                     } else {
