@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "类别404换片",
+      "description": "题材兜底",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "a88381a4afd603369411b0768f1f3bc59fa8eaa84cb5950c082b7acf9747ab18",
-      "size": 282529,
+      "sha256": "6d2136e20beed8b7399e0061e265233e0e3e5456508a75df08b021f2fe5f858e",
+      "size": 284225,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.10"
+      "version": "4.0.11"
     },
     {
       "adult": true,
