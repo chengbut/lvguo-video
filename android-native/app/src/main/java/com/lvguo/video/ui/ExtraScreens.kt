@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.foundation.rememberScrollState
@@ -55,6 +57,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 
 /**
  * 模块登录页：WebView 打开模块自有登录页，手机号/验证码全在页内完成；
@@ -110,7 +114,7 @@ fun LoginWebViewScreen(
     var autoRetryCount by remember { mutableStateOf(0) }
     // 主框架出错后紧跟的 onPageFinished 不许把错误文案清掉
     var httpErrorPending by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().lvEntrance()) {
+    Column(Modifier.fillMaxSize().imePadding().lvEntrance()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -168,11 +172,25 @@ fun LoginWebViewScreen(
                         WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     // 登录页多为移动端宽视口页面：不开 wide viewport
                     // 会被按桌面宽度排版、验证码控件错位点不到
+                    // 312 显示不全/输入不了：登录页自带
+                    // width=device-width viewport，wide viewport
+                    // 认 meta；overview 缩放会把整页缩到一屏
+                    // 宽之外、输入框错位点不到，关掉。文字
+                    // 缩放锁 100，防系统大字体撑破布局。
                     settings.useWideViewPort = true
-                    settings.loadWithOverviewMode = true
-                    settings.setSupportZoom(true)
-                    settings.builtInZoomControls = true
+                    settings.loadWithOverviewMode = false
+                    settings.setSupportZoom(false)
+                    settings.builtInZoomControls = false
                     settings.displayZoomControls = false
+                    settings.textZoom = 100
+                    settings.layoutAlgorithm =
+                        WebSettings.LayoutAlgorithm.NORMAL
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    setOnTouchListener { v, _ ->
+                        if (!v.hasFocus()) v.requestFocus()
+                        false
+                    }
                     // window.open / target=_blank 走 onCreateWindow
                     // 接回本 WebView（见下），不开多窗口支持页面
                     // 点了新窗口链接会毫无反应、登录流程直接断掉
@@ -493,9 +511,121 @@ fun LoginWebViewScreen(
                     view.loadUrl(url)
                 }
             },
-            modifier = Modifier.fillMaxSize(),
+            // 312 关键：Column 里 fillMaxSize = 占满整屏高，
+            // 加上顶部标题行后底部被顶出屏外（显示不全、
+            // 输入框在屏外点不到）；weight 只占剩余高度，
+            // 键盘弹起 imePadding 收缩后页面随之适配。
+            modifier = Modifier.weight(1f).fillMaxWidth(),
         )
     }
+}
+
+/**
+ * 312 原生短信登录弹窗：当前源一个入口，手机号+验证码
+ * 直连模块 sendCode/login，不经登录页网关（502/显示不全）。
+ * 液态玻璃弹窗，网页登录保留兜底。
+ */
+@Composable
+fun SmsLoginDialog(
+    moduleName: String,
+    busy: Boolean,
+    error: String,
+    notice: String,
+    resendAtMs: Long,
+    onSendCode: (String) -> Unit,
+    onLogin: (String, String) -> Unit,
+    onUseWebPage: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var phone by remember { mutableStateOf("") }
+    var code by remember { mutableStateOf("") }
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(resendAtMs) {
+        while (System.currentTimeMillis() < resendAtMs) {
+            nowMs = System.currentTimeMillis()
+            kotlinx.coroutines.delay(500L)
+        }
+        nowMs = System.currentTimeMillis()
+    }
+    val waitSec = ((resendAtMs - nowMs) / 1000L).coerceAtLeast(0L)
+    GlassAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("$moduleName 登录") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = phone,
+                    onValueChange = {
+                        phone = it.filter { c -> c.isDigit() || c == '+' }
+                            .take(14)
+                    },
+                    label = { Text("手机号") },
+                    placeholder = { Text("请输入手机号") },
+                    singleLine = true,
+                    enabled = !busy,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Phone,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = code,
+                        onValueChange = {
+                            code = it.filter { c -> c.isDigit() }.take(8)
+                        },
+                        label = { Text("验证码") },
+                        placeholder = { Text("短信验证码") },
+                        singleLine = true,
+                        enabled = !busy,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { onSendCode(phone) },
+                        enabled = !busy && waitSec == 0L,
+                    ) {
+                        Text(
+                            if (waitSec > 0) "${waitSec}s" else "获取验证码",
+                        )
+                    }
+                }
+                if (error.isNotEmpty()) {
+                    Text(
+                        error,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                } else if (notice.isNotEmpty()) {
+                    Text(
+                        notice,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                TextButton(
+                    onClick = onUseWebPage,
+                    enabled = !busy,
+                ) { Text("改用网页登录") }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onLogin(phone, code) },
+                enabled = !busy,
+            ) { Text(if (busy) "处理中…" else "登录") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !busy) {
+                Text("取消")
+            }
+        },
+    )
 }
 
 /**

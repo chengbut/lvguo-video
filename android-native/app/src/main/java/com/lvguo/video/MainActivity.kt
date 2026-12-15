@@ -113,6 +113,7 @@ import com.lvguo.video.ui.LocalIsTv
 import com.lvguo.video.ui.LibrarySettingsScreen
 import com.lvguo.video.ui.LibraryShowScreen
 import com.lvguo.video.ui.LoginWebViewScreen
+import com.lvguo.video.ui.SmsLoginDialog
 import com.lvguo.video.ui.RebindShowScreen
 import com.lvguo.video.ui.MineScreen
 import com.lvguo.video.ui.PipController
@@ -922,8 +923,31 @@ fun LvguoApp(
                 manual = false, autoDownload = true, silent = true,
             )
         }
-        com.lvguo.video.ui.UpdateFlowDialog(updateFlow)
+        // 312 登录期间不弹更新安装（日记 #259 更新安装器
+        // 在登录页打开时拉起、把登录冲掉）；下载照常后台跑，
+        // 登录结束弹窗再出现
+        if (appState.loginRequest == null &&
+            appState.smsLoginRequest == null
+        ) {
+            com.lvguo.video.ui.UpdateFlowDialog(updateFlow)
+        }
         val login = appState.loginRequest
+        // 312 原生短信登录弹窗（当前源一个入口）
+        appState.smsLoginRequest?.let { sms ->
+            SmsLoginDialog(
+                moduleName = sms.module.name,
+                busy = appState.smsLoginBusy,
+                error = appState.smsLoginError,
+                notice = appState.smsLoginNotice,
+                resendAtMs = appState.smsResendAtMs,
+                onSendCode = { appState.sendSmsLoginCode(it) },
+                onLogin = { phone, code ->
+                    appState.submitSmsLogin(phone, code)
+                },
+                onUseWebPage = { appState.smsLoginUseWebPage() },
+                onDismiss = { appState.dismissSmsLogin() },
+            )
+        }
         BackHandler(
             enabled = login != null || playRequest != null ||
                 detailDrama != null || showResources ||

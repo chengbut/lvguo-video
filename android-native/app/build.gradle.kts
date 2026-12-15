@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 311 // 抖音锁集零弹窗预找映射agg6打分v2静默顶同集 找不到暂无免费版
+        versionCode = 312 // 红果原生短信登录绕502网关 登录页WebView适配显示不全 账号卡只当前源不堆叠
         versionName = "2.6.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

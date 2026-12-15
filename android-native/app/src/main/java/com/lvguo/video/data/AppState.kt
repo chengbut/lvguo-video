@@ -70,6 +70,11 @@ data class LoginRequest(
     val cookieHosts: List<String> = emptyList(),
 )
 
+/** 312 原生短信登录请求：只针对当前源一个模块，不堆叠多源登录。 */
+data class SmsLoginRequest(
+    val module: com.lvguo.video.ui.UiModuleItem,
+)
+
 /** 模块账号展示资料（status 查询结果，只进界面不落盘）。 */
 data class AccountProfile(
     val loggedIn: Boolean = false,
@@ -290,6 +295,18 @@ class AppState(context: Context) {
     var message by mutableStateOf<String?>(null)
         private set
     var loginRequest by mutableStateOf<LoginRequest?>(null)
+        private set
+    /** 312 原生短信登录弹窗（绕开登录页网关 502/显示不全）。 */
+    var smsLoginRequest by mutableStateOf<SmsLoginRequest?>(null)
+        private set
+    var smsLoginBusy by mutableStateOf(false)
+        private set
+    var smsLoginError by mutableStateOf("")
+        private set
+    var smsLoginNotice by mutableStateOf("")
+        private set
+    /** 发码冷却截止时刻（epoch ms），弹窗据此倒计时。 */
+    var smsResendAtMs by mutableStateOf(0L)
         private set
     var fileSources by mutableStateOf<List<FileSource>>(emptyList())
         private set
@@ -791,7 +808,8 @@ class AppState(context: Context) {
         (manifest.hasLoginEntry ||
             manifest.hasHistorySyncEntry ||
             manifest.capabilities.any {
-                it == "history" || it == "login" || it == "account"
+                it == "history" || it == "login" || it == "account" ||
+                    it == "loginPage" || it == "sendCode"
             })
 
     private fun manifestFor(moduleId: String): ModuleManifest? =
@@ -813,12 +831,15 @@ class AppState(context: Context) {
     ): Boolean = manifest != null &&
         (manifest.hasLoginEntry ||
             manifest.capabilities.any {
-                it == "login" || it == "account"
+                it == "login" || it == "account" ||
+                    it == "loginPage" || it == "sendCode" ||
+                    it == "cookieExport"
             })
 
     /** 登录进行中：唤起登录页/登录页打开/pullSession 确认中。 */
     private fun isLoginInProgress(): Boolean =
-        loginRequest != null || loginSessionConfirming ||
+        loginRequest != null || smsLoginRequest != null ||
+            loginSessionConfirming ||
             accountActionRunning.isNotEmpty()
 
     /**
@@ -4983,8 +5004,13 @@ class AppState(context: Context) {
      * 登录（accountEntry("logout")，只清模块会话、保留本机
      * 历史），界面按钮文案随状态切换（登录/退出登录）。
      */
-    fun moduleAccountAction(module: UiModuleItem?) {
-        val target = module ?: modules.firstOrNull { it.hasLogin } ?: run {
+    fun moduleAccountAction(
+        module: UiModuleItem?,
+        forceWebPage: Boolean = false,
+    ) {
+        // 312 切换源用该源登录：不传模块时只认当前源，
+        // 不再拿第一个带登录的源顶替、更不堆叠多源入口
+        val target = module ?: modules.firstOrNull { it.isCurrent } ?: run {
             message = "没有带登录入口的模块"
             return
         }
@@ -5001,6 +5027,26 @@ class AppState(context: Context) {
         }
         if (accountProfiles[target.id]?.loggedIn == true) {
             logoutModuleAccount(target)
+            return
+        }
+        // 312 原生短信登录优先：模块声明 login 能力即有
+        // sendCode/login 直连红果 passport，不经登录页网关
+        // （日记 #259 登录页主框架 502 两次、显示不全输不了）。
+        // 网页登录保留为弹窗内兜底入口（forceWebPage）。
+        // 抖音等只声明 login/loginPage、没有短信发码的源
+        // 不进原生弹窗：以 loginService 声明区分（红果有、
+        // 抖音无），抖音继续走官方页 cookie 导出链
+        if (!forceWebPage && manifest != null &&
+            "login" in manifest.capabilities &&
+            manifest.loginServiceBase.isNotEmpty()
+        ) {
+            pauseFeedPreloadForLogin()
+            smsLoginError = ""
+            smsLoginNotice = ""
+            smsLoginRequest = SmsLoginRequest(target)
+            DiaryStore.add(
+                "模块登录入口：打开模块 ${target.id} 原生短信登录",
+            )
             return
         }
         if (!accountActionRunning.add(target.id)) {
@@ -5116,6 +5162,133 @@ class AppState(context: Context) {
                 // 没开出登录页（失败/模块直接回文案）即恢复
                 // 预载；已开页则 loginRequest 仍在，继续让路
                 resumeFeedPreloadAfterLogin()
+            }
+        }
+    }
+
+    /** 关闭原生短信登录弹窗，恢复 feed 预载。 */
+    fun dismissSmsLogin() {
+        if (smsLoginBusy) return
+        smsLoginRequest = null
+        smsLoginError = ""
+        smsLoginNotice = ""
+        resumeFeedPreloadAfterLogin()
+    }
+
+    /** 弹窗内改走网页登录（兜底）：关弹窗后走原 loginPage 链。 */
+    fun smsLoginUseWebPage() {
+        val target = smsLoginRequest?.module ?: return
+        if (smsLoginBusy) return
+        smsLoginRequest = null
+        smsLoginError = ""
+        smsLoginNotice = ""
+        moduleAccountAction(target, forceWebPage = true)
+    }
+
+    /** 原生发码：直调模块 accountEntry sendCode，号码不进日记。 */
+    fun sendSmsLoginCode(phone: String) {
+        val target = smsLoginRequest?.module ?: return
+        if (smsLoginBusy) return
+        val digits = phone.filter { it.isDigit() }
+        if (digits.length < 11) {
+            smsLoginError = "请输入正确的手机号"
+            return
+        }
+        smsLoginBusy = true
+        smsLoginError = ""
+        smsLoginNotice = "正在发送验证码…"
+        scope.launch {
+            try {
+                val data = withContext(Dispatchers.IO) {
+                    val engine = moduleStore.engineFor(target.id)
+                        ?: throw ModuleException("模块不可用")
+                    unwrapAccountEnvelope(
+                        engine.accountEntry(
+                            "sendCode",
+                            JSONObject().put("phone", phone.trim()),
+                        ),
+                    ) as? JSONObject
+                }
+                val retrySec = data?.let {
+                    ModuleJson.int(it.opt("retryTime"))
+                } ?: 0
+                smsResendAtMs = System.currentTimeMillis() +
+                    (if (retrySec > 0) retrySec else 60) * 1000L
+                smsLoginNotice = "验证码已发送，请查收短信"
+                DiaryStore.add(
+                    "原生短信登录：模块 ${target.id} 发码成功" +
+                        "（冷却 ${if (retrySec > 0) retrySec else 60}s）",
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                smsLoginNotice = ""
+                smsLoginError = e.message ?: "发码失败，请稍后再试"
+                DiaryStore.add(
+                    "原生短信登录：模块 ${target.id} 发码失败" +
+                        "（${e.message}）",
+                )
+            } finally {
+                smsLoginBusy = false
+            }
+        }
+    }
+
+    /** 原生验码登录：直调模块 accountEntry login，验证码不进日记。 */
+    fun submitSmsLogin(phone: String, code: String) {
+        val target = smsLoginRequest?.module ?: return
+        if (smsLoginBusy) return
+        if (phone.filter { it.isDigit() }.length < 11) {
+            smsLoginError = "请输入正确的手机号"
+            return
+        }
+        if (code.filter { it.isDigit() }.length < 4) {
+            smsLoginError = "请输入短信验证码"
+            return
+        }
+        smsLoginBusy = true
+        smsLoginError = ""
+        smsLoginNotice = "正在登录…"
+        scope.launch {
+            try {
+                val data = withContext(Dispatchers.IO) {
+                    val engine = moduleStore.engineFor(target.id)
+                        ?: throw ModuleException("模块不可用")
+                    unwrapAccountEnvelope(
+                        engine.accountEntry(
+                            "login",
+                            JSONObject()
+                                .put("phone", phone.trim())
+                                .put("code", code.trim()),
+                        ),
+                    ) as? JSONObject
+                }
+                val loggedIn = data != null &&
+                    (ModuleJson.bool(data.opt("loggedIn")) ||
+                        ModuleJson.str(data.opt("userId")).isNotEmpty())
+                if (!loggedIn) {
+                    throw ModuleException("登录未完成，请重试")
+                }
+                DiaryStore.add(
+                    "原生短信登录：模块 ${target.id} 登录成功",
+                )
+                smsLoginRequest = null
+                smsLoginNotice = ""
+                message = "「${target.name}」登录成功"
+                refreshAccountStatus(target.id)
+                syncHistory(target)
+                resumeFeedPreloadAfterLogin()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                smsLoginNotice = ""
+                smsLoginError = e.message ?: "登录失败，请重试"
+                DiaryStore.add(
+                    "原生短信登录：模块 ${target.id} 登录失败" +
+                        "（${e.message}）",
+                )
+            } finally {
+                smsLoginBusy = false
             }
         }
     }

@@ -1574,10 +1574,10 @@ fun MineScreen(
     UpdateFlowDialog(updateFlow)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         PageHeader("我的")
-        // 账号卡（iOS 截图同款）：左「绿果视频」+ 账号状态，
-        // 右「同步历史」浅胶囊 +「登录」深胶囊；多登录模块
-        // 其余账号在卡内逐行保留同一组按钮
-        val loginModules = modules.filter { it.hasLogin }
+        // 312 账号卡只显示当前源一个：切换源就用该源登录，
+        // 不再把多个源的登录行堆叠在一张卡里（太丑）。
+        // 当前源无登录能力时只摆当前源名+无需登录，无按钮。
+        val currentModule = modules.firstOrNull { it.isCurrent }
         Column(
             Modifier.fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 6.dp)
@@ -1590,14 +1590,15 @@ fun MineScreen(
                     RoundedCornerShape(28.dp),
                 )
                 .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                val first = loginModules.firstOrNull()
-                if (first != null && first.accountAvatarUrl.isNotBlank()) {
+                if (currentModule != null &&
+                    currentModule.accountAvatarUrl.isNotBlank()
+                ) {
                     CoverImage(
-                        first.accountAvatarUrl,
-                        first.accountName.ifBlank { first.name },
+                        currentModule.accountAvatarUrl,
+                        currentModule.accountName
+                            .ifBlank { currentModule.name },
                         Modifier.size(40.dp).clip(CircleShape),
                     )
                     Spacer(Modifier.width(12.dp))
@@ -1607,73 +1608,41 @@ fun MineScreen(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        "绿果视频", fontSize = 19.sp,
+                        currentModule?.name ?: "绿果视频",
+                        fontSize = 19.sp,
                         fontWeight = FontWeight.Bold, maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        if (first != null) {
-                            first.accountName.ifBlank { first.name } +
+                        when {
+                            currentModule == null -> "尚未选择源"
+                            !currentModule.hasLogin ->
+                                "当前源无需登录"
+                            else -> currentModule.accountName
+                                .ifBlank { currentModule.name } +
                                 " · " +
-                                first.loginStateText.ifBlank { "检测中…" }
-                        } else {
-                            "没有带登录入口的模块"
+                                currentModule.loginStateText
+                                    .ifBlank { "检测中…" }
                         },
                         fontSize = 13.sp, maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                if (first != null) {
+                if (currentModule != null && currentModule.hasLogin) {
                     AccountCapsule("同步历史", dark = false) {
-                        onSyncHistory(first)
+                        onSyncHistory(currentModule)
                     }
                     Spacer(Modifier.width(8.dp))
                     AccountCapsule(
-                        if (first.accountLoggedIn) "退出登录" else "登录",
+                        if (currentModule.accountLoggedIn) {
+                            "退出登录"
+                        } else {
+                            "登录"
+                        },
                         dark = true,
                     ) {
-                        onModuleLogin(first)
-                    }
-                }
-            }
-            loginModules.drop(1).forEach { m ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (m.accountAvatarUrl.isNotBlank()) {
-                        CoverImage(
-                            m.accountAvatarUrl,
-                            m.accountName.ifBlank { m.name },
-                            Modifier.size(34.dp).clip(CircleShape),
-                        )
-                        Spacer(Modifier.width(12.dp))
-                    }
-                    Column(
-                        Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text(
-                            m.accountName.ifBlank { m.name },
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            m.loginStateText.ifBlank { "检测中…" },
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                        )
-                    }
-                    AccountCapsule("同步历史", dark = false) {
-                        onSyncHistory(m)
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    AccountCapsule(
-                        if (m.accountLoggedIn) "退出登录" else "登录",
-                        dark = true,
-                    ) {
-                        onModuleLogin(m)
+                        onModuleLogin(currentModule)
                     }
                 }
             }
