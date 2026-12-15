@@ -1,12 +1,12 @@
 {
   "id": "taiav",
   "name": "Taiav",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav-1.1.5.zip",
-  "sha256": "1f6d24872ec20da658c6cda7d43f0497f2c98cb1d4cbc47fc61d3eeb1ba30575",
-  "size": 18715,
-  "released_at": "2026-12-14T18:05:36.112082+00:00",
-  "note": "1.1.5：取流deadline预算池+语义校验换线+stale兜底，大分类动态发现，字段改名/API降级保播放，720p如实标注"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav-1.1.6.zip",
+  "sha256": "65da36130f8752470c4422869c9e72bc679e1eedd7e35c69acac58d43eee2813",
+  "size": 19754,
+  "released_at": "2026-12-15T00:20:10.077425+00:00",
+  "note": "1.1.6：播放列表文本下发主variant+密钥相对地址补绝对，修复选流丢列表卡片头；含1.1.5全部优化"
 }

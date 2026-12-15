@@ -33,12 +33,12 @@
     {
       "id": "taiav",
       "name": "Taiav",
-      "version": "1.1.5",
-      "description": "成人影片合集 · 热门榜单 · 分类标签（v1.1.5：稳定性/取流/画质优化，官方变化自适应——取流总预算封顶、拦截页/软404/空列表语义校验自动换线、stale缓存兜底不白屏、大分类动态发现含AI短剧、字段改名与API降级保播放；type=1280唯一真档720p如实标注，播放referer不变）",
+      "version": "1.1.6",
+      "description": "Taiav。v1.1.6 播放列表文本下发主variant+密钥相对地址补绝对，修复宿主选流丢列表卡片头广告；含v1.1.5取流预算池/语义校验换线/stale兜底/大分类动态发现/官方变化自适应，720p HLS",
       "adult": true,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip",
-      "sha256": "1f6d24872ec20da658c6cda7d43f0497f2c98cb1d4cbc47fc61d3eeb1ba30575",
-      "size": 18715
+      "sha256": "65da36130f8752470c4422869c9e72bc679e1eedd7e35c69acac58d43eee2813",
+      "size": 19754
     }
   ]
 }
