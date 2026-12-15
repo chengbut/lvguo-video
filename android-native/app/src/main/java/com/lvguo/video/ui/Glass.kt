@@ -317,8 +317,8 @@ fun Modifier.glassSurface(
     // 307 全 App 液态玻璃统一微信胶囊效果：半透灰白/
     // 深灰磨砂、透出底下内容、细灰边+顶部柔光、灰选中
     // 药丸；实体感靠边框/阴影/药丸，不靠刷白刷实。
-    // 三档只差浓度：默认 .44 / dense .52 / solid .68，
-    // 弹窗 .84、菜单 .84 同口径，不再有 .94 全白全实
+    // 三档只差浓度：默认 .44 / dense .52 / solid .68；
+    // 弹窗例外走 .98 近实底（315，半透透字被用户否）
     solid: Boolean = false,
     dense: Boolean = false,
 ): Modifier {
@@ -772,7 +772,12 @@ fun Modifier.hapticTouch(): Modifier = pointerInput(Unit) {
     }
 }
 
-/** 284 所有弹窗统一液态玻璃：半透实底+圆角+细亮边。 */
+/**
+ * 284 所有弹窗统一液态玻璃：实底+圆角+细亮边。
+ * 315 登录弹窗太浅（0.84 半透压在「我的」页上，下层文字
+ * 全透出来）：弹窗一律 0.98 近实底（同 314 类别弹窗口径），
+ * 只留一丝玻璃感，实体感强、不透字；边框同步加深。
+ */
 @Composable
 fun GlassAlertDialog(
     onDismissRequest: () -> Unit,
@@ -791,16 +796,17 @@ fun GlassAlertDialog(
         modifier = modifier.hapticTouch()
             .border(
                 1.dp,
-                if (glassDark()) Color.White.copy(alpha = 0.22f)
-                else Color.Black.copy(alpha = 0.07f),
+                if (glassDark()) Color.White.copy(alpha = 0.28f)
+                else Color.Black.copy(alpha = 0.14f),
                 RoundedCornerShape(28.dp),
             ),
         shape = RoundedCornerShape(28.dp),
         containerColor = if (glassDark()) {
-            MaterialTheme.colorScheme.surface.copy(alpha = 0.84f)
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.98f)
         } else {
-            Color(0xFFF2F2F4).copy(alpha = 0.84f) // 307 微信灰白半透弹窗
+            // 315 灰白近实底：比 307 的 0.84 深一档，不透下层字
+            Color(0xFFECECF0).copy(alpha = 0.98f)
         },
-        tonalElevation = 0.dp,
+        tonalElevation = 6.dp,
     )
 }

@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 314 // 类别弹窗实体不透明按源显示切源关弹窗
+        versionCode = 315 // 登录弹窗加深实体 抖音原生短信弹窗
         versionName = "2.6.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

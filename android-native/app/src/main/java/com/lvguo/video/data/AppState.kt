@@ -4894,16 +4894,18 @@ class AppState(context: Context) {
             logoutModuleAccount(target)
             return
         }
-        // 312 原生短信登录优先：模块声明 login 能力即有
-        // sendCode/login 直连红果 passport，不经登录页网关
-        // （日记 #259 登录页主框架 502 两次、显示不全输不了）。
-        // 网页登录保留为弹窗内兜底入口（forceWebPage）。
-        // 抖音等只声明 login/loginPage、没有短信发码的源
-        // 不进原生弹窗：以 loginService 声明区分（红果有、
-        // 抖音无），抖音继续走官方页 cookie 导出链
+        // 312 原生短信登录优先：sendCode/login 直连模块
+        // passport，不经登录页网关（日记 #259 登录页主框架
+        // 502 两次、显示不全输不了）。网页登录保留为弹窗内
+        // 兜底入口（forceWebPage，扫码/安全验证时用）。
+        // 315 抖音同样走原生弹窗：门控认 sendCode 能力声明
+        // （抖音 1.0.2 起声明，模块内本就有 passport 发码/
+        // 验码备路）；红果旧清单无 sendCode 声明，以
+        // loginService 兼容认。无发码能力的源不进弹窗。
         if (!forceWebPage && manifest != null &&
             "login" in manifest.capabilities &&
-            manifest.loginServiceBase.isNotEmpty()
+            ("sendCode" in manifest.capabilities ||
+                manifest.loginServiceBase.isNotEmpty())
         ) {
             pauseFeedPreloadForLogin()
             smsLoginError = ""

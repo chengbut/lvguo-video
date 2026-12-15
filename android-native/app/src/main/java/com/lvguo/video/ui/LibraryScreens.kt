@@ -970,8 +970,10 @@ private fun ChoiceRow(
                             elevation = 10.dp, specular = true,
                         )
                         .background(
+                            // 315 选项弹窗同登录弹窗加深实体，
+                            // 不再半透透出下层文字
                             MaterialTheme.colorScheme.surface
-                                .copy(alpha = 0.72f),
+                                .copy(alpha = 0.94f),
                             RoundedCornerShape(28.dp),
                         )
                         .padding(16.dp),
@@ -2359,6 +2361,53 @@ private fun AdultBadge() {
     }
 }
 
+/**
+ * 315 模块行小胶囊（参考 iOS ResourcesView capsuleLabel）：
+ * 高 32、横垫 14、13sp 半粗单行不截断；普通浅灰底、
+ * prominent 深底浅字、destructive 红浅底。资源页模块
+ * 动作一律小胶囊，不再 Material 大按钮撑行。
+ */
+@Composable
+private fun ModuleCapsuleButton(
+    text: String,
+    prominent: Boolean = false,
+    destructive: Boolean = false,
+    busy: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val fg = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+        prominent -> MaterialTheme.colorScheme.background
+        destructive -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val bg = when {
+        prominent && enabled -> MaterialTheme.colorScheme.onSurface
+        destructive -> MaterialTheme.colorScheme.error.copy(alpha = 0.10f)
+        else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+    }
+    Row(
+        Modifier.height(32.dp)
+            .clip(RoundedCornerShape(50))
+            .background(bg)
+            .clickable(enabled = enabled && !busy) { onClick() }
+            .padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (busy) {
+            CircularProgressIndicator(
+                Modifier.size(14.dp), strokeWidth = 2.dp, color = fg,
+            )
+        }
+        Text(
+            text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            color = fg, maxLines = 1,
+        )
+    }
+}
+
 /** 商店模块卡：名/版本/简介/成人标 + 安装/更新/已安装/设当前。 */
 @Composable
 private fun StoreModuleCard(
@@ -2410,48 +2459,44 @@ private fun StoreModuleCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 when {
-                    installing -> Button(
-                        onClick = {}, enabled = false,
-                    ) {
-                        CircularProgressIndicator(
-                            Modifier.size(16.dp), strokeWidth = 2.dp,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            if (item.state ==
-                                CatalogModuleState.UPDATE_AVAILABLE
-                            ) {
-                                "更新中…"
-                            } else {
-                                "安装中…"
-                            },
-                        )
-                    }
+                    installing -> ModuleCapsuleButton(
+                        text = if (item.state ==
+                            CatalogModuleState.UPDATE_AVAILABLE
+                        ) {
+                            "更新中…"
+                        } else {
+                            "安装中…"
+                        },
+                        prominent = true, busy = true,
+                        enabled = false, onClick = {},
+                    )
                     item.state ==
                         CatalogModuleState.UPDATE_AVAILABLE ->
-                        Button(onClick = onInstall) {
-                            Text("更新到 v${module.version}")
-                        }
+                        ModuleCapsuleButton(
+                            text = "更新到 v${module.version}",
+                            prominent = true, onClick = onInstall,
+                        )
                     item.state ==
                         CatalogModuleState.NOT_INSTALLED ->
-                        Button(onClick = onInstall) {
-                            Text(
-                                if (item.error.isNotEmpty()) {
-                                    "重试安装"
-                                } else {
-                                    "安装"
-                                },
-                            )
-                        }
-                    else -> OutlinedButton(
-                        onClick = {}, enabled = false,
-                    ) { Text("已安装") }
+                        ModuleCapsuleButton(
+                            text = if (item.error.isNotEmpty()) {
+                                "重试安装"
+                            } else {
+                                "安装"
+                            },
+                            prominent = true, onClick = onInstall,
+                        )
+                    else -> ModuleCapsuleButton(
+                        text = "已安装", enabled = false,
+                        onClick = {},
+                    )
                 }
                 if (installed != null && !installed.isCurrent) {
-                    OutlinedButton(
-                        onClick = { onSetCurrent(installed) },
+                    ModuleCapsuleButton(
+                        text = "设为当前",
                         enabled = installed.enabled && !installing,
-                    ) { Text("设当前") }
+                        onClick = { onSetCurrent(installed) },
+                    )
                 }
             }
             if (item.error.isNotEmpty() && !installing) {
@@ -2687,13 +2732,18 @@ fun ResourcesScreen(
                         singleLine = true,
                     )
                     Spacer(Modifier.width(8.dp))
-                    Button(onClick = {
-                        if (installUrl.isNotBlank()) {
-                            onInstallFromUrl(installUrl.trim())
-                            installUrl = ""
-                        }
-                    }) { Text("安装") }
-                    TextButton(onClick = onInstallFromFile) { Text("选文件") }
+                    ModuleCapsuleButton(
+                        text = "安装", prominent = true,
+                        onClick = {
+                            if (installUrl.isNotBlank()) {
+                                onInstallFromUrl(installUrl.trim())
+                                installUrl = ""
+                            }
+                        },
+                    )
+                    ModuleCapsuleButton(
+                        text = "选文件", onClick = onInstallFromFile,
+                    )
                 }
             }
             item {
@@ -2776,10 +2826,11 @@ fun ResourcesScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (!isCurrentSource) {
-                                OutlinedButton(
-                                    onClick = { onSetCurrent(m) },
+                                ModuleCapsuleButton(
+                                    text = "设为当前",
                                     enabled = m.enabled,
-                                ) { Text("设为当前") }
+                                    onClick = { onSetCurrent(m) },
+                                )
                             }
                             val storeUpdate = catalogItems
                                 .firstOrNull { it.module.id == m.id }
@@ -2789,7 +2840,16 @@ fun ResourcesScreen(
                                             .UPDATE_AVAILABLE
                                 }
                             if (storeUpdate != null) {
-                                Button(
+                                ModuleCapsuleButton(
+                                    text = if (storeUpdate.installing) {
+                                        "更新中…"
+                                    } else {
+                                        "更新到 v" +
+                                            storeUpdate.module.version
+                                    },
+                                    prominent = true,
+                                    busy = storeUpdate.installing,
+                                    enabled = !storeUpdate.installing,
                                     onClick = {
                                         if (storeUpdate.module.adult) {
                                             pendingAdultInstall =
@@ -2798,39 +2858,22 @@ fun ResourcesScreen(
                                             startStoreInstall(storeUpdate)
                                         }
                                     },
-                                    enabled = !storeUpdate.installing,
-                                ) {
-                                    Text(
-                                        if (storeUpdate.installing) {
-                                            "更新中…"
-                                        } else {
-                                            "更新到 v" +
-                                                storeUpdate.module.version
-                                        },
-                                    )
-                                }
-                            }
-                            if (m.hasLogin) {
-                                OutlinedButton(
-                                    onClick = { onModuleLogin(m) },
-                                ) {
-                                    Text(
-                                        if (m.accountLoggedIn) {
-                                            "退出登录"
-                                        } else {
-                                            "登录"
-                                        },
-                                    )
-                                }
-                            }
-                            TextButton(
-                                onClick = { pendingRemoveModule = m },
-                            ) {
-                                Text(
-                                    "卸载",
-                                    color = MaterialTheme.colorScheme.error,
                                 )
                             }
+                            if (m.hasLogin) {
+                                ModuleCapsuleButton(
+                                    text = if (m.accountLoggedIn) {
+                                        "退出登录"
+                                    } else {
+                                        "模块登录"
+                                    },
+                                    onClick = { onModuleLogin(m) },
+                                )
+                            }
+                            ModuleCapsuleButton(
+                                text = "卸载", destructive = true,
+                                onClick = { pendingRemoveModule = m },
+                            )
                         }
                         Spacer(Modifier.height(8.dp))
                         Row(
