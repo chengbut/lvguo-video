@@ -1,12 +1,12 @@
 {
   "id": "douyin",
   "name": "抖音短剧",
-  "version": "1.0.14",
+  "version": "1.0.15",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.14.zip",
-  "sha256": "f33f4163bd686e029ce63c85b3b29d8dff083ab7179683ce13dd5366bbcc80d2",
-  "size": 102885,
-  "released_at": "2026-12-15T22:00:05.531470+00:00",
-  "note": "1.0.14短剧/短视频严格区分：短剧只回drama、短视频tab/feed只回shortVideo；删点赞收藏分享动作与计数；关注保留，新增myProfile/followingList/followerList/unfollowAuthor。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.15.zip",
+  "sha256": "4567227ec7749da95437f5eb16cacdb5db727ea0143647bf63a48231f4b3c90a",
+  "size": 109689,
+  "released_at": "2026-12-15T22:40:41.795599+00:00",
+  "note": "1.0.15首页官方推荐+评论好使：短剧module/feed小剧场精选官方推荐优先、短视频tab/feed官方参数，refresh_index从1递增，缓存登录分桶，refresh换批+seen去重首屏不重复，首屏补齐过滤广告直播，warmup双首屏；评论字段齐全、缓存60s+prefetch预取、风控冷却不扇出、发表回正式评论透传官方拒绝文案。"
 }

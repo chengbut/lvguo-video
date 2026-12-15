@@ -1,4 +1,4 @@
-# 抖音短剧源（douyin）1.0.14
+# 抖音短剧源（douyin）1.0.15
 
 绿果模块：对齐抖音官方网页接口的短剧源。
 
@@ -16,9 +16,9 @@
 - 弹幕、源保护：限速、风控熔断停扇出、播放永不熔断、业务拒绝不扇出
 
 ## 包信息
-- version: 1.0.14
-- sha256: f33f4163bd686e029ce63c85b3b29d8dff083ab7179683ce13dd5366bbcc80d2
-- size: 102885 bytes
+- version: 1.0.15
+- sha256: 4567227ec7749da95437f5eb16cacdb5db727ea0143647bf63a48231f4b3c90a
+- size: 109689 bytes
 - zip 结构: douyin/main.js + douyin/manifest.json（单层目录）
 
 ## 未验项
@@ -33,6 +33,8 @@
 
 - 追剧功能（1.0.12）：followList 官方收藏短剧/合集与本机追剧合并（未登录本机可用、logout 不清）；follow/unfollow 写官方收藏接口候选（series/collect、mix/collect、series/cancel/collect/multi 兜底，业务拒绝不扇出、失败 pendingSync 本机落盘下轮补推不报错）；新集标记 latestEpisode/hasUpdate/newEpisodeCount/updateBadge，followSeen 清角标；取消墓碑同步不复活；自动同步 30 分钟节流、同状态重复零请求防互踢；manifest 声明 follow/favorites 能力与 followSyncEntry=followList。
 
-- 短视频模式（1.0.14）：manifest 声明 shortVideoMode 能力 + settings 开关项 shortVideoMode（默认关，打开首页固定推荐流）；feed 条目带 author/authorSecUid/authorUid/authorAvatar/caption/音乐/点赞评论收藏分享计数与 liked/collected/followingAuthor 状态；accountEntry shortLike/shortCollect/shortShare/shortComments（半屏评论分页+楼中楼）/shortCommentPost/followAuthor/authorProfile（封面/头像/获赞/关注/粉丝/简介/抖音号+作品网格分页）走官方接口候选多路，写动作 800ms 节流防互踢、业务拒绝不扇出、失败不抛错，未登录只读（写回 needLogin 零请求），宿主只呈现双端一致。
+- 短视频模式（1.0.14）：manifest 声明 shortVideoMode 能力 + settings 开关项 shortVideoMode（默认关，打开首页固定推荐流）；feed 条目带 author/authorSecUid/authorUid/authorAvatar/caption/音乐/评论计数与 followingAuthor 状态（点赞/收藏/分享已于1.0.14删除）；accountEntry shortComments（半屏评论分页+楼中楼）/shortCommentPost/followAuthor/authorProfile（封面/头像/获赞/关注/粉丝/简介/抖音号+作品网格分页）走官方接口候选多路，写动作 800ms 节流防互踢、业务拒绝不扇出、失败不抛错，未登录只读（写回 needLogin 零请求），宿主只呈现双端一致。
 
 - 短剧/短视频严格区分（1.0.14）：短剧目录/搜索/推荐只回 series/mix 整剧（contentType=drama），短视频模式 recommendations('shortVideo')/shortVideoFeed/catalogPage shortVideo 走 tab/feed 只回单 aweme（contentType=shortVideo、showEpisodeBar=false）；删除点赞/收藏/分享动作及计数状态，头像 authorAvatar/avatar 双写；关注保留，新增 myProfile/followingList/followerList/unfollowAuthor。
+
+- 首页官方推荐+评论好使（1.0.15）：短剧首页 module/feed 小剧场精选（tag_id=300214）官方推荐优先、短视频 tab/feed 补官方 raw_data 等参数；refresh_index 从1递增、pull_type 首拉0后续2；目录/推荐/榜单缓存登录分桶（dy-cat3）；catalogPage({refresh:true})/recommendations cursor.refresh 绕缓存换批 + seen 去重补拉，首屏不重复、不洗牌保持官方顺序；首屏<5条热榜/tag补齐（官方在前）；过滤广告/直播卡；warmup 预热短剧+短视频首屏；返回 recommendSource/personalized/refreshIndex、条目 recommendRank。评论：字段补齐（头像/昵称/相对时间/IP/点赞数/回复数/图片/表情/嵌套回复）；comment/list 官方参数 insert_ids/rcFT；分页去重、cursor不前进停；缓存 fresh60s/stale10分钟 + prefetchShortComments 预取首屏（宿主进详情/刷到条目时调用，打开评论零等待）；风控 verify 冷却5分钟不扇出回stale、频控冷却2分钟、未登录明确提示；发表 enterFrom 区分 recommend/video_detail、成功回正式评论 item、业务拒绝透传官方文案、连点3秒去重。
