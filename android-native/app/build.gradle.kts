@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 296 // 推荐流首条全池随机避近期首条(带流1条钉死修复)+竞速换位宽限;自动小窗仅播放界面退出
+        versionCode = 297 // 竞速失败换位对齐6候选 fresh首条记近期记忆
         versionName = "2.6.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

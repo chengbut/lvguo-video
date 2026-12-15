@@ -1308,6 +1308,7 @@ class AppState(context: Context) {
                     feedSessionKey++
                     feedPageIndex = 0
                     feedPageItemId = homeItems.firstOrNull()?.id ?: ""
+                    noteRecentHead(feedPageItemId) // 297 fresh首条也记近期
                 }
             }
             itemsModuleId = moduleId
@@ -3050,7 +3051,7 @@ class AppState(context: Context) {
                 if (!revalidate && coldRaceActive &&
                     drama.id == coldRaceHeadId
                 ) {
-                    val ready = homeItems.drop(1).take(3)
+                    val ready = homeItems.drop(1).take(5) // 297 对齐竞速6候选
                         .firstOrNull {
                             feedVariants[it.id]?.isNotEmpty() == true
                         }
