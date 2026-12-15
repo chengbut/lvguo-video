@@ -45,10 +45,10 @@
       "description": "抖音短剧源 1.0.2：manifest声明sendCode能力，宿主原生短信弹窗登录（手机号+验证码，官方页扫码兜底）；对齐抖音官方接口，分类/热播/热搜/题材，搜索三通道聚合，详情分集拉全，画质全档位默认最高档，付费集按账号权益播放、锁集透传供宿主同剧换源，弹幕，源保护限速熔断。",
       "id": "douyin",
       "name": "抖音短剧",
-      "sha256": "d5b071efe508189b64af8b5804e3e736ff49e668e01941d8214e4b28ceab7784",
-      "size": 80973,
+      "sha256": "6cde9a050d134a353df3f9f90b84c6e69777713e67acf160b98464e5fef59ff5",
+      "size": 81292,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-      "version": "1.0.6"
+      "version": "1.0.7"
     },
     {
       "id": "xifan",
