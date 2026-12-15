@@ -2419,13 +2419,14 @@ private fun StoreModuleCard(
     val module = item.module
     val installing = item.installing
     GlassCard(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp)) {
+        // 316 每源高度压缩:内垫16->12,简介3行->2行
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    module.name, fontSize = 17.sp,
+                    module.name, fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
@@ -2450,10 +2451,10 @@ private fun StoreModuleCard(
                 Text(
                     module.description, fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 3, overflow = TextOverflow.Ellipsis,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -2771,7 +2772,12 @@ fun ResourcesScreen(
                     "feed"
                 }
                 GlassCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp)) {
+                    // 316 每源高度压缩:内垫16->10,行距收紧
+                    Column(
+                        Modifier.padding(
+                            horizontal = 14.dp, vertical = 10.dp,
+                        ),
+                    ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(
                                 Modifier.weight(1f),
@@ -2785,7 +2791,7 @@ fun ResourcesScreen(
                                         Arrangement.spacedBy(6.dp),
                                 ) {
                                     Text(
-                                        m.name, fontSize = 17.sp,
+                                        m.name, fontSize = 16.sp,
                                         fontWeight = if (isCurrentSource) {
                                             FontWeight.SemiBold
                                         } else {
@@ -2814,15 +2820,15 @@ fun ResourcesScreen(
                                     fontSize = 12.sp,
                                     color = MaterialTheme.colorScheme
                                         .onSurfaceVariant,
-                                    maxLines = 2,
+                                    maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             Switch(m.enabled, { onToggleEnabled(m, it) })
                         }
-                        Spacer(Modifier.height(8.dp))
+                        Spacer(Modifier.height(6.dp))
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (!isCurrentSource) {
@@ -2875,7 +2881,7 @@ fun ResourcesScreen(
                                 onClick = { pendingRemoveModule = m },
                             )
                         }
-                        Spacer(Modifier.height(8.dp))
+                        Spacer(Modifier.height(6.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
