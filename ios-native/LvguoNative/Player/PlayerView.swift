@@ -3138,22 +3138,116 @@ struct PlayerPage: View {
         engine.applyTransientRate(engine.playbackRate)
     }
 
+    /// 三场景手势布局（2026-12-16 用户定）：按窗口方向
+    /// × 视频画幅分——横版视频竖屏播（画面只占中间一
+    /// 条带、上下大黑边）、横版视频横屏播（全屏宽）、
+    /// 竖版视频竖屏播（全屏高窄）。双击三区与长按倍速
+    /// 的横/纵范围随场景走，不再一刀切按整屏算。画幅
+    /// 未知或竖版视频横屏播回落通用布局
+    private enum GestureScene {
+        case landscapeInPortrait
+        case landscapeInLandscape
+        case portraitInPortrait
+        case generic
+    }
+
+    private var gestureScene: GestureScene {
+        let size = windowSize
+        guard size.width > 0, size.height > 0 else { return .generic }
+        let video = engine.activeKernel == .software
+            ? engine.softwarePresentationSize
+            : engine.presentationSize
+        guard video.width > 0, video.height > 0 else { return .generic }
+        let windowLandscape = size.width > size.height
+        let videoLandscape = video.width > video.height
+        switch (windowLandscape, videoLandscape) {
+        case (false, true): return .landscapeInPortrait
+        case (true, true): return .landscapeInLandscape
+        case (false, false): return .portraitInPortrait
+        case (true, false): return .generic
+        }
+    }
+
+    /// 双击快进/快退方向：-1 快退、+1 快进、nil 中央
+    /// 播/停。场景分配——
+    /// 横版竖屏：只在画面带内（上下各放宽 24pt 容错）
+    /// 按画面宽 30/40/30 分三区，黑边双击只播/停不
+    /// 快进（点黑边多为唤控件，误快进最恼人）；
+    /// 横版横屏：屏宽拇指够得着，25/50/25 中央播/停
+    /// 区放大，且只在垂直 12%–88% 内快进，贴顶/底栏
+    /// 双击只播/停；
+    /// 竖版竖屏：屏窄两侧要够宽才好点，35/30/35，
+    /// 垂直 12%–88% 内快进（避顶栏与底部信息/进度区）
+    private func doubleTapSeekDirection(at location: CGPoint) -> Double? {
+        let size = windowSize.width > 0
+            ? windowSize : UIScreen.main.bounds.size
+        switch gestureScene {
+        case .landscapeInPortrait:
+            // 裁切/拉伸档画面矩形可超出窗口，三区按
+            // 可见部分算，避免快进区被裁到屏外
+            let rect = videoRect(in: size)
+                .intersection(CGRect(origin: .zero, size: size))
+            guard rect.width > 0, rect.height > 0,
+                  location.y >= rect.minY - 24,
+                  location.y <= rect.maxY + 24 else { return nil }
+            let x = location.x - rect.minX
+            if x < rect.width * 0.3 { return -1 }
+            if x > rect.width * 0.7 { return 1 }
+            return nil
+        case .landscapeInLandscape:
+            guard location.y >= size.height * 0.12,
+                  location.y <= size.height * 0.88 else { return nil }
+            if location.x < size.width * 0.25 { return -1 }
+            if location.x > size.width * 0.75 { return 1 }
+            return nil
+        case .portraitInPortrait:
+            guard location.y >= size.height * 0.12,
+                  location.y <= size.height * 0.88 else { return nil }
+            if location.x < size.width * 0.35 { return -1 }
+            if location.x > size.width * 0.65 { return 1 }
+            return nil
+        case .generic:
+            if location.x < size.width * 0.3 { return -1 }
+            if location.x > size.width * 0.7 { return 1 }
+            return nil
+        }
+    }
+
     /// 落点是否在长按倍速区内（修复轮 26 立、2026-12-16
-    /// 手势分区重划）：长按靠时长与点按区分（0.45 秒），
-    /// 与双击区重叠不冲突；横竖屏都可触发，只避开控件
-    /// 区。按设置——中央模式只有中央带（宽 =
-    /// boostZoneWidth 占比）可触发，两侧模式只有左右各
-    /// boostZoneWidth 宽、垂直中间段（25%–75%）的两条
+    /// 三场景重划）：长按靠时长与点按区分（0.45 秒），
+    /// 与双击区重叠不冲突；横向仍按设置（中央带/两侧
+    /// 条，宽 = boostZoneWidth 占比），纵向随场景——
+    /// 横版竖屏：上下黑边正是拇指长按的好位置且不遮
+    /// 画面，纵向不限（只避控件区）；
+    /// 横版横屏：垂直 20%–85%，避顶栏弹幕与底栏；
+    /// 竖版竖屏：垂直 18%–82%，避顶栏与底部信息区，
+    /// 长按落中下段拇指区
     private func boostZoneAllows(at point: CGPoint) -> Bool {
         let size = windowSize
         guard size.width > 0, size.height > 0 else { return false }
         if isControlsZone(point) { return false }
+        switch gestureScene {
+        case .landscapeInPortrait:
+            break
+        case .landscapeInLandscape:
+            guard point.y >= size.height * 0.2,
+                  point.y <= size.height * 0.85 else { return false }
+        case .portraitInPortrait:
+            guard point.y >= size.height * 0.18,
+                  point.y <= size.height * 0.82 else { return false }
+        case .generic:
+            break
+        }
         let fraction = CGFloat(
             min(max(settings.boostZoneWidth, 0.1), 0.8)
         )
         if settings.boostZone == "sides" {
-            guard point.y >= size.height * 0.25,
-                  point.y <= size.height * 0.75 else { return false }
+            // 横版竖屏黑边放行后不再叠 25%–75% 限制，
+            // 其余场景的纵向范围已在上面按场景收过
+            if gestureScene == .generic {
+                guard point.y >= size.height * 0.25,
+                      point.y <= size.height * 0.75 else { return false }
+            }
             return point.x <= size.width * fraction
                 || point.x >= size.width * (1 - fraction)
         }
@@ -3253,15 +3347,11 @@ struct PlayerPage: View {
             noteControlsInteraction()
         }
         guard !locked else { return }
-        // 手势分区（2026-12-16 重划）：左 30% 双击快退、
-        // 中央 40% 双击播/停、右 30% 双击快进；长按倍速
-        // 靠 0.45 秒时长区分、与三区重叠不冲突。宽度取
-        // 窗口尺寸（横屏/分屏下 UIScreen 会错位）
-        let width = windowSize.width > 0
-            ? windowSize.width : UIScreen.main.bounds.width
+        // 双击三区按三场景分配（见 doubleTapSeekDirection）：
+        // 两侧快退/快进、中央播/停；长按倍速靠 0.45 秒
+        // 时长区分、与三区重叠不冲突
         if settings.doubleTapSeek,
-           location.x < width * 0.3 || location.x > width * 0.7 {
-            let direction: Double = location.x < width * 0.3 ? -1 : 1
+           let direction = doubleTapSeekDirection(at: location) {
             Haptics.tap()
             if streakDirection != direction {
                 streakSeconds = 0
