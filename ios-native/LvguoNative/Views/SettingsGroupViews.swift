@@ -643,10 +643,6 @@ struct StorageSettingsView: View {
     @State private var confirmDeleteAll = false
     @State private var notice: String?
     @State private var errorText: String?
-    @State private var updateInfo: AppUpdateInfo?
-    @State private var updateStatus: String?
-    @State private var updateBusy = false
-    @State private var mergedIPAURL: URL?
     @State private var showFolderPicker = false
 
     private var dataDirectory: URL { AppData.directory }
@@ -1119,6 +1115,10 @@ struct DiagnosticsView: View {
     @State private var showImporter = false
     @State private var notice: String?
     @State private var errorText: String?
+    @State private var updateInfo: AppUpdateInfo?
+    @State private var updateStatus: String?
+    @State private var updateBusy = false
+    @State private var mergedIPAURL: URL?
 
     private var versionText: String {
         let version = Bundle.main.object(
