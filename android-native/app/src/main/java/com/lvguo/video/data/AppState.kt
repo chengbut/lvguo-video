@@ -148,7 +148,8 @@ class AppState(context: Context) {
     /** keepAlive 上次触发时刻（每模块 6 小时至多一次）。 */
     private val accountKeepAliveAt = HashMap<String, Long>()
     /** 330 进「我的」补刷账号资料节流（完整资料 5 分钟、
-     *  昵称/头像缺失 30 秒重试，防头像长期空白）。 */
+     *  昵称/头像缺失 45 秒重试，防头像长期空白；340
+     *  修正写反的间隔，旧版不完整反而等 30 分钟）。 */
     private val accountRefreshAt = HashMap<String, Long>()
     /** 登录页关闭后 pullSession 确认中（与 loginRequest/
      *  accountActionRunning 一起构成「登录进行中」，期间
@@ -507,6 +508,31 @@ class AppState(context: Context) {
     private var loaded = false
     private var homePage = 0
     private var homeGeneration = 0
+    // 340 首页目录任务句柄：切类别/刷新时取消旧 catalog/
+    // loadMore 请求（阻塞调用走 runInterruptible 中断
+    // future.get 腾实例池位，同 305 搜索口径），旧请求
+    // 不再排队占池堵新类别首条
+    private var homeCatalogJob: Job? = null
+    private var homeLoadMoreJob: Job? = null
+    // 340 网格详情预取句柄（错峰 wrapper + 内层预取）与
+    // 已发起预取的剧 id：切类别整批取消，in-flight 合并表
+    // 里无人等的那几路一并摘表取消
+    private val gridDetailPrefetchJobs = mutableListOf<Job>()
+    private val gridDetailPrefetchIds = mutableSetOf<String>()
+    // 340 按类别内存缓存第一页（moduleId|categoryId）：
+    // 切回已看过的类别秒显缓存再后台刷新，不顶着旧类别
+    // 内容卡等网络；上限 12 类别防涨，只存第一页
+    private data class CategoryPageCache(
+        val items: List<UiDrama>,
+        val hasMore: Boolean,
+    )
+    private val categoryPageCache =
+        LinkedHashMap<String, CategoryPageCache>()
+    // 340 loadMore 失败退避：连续失败次数 + 下次可触发
+    // 时刻（3s 起翻倍封顶 30s），防失败后自动触发无限
+    // 重试打模块；成功/切类别/刷新清零
+    private var homeLoadMoreFailures = 0
+    private var homeLoadMoreRetryAtMs = 0L
     private var searchGeneration = 0
     // 305 搜索/建议任务句柄：新请求取消旧的，阻塞调用走
     // runInterruptible 才能真正中断 future.get 腾池位
@@ -911,7 +937,12 @@ class AppState(context: Context) {
         if (!coldStart) releaseColdGate("手动刷新")
         val generation = ++homeGeneration
         homeWarning = ""
-        scope.launch {
+        // 340 新刷新取代旧目录/loadMore 请求，旧的取消腾池
+        homeCatalogJob?.cancel()
+        homeLoadMoreJob?.cancel()
+        homeLoadMoreFailures = 0
+        homeLoadMoreRetryAtMs = 0L
+        homeCatalogJob = scope.launch {
             val moduleId = moduleStore.currentSourceId
             var restoredFromCache = false
             var restoredFeedPool = false
@@ -977,7 +1008,7 @@ class AppState(context: Context) {
             releaseColdGate("无缓存")
             homeLoading = !restoredFromCache
             try {
-                val cats = withContext(Dispatchers.IO) { engine.categories() }
+                val cats = runInterruptible(Dispatchers.IO) { engine.categories() }
                 if (generation != homeGeneration) return@launch
                 val moduleCategories =
                     stripLegacyMixedCategory(cats.map {
@@ -1069,6 +1100,11 @@ class AppState(context: Context) {
         itemsModuleId = moduleId
         homePage = 1
         homeHasMore = cached.hasMore
+        // 340 落盘缓存上屏顺带播种类别内存缓存，切走再
+        // 切回秒显（后台刷新仍照常跑）
+        rememberCategoryPage(
+            moduleId, selectedCategoryId, mapped, cached.hasMore,
+        )
         coldCachePublishedAt = System.currentTimeMillis()
         coldHeadId = homeItems.firstOrNull()?.id ?: ""
         coldHeadHasStream = false
@@ -1259,7 +1295,7 @@ class AppState(context: Context) {
                 categories.none {
                     it.group == "短剧类型" || it.group == "题材"
                 }
-            val fresh = withContext(Dispatchers.IO) {
+            val fresh = runInterruptible(Dispatchers.IO) {
                 engine.categories(force = incomplete)
             }
             if (generation != homeGeneration ||
@@ -1313,6 +1349,58 @@ class AppState(context: Context) {
         }
     }
 
+    /** 340 类别第一页入内存缓存（上限 12，超了摘最旧）。 */
+    private fun rememberCategoryPage(
+        moduleId: String,
+        categoryId: String,
+        items: List<UiDrama>,
+        hasMore: Boolean,
+    ) {
+        if (moduleId.isEmpty() || categoryId.isEmpty() ||
+            items.isEmpty()
+        ) return
+        val key = "$moduleId|$categoryId"
+        categoryPageCache.remove(key)
+        categoryPageCache[key] = CategoryPageCache(items, hasMore)
+        while (categoryPageCache.size > 12) {
+            categoryPageCache.remove(
+                categoryPageCache.keys.first(),
+            )
+        }
+    }
+
+    /** 340 取消网格详情预取整批：错峰 wrapper 与内层
+     *  预取 job 全取消；已进 detail 合并表的预取路，
+     *  除正看详情/正播/feed 当前条外摘表取消，不让旧
+     *  类别预取继续占实例池。阻塞中的 detail 调用本身
+     *  中断不了（同 catalog 旧口径），但摘表后新请求
+     *  不再 join 旧路、结果丢弃。 */
+    private fun cancelGridDetailPrefetch() {
+        if (gridDetailPrefetchJobs.isEmpty() &&
+            gridDetailPrefetchIds.isEmpty()
+        ) return
+        gridDetailPrefetchJobs.forEach { it.cancel() }
+        gridDetailPrefetchJobs.clear()
+        val keep = setOf(
+            detailRequestId, playDramaId, feedCurrentId,
+        )
+        var dropped = 0
+        for (id in gridDetailPrefetchIds) {
+            if (id in keep) continue
+            val deferred = detailInFlight.remove(id)
+            if (deferred != null && deferred.isActive) {
+                deferred.cancel()
+                dropped++
+            }
+        }
+        gridDetailPrefetchIds.clear()
+        if (dropped > 0) {
+            DiaryStore.add(
+                "切类别取消旧详情预取 $dropped 路腾实例池",
+            )
+        }
+    }
+
     fun selectCategory(category: UiCategory) {
         if (category.id == selectedCategoryId) return
         // 用户切分类是明确意图：放独占门 + pager 会话重建
@@ -1327,9 +1415,57 @@ class AppState(context: Context) {
         selectedCategoryId = category.id
         val generation = ++homeGeneration
         homeWarning = ""
+        // 340 旧类别 catalog/loadMore/详情预取整批取消，
+        // 不排队占实例池堵新类别（代次已递增，旧任务
+        // finally 不会误清新类别 loading）
+        homeCatalogJob?.cancel()
+        homeLoadMoreJob?.cancel()
+        cancelGridDetailPrefetch()
+        homeLoadMoreFailures = 0
+        homeLoadMoreRetryAtMs = 0L
+        // 340 缓存先行：切回看过的类别秒显第一页再后台
+        // 刷新；无缓存立即清空旧内容走骨架，不顶着旧
+        // 类别内容卡等网络
+        val moduleId = moduleStore.currentSourceId
+        val cachedPage = categoryPageCache[
+            "$moduleId|${category.id}"
+        ]?.takeIf { it.items.isNotEmpty() }
+        if (cachedPage != null) {
+            homeItems = if (homeMode == HomeMode.FEED) {
+                avoidRecentHead(cachedPage.items.shuffled())
+            } else {
+                cachedPage.items
+            }
+            itemsModuleId = moduleId
+            homePage = 1
+            homeHasMore = cachedPage.hasMore
+            feedPageIndex = 0
+            feedPageItemId = homeItems.firstOrNull()?.id ?: ""
+            if (homeMode == HomeMode.FEED) {
+                noteRecentHead(feedPageItemId)
+            }
+            prefetchHomeCovers()
+            DiaryStore.add(
+                "切类别缓存秒显：${category.name} " +
+                    "${cachedPage.items.size}条，后台刷新中",
+            )
+        } else {
+            homeItems = emptyList()
+            homeHasMore = false
+            homePage = 0
+            feedPageIndex = 0
+            feedPageItemId = ""
+        }
         homeLoading = true
-        scope.launch {
-            loadFirstPage(generation = generation, keepItemsOnFailure = false)
+        homeCatalogJob = scope.launch {
+            loadFirstPage(
+                generation = generation,
+                keepItemsOnFailure = cachedPage != null,
+                // feed 有缓存秒显：新池尾部合并，不打断
+                // 用户已滑到的当前条；网格整页替换保序
+                mergeTail = cachedPage != null &&
+                    homeMode == HomeMode.FEED,
+            )
         }
     }
 
@@ -1349,7 +1485,7 @@ class AppState(context: Context) {
         val categoryId = selectedCategoryId
         homeLoading = true
         try {
-            val page = withContext(Dispatchers.IO) {
+            val page = runInterruptible(Dispatchers.IO) {
                 engine.catalogPage(1, categoryId)
             }
             val rawItems = page.items
@@ -1395,6 +1531,11 @@ class AppState(context: Context) {
             homePage = 1
             homeHasMore = hasMore
             homeWarning = warning
+            // 340 第一页入类别缓存供切回秒显；刷新成功
+            // loadMore 退避清零
+            rememberCategoryPage(moduleId, categoryId, fresh, hasMore)
+            homeLoadMoreFailures = 0
+            homeLoadMoreRetryAtMs = 0L
             prefetchHomeCovers()
             prefetchGridDetails(homeItems)
             scheduleFeedPoolSave()
@@ -1457,24 +1598,33 @@ class AppState(context: Context) {
 
     fun loadMoreHome() {
         if (homeLoading || !homeHasMore) return
+        // 340 失败退避：退避窗内不重触发（自动触发的
+        // LaunchedEffect/feed 近尾调用与手动按钮同口径，
+        // 窗口最长 30s，手动重试至多等窗口结束），防
+        // 失败后 loading 翻转反复自动重试打模块
+        if (System.currentTimeMillis() < homeLoadMoreRetryAtMs) {
+            return
+        }
         val generation = homeGeneration
         val categoryId = selectedCategoryId
         homeLoading = true
-        scope.launch {
+        homeLoadMoreJob = scope.launch {
             try {
                 val engine = moduleStore.currentEngine()
                     ?: throw ModuleException("还没有可用源模块")
                 val nextPage = homePage + 1
-                val page = withContext(Dispatchers.IO) {
+                val page = runInterruptible(Dispatchers.IO) {
                     engine.catalogPage(nextPage, categoryId)
                 }
                 if (generation != homeGeneration) return@launch
                 homePage = nextPage
                 appendHomeItems(page.items.map { cacheAndMap(it) })
                 homeHasMore = page.hasMore
-                if (page.warning.isNotEmpty()) {
-                    homeWarning = page.warning
-                }
+                // 340 成功清退避与旧失败提示（模块 warning
+                // 原样保留）；网格自动触发据失败前缀停
+                homeLoadMoreFailures = 0
+                homeLoadMoreRetryAtMs = 0L
+                homeWarning = page.warning
                 prefetchHomeCovers()
                 prefetchGridDetails(
                     page.items.map { cacheAndMap(it) },
@@ -1484,7 +1634,24 @@ class AppState(context: Context) {
                 throw e
             } catch (e: Exception) {
                 if (generation == homeGeneration) {
-                    homeWarning = e.message ?: "加载更多失败"
+                    // 340 连续失败退避翻倍封顶 30s；失败
+                    // 前缀供 HomeScreen 停网格自动触发、
+                    // 只留手动「重试加载更多」按钮
+                    homeLoadMoreFailures++
+                    val backoffMs = minOf(
+                        3_000L shl (homeLoadMoreFailures - 1)
+                            .coerceAtMost(4),
+                        30_000L,
+                    )
+                    homeLoadMoreRetryAtMs =
+                        System.currentTimeMillis() + backoffMs
+                    homeWarning = "加载更多失败：" +
+                        (e.message ?: "请稍后重试")
+                    DiaryStore.add(
+                        "加载更多失败第${homeLoadMoreFailures}次" +
+                            "，退避${backoffMs / 1000}s：" +
+                            "${e.message}",
+                    )
                 }
             } finally {
                 if (generation == homeGeneration) homeLoading = false
@@ -1888,10 +2055,12 @@ class AppState(context: Context) {
     /** 首页预取详情/选集：进详情直接展示，不等网络。
      *  260 走 detail in-flight 合并表，与 resolve 顺带 detail
      *  同剧只打一次，不再重复抢实例池。 */
-    fun prefetchDetail(drama: UiDrama) {
-        if (chaptersRaw[drama.id]?.isNotEmpty() == true) return
-        if (detailInFlight.size >= 3) return
-        scope.launch {
+    fun prefetchDetail(drama: UiDrama): Job? {
+        if (chaptersRaw[drama.id]?.isNotEmpty() == true) return null
+        if (detailInFlight.size >= 3) return null
+        // 340 记预取剧 id，切类别时合并表里这路可摘表取消
+        gridDetailPrefetchIds.add(drama.id)
+        return scope.launch {
             runCatching { fetchDetailShared(drama) }
             // 预取失败静默，进详情时正常加载
         }
@@ -1902,13 +2071,19 @@ class AppState(context: Context) {
      *  模式带宽留给首帧；in-flight 合并防重复打。 */
     private fun prefetchGridDetails(items: List<UiDrama>) {
         if (homeMode != HomeMode.GRID) return
+        // 340 句柄表先摘已完成，防长会话无限涨
+        gridDetailPrefetchJobs.removeAll { it.isCompleted }
         items.take(9).forEachIndexed { index, drama ->
             if (chaptersRaw[drama.id]?.isNotEmpty() == true) {
                 return@forEachIndexed
             }
-            scope.launch {
+            // 340 错峰 wrapper 与内层预取 job 都存句柄，
+            // 切类别整批取消（见 cancelGridDetailPrefetch）
+            gridDetailPrefetchJobs += scope.launch {
                 delay(index * 120L)
-                prefetchDetail(drama)
+                prefetchDetail(drama)?.let {
+                    gridDetailPrefetchJobs += it
+                }
             }
         }
     }
@@ -5981,6 +6156,75 @@ class AppState(context: Context) {
     }
 
     /**
+     * 340 头像地址合理性检查：存量截断/坏头像（域名
+     * 异常、路径为空、带截断省略号、签名已过期）光看
+     * 非空判不出，资料补拉永远不触发、头像长期空白。
+     * 可疑即按资料不完整处理，触发短间隔补拉自愈；
+     * 判定保守，正常 CDN 地址（无扩展名等）不误伤。
+     */
+    private fun avatarUrlSuspicious(url: String): Boolean {
+        val value = url.trim()
+        if (value.isEmpty()) return true
+        if (!value.startsWith("http://") &&
+            !value.startsWith("https://")
+        ) return true
+        // 截断残留：省略号/空白/占位字面量
+        if (value.contains('…') || value.endsWith("...") ||
+            value.any { it.isWhitespace() }
+        ) return true
+        val uri = runCatching { Uri.parse(value) }.getOrNull()
+            ?: return true
+        val host = uri.host ?: return true
+        // 域名异常：无点（截断/内网名）、下划线、空标签
+        if (!host.contains('.') || host.contains('_') ||
+            host.startsWith(".") || host.endsWith(".") ||
+            host.contains("..")
+        ) return true
+        // 路径为空：只有域名没有资源，必是截断
+        val path = uri.path ?: return true
+        if (path.isBlank() || path == "/") return true
+        // 占位字面量拼进路径（…/null、…/undefined.jpg）
+        if (path.split('/').any {
+                it.equals("null", true) ||
+                    it.equals("undefined", true) ||
+                    it.startsWith("null.", true) ||
+                    it.startsWith("undefined.", true)
+            }
+        ) return true
+        // 签名过期：常见过期参数已过当前时刻（秒/毫秒）
+        val nowSec = System.currentTimeMillis() / 1000L
+        for (key in listOf(
+            "expires", "expire", "exp", "x-expires",
+            "Expires", "e",
+        )) {
+            val raw = runCatching {
+                uri.getQueryParameter(key)
+            }.getOrNull() ?: continue
+            val epoch = raw.toLongOrNull() ?: continue
+            val epochSec = if (epoch > 10_000_000_000L) {
+                epoch / 1000L
+            } else {
+                epoch
+            }
+            // 只认像 epoch 的值（2020 年后），防误判普通参数
+            if (epochSec in 1_577_836_800L until nowSec) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** 340 资料不完整统一口径：待补全/无昵称/头像为空
+     *  或可疑（截断坏头像），补拉触发与节流共用。 */
+    private fun profileIncomplete(profile: AccountProfile?): Boolean {
+        if (profile == null) return true
+        if (!profile.loggedIn) return false
+        return profile.profilePending ||
+            profile.name.isBlank() ||
+            avatarUrlSuspicious(profile.avatarUrl)
+    }
+
+    /**
      * 326 账号资料宽容解析：status/profile 顶层与
      * user/profile/account 嵌套都认，昵称/头像别名给全；
      * 未登录强制清昵称头像，防残留假登录。
@@ -6030,16 +6274,28 @@ class AppState(context: Context) {
         // 330 头像优先稳定大图：红果 avatar_url 带签名会过期
         // （过期后图床 403、头像空白），expand_avatar_url /
         // avatarLarge 是稳定地址，必须排在签名地址前面。
-        val avatar = firstText(
-            listOf(
-                "expand_avatar_url", "avatarLarge",
-                "avatar_large", "avatar", "avatarUrl",
-                "avatar_url", "headImg", "headimgurl",
-                "head_img", "headUrl", "head_url",
-                "avatarThumb", "avatarThumbUrl", "userAvatar",
-                "profileImage", "icon",
-            ),
-        ).ifBlank { fallback?.avatarUrl ?: "" }
+        // 340 头像候选按优先级收集，挑第一个不可疑的：
+        // 首选字段是截断坏地址时不顶掉后面完好的备选
+        // 地址；全可疑才用首个（界面先试，pending 触发
+        // 补拉自愈）；新资料无头像时沿用旧的不可疑头像
+        val avatarKeys = listOf(
+            "expand_avatar_url", "avatarLarge",
+            "avatar_large", "avatar", "avatarUrl",
+            "avatar_url", "headImg", "headimgurl",
+            "head_img", "headUrl", "head_url",
+            "avatarThumb", "avatarThumbUrl", "userAvatar",
+            "profileImage", "icon",
+        )
+        val avatarCandidates = avatarKeys.mapNotNull { key ->
+            firstText(listOf(key)).takeIf { it.isNotBlank() }
+        }.distinct()
+        val avatar = avatarCandidates.firstOrNull {
+            !avatarUrlSuspicious(it)
+        } ?: avatarCandidates.firstOrNull()
+            ?: fallback?.avatarUrl?.takeIf {
+                !avatarUrlSuspicious(it)
+            }
+            ?: fallback?.avatarUrl ?: 
         val historyCount = candidates.firstNotNullOfOrNull {
             if (it.has("historyCount")) {
                 ModuleJson.int(it.opt("historyCount"))
@@ -6064,7 +6320,8 @@ class AppState(context: Context) {
             ).ifBlank { fallback?.statusText ?: "" },
             profilePending = loggedIn &&
                 (firstBool("profilePending") == true ||
-                    name.isBlank() || avatar.isBlank()),
+                    name.isBlank() ||
+                    avatarUrlSuspicious(avatar)),
         )
     }
 
@@ -6078,12 +6335,10 @@ class AppState(context: Context) {
         val now = System.currentTimeMillis()
         modules.filter { it.hasLogin }.forEach { module ->
             val profile = accountProfiles[module.id]
-            val incomplete = profile == null ||
-                (profile.loggedIn &&
-                    (profile.profilePending ||
-                        profile.name.isBlank() ||
-                        profile.avatarUrl.isBlank()))
-            val interval = if (incomplete) 1_800_000L else 300_000L
+            // 340 不完整（含头像可疑）45 秒短间隔重试，
+            // 完整 5 分钟；旧版写反，不完整等 30 分钟
+            val incomplete = profileIncomplete(profile)
+            val interval = if (incomplete) 45_000L else 300_000L
             if (now - (accountRefreshAt[module.id] ?: 0L) >= interval) {
                 accountRefreshAt[module.id] = now
                 refreshAccountStatus(module.id)
@@ -6114,9 +6369,7 @@ class AppState(context: Context) {
                     // 无昵称头像）主动补拉 profile，不让我的
                     // 页长期无名无头像；补拉失败保留 status。
                     if (profile.loggedIn &&
-                        (profile.profilePending ||
-                            profile.name.isBlank() ||
-                            profile.avatarUrl.isBlank())
+                        profileIncomplete(profile)
                     ) {
                         val filled = runCatching {
                             val profileData = unwrapAccountEnvelope(
@@ -6208,9 +6461,7 @@ class AppState(context: Context) {
                     )
                     val profile = accountProfiles[moduleId]
                     if (profile != null &&
-                        (profile.profilePending ||
-                            profile.name.isBlank() ||
-                            profile.avatarUrl.isBlank())
+                        profileIncomplete(profile)
                     ) {
                         refreshAccountStatus(moduleId)
                     }
@@ -7177,6 +7428,14 @@ class AppState(context: Context) {
         feedChangeTimes.clear()
         lastFeedIndex = -1
         cancelAllFeedJobs()
+        // 340 切源旧目录/loadMore/详情预取取消，类别
+        // 内存缓存与退避随旧源清掉
+        homeCatalogJob?.cancel()
+        homeLoadMoreJob?.cancel()
+        cancelGridDetailPrefetch()
+        categoryPageCache.clear()
+        homeLoadMoreFailures = 0
+        homeLoadMoreRetryAtMs = 0L
         for (key in neighborJobs.keys.toList()) {
             neighborJobs.remove(key)?.cancel()
             cancelInFlightIfSoleWaiter(key)

@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 339 // 同步头像登录钮抖音类别分页卡
+        versionCode = 340 // 切类别取消旧请求类别缓存秒显分页退避资料节流头像自愈
         versionName = "2.6.2"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

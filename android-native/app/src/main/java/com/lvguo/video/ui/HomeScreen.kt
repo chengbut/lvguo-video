@@ -1397,8 +1397,12 @@ fun HomeScreen(
             ) {
                 itemsIndexed(items, key = { _, it -> it.id }) { index, drama ->
                     // 分页提前量（对齐 iOS）：滚到距尾部约两行就预拉下一页
-                    LaunchedEffect(index, items.size, hasMore, loading) {
+                    // 340 加载更多失败后停自动触发（失败前缀
+                    // 判定），只留底部手动重试按钮，防失败
+                    // 后 loading 翻转反复自动重试
+                    LaunchedEffect(index, items.size, hasMore, loading, warning) {
                         if (hasMore && !loading &&
+                            !warning.startsWith("加载更多失败") &&
                             index >= items.size - 6
                         ) {
                             onLoadMore()
@@ -1422,7 +1426,16 @@ fun HomeScreen(
                             )
                             .clickable { onLoadMore() },
                             contentAlignment = Alignment.Center) {
-                            Text("加载更多", fontSize = 15.sp)
+                            // 340 失败后按钮变重试入口（自动
+                            // 触发已停，手动点这里再拉）
+                            Text(
+                                if (warning.startsWith("加载更多失败")) {
+                                    "重试加载更多"
+                                } else {
+                                    "加载更多"
+                                },
+                                fontSize = 15.sp,
+                            )
                         }
                     }
                 }

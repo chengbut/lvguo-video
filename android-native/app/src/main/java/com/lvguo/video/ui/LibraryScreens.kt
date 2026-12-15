@@ -1589,10 +1589,9 @@ fun MineScreen(
                             onSyncHistory(currentModule)
                         }
                         Spacer(Modifier.width(8.dp))
-                        // 332 账号块同 iOS：已登录时浅红
-                        // 「退出登录」+ 黑色「登录」双钮并存
-                        // （登录=重新登录/换账号）；未登录只
-                        // 显示黑色「登录」。
+                        // 账号块单钮：已登录只显示浅红
+                        // 「退出登录」，未登录只显示黑色
+                        // 「登录」，两者不同时出现。
                         if (currentModule.accountLoggedIn) {
                             AccountCapsule(
                                 "退出登录", dark = false,

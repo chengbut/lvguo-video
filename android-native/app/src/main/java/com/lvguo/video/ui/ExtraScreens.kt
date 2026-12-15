@@ -80,8 +80,9 @@ fun LoginWebViewScreen(
     }
     // 325 抖音等模块给桌面 UA + 桌面登录页：手机 WebView
     // 若按 100% 排版且禁缩放，登录弹窗顶部（手机号行）
-    // 会被裁掉且无法拖看。桌面页改 overview 整页适配
-    // 屏宽 + 双指缩放；移动页保持 312 口径不动。
+    // 会被裁掉且无法拖看。桌面页双指缩放 + 340 注入 JS
+    // 把 fixed 登录模态改顶部对齐/限高可滚动（见下
+    // injectDesktopModalFix）；移动页保持 312 口径不动。
     val desktopLoginPage = listOf(
         "Windows NT", "Macintosh", "X11",
     ).any { effectiveUa.contains(it, ignoreCase = true) } &&
@@ -208,12 +209,12 @@ fun LoginWebViewScreen(
                     // 宽之外、输入框错位点不到，关掉。文字
                     // 缩放锁 100，防系统大字体撑破布局。
                     settings.useWideViewPort = true
-                    // 325 桌面登录页整页缩到屏宽内显示全，
-                    // 并允许双指放大拖看；移动登录页仍不
-                    // overview、不缩放，防输入框错位。
                     // 332 桌面页不用 overview 整页缩(与官方
                     // fixed 模态打架、顶部被裁):同 iOS
-                    // WKWebView 默认排版+双指缩放+页面滚动
+                    // WKWebView 默认排版+双指缩放+页面滚动；
+                    // 340 模态比视口高时靠注入 JS 顶部对齐+
+                    // 限高滚动救回被裁的手机号行。移动登录
+                    // 页同样不 overview、不缩放，防输入框错位。
                     settings.loadWithOverviewMode = false
                     settings.setSupportZoom(desktopLoginPage)
                     settings.builtInZoomControls = desktopLoginPage
@@ -251,6 +252,118 @@ fun LoginWebViewScreen(
                         if (path == lastLoggedPath) return
                         lastLoggedPath = path
                         DiaryStore.add("登录页到达：path=$path")
+                    }
+                    // 340 抖音桌面登录页 fixed 居中模态比
+                    // WebView 视口高（标题栏还占一截），顶部
+                    // 手机号行被裁出屏外，只剩验证码行；
+                    // overview 整页缩与模态打架（332 已弃），
+                    // 改注入 JS 只动含输入框的大容器：
+                    // fixed 模态顶部对齐+限高+内部滚动，
+                    // 全屏 flex 遮罩/过高卡片同样限高滚动。
+                    // 只对 desktopLoginPage 注入，红果等
+                    // 移动登录页不碰。模态可能晚出现：JS 内
+                    // MutationObserver+定时重试，Kotlin 侧
+                    // onPageFinished 后再延迟重注入两次。
+                    fun injectDesktopModalFix(
+                        target: WebView,
+                        logResult: Boolean,
+                    ) {
+                        if (!desktopLoginPage) return
+                        val script = """
+                            (function(){try{
+                            var fix=function(){
+                            var vw=window.innerWidth||0;
+                            var vh=window.innerHeight||0;
+                            if(!vw||!vh)return 0;
+                            var set=function(el,p,v){
+                            el.style.setProperty(p,v,'important');};
+                            var inputs=document.querySelectorAll('input');
+                            var seen=[];var fixed=0;
+                            for(var i=0;i<inputs.length;i++){
+                            var input=inputs[i];
+                            var ir=input.getBoundingClientRect();
+                            if(ir.width<40||ir.height<10)continue;
+                            var el=input.parentElement;var depth=0;
+                            while(el&&el!==document.body&&
+                            el!==document.documentElement&&depth<14){
+                            depth++;
+                            if(seen.indexOf(el)<0){
+                            seen.push(el);
+                            var cs=window.getComputedStyle(el);
+                            var r=el.getBoundingClientRect();
+                            var isFixed=cs.position==='fixed';
+                            var flexCenter=(cs.display==='flex'||
+                            cs.display==='inline-flex')&&
+                            cs.alignItems==='center';
+                            var big=r.width>=200&&r.height>=200;
+                            var full=r.width>=vw-2&&r.height>=vh-2;
+                            if(big&&full&&flexCenter){
+                            var now=input.getBoundingClientRect();
+                            if(now.top<8||now.bottom>vh){
+                            set(el,'align-items','flex-start');
+                            set(el,'overflow-y','auto');
+                            set(el,'padding-top','8px');
+                            set(el,'box-sizing','border-box');
+                            fixed++;}
+                            }else if(big&&isFixed){
+                            var w=Math.min(r.width,vw-16);
+                            set(el,'top','8px');
+                            set(el,'bottom','auto');
+                            set(el,'left',
+                            Math.max(8,(vw-w)/2)+'px');
+                            set(el,'right','auto');
+                            set(el,'max-width','calc(100vw - 16px)');
+                            set(el,'max-height','calc(100vh - 16px)');
+                            set(el,'overflow-y','auto');
+                            set(el,'transform','none');
+                            set(el,'margin-top','0');
+                            set(el,'box-sizing','border-box');
+                            fixed++;
+                            }else if(big&&(r.height>vh-16||r.top<0)){
+                            set(el,'max-height','calc(100vh - 16px)');
+                            set(el,'overflow-y','auto');
+                            set(el,'transform','none');
+                            set(el,'margin-top','8px');
+                            set(el,'margin-bottom','8px');
+                            set(el,'box-sizing','border-box');
+                            if(flexCenter)
+                            set(el,'align-items','flex-start');
+                            fixed++;}
+                            }
+                            el=el.parentElement;}
+                            }
+                            return fixed;};
+                            window.__lvguoFixLoginModal=fix;
+                            var n=fix();
+                            if(!window.__lvguoModalFixInstalled){
+                            window.__lvguoModalFixInstalled=true;
+                            var pending=false;
+                            var schedule=function(){
+                            if(pending)return;pending=true;
+                            setTimeout(function(){pending=false;
+                            try{fix();}catch(e){}},120);};
+                            try{new MutationObserver(schedule)
+                            .observe(document.documentElement,
+                            {childList:true,subtree:true});
+                            }catch(e){}
+                            window.addEventListener('resize',schedule);
+                            [300,800,1500,3000,6000].forEach(
+                            function(ms){setTimeout(schedule,ms);});
+                            }
+                            return n;
+                            }catch(e){return -1;}})()
+                        """.trimIndent()
+                        runCatching {
+                            target.evaluateJavascript(script) { result ->
+                                if (logResult) {
+                                    DiaryStore.add(
+                                        "登录页桌面模态修正：" +
+                                            "containers=" +
+                                            result.orEmpty().take(20),
+                                    )
+                                }
+                            }
+                        }
                     }
                     // 非 http(s) scheme（sms/tel/intent 等）：尝试
                     // 唤起外部应用，唤不起就忽略；绝不让 WebView
@@ -410,48 +523,30 @@ fun LoginWebViewScreen(
                             }
                             CookieManager.getInstance().flush()
                             logFinalPath(finishedUrl)
-                            if (false && desktopLoginPage && view != null) {
-                                // 325 桌面页若带 device-width
-                                // viewport，overview 是 no-op、
-                                // user-scalable 还会锁缩放，弹窗
-                                // 顶部照样裁。窄视口时只归一化
-                                // viewport meta 为 width=900，
-                                // 让 overview 整页适配；不碰
-                                // 表单 DOM、不 hook 页面请求。
-                                // 注入后 innerWidth=900 幂等，
-                                // 跳 passport 子域再判一次。
-                                // 日记只记宽度/缩放/meta，不记
-                                // URL query 与任何输入。
-                                view.evaluateJavascript(
-                                    "(function(){try{" +
-                                        "var w=window.innerWidth||0;" +
-                                        "var m=document.querySelector(" +
-                                        "'meta[name=\"viewport\"]');" +
-                                        "var c=m?(m.getAttribute(" +
-                                        "'content')||''):'';" +
-                                        "var changed=0;" +
-                                        "if(w>0&&w<700){" +
-                                        "if(!m){m=document." +
-                                        "createElement('meta');" +
-                                        "m.setAttribute('name'," +
-                                        "'viewport');" +
-                                        "(document.head||document." +
-                                        "documentElement)." +
-                                        "appendChild(m);}" +
-                                        "m.setAttribute('content'," +
-                                        "'width=900');changed=1;}" +
-                                        "return JSON.stringify({w:w," +
-                                        "scale:window.visualViewport?" +
-                                        "window.visualViewport.scale:0," +
-                                        "meta:c,changed:changed});" +
-                                        "}catch(e){return JSON.stringify(" +
-                                        "{error:String(e)});}})()",
-                                ) { probe ->
-                                    DiaryStore.add(
-                                        "登录页桌面探针：" +
-                                            probe.orEmpty().take(220),
-                                    )
-                                }
+                            // 340 桌面登录模态修正注入（旧
+                            // if(false) viewport 归一化死代码
+                            // 已删）：加载完成立即注入，模态
+                            // 晚出现靠 JS 内 observer/定时，
+                            // 这里再延迟重注入两次兜底（SPA
+                            // 跳 passport 子域会再走一遍）。
+                            if (desktopLoginPage && view != null) {
+                                injectDesktopModalFix(view, true)
+                                view.postDelayed(
+                                    {
+                                        injectDesktopModalFix(
+                                            view, false,
+                                        )
+                                    },
+                                    1500L,
+                                )
+                                view.postDelayed(
+                                    {
+                                        injectDesktopModalFix(
+                                            view, false,
+                                        )
+                                    },
+                                    4000L,
+                                )
                             }
                         }
                     }
@@ -582,7 +677,8 @@ fun LoginWebViewScreen(
                     }
                     if (desktopLoginPage) {
                         DiaryStore.add(
-                            "登录页桌面适配：默认排版 + 双指缩放 + 滚动",
+                            "登录页桌面适配：默认排版 + 双指缩放 + " +
+                                "模态顶部对齐限高滚动",
                         )
                     }
                     tag = url
