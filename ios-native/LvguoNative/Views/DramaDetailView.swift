@@ -1058,6 +1058,10 @@ struct DramaDetailView: View {
             expectedDuration: Double(plan.durationMs) / 1000,
             decryptionKeyHex: plan.decryptionKeyHex
         )
+        // 403 主机避让在组装处先行：继续播放/切集
+        // 取址拿到计划即避开近期 403 主机、优先
+        // 备用其他主机（引擎 load 另有兜底）
+        .applyingHost403Preference(logContext: "详情页起播")
     }
 
     private func play(chapter: ChapterItem, index: Int, startPosition: Double? = nil) {

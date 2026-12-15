@@ -171,6 +171,157 @@ enum ProxyFailureMemoryStore {
     }
 }
 
+/// 403 主机记忆：某 CDN 主机实播吃过严格口径 403
+/// （日记 #222：红果 v26 主机全变体 403、备用 v13
+/// 主机首帧 345ms），1 小时内起播/预解析优先选
+/// backupUrls 的其他主机，不再每条先撞一轮 403
+/// + 首帧超时。落盘口径与 ProxyFailureMemoryStore
+/// 一致（AppData JSON、条数封顶）；键只用主机名
+/// （403 是主机级拒绝，与模块无关）。该主机一旦
+/// 成功出首帧即清除（noteFirstFrameEvidence），
+/// 不把已恢复的主机继续打入冷宫
+enum Host403MemoryStore {
+    private static let lock = NSLock()
+    private static var storage: [String: Double]?
+    private static let ttl: TimeInterval = 3600
+    private static let maxEntries = 256
+
+    private static var fileURL: URL {
+        AppData.directory
+            .appendingPathComponent("host-403-memory.json")
+    }
+
+    /// 读表（惰性加载 + 过期清理）：调用方须已持 lock
+    private static func loadLocked() -> [String: Double] {
+        if let storage { return storage }
+        var dict: [String: Double] = [:]
+        if let raw = AppData.readJSONDictionary(fileURL) {
+            let now = Date().timeIntervalSince1970
+            for (key, value) in raw {
+                guard key.count <= 256,
+                      let stamp = (value as? NSNumber)?.doubleValue,
+                      now - stamp < ttl else { continue }
+                dict[key] = stamp
+            }
+        }
+        storage = dict
+        return dict
+    }
+
+    private static func saveLocked(_ dict: [String: Double]) {
+        storage = dict
+        AppData.writeJSON(dict, to: fileURL)
+    }
+
+    /// 该主机是否在 1 小时 403 记忆期内
+    static func isBlocked(host: String?) -> Bool {
+        guard let host, !host.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        var dict = loadLocked()
+        guard let stamp = dict[host] else { return false }
+        if Date().timeIntervalSince1970 - stamp >= ttl {
+            dict[host] = nil
+            saveLocked(dict)
+            return false
+        }
+        return true
+    }
+
+    /// 记一次实播 403（同主机刷新时间戳）
+    static func record(host: String?) {
+        guard let host, !host.isEmpty, host.count <= 256
+        else { return }
+        lock.lock()
+        var dict = loadLocked()
+        dict[host] = Date().timeIntervalSince1970
+        if dict.count > maxEntries {
+            let victims = dict
+                .sorted { $0.value < $1.value }
+                .prefix(dict.count - maxEntries)
+            for victim in victims where victim.key != host {
+                dict[victim.key] = nil
+            }
+        }
+        saveLocked(dict)
+        lock.unlock()
+    }
+
+    /// 该主机成功出首帧即清除记忆
+    static func clear(host: String?) {
+        guard let host, !host.isEmpty else { return }
+        lock.lock()
+        var dict = loadLocked()
+        if dict[host] != nil {
+            dict[host] = nil
+            saveLocked(dict)
+        }
+        lock.unlock()
+    }
+}
+
+extension PlaybackRequest {
+    /// 备用线路候选全集：请求自带 + 当前变体自带
+    /// （两处同源去重保序），排除当前地址本身
+    var backupCandidates: [URL] {
+        var candidates = backupUrls
+        if let variant = variants.first(where: {
+            $0.quality == quality && $0.url == url
+        }) {
+            for candidate in variant.backupUrls
+            where !candidates.contains(candidate) {
+                candidates.append(candidate)
+            }
+        }
+        return candidates.filter { $0 != url }
+    }
+
+    /// 切到一条备用线路：换地址、丢与原地址绑定的
+    /// 播放列表文本，剩余备用保留供下一轮继续切；
+    /// 原主地址排到备用队尾（备用全挂时还有机会
+    /// 回来试，403 记忆过期/节点恢复后可能已通）
+    func switchedToBackup(_ backup: URL) -> PlaybackRequest {
+        var switched = self
+        let original = url
+        switched.url = backup
+        switched.playlistText = nil
+        var remaining = backupCandidates.filter { $0 != backup }
+        if let original, !remaining.contains(original) {
+            remaining.append(original)
+        }
+        switched.backupUrls = remaining
+        return switched
+    }
+
+    /// 起播/预解析的 403 主机避让：所选主机在
+    /// 1 小时记忆期内、且有其他主机（未被记忆）
+    /// 的备用线路时，直接以备用线路起播，省掉
+    /// 先撞 403 + 首帧超时的整轮。无可用备用时
+    /// 原样返回（照常试主地址，不无路可走）
+    func applyingHost403Preference(
+        logContext: String,
+        excluding triedURLs: Set<String> = []
+    ) -> PlaybackRequest {
+        guard let host = url?.host,
+              Host403MemoryStore.isBlocked(host: host),
+              let backup = backupCandidates.first(where: {
+                  let backupHost = $0.host ?? ""
+                  return !backupHost.isEmpty
+                      && backupHost != host
+                      && !triedURLs.contains($0.absoluteString)
+                      && !Host403MemoryStore.isBlocked(
+                          host: backupHost
+                      )
+              })
+        else { return self }
+        DiaryStore.shared.add(
+            "403 主机记忆：\(logContext)主机 \(host) 近期 403，"
+                + "优先备用线路主机 \(backup.host ?? \"\") 起播"
+        )
+        return switchedToBackup(backup)
+    }
+}
+
 // MARK: - 带头资源代理
 
 /// AVAssetResourceLoaderDelegate：把带 credentials 头的媒体
@@ -2228,6 +2379,12 @@ final class PlaybackEngine: ObservableObject {
     /// 主机整台进链级排除（见 chainExcludedHosts）
     private var chainFailedVariantURLsByHost: [String: Set<String>] = [:]
     private var chainHTTP403Hosts: Set<String> = []
+    /// 本链已试过的备用线路地址（backupUrls）：引擎
+    /// 恢复链切备用时每条只试一次防回环（与播放页
+    /// triedBackupURLs 同口径，但引擎层统一记账，
+    /// 推荐流/详情页共用）。链重置时清空；地址带
+    /// 签名跨集不同，不串集
+    private var chainTriedBackupURLs: Set<String> = []
     /// 最近一轮恢复是否真的改选了变体（2.2.5 审
     /// 查修复）：「正在切换备用线路」文案改由它驱
     /// 动——旧版按 recoveryRefreshes>=3 机械出现，
@@ -2876,6 +3033,16 @@ final class PlaybackEngine: ObservableObject {
 
     /// loadKind：initial 首载 / switch 切集（超时按 swap_no_start 归因）
     func load(_ request: PlaybackRequest, autoplay: Bool = true, isSwitch: Bool = false) {
+        // 403 主机避让（起播口统一兜底）：所选主机
+        // 近期实播 403 且有其他主机备用线路时直接
+        // 以备用起播——推荐流影子/激活、详情页继续
+        // 播放、切集全经此口；工厂组装处已先行避让
+        // 的请求在此二次判定无副作用（备用主机不在
+        // 记忆内）。本地文件无主机，天然跳过
+        let request = request.applyingHost403Preference(
+            logContext: "起播",
+            excluding: chainTriedBackupURLs
+        )
         loadGeneration += 1
         let generation = loadGeneration
         // 切集影子存废（2.2.6 线 2）：切集装载的目
@@ -2978,6 +3145,7 @@ final class PlaybackEngine: ObservableObject {
             chainSuspendedSince = nil
             chainFailedVariantURLsByHost.removeAll()
             chainHTTP403Hosts.removeAll()
+            chainTriedBackupURLs.removeAll()
             chainLastRecoveryRotated = false
             chainSkipRotationOnce = false
             chainReResolves = 0
@@ -6200,6 +6368,11 @@ final class PlaybackEngine: ObservableObject {
     /// noteSoftwareFirstFrame 转发；系统内核在条目
     /// readyToPlay 置 ready 的同一点记
     private func noteFirstFrameEvidence() {
+        // 成功出首帧即清除该主机的 403 记忆：节点
+        // 已恢复，后续起播不再避让它
+        Host403MemoryStore.clear(
+            host: currentRequest?.url?.host
+        )
         if stageFirstFrameAt == nil {
             stageFirstFrameAt = Date()
         }
@@ -6453,6 +6626,12 @@ final class PlaybackEngine: ObservableObject {
         // 核笼统错误，403 定性会丢，见 #54）
         if Self.failureLooksLikeHTTP403Strict(raw) {
             chainSawHTTP403 = true
+            // 403 主机记忆（跨链 1 小时）：实播严格
+            // 403 的主机落盘，后续起播/预解析优先
+            // 备用其他主机（见 Host403MemoryStore）
+            Host403MemoryStore.record(
+                host: currentRequest?.url?.host
+            )
         }
         guard !recovering, phase != .failed else { return }
         // 变体轮换记账（2.2.5 线 A）：本次打开在出首
@@ -6939,6 +7118,23 @@ final class PlaybackEngine: ObservableObject {
         }
         let hostExclusionApplied = excludedHosts.contains(failedHost)
             && !liveHostCandidates.isEmpty
+        // 403 判死主机不空转同主机变体（日记 #222）：
+        // 剩余变体全在已 403 判死（或 403 记忆内）
+        // 的主机上时直接报耗尽——备用线路已在
+        // scheduleRecovery 先行切过，这里再逐档试
+        // 同主机只是每档吃一遍 403 + 首帧超时；报
+        // 耗尽后走重取址档位/死路等待。仅累计变体
+        // 失败判死（非 403）维持旧口径退回同主机
+        // 轮换，不误伤节点抖动场景
+        if liveHostCandidates.isEmpty,
+           chainHTTP403Hosts.contains(failedHost)
+            || Host403MemoryStore.isBlocked(host: failedHost) {
+            DiaryStore.shared.add(
+                "恢复链换变体：剩余变体全在 403 主机 "
+                    + "\(failedHost) 上，不空转同主机换档"
+            )
+            return (request, false, true)
+        }
         let pool = liveHostCandidates.isEmpty
             ? poolCandidates : liveHostCandidates
         let ordered = pool.sorted { a, b in
@@ -6984,6 +7180,56 @@ final class PlaybackEngine: ObservableObject {
         return (rotatedRequest, true, false)
     }
 
+    /// 恢复链切备用线路（backupUrls）：当前请求
+    /// 的同画质备用里挑一条没试过、未被链级排除、
+    /// 主机不在 403 记忆内的，不同主机优先（403
+    /// 是主机级拒绝，同主机备用大概率同墙，只在
+    /// 无异主机可选时才排队尾）。挑中即记入已试
+    /// 集防回环并返回切换后的请求；无可选返回
+    /// nil，调用方照旧走变体轮换/重新取址。
+    /// requireCurrentDead 为真时（重取址拿回的
+    /// fresh 计划）只在所选地址已被链级排除或
+    /// 主机已判死/在 403 记忆内才切——新签名主
+    /// 地址还没失败过，不抢先切走
+    private func backupSwitchRequest(
+        from current: PlaybackRequest, attempt: Int,
+        requireCurrentDead: Bool = false
+    ) -> PlaybackRequest? {
+        let currentHost = current.url?.host ?? ""
+        if requireCurrentDead {
+            let selectedDead = current.url.map {
+                chainExcludedVariantURLs.contains(
+                    $0.absoluteString
+                )
+            } ?? false
+            guard selectedDead
+                || chainExcludedHosts.contains(currentHost)
+                || Host403MemoryStore.isBlocked(host: currentHost)
+            else { return nil }
+        }
+        let usable = current.backupCandidates.filter { url in
+            let host = url.host ?? ""
+            return !chainTriedBackupURLs.contains(
+                url.absoluteString
+            )
+                && !chainExcludedVariantURLs.contains(
+                    url.absoluteString
+                )
+                && !chainExcludedHosts.contains(host)
+                && !Host403MemoryStore.isBlocked(host: host)
+        }
+        let ordered = usable.filter { ($0.host ?? "") != currentHost }
+            + usable.filter { ($0.host ?? "") == currentHost }
+        guard let backup = ordered.first else { return nil }
+        chainTriedBackupURLs.insert(backup.absoluteString)
+        DiaryStore.shared.add(
+            "恢复链：切同画质备用线路（\(current.quality)P，"
+                + "主机 \(currentHost) → \(backup.host ?? \"\")，"
+                + "第 \(attempt) 次恢复）"
+        )
+        return current.switchedToBackup(backup)
+    }
+
     /// 恢复阶梯的一次取址调度（普通失败与格式类确认
     /// 共用）：退避后问 onRecover 要新计划，拿到就重开
     /// （标记恢复链，load 不重置格式失败计数）；拿不到
@@ -7019,6 +7265,35 @@ final class PlaybackEngine: ObservableObject {
             // 卫不变
             guard !Task.isCancelled else { return }
             guard let self, generation == self.loadGeneration else { return }
+            // 备用线路先行（引擎层统一，推荐流/详情
+            // 页共用）：打开失败/403/首帧超时先切
+            // backupUrls 的其他主机（同清晰度、不用
+            // 问模块、切过去最快），切完才轮到重新
+            // 取址与变体轮换——旧版只有播放页
+            // onRecover 会切，推荐流 onRecover 只重
+            // 取址，红果 v26 主机全变体 403 时同主机
+            // 换档空转到首帧超时（日记 #222），详情
+            // 页切 v13 备用 345ms 首帧。格式类确认
+            // 重试不切（同计划确认语义，见
+            // chainSkipRotationOnce）；装载已作废不切
+            if !self.chainSkipRotationOnce,
+               !self.chainFormatFatal,
+               !self.loadRetired,
+               let current = self.currentRequest,
+               var switched = self.backupSwitchRequest(
+                   from: current, attempt: attempt
+               ) {
+                if keepPosition > 1 {
+                    switched.startPosition = keepPosition
+                }
+                if self.chainForceSoftwareDecode {
+                    switched.forceSoftwareDecode = true
+                }
+                self.recovering = false
+                self.inRecoveryChain = true
+                self.load(switched, autoplay: true, isSwitch: false)
+                return
+            }
             let recover = self.onRecover
             // 重新取址也要有硬超时（优化轮 ⑮）：模块
             // 取址挂死时旧版无限 await，整条恢复链永
@@ -7070,6 +7345,16 @@ final class PlaybackEngine: ObservableObject {
                 if self.chainSkipRotationOnce {
                     self.chainSkipRotationOnce = false
                     self.chainLastRecoveryRotated = false
+                } else if let switched = self.backupSwitchRequest(
+                    from: fresh, attempt: attempt,
+                    requireCurrentDead: true
+                ) {
+                    // 重取址的新计划所选仍落在已判死/
+                    // 403 记忆主机、但自带其他主机备
+                    // 用：先切备用，不进同主机变体轮
+                    // 换空转
+                    fresh = switched
+                    self.chainLastRecoveryRotated = true
                 } else {
                     let rotation = self.applyRecoveryVariantRotation(
                         to: fresh
