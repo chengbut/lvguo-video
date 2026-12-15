@@ -96,7 +96,16 @@ class MpvEngine private constructor(
     // detach/超时后可重新调度。
     @Volatile private var voRecoveryGeneration = -1L
     @Volatile private var voRecoveryStartedAt = 0L
+    // detach 后同代 re-attach 会重新调度 vo 恢复，旧链的延迟
+    // runnable 仍挂着且 stillValid 在 re-attach 后重新成立，
+    // 两条链叠加重复 video-reload/记日记。detach 递增 epoch
+    // 作废旧链，只认最新一条。
+    @Volatile private var voRecoveryEpoch = 0L
     @Volatile private var lastVoEnableAt = 0L
+    // enableVo 同代同来源去重状态（detach/release 清零，
+    // detach 后 vo=null 必须能重新启用）
+    @Volatile private var lastVoEnableSource: String? = null
+    @Volatile private var lastVoEnableGeneration = -1L
     // 285 vo 整条重载上限：每次重载都会再挂复检，vo 持续
     // 失败时不许 1.2 秒一轮无限重载抢带宽；load() 清零
     @Volatile private var voReloadCount = 0
@@ -108,7 +117,6 @@ class MpvEngine private constructor(
     @Volatile private var decoderHintSeen = false
     @Volatile private var lastErrorLog = ""
     @Volatile private var aspectMode = "fit"
-    private var logDiaryCount = 0
     @Volatile private var silentFallbackTried = false
     private var statsCount = 0
     private var statsRunnable: Runnable? = null
@@ -129,7 +137,7 @@ class MpvEngine private constructor(
                         fileLoaded = true
                         DiaryStore.add(
                             "mpv文件已载入：gen=$loadGeneration 主机 ${hostOf(currentLoad?.url)} " +
-                                "耗时 ${SystemClock.elapsedRealtime() - loadStartedAt}ms " +
+                                "耗时 ${loadElapsedText(loadStartedAt)} " +
                                 "vo=${propString("current-vo")}",
                         )
                         reportVideoSize()
@@ -212,16 +220,20 @@ class MpvEngine private constructor(
             ) {
                 decoderHintSeen = true
             }
-            // 只收 error/fatal 进日记且限量：mpv warn 刷屏会
-            // 把 500 条日记上限冲掉，排查反而没线索
+            // 只收 error/fatal 进日记：mpv warn 刷屏会把 500
+            // 条日记上限冲掉。error 同样会刷（hevc 参考帧
+            // 错误每帧一条），旧版每代限 6 条、多引擎/多条
+            // 流叠加仍淹没日记（292 日记单条 75-98 行）。
+            // 改同类聚合：签名（prefix+数字归一文本）全局
+            // （跨代/跨引擎）每分钟最多记一条带合并计数，
+            // 首条必记，窗口末自动汇总已合并条数。
             if (level <= MPVLib.MpvLogLevel.MPV_LOG_LEVEL_ERROR) {
                 lastErrorLog = clean
-                synchronized(this@MpvEngine) {
-                    if (logDiaryCount < MAX_LOG_DIARY) {
-                        logDiaryCount++
-                        DiaryStore.add("mpv日志[$prefix] $clean")
-                    }
-                }
+                diaryAggregated(
+                    logSignature(prefix, clean),
+                    "mpv日志[$prefix] $clean",
+                    main,
+                )
             }
         }
     }
@@ -242,11 +254,27 @@ class MpvEngine private constructor(
         var suppressCleared = 0
         var outcome = "ignored"
         var captured: Pair<Long, LoadRequest>? = null
+        // 日记字段与判定同锁快照：锁外再读 loadGeneration/
+        // loadStartedAt 会与主线程 executeLoad 交错，记出
+        // 新代 gen 配旧代起始时刻（或 release 清零后的 0，
+        // 相减得开机时长级荒谬值，292 日记 319739034ms）
+        var genSnapshot = 0L
+        var suppressRemaining = 0
+        var startedAtSnapshot = 0L
+        var fileLoadedSnapshot = false
+        var firstFrameSnapshot = false
+        var loadActiveSnapshot = false
         synchronized(endFileLock) {
+            genSnapshot = loadGeneration
+            startedAtSnapshot = loadStartedAt
+            fileLoadedSnapshot = fileLoaded
+            firstFrameSnapshot = firstFrameSeen
+            loadActiveSnapshot = loadActive
             val request = currentLoad
             when {
                 suppressEndFileCount > 0 && !fileLoaded -> {
                     suppressEndFileCount--
+                    suppressRemaining = suppressEndFileCount
                     outcome = "suppressed"
                 }
                 released || parked || request == null ||
@@ -272,16 +300,16 @@ class MpvEngine private constructor(
         }
         if (outcome == "suppressed") {
             DiaryStore.add(
-                "mpv END_FILE旧代已吞：gen=$loadGeneration " +
-                    "剩余suppress=$suppressEndFileCount " +
-                    "载入后 ${SystemClock.elapsedRealtime() - loadStartedAt}ms",
+                "mpv END_FILE旧代已吞：gen=$genSnapshot " +
+                    "剩余suppress=$suppressRemaining " +
+                    "距当前代载入 ${loadElapsedText(startedAtSnapshot)}",
             )
             return
         }
         val (gen, request) = captured ?: run {
             DiaryStore.add(
-                "mpv END_FILE忽略(无活动载入)：gen=$loadGeneration " +
-                    "active=$loadActive released=$released parked=$parked",
+                "mpv END_FILE忽略(无活动载入)：gen=$genSnapshot " +
+                    "active=$loadActiveSnapshot released=$released parked=$parked",
             )
             return
         }
@@ -294,12 +322,12 @@ class MpvEngine private constructor(
         DiaryStore.add(
             "mpv END_FILE判定：gen=$gen 主机 ${hostOf(request.url)} " +
                 "结论=${if (natural) "自然结束" else "失败"} " +
-                "fileLoaded=$fileLoaded 首帧=$firstFrameSeen " +
+                "fileLoaded=$fileLoadedSnapshot 首帧=$firstFrameSnapshot " +
                 "位置=${pos}ms 时长=${dur}ms eof=$eof " +
                 "vo=${propString("current-vo")} " +
                 "hwdec=${propString("hwdec-current")} " +
                 "预载=${request.preload} suppress清=$suppressCleared " +
-                "载入后 ${SystemClock.elapsedRealtime() - loadStartedAt}ms",
+                "载入后 ${loadElapsedText(startedAtSnapshot)}",
         )
         if (natural) {
             post {
@@ -404,6 +432,23 @@ class MpvEngine private constructor(
     private fun propString(name: String): String =
         runCatching { mpv.getPropertyString(name) }.getOrNull() ?: "?"
 
+    /**
+     * 载入耗时日记文本守卫：loadStartedAt 在 release/池复用
+     * 时清零、executeLoad 前为 0，停放期迟到的旧代 END 若
+     * 直接拿 elapsedRealtime 相减得开机时长（292 日记
+     * 319739034ms≈3.7 天）。起始时刻无效/结果异常一律记
+     * 未知，不打荒谬值；正常长片 END 在 24h 上限内。
+     */
+    private fun loadElapsedText(startedAt: Long): String {
+        if (startedAt <= 0L) return "未知（无载入起始时刻）"
+        val elapsed = SystemClock.elapsedRealtime() - startedAt
+        return if (elapsed in 0L..MAX_PLAUSIBLE_LOAD_ELAPSED_MS) {
+            "${elapsed}ms"
+        } else {
+            "未知（起始时刻异常）"
+        }
+    }
+
     private fun reportVideoSize() {
         // 285 旧代尺寸不许报给新代 UI（比例错乱）
         if (suppressEndFileCount > 0 || !loadActive) return
@@ -495,16 +540,30 @@ class MpvEngine private constructor(
      * 立刻再设一次会重建正在初始化的 vo（异步），可能把
      * vo 打回空、整条纯音频。700ms 内只设一次，恢复复检
      * 在 350/1200ms 再判。
+     * 同代同来源再加 3.5 秒去重（与 vo 恢复调度同窗口）：
+     * attach/play 反复触发时 vo 还在异步初始化、current-vo
+     * 仍读空，重复设 vo=gpu 只会反复打断初始化并刷日记；
+     * 不同来源（vo复检350 等恢复链）不受此限。detach 后
+     * 状态清零，vo=null 的 re-attach 必能重新启用。
+     * 日记同类聚合（每来源每分钟一条带合并计数）。
      */
     private fun enableVo(source: String): Boolean {
         if (!surfaceAttached || !voMissing()) return false
         val now = SystemClock.elapsedRealtime()
         if (now - lastVoEnableAt < 700L) return false
+        if (source == lastVoEnableSource &&
+            loadGeneration == lastVoEnableGeneration &&
+            now - lastVoEnableAt < VO_ENABLE_SAME_SOURCE_DEDUP_MS
+        ) return false
         lastVoEnableAt = now
+        lastVoEnableSource = source
+        lastVoEnableGeneration = loadGeneration
         runCatching { mpv.setPropertyString("vo", "gpu") }
-        DiaryStore.add(
+        diaryAggregated(
+            "enable-vo|$source",
             "mpv启用vo：来源=$source gen=$loadGeneration " +
                 "主机 ${hostOf(currentLoad?.url)}",
+            main,
         )
         return true
     }
@@ -533,14 +592,16 @@ class MpvEngine private constructor(
             lastKnownDurationMs = 0L
             lastEofReached = false
             voRecoveryGeneration = -1L
+            // 起始时刻与代次同锁原子迁移：旧版锁外赋值，
+            // 旧代 END/loaded 抢在赋值前到达会读到上一代
+            // 起始时刻或池复用清零后的 0，耗时日记荒谬
+            loadStartedAt = SystemClock.elapsedRealtime()
             ++loadGeneration
         }
         decoderHintSeen = false
         lastErrorLog = ""
-        logDiaryCount = 0
         statsCount = 0
         stopStatsDiary()
-        loadStartedAt = SystemClock.elapsedRealtime()
         // 每条流独立选项：解密密钥/请求头/代理/循环/起播点
         // 都在 loadfile 前重设，上一条的绝不串到下一条
         setOption("hwdec", HWDEC_CHAIN[hwdecIndex])
@@ -778,7 +839,9 @@ class MpvEngine private constructor(
         // 旧代 END 若会发早已在新代 loaded 前到达，残留
         // 必是 replace 合并未发 END，清掉不挡首帧/真结束
         if (suppressEndFileCount > 0 && loadActive &&
-            SystemClock.elapsedRealtime() - loadStartedAt > 3_000L &&
+            loadStartedAt > 0L &&
+            (SystemClock.elapsedRealtime() - loadStartedAt in
+                3_001L..MAX_PLAUSIBLE_LOAD_ELAPSED_MS) &&
             (hasVideoFrame() || (isPlaying && videoParamsReady()))
         ) {
             synchronized(endFileLock) { suppressEndFileCount = 0 }
@@ -802,7 +865,7 @@ class MpvEngine private constructor(
         }
         DiaryStore.add(
             "mpv首帧：gen=$loadGeneration 主机 ${hostOf(currentLoad?.url)} " +
-                "载入后 ${SystemClock.elapsedRealtime() - loadStartedAt}ms " +
+                "载入后 ${loadElapsedText(loadStartedAt)} " +
                 "来源=$source 预载=${currentLoad?.preload} " +
                 "hwdec请求=${HWDEC_CHAIN[hwdecIndex]} " +
                 "hwdec实际=${propString("hwdec-current")} " +
@@ -844,6 +907,8 @@ class MpvEngine private constructor(
                 lastVoEnableAt = 0L
                 runCatching { mpv.setPropertyString("vo", "gpu") }
                 lastVoEnableAt = SystemClock.elapsedRealtime()
+                lastVoEnableSource = "attach换surface"
+                lastVoEnableGeneration = loadGeneration
             } else {
                 enableVo("attach挂起载入")
             }
@@ -858,18 +923,25 @@ class MpvEngine private constructor(
             // 音频，滑到只 attachSurface 不会自己重开 vo。
             // 285 按代调度恢复：预载转当前 play() 复制对象
             // 不再作废；1200ms 时以届时 preload 现值判重载。
-            DiaryStore.add(
+            // attach 反复触发（pager detach/attach 循环、多
+            // 引擎）时此行曾反复刷日记：同类聚合每分钟一条
+            // 带合并计数，恢复动作本身不受聚合影响照常执行
+            diaryAggregated(
+                "attach-vo-empty|changed=$surfaceChanged",
                 "mpv attach时vo为空，重新启用vo：gen=$loadGeneration " +
                     "主机 ${hostOf(currentLoad?.url)} " +
                     "vo=${propString("current-vo")} 换surface=$surfaceChanged " +
                     "fileLoaded=$fileLoaded 首帧=$firstFrameSeen " +
                     "预载=${currentLoad?.preload} 位置=${positionMs()}ms",
+                main,
             )
             if (surfaceChanged && !voMissing()) {
                 runCatching { mpv.setPropertyString("vo", "null") }
                 lastVoEnableAt = 0L
                 runCatching { mpv.setPropertyString("vo", "gpu") }
                 lastVoEnableAt = SystemClock.elapsedRealtime()
+                lastVoEnableSource = "attach换surface"
+                lastVoEnableGeneration = loadGeneration
             } else {
                 // detach 后 lastVoEnableAt 已清零，必能启用
                 enableVo("attach恢复")
@@ -912,8 +984,10 @@ class MpvEngine private constructor(
         ) return
         voRecoveryGeneration = gen
         voRecoveryStartedAt = now
+        val epoch = voRecoveryEpoch
         fun stillValid(): Boolean = !released && !parked &&
-            gen == loadGeneration && loadActive && surfaceAttached &&
+            gen == loadGeneration && epoch == voRecoveryEpoch &&
+            loadActive && surfaceAttached &&
             currentLoad != null
         fun needsRecovery(): Boolean =
             voMissing() || (forceFrameCheck && !hasVideoFrame())
@@ -1027,9 +1101,14 @@ class MpvEngine private constructor(
         attachedSurface = null
         surfaceAttached = false
         // 285 detach 后 vo 必空：清恢复去重与启用节流，
-        // 下次 attach 同代也能重新启用+调度恢复
+        // 下次 attach 同代也能重新启用+调度恢复；
+        // epoch 递增作废旧恢复链的延迟 runnable，防
+        // re-attach 后新旧两条链叠加重复干预
         voRecoveryGeneration = -1L
+        voRecoveryEpoch++
         lastVoEnableAt = 0L
+        lastVoEnableSource = null
+        lastVoEnableGeneration = -1L
         // mpv-android 口径：先 vo=null 等 VO 反初始化完成
         // 再 detach，否则下次 attach vo 仍绑死旧 surface
         runCatching { mpv.setPropertyString("vo", "null") }
@@ -1068,7 +1147,7 @@ class MpvEngine private constructor(
             )
             DiaryStore.add(
                 "mpv预载转当前：gen=$loadGeneration 主机 ${hostOf(currentLoad?.url)} " +
-                    "预载后 ${SystemClock.elapsedRealtime() - loadStartedAt}ms " +
+                    "预载后 ${loadElapsedText(loadStartedAt)} " +
                     "vo=${propString("current-vo")} surface=$surfaceAttached",
             )
         }
@@ -1228,7 +1307,10 @@ class MpvEngine private constructor(
         surfaceAttached = false
         attachedSurface = null
         voRecoveryGeneration = -1L
+        voRecoveryEpoch++
         lastVoEnableAt = 0L
+        lastVoEnableSource = null
+        lastVoEnableGeneration = -1L
         lastKnownPositionMs = 0L
         lastKnownDurationMs = 0L
         lastEofReached = false
@@ -1243,7 +1325,6 @@ class MpvEngine private constructor(
         silentFallbackTried = false
         hwdecIndex = 0
         lastErrorLog = ""
-        logDiaryCount = 0
         statsCount = 0
         loadStartedAt = 0L
         aspectMode = "fit"
@@ -1269,7 +1350,14 @@ class MpvEngine private constructor(
         // 首页卡顿主因）；copy 仅作回退，no 为软解兜底
         private val HWDEC_CHAIN = listOf("mediacodec", "mediacodec-copy", "no")
         private val OPTIONAL_OPTIONS = setOf("curl-enabled", "cache-pause-initial", "profile", "stream-buffer-size", "hr-seek")
-        private const val MAX_LOG_DIARY = 6
+        // 同类日记聚合窗口：每签名每分钟最多一条（首条必记，
+        // 窗口末汇总合并条数）；签名表上限防 distinct 错误
+        // 无界增长，超限淘汰最久未记的签名
+        private const val DIARY_AGG_WINDOW_MS = 60_000L
+        private const val MAX_DIARY_AGGREGATES = 64
+        private const val VO_ENABLE_SAME_SOURCE_DEDUP_MS = 3_500L
+        private const val MAX_PLAUSIBLE_LOAD_ELAPSED_MS =
+            24L * 60L * 60L * 1_000L
         private const val SURFACE_WAIT_MS = 3_000L
         private const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android) AppleWebKit/537.36 " +
@@ -1278,6 +1366,117 @@ class MpvEngine private constructor(
         @Volatile private var lastGoodHwdecIndex = 0
         private val poolLock = Any()
         private val parkedEngines = ArrayDeque<MpvEngine>()
+
+        // 同类日记聚合（全局跨代/跨引擎：feed 多引擎多条流
+        // 各记各的正是刷屏来源）。key -> 状态；首条立即记，
+        // 窗口内重复只计数，窗口末由主线程汇总一条带合并
+        // 条数，持续刷屏时约每分钟一条。sample 始终更新为
+        // 最新一条，汇总行字段不陈旧。
+        private class DiaryAggregate(
+            var lastDiaryAt: Long,
+            var sample: String,
+            var suppressed: Int = 0,
+            var flushScheduled: Boolean = false,
+        )
+
+        private val diaryAggLock = Any()
+        private val diaryAggregates =
+            LinkedHashMap<String, DiaryAggregate>()
+        private val LOG_HEX_REGEX = Regex("0x[0-9a-f]+")
+        private val LOG_DIGIT_REGEX = Regex("\\d+")
+
+        /** mpv 日志聚合签名：数字/十六进制归一，POC 号等
+         * 逐帧变化的数值不拆成不同签名。 */
+        private fun logSignature(prefix: String, clean: String): String =
+            "mpvlog|$prefix|" + clean.lowercase(Locale.US)
+                .replace(LOG_HEX_REGEX, "0x#")
+                .replace(LOG_DIGIT_REGEX, "#")
+
+        private fun diaryAggregated(
+            key: String,
+            message: String,
+            handler: Handler,
+        ) {
+            var toWrite: String? = null
+            var scheduleFlush = false
+            synchronized(diaryAggLock) {
+                val now = SystemClock.elapsedRealtime()
+                val state = diaryAggregates[key]
+                if (state == null) {
+                    diaryAggregates[key] = DiaryAggregate(
+                        lastDiaryAt = now,
+                        sample = message,
+                        flushScheduled = true,
+                    )
+                    toWrite = message
+                    scheduleFlush = true
+                    if (diaryAggregates.size > MAX_DIARY_AGGREGATES) {
+                        val oldestKey = diaryAggregates.entries
+                            .filter { it.key != key }
+                            .minByOrNull { it.value.lastDiaryAt }
+                            ?.key
+                        if (oldestKey != null) {
+                            diaryAggregates.remove(oldestKey)
+                        }
+                    }
+                } else {
+                    state.sample = message
+                    if (now - state.lastDiaryAt >= DIARY_AGG_WINDOW_MS) {
+                        toWrite = if (state.suppressed > 0) {
+                            "$message（同类聚合：${state.suppressed}" +
+                                "条已合并未逐条记）"
+                        } else {
+                            message
+                        }
+                        state.suppressed = 0
+                        state.lastDiaryAt = now
+                        if (!state.flushScheduled) {
+                            state.flushScheduled = true
+                            scheduleFlush = true
+                        }
+                    } else {
+                        state.suppressed++
+                    }
+                }
+            }
+            toWrite?.let { DiaryStore.add(it) }
+            if (scheduleFlush) {
+                handler.postDelayed(
+                    { flushDiaryAggregate(key, handler) },
+                    DIARY_AGG_WINDOW_MS,
+                )
+            }
+        }
+
+        private fun flushDiaryAggregate(key: String, handler: Handler) {
+            var toWrite: String? = null
+            var rescheduleMs = 0L
+            synchronized(diaryAggLock) {
+                val state = diaryAggregates[key] ?: return
+                val now = SystemClock.elapsedRealtime()
+                val elapsed = now - state.lastDiaryAt
+                if (elapsed < DIARY_AGG_WINDOW_MS) {
+                    // 窗口内刚记过（到达触发的汇总），等满窗口
+                    // 再汇总，避免一分钟内连记两条
+                    rescheduleMs = DIARY_AGG_WINDOW_MS - elapsed
+                } else {
+                    state.flushScheduled = false
+                    if (state.suppressed > 0) {
+                        toWrite = "${state.sample}（同类聚合汇总：" +
+                            "${state.suppressed}条已合并未逐条记）"
+                        state.suppressed = 0
+                        state.lastDiaryAt = now
+                    }
+                }
+            }
+            toWrite?.let { DiaryStore.add(it) }
+            if (rescheduleMs > 0L) {
+                handler.postDelayed(
+                    { flushDiaryAggregate(key, handler) },
+                    rescheduleMs,
+                )
+            }
+        }
 
         /** 应用启动后后台预热一个引擎进池，首播免 init 等待。 */
         fun prewarm(context: Context) {
@@ -1307,7 +1506,6 @@ class MpvEngine private constructor(
                     engine.attachedSurface = null
                     engine.surfaceAttached = false
                     engine.lastErrorLog = ""
-                    engine.logDiaryCount = 0
                     engine.statsCount = 0
                     engine.loadStartedAt = 0L
                     engine.aspectMode = "fit"
@@ -1319,6 +1517,8 @@ class MpvEngine private constructor(
                     engine.loadActive = false
                     engine.voRecoveryGeneration = -1L
                     engine.lastVoEnableAt = 0L
+                    engine.lastVoEnableSource = null
+                    engine.lastVoEnableGeneration = -1L
                     engine.lastKnownPositionMs = 0L
                     engine.lastKnownDurationMs = 0L
                     engine.lastEofReached = false

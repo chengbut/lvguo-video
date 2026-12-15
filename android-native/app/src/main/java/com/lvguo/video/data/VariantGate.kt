@@ -146,6 +146,9 @@ object VariantGate {
         val byRank = compareBy<Int>(
             { scoreOf(variants[it], probes[it]) },
             { if (variants[it].isDefault) 0 else 1 },
+            // 同分带已拉好列表文本者优先：起播少拉一遍列表
+            // （taiav 主 variant），不压过评分/默认选择
+            { if (variants[it].playlistText.isNotBlank()) 0 else 1 },
             { -variants[it].quality },
             { it },
         )
@@ -211,9 +214,17 @@ object VariantGate {
                     "（$reason）"
             )
         }
+        // 胜者无列表文本但与带文本变体同址：回填主文本，
+        // 选流不许把模块已拉好的列表丢掉（异址不套）
+        val textByUrl = variants
+            .filter { it.url.isNotEmpty() && it.playlistText.isNotBlank() }
+            .associate { it.url to it.playlistText }
         return ranked.mapIndexed { rank, i ->
             variants[i].copy(
                 isDefault = rank == 0,
+                playlistText = variants[i].playlistText.ifBlank {
+                    textByUrl[variants[i].url] ?: ""
+                },
                 // 探到的真实 KID 随变体走，ClearKey JWK 用它而非全零
                 decryptionKidHex = probes[i].kidHex
                     .ifBlank { variants[i].decryptionKidHex },
@@ -271,6 +282,30 @@ object VariantGate {
     /** 单变体探测（带缓存）；任何异常都收敛为未知/不可达结论。 */
     private fun probe(variant: UiVariant, sourceId: String?): ProbeResult {
         val url = variant.url.trim()
+        // 带已拉好列表文本（taiav 1.1.6 主 variant）：本地
+        // 分类判容器/加密，不再发探针请求重拉同一列表
+        // （省一趟网络，也免探针把刚拉通的主档误判不可达
+        // 改选降档丢文本）。文本是模块刚拉到的，可达按真；
+        // 分片死活由播放恢复链处理。主列表判不出加密时
+        // 不下钻子列表，encrypted=null 参与评分。
+        if (variant.playlistText.contains("#EXTM3U")) {
+            val classification = classify(
+                variant.playlistText.toByteArray(Charsets.UTF_8),
+                "application/vnd.apple.mpegurl",
+                url,
+            )
+            return ProbeResult(
+                container = Container.HLS,
+                encrypted = if (variant.decryptionKeyHex.isNotBlank()) {
+                    true
+                } else {
+                    classification.encrypted
+                },
+                reachable = true,
+                status = 200,
+                host = hostOf(url),
+            )
+        }
         // 本地文件/content 直达：无从探测，按可达处理，加密只看密钥
         if (!url.startsWith("http://", true) &&
             !url.startsWith("https://", true)

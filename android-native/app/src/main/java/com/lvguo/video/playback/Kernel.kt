@@ -38,10 +38,15 @@ object KernelPlayerFactory {
             // 缓冲到上限，旧 30 秒与当前页抢带宽
             // 266 低速起播阈值再降：起播 1.5s->1s、重缓冲
             // 3s->2s，10KB/s 级也先出画/先恢复，转圈闪烁
-            // 由 UI 持续门槛压住，不靠攒缓冲硬等
+            // 由 UI 持续门槛压住，不靠攒缓冲硬等。起播
+            // 阈值已低于常见 HLS 分片时长，再降无益，
+            // 首帧慢卡在分片下载不在阈值
+            // feed/影子再收紧 6/12 秒：暂停预载照样拉到
+            // max 上限，12s 足够首帧+起步余量，少囤的
+            // 带宽留给当前条取流/首分片
             .setBufferDurationsMs(
-                if (feed) 8_000 else 20_000,
-                if (feed) 20_000 else 60_000,
+                if (feed) 6_000 else 20_000,
+                if (feed) 12_000 else 60_000,
                 1_000, 2_000,
             )
             .setPrioritizeTimeOverSizeThresholds(true)
@@ -97,8 +102,11 @@ object KernelPlayerFactory {
      * 播放，预开到首帧就绪后由 PlaybackHolder.adopt
      * 整体接管。加密 MP4 不预开（mpv 无影子接管）。 */
     fun buildShadow(context: Context): ExoPlayer =
-        // 影子无 surface 永不出首帧，不挂首帧日记免误读缺失
-        build(context, logFirstFrame = false).apply {
+        // 影子无 surface 永不出首帧，不挂首帧日记免误读缺失。
+        // feed=true 限缓冲 6/12s：旧版影子按全屏口径
+        // 暂停囤满 60s，与当前集抢带宽拖其缓冲；接管后
+        // 沿用 12s 上限（同 feed 当前页口径，够用）
+        build(context, logFirstFrame = false, feed = true).apply {
             volume = 0f
             playWhenReady = false
         }

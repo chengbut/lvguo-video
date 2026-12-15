@@ -356,14 +356,94 @@ data class MediaPlan(
             }
             var keyHex = cencKeyHex(field("cencKey"))
             if (keyHex.isEmpty()) keyHex = cencKeyHex(field("decryptionKey"))
+            val url = ModuleJson.str(dict.opt("url"))
+            // 列表文本字段名：taiav 1.1.6 / finishMedia 下发
+            // playlist，宿主内部名 playlistText，也有模块直发
+            // playlistText/m3u8——此前只认 playlist，直发
+            // playlistText 的模块文本被整段丢弃。变体自己没带、
+            // 但与外层主地址同址时回落外层文本（选流选到无
+            // playlist 的同址 variant 不许把主文本丢掉，taiav
+            // 1.1.5 卡片头广告即此）；异址降档绝不套主列表
+            // （分片/密钥是主档的，套上必错档或错钥）。
+            fun playlistOf(source: JSONObject?): String {
+                if (source == null) return ""
+                for (key in listOf("playlist", "playlistText", "m3u8")) {
+                    val text = ModuleJson.str(source.opt(key))
+                    if (text.isNotBlank()) return text
+                }
+                return ""
+            }
+            val sameAsOuter = url.isNotEmpty() && fallback != null &&
+                url == ModuleJson.str(fallback.opt("url"))
+            val playlistText = playlistOf(dict).ifEmpty {
+                if (sameAsOuter) playlistOf(fallback) else ""
+            }
+            // 同址变体缺 quality/durationMs 时回落外层：否则
+            // quality=0 的主档会被降档在选流时压过（文本也
+            // 随之被弃）。异址变体不回落，画质如实。
+            var quality = ModuleJson.int(dict.opt("quality"))
+            if (quality <= 0 && sameAsOuter) {
+                quality = ModuleJson.int(fallback?.opt("quality"))
+            }
+            var durationMs = ModuleJson.long(dict.opt("durationMs"))
+            if (durationMs <= 0 && sameAsOuter) {
+                durationMs = ModuleJson.long(fallback?.opt("durationMs"))
+            }
             return MediaVariant(
-                quality = ModuleJson.int(dict.opt("quality")),
-                url = ModuleJson.str(dict.opt("url")),
-                playlistText = ModuleJson.str(dict.opt("playlist")),
+                quality = quality,
+                url = url,
+                playlistText = absolutizePlaylist(playlistText, url),
                 headers = headers,
-                durationMs = ModuleJson.long(dict.opt("durationMs")),
+                durationMs = durationMs,
                 decryptionKeyHex = keyHex,
             )
+        }
+
+        /**
+         * 播放列表相对地址补绝对（宿主侧兜底，taiav 1.1.6
+         * 模块侧已补、finishMedia 原文未补）：EXT-X-KEY /
+         * EXT-X-MAP / EXT-X-MEDIA 等标签的 URI="…" 与分片/
+         * 子列表行，按变体 URL 解析。只补真实相对地址，
+         * 不改 host、不伪造备线；data:/blob:/已绝对原样保留。
+         * 补完后文本可脱离原 URL 基准使用（播放器拦截供给
+         * 时基准仍是原 URL，双保险）。
+         */
+        private fun absolutizePlaylist(text: String, baseUrl: String): String {
+            if (text.isBlank() || !text.contains("#EXTM3U")) return text
+            val base = try {
+                java.net.URL(baseUrl)
+            } catch (e: Exception) {
+                return text
+            }
+            if (base.protocol != "http" && base.protocol != "https") return text
+            fun resolve(ref: String): String {
+                val trimmed = ref.trim()
+                if (trimmed.isEmpty() || trimmed.startsWith("#") ||
+                    trimmed.startsWith("data:", true) ||
+                    trimmed.startsWith("blob:", true)
+                ) {
+                    return ref
+                }
+                return try {
+                    java.net.URL(base, trimmed).toString()
+                } catch (e: Exception) {
+                    ref
+                }
+            }
+            val uriAttr = Regex("""URI="([^"]+)"""")
+            return text.split("\n").joinToString("\n") { rawLine ->
+                val line = rawLine.removeSuffix("\r")
+                val cr = if (rawLine.endsWith("\r")) "\r" else ""
+                val trimmed = line.trim()
+                when {
+                    trimmed.isEmpty() -> rawLine
+                    trimmed.startsWith("#") ->
+                        uriAttr.replace(line) { match ->
+                            "URI=\"${resolve(match.groupValues[1])}\""
+                        } + cr
+                    else -> resolve(trimmed) + cr
+                }
+            }
         }
 
         /** 画质数字提取：数字直接取；"1920x1080" 取高度；"1080P" 取前导数字；<100 视为无法识别。 */
@@ -453,7 +533,10 @@ data class MediaPlan(
                 if (url.isNotEmpty() && url != variant.url &&
                     variants.none { it.url == url }
                 ) {
-                    variants.add(variant.copy(url = url))
+                    // 备用 CDN 不带主档列表文本：文本里分片/密钥
+                    // 已补成主 CDN 绝对地址，带着它播备用等于
+                    // 仍走主 CDN，备用失去意义；备用自拉列表
+                    variants.add(variant.copy(url = url, playlistText = ""))
                 }
             }
         }
@@ -466,11 +549,45 @@ data class MediaPlan(
                 addWithBackups(variants, entry, variantFrom(entry, media))
             }
             mergeOfficialTiers(variants, media)
+            val outer = variantFrom(media, null)
+            // 主列表文本回填同址无文本变体：外层文本或任一
+            // 同址变体文本为准（taiav 主 variant 带文本、
+            // hostVariants 同址条目可能没带）。异址降档不套。
+            val textByUrl = HashMap<String, String>()
+            if (outer.url.isNotEmpty() && outer.playlistText.isNotEmpty()) {
+                textByUrl[outer.url] = outer.playlistText
+            }
+            for (variant in variants) {
+                if (variant.url.isNotEmpty() &&
+                    variant.playlistText.isNotEmpty() &&
+                    variant.url !in textByUrl
+                ) {
+                    textByUrl[variant.url] = variant.playlistText
+                }
+            }
+            for (i in variants.indices) {
+                val variant = variants[i]
+                if (variant.playlistText.isEmpty()) {
+                    textByUrl[variant.url]?.let { text ->
+                        variants[i] = variant.copy(playlistText = text)
+                    }
+                }
+            }
             // 选画质最高且可播的变体（先带 URL，其次带播放列表文本）；都不可用回落外层
             val chosen = variants.filter { it.url.isNotEmpty() }.maxByOrNull { it.quality }
                 ?: variants.filter { it.playlistText.isNotEmpty() }.maxByOrNull { it.quality }
-            val outer = variantFrom(media, null)
-            val effective = chosen ?: outer
+            // 所选无文本但与外层同址：计划文本回落外层，
+            // 不许选流把已拉好的列表丢掉逼播放器重拉
+            val effective = (chosen ?: outer).let { picked ->
+                if (picked.playlistText.isEmpty() &&
+                    picked.url.isNotEmpty() && picked.url == outer.url &&
+                    outer.playlistText.isNotEmpty()
+                ) {
+                    picked.copy(playlistText = outer.playlistText)
+                } else {
+                    picked
+                }
+            }
             return MediaPlan(
                 url = effective.url,
                 headers = effective.headers,

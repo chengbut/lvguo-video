@@ -477,14 +477,31 @@ class ModuleEngine(
         timeoutMs: Long = CALL_TIMEOUT_MS,
         priority: Int = PRIORITY_NORMAL,
     ): Any? {
+        // 排队+执行共用一份总预算：旧版各给一份 timeoutMs，
+        // resolve/detail 单调用最坏 15+15=30s，超 AppState
+        // 20s 链封顶后过期链仍占实例跑满，堵当前条。排队
+        // 耗掉的时间从执行预算里扣，慢链到点即报废腾名额
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
         val instance = acquireInstance(timeoutMs, priority)
+        val remainingMs = deadlineMs - System.currentTimeMillis()
+        if (remainingMs <= 0) {
+            releaseInstance(instance)
+            throw ModuleException("模块响应超时，请重试")
+        }
         val future = instance.executor.submit<Any?> {
-            invokeSync(instance, function, arguments, timeoutMs)
+            invokeSync(instance, function, arguments, remainingMs)
         }
         return try {
-            val result = future.get(timeoutMs, TimeUnit.MILLISECONDS)
+            val result = future.get(remainingMs, TimeUnit.MILLISECONDS)
             releaseInstance(instance)
             result
+        } catch (e: InterruptedException) {
+            // 调用方被中断时实例任务还在跑：报废不回池，
+            // 旧版走通用 Exception 分支把忙碌实例放回空闲
+            // 池，下一借者提交后排在僵尸任务后面干等
+            Thread.currentThread().interrupt()
+            retireInstance(instance)
+            throw ModuleException("模块调用已取消")
         } catch (e: TimeoutException) {
             // 超时实例报废不回池（同 iOS）：JS 层靠指令观察器中断，
             // 卡在桥的阻塞 IO 里的线程无法强杀，腾名额让新建实例顶上，
@@ -499,10 +516,10 @@ class ModuleEngine(
     }
 
     /**
-     * 借实例：先空闲、未达上限新建、达上限排队。排队上限跟
-     * 本次调用超时走——账号慢动作有 180 秒预算，排队却只给
-     * 60 秒的话，4 个实例忙时 pullSession 还没轮到就先报
-     * 超时，会话明明能取回却被误判失败。
+     * 借实例：先空闲、未达上限新建、达上限排队。排队与
+     * 执行共用 call() 的总预算（timeoutMs）——账号慢动作
+     * 180 秒总预算内排队+执行，resolve/detail 15 秒封顶，
+     * 不再排队一份、执行再一份把过期链拖成双倍时长。
      */
     private fun acquireInstance(
         timeoutMs: Long = CALL_TIMEOUT_MS,
@@ -1055,9 +1072,15 @@ class ModuleEngine(
          * 峰时临时实例上限：切集/快速滑动时 resolve/detail
          * 排队满 BURST_WAIT_MS 才扩到这里，峰后回收至常态
          * 上限。每实例可能是一份 WebView，不宜再高。
+         * 上限对齐 AppState 准入闸 6（旧版 8：闸外旁路
+         * 一起涌入时 8 条模块网络链并行抢带宽，当前条
+         * 反而被预载拖慢）；等待 750->1500ms，正常
+         * resolve 1-3s 内多半已有实例回池，瞬时排队不
+         * 冷建 WebView 与当前条首帧抢主线程/CPU，真峰值
+         * 排队超 1.5s 仍扩容。
          */
-        private const val BURST_INSTANCE_LIMIT = 8
-        private const val BURST_WAIT_MS = 750L
+        private const val BURST_INSTANCE_LIMIT = 6
+        private const val BURST_WAIT_MS = 1_500L
 
         /** 加载失败实例的重试间隔，见 ensureLoaded。 */
         private const val LOAD_RETRY_MS = 60_000L
@@ -1213,10 +1236,12 @@ class HostBridge(
             val consumed = synchronized(ticketLock) { issuedTickets.remove(ticket) }
             if (!consumed) return envelope("error" to "站源请求名额已失效")
         }
-        // 超时封顶 120 秒：模块传天文数字会让实例线程卡在
+        // 超时封顶 30 秒：模块传天文数字会让实例线程卡在
         // 网络里远超调用超时，报废后线程与连接还长期占着
+        // 带宽与当前条抢（旧封顶 120 秒、默认 30 秒，单
+        // 请求就能把过期链拖成分钟级僵尸）
         val timeoutMs = minOf(
-            ModuleJson.int(payload.opt("timeoutMs")), 120_000,
+            ModuleJson.int(payload.opt("timeoutMs")), 30_000,
         )
         val limitValue = ModuleJson.int(payload.opt("limit"))
         val limit = if (limitValue > 0) minOf(limitValue, 64 shl 20) else 4 shl 20
@@ -1249,7 +1274,7 @@ class HostBridge(
         val method = ModuleJson.str(payload.opt("method")).uppercase().ifEmpty { "GET" }
         return when (val outcome = perform(
             url, method, headers, body,
-            timeoutMs = if (timeoutMs > 0) timeoutMs else 30_000,
+            timeoutMs = if (timeoutMs > 0) timeoutMs else 15_000,
             followRedirects = ModuleJson.bool(payload.opt("followRedirects")),
             limit = limit,
         )) {
@@ -1334,7 +1359,10 @@ class HostBridge(
         }
         val multiple = candidates.size > 1
         val attemptsPerCandidate = if (multiple) 1 else 2
-        val timeoutMs = if (multiple) 5_000 else 12_000
+        // 单候选 8s×2 次、多候选 4s 逐个轮换：旧版
+        // 12×2+sleep 最坏 26s、多候选 5s×9 最坏 45s，
+        // 一条慢链占实例远超 resolve 总预算
+        val timeoutMs = if (multiple) 4_000 else 8_000
         var lastError = "请求失败"
         var tried = 0
         for (candidate in candidates) {
@@ -1472,7 +1500,9 @@ class HostBridge(
             ?: return Triple("", "", "播放列表地址无效")
         return when (val outcome = perform(
             url, "GET", credentialHeaders(credentials, referer), null,
-            timeoutMs = 30_000, followRedirects = true, limit = 4 shl 20,
+            // 播放列表是小文本，12s 还没回来就是慢链，
+            // 早失败让模块换候选/恢复链接手，不占实例 30s
+            timeoutMs = 12_000, followRedirects = true, limit = 4 shl 20,
         )) {
             is Outcome.Oversized -> Triple("", "", "播放列表过大或读取失败")
             is Outcome.Failure -> Triple("", "", outcome.message)
@@ -2098,7 +2128,9 @@ class HostBridge(
                 url.toString(), manifest.id,
             ).apply {
                 requestMethod = method
-                connectTimeout = timeoutMs
+                // 连接 10s 还建不起来基本是死/慢主机，
+                // 不等满 timeoutMs 才失败换候选
+                connectTimeout = minOf(timeoutMs, 10_000)
                 readTimeout = timeoutMs
                 instanceFollowRedirects = followRedirects
                 for ((name, value) in headers) setRequestProperty(name, value)
@@ -2110,9 +2142,11 @@ class HostBridge(
             val status = connection.responseCode
             val stream = if (status >= 400) connection.errorStream else connection.inputStream
             // 总时长封顶：readTimeout 是「两次读之间」的间隔，
-            // 服务端细水长流滴数据能把单请求拖到远超 timeoutMs
+            // 服务端细水长流滴数据能把单请求拖到远超 timeoutMs。
+            // 封顶 timeoutMs+5s（旧版 2 倍+5s，30s 请求能
+            // 滴满 65s 占实例抢带宽）
             val readDeadline = System.currentTimeMillis() +
-                timeoutMs * 2L + 5_000L
+                timeoutMs + 5_000L
             val data = stream?.use { input ->
                 val buffer = ByteArray(64 * 1024)
                 val out = java.io.ByteArrayOutputStream()

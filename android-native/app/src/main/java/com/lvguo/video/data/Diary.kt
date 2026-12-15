@@ -36,14 +36,22 @@ import javax.crypto.spec.GCMParameterSpec
  * 播放调试日记（对齐 iOS Diary.swift）：环形日志上限 500 条，
  * 条目格式 [HH:mm:ss.S] 消息；即时追写 filesDir/diary-log.txt，
  * 启动载回，强退也留得下现场。
+ *
+ * 每条另带单调递增序号 seq（只进文件行首「seq\t」前缀，不进
+ * 展示文本）：上报水位按 seq 记，重复行、环形截断、进程重启
+ * 都不会把已发/未发认错。旧版无前缀行载入时按序补号。
  */
 object DiaryStore {
     const val LIMIT = 500
     private const val MAX_ENTRY_LENGTH = 2_000
     private const val MAX_LOAD_BYTES = 512 * 1024
 
+    /** 带序号的日记行；text 为展示/上报原文（不含 seq 前缀）。 */
+    data class Entry(val seq: Long, val text: String)
+
     private val lock = Any()
-    private val ring = ArrayList<String>()
+    private val ring = ArrayList<Entry>()
+    private var nextSeq = 1L
     private var logFile: File? = null
     private var appendsSinceRewrite = 0
     // 单线程串行写：Dispatchers.IO 并行 append 会乱序，
@@ -76,12 +84,42 @@ object DiaryStore {
                 var lines = String(bytes, Charsets.UTF_8).split("\n")
                 if (start > 0 && lines.isNotEmpty()) lines = lines.drop(1)
                 ring.clear()
-                ring.addAll(lines.filter { it.isNotEmpty() }.takeLast(LIMIT))
+                // 解析 seq 前缀；旧版无前缀（或序号损坏/不递增）按
+                // 前一条 +1 补号，保证全环严格递增、水位可比。
+                var prevSeq = 0L
+                for (raw in lines.filter { it.isNotEmpty() }.takeLast(LIMIT)) {
+                    val tab = raw.indexOf('\t')
+                    val prefix = if (tab > 0) raw.substring(0, tab) else ""
+                    val parsed = if (prefix.isNotEmpty() &&
+                        prefix.all { it.isDigit() }
+                    ) {
+                        prefix.toLongOrNull()
+                    } else {
+                        null
+                    }
+                    val text = if (parsed != null) {
+                        raw.substring(tab + 1)
+                    } else {
+                        raw
+                    }
+                    val seq = if (parsed != null && parsed > prevSeq) {
+                        parsed
+                    } else {
+                        prevSeq + 1
+                    }
+                    prevSeq = seq
+                    ring.add(Entry(seq, text))
+                }
+                nextSeq = prevSeq + 1
             }
         }
     }
 
     val entries: List<String>
+        get() = synchronized(lock) { ring.map { it.text } }
+
+    /** 带序号快照（上报水位比对用），顺序与 entries 一致。 */
+    val sequencedEntries: List<Entry>
         get() = synchronized(lock) { ring.toList() }
 
     val fullText: String
@@ -100,9 +138,12 @@ object DiaryStore {
             line = line.take(MAX_ENTRY_LENGTH) + "…（截断，原 ${line.length} 字）"
         }
         val entry = "[${clock()}] $line"
-        var rewrite: List<String>? = null
+        var rewrite: List<Entry>? = null
+        val seq: Long
         synchronized(lock) {
-            ring.add(entry)
+            seq = nextSeq
+            nextSeq += 1
+            ring.add(Entry(seq, entry))
             if (ring.size > LIMIT) {
                 ring.subList(0, ring.size - LIMIT).clear()
             }
@@ -120,9 +161,13 @@ object DiaryStore {
                 runCatching {
                     val snapshot = rewrite
                     if (snapshot != null) {
-                        file.writeText(snapshot.joinToString("\n") + "\n")
+                        file.writeText(
+                            snapshot.joinToString("\n") {
+                                "${it.seq}\t${it.text}"
+                            } + "\n",
+                        )
                     } else {
-                        file.appendText(entry + "\n")
+                        file.appendText("$seq\t$entry\n")
                     }
                 }
             }
@@ -134,6 +179,8 @@ object DiaryStore {
         synchronized(lock) {
             ring.clear()
             appendsSinceRewrite = 0
+            // nextSeq 不回退：清空后新行序号仍大于已上报水位，
+            // 不会被误判为已发而漏报。
         }
         val file = logFile ?: return
         ioScope.launch { runCatching { file.writeText("") } }
@@ -261,11 +308,14 @@ private class DiaryUploadException(
 ) : Exception(transportReason ?: "HTTP $status")
 
 /**
- * 日记自动上报器（对齐 iOS DiaryUploader.swift）：把播放日记
- * 全量发到用户私有仓库的 issue。
- * 触发：失败防抖 30 秒、冷启动补发待发/内容变化、回前台补发、
- * 设置页手动上报。瞬时失败退避重试 30→60→120→240 秒至多 4 次；
- * 配置类错误（401/403/404）不重试。令牌只进请求头，绝不进日记。
+ * 日记自动上报器（对齐 iOS DiaryUploader.swift）：把播放日记发到
+ * 用户私有仓库的 issue。自动上报只发上次成功后新增的行（按
+ * DiaryStore 序号水位持久化，失败不推进）；手动上报仍发全量，
+ * 成功后水位推进到全量尾。触发：失败防抖 30 秒、冷启动补发
+ * 待发/未发故障行/新版本首启、回前台补发待发、设置页手动上报；
+ * 无新增真实行（只剩上报器自记行）一律不发，防自触发刷屏。
+ * 瞬时失败退避重试 30→60→120→240 秒至多 4 次；配置类错误
+ * （401/403/404）不重试。令牌只进请求头，绝不进日记。
  */
 class DiaryUploader(
     context: Context,
@@ -314,46 +364,77 @@ class DiaryUploader(
     }
 
     private suspend fun launchCheck() {
-        // 全文哈希放 Default，不在主线程算
-        val changed = withContext(Dispatchers.Default) {
-            diaryChangedSinceLastUpload
-        }
-        // 262: 新版本首启强制上报（253-261 无任何 Android
-        // 日记到仓、卡顿无数据可查；旧版启动检查被拦时静默
-        // return、不置待发，哈希门控再叠一层，整链可长期
-        // 无声失效）。被拦也记日记+置待发，条件补好即补发。
+        // 水位计划（含旧版哈希迁移比对）放 Default，不在主线程算
+        val snapshot = DiaryStore.sequencedEntries
+        val plan = withContext(Dispatchers.Default) { planAutoUpload(snapshot) }
+        // 262: 新版本首启要上报（253-261 无任何 Android 日记到仓、
+        // 卡顿无数据可查），但只发水位后的新增行；无新增不发，
+        // 也不再因任意新日志行每启全量重发 500 行淹没故障行。
+        // 被拦也记日记+置待发，条件补好即补发。
         val newVersion = prefs.getInt(LAST_VERSION_KEY, 0) != versionCode
+        val shouldSend = plan.hasRealNew &&
+            (hasPending || newVersion || plan.hasUnsentFailure)
+        if (!shouldSend) {
+            // 无真实新增：清掉粘性待发标记、把水位越过自记行、
+            // 确认新版本，之后启动/回前台不再反复补发同一批。
+            // 有真实新增但只是日常行（无待发/非新版/无故障）：
+            // 不发也不推进，留作下次故障上报的上下文。
+            if (!plan.hasRealNew) {
+                settleNoiseOnlyWatermark(plan)
+                clearPending()
+                if (newVersion) {
+                    prefs.edit().putInt(LAST_VERSION_KEY, versionCode).apply()
+                }
+            }
+            return
+        }
         val blockers = sendBlockers()
         if (blockers.isNotEmpty()) {
             if (settingsProvider().first) setPending()
             logSkip(blockers)
             return
         }
-        if (hasPending) {
-            DiaryStore.add("日记自动上报：启动补发待发日记")
-            performUpload(Source.LAUNCH_PENDING)
-            return
-        }
-        if (!changed && !newVersion) return
         DiaryStore.add(
-            if (newVersion) {
-                "日记自动上报：新版本首启，自动上报"
-            } else {
-                "日记自动上报：启动检测到日记有新内容，自动上报"
+            when {
+                hasPending -> "日记自动上报：启动补发待发日记"
+                newVersion -> "日记自动上报：新版本首启，自动上报新增行"
+                else -> "日记自动上报：启动检测到未上报故障行，自动上报"
             },
         )
-        performUpload(Source.LAUNCH_CHANGED)
+        performUpload(
+            if (hasPending) Source.LAUNCH_PENDING else Source.LAUNCH_CHANGED,
+        )
     }
 
     fun noteForegroundActive() {
         if (isUploading) return
-        if (!hasPending &&
-            prefs.getInt(LAST_VERSION_KEY, 0) == versionCode
-        ) return
         scope.launch {
-            if (sendBlockers().isEmpty()) {
-                DiaryStore.add("日记自动上报：回前台检测到待发日记，立即补发")
+            if (isUploading) return@launch
+            val snapshot = DiaryStore.sequencedEntries
+            val plan = withContext(Dispatchers.Default) {
+                planAutoUpload(snapshot)
             }
+            val newVersion =
+                prefs.getInt(LAST_VERSION_KEY, 0) != versionCode
+            if (!plan.hasRealNew) {
+                // 无新增不重发；顺手清粘性待发、越过自记行。
+                settleNoiseOnlyWatermark(plan)
+                clearPending()
+                if (newVersion) {
+                    prefs.edit().putInt(LAST_VERSION_KEY, versionCode).apply()
+                }
+                return@launch
+            }
+            // 回前台只补发待发（或新版本首启未发完的）新增行，
+            // 日常新行不单独触发，免得每次切回前台建一条 issue。
+            if (!hasPending && !newVersion) return@launch
+            val blockers = sendBlockers()
+            if (blockers.isNotEmpty()) {
+                if (settingsProvider().first) setPending()
+                logSkip(blockers)
+                return@launch
+            }
+            DiaryStore.add("日记自动上报：回前台检测到待发日记，立即补发")
             performUpload(Source.FOREGROUND)
         }
     }
@@ -374,7 +455,7 @@ class DiaryUploader(
             val now = System.currentTimeMillis()
             if (now - lastTriggerLogAt > 30_000) {
                 lastTriggerLogAt = now
-                DiaryStore.add("日记自动上报：失败页触发，已排队（30 秒后全量上报）")
+                DiaryStore.add("日记自动上报：失败页触发，已排队（30 秒后增量上报）")
             }
             scheduleDebounce()
         }
@@ -439,14 +520,149 @@ class DiaryUploader(
     private fun clearPending() =
         prefs.edit().putBoolean(PENDING_KEY, false).apply()
 
-    private val diaryChangedSinceLastUpload: Boolean
-        get() {
-            val stored = prefs.getString(LAST_HASH_KEY, null) ?: return true
-            return stored != fnvHash(DiaryStore.fullText)
-        }
+    /**
+     * 一次上报计划：lines 为实际发送行（自动=水位后新增，含
+     * 夹在其中的自记行；无真实新增时为空），watermark 为计划
+     * 采用的已发水位，snapshotMaxSeq 为快照尾序号（成功后
+     * 水位推进到此）。
+     */
+    private class UploadPlan(
+        val lines: List<String>,
+        val hasRealNew: Boolean,
+        val hasUnsentFailure: Boolean,
+        val watermark: Long,
+        val snapshotMaxSeq: Long,
+        val note: String,
+    )
 
-    private fun storeLastUploadedHash() {
-        prefs.edit().putString(LAST_HASH_KEY, fnvHash(DiaryStore.fullText)).apply()
+    private fun isSelfLog(text: String): Boolean =
+        text.contains("日记自动上报")
+
+    private fun isFailureLine(text: String): Boolean =
+        !isSelfLog(text) && (
+            text.contains("播放失败：") ||
+                text.contains("播放报错：") ||
+                text.contains("CENC解密层失败") ||
+                text.contains("应用崩溃")
+            )
+
+    /**
+     * 自动上报计划：只取 seq > 水位 的行。
+     * - 无水位（旧版升级/从未成功）：先用旧版全文哈希找已发
+     *   前缀迁移出水位；找不到（从未发过/已截断）则水位按 0，
+     *   真正发送时全量发一次建立水位，不丢行、不反复发。
+     * - 水位 > 快照尾（清空后重启序号回退/文件丢失）：水位
+     *   失效，当前全环按未发处理，成功后水位重置到快照尾。
+     * - 水位后的行已被环形截断一部分：只发环内剩余，note
+     *   注明截断未发数（那部分已不在环内，无从补发）。
+     * 自记行（「日记自动上报…」）单独存在不算新增，防
+     * 「已发送」行触发下一轮上报的自循环；有真实新增时
+     * 自记行随增量一并发出，保留失败/重试诊断。
+     */
+    private fun planAutoUpload(
+        snapshot: List<DiaryStore.Entry>,
+    ): UploadPlan {
+        val snapshotMaxSeq = snapshot.lastOrNull()?.seq ?: 0L
+        var watermark = prefs.getLong(WATERMARK_KEY, NO_WATERMARK)
+        var firstUpload = false
+        if (watermark == NO_WATERMARK) {
+            val migrated = migrateWatermarkFromHash(snapshot)
+            if (migrated != null) {
+                watermark = migrated
+                prefs.edit().putLong(WATERMARK_KEY, watermark).apply()
+            } else {
+                watermark = 0L
+                firstUpload = true
+            }
+        }
+        val watermarkInvalid = watermark > snapshotMaxSeq &&
+            snapshot.isNotEmpty()
+        val pending = if (watermarkInvalid) {
+            snapshot
+        } else {
+            snapshot.filter { it.seq > watermark }
+        }
+        val hasRealNew = pending.any { !isSelfLog(it.text) }
+        val hasUnsentFailure = pending.any { isFailureLine(it.text) }
+        val note = when {
+            watermarkInvalid ->
+                "水位失效，本次全量补发 ${pending.size} 行"
+            firstUpload ->
+                "首次上报（建立水位），共 ${pending.size} 行"
+            else -> {
+                val firstSeq = pending.firstOrNull()?.seq
+                val truncated = if (firstSeq != null) {
+                    firstSeq - watermark - 1
+                } else {
+                    0L
+                }
+                if (truncated > 0) {
+                    "增量上报：上次成功后新增 ${pending.size} 行" +
+                        "（另有 $truncated 行已被环形缓冲截断，未能上报）"
+                } else {
+                    "增量上报：上次成功后新增 ${pending.size} 行"
+                }
+            }
+        }
+        return UploadPlan(
+            lines = if (hasRealNew) pending.map { it.text } else emptyList(),
+            hasRealNew = hasRealNew,
+            hasUnsentFailure = hasUnsentFailure,
+            watermark = watermark,
+            snapshotMaxSeq = snapshotMaxSeq,
+            note = note,
+        )
+    }
+
+    /** 手动上报计划：全量（含自记行），成功后水位推进到尾。 */
+    private fun planManualUpload(
+        snapshot: List<DiaryStore.Entry>,
+    ): UploadPlan = UploadPlan(
+        lines = snapshot.map { it.text },
+        hasRealNew = snapshot.any { !isSelfLog(it.text) },
+        hasUnsentFailure = snapshot.any { isFailureLine(it.text) },
+        watermark = prefs.getLong(WATERMARK_KEY, NO_WATERMARK),
+        snapshotMaxSeq = snapshot.lastOrNull()?.seq ?: 0L,
+        note = "手动全量上报：共 ${snapshot.size} 行",
+    )
+
+    /**
+     * 旧版迁移：旧版成功后存的是当时全文哈希；当前环若仍含
+     * 那段全文为前缀，前缀尾即已发水位。增量 FNV 逐行算前缀
+     * 哈希比对（口径同 fnvHash 的 join("\n")）。无哈希/无匹配
+     * 返回 null，交由调用方全量发一次。
+     */
+    private fun migrateWatermarkFromHash(
+        snapshot: List<DiaryStore.Entry>,
+    ): Long? {
+        val stored = prefs.getString(LAST_HASH_KEY, null) ?: return null
+        var hash = 0xcbf29ce484222325uL
+        var matched: Long? = null
+        for ((index, entry) in snapshot.withIndex()) {
+            if (index > 0) {
+                hash = hash xor '\n'.code.toULong()
+                hash *= 0x100000001b3uL
+            }
+            for (byte in entry.text.toByteArray(Charsets.UTF_8)) {
+                hash = hash xor (byte.toInt() and 0xFF).toULong()
+                hash *= 0x100000001b3uL
+            }
+            if (hash.toString(16) == stored) matched = entry.seq
+        }
+        return matched
+    }
+
+    /**
+     * 无真实新增时把水位推进到快照尾（越过自记行）：自记行
+     * 本就不单独上报，推进不丢真实行；之后同批内容不再被
+     * 判为新增。快照为空时水位归 0（环已清空，后续行全发）。
+     */
+    private fun settleNoiseOnlyWatermark(plan: UploadPlan) {
+        if (plan.hasRealNew) return
+        if (plan.snapshotMaxSeq == plan.watermark) return
+        // 快照非空但尾序号小于水位（水位失效）且全是自记行：
+        // 同样重置到快照尾，后续新行按新序号正常增量。
+        prefs.edit().putLong(WATERMARK_KEY, plan.snapshotMaxSeq).apply()
     }
 
     // MARK: - 上传
@@ -463,22 +679,35 @@ class DiaryUploader(
         isUploading = true
         try {
             val triggerSnapshot = triggerCount
-            val snapshot = DiaryStore.entries
-            val lineCount = snapshot.size
-            val chunks = withContext(Dispatchers.Default) {
-                chunkText(snapshot.joinToString("\n"))
+            val snapshot = DiaryStore.sequencedEntries
+            val manual = source == Source.MANUAL
+            val plan = withContext(Dispatchers.Default) {
+                if (manual) planManualUpload(snapshot)
+                else planAutoUpload(snapshot)
             }
-            if (chunks.isEmpty()) {
+            val lineCount = plan.lines.size
+            if (lineCount == 0) {
+                // 自动无新增（或手动时日记为空）：不建 issue；
+                // 清待发并把水位越过自记行，防反复补发同一批。
+                if (!manual) settleNoiseOnlyWatermark(plan)
                 clearPending()
-                DiaryStore.add("日记自动上报：日记为空，无内容可上报")
-                return DiaryUploadOutcome.Skipped("日记为空")
+                return if (snapshot.isEmpty()) {
+                    DiaryStore.add("日记自动上报：日记为空，无内容可上报")
+                    DiaryUploadOutcome.Skipped("日记为空")
+                } else {
+                    DiaryUploadOutcome.Skipped("无新增日记")
+                }
+            }
+            val chunks = withContext(Dispatchers.Default) {
+                chunkText(plan.lines.joinToString("\n"))
             }
             val token = DiaryUploadTokenStore.readToken(appContext)
             var issueCreated = false
             try {
-                var firstBody = platformHeader(source) + "\n\n" + chunks[0]
+                var firstBody = platformHeader(source, plan.note) +
+                    "\n\n" + chunks[0]
                 if (chunks.size > 1) {
-                    firstBody += "\n\n（日记共 $lineCount 行，超过单条上限，其余在后续评论）"
+                    firstBody += "\n\n（本次共 $lineCount 行，超过单条上限，其余在后续评论）"
                 }
                 val number = createIssue(
                     parts, token, issueTitle(source), firstBody,
@@ -491,18 +720,33 @@ class DiaryUploader(
                     )
                 }
                 retryAttempt = 0
-                prefs.edit().putInt(LAST_VERSION_KEY, versionCode).apply()
-                DiaryStore.add("日记自动上报：已发送（$lineCount 行）")
-                if (triggerCount == triggerSnapshot) {
-                    clearPending()
-                    withContext(Dispatchers.Default) {
-                        storeLastUploadedHash()
+                // 成功才推进水位到快照尾（发送期间新到的行序号
+                // 更大，不在本次范围，下次增量带上）；commit 同步
+                // 落盘，防强退丢水位导致整批重发。全文哈希一并
+                // 更新，兼容旧版迁移/降级比对。
+                val snapshotHash = withContext(Dispatchers.Default) {
+                    fnvHash(snapshot.joinToString("\n") { it.text })
+                }
+                val triggerUnchanged = triggerCount == triggerSnapshot
+                withContext(Dispatchers.IO) {
+                    val editor = prefs.edit()
+                        .putLong(WATERMARK_KEY, plan.snapshotMaxSeq)
+                        .putInt(LAST_VERSION_KEY, versionCode)
+                        .putString(LAST_HASH_KEY, snapshotHash)
+                    if (triggerUnchanged) {
+                        editor.putBoolean(PENDING_KEY, false)
                     }
-                } else {
+                    editor.commit()
+                }
+                DiaryStore.add("日记自动上报：已发送（$lineCount 行）")
+                if (!triggerUnchanged) {
+                    // 发送期间又有失败触发：待发保留，防抖后
+                    // 只发水位后的新行。
                     scheduleDebounce()
                 }
                 return DiaryUploadOutcome.Sent(lineCount)
             } catch (e: Exception) {
+                // 失败不推进水位：同一批新增行下次原样补发。
                 setPending()
                 val reason = failureReason(e)
                 val delaySec = if (issueCreated) null else retryDelaySec(e)
@@ -564,7 +808,7 @@ class DiaryUploader(
      * （UiMode 电视模式 / leanback 特性，同 ui.isTvDevice 口径；
      * data 层不反向依赖 ui 层，故在此就地判定）。
      */
-    private fun platformHeader(source: Source): String {
+    private fun platformHeader(source: Source, rangeNote: String): String {
         val flavor = BuildConfig.FLAVOR.ifEmpty { "phone" }
         val uiMode = appContext.getSystemService(Context.UI_MODE_SERVICE)
             as? UiModeManager
@@ -577,7 +821,8 @@ class DiaryUploader(
             "设备：${Build.MODEL}（Android ${Build.VERSION.RELEASE}，" +
             "API ${Build.VERSION.SDK_INT}）\n" +
             "形态：$flavor flavor（$formFactor）\n" +
-            "触发来源：${source.logLabel}"
+            "触发来源：${source.logLabel}\n" +
+            "上报范围：$rangeNote"
     }
 
     // MARK: - 连接检测
@@ -775,6 +1020,8 @@ class DiaryUploader(
         private const val PREFS = "diary-upload"
         private const val PENDING_KEY = "diaryUploadPendingV1"
         private const val LAST_HASH_KEY = "diaryUploadLastHashV1"
+        private const val WATERMARK_KEY = "diaryUploadWatermarkSeqV1"
+        private const val NO_WATERMARK = -1L
         private const val LAST_VERSION_KEY = "diaryUploadLastVersionV1"
         private const val CHECK_STATE_KEY = "diaryUploadCheckStateV1"
         private const val CHECK_AT_KEY = "diaryUploadCheckAtV1"

@@ -170,6 +170,14 @@ data class UiVariant(
     val probeContainer: String = "",
     /** schm scheme_type（如 cenc/cbcs，空=未探到；只记方案名）。 */
     val decryptionScheme: String = "",
+    /**
+     * 模块已拉好的 HLS 播放列表文本（taiav 1.1.6 主 variant
+     * playlist，相对密钥/分片已补绝对）。非空时播放器直接
+     * 用文本建源、不再重拉列表（重拉走代理加密 HLS 易卡
+     * 片头）。只在内存流转：含签名分片地址，绝不落盘
+     * （CatalogCache 落盘清洗不带此字段）、不进日志。
+     */
+    val playlistText: String = "",
 )
 
 data class PlayRequest(
@@ -206,6 +214,9 @@ fun CoverImage(
     modifier: Modifier = Modifier,
     blur: Boolean = false,
     maxPixelSize: Int = 512,
+    /** 横版视频完整显示（fit 留黑边，同播放页自动档）时
+     * 封面同口径，避免首帧跳变；默认裁切填满不变。 */
+    fit: Boolean = false,
     /** 图到位后回报真实宽高比（1.12 瀑布流钳制用）；null = 不需要。 */
     onBitmapRatio: ((Float) -> Unit)? = null,
 ) {
@@ -280,7 +291,14 @@ fun CoverImage(
             null
         }
     }
-    Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant), Alignment.Center) {
+    // fit 时黑底续 feed 根容器/播放页黑边，不露灰面
+    Box(
+        modifier.background(
+            if (fit) Color.Black
+            else MaterialTheme.colorScheme.surfaceVariant,
+        ),
+        Alignment.Center,
+    ) {
         val bmp = bitmap
         if (bmp != null && imageBitmap != null) {
             Image(
@@ -297,7 +315,8 @@ fun CoverImage(
                         Modifier
                     }
                 ),
-                contentScale = ContentScale.Crop,
+                contentScale = if (fit) ContentScale.Fit
+                else ContentScale.Crop,
             )
         } else {
             // iOS CoverFrameContent 占位：quaternary 底 + secondary 图标
@@ -1540,6 +1559,28 @@ private fun FeedPage(
     var firstFrameSeen by remember(drama.id, variant?.url) {
         mutableStateOf(false)
     }
+    // 视频真实宽高比（0=未知）：横版（宽>高）首页完整
+    // 显示不裁切（同播放页自动档 FIT/黑边），竖版保持
+    // 全屏裁切填充。双核尺寸回调写入，换变体归零重判
+    var videoAspect by remember(drama.id, variant?.url) {
+        mutableFloatStateOf(0f)
+    }
+    val isLandscapeVideo = videoAspect > 1f
+    fun noteExoVideoSize(
+        videoSize: androidx.media3.common.VideoSize,
+    ) {
+        if (videoSize.width > 0 && videoSize.height > 0) {
+            val aspect = videoSize.width *
+                videoSize.pixelWidthHeightRatio / videoSize.height
+            // 旋转 90/270 的竖拍横存按显示方向判横竖
+            videoAspect =
+                if (videoSize.unappliedRotationDegrees % 180 != 0) {
+                    1f / aspect
+                } else {
+                    aspect
+                }
+        }
+    }
     // 260 预载错误暂存：下一条预载时出错不吞、不等 12 秒
     // 看门狗，滑到当前页立即换源（旧版预载错误被吞，变
     // 当前后还要等首帧看门狗 12 秒才换源）
@@ -1678,6 +1719,11 @@ private fun FeedPage(
                 override fun onRenderedFirstFrame() {
                     firstFrameSeen = true
                 }
+                override fun onVideoSizeChanged(
+                    videoSize: androidx.media3.common.VideoSize,
+                ) {
+                    noteExoVideoSize(videoSize)
+                }
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     // 影子池复用的播放器换 surface 后首帧回调未必
                     // 再触发（播放页同款教训）；已在播且进度推进
@@ -1690,6 +1736,9 @@ private fun FeedPage(
                 }
             }
             player.addListener(listener)
+            // 影子池复用已备好尺寸时回调未必补发，先读现值
+            // 定横竖，封面/视频面首帧前就同口径
+            noteExoVideoSize(player.videoSize)
             // 媒体源已在 acquire 时注入并 prepare（池中复用的更是
             // 已缓冲好），这里不重设，免把预备成果清掉。进度与
             // 离开时记录的偏差大才 seek（复用时通常本就停在原地）
@@ -1715,17 +1764,19 @@ private fun FeedPage(
                 }
             }
         }
-        // 首帧看门狗：当前页 12 秒不出首帧（黑屏无声）按失败换源/
+        // 首帧看门狗：当前页不出首帧（黑屏无声）按失败换源/
         // 显示错误，不许无限转圈。影子页不计（无 surface 本就无帧）
         LaunchedEffect(player, isCurrent, variant.url, shouldPlay) {
             if (!isCurrent || !shouldPlay) return@LaunchedEffect
-            // 267 看门狗 8s 起判，缓冲在涨（低速）延长一轮
-            // 4s，不把慢网误判死链换源从零再来
-            delay(8_000)
+            // 日记正常首帧 300-900ms，6s 起判（同 mpv 口径，
+            // 旧版系统内核 8s+4s 干等）；缓冲已攒到 0.5s
+            // 以上说明分片在来，延长一轮 3s 不误判慢网，
+            // 只滴了几十 ms 的慢链直接换源不陪等
+            delay(6_000)
             if (!firstFrameSeen && playError.isEmpty() &&
-                player.bufferedPosition > 0
+                player.bufferedPosition - player.currentPosition >= 500
             ) {
-                delay(4_000)
+                delay(3_000)
             }
             if (!firstFrameSeen && playError.isEmpty()) {
                 failedPlayer.value = player
@@ -1816,6 +1867,15 @@ private fun FeedPage(
                 object : MpvEngine.Listener {
                     override fun onFirstFrame() {
                         firstFrameSeen = true
+                    }
+                    override fun onVideoSize(
+                        width: Int,
+                        height: Int,
+                    ) {
+                        if (width > 0 && height > 0) {
+                            videoAspect =
+                                width.toFloat() / height
+                        }
                     }
                     override fun onEnded() {
                         // loop-file=inf 本不应播完；真播完手动回头
@@ -1952,7 +2012,10 @@ private fun FeedPage(
             if (mpvEngine != null) {
                 MpvSurface(
                     engine = mpvEngine,
-                    aspectMode = "fill",
+                    // 横版 fit 完整显示（panscan=0 留黑边，
+                    // 同播放页自动档）；竖版 fill 裁切填满不变
+                    aspectMode = if (isLandscapeVideo) "fit"
+                    else "fill",
                     modifier = Modifier.fillMaxSize().clickable {
                         if (isCurrent) userPaused = !userPaused
                     },
@@ -1968,12 +2031,30 @@ private fun FeedPage(
                         setShutterBackgroundColor(
                             android.graphics.Color.TRANSPARENT,
                         )
-                        setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM) // feed 全屏裁切填满（iOS 同口径，无黑边）
+                        setResizeMode(
+                            // 横版 FIT 完整显示留黑边（同播放页
+                            // 自动档）；竖版 ZOOM 裁切填满不变
+                            if (isLandscapeVideo) {
+                                AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            } else {
+                                AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                            },
+                        )
                     }
                 },
                 // 262: 同 player 不重设（重设触发 surface 重绑/
-                // 首帧重走）；resize 模式 factory 已定
-                update = { if (it.player !== player) it.player = player },
+                // 首帧重走）；resize 随横竖判定更新（尺寸回调
+                // 晚于 factory 到达，只改模式不重绑 surface）
+                update = {
+                    if (it.player !== player) it.player = player
+                    it.setResizeMode(
+                        if (isLandscapeVideo) {
+                            AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        } else {
+                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        },
+                    )
+                },
                 modifier = Modifier.fillMaxSize().clickable {
                     if (isCurrent) userPaused = !userPaused
                 },
@@ -1992,6 +2073,7 @@ private fun FeedPage(
                         drama.coverUrl, drama.title,
                         Modifier.fillMaxSize(),
                         blur = blurCover, maxPixelSize = 384,
+                        fit = isLandscapeVideo,
                     )
                     if (!userPaused && errorText.isEmpty()) {
                         CircularProgressIndicator(
@@ -2030,6 +2112,7 @@ private fun FeedPage(
             CoverImage(
                 drama.coverUrl, drama.title, Modifier.fillMaxSize(),
                 blur = blurCover, maxPixelSize = 384,
+                fit = isLandscapeVideo,
             )
         }
         // 错误/取流态叠在海报（及覆盖层）之上，任何分支都看得见：

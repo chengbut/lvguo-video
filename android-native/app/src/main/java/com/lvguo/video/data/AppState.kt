@@ -129,6 +129,10 @@ class AppState(context: Context) {
     private val accountActionRunning = HashSet<String>()
     /** keepAlive 上次触发时刻（每模块 6 小时至多一次）。 */
     private val accountKeepAliveAt = HashMap<String, Long>()
+    /** 登录页关闭后 pullSession 确认中（与 loginRequest/
+     *  accountActionRunning 一起构成「登录进行中」，期间
+     *  feed 预载降级让路，见 pauseFeedPreloadForLogin）。 */
+    private var loginSessionConfirming = false
     private val followStore = FollowStore(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -737,6 +741,72 @@ class AppState(context: Context) {
             manifest.capabilities.any {
                 it == "history" || it == "login" || it == "account"
             })
+
+    private fun manifestFor(moduleId: String): ModuleManifest? =
+        moduleStore.modules.firstOrNull { it.id == moduleId }?.manifest
+
+    /** 历史同步能力（history 入口/能力任一，pushHistory 同口径）。 */
+    private fun hasHistoryCapability(
+        manifest: ModuleManifest?,
+    ): Boolean = manifest != null &&
+        (manifest.hasHistorySyncEntry ||
+            manifest.capabilities.any {
+                it == "history" || it == "account"
+            })
+
+    /** 登录会话能力：pullSession 只对这类模块调，纯历史
+     *  模块不问会话（未导出 accountEntry 会抛错刷日记）。 */
+    private fun hasLoginCapability(
+        manifest: ModuleManifest?,
+    ): Boolean = manifest != null &&
+        (manifest.hasLoginEntry ||
+            manifest.capabilities.any {
+                it == "login" || it == "account"
+            })
+
+    /** 登录进行中：唤起登录页/登录页打开/pullSession 确认中。 */
+    private fun isLoginInProgress(): Boolean =
+        loginRequest != null || loginSessionConfirming ||
+            accountActionRunning.isNotEmpty()
+
+    /**
+     * 登录让路（日记 #223：登录期间 feed 取流 10-11s，
+     * 预载与登录争抢实例池/带宽）：取消非当前条的 feed
+     * 预载/重验/竞速外圈链（当前条与全屏正在播的不动），
+     * 暴增窗口清零；登录结束 resumeFeedPreloadAfterLogin
+     * 按当前页重开正常窗口。resolveFeed/onFeedPageChanged
+     * 另有同口径门控，登录期间新预载不入闸。
+     */
+    private fun pauseFeedPreloadForLogin() {
+        feedBurstUntil = 0L
+        feedChangeTimes.clear()
+        val stale = feedJobs.keys.filter {
+            it != feedCurrentId && it != playDramaId
+        }
+        for (id in stale) {
+            feedJobs.remove(id)?.first?.cancel()
+            cancelInFlightIfSoleWaiter("$id#0")
+            feedLoadingIds = feedLoadingIds - id
+        }
+        feedWantedIds = setOf(feedCurrentId, playDramaId)
+            .filter { it.isNotEmpty() }.toSet()
+        if (stale.isNotEmpty()) {
+            DiaryStore.add(
+                "登录让路：暂停 feed 预载${stale.size}链" +
+                    "（只留当前条，登录结束恢复）",
+            )
+        }
+    }
+
+    /** 登录结束恢复 feed 预载：按当前页重触发窗口调度
+     *  （同页重触发不计快滑暴增，当前条已有流直接跳过）。 */
+    private fun resumeFeedPreloadAfterLogin() {
+        if (isLoginInProgress()) return
+        if (homeMode != HomeMode.FEED || homeItems.isEmpty()) return
+        onFeedPageChanged(
+            feedPageIndex.coerceIn(0, homeItems.lastIndex),
+        )
+    }
 
     private fun publishModules() {
         currentModuleAdult = moduleStore.currentModule
@@ -2205,7 +2275,8 @@ class AppState(context: Context) {
         val plan = engine.resolveMedia(raw, chapter, chapterIndex, totalOverride.takeIf { it > 0 } ?: chapters.size)
         val playable = plan.variants.filter { it.url.isNotEmpty() }
         if (playable.isEmpty()) {
-            // 只有内嵌 playlistText 的变体暂无播放通道（ExoPlayer 需 URL）
+            // 只有内嵌 playlistText、无 URL 的变体仍无通道
+            // （文本供给需原 URL 作解析基准/拦截键，taiav 有 URL）
             throw ModuleException("模块未返回可播放地址")
         }
         var defaultMarked = false
@@ -2221,6 +2292,12 @@ class AppState(context: Context) {
                 isDefault = isDefault,
                 decryptionKeyHex = variant.decryptionKeyHex,
                 quality = variant.quality,
+                // 列表文本随变体走（此前在此丢弃，播放器只能
+                // 重拉列表）；同址无文本时回落计划主文本，
+                // 异址降档不套主列表
+                playlistText = variant.playlistText.ifEmpty {
+                    if (variant.url == plan.url) plan.playlistText else ""
+                },
             )
         }.let { list ->
             if (list.any { it.isDefault }) list
@@ -2545,7 +2622,8 @@ class AppState(context: Context) {
         // 临时暴增窗口当前+5 立即并行；正常滑动窗口
         // 当前+2 不变、不增线程。停滑 4s 后回收外圈。
         val now = System.currentTimeMillis()
-        if (index != lastFeedIndex) {
+        // 登录进行中不进快滑暴增、不扩窗口（只保当前条）
+        if (index != lastFeedIndex && !isLoginInProgress()) {
             lastFeedIndex = index
             feedChangeTimes.addLast(now)
             while (feedChangeTimes.isNotEmpty() &&
@@ -2567,10 +2645,11 @@ class AppState(context: Context) {
         }
         // 滑离首位：竞速作废，过期逻辑按新窗口回收
         if (index != 0 && coldRaceActive) coldRaceActive = false
-        val burst = now < feedBurstUntil
-        // 窗口：竞速中首条+3候选（不许同页重触发缩窗取消
-        // 候选）；暴增当前+5；正常当前+2（263 既有口径）
+        val burst = !isLoginInProgress() && now < feedBurstUntil
+        // 窗口：登录中只当前条；竞速中首条+3候选（不许同页
+        // 重触发缩窗取消候选）；暴增当前+5；正常当前+2
         val windowSize = when {
+            isLoginInProgress() -> 1
             coldRaceActive && index == 0 -> 6
             burst -> 8
             else -> 3
@@ -2616,10 +2695,17 @@ class AppState(context: Context) {
                 )
             }
         }
-        if (coldGateReleased) revalidateFeedWindow()
+        if (coldGateReleased && !isLoginInProgress()) {
+            revalidateFeedWindow()
+        }
         // detail 已并入 resolve 的合并表，不再单独 prefetchDetail
+        // 登录中封面也只取当前条，不抢登录带宽
         CoverLoader.prefetch(
-            listOfNotNull(current.coverUrl, next?.coverUrl)
+            if (isLoginInProgress()) {
+                listOf(current.coverUrl)
+            } else {
+                listOfNotNull(current.coverUrl, next?.coverUrl)
+            }
         )
         if (index >= items.size - (if (burst) 10 else 4)) loadMoreHome()
     }
@@ -2631,6 +2717,8 @@ class AppState(context: Context) {
         scope.launch {
             delay(4_100L)
             if (generation != feedBurstGeneration) return@launch
+            // 登录中不把窗口扩回当前+2（登录结束统一恢复）
+            if (isLoginInProgress()) return@launch
             if (System.currentTimeMillis() < feedBurstUntil) {
                 return@launch
             }
@@ -2678,6 +2766,8 @@ class AppState(context: Context) {
      * 并回收外圈，后续正常窗口不增线程。
      */
     private fun startColdRaceIfNeeded() {
+        // 登录中不开竞速外圈（首条当前链照常）
+        if (isLoginInProgress()) return
         if (homeMode != HomeMode.FEED || coldRaceActive) return
         if (coldSegmentDiaryDone && coldGateReleased) return
         if (feedPageIndex != 0) return
@@ -2787,7 +2877,7 @@ class AppState(context: Context) {
      * 真失败再走重试链。
      */
     private fun revalidateFeedWindow() {
-        if (!coldGateReleased) return
+        if (!coldGateReleased || isLoginInProgress()) return
         val index = homeItems.indexOfFirst { it.id == feedCurrentId }
         if (index < 0) return
         val now = System.currentTimeMillis()
@@ -2810,6 +2900,12 @@ class AppState(context: Context) {
         revalidate: Boolean = false,
         priority: Int = if (highPriority) 0 else 2,
     ): Job? {
+        // 登录让路总闸：非当前条预载/重验/竞速外圈一律不
+        // 入闸（不记 loading、不记失败），登录结束按当前页
+        // 重开窗口自然补上；当前条与用户手动重试（force）照常
+        if (isLoginInProgress() && !highPriority && !force) {
+            return null
+        }
         if (!force && !revalidate &&
             feedVariants.containsKey(drama.id)
         ) return null
@@ -4269,6 +4365,17 @@ class AppState(context: Context) {
             message = "没有带登录入口的模块"
             return
         }
+        val manifest = manifestFor(target.id)
+        // 无账号能力模块（ai2048/taiav 等未导出
+        // accountEntry）：不调任何账号入口、不刷失败日记；
+        // 残留的已登录资料一并清掉，免得界面假报
+        if (!hasAccountCapability(manifest)) {
+            if (accountProfiles.remove(target.id) != null) {
+                publishModules()
+            }
+            message = "「${target.name}」不支持账号登录/历史同步"
+            return
+        }
         if (accountProfiles[target.id]?.loggedIn == true) {
             logoutModuleAccount(target)
             return
@@ -4277,13 +4384,14 @@ class AppState(context: Context) {
             message = "正在打开「${target.name}」登录…"
             return
         }
-        val manifest = moduleStore.modules
-            .firstOrNull { it.id == target.id }?.manifest
         if (manifest == null || !manifest.hasLoginEntry) {
             accountActionRunning.remove(target.id)
             syncHistory(target)
             return
         }
+        // 登录唤起即让路：feed 预载先停，登录页打开/
+        // 确认期间 resolveFeed 总闸继续挡新预载
+        pauseFeedPreloadForLogin()
         message = "正在打开「${target.name}」登录…"
         DiaryStore.add(
             "模块登录入口：唤起模块 ${target.id} 的登录流程" +
@@ -4365,6 +4473,9 @@ class AppState(context: Context) {
                 message = "登录入口失败：${e.message ?: "未知错误"}"
             } finally {
                 accountActionRunning.remove(target.id)
+                // 没开出登录页（失败/模块直接回文案）即恢复
+                // 预载；已开页则 loginRequest 仍在，继续让路
+                resumeFeedPreloadAfterLogin()
             }
         }
     }
@@ -4436,6 +4547,14 @@ class AppState(context: Context) {
 
     /** 退出登录：调模块 logout 后以 status 复查为准，不假报成功。 */
     private fun logoutModuleAccount(module: UiModuleItem) {
+        // 无账号能力不调 logout/status（残留资料直接清）
+        if (!hasAccountCapability(manifestFor(module.id))) {
+            accountProfiles.remove(module.id)
+            accountKeepAliveAt.remove(module.id)
+            publishModules()
+            message = "「${module.name}」不支持账号登录"
+            return
+        }
         message = "正在退出「${module.name}」登录…"
         scope.launch {
             try {
@@ -4484,40 +4603,115 @@ class AppState(context: Context) {
     fun onLoginClosed() {
         val request = loginRequest ?: return
         loginRequest = null
+        // 确认期间继续算登录进行中：feed 预载保持让路，
+        // 退避重试不与预载争抢（日记 #223）
+        loginSessionConfirming = true
+        pauseFeedPreloadForLogin()
         message = "正在确认登录状态…"
         scope.launch {
-            var outcome = withContext(Dispatchers.IO) {
-                pullSessionBlocking(request.moduleId)
-            }
-            // 会话可能在关页后几秒才落到模块服务端：reason=
-            // no-session 时隔 2 秒、5 秒各重试一次，只问一次
-            // 就报未登录会把已验完码的用户误判成登录失败
-            for (retryDelayMs in listOf(2_000L, 5_000L)) {
-                if (outcome.loggedIn ||
-                    outcome.reason != "no-session"
-                ) {
-                    break
+            try {
+                // 总截止 60s：单次 pullSession 宿主超时
+                // 180s，旧版退避至多 5 次最坏 5×180s，
+                // 期间 loginSessionConfirming 不释放、feed
+                // 预载一直让路。每次只等总预算剩余时长；
+                // 到点放弃等待（阻塞调用无法被协程取消
+                // 打断，转后台自行收口、结果丢弃，同取流
+                // 超时摘表口径），finally 按时释放确认态
+                // 并恢复预载。
+                val confirmDeadlineMs =
+                    System.currentTimeMillis() + 60_000L
+                val timeoutOutcome = PullSessionOutcome(
+                    false,
+                    error = "登录确认超时（60 秒），" +
+                        "稍后点「同步历史」即可接回",
+                    reason = "confirm-timeout",
+                )
+                var budgetExhausted = false
+                suspend fun pullWithinBudget(): PullSessionOutcome {
+                    val remainingMs = confirmDeadlineMs -
+                        System.currentTimeMillis()
+                    if (remainingMs <= 0L) {
+                        budgetExhausted = true
+                        return timeoutOutcome
+                    }
+                    // async 挂 scope 而非本协程子任务：
+                    // withTimeoutOrNull 到点能真正放弃
+                    // 等待，不被结构化并发拖到阻塞 IO
+                    // 自己返回（最坏仍吃满 180s）
+                    val deferred = scope.async(Dispatchers.IO) {
+                        pullSessionBlocking(request.moduleId)
+                    }
+                    return withTimeoutOrNull(remainingMs) {
+                        deferred.await()
+                    } ?: run {
+                        deferred.cancel()
+                        budgetExhausted = true
+                        DiaryStore.add(
+                            "登录会话确认总预算到点（60s），" +
+                                "放弃等待，恢复 feed 预载",
+                        )
+                        timeoutOutcome
+                    }
                 }
-                message = "正在确认登录状态…（会话可能还在路上，自动重试）"
-                delay(retryDelayMs)
-                outcome = withContext(Dispatchers.IO) {
-                    pullSessionBlocking(request.moduleId)
+                var outcome = pullWithinBudget()
+                // 有界退避（日记 #216/#223：登录页主框架
+                // 502 后会话迟迟不到，旧版只对 no-session
+                // 隔 2s/5s 重试、502 类 error 一次就停，
+                // 且无退避节奏）：no-session 与 502/503/
+                // 504/超时/页面不存在等瞬时失败隔
+                // 2s→4s→8s→15s 重试，含首问至多 5 次，
+                // 成功即停；业务拒绝（风控/验证码等）不
+                // 重试。只重问同一模块 pullSession，绝不
+                // 扇出到其他域名（红线）。
+                val retryDelaysMs =
+                    listOf(2_000L, 4_000L, 8_000L, 15_000L)
+                for ((index, retryDelayMs) in
+                    retryDelaysMs.withIndex()) {
+                    if (budgetExhausted || outcome.loggedIn ||
+                        !isTransientPullFailure(outcome)
+                    ) {
+                        break
+                    }
+                    // 剩余预算连退避等待都不够就停，保留
+                    // 上次真实 reason 给文案，不空等到点
+                    if (confirmDeadlineMs -
+                        System.currentTimeMillis() <= retryDelayMs
+                    ) {
+                        break
+                    }
+                    DiaryStore.add(
+                        "登录会话取回退避重试：第${index + 2}次" +
+                            "（${retryDelayMs}ms 后，reason=" +
+                            "${outcome.reason.ifEmpty { "无" }}）",
+                    )
+                    message = "正在确认登录状态…（会话可能" +
+                        "还在路上，自动重试 ${index + 2}/" +
+                        "${retryDelaysMs.size + 1}）"
+                    delay(retryDelayMs)
+                    outcome = pullWithinBudget()
                 }
-            }
-            refreshAccountStatus(request.moduleId)
-            when {
-                outcome.loggedIn -> {
-                    message = "登录成功，正在同步历史…"
-                    modules.firstOrNull { it.id == request.moduleId }
-                        ?.let { syncHistory(it) }
+                refreshAccountStatus(request.moduleId)
+                when {
+                    outcome.loggedIn -> {
+                        message = "登录成功，正在同步历史…"
+                        modules.firstOrNull {
+                            it.id == request.moduleId
+                        }?.let { syncHistory(it) }
+                    }
+                    outcome.reason == "no-account-capability" ->
+                        message = "「${request.moduleName}」" +
+                            "不支持账号登录"
+                    outcome.reason == "no-session" ->
+                        message = "未完成验证：模块还没收到登录会话。" +
+                            "若已在页面里登录成功，稍后点「同步历史」" +
+                            "即可接回；也可以重新打开登录页再试"
+                    outcome.error.isNotEmpty() ->
+                        message = "未完成登录：${outcome.error}"
+                    else -> message = "未完成登录，模块仍显示未登录"
                 }
-                outcome.reason == "no-session" ->
-                    message = "未完成验证：模块还没收到登录会话。" +
-                        "若已在页面里登录成功，稍后点「同步历史」" +
-                        "即可接回；也可以重新打开登录页再试"
-                outcome.error.isNotEmpty() ->
-                    message = "未完成登录：${outcome.error}"
-                else -> message = "未完成登录，模块仍显示未登录"
+            } finally {
+                loginSessionConfirming = false
+                resumeFeedPreloadAfterLogin()
             }
         }
     }
@@ -4531,6 +4725,42 @@ class AppState(context: Context) {
     )
 
     /**
+     * pullSession 失败是否值得退避重试：no-session（会话
+     * 还没落到模块服务端）与网关/网络瞬时失败（502/503/
+     * 504/超时/页面不存在——日记 #216 登录页 502 后会话
+     * 取回即此类）重试；业务拒绝（风控/验证码/账号问题）
+     * 与无账号能力不重试，免得反复打同一入口。判定只看
+     * 模块给的 reason/error 文案，不改请求去向。
+     */
+    private fun isTransientPullFailure(
+        outcome: PullSessionOutcome,
+    ): Boolean {
+        if (outcome.loggedIn) return false
+        val reason = outcome.reason.lowercase()
+        if (reason == "no-account-capability") return false
+        if (reason in setOf(
+                "no-session", "service-unavailable",
+                "network", "timeout", "gateway",
+            )
+        ) {
+            return true
+        }
+        val error = outcome.error
+        val lower = error.lowercase()
+        if (listOf(
+                "502", "503", "504", "bad gateway",
+                "service unavailable", "gateway timeout",
+                "timeout", "timed out", "页面不存在",
+                "网络", "超时", "temporarily",
+            ).any { lower.contains(it) || error.contains(it) }
+        ) {
+            return true
+        }
+        // 业务拒绝明确不重试（其余未知失败也不盲重试）
+        return false
+    }
+
+    /**
      * 后台线程调用：account("pullSession")，缺失时退
      * accountEntry。模块返回 {ok,data:{loggedIn,reason,error,
      * serviceVersion}}，reason 是失败分类枚举（no-session=
@@ -4540,6 +4770,13 @@ class AppState(context: Context) {
      * serviceVersion，绝不记票据/会话值。
      */
     private fun pullSessionBlocking(moduleId: String): PullSessionOutcome {
+        // 无登录能力模块不调 account/accountEntry
+        // pullSession、不刷失败日记（日记 #216/#223）
+        if (!hasLoginCapability(manifestFor(moduleId))) {
+            return PullSessionOutcome(
+                false, reason = "no-account-capability",
+            )
+        }
         val engine = moduleStore.engineFor(moduleId)
             ?: return PullSessionOutcome(false, "模块不可用")
         val raw = try {
@@ -4698,6 +4935,8 @@ class AppState(context: Context) {
      * 记日记，不打扰用户（网络抖动模块自己不会误踢）。
      */
     private fun maybeKeepAlive(moduleId: String) {
+        // 无账号能力不调 keepAlive，也不占 6 小时节流位
+        if (!hasAccountCapability(manifestFor(moduleId))) return
         val now = System.currentTimeMillis()
         val last = accountKeepAliveAt[moduleId] ?: 0L
         if (now - last < 6 * 60 * 60 * 1000L) return
@@ -4740,12 +4979,20 @@ class AppState(context: Context) {
      * 错误（「尚未登录…」）原样展示。
      */
     fun syncHistory(module: UiModuleItem) {
+        // 无历史能力模块入口即停：旧版先 pullSession 再
+        // 抛「未声明历史同步」刷失败日记（ai2048/taiav）
+        if (!hasHistoryCapability(manifestFor(module.id))) {
+            message = "「${module.name}」不支持历史同步"
+            return
+        }
         message = "正在同步「${module.name}」历史…"
         scope.launch {
             try {
                 val (count, pushed) = withContext(Dispatchers.IO) {
                     val engine = moduleStore.engineFor(module.id)
                         ?: throw ModuleException("模块不可用")
+                    // pullSession 自带登录能力门控：纯历史
+                    // 模块此处直接跳过，不调 accountEntry
                     if (accountProfiles[module.id]?.loggedIn != true) {
                         pullSessionBlocking(module.id)
                     }
@@ -4753,7 +5000,8 @@ class AppState(context: Context) {
                     val raw = when {
                         manifest.hasHistorySyncEntry ->
                             engine.account(manifest.historySyncEntry, null)
-                        manifest.capabilities.contains("history") ->
+                        manifest.capabilities.contains("history") ||
+                            manifest.capabilities.contains("account") ->
                             engine.accountEntry("history")
                         else -> throw ModuleException("该模块未声明历史同步")
                     }
@@ -4801,6 +5049,9 @@ class AppState(context: Context) {
      */
     private fun scheduleHistoryPush(moduleId: String) {
         if (moduleId.isEmpty()) return
+        // 无历史能力连防抖任务都不排（pushHistoryBlocking
+        // 内另有一道同口径门控兜底）
+        if (!hasHistoryCapability(manifestFor(moduleId))) return
         historyPushJobs[moduleId]?.cancel()
         historyPushJobs[moduleId] = scope.launch {
             delay(5_000)
@@ -4826,13 +5077,7 @@ class AppState(context: Context) {
         // 未知（还没查过）时照常尝试，不因没查过就漏推
         if (accountProfiles[moduleId]?.loggedIn == false) return null
         val engine = moduleStore.engineFor(moduleId) ?: return null
-        val manifest = engine.manifest
-        if (!manifest.hasHistorySyncEntry &&
-            !manifest.capabilities.contains("history") &&
-            !manifest.capabilities.contains("account")
-        ) {
-            return null
-        }
+        if (!hasHistoryCapability(engine.manifest)) return null
         val items = JSONArray()
         for (entry in historyStore.entries) {
             if (entry.source != moduleId) continue

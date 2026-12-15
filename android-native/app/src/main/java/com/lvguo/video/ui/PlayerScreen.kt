@@ -453,6 +453,12 @@ fun PlayerScreen(
         ) return
         val gen = ++shadow.generation
         scope.launch {
+            // 首帧刚出时当前集还在攒初始缓冲，影子取流+
+            // 拉分片立刻并行会与当前集抢带宽/实例池；
+            // 延后 1.5s 再预开（快切浏览时影子本就用不
+            // 上，延后期间切走 generation 作废不白跑）
+            delay(1_500)
+            if (gen != shadow.generation) return@launch
             val variants = runCatching { onPeekVariants(chapter) }
                 .getOrDefault(emptyList())
             // 窥探期间已切集/已释放/已有更新的预开：本轮作废
@@ -1627,22 +1633,29 @@ fun PlayerScreen(
                 lastAdvancePos = positionMs
                 lastAdvanceAt = now
             }
-            // 首帧看门狗 8s（缓冲仍在增长最多延长 3 次）。恢复链
-            // 已派发重装（inFlight=false）但新源迟迟不出首帧也要
-            // 再进链，不能被 recovering 挡住黑屏干等
+            // 首帧看门狗 6s 起判（日记正常首帧 300-900ms）：
+            // 缓冲一轮内实涨 >=1.5s 才延长，最多 2 次，
+            // 最坏 18s 进恢复链换源。旧版 8s×4、缓冲涨
+            // 1ms 也延长，慢链能拖到 24-32s 才换（日记
+            // 系统内核首帧 24.3s）；涨速 <1.5s/6s 的链
+            // 本就供不上实时播放，陪等不如换源。恢复链
+            // 已派发重装（inFlight=false）但新源迟迟不出
+            // 首帧也要再进链，不能被 recovering 挡住干等
             if (loadStartedAt > 0 && !firstFrameSeen && !recoveryInFlight &&
                 failureText.isBlank() &&
-                now - loadStartedAt > 8000L * (watchdogExtensions + 1)
+                now - loadStartedAt > 6000L * (watchdogExtensions + 1)
             ) {
                 val buffered = curBufferedMs()
-                if (buffered > lastBuffered && watchdogExtensions < 3) {
+                if (buffered - lastBuffered >= 1500L &&
+                    watchdogExtensions < 2
+                ) {
                     watchdogExtensions++
                     lastBuffered = buffered
                 } else if (mpvEngine != null ||
                     player.playbackState != Player.STATE_ENDED
                 ) {
                     DiaryStore.add(
-                        "起播首帧超时 8 秒（" +
+                        "起播首帧超时 ${6 * (watchdogExtensions + 1)} 秒（" +
                             (if (mpvEngine != null) "libmpv" else "ExoPlayer") +
                             "），进入恢复链",
                     )

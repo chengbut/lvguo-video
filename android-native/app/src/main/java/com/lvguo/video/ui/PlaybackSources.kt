@@ -66,8 +66,12 @@ fun mediaSourceFor(
     val httpFactory: DataSource.Factory = if (effective.mode == "auto") {
         DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(30_000)
+            // HLS 播放列表/首分片主机卡住时早失败进重试/
+            // 恢复链换源：旧版连接 15s+读 30s 无响应能把
+            // 首帧拖到 24s 级才有动静。读超时是无数据
+            // 间隔，分片正常下载不断续命，15s 足够宽容
+            .setConnectTimeoutMs(8_000)
+            .setReadTimeoutMs(15_000)
             .setDefaultRequestProperties(properties)
             .also { factory ->
                 if (!userAgent.isNullOrBlank()) {
@@ -79,8 +83,27 @@ fun mediaSourceFor(
             ProxyHttpDataSource(properties, userAgent, sourceId)
         }
     }
-    val dataSourceFactory: DataSource.Factory =
+    val baseDataSourceFactory: DataSource.Factory =
         DefaultDataSource.Factory(context, httpFactory)
+    // 带已拉好列表文本（taiav 1.1.6）：拦截对变体 URL 本身
+    // 的播放列表请求直接供给文本，播放器不再重拉列表
+    // （重拉走代理加密 HLS 易卡片头/白等）；子列表/密钥/
+    // 分片请求照常走网络带 headers，相对地址已在 Models
+    // 补绝对、且供给时基准 URI 仍是原 URL 双保险
+    val dataSourceFactory: DataSource.Factory =
+        if (variant.playlistText.contains("#EXTM3U") &&
+            variant.url.isNotBlank()
+        ) {
+            DataSource.Factory {
+                PlaylistTextDataSource(
+                    baseDataSourceFactory.createDataSource(),
+                    variant.url,
+                    variant.playlistText.toByteArray(Charsets.UTF_8),
+                )
+            }
+        } else {
+            baseDataSourceFactory
+        }
 
     val builder = MediaItem.Builder().setUri(variant.url)
         // 显式 MIME 定提取器/源类型，与 VariantGate 探针容器
@@ -266,7 +289,8 @@ private fun logMediaSourceCreated(variant: UiVariant, hasKey: Boolean) {
             (if (hasKey) "带密钥" else "无密钥") +
             (variant.decryptionScheme.takeIf { it.isNotBlank() }
                 ?.let { " scheme=$it" } ?: "") +
-            " 探针可达=${variant.probeReachable} 画质=${variant.quality}",
+            " 探针可达=${variant.probeReachable} 画质=${variant.quality}" +
+            " 列表文本=${if (variant.playlistText.isNotBlank()) "有" else "无"}",
     )
 }
 
@@ -276,6 +300,8 @@ private fun logMediaSourceCreated(variant: UiVariant, hasKey: Boolean) {
  * HLS/DASH/MP4/TS/UNKNOWN，与探针容器名同口径。
  */
 private fun containerOf(variant: UiVariant): String {
+    // 带列表文本即 HLS（URL 可能无 .m3u8 扩展名）
+    if (variant.playlistText.contains("#EXTM3U")) return "HLS"
     when (val probed = variant.probeContainer.uppercase()) {
         "HLS", "DASH", "MP4", "TS" -> return probed
     }
@@ -328,6 +354,81 @@ private fun clearKeyLicense(keyBytes: ByteArray, kidHex: String): ByteArray {
 }
 
 /**
+ * 列表文本供给数据源：只拦截与变体 URL 完全一致的请求
+ * （即播放列表本身），回模块已拉好的文本字节；其余请求
+ * （子列表/密钥/分片）全透传 delegate（带 headers/代理）。
+ * getUri 回原 URL，相对地址解析基准不变。文本只在内存，
+ * 不落盘、不进日志。
+ */
+@OptIn(UnstableApi::class)
+private class PlaylistTextDataSource(
+    private val delegate: DataSource,
+    private val playlistUrl: String,
+    private val bytes: ByteArray,
+) : BaseDataSource(false) {
+    private var servingText = false
+    private var position = 0L
+    private var bytesRemaining = 0L
+    private var opened = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        close()
+        if (dataSpec.uri.toString() != playlistUrl) {
+            servingText = false
+            // 透传：BaseDataSource.addTransferListener 是
+            // final，无法把监听器同步挂到 delegate，透传
+            // 流量不进带宽计量（接受）；本类不发
+            // initializing/started，免与文本供给口径混杂
+            val length = delegate.open(dataSpec)
+            opened = true
+            return length
+        }
+        transferInitializing(dataSpec)
+        servingText = true
+        position = dataSpec.position.coerceIn(0L, bytes.size.toLong())
+        val available = bytes.size - position
+        bytesRemaining = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
+            available
+        } else {
+            minOf(dataSpec.length, available)
+        }
+        opened = true
+        transferStarted(dataSpec)
+        return bytesRemaining
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (!servingText) return delegate.read(buffer, offset, length)
+        if (bytesRemaining <= 0L) return C.RESULT_END_OF_INPUT
+        val toRead = minOf(length.toLong(), bytesRemaining).toInt()
+        System.arraycopy(bytes, position.toInt(), buffer, offset, toRead)
+        position += toRead
+        bytesRemaining -= toRead
+        bytesTransferred(toRead)
+        return toRead
+    }
+
+    override fun getUri(): android.net.Uri? =
+        if (servingText) android.net.Uri.parse(playlistUrl)
+        else delegate.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> =
+        if (servingText) emptyMap() else delegate.responseHeaders
+
+    override fun close() {
+        if (!servingText) {
+            runCatching { delegate.close() }
+        } else if (opened) {
+            transferEnded()
+        }
+        servingText = false
+        opened = false
+        bytesRemaining = 0L
+    }
+}
+
+/**
  * 带代理的 HTTP 数据源（9.8）：Media3 默认实现不暴露 Proxy，
  * 手动/直连模式下用 HttpURLConnection + ProxySettings 按站源开连接，
  * 支持 Range（拖动/HLS 分片/CENC 解密层定位读）、默认请求头与
@@ -358,8 +459,9 @@ private class ProxyHttpDataSource(
         while (true) {
             val conn = ProxySettings.openHttp(currentUrl, sourceId)
             connection = conn
-            conn.connectTimeout = 15_000
-            conn.readTimeout = 30_000
+            // 同 auto 口径：卡住早失败换源，不拖首帧
+            conn.connectTimeout = 8_000
+            conn.readTimeout = 15_000
             // 手动跟随重定向（含跨协议）；自动跟随不跨 http/https
             conn.instanceFollowRedirects = false
             val sameHost = runCatching { URL(currentUrl).host }.getOrNull() ==
