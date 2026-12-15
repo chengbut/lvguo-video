@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -1775,6 +1776,10 @@ fun HomeScreen(
                                 ShortVideoOverlay(
                                     drama = drama,
                                     following = followingNow,
+                                    // 359 导航消失（评论/个人页打开）
+                                    // 时文案/评论/头像随之下沉
+                                    navHidden = commentDrama != null ||
+                                        profileDrama != null,
                                     onComment = { commentDrama = drama },
                                     onProfile = { profileDrama = drama },
                                     onFollowAuthor = {
@@ -1867,6 +1872,9 @@ fun HomeScreen(
             drama = drama,
             onDismiss = { commentDrama = null },
             onAction = onShortVideoAction,
+            // 359 评论头像/昵称点进他人主页（评论区留在下层，
+            // 关个人页回评论区；功能源 authorProfile 提供）
+            onProfile = { profileDrama = it },
         )
     }
     profileDrama?.let { drama ->
@@ -2733,14 +2741,33 @@ private fun ShortVideoOverlay(
     drama: UiDrama, following: Boolean,
     onComment: () -> Unit, onProfile: () -> Unit,
     onFollowAuthor: () -> Unit,
+    // 359 下方导航已消失（点开评论/个人页）
+    navHidden: Boolean = false,
 ) {
     // 357：删红心/收藏/分享；头像放左下作者行（点进个人页），
     // 关注胶囊紧跟作者名保留，右侧只留评论。
+    // 359 文案/评论/头像随导航消失而下沉：进短视频模式导航
+    // 700ms 渐渐透明，覆盖层同步下沉 36dp（文案底距 96->60、
+    // 评论 110->74）；点开评论/个人页导航整条消失，再下沉到
+    // 76dp（文案->20、评论->34，贴近底部安全区），关闭随导航
+    // 回来平滑升回。entered 初值 false 保证入场真有下沉动画，
+    // 不是一上来就停在沉底位置。
+    var entered by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { entered = true }
+    val sink by animateDpAsState(
+        targetValue = when {
+            navHidden -> 76.dp
+            entered -> 36.dp
+            else -> 0.dp
+        },
+        animationSpec = tween(600),
+        label = "shortOverlaySink",
+    )
     Box(Modifier.fillMaxSize()) {
         Column(
             Modifier.align(Alignment.BottomEnd)
                 .navigationBarsPadding()
-                .padding(end = 10.dp, bottom = 110.dp),
+                .padding(end = 10.dp, bottom = 110.dp - sink),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             ShortRailButton("💬", drama.commentCount, false, onComment)
@@ -2748,7 +2775,7 @@ private fun ShortVideoOverlay(
         Column(
             Modifier.align(Alignment.BottomStart)
                 .navigationBarsPadding()
-                .padding(start = 16.dp, end = 84.dp, bottom = 96.dp),
+                .padding(start = 16.dp, end = 84.dp, bottom = 96.dp - sink),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
@@ -2871,6 +2898,8 @@ private fun ShortSheetShell(
 private fun ShortCommentSheet(
     drama: UiDrama, onDismiss: () -> Unit,
     onAction: (UiDrama, String, String, (String) -> Unit) -> Unit,
+    // 359 评论头像/昵称点进他人主页
+    onProfile: (UiDrama) -> Unit = {},
 ) {
     var items by remember(drama.id) {
         mutableStateOf<List<org.json.JSONObject>>(emptyList())
@@ -2915,9 +2944,32 @@ private fun ShortCommentSheet(
         ) {
             items(items.size) { index ->
                 val c = items[index]
+                // 359 评论头像保留且可点：进评论者个人页。
+                // 源评论条目带 authorSecUid/authorId/avatar，
+                // 拼一个作者载体 drama 给 authorProfile 动作，
+                // id 用 secUid 防与原作者页 remember 串状态
+                val commenterSec = c.optString("authorSecUid")
+                    .ifEmpty { c.optString("authorId") }
+                val openCommenter = {
+                    if (commenterSec.isNotBlank()) {
+                        onProfile(
+                            drama.copy(
+                                id = "comment-author-" + commenterSec,
+                                title = c.optString("nickname"),
+                                author = c.optString("nickname"),
+                                authorId = commenterSec,
+                                authorAvatar = c.optString("avatar")
+                                    .ifEmpty {
+                                        c.optString("authorAvatar")
+                                    },
+                            ),
+                        )
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Box(
-                        Modifier.size(36.dp).clip(RoundedCornerShape(50)),
+                        Modifier.size(36.dp).clip(RoundedCornerShape(50))
+                            .clickable { openCommenter() },
                     ) {
                         CoverImage(
                             c.optString("avatar"), c.optString("nickname"),
@@ -2931,6 +2983,9 @@ private fun ShortCommentSheet(
                             fontSize = 13.sp,
                             color = MaterialTheme.colorScheme
                                 .onSurfaceVariant,
+                            modifier = Modifier.clickable {
+                                openCommenter()
+                            },
                         )
                         Text(c.optString("text"), fontSize = 15.sp)
                         val meta = listOf(
