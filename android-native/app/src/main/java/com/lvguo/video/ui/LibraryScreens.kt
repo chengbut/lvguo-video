@@ -194,6 +194,7 @@ data class UiSettings(
     // 竖屏，PlayerScreen 自管）
     val screenOrientation: String = "portrait",
     val followSystemColor: Boolean = false, // 系统取色（9.3，Android 12+）
+    val hapticFeedback: Boolean = true, // 306 操作震动（默认开）
     // 外观（对齐 iOS AppearanceStore 键名/默认值）
     val historyTab: Boolean = true,
     val launchOnFavorites: Boolean = false,
@@ -1048,7 +1049,8 @@ private fun ChoiceRow(
             ),
         ) {
             Box(
-                Modifier.fillMaxSize().clickable { open = false },
+                Modifier.fillMaxSize().hapticTouch()
+                    .clickable { open = false },
                 contentAlignment = Alignment.BottomCenter,
             ) {
                 Column(
@@ -1327,7 +1329,7 @@ private fun MineEntryCard(
                 ),
             ) {
                 Column(
-                    Modifier.fillMaxSize().lvEntrance()
+                    Modifier.fillMaxSize().hapticTouch().lvEntrance()
                         .background(MaterialTheme.colorScheme.background)
                         .verticalScroll(rememberScrollState())
                         .padding(bottom = 32.dp),
@@ -1760,6 +1762,14 @@ fun MineScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
             )
+            // 306 操作震动开关：任何操作（点按/滑动/按键/弹窗）震一下
+            SwitchRow(
+                "操作震动",
+                "点按、滑动、按键等任何操作都震动一下",
+                settings.hapticFeedback,
+            ) {
+                onSettingsChange(settings.copy(hapticFeedback = it))
+            }
             // 外观三件套 + 封面模糊（对照 iOS AppearanceSettingsView 文案/顺序）
             SwitchRow(
                 "在主页底栏显示历史",

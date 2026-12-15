@@ -8,6 +8,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
@@ -221,7 +223,10 @@ class MainActivity : ComponentActivity() {
             window.isStatusBarContrastEnforced = false
             window.isNavigationBarContrastEnforced = false
         }
+        com.lvguo.video.data.LvHaptics.init(this)
         appState.load()
+        com.lvguo.video.data.LvHaptics.enabled =
+            appState.settings.hapticFeedback
         // libmpv 后台预热进池（256）：首播免引擎 init 等待
         com.lvguo.video.playback.MpvEngine.prewarm(this)
         handleDeepLink(intent)
@@ -258,6 +263,30 @@ class MainActivity : ComponentActivity() {
                 pipClosedNonce = pipClosedNonce,
             )
         }
+    }
+
+    /**
+     * 306 操作震动：主窗口任何触摸（点按/滑动/长按/双击的
+     * 每次按下）都震一下，设置「操作震动」开关控制；弹窗
+     * 独立窗口由 Modifier.hapticTouch() 补。
+     */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN ||
+            ev.actionMasked == MotionEvent.ACTION_POINTER_DOWN
+        ) {
+            com.lvguo.video.data.LvHaptics.tick()
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    /** 306 遥控/键盘按键（方向/确认/返回等）同样震一下。 */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN &&
+            event.repeatCount == 0
+        ) {
+            com.lvguo.video.data.LvHaptics.tick()
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onNewIntent(intent: Intent) {

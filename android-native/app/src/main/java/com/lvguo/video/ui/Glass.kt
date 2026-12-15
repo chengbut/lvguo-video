@@ -42,6 +42,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -724,6 +726,22 @@ fun GlassBottomBar(
     }
 }
 
+/**
+ * 306 操作震动（弹窗版）：Dialog/下拉菜单是独立窗口，触摸
+ * 不经 MainActivity.dispatchTouchEvent，在弹窗根部 Initial
+ * 遍监听按下补震；不消费事件，点击/滑动照常。
+ */
+fun Modifier.hapticTouch(): Modifier = pointerInput(Unit) {
+    awaitPointerEventScope {
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            if (event.changes.any { it.changedToDown() }) {
+                com.lvguo.video.data.LvHaptics.tick()
+            }
+        }
+    }
+}
+
 /** 284 所有弹窗统一液态玻璃：半透实底+圆角+细亮边。 */
 @Composable
 fun GlassAlertDialog(
@@ -740,7 +758,8 @@ fun GlassAlertDialog(
         dismissButton = dismissButton,
         title = title,
         text = text,
-        modifier = modifier.border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(28.dp)),
+        modifier = modifier.hapticTouch()
+            .border(1.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(28.dp)),
         shape = RoundedCornerShape(28.dp),
         containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
         tonalElevation = 0.dp,

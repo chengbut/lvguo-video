@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 305 // 网格悬浮分类胶囊 搜索提速 画质倍速小弹窗 进度细 设置小窗互换 音频后台 删均衡器字幕音轨 首开预热2台
+        versionCode = 306 // 网格悬浮分类胶囊 搜索提速 画质倍速小弹窗 进度细 设置小窗互换 音频后台 删均衡器字幕音轨 首开预热2台
         versionName = "2.6.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

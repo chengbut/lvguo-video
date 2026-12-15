@@ -3402,6 +3402,8 @@ class AppState(context: Context) {
             } ?: "portrait",
         )
         settingsStore.put("followSystemColor", next.followSystemColor)
+        settingsStore.put("hapticFeedback", next.hapticFeedback)
+        LvHaptics.enabled = next.hapticFeedback
         // 外观三件套 + 封面模糊（iOS AppearanceStore 键名/口径）
         settingsStore.put("historyTab", next.historyTab)
         settingsStore.put("launchOnFavorites", next.launchOnFavorites)
@@ -3625,6 +3627,8 @@ class AppState(context: Context) {
             .takeIf { it in listOf("auto", "portrait", "landscape") }
             ?: "portrait",
         followSystemColor = settingsStore.getBoolean("followSystemColor", false),
+        hapticFeedback = settingsStore.getBoolean("hapticFeedback", true)
+            .also { LvHaptics.enabled = it },
         historyTab = settingsStore.getBoolean("historyTab", true),
         launchOnFavorites = settingsStore.getBoolean(
             "launchOnFavorites", false,
