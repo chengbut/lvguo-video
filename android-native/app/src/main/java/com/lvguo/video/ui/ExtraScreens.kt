@@ -226,6 +226,9 @@ fun LoginWebViewScreen(
                     settings.builtInZoomControls = desktopLoginPage
                     settings.displayZoomControls = false
                     settings.textZoom = 100
+                    // 347 初始缩放钉100:双指缩放残留会让
+                    // 视口翻倍(日记720x1376),模态定位全错
+                    if (desktopLoginPage) setInitialScale(100)
                     settings.layoutAlgorithm =
                         WebSettings.LayoutAlgorithm.NORMAL
                     isFocusable = true
@@ -278,66 +281,110 @@ fun LoginWebViewScreen(
                         val script = """
                             (function(){try{
                             var fix=function(){
-                            var vv=window.visualViewport;
-                            var vw=(vv&&vv.width)||window.innerWidth||0;
-                            var vh=(vv&&vv.height)||window.innerHeight||0;
+                            var vw=window.innerWidth||0;
+                            var vh=window.innerHeight||0;
                             if(!vw||!vh)return '0/0x0';
                             var set=function(el,p,v){
                             el.style.setProperty(p,v,'important');};
+                            // 347 只认登录输入框:346把搜索框
+                            // 当登录框,整页容器被fixed钉走,
+                            // 页面只剩导航下方全黑(真机截图)
+                            var isLoginInput=function(input){
+                            var hint=((input.placeholder||'')+' '+
+                            (input.getAttribute('aria-label')||'')+' '+
+                            (input.name||'')+' '+(input.id||'')+' '+
+                            (input.type||'')).toLowerCase();
+                            if(hint.indexOf('搜索')>=0||
+                            hint.indexOf('search')>=0)return false;
+                            return hint.indexOf('手机')>=0||
+                            hint.indexOf('验证码')>=0||
+                            hint.indexOf('密码')>=0||
+                            hint.indexOf('账号')>=0||
+                            hint.indexOf('tel')>=0||
+                            hint.indexOf('password')>=0;};
                             var inputs=document.querySelectorAll('input');
+                            var loginInputs=[];
+                            for(var i=0;i<inputs.length;i++){
+                            if(isLoginInput(inputs[i]))
+                            loginInputs.push(inputs[i]);}
                             var fixed=0;var firstTop=-9999;
                             var firstBottom=-9999;
-                            for(var i=0;i<inputs.length;i++){
-                            var input=inputs[i];
+                            for(var j=0;j<loginInputs.length;j++){
+                            var input=loginInputs[j];
                             var ir=input.getBoundingClientRect();
-                            if(ir.width<40||ir.height<10)continue;
                             if(firstTop===-9999){
                             firstTop=Math.round(ir.top);
                             firstBottom=Math.round(ir.bottom);}
-                            // 找模态卡片：含输入框、够大、不是
-                            // 全屏遮罩的最外层祖先
                             var el=input.parentElement;var depth=0;
                             var card=null;
                             while(el&&el!==document.body&&
                             el!==document.documentElement&&depth<16){
                             depth++;
                             var r=el.getBoundingClientRect();
-                            var full=r.width>=vw-2&&r.height>=vh-2;
-                            if(!full&&r.width>=220&&r.height>=160)
-                            card=el;
-                            if(full&&card)break;
+                            var txt=el.innerText||'';
+                            var hasLoginText=
+                            txt.indexOf('验证码')>=0||
+                            txt.indexOf('手机号')>=0;
+                            if(hasLoginText&&r.width>=220&&
+                            r.width<=640&&r.height>=160&&
+                            r.height<=1000)card=el;
                             el=el.parentElement;}
                             if(!card)continue;
-                            var cr=card.getBoundingClientRect();
-                            // 已完整在屏内就不动，防打架闪烁
-                            if(cr.top>=0&&cr.bottom<=vh&&
-                            cr.left>=0&&cr.right<=vw)continue;
-                            // 346 确定性定位：fixed顶部居中、
-                            // 限宽限高、内部滚动；清transform/
-                            // margin（居中变换是顶没的元凶之一）
+                            if(card.dataset&&
+                            card.dataset.lvguoFixed==='1'){
+                            fixed++;break;}
+                            // 左右钉边不用94vw/translate:
+                            // 缩放后visualViewport翻倍,
+                            // vw定位会把卡片推出屏外
                             set(card,'position','fixed');
-                            set(card,'top','16px');
-                            set(card,'left','50%');
-                            set(card,'right','auto');
+                            set(card,'top','12px');
+                            set(card,'left','8px');
+                            set(card,'right','8px');
                             set(card,'bottom','auto');
-                            set(card,'transform','translateX(-50%)');
+                            set(card,'transform','none');
                             set(card,'margin','0');
-                            set(card,'width','94vw');
-                            set(card,'max-width','94vw');
+                            set(card,'width','auto');
+                            set(card,'max-width','none');
                             set(card,'min-height','0');
-                            set(card,'max-height','calc(100vh - 32px)');
+                            set(card,'max-height',
+                            'calc(100vh - 24px)');
                             set(card,'overflow-y','auto');
                             set(card,'box-sizing','border-box');
                             set(card,'z-index','2147483647');
+                            if(card.dataset)
+                            card.dataset.lvguoFixed='1';
                             card.scrollTop=0;
                             fixed++;
                             var nr=input.getBoundingClientRect();
                             firstTop=Math.round(nr.top);
                             firstBottom=Math.round(nr.bottom);
                             break;}
+                            // 没模态就自动点右上登录钮开模态,
+                            // 最多点3次,点完observer会再修
+                            var clicked=0;
+                            if(loginInputs.length===0){
+                            window.__lvguoLoginClicks=
+                            window.__lvguoLoginClicks||0;
+                            if(window.__lvguoLoginClicks<3){
+                            var cands=document.querySelectorAll(
+                            'button,a,div,span');
+                            var best=null;var bestArea=1e18;
+                            for(var k=0;k<cands.length;k++){
+                            var c=cands[k];
+                            if((c.innerText||'').trim()!=='登录')
+                            continue;
+                            var cr=c.getBoundingClientRect();
+                            if(cr.width<20||cr.height<14||
+                            cr.width>160||cr.height>80)continue;
+                            var area=cr.width*cr.height;
+                            if(area<bestArea){bestArea=area;
+                            best=c;}}
+                            if(best){window.__lvguoLoginClicks++;
+                            best.click();clicked=1;}}}
                             return fixed+'/'+Math.round(vw)+'x'+
-                            Math.round(vh)+'/in'+firstTop+'-'+
-                            firstBottom;};
+                            Math.round(vh)+'/in'+loginInputs.length+
+                            ':'+firstTop+'-'+firstBottom+
+                            '/clk'+clicked;};
                             window.__lvguoFixLoginModal=fix;
                             var n=fix();
                             if(!window.__lvguoModalFixInstalled){
@@ -354,7 +401,6 @@ fun LoginWebViewScreen(
                             window.addEventListener('resize',schedule);
                             document.addEventListener('focusin',schedule,true);
                             document.addEventListener('click',schedule,true);
-                            if(window.visualViewport)window.visualViewport.addEventListener('resize',schedule);
                             [300,800,1500,3000,6000].forEach(
                             function(ms){setTimeout(schedule,ms);});
                             }
@@ -367,7 +413,7 @@ fun LoginWebViewScreen(
                                     DiaryStore.add(
                                         "登录页桌面模态修正：" +
                                             "containers=" +
-                                            result.orEmpty().take(20),
+                                            result.orEmpty().take(40),
                                     )
                                 }
                             }
