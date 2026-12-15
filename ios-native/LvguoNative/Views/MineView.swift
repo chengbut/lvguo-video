@@ -418,7 +418,9 @@ struct MineView: View {
                 .buttonStyle(.plain)
                 .disabled(loggingOutModuleId != nil)
             }
-            if module.manifest?.hasLoginEntry == true {
+            // 登录与退出登录只显其一：已登录只出退出
+            if !loggedInModuleIds.contains(module.id),
+               module.manifest?.hasLoginEntry == true {
                 Button {
                     Task { await invokeLogin(module) }
                 } label: {
@@ -430,7 +432,8 @@ struct MineView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(invokingModuleId != nil)
-            } else if module.manifest?.capabilities.contains("login") == true {
+            } else if !loggedInModuleIds.contains(module.id),
+                      module.manifest?.capabilities.contains("login") == true {
                 Button {
                     Task { await invokeAccountStatus(module) }
                 } label: {
