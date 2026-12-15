@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.8",
+  "version": "4.0.9",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.8.zip",
-  "sha256": "6e5b06f4d35430beb7172747a11098318bfd9f9990703e2d3f5fdfbe2ad6da6e",
-  "size": 282639,
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.9.zip",
+  "sha256": "7619737c34e68ffeeb6045201e267880483a833fe7e3933c509cc54cb4114260",
+  "size": 282905,
   "released_at": "2026-12-15T12:28:14+00:00",
-  "note": "4.0.8 账号/历史同步核查补齐:顶层导出补history/pushHistory别名,能力声明齐全;含4.0.6源保护/4.0.5下架恢复。"
+  "note": "4.0.9 搜索提速:结果充足单请求返回(串行7→1)/不重试退避/预算总8s单页5s联想1.2s/补季减半。"
 }
