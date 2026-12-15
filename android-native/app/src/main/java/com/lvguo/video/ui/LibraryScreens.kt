@@ -1531,10 +1531,12 @@ fun MineScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                if (currentModule != null && currentModule.hasLogin) {
+                if (currentModule != null) {
+                    // 320 所有源都加同步历史（无账号源同步本机）
                     AccountCapsule("同步历史", dark = false) {
                         onSyncHistory(currentModule)
                     }
+                    if (currentModule.hasLogin) {
                     Spacer(Modifier.width(8.dp))
                     AccountCapsule(
                         if (currentModule.accountLoggedIn) {
@@ -1545,6 +1547,7 @@ fun MineScreen(
                         dark = true,
                     ) {
                         onModuleLogin(currentModule)
+                    }
                     }
                 }
             }
@@ -2547,6 +2550,7 @@ fun ResourcesScreen(
     onInstallCatalogModule: (CatalogModuleItem) -> Unit = {},
     onRemove: (UiModuleItem) -> Unit = {},
     onModuleLogin: (UiModuleItem) -> Unit = {},
+    onSyncHistory: (UiModuleItem) -> Unit = {},
 ) {
     var installUrl by remember { mutableStateOf("") }
     // 319 iOS 式：资源页只列已安装，点「添加模块」
@@ -2797,6 +2801,11 @@ fun ResourcesScreen(
                                     },
                                 )
                             }
+                            // 320 所有源都加同步历史
+                            ModuleCapsuleButton(
+                                text = "同步历史",
+                                onClick = { onSyncHistory(m) },
+                            )
                             if (m.hasLogin) {
                                 ModuleCapsuleButton(
                                     text = if (m.accountLoggedIn) {

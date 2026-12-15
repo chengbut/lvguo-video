@@ -5821,7 +5821,17 @@ class AppState(context: Context) {
         // 无历史能力模块入口即停：旧版先 pullSession 再
         // 抛「未声明历史同步」刷失败日记（ai2048/taiav）
         if (!hasHistoryCapability(manifestFor(module.id))) {
-            message = "「${module.name}」不支持历史同步"
+            // 320 所有源都加同步历史：无账号历史的源
+            // 同步本机历史（刷新发布+计数），不报错
+            publishHistory()
+            val local = historyStore.entries.count {
+                it.source == module.id
+            }
+            DiaryStore.add(
+                "历史同步：模块 ${module.id} 无账号历史，" +
+                    "本机该源历史 $local 条已同步",
+            )
+            message = "已同步本机「${module.name}」历史 $local 条"
             return
         }
         message = "正在同步「${module.name}」历史…"

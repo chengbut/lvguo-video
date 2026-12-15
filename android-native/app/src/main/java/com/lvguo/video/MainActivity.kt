@@ -1204,6 +1204,7 @@ fun LvguoApp(
                         },
                         onRemove = { appState.removeModule(it) },
                         onModuleLogin = { appState.moduleAccountAction(it) },
+                        onSyncHistory = { appState.syncHistory(it) },
                     )
                     detail != null -> {
                         val last = appState.historyItems
@@ -1517,7 +1518,7 @@ fun LvguoApp(
                             onDelete = { appState.deleteHistory(it) },
                             onClearAll = { appState.clearHistory() },
                             onSyncHistory = appState.modules
-                                .firstOrNull { it.hasLogin }?.let { m ->
+                                .firstOrNull { it.isCurrent }?.let { m ->
                                     { appState.syncHistory(m) }
                                 },
                             currentSourceId = appState.modules
