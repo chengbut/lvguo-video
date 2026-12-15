@@ -524,6 +524,10 @@ class AppState(context: Context) {
     private val historyPushJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val historySyncRunning =
         java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    // 327 模块声明 history 却回未知操作（旧版模块）时
+    // 按模块版本 latch 禁用，更新模块后自动解除。
+    private val historyUnknownLatch =
+        java.util.concurrent.ConcurrentHashMap<String, String>()
     /** 当前条目所属模块（切源识别旧源条目残留，对齐 iOS itemsModuleId）。 */
     private var itemsModuleId = ""
     /** 旧版单开关 blurCovers 迁移标记（load 时落盘新键，见 readSettings）。 */
@@ -756,6 +760,11 @@ class AppState(context: Context) {
                 it == "history" || it == "login" || it == "account" ||
                     it == "loginPage" || it == "sendCode"
             })
+
+    private fun historyLatched(moduleId: String): Boolean {
+        val version = manifestFor(moduleId)?.version ?: return false
+        return historyUnknownLatch[moduleId] == version
+    }
 
     private fun manifestFor(moduleId: String): ModuleManifest? =
         moduleStore.modules.firstOrNull { it.id == moduleId }?.manifest
@@ -5998,7 +6007,9 @@ class AppState(context: Context) {
      * 错误（「尚未登录…」）原样展示。
      */
     fun syncHistory(module: UiModuleItem) {
-        if (!hasHistoryCapability(manifestFor(module.id))) {
+        if (!hasHistoryCapability(manifestFor(module.id)) ||
+            historyLatched(module.id)
+        ) {
             // 326 真同步口径：无账号历史能力如实说明，
             // 不再把数本机条数冒充已同步。
             publishHistory()
@@ -6009,8 +6020,13 @@ class AppState(context: Context) {
                 "历史同步：模块 ${module.id} 不支持账号历史同步，" +
                     "本机该源历史 $local 条未与账号同步",
             )
-            message = "「${module.name}」不支持账号历史同步，" +
-                "本机历史 $local 条未与账号同步"
+            message = if (historyLatched(module.id)) {
+                "「${module.name}」当前模块版本不支持历史同步，" +
+                    "请在模块仓库更新模块；本机历史 $local 条未同步"
+            } else {
+                "「${module.name}」不支持账号历史同步，" +
+                    "本机历史 $local 条未与账号同步"
+            }
             return
         }
         if (!historySyncRunning.add(module.id)) {
@@ -6114,6 +6130,13 @@ class AppState(context: Context) {
                 // 326：404 也是同步失败，不冒充已同步；
                 // 本机历史保留，登录态不作废。
                 val msg = e.message ?: ""
+                if (msg.contains("未知的账号操作") ||
+                    msg.contains("unknown", ignoreCase = true)
+                ) {
+                    manifestFor(module.id)?.version?.let {
+                        historyUnknownLatch[module.id] = it
+                    }
+                }
                 publishHistory()
                 val local = historyStore.entries.count {
                     it.source == module.id
@@ -6122,9 +6145,14 @@ class AppState(context: Context) {
                     "历史同步失败：模块 ${module.id}（$msg）" +
                         "本机该源历史 $local 条已保留",
                 )
-                message = "账号历史同步失败：" +
-                    msg.ifBlank { "未知错误" } +
-                    "，本机 $local 条已保留、未完成同步"
+                message = if (historyLatched(module.id)) {
+                    "「${module.name}」当前模块版本不支持历史同步，" +
+                        "请在模块仓库更新模块；本机 $local 条已保留"
+                } else {
+                    "账号历史同步失败：" +
+                        msg.ifBlank { "未知错误" } +
+                        "，本机 $local 条已保留、未完成同步"
+                }
                 refreshAccountStatus(module.id)
             } finally {
                 historySyncRunning.remove(module.id)
@@ -6142,6 +6170,7 @@ class AppState(context: Context) {
         // 无历史能力连防抖任务都不排（pushHistoryBlocking
         // 内另有一道同口径门控兜底）
         if (!hasHistoryCapability(manifestFor(moduleId))) return
+        if (historyLatched(moduleId)) return
         historyPushJobs[moduleId]?.cancel()
         historyPushJobs[moduleId] = scope.launch {
             delay(5_000)
@@ -6172,7 +6201,9 @@ class AppState(context: Context) {
         }
         val engine = moduleStore.engineFor(moduleId)
             ?: return HistoryPushOutcome("failed")
-        if (!hasHistoryCapability(engine.manifest)) {
+        if (!hasHistoryCapability(engine.manifest) ||
+            historyLatched(moduleId)
+        ) {
             return HistoryPushOutcome("unsupported")
         }
         val items = JSONArray()

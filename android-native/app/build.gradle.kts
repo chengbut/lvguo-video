@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 326 // 账号历史真同步 我的页头像昵称 导航滑切按钮缩放
-        versionName = "2.6.1"
+        versionCode = 327 // 2.6.2 抖音历史未知操作 latch
+        versionName = "2.6.2"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
