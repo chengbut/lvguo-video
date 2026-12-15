@@ -1642,6 +1642,11 @@ fun MineScreen(
                 settings.hapticFeedback,
             ) {
                 onSettingsChange(settings.copy(hapticFeedback = it))
+                if (it) {
+                    // 317 打开开关立即震一下确认生效
+                    com.lvguo.video.data.LvHaptics.enabled = true
+                    com.lvguo.video.data.LvHaptics.tick()
+                }
             }
             if (settings.hapticFeedback) {
                 Column(

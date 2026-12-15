@@ -92,8 +92,11 @@ object ModuleCatalog {
      * 一条（镜像只代理 GitHub，给外站加前缀只会 404）。
      */
     fun packageUrls(module: CatalogModule): List<String> {
-        val url = module.url.trim()
-        if (!isGithubUrl(url)) return listOf(url)
+        val raw = module.url.trim()
+        if (!isGithubUrl(raw)) return listOf(raw)
+        // 317 同名 zip 覆盖更新，带时间戳防镜像回旧包
+        // （sha 校验虽能拦，全部线路都旧时只能等缓存过期）
+        val url = raw + "?lvguo_ts=" + System.currentTimeMillis()
         return listOf(url) +
             UpdateChecker.MIRROR_PREFIXES.map { it + url }
     }
@@ -104,12 +107,18 @@ object ModuleCatalog {
 
     /**
      * 拉取并解析商店索引（同步阻塞，调用方放 IO 线程）。
-     * 直连与镜像并行竞速、首个解析出非空模块列表的响应
-     * 胜出（同 UpdateChecker.fetchLatest 口径）；全部失败
+     * 直连与镜像并行竞速、宽限收集后合并取新（同
+     * UpdateChecker.fetchLatest 口径）；全部失败
      * 抛 ModuleException，message 可直接展示，UI 给重试。
      */
     fun fetch(): List<CatalogModule> {
-        val urls = indexUrls()
+        // 317 不再首个响应胜出：镜像/CDN 会回旧缓存
+        // modules.json，首胜时商店看不到新版模块（用户
+        // 实测模块没更新）。同更新检查 302 口径：URL 带
+        // 时间戳防缓存，首个有效响应后宽限 1.5s 收集
+        // 其余线路，按 id 合并取最高版本条目。
+        val bust = "?lvguo_ts=" + System.currentTimeMillis()
+        val urls = indexUrls().map { it + bust }
         val executor = Executors.newFixedThreadPool(urls.size)
         try {
             val futures = urls.mapIndexed { index, url ->
@@ -118,10 +127,13 @@ object ModuleCatalog {
                 )
             }
             val deadline = System.currentTimeMillis() + 20_000
+            var graceDeadline = Long.MAX_VALUE
             var lastError: Exception? = null
+            val lists = mutableListOf<List<CatalogModule>>()
             val pending = futures.toMutableList()
             while (pending.isNotEmpty() &&
-                System.currentTimeMillis() < deadline
+                System.currentTimeMillis() <
+                minOf(deadline, graceDeadline)
             ) {
                 val iterator = pending.iterator()
                 var progressed = false
@@ -131,7 +143,11 @@ object ModuleCatalog {
                     progressed = true
                     iterator.remove()
                     try {
-                        return future.get()
+                        lists += future.get()
+                        if (graceDeadline == Long.MAX_VALUE) {
+                            graceDeadline =
+                                System.currentTimeMillis() + 1_500
+                        }
                     } catch (e: Exception) {
                         lastError = e.cause as? Exception ?: e
                     }
@@ -140,13 +156,49 @@ object ModuleCatalog {
                     Thread.sleep(50)
                 }
             }
-            throw ModuleException(
-                "模块商店加载失败：${lastError?.message ?: "网络错误"}" +
-                    "（可点重试）",
-            )
+            if (lists.isEmpty()) {
+                throw ModuleException(
+                    "模块商店加载失败：" +
+                        "${lastError?.message ?: "网络错误"}" +
+                        "（可点重试）",
+                )
+            }
+            return mergeFreshest(lists)
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    /**
+     * 多线路清单合并：同 id 取版本最高的一条（任一线路
+     * 拿到新清单，新版即出现）；条目顺序按各清单首次
+     * 出现序。只合并本仓库地址的条目，防坏镜像塞假
+     * 高版本外站包；全不合规时回落第一份清单。
+     */
+    private fun mergeFreshest(
+        lists: List<List<CatalogModule>>,
+    ): List<CatalogModule> {
+        val best = LinkedHashMap<String, CatalogModule>()
+        for (list in lists) {
+            for (module in list) {
+                if (!module.url.contains(
+                        "/chengbut/lvguo-video/",
+                    )
+                ) {
+                    continue
+                }
+                val current = best[module.id]
+                if (current == null ||
+                    compareVersions(
+                        module.version, current.version,
+                    ) > 0
+                ) {
+                    best[module.id] = module
+                }
+            }
+        }
+        return if (best.isEmpty()) lists.first()
+        else best.values.toList()
     }
 
     private fun fetchFrom(
@@ -160,6 +212,7 @@ object ModuleCatalog {
         conn.instanceFollowRedirects = true
         conn.setRequestProperty("Accept", "application/json")
         conn.setRequestProperty("User-Agent", "LvguoVideo Android")
+        conn.setRequestProperty("Cache-Control", "no-cache")
         try {
             val code = conn.responseCode
             if (code != HttpURLConnection.HTTP_OK) {
