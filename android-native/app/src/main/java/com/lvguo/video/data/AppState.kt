@@ -6732,12 +6732,12 @@ class AppState(context: Context) {
                         pushResult.accepted == 0 && push.sent > 0 ->
                         "，模块未接受本机历史"
                     pushedCount != null && pushedCount < push.sent ->
-                        "，模块已接收合并，账号侧待写回" +
+                        "，账号侧待写回" +
                             (pushResult?.reason?.takeIf {
                                 it.isNotBlank()
                             }?.let { "（$it）" } ?: "")
                     pushResult != null ->
-                        "，模块已接收合并本机历史"
+                        "，本机历史已合并"
                     else -> ""
                 }
                 DiaryStore.add(

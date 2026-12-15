@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -2439,7 +2441,7 @@ private fun ModuleCapsuleButton(
             .clip(RoundedCornerShape(50))
             .background(bg)
             .clickable(enabled = enabled && !busy) { onClick() }
-            .padding(horizontal = 14.dp),
+            .padding(horizontal = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
@@ -2468,7 +2470,7 @@ private fun StoreModuleCard(
     val installing = item.installing
     GlassCard(Modifier.fillMaxWidth()) {
         Row(
-            Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
@@ -2477,7 +2479,7 @@ private fun StoreModuleCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        module.name, fontSize = 17.sp,
+                        module.name, fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
@@ -2494,7 +2496,7 @@ private fun StoreModuleCard(
                 if (module.description.isNotEmpty()) {
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        module.description, fontSize = 13.sp,
+                        module.description, fontSize = 12.sp,
                         color = MaterialTheme.colorScheme
                             .onSurfaceVariant,
                         maxLines = 2,
@@ -2502,7 +2504,7 @@ private fun StoreModuleCard(
                     )
                 }
                 if (module.sizeBytes > 0) {
-                    Spacer(Modifier.height(3.dp))
+                    Spacer(Modifier.height(2.dp))
                     Text(
                         "${(module.sizeBytes + 1023) / 1024} KB",
                         fontSize = 12.sp,
@@ -2520,10 +2522,10 @@ private fun StoreModuleCard(
                     )
                 }
             }
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(8.dp))
             Column(
                 horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 when {
                     installing -> ModuleCapsuleButton(
@@ -2572,6 +2574,7 @@ private fun StoreModuleCard(
  * 手动安装最后；已安装管理（设当前/启停/
  * 首页展示/登录/卸载，卸载先确认并说明保留数据）。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ResourcesScreen(
     modules: List<UiModuleItem>,
@@ -2674,18 +2677,10 @@ fun ResourcesScreen(
         ) {
             item {
                 Text(
-                    "站源 · 模块管理", fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 4.dp, top = 4.dp),
-                )
-            }
-            item {
-                Text(
                     "已安装模块", fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 4.dp, top = 8.dp),
+                    modifier = Modifier.padding(start = 4.dp, top = 2.dp),
                 )
             }
             if (modules.isEmpty()) {
@@ -2765,9 +2760,10 @@ fun ResourcesScreen(
                             Switch(m.enabled, { onToggleEnabled(m, it) })
                         }
                         Spacer(Modifier.height(6.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        // 352 按钮多时自动换行，卸载不再被挤成「卸」
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             if (!isCurrentSource) {
                                 ModuleCapsuleButton(
@@ -2830,17 +2826,17 @@ fun ResourcesScreen(
                         Spacer(Modifier.height(6.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
                                 "首页展示", fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme
                                     .onSurfaceVariant,
                             )
-                            GlassChip("推荐流", selected = mode == "feed") {
+                            GlassChip("推荐流", selected = mode == "feed", small = true) {
                                 onSetModuleHomeMode(m, "feed")
                             }
-                            GlassChip("网格", selected = mode == "grid") {
+                            GlassChip("网格", selected = mode == "grid", small = true) {
                                 onSetModuleHomeMode(m, "grid")
                             }
                         }
@@ -2954,32 +2950,38 @@ fun ResourcesScreen(
                 )
             }
             item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                // 352 URL 框独占一行，不再被两个按钮挤成窄高框
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
-                        installUrl, { installUrl = it }, Modifier.weight(1f),
+                        installUrl, { installUrl = it },
+                        Modifier.fillMaxWidth(),
                         placeholder = { Text("模块包 URL（.zip）") },
                         singleLine = true,
                     )
-                    Spacer(Modifier.width(8.dp))
-                    ModuleCapsuleButton(
-                        text = "安装", prominent = true,
-                        onClick = {
-                            if (installUrl.isNotBlank()) {
-                                onInstallFromUrl(installUrl.trim())
-                                installUrl = ""
-                            }
-                        },
-                    )
-                    ModuleCapsuleButton(
-                        text = "选择本地文件", onClick = onInstallFromFile,
-                    )
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        ModuleCapsuleButton(
+                            text = "选择本地文件",
+                            onClick = onInstallFromFile,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        ModuleCapsuleButton(
+                            text = "安装", prominent = true,
+                            onClick = {
+                                if (installUrl.isNotBlank()) {
+                                    onInstallFromUrl(installUrl.trim())
+                                    installUrl = ""
+                                }
+                            },
+                        )
+                    }
                 }
             }
             item {
                 Text(
-                    "模块来自 GitHub 仓库 chengbut/lvguo-video 的 " +
-                        "module-config 目录，点「安装」即下载安装；" +
-                        "仓库更新后这里会出现「更新」。",
+                    "模块来自 GitHub 仓库，更新后这里会出现「更新」。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 4.dp),

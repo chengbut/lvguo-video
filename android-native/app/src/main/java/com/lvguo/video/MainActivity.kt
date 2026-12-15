@@ -1773,7 +1773,7 @@ fun LvguoApp(
                     }
                 }
                 if (message != null) {
-                    Snackbar(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.84f), contentColor = MaterialTheme.colorScheme.onSurface, shape = RoundedCornerShape(50),
+                    Snackbar(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f), contentColor = MaterialTheme.colorScheme.onSurface, shape = RoundedCornerShape(20.dp),
                         modifier = Modifier.align(Alignment.BottomCenter)
                             .then(
                                 if (immersive || showingDetail) {
