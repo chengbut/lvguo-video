@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "题材同步头像",
+      "description": "头像地址修复",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "c7667f8895d2740147b4bfb413e5dd661740b678216a8ef0a89d2ed88bf1d41f",
-      "size": 285066,
+      "sha256": "43d86b666ced2a1085e8b8e3be0189f9ebf0cf46c0012a8117008ccd6ea5cc42",
+      "size": 285792,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.12"
+      "version": "4.0.13"
     },
     {
       "adult": true,
