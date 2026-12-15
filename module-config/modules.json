@@ -42,13 +42,13 @@
     },
     {
       "adult": false,
-      "description": "抖音短剧 1.0.12 追剧功能",
+      "description": "抖音短剧 1.0.13 短视频模式",
       "id": "douyin",
       "name": "抖音短剧",
-      "sha256": "e62642c15affec314ad1169aab2a850ed1d4334ef616b59c99015b842fa8f745",
-      "size": 94553,
+      "sha256": "d8087ae2ff81796226f172458f1c0cb7e5532dc5ae4e1e47ce010d35ca91b20d",
+      "size": 100899,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-      "version": "1.0.12"
+      "version": "1.0.13"
     },
     {
       "id": "xifan",
