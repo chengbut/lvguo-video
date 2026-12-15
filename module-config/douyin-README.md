@@ -1,4 +1,4 @@
-# 抖音短剧源（douyin）1.0.1
+# 抖音短剧源（douyin）1.0.2
 
 绿果模块：对齐抖音官方网页接口的短剧源。
 
@@ -12,9 +12,9 @@
 - 弹幕、源保护：限速、风控熔断停扇出、播放永不熔断、业务拒绝不扇出
 
 ## 包信息
-- version: 1.0.1
-- sha256: 2c536c068ac4bc17f6587f7c3db4153c02a1a82c1c4884693593f55755b9b57c
-- size: 71285 bytes
+- version: 1.0.2
+- sha256: 5254a68bfae54145d0de9bdc6b93f68bca98ba384862ee6695fd3ceeadd1f185
+- size: 71371 bytes
 - zip 结构: douyin/main.js + douyin/manifest.json（单层目录）
 
 ## 未验项
