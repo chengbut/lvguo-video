@@ -91,6 +91,9 @@ final class SoftwarePiPPlaybackDelegateProxy:
     /// 与 player 一并注入，setPlaying 转发后直接让旁
     /// 路即时锚定时间基速率（见 tap.applyPiPPlayState）
     weak var tap: SoftwarePiPFrameTap?
+    /// 小窗控件播放/暂停通知桥：托管续播看守凭此
+    /// 区分用户主动暂停（不顶）与离场被系统暂停
+    var onSetPlaying: ((Bool) -> Void)?
     private var queryLogged = false
     /// 查询结果落盘去重（修复轮 21）：系统问什么、桥
     /// 答什么各落首条——2.0.4 日记只证明系统来问过，
@@ -128,6 +131,7 @@ final class SoftwarePiPPlaybackDelegateProxy:
         setPlaying playing: Bool
     ) {
         noteQueryIfNeeded()
+        onSetPlaying?(playing)
         player?.pictureInPictureController(
             pictureInPictureController, setPlaying: playing)
         // 点按即时锚定（修复轮 35）：转发给内核之后，
@@ -262,6 +266,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     /// 回 App 时保持播放意图交前台接管，关闭时暂停释
     /// 放。start() 时复位、托管方消费后复位
     var restoreRequested = false
+    /// 用户在小窗控件里主动暂停：托管续播看守不顶
+    /// 用户暂停，只修返回页面时被系统暂停的那种
+    private(set) var pipUserPaused = false
     var onStopped: (() -> Void)?
     /// 小窗活动状态变化（优化轮 ⑦）：coordinator 借
     /// 它通知引擎暂停/恢复卡死判定并重置恢复基线
@@ -312,6 +319,13 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     }
     private var controller: AVPictureInPictureController?
     private let playbackProxy = SoftwarePiPPlaybackDelegateProxy()
+
+    override init() {
+        super.init()
+        playbackProxy.onSetPlaying = { [weak self] playing in
+            self?.pipUserPaused = !playing
+        }
+    }
     private var possibleObservation: NSKeyValueObservation?
     /// 退休的旧控制器（2.3.0 闪退修复 H1/H2）：建新控制器时旧控制器不立即释放，
     /// 连同它的 KVO 观察一起进池，等新控制器 possible 评估有进展或兜底计时到时
@@ -329,6 +343,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     private var retireReleaseWork: DispatchWorkItem?
     private var startWatchdog: DispatchWorkItem?
     private var lastStartManual = false
+    /// 本次成窗是否手动（与系统桥同口径）：播放页
+    /// 前台收窗守卫放行手动窗、收非手动窗
+    var lastStartWasManual: Bool { lastStartManual }
     /// 桥自己发出的启动请求在途：willStart 到达时
     /// 无在途请求 = 系统自动小窗（canStart…Inline）
     /// 自行启动，lastStartManual 是上一次手动尝试
@@ -823,6 +840,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         // 新会话复位回 App 标记（2.3.0，症状 2）：上一
         // 次点窗回 App 的标记只属于上一只小窗
         restoreRequested = false
+        pipUserPaused = false
         if !isAutoRetry {
             autoStartRetryUsed = false
         }
@@ -3093,6 +3111,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         func kernelPause() {
             appCommandedPause = true
             layer?.player.pause()
+        }
+
+        func kernelIsPlaying() -> Bool {
+            layer?.player.isPlaying ?? false
         }
 
         func kernelStop() {

@@ -2185,6 +2185,10 @@ final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
 protocol SoftwareKernelControlling: AnyObject {
     func kernelPlay()
     func kernelPause()
+    /// 内核真实播放态（托管小窗续播看守查）：页面离场
+    /// 后 delegate 回写被延迟拆除断开，引擎 isPlaying
+    /// 会陈旧，只能现问内核
+    func kernelIsPlaying() -> Bool
     /// 引擎关停时的即时拆除：stop 同步执行，不等
     /// 视图拆除（优化轮 ⑥ 软件内核单实例纪律）
     func kernelStop()

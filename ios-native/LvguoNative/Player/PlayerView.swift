@@ -39,6 +39,10 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     private var possibleObservation: NSKeyValueObservation?
     private var startWatchdog: DispatchWorkItem?
     private var lastStartManual = false
+    /// 本次成窗是否用户手动点小窗按钮：播放页前台
+    /// 收窗守卫凭此放行手动窗（用户点了就是要浮窗，
+    /// 随后离场托管），非手动窗在播放页前台成窗即收
+    var lastStartWasManual: Bool { lastStartManual }
     /// 场景未激活挂起的启动请求（2.2.10）：启动瞬间
     /// 场景不在 ForegroundActive 时不硬调系统启动
     /// （必被 AVKitErrorDomain -1001 拒绝），挂起等
@@ -348,6 +352,12 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     func pictureInPictureControllerWillStartPictureInPicture(
         _ controller: AVPictureInPictureController
     ) {
+        // 无桥发出的在途请求 = 系统自动小窗自行启动：
+        // 清上次手动残值（与软件桥同口径），播放页前
+        // 台收窗守卫才不会把自动窗误认手动放行遮挡
+        if !startRequestInFlight, !pendingStart {
+            lastStartManual = false
+        }
         DiaryStore.shared.add("系统内核小窗即将开始")
     }
 
@@ -429,6 +439,16 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
 /// 画中画关闭后自动暂停并释放。
 final class PlaybackKeepAlive {
     static let shared = PlaybackKeepAlive()
+    /// 在屏播放页计数：旧页离场时若已有新播放页在
+    /// 屏（换页/续播打开新页后旧页才 onDisappear），
+    /// 旧页不许再启动/托管小窗浮到新播放页上遮挡
+    private(set) var playerOnScreenCount = 0
+    func notePlayerAppeared() { playerOnScreenCount += 1 }
+    @discardableResult
+    func notePlayerDisappeared() -> Int {
+        playerOnScreenCount = max(0, playerOnScreenCount - 1)
+        return playerOnScreenCount
+    }
     private var engine: PlaybackEngine?
     private var bridge: PiPBridge?
     private var softwareEngine: PlaybackEngine?
@@ -506,11 +526,53 @@ final class PlaybackKeepAlive {
         }
     }
 
+    /// 托管小窗续播看守：小窗挂着返回收藏等页面时，
+    /// 源视图离窗会让系统/内核把播放暂停（小窗还在、
+    /// 画面冻住），而页面已走、delegate 回写又被延迟
+    /// 拆除断开，无人续播。托管后 12 秒内每 0.8 秒查
+    /// 一次真实播放态：意图在播却真暂停就补 play。
+    /// 只守返回转场这一段，不长期顶用户在小窗里的
+    /// 主动暂停（软件桥另有 pipUserPaused 直接放行）
+    private func watchAdoptedResume(
+        engine: PlaybackEngine, software: Bool,
+        elapsed: Double = 0
+    ) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            [weak self, weak engine] in
+            guard let self, let engine else { return }
+            let stillAdopted = software
+                ? self.softwareEngine === engine
+                : self.engine === engine
+            let bridgeActive = software
+                ? (self.softwareBridge?.isActiveOrStarting == true
+                    && self.softwareBridge?.pipUserPaused != true)
+                : self.bridge?.isActiveOrStarting == true
+            guard stillAdopted, bridgeActive else { return }
+            if !engine.isPaused, engine.phase == .ready {
+                let actuallyPaused = software
+                    ? engine.softwareControl?.kernelIsPlaying() == false
+                    : engine.player.timeControlStatus == .paused
+                if actuallyPaused {
+                    DiaryStore.shared.add(
+                        "托管小窗返回页面后被暂停，按播放意图续播"
+                            + (software ? "（软件内核）" : ""))
+                    engine.play()
+                }
+            }
+            if elapsed + 0.8 < 12 {
+                self.watchAdoptedResume(
+                    engine: engine, software: software,
+                    elapsed: elapsed + 0.8)
+            }
+        }
+    }
+
     func adopt(_ engine: PlaybackEngine, bridge: PiPBridge) {
         handoverWatch?.cancel()
         self.engine = engine
         self.bridge = bridge
         watchAdoptedStart(engine: engine, software: false)
+        watchAdoptedResume(engine: engine, software: false)
         bridge.onStopped = { [weak self, weak engine, weak bridge] in
             // 点窗回 App（2.3.0，症状 2）：restore 代理已
             // 记下标记——用户要点回 App 里继续看，不静默
@@ -544,6 +606,7 @@ final class PlaybackKeepAlive {
         softwareEngine = engine
         softwareBridge = bridge
         watchAdoptedStart(engine: engine, software: true)
+        watchAdoptedResume(engine: engine, software: true)
         bridge.onStopped = { [weak self, weak engine, weak bridge] in
             // 点窗回 App（2.3.0，症状 2）：与系统桥同口
             // 径——保持播放意图交前台接管，延迟拆除随看
@@ -888,6 +951,9 @@ struct PlayerPage: View {
     /// 界面在场时——离场（退回详情/推荐流）即关两个
     /// 桥的自动标志，非播放界面退后台不弹小窗
     @State private var isOnScreen = false
+    /// 本页是否已计入在屏计数（防 onAppear 重复触发
+    /// 计数泄漏，之后应用内小窗永远启动不了）
+    @State private var countedOnScreen = false
     /// 灵动岛 / 锁屏正在播放（修复轮 29）
     @StateObject private var activityManager =
         PlaybackActivityManager()
@@ -1607,6 +1673,10 @@ struct PlayerPage: View {
             // failNow 据此拦页面已退出后的后台落页
             engine.notePlayerPageEntered()
             isOnScreen = true
+            if !countedOnScreen {
+                countedOnScreen = true
+                PlaybackKeepAlive.shared.notePlayerAppeared()
+            }
             // 回到播放界面小窗即刻消失（应用内小窗规
             // 则）：本页小窗（离场时启动、浮在其他界
             // 面）与旧页托管小窗一并收起，续播回本页
@@ -1631,13 +1701,21 @@ struct PlayerPage: View {
         }
         .onDisappear {
             isOnScreen = false
+            // 离场后仍有播放页在屏 = 本页被新播放页替
+            // 代：不启动、不托管小窗（浮窗会盖住新播
+            // 放页，截图遮挡即此），已成窗的直接收起
+            let remainingPlayers = countedOnScreen
+                ? PlaybackKeepAlive.shared.notePlayerDisappeared()
+                : PlaybackKeepAlive.shared.playerOnScreenCount
+            countedOnScreen = false
             // 应用内小窗（用户规则）：播放中离开播放
             // 界面（退详情/切页签等，仍在应用内）手动
             // 启动小窗浮在其他界面继续播，引擎交托管；
             // 回播放界面 onAppear 即刻收窗续播。推荐流
             // 本身不建桥、不自动弹（93 规则不变）；暂
             // 停/未就绪/自动小窗关时不启动，走原关停
-            let wantsInAppPiP = settings.autoPictureInPicture
+            let wantsInAppPiP = remainingPlayers == 0
+                && settings.autoPictureInPicture
                 && !engine.isPaused && engine.phase == .ready
                 && !pipBridge.isActiveOrStarting
                 && !softwarePipBridge.isActiveOrStarting
@@ -1684,13 +1762,26 @@ struct PlayerPage: View {
             // 管路径下引擎不关停，影子也必须放——待命
             // 打开不许跟着托管续命白占解码器
             engine.releaseEpisodeShadow(reason: "退出播放页")
-            if pipBridge.isActiveOrStarting {
-                PlaybackKeepAlive.shared.adopt(engine, bridge: pipBridge)
-            }
-            if softwarePipBridge.isActiveOrStarting {
-                PlaybackKeepAlive.shared.adoptSoftware(
-                    engine, bridge: softwarePipBridge
-                )
+            if remainingPlayers > 0 {
+                if pipBridge.isActiveOrStarting {
+                    DiaryStore.shared.add(
+                        "已有播放页在屏：收起旧页小窗不托管")
+                    pipBridge.stop()
+                }
+                if softwarePipBridge.isActiveOrStarting {
+                    DiaryStore.shared.add(
+                        "已有播放页在屏：收起旧页小窗不托管（软件内核）")
+                    softwarePipBridge.stop()
+                }
+            } else {
+                if pipBridge.isActiveOrStarting {
+                    PlaybackKeepAlive.shared.adopt(engine, bridge: pipBridge)
+                }
+                if softwarePipBridge.isActiveOrStarting {
+                    PlaybackKeepAlive.shared.adoptSoftware(
+                        engine, bridge: softwarePipBridge
+                    )
+                }
             }
             // 非小窗路径显式关停引擎（修复轮 15，返回
             // 闪退候选 3）：停播、卸条目、失效观察者、
@@ -1767,6 +1858,20 @@ struct PlayerPage: View {
             // 引擎被系统停住或卸空就再也播不了
             if phase == .active {
                 engine.noteAppForegrounded()
+                // 回前台且播放页在屏：小窗不该再浮着遮
+                // 挡播放页（回桌面成窗后点图标/点窗回
+                // 来，旧版只跳过恢复检查、窗一直盖着）。
+                // 立即收 + 0.8 秒复查迟到补启的窗；手
+                // 动点小窗不触发场景变化，不受影响
+                if isOnScreen {
+                    collapsePiPOverPlayer(source: "回前台")
+                    Task {
+                        try? await Task.sleep(nanoseconds: 800_000_000)
+                        guard isOnScreen, scenePhase == .active
+                        else { return }
+                        collapsePiPOverPlayer(source: "回前台复查")
+                    }
+                }
                 recoverAfterBackground()
             }
         }
@@ -1800,6 +1905,14 @@ struct PlayerPage: View {
         // 轻量续播检查（与延迟复查共用同一判据，
         // play() 幂等，两道都触发也无妨）
         .onChange(of: softwarePipBridge.isActive) { _, active in
+            // 非手动小窗在播放页前台成窗（自动/补启迟
+            // 到）即收起，不遮挡播放页；手动窗放行
+            if active, isOnScreen, scenePhase == .active,
+               !softwarePipBridge.lastStartWasManual {
+                DiaryStore.shared.add(
+                    "播放页前台非手动小窗成窗：收起不遮挡（软件内核）")
+                softwarePipBridge.stop()
+            }
             if !active, scenePhase == .active,
                !pipBridge.isActive {
                 resumeCheckIfNeeded(source: "回前台补续播（小窗落定）")
@@ -1807,6 +1920,12 @@ struct PlayerPage: View {
             }
         }
         .onChange(of: pipBridge.isActive) { _, active in
+            if active, isOnScreen, scenePhase == .active,
+               !pipBridge.lastStartWasManual {
+                DiaryStore.shared.add(
+                    "播放页前台非手动小窗成窗：收起不遮挡")
+                pipBridge.stop()
+            }
             if !active, scenePhase == .active,
                !softwarePipBridge.isActive {
                 resumeCheckIfNeeded(source: "回前台补续播（小窗落定）")
@@ -2391,6 +2510,25 @@ struct PlayerPage: View {
     /// 还在、实际没在播）就续播；引擎被卸空（idle
     /// 且手里有可播请求）就按当前请求重装；还在加
     /// 载的把看门狗重新计时，防后台把计时冻住
+    /// 收起浮在播放页上的小窗（回前台/复查共用）：
+    /// 本页两桥 + 旧页托管窗一并收，续播交页内
+    private func collapsePiPOverPlayer(source: String) {
+        if pipBridge.isActiveOrStarting {
+            DiaryStore.shared.add(
+                "\(source)：播放页在屏，收起小窗页内续播")
+            pipBridge.stop()
+        }
+        if softwarePipBridge.isActiveOrStarting {
+            DiaryStore.shared.add(
+                "\(source)：播放页在屏，收起小窗页内续播（软件内核）")
+            softwarePipBridge.stop()
+        }
+        PlaybackKeepAlive.shared.stopAdoptedPiPForPlayerReturn(
+            excludingSystem: pipBridge,
+            excludingSoftware: softwarePipBridge
+        )
+    }
+
     private func recoverAfterBackground() {
         foregroundAnchorPosition = nil
         // 小窗进行中不碰引擎（2.2.1 线 B）：小窗/灵动
