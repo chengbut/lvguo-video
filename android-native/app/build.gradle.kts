@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 310 // 震动强度无极滑杆拖动预览 清死代码
+        versionCode = 311 // 抖音锁集零弹窗预找映射agg6打分v2静默顶同集 找不到暂无免费版
         versionName = "2.6.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

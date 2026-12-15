@@ -454,6 +454,16 @@ class AppState(context: Context) {
     // 271 seasons 结果会话缓存：进详情不再每次打模块
     private val seasonsCache =
         ConcurrentHashMap<String, List<UiSeasonEntry>>()
+    // 311 抖音锁集静默顶同集：换源UI归抖音源，宿主零弹窗；
+    // 详情/开播时后台预找其他已装源同剧映射（严匹配宁缺
+    // 毋错），锁集直接用映射源同集变体顶播，无感播放；
+    // 找不到只提示「暂无免费版」，绝不弹官方解锁。
+    private val douyinFreeMap =
+        ConcurrentHashMap<String, List<UiDrama>>()
+    private val douyinFreeMiss =
+        ConcurrentHashMap<String, Long>()
+    private val douyinFreeInFlight =
+        ConcurrentHashMap<String, Deferred<List<UiDrama>>>()
     /** detail in-flight 合并表（260）：resolve 顺带 detail 与
      *  prefetchDetail/openDrama 同剧并发只打一次模块 detail，
      *  旧版各打各的、重复占 4 实例池（259 首页慢根因之一）。 */
@@ -1858,7 +1868,634 @@ class AppState(context: Context) {
         dramaRaw[drama.id] = merged
         if (merged.id != drama.id) dramaRaw[merged.id] = merged
         chaptersRaw[drama.id] = detail.chapters
+        // 311 抖音剧详情一到就后台预找免费同剧映射：
+        // 有锁集才找，找好缓存，滑/切到锁集零等待顶播
+        if (isDouyinDrama(drama) &&
+            detail.chapters.any { chapterLocked(it.raw) }
+        ) {
+            prefindDouyinFree(drama.copy(title = merged.title))
+        }
         return merged to detail.chapters
+    }
+
+    // MARK: - 311 抖音锁集静默顶同集（零弹窗预找映射）
+
+    private fun isDouyinDrama(drama: UiDrama): Boolean =
+        drama.source == "douyin" || drama.id.startsWith("douyin:")
+
+    /** 章节锁集判定：只认抖音源结构化锁标记（locked/
+     *  isLocked/unlockRequired/lockReason），vip/paid 单独
+     *  出现是付费剧标记、已购集照样可播，不判锁。 */
+    private fun chapterLocked(raw: JSONObject?): Boolean {
+        if (raw == null) return false
+        for (key in listOf("locked", "isLocked", "unlockRequired")) {
+            if (raw.opt(key) == true ||
+                raw.optString(key) == "true"
+            ) return true
+        }
+        return raw.optString("lockReason").isNotEmpty()
+    }
+
+    /** 取流错误是否锁集类（官方解锁文案绝不透传给用户，
+     *  命中即静默顶同集，顶不到提示暂无免费版）。 */
+    private fun isLockedError(message: String?): Boolean {
+        val text = message ?: return false
+        return listOf(
+            "尚未解锁", "未解锁", "需在抖音内解锁",
+            "解锁后观看", "解锁后回来", "付费/解锁集",
+        ).any { text.contains(it) }
+    }
+
+    /** 后台预找映射（去重+负缓存10分钟），不阻塞播放。 */
+    private fun prefindDouyinFree(drama: UiDrama) {
+        if (!isDouyinDrama(drama)) return
+        if (douyinFreeMap.containsKey(drama.id)) return
+        val missAt = douyinFreeMiss[drama.id] ?: 0L
+        if (System.currentTimeMillis() - missAt < 600_000L) return
+        scope.launch {
+            runCatching { findDouyinFreeMapping(drama) }
+        }
+    }
+
+    private fun loadPersistedDouyinFree(
+        drama: UiDrama,
+    ): List<UiDrama> {
+        val prefs = appContext
+            .getSharedPreferences("douyin_free_map", 0)
+        // agg6别名库：先按抖音id，再按归一化基名+季跨id命中
+        val aliasKey = "alias:" + agg6Base(drama.title) +
+            ":" + agg6Season(drama.title)
+        val text = prefs.getString(drama.id, "")
+            ?.ifEmpty { null }
+            ?: prefs.getString(aliasKey, "") ?: ""
+        if (text.isEmpty()) return emptyList()
+        val array = runCatching { JSONArray(text) }
+            .getOrNull() ?: return emptyList()
+        val out = ArrayList<UiDrama>()
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            val source = obj.optString("source")
+            val sourceId = obj.optString("sourceId")
+            val title = obj.optString("title")
+            if (source.isEmpty() || sourceId.isEmpty() ||
+                source == "douyin"
+            ) continue
+            // 别名30天过期（agg6），过期重新打分预找
+            val ts = obj.optLong("ts")
+            if (ts > 0 && System.currentTimeMillis() - ts >
+                30L * 24 * 3600 * 1000
+            ) continue
+            // 映射源已卸载/停用就不认，重新预找
+            if (moduleStore.engineFor(source) == null) continue
+            out.add(
+                UiDrama(
+                    id = obj.optString("id")
+                        .ifEmpty { "$source:$sourceId" },
+                    source = source,
+                    sourceId = sourceId,
+                    title = title,
+                    totalEpisodes = obj.optInt("total"),
+                ),
+            )
+        }
+        return out
+    }
+
+    private fun persistDouyinFree(
+        drama: UiDrama,
+        mapping: List<UiDrama>,
+    ) {
+        val array = JSONArray()
+        for (item in mapping) {
+            array.put(
+                JSONObject()
+                    .put("id", item.id)
+                    .put("source", item.source)
+                    .put("sourceId", sourceIdOf(item))
+                    .put("title", item.title)
+                    .put("total", item.totalEpisodes)
+                    .put("ts", System.currentTimeMillis()),
+            )
+        }
+        val aliasKey = "alias:" + agg6Base(drama.title) +
+            ":" + agg6Season(drama.title)
+        appContext.getSharedPreferences("douyin_free_map", 0)
+            .edit()
+            .putString(drama.id, array.toString())
+            .putString(aliasKey, array.toString())
+            .apply()
+    }
+
+    /**
+     * 预找/现找同剧映射：其他已装非成人源并行按剧名搜，
+     * 严匹配（标题全等+季一致+集数一致+同源多条全等
+     * 歧义整源弃用），详情再验集数与集号。宁缺毋错。
+     */
+    private suspend fun findDouyinFreeMapping(
+        drama: UiDrama,
+    ): List<UiDrama> {
+        douyinFreeMap[drama.id]?.let { return it }
+        val persisted = loadPersistedDouyinFree(drama)
+        if (persisted.isNotEmpty()) {
+            douyinFreeMap[drama.id] = persisted
+            return persisted
+        }
+        val missAt = douyinFreeMiss[drama.id] ?: 0L
+        if (System.currentTimeMillis() - missAt < 600_000L) {
+            return emptyList()
+        }
+        val deferred = douyinFreeInFlight.computeIfAbsent(
+            drama.id,
+        ) {
+            scope.async {
+                // 预找总封顶12s：锁集现找也不许拖过取流
+                // 20s总超时，超时按无映射报暂无免费版
+                val found = withTimeoutOrNull(12_000L) {
+                    searchDouyinFreeMapping(drama)
+                } ?: emptyList()
+                if (found.isNotEmpty()) {
+                    douyinFreeMap[drama.id] = found
+                    douyinFreeMiss.remove(drama.id)
+                    persistDouyinFree(drama, found)
+                    DiaryStore.add(
+                        "抖音锁集预找映射：《${drama.title}》" +
+                            "打分>=80 " + found.joinToString(",") {
+                            it.source
+                        },
+                    )
+                } else {
+                    douyinFreeMiss[drama.id] =
+                        System.currentTimeMillis()
+                    DiaryStore.add(
+                        "抖音锁集预找映射：《${drama.title}》" +
+                            "无>=80免费源",
+                    )
+                }
+                found
+            }.also { d ->
+                d.invokeOnCompletion {
+                    douyinFreeInFlight.remove(drama.id, d)
+                }
+            }
+        }
+        return deferred.await()
+    }
+
+    // ---- agg6 打分 v2（满分100，>=80静默顶，<80不换）----
+    // 标题50+集数20+封面15+简介10+演员5；演员两边源
+    // 当前都不给数据，记0且不封顶（agg6缺失口径）。
+    private data class FreeCandidate(
+        val drama: UiDrama,
+        val viaSynonym: Boolean,
+        var score: Int = 0,
+    )
+
+    private val marketingWords = listOf(
+        "合集", "完整版", "全集", "高清", "蓝光", "独家首播",
+        "全网热播", "热播", "爆款", "强推", "必看", "免费看",
+        "一口气看完", "精选", "推荐", "真人版", "AI版", "动态漫",
+    )
+    private val synonymPairs = listOf(
+        "霸总" to "总裁", "重生" to "归来", "逆袭" to "翻身",
+        "穿越" to "来到", "甜宠" to "偏爱", "千金" to "身世",
+        "财神" to "福星", "反派" to "反向", "战神" to "将军",
+        "赘婿" to "上门女婿", "神医" to "圣手", "龙王" to "龙主",
+        "兵王" to "特种兵", "首富" to "富豪", "后妈" to "继母",
+        "富二代" to "公子",
+    )
+
+    /** agg6归一化基名：去季号/营销词/标点空白/尾集数噪声。 */
+    private fun agg6Base(title: String): String {
+        var text = title.trim()
+        SeriesSeason.parse(text)?.let {
+            // 基名已去季号（normalizeBase口径）
+            text = it.base
+        }
+        for (word in marketingWords) text = text.replace(word, "")
+        for (word in listOf("短剧", "漫剧")) {
+            if (text.endsWith(word)) {
+                text = text.dropLast(word.length)
+            }
+        }
+        text = text.replace(
+            Regex("(全\\d+集|更新至\\d+集|\\d+集全)$"), "",
+        )
+        return text.filter { it.isLetterOrDigit() }.lowercase()
+    }
+
+    private fun agg6Season(title: String): Int =
+        SeriesSeason.parse(title)?.season ?: 1
+
+    private fun bigramDice(a: String, b: String): Double {
+        if (a.isEmpty() || b.isEmpty()) return 0.0
+        if (a == b) return 1.0
+        if (a.length < 2 || b.length < 2) return 0.0
+        val setA = (0 until a.length - 1)
+            .map { a.substring(it, it + 2) }.toSet()
+        val setB = (0 until b.length - 1)
+            .map { b.substring(it, it + 2) }.toSet()
+        val hit = setA.intersect(setB).size
+        return 2.0 * hit / (setA.size + setB.size)
+    }
+
+    private fun editDistanceAtMost1(a: String, b: String): Boolean {
+        if (kotlin.math.abs(a.length - b.length) > 1) return false
+        var i = 0
+        var j = 0
+        var diff = 0
+        while (i < a.length && j < b.length) {
+            if (a[i] == b[j]) {
+                i++; j++
+            } else {
+                diff++
+                if (diff > 1) return false
+                when {
+                    a.length > b.length -> i++
+                    b.length > a.length -> j++
+                    else -> { i++; j++ }
+                }
+            }
+        }
+        return diff + (a.length - i) + (b.length - j) <= 1
+    }
+
+    /** 标题分50（agg6档位）；返回分 to 是否封顶54。 */
+    private fun agg6TitleScore(
+        douyinTitle: String,
+        candidateTitle: String,
+    ): Pair<Int, Boolean> {
+        val a = agg6Base(douyinTitle)
+        val b = agg6Base(candidateTitle)
+        if (a.isEmpty() || b.isEmpty()) return 0 to true
+        if (a == b) return 50 to false
+        val prefix = (a.startsWith(b) || b.startsWith(a)) &&
+            kotlin.math.abs(a.length - b.length) <= 2
+        if (prefix) return 42 to false
+        if (a.length >= 5 && editDistanceAtMost1(a, b)) {
+            return 38 to false
+        }
+        val dice = bigramDice(a, b)
+        return when {
+            dice >= 0.85 -> 38 to false
+            dice >= 0.7 -> 30 to false
+            dice >= 0.55 -> 22 to false
+            dice >= 0.4 -> 12 to false
+            else -> 0 to true
+        }
+    }
+
+    /** 集数分20（agg6 3.1分档）；分 to 封顶值（0=不封）。 */
+    private fun agg6EpisodeScore(
+        n: Int,
+        m: Int,
+    ): Pair<Int, Int> {
+        if (n <= 0 || m <= 0) return 0 to 79
+        return when {
+            m == n -> 20 to 0
+            kotlin.math.abs(m - n) <= 2 -> 16 to 0
+            m < n && m >= 0.85 * n -> 12 to 0
+            m > n && m <= 1.15 * n -> 10 to 79
+            else -> 0 to 54
+        }
+    }
+
+    /** 简介分10：bigram Dice + 人名模式交集加权。 */
+    private fun agg6IntroScore(a: String, b: String): Int {
+        if (a.isBlank() || b.isBlank()) return 0
+        val dice = bigramDice(
+            a.filter { it.isLetterOrDigit() },
+            b.filter { it.isLetterOrDigit() },
+        )
+        var score = when {
+            dice >= 0.5 -> 10
+            dice >= 0.35 -> 7
+            dice >= 0.2 -> 4
+            else -> 0
+        }
+        val namePattern = Regex(
+            "([\\u4e00-\\u9fa5]{1,3}(?:总|小姐|夫人))|" +
+                "「([\\u4e00-\\u9fa5]{2,4})」",
+        )
+        fun names(text: String): Set<String> =
+            namePattern.findAll(text).map {
+                it.groupValues[1].ifEmpty { it.groupValues[2] }
+            }.filter { it.isNotEmpty() }.toSet()
+        score += names(a).intersect(names(b)).size * 2
+        return minOf(score, 10)
+    }
+
+    /** 封面pHash(32x32 DCT低频8x8)+dHash，距离打分15。 */
+    private suspend fun agg6CoverScore(
+        douyinCover: String,
+        candidateCover: String,
+    ): Int {
+        if (douyinCover.isBlank() || candidateCover.isBlank()) {
+            return 0
+        }
+        val a = runCatching {
+            CoverLoader.load(douyinCover, 128)
+        }.getOrNull() ?: return 0
+        val b = runCatching {
+            CoverLoader.load(candidateCover, 128)
+        }.getOrNull() ?: return 0
+        fun gray(
+            bitmap: android.graphics.Bitmap,
+            w: Int,
+            h: Int,
+        ): DoubleArray {
+            val scaled = android.graphics.Bitmap
+                .createScaledBitmap(bitmap, w, h, true)
+            val out = DoubleArray(w * h)
+            for (y in 0 until h) for (x in 0 until w) {
+                val px = scaled.getPixel(x, y)
+                out[y * w + x] = 0.299 *
+                    android.graphics.Color.red(px) +
+                    0.587 * android.graphics.Color.green(px) +
+                    0.114 * android.graphics.Color.blue(px)
+            }
+            return out
+        }
+        fun pHash(bitmap: android.graphics.Bitmap): Long {
+            val px = gray(bitmap, 32, 32)
+            val dct = DoubleArray(64)
+            for (v in 0 until 8) for (u in 0 until 8) {
+                var sum = 0.0
+                for (y in 0 until 32) for (x in 0 until 32) {
+                    sum += px[y * 32 + x] *
+                        kotlin.math.cos(
+                            (2 * x + 1) * u * Math.PI / 64,
+                        ) * kotlin.math.cos(
+                            (2 * y + 1) * v * Math.PI / 64,
+                        )
+                }
+                dct[v * 8 + u] = sum
+            }
+            val sorted = dct.drop(1).sorted()
+            val median = sorted[sorted.size / 2]
+            var hash = 0L
+            for (i in 0 until 64) {
+                if (dct[i] > median) hash = hash or (1L shl i)
+            }
+            return hash
+        }
+        fun dHash(bitmap: android.graphics.Bitmap): Long {
+            val px = gray(bitmap, 9, 8)
+            var hash = 0L
+            var bit = 0
+            for (y in 0 until 8) for (x in 0 until 8) {
+                if (px[y * 9 + x] > px[y * 9 + x + 1]) {
+                    hash = hash or (1L shl bit)
+                }
+                bit++
+            }
+            return hash
+        }
+        val pDist = java.lang.Long.bitCount(
+            pHash(a) xor pHash(b),
+        )
+        var score = when {
+            pDist <= 6 -> 15
+            pDist <= 10 -> 11
+            pDist <= 14 -> 6
+            else -> 0
+        }
+        val dDist = java.lang.Long.bitCount(
+            dHash(a) xor dHash(b),
+        )
+        if (dDist <= 8) score = minOf(score + 2, 15)
+        return score
+    }
+
+    /** 变体词表：V0原名 V1基名 V3拆分 V4同义词 V5核心词。
+     *  变体只召回不加分；viaSynonym标记供改名通道。 */
+    private fun agg6Variants(
+        title: String,
+    ): List<Pair<String, Boolean>> {
+        val out = LinkedHashMap<String, Boolean>()
+        fun add(word: String, synonym: Boolean = false) {
+            val w = word.trim()
+            if (w.length >= 2 && w !in out) out[w] = synonym
+        }
+        add(title)
+        val base = agg6Base(title)
+        add(base)
+        val season = agg6Season(title)
+        if (season > 1) add(base + "第" + season + "季")
+        for (sep in listOf("：", ":", "，", ",")) {
+            if (title.contains(sep)) {
+                add(title.substringBefore(sep))
+            }
+        }
+        var replaced = title
+        var hitSynonym = false
+        for ((from, to) in synonymPairs) {
+            if (replaced.contains(from)) {
+                replaced = replaced.replace(from, to)
+                hitSynonym = true
+            }
+        }
+        if (hitSynonym) add(replaced, synonym = true)
+        val core = base.filter {
+            it !in "的了是我在和与之"
+        }.take(8)
+        add(core)
+        return out.entries.map { it.key to it.value }
+    }
+
+    /**
+     * agg6找源：变体轮次召回（单源轮次<=4优先、8s封顶
+     * 由外层12s总封顶兜），季号硬排除，打分v2含封面/
+     * 简介精算，>=80才入映射静默顶；55-79不自动换
+     * （换源UI归抖音源，宿主不呈现），<55不展示，
+     * 锁集顶不到统一报暂无免费版。
+     */
+    private suspend fun searchDouyinFreeMapping(
+        drama: UiDrama,
+    ): List<UiDrama> {
+        val douyinCount = chaptersRaw[drama.id]?.size
+            ?: drama.totalEpisodes
+        val douyinSeason = agg6Season(drama.title)
+        // agg6源序红果→黄果→ai2048→taiav；成人标源
+        // 已装且启用即用户自选，纳入找源（跟随开关口径）
+        val sourceOrder = listOf(
+            "lvguo", "hgai", "ai2048", "taiav",
+        )
+        val modules = moduleStore.modules.filter {
+            it.enabled && it.isUsable && it.id != "douyin"
+        }.sortedBy {
+            sourceOrder.indexOf(it.id)
+                .takeIf { idx -> idx >= 0 } ?: 99
+        }
+        if (modules.isEmpty()) return emptyList()
+        val pool = LinkedHashMap<String, FreeCandidate>()
+        val variants = agg6Variants(drama.title)
+        val startedAt = System.currentTimeMillis()
+        for ((round, variant) in variants.withIndex()) {
+            if (round >= 4 && pool.isNotEmpty()) break
+            if (System.currentTimeMillis() - startedAt > 8_000L) {
+                break
+            }
+            val (word, viaSynonym) = variant
+            val pages = coroutineScope {
+                modules.map { module ->
+                    async(Dispatchers.IO) {
+                        runCatching {
+                            moduleStore.engineFor(module.id)
+                                ?.search(1, word)?.items
+                                ?: emptyList()
+                        }.getOrDefault(emptyList())
+                    }
+                }.map { it.await() }
+            }
+            for (items in pages) for (item in items) {
+                if (item.title.isBlank() ||
+                    item.title == "短剧"
+                ) continue
+                if (agg6Season(item.title) != douyinSeason) {
+                    continue
+                }
+                val ui = cacheAndMap(item)
+                if (ui.id !in pool) {
+                    pool[ui.id] = FreeCandidate(ui, viaSynonym)
+                }
+            }
+            // 粗分已能到80（标题+集数+简介）即停轮次护源
+            val quickBest = pool.values.maxOfOrNull {
+                val (titleScore, _) = agg6TitleScore(
+                    drama.title, it.drama.title,
+                )
+                val (epScore, _) = agg6EpisodeScore(
+                    douyinCount, it.drama.totalEpisodes,
+                )
+                titleScore + epScore + agg6IntroScore(
+                    drama.desc, it.drama.desc,
+                )
+            } ?: 0
+            if (quickBest >= 80) break
+        }
+        if (pool.isEmpty()) return emptyList()
+        // 粗排前5拉详情+封面精算
+        val ranked = pool.values.sortedByDescending {
+            val (titleScore, _) = agg6TitleScore(
+                drama.title, it.drama.title,
+            )
+            val (epScore, _) = agg6EpisodeScore(
+                douyinCount, it.drama.totalEpisodes,
+            )
+            titleScore + epScore
+        }.take(5)
+        for (candidate in ranked) {
+            val detail = runCatching {
+                fetchDetailShared(candidate.drama)
+            }.getOrNull()
+            val chapters = detail?.second ?: emptyList()
+            val total = when {
+                chapters.isNotEmpty() -> chapters.size
+                candidate.drama.totalEpisodes > 0 ->
+                    candidate.drama.totalEpisodes
+                else -> 0
+            }
+            val (titleRaw, cap54) = agg6TitleScore(
+                drama.title, candidate.drama.title,
+            )
+            val (epScore, epCap) = agg6EpisodeScore(
+                douyinCount, total,
+            )
+            val coverScore = agg6CoverScore(
+                drama.coverUrl, candidate.drama.coverUrl,
+            )
+            val introScore = agg6IntroScore(
+                drama.desc,
+                candidate.drama.desc.ifBlank {
+                    detail?.first?.desc ?: ""
+                },
+            )
+            // 改名通道：V4召回+集数满分+封面>=11+简介>=7
+            // 时标题按30计且解除标题封顶
+            val renameChannel = candidate.viaSynonym &&
+                epScore == 20 && coverScore >= 11 &&
+                introScore >= 7
+            val titleScore = if (renameChannel) {
+                maxOf(titleRaw, 30)
+            } else {
+                titleRaw
+            }
+            var score = titleScore + epScore +
+                coverScore + introScore
+            if (cap54 && !renameChannel) {
+                score = minOf(score, 54)
+            }
+            if (titleScore < 25 && !renameChannel) {
+                score = minOf(score, 79)
+            }
+            if (epCap > 0) score = minOf(score, epCap)
+            if (total <= 0) score = minOf(score, 79)
+            candidate.score = score
+            DiaryStore.add(
+                "抖音同剧打分：《${drama.title}》vs" +
+                    "《${candidate.drama.title}》" +
+                    candidate.drama.source +
+                    " 标题$titleScore 集数$epScore" +
+                    " 封面$coverScore 简介$introScore" +
+                    " 总$score",
+            )
+        }
+        return ranked.filter { it.score >= 80 }
+            .sortedByDescending { it.score }
+            .map {
+                it.drama.copy(
+                    totalEpisodes = chaptersRaw[it.drama.id]
+                        ?.size ?: it.drama.totalEpisodes,
+                )
+            }
+    }
+
+    /**
+     * 锁集静默顶同集：映射源同集号取流，变体挂回抖音剧
+     * 当前集发布，界面/选集/进度全不动，零弹窗。映射
+     * 逐个试，集号标签对不上/该集也锁的跳过；全顶不到
+     * 抛「暂无免费版」（播放页只提示这一句）。
+     */
+    private suspend fun resolveDouyinFreeTop(
+        drama: UiDrama,
+        chapterIndex: Int,
+        douyinChapters: List<ChapterItem>,
+        probe: Boolean,
+    ): List<UiVariant> {
+        val mapping = findDouyinFreeMapping(drama)
+        val wantLabel = douyinChapters
+            .getOrNull(chapterIndex)?.episodeLabel
+            ?.trim()?.toIntOrNull() ?: (chapterIndex + 1)
+        for (candidate in mapping) {
+            val chapters = runCatching {
+                fetchDetailShared(candidate).second
+            }.getOrNull() ?: continue
+            // agg6集数容差已在打分封顶，顶集只验同集号
+            // 存在+标签对上（少列付费集时超界自然顶不到）
+            val chapter = chapters.getOrNull(chapterIndex)
+                ?: continue
+            val label = chapter.episodeLabel.trim()
+                .toIntOrNull()
+            if (label != null && label != wantLabel) continue
+            if (chapterLocked(chapter.raw)) continue
+            val variants = runCatching {
+                withContext(Dispatchers.IO) {
+                    resolveVariantsBlocking(
+                        candidate, chapterIndex,
+                        chapters, probe,
+                    )
+                }
+            }.getOrNull()
+            if (!variants.isNullOrEmpty()) {
+                DiaryStore.add(
+                    "抖音锁集静默顶同集：《${drama.title}》" +
+                        "第${chapterIndex + 1}集 ← " +
+                        candidate.source,
+                )
+                return variants
+            }
+        }
+        throw ModuleException("暂无免费版")
     }
 
     // MARK: - resolveMedia（变体，含 headers）
@@ -2034,6 +2671,22 @@ class AppState(context: Context) {
                             ?: fetchDetailShared(
                                 drama, forceFresh = fresh,
                             ).second
+                        // 311 抖音锁集：不走官方取流（不弹
+                        // 官方解锁），静默顶打分>=80免费源同集；
+                        // 种子只有第1集时先补全详情验集数
+                        if (isDouyinDrama(drama) &&
+                            chapterLocked(
+                                chapters.getOrNull(
+                                    chapterIndex,
+                                )?.raw,
+                            )
+                        ) {
+                            val full = chaptersRaw[drama.id]
+                                ?: fetchDetailShared(drama).second
+                            return@async resolveDouyinFreeTop(
+                                drama, chapterIndex, full, probe,
+                            )
+                        }
                         try {
                             withContext(Dispatchers.IO) {
                                 resolveVariantsBlocking(
@@ -2046,6 +2699,20 @@ class AppState(context: Context) {
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
+                            // 311 详情没标锁、取流才报未解锁：
+                            // 同样静默顶同集，官方解锁文案
+                            // 绝不透传，顶不到只报暂无免费版
+                            if (isDouyinDrama(drama) &&
+                                isLockedError(e.message)
+                            ) {
+                                val full =
+                                    chaptersRaw[drama.id]
+                                        ?: chapters
+                                return@async resolveDouyinFreeTop(
+                                    drama, chapterIndex,
+                                    full, probe,
+                                )
+                            }
                             // 280 种子失败作废并回退 detail，不死循环
                             if (seed == null ||
                                 chaptersRaw[drama.id] != null
@@ -2260,6 +2927,8 @@ class AppState(context: Context) {
 
     /** 进入全屏播放：先用缓存变体（推荐流预取的直接续播），没有再 resolve。 */
     fun beginPlay(drama: UiDrama, chapterIndex: Int) {
+        // 311 抖音开播即预找免费映射，后续锁集无感顶播
+        prefindDouyinFree(drama)
         playDramaId = drama.id
         noteEpisodeSwitch(drama, chapterIndex)
         val cached = variantCache["${drama.id}#$chapterIndex"]
