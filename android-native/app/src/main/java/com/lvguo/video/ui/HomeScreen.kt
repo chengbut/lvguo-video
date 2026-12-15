@@ -2089,12 +2089,7 @@ private fun FeedPage(
                         userPaused = !userPaused
                     },
                 ) {
-                    CoverImage(
-                        drama.coverUrl, drama.title,
-                        Modifier.fillMaxSize(),
-                        blur = blurCover, maxPixelSize = 384,
-                        fit = isLandscapeVideo,
-                    )
+                    // 301 切集不要封面,黑底+转圈
                     if (!userPaused && errorText.isEmpty()) {
                         CircularProgressIndicator(
                             color = Color.White,
@@ -2129,11 +2124,8 @@ private fun FeedPage(
         if ((player == null && mpvEngine == null) ||
             (!isCurrent && !firstFrameSeen)
         ) {
-            CoverImage(
-                drama.coverUrl, drama.title, Modifier.fillMaxSize(),
-                blur = blurCover, maxPixelSize = 384,
-                fit = isLandscapeVideo,
-            )
+            // 301 下一页不要封面,直接露首帧/黑底
+            Box(Modifier.fillMaxSize().background(Color.Black))
         }
         // 错误/取流态叠在海报（及覆盖层）之上，任何分支都看得见：
         // 旧版只在「无播放器」分支显示，借到播放器后失败即黑屏

@@ -3068,7 +3068,7 @@ class AppState(context: Context) {
                     if (ready != null) maybeColdRaceSwap(ready.id)
                 }
                 if (!revalidate && coldRaceActive &&
-                    homeItems.take(8).isNotEmpty() // 299竞速8候选全失败才终局 &&
+                    homeItems.take(8).isNotEmpty() && // 299竞速8候选全失败才终局
                     homeItems.take(8).all {
                         feedErrors.containsKey(it.id)
                     }

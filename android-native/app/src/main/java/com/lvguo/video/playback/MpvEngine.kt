@@ -53,6 +53,9 @@ class MpvEngine private constructor(
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var released = false
     @Volatile private var surfaceAttached = false
+    // 301 日记#247:后台无surface强行loadfile必失败并空耗恢复链。
+    // UI生命周期同步此标记;后台挂起载入等回前台attach再执行。
+    @Volatile var appForeground = true
     // 266 desired 状态：预载（autoplay=false/muted=true）转当前时
     // UI 先调 play()/setMuted(false)，此时 load 可能还挂在
     // pendingLoad 等 surface；旧版 play 只改 mpv pause 属性，
@@ -524,7 +527,8 @@ class MpvEngine private constructor(
         } else {
             pendingLoad = request
             surfaceWait?.let { main.removeCallbacks(it) }
-            val wait = Runnable {
+            lateinit var wait: Runnable
+            wait = Runnable {
                 val pending = pendingLoad
                 // 265 日记#164实锤：预载无surface loadfile必
                 // Missing surface->vo初始化失败降纯音频，滑到
@@ -538,9 +542,19 @@ class MpvEngine private constructor(
                     requestGen == loadRequestGeneration &&
                     !surfaceAttached && !pending.preload
                 ) {
-                    DiaryStore.add("mpv等待surface超时，先行载入（画面后补）")
-                    pendingLoad = null
-                    executeLoad(pending)
+                    if (!appForeground) {
+                        // 301 后台切集:挂起等回前台attach执行,
+                        // 不无surface载入、不触发失败恢复链
+                        diaryAggregated(
+                            "bg-pending-load",
+                            "mpv后台切集挂起：等回前台attach再载入",
+                        )
+                        main.postDelayed(wait, SURFACE_WAIT_MS)
+                    } else {
+                        DiaryStore.add("mpv等待surface超时，先行载入（画面后补）")
+                        pendingLoad = null
+                        executeLoad(pending)
+                    }
                 }
             }
             surfaceWait = wait

@@ -390,6 +390,9 @@ fun PlayerScreen(
     var deadHosts by remember { mutableStateOf<Set<String>>(emptySet()) }
     var hostFailCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
     var lastReason by remember { mutableStateOf("") }
+    // 301 日记#247后台切集:后台不跑首帧看门狗/恢复链,
+    // 回前台attach载入后再计预算;PiP可见仍算前台
+    var appForeground by remember { mutableStateOf(true) }
     var prefetchedChapter by remember { mutableIntStateOf(-1) }
     // libmpv 内核（带密钥 MP4）：非空即当前流在 mpv 上播，
     // 系统内核 ExoPlayer 停住让位；控件经下方 do* 助手分发，
@@ -759,6 +762,10 @@ fun PlayerScreen(
                 }
                 firstFrameSeen = true
                 buffering = false
+                // 301 首帧即作废旧恢复链,防迟到恢复切回上一集(#248)
+                recoveryGeneration++
+                recovering = false; recoveryInFlight = false
+                chainStartedAt = 0L; attempts = 0; refreshes = 0
                 if (recoveryText == "正在准备播放") recoveryText = ""
                 if (prefetchedChapter != chapterIndex &&
                     request.chapterVariants.isEmpty()
@@ -961,9 +968,19 @@ fun PlayerScreen(
                         else -> Unit
                     }
                 }
+                Lifecycle.Event.ON_RESUME -> {
+                    appForeground = true
+                    mpvEngine?.appForeground = true
+                    // 回前台首帧预算重计,不拿后台等待扣预算
+                    if (!firstFrameSeen && loadStartedAt > 0) {
+                        loadStartedAt = System.currentTimeMillis()
+                    }
+                }
                 Lifecycle.Event.ON_STOP -> {
                     val inPip = context.findActivity()
                         ?.isInPictureInPictureMode == true
+                    appForeground = inPip
+                    mpvEngine?.appForeground = inPip
                     if (!backgroundPlay && !inPip) doPause()
                 }
                 else -> Unit
@@ -1017,7 +1034,11 @@ fun PlayerScreen(
         val shadowPlayer = shadow.player
         val canAdopt = shadowPlayer != null && shadow.chapter == target &&
             shadow.ready
-        if (!canAdopt) releaseShadow()
+        if (!canAdopt) {
+            releaseShadow()
+            // 301 切集先暂停上集,下集装载完自动播
+            doPause()
+        }
         resetRecoveryBudget()
         failureText = ""; errorText = ""
         cueEvents = emptyList()
@@ -1132,6 +1153,12 @@ fun PlayerScreen(
         // 再报错必须能重新进链（旧口径 recovering 一直 true，
         // 第二次报错被吞、黑屏死锁）
         if (recoveryInFlight || failureText.isNotBlank()) return
+        // 301 后台不进恢复链:无surface失败是假失败,回前台
+        // attach载入+看门狗重计后再判真失败(日记#247)
+        if (!appForeground) {
+            DiaryStore.add("后台播放异常暂缓恢复：回前台再判（$reason）")
+            return
+        }
         if (error != null) {
             // errorCode + cause 链（类名+消息，脱敏截断）：
             // 只记 errorCodeName 分不清是网络/解密/解码哪一层挂的
@@ -1490,6 +1517,10 @@ fun PlayerScreen(
     mpvEventTrigger.onFirstFrame = {
         firstFrameSeen = true
         buffering = false
+        // 301 首帧即作废旧恢复链,防迟到恢复切回上一集(#248)
+        recoveryGeneration++
+        recovering = false; recoveryInFlight = false
+        chainStartedAt = 0L; attempts = 0; refreshes = 0
         if (recoveryText == "正在准备播放") recoveryText = ""
         if (prefetchedChapter != chapterIndex &&
             request.chapterVariants.isEmpty()
@@ -1703,8 +1734,8 @@ fun PlayerScreen(
             // 本就供不上实时播放，陪等不如换源。恢复链
             // 已派发重装（inFlight=false）但新源迟迟不出
             // 首帧也要再进链，不能被 recovering 挡住干等
-            if (loadStartedAt > 0 && !firstFrameSeen && !recoveryInFlight &&
-                failureText.isBlank() &&
+            if (appForeground && loadStartedAt > 0 && !firstFrameSeen &&
+                !recoveryInFlight && failureText.isBlank() &&
                 now - loadStartedAt > 6000L * (watchdogExtensions + 1)
             ) {
                 val buffered = curBufferedMs()
@@ -1757,6 +1788,9 @@ fun PlayerScreen(
             // 响应翻倍，仍远低于逐帧开销
             delay(if (abAMs != null && abBMs != null || subtitleDelayMs > 0) 100L else 250L)
         }
+    }
+    LaunchedEffect(mpvEngine, appForeground) {
+        mpvEngine?.appForeground = appForeground
     }
     LaunchedEffect(player, mpvEngine, speed) { applySpeed(speed) }
     LaunchedEffect(mpvEngine, subtitleDelayMs) {
@@ -2188,24 +2222,23 @@ fun PlayerScreen(
                                             chromeVisible = !chromeVisible
                                             interactionTick++
                                         },
-                                        onDoubleTap = { offset ->
-                                            val quarter = size.width / 4f
-                                            when {
-                                                !doubleTapSeek -> Unit
-                                                offset.x < quarter -> {
-                                                    doSeekBy(-10_000)
-                                                    gestureText = "« 10秒"
-                                                }
-                                                offset.x > size.width - quarter -> {
-                                                    doSeekBy(10_000)
-                                                    gestureText = "10秒 »"
-                                                }
-                                                else -> {
-                                                    doToggle()
-                                                }
-                                            }
+                                        onDoubleTap = {
+                                            // 301 全屏双击播放/暂停
+                                            doToggle()
+                                            gestureText =
+                                                if (playing) "暂停" else "播放"
                                         },
                                         onLongPress = { offset ->
+                                            // 301 竖版左右15%长按2倍速
+                                            if (!isLandscape &&
+                                                (offset.x < size.width * 0.15f ||
+                                                    offset.x > size.width * 0.85f)
+                                            ) {
+                                                longPressed = true
+                                                applySpeed(2f)
+                                                gestureText = "2.0x 倍速中"
+                                                return@detectTapGestures
+                                            }
                                             val inZone = if (isLandscape) {
                                                 true
                                             } else if (boostZone == "sides") {
@@ -2755,11 +2788,7 @@ fun PlayerScreen(
                     }
                     .background(Color.Black),
             ) {
-                CoverImage(
-                    request.drama.coverUrl, request.drama.title,
-                    Modifier.fillMaxSize(),
-                    maxPixelSize = 512,
-                )
+                // 301 上下切集不要封面,黑底+集名流畅切换
                 Column(
                     Modifier.align(Alignment.BottomStart)
                         .padding(20.dp)
@@ -2795,8 +2824,8 @@ fun PlayerScreen(
         // 控件状态保留（不重置 chromeVisible/面板），回弹即恢复
         AnimatedVisibility(
             visible = chromeVisible && !locked,
-            enter = fadeIn(tween(220)),
-            exit = fadeOut(tween(220)),
+            enter = fadeIn(tween(300)), // 301 控件淡入淡出
+            exit = fadeOut(tween(300)),
             modifier = Modifier.fillMaxSize().graphicsLayer {
                 translationY = episodeDragY.value
                 alpha = 1f - (abs(episodeDragY.value) /
@@ -2880,14 +2909,7 @@ fun PlayerScreen(
                         modifier = Modifier.weight(1f)
                             .padding(start = 2.dp, end = 8.dp),
                     )
-                    if (clockText.isNotEmpty()) {
-                        Text(
-                            clockText,
-                            color = Color.White.copy(alpha = 0.9f),
-                            fontSize = 13.sp, maxLines = 1, softWrap = false,
-                            modifier = Modifier.padding(end = 2.dp),
-                        )
-                    }
+                    // 301 去右上时间,设置挪右下
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         Box(
                             Modifier.size(44.dp).clickable {
@@ -2900,12 +2922,6 @@ fun PlayerScreen(
                             contentAlignment = Alignment.Center,
                         ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
                     }
-                    Box(
-                        Modifier.size(44.dp).clickable {
-                            pokeChrome(); showSettings = true
-                        },
-                        contentAlignment = Alignment.Center,
-                    ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
                 }
                 // 锁定钮：左中，安全区 +10
                 Box(
@@ -2927,14 +2943,14 @@ fun PlayerScreen(
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                         .padding(
                             start = 12.dp + sideStart, end = 12.dp + sideEnd,
-                            bottom = safeBottom + 2.dp,
+                            bottom = safeBottom, // 301 下方条降低
                         )
                         .onSizeChanged { chromeHeight = with(density) { it.height.toDp() } }
                         .glassSurface(RoundedCornerShape(28.dp), elevation = 2.dp, specular = true)
                         .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(28.dp))
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
                 ) {
-                    val toolbarHeight = 48.dp
+                    val toolbarHeight = 44.dp
                     val playIcon = if (isLandscape) 30.dp else 28.dp
                     val timeText = formatTime(
                         if (scrubbing) (scrubValue * durationMs).toLong()
@@ -2945,23 +2961,10 @@ fun PlayerScreen(
                     // 只留播放/暂停 + 时间，控件本身保留
                     @Composable
                     fun PlayTimeControls() {
-                        Box(
-                            Modifier.size(width = 48.dp, height = toolbarHeight)
-                                .clickable {
-                                    pokeChrome()
-                                    doToggle()
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            LvIconView(
-                                if (playing) LvIcon.PAUSE else LvIcon.PLAY,
-                                size = playIcon, tint = Color.White,
-                            )
-                        }
+                        // 301 去暂停控件,双击播放/暂停;下方只留时间
                         Text(
                             timeText, color = Color.White.copy(alpha = 0.86f),
                             fontSize = 14.sp, maxLines = 1, softWrap = false,
-                            modifier = Modifier.padding(start = 10.dp),
                         )
                     }
                     @Composable
@@ -2991,6 +2994,8 @@ fun PlayerScreen(
                     }
                     @Composable
                     fun FullscreenButton() {
+                        // 301 竖版无横屏控件
+                        if (!isLandscape && !isLandscapeVideo) return
                         // 298 横版可切横屏/回竖屏；竖版锁竖屏，
                         // 按钮保留但禁用变淡，点了给提示不转
                         val canToggle = !isTv && (isLandscape || isLandscapeVideo) // 300 TV不参与方向
@@ -3027,7 +3032,7 @@ fun PlayerScreen(
                     @Composable
                     fun SliderRow() {
                         Box(
-                            Modifier.fillMaxWidth().height(44.dp),
+                            Modifier.fillMaxWidth().height(36.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             // 轨道 h4 白 .22 / 缓冲白 .45 / 已播主题色
@@ -3141,12 +3146,6 @@ fun PlayerScreen(
                             Spacer(Modifier.size(4.dp))
                             FullscreenButton()
                             Spacer(Modifier.size(4.dp))
-                            Box(
-                                Modifier.size(width = 44.dp, height = 48.dp)
-                                    .clickable { pokeChrome(); showSettings = true },
-                                contentAlignment = Alignment.Center,
-                            ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
-                            Spacer(Modifier.size(4.dp))
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                 Box(
                                     Modifier.size(width = 44.dp, height = 48.dp)
@@ -3160,6 +3159,13 @@ fun PlayerScreen(
                                     contentAlignment = Alignment.Center,
                                 ) { PlayerLabeledGlyph(PlayerGlyphKind.PIP, "小窗") }
                             }
+                            Spacer(Modifier.size(4.dp))
+                            Box(
+                                Modifier.size(width = 44.dp, height = 48.dp)
+                                    .clickable { pokeChrome(); showSettings = true },
+                                contentAlignment = Alignment.Center,
+                            ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
+                            Spacer(Modifier.size(4.dp))
                         }
                     } else {
                         Row(
