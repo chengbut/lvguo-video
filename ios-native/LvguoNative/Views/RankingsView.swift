@@ -88,6 +88,7 @@ struct RankingsView: View {
                     Button {
                         guard selectedRankingId != ranking.id
                         else { return }
+                        Haptics.selection()
                         withAnimation(GlassAnim.select) {
                             selectedRankingId = ranking.id
                         }

@@ -1438,6 +1438,7 @@ struct PlayerPage: View {
             // 由 .medium 降到 0.45 高，其余区段上滑
             // 到 .large 看全
             .presentationDetents([.fraction(0.45), .large])
+            .onAppear { Haptics.tap() }
         }
         .sheet(isPresented: $showEpisodes) {
             EpisodeGridSheet(
@@ -1448,6 +1449,7 @@ struct PlayerPage: View {
                 Task { await selectEpisode(index) }
             }
             .presentationDetents([.medium, .large])
+            .onAppear { Haptics.tap() }
         }
         .onAppear {
             // 创建留痕（2.2.12，原在 init，见该处注释）：
@@ -3042,6 +3044,7 @@ struct PlayerPage: View {
             streakSeconds += 10
             scheduleStreakCommit()
         } else {
+            Haptics.tap()
             engine.togglePlayPause()
             showControls()
         }
@@ -3786,6 +3789,7 @@ struct PlayerPage: View {
                 .disabled(!session.canPrevious || switching)
             }
             Button {
+                Haptics.tap()
                 engine.togglePlayPause()
                 showControls()
             } label: {
@@ -3935,6 +3939,7 @@ struct PlayerPage: View {
                 .disabled(!session.canPrevious || switching)
             }
             Button {
+                Haptics.tap()
                 engine.togglePlayPause()
                 showControls()
             } label: {
@@ -4644,6 +4649,7 @@ struct PlaybackSettingsSheet: View {
         .presentationBackground(.ultraThinMaterial)
         .sheet(isPresented: $showDanmakuSettings) {
             NavigationStack { DanmakuSettingsView() }
+                .onAppear { Haptics.tap() }
         }
         .onChange(of: eqBrightness) { _, _ in applyEQ() }
         .onChange(of: eqContrast) { _, _ in applyEQ() }

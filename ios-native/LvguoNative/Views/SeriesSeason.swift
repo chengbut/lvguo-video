@@ -113,12 +113,6 @@ struct SeriesSeason {
         return !normalized.isEmpty && normalized == base
     }
 
-    /// 无标记的第一季（2.3.6）：剧名本身就是系列名，
-    /// 季号固定 1。供选季查找在当前条目无标记时用。
-    static func firstSeason(base: String) -> SeriesSeason {
-        SeriesSeason(base: base, season: 1, label: "第 1 季")
-    }
-
     /// Season N 标记的落点：parse / seasonNumber /
     /// searchQuery 三处共用（原三处各写一遍同一正则
     /// 与数字提取，改一处漏一处）

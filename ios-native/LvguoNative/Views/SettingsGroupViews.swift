@@ -84,6 +84,7 @@ struct SwitchSettingsRow: View {
             Spacer()
             Toggle("", isOn: $isOn)
                 .labelsHidden()
+                .onChange(of: isOn) { _, _ in Haptics.selection() }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -116,6 +117,7 @@ struct MenuSettingsRow: View {
             Menu {
                 ForEach(options, id: \.0) { option in
                     Button(option.1) {
+                        Haptics.selection()
                         if onSelect?(option.0) == true { return }
                         selection = option.0
                     }
@@ -158,6 +160,7 @@ struct ValueSettingsRow: View {
 
     var body: some View {
         Button {
+            Haptics.tap()
             action?()
         } label: {
             HStack(spacing: 12) {
@@ -221,6 +224,9 @@ func storageSizeText(_ bytes: Int64) -> String {
 
 struct AppearanceSettingsView: View {
     @EnvironmentObject private var appearance: AppearanceStore
+    /// 强度滑杆预览震的档位记账：拖动跨过 10% 一档
+    /// 给一次预览震，不每像素连震
+    @State private var hapticsPreviewStep = -1
 
     var body: some View {
         SettingsGroupPage(title: "外观") {
@@ -299,6 +305,46 @@ struct AppearanceSettingsView: View {
                     selection: $appearance.displayMode
                 )
             }
+            GlassSettingsCard {
+                SwitchSettingsRow(
+                    title: "震动反馈",
+                    subtitle: "点击、选中、弹窗等交互震动，滑动不震",
+                    isOn: $appearance.hapticsEnabled
+                )
+                SettingsRowDivider()
+                HStack(spacing: 12) {
+                    Text("震动强度")
+                    Slider(
+                        value: $appearance.hapticsIntensity,
+                        in: 0...1
+                    ) { editing in
+                        if !editing {
+                            Haptics.preview(
+                                intensity: appearance.hapticsIntensity
+                            )
+                        }
+                    }
+                    Text(
+                        "\(Int((appearance.hapticsIntensity * 100).rounded()))%"
+                    )
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 38, alignment: .trailing)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .frame(minHeight: 44)
+                .opacity(appearance.hapticsEnabled ? 1 : 0.45)
+                .disabled(!appearance.hapticsEnabled)
+                .onChange(of: appearance.hapticsIntensity) { _, value in
+                    // 调节预览（不是滑动手势接入）：
+                    // 跨 10% 一档震一次当前强度
+                    let step = Int(value * 10)
+                    guard step != hapticsPreviewStep else { return }
+                    hapticsPreviewStep = step
+                    Haptics.preview(intensity: value)
+                }
+            }
         }
     }
 
@@ -318,6 +364,7 @@ struct AppearanceSettingsView: View {
             ) {
                 ForEach(ThemeColorOption.allCases, id: \.rawValue) { option in
                     Button {
+                        Haptics.selection()
                         appearance.themeColorName = option.rawValue
                     } label: {
                         VStack(spacing: 6) {

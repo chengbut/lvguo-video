@@ -205,10 +205,12 @@ struct ResourcesView: View {
             }
             .sheet(isPresented: $showAddFileSource) {
                 FileSourceTypePickerView()
+                    .onAppear { Haptics.tap() }
             }
             .sheet(isPresented: $showAddModule) {
                 addModuleSheet
                     .presentationDetents([.medium, .large])
+                    .onAppear { Haptics.tap() }
             }
             // 模块自有登录页（修复轮 20 条目 8）：页面归
             // 模块，UA 与取流对齐、关页 cookie 全量交模块，
@@ -414,6 +416,7 @@ struct ResourcesView: View {
     /// 返回内容
     private func invokeModuleLogin(_ module: InstalledModule) async {
         guard let provider = store.provider(for: module.id) else {
+            Haptics.error()
             message = "模块「\(module.name)」当前不可用，无法打开登录。"
             return
         }
@@ -426,6 +429,7 @@ struct ResourcesView: View {
             let result = try await provider.login()
             handleLoginResult(result, module: module)
         } catch {
+            Haptics.error()
             message = "模块「\(module.name)」登录唤起失败：\(error)"
         }
     }
@@ -440,7 +444,9 @@ struct ResourcesView: View {
                let scheme = url.scheme?.lowercased(),
                scheme == "https" || scheme == "http" {
                 lastLoginModuleId = module.id
-                let target = ModuleLoginWebTarget(url: url)
+                let target = ModuleLoginWebTarget(
+                    url: url, moduleId: module.id
+                )
                 lastLoginSession = target.session
                 loginWebTarget = target
                 return
@@ -465,12 +471,18 @@ struct ResourcesView: View {
         guard let moduleId = lastLoginModuleId else { return }
         lastLoginModuleId = nil
         let payload = lastLoginSession?.payload
+        // payload 已取出（值拷贝），清登录页 cookie
+        // 库与快照，不留旧会话给下次 pullSession
+        lastLoginSession?.discard()
         lastLoginSession = nil
         Task {
             guard let provider = store.provider(for: moduleId) else {
                 return
             }
-            _ = await provider.pullSession(payload: payload)
+            let session = await provider.pullSession(payload: payload)
+            if (session?["loggedIn"] as? Bool) == true {
+                Haptics.success()
+            }
         }
     }
 
@@ -557,11 +569,14 @@ struct ResourcesView: View {
                 let manifest = try store.installPackage(data: data)
                 store.setCurrent(manifest.id)
                 settings.homeFollowKind = "module"
+                Haptics.success()
                 message = "模块「\(manifest.name)」安装成功，已设为当前。"
             } catch {
+                Haptics.error()
                 message = "\(error)"
             }
         case .failure(let error):
+            Haptics.error()
             message = "读取文件失败：\(error.localizedDescription)"
         }
     }
@@ -573,10 +588,12 @@ struct ResourcesView: View {
             let manifest = try await store.installFromURL(installURL)
             store.setCurrent(manifest.id)
             settings.homeFollowKind = "module"
+            Haptics.success()
             message = "模块「\(manifest.name)」安装成功，已设为当前。"
             installURL = ""
             showAddModule = false
         } catch {
+            Haptics.error()
             message = "\(error)"
         }
     }
@@ -775,6 +792,7 @@ struct ResourcesView: View {
                 let manifest = try await store.installFromURL(
                     url, expectedSHA256: module.sha256
                 )
+                Haptics.success()
                 if wasInstalled {
                     message = "模块「\(manifest.name)」更新成功。"
                 } else {
@@ -787,6 +805,7 @@ struct ResourcesView: View {
                 lastError = error
             }
         }
+        Haptics.error()
         message = lastError.map { "\($0)" }
             ?? "下载失败：仓库没有给出可用的下载地址。"
     }
@@ -799,6 +818,9 @@ struct ResourcesView: View {
 /// 读 WebView。cookie 值只进模块 payload，不进日记、
 /// 不落盘
 final class ModuleLoginSessionBox {
+    /// 所属模块 id：退出登录时按模块清 cookie 用，
+    /// 各源隔离、互不清对方的
+    let moduleId: String
     /// 登录页实际使用的 UA：与模块取流 UA 对齐——模
     /// 块 fetchText 未声明 UA 时宿主用的就是
     /// ModuleHostBridge.defaultUserAgent（红果模块
@@ -807,8 +829,71 @@ final class ModuleLoginSessionBox {
     /// 透传，模块可据此对齐自己声明的 UA
     let userAgent = ModuleHostBridge.defaultUserAgent
     private(set) var cookies: [[String: Any]] = []
+    /// 登录页的非持久化数据存储（makeUIView 注入）：
+    /// 关页交付 payload 后与退出登录时显式清 cookie，
+    /// 不只靠 store 随 WebView 析构回收
+    var dataStore: WKWebsiteDataStore?
+    /// 已清理标记：清理后迟到的 harvest 回调不再把
+    /// 旧 cookie 写回快照
+    private var discarded = false
+
+    init(moduleId: String) {
+        self.moduleId = moduleId
+        Self.register(self)
+    }
+
+    /// 清空快照 + 登录页 cookie 库（全类型数据）：
+    /// 关页 payload 交付后调用一次，退出登录成功后
+    /// 再按模块调用（幂等）。防下次 pullSession 交
+    /// 回旧会话。只清本模块这一次登录的独立非持久
+    /// 化 store，不影响其他源
+    func discard() {
+        discarded = true
+        cookies = []
+        guard let dataStore else { return }
+        self.dataStore = nil
+        let cookieStore = dataStore.httpCookieStore
+        cookieStore.getAllCookies { all in
+            for cookie in all {
+                cookieStore.delete(cookie)
+            }
+        }
+        dataStore.removeData(
+            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+            modifiedSince: .distantPast
+        ) {}
+    }
+
+    // MARK: - 按模块登记（退出登录清理入口）
+
+    private final class WeakBox {
+        weak var box: ModuleLoginSessionBox?
+        init(_ box: ModuleLoginSessionBox) { self.box = box }
+    }
+
+    /// 最近一次登录会话盒（弱引用，不延长 cookie
+    /// 快照与 store 的存活）：「我的」页退出登录时
+    /// 跨视图（资源页登录的也算）按模块清。仅主线
+    /// 程访问（创建/关页/退出都在主线程）
+    private static var liveBoxes: [String: WeakBox] = [:]
+
+    private static func register(_ box: ModuleLoginSessionBox) {
+        liveBoxes[box.moduleId] = WeakBox(box)
+    }
+
+    /// 退出登录成功后清该模块登录页 cookie：有残
+    /// 留会话盒就 discard 并摘登记，返回是否清到
+    @discardableResult
+    static func clearForLogout(moduleId: String) -> Bool {
+        guard let box = liveBoxes.removeValue(
+            forKey: moduleId
+        )?.box else { return false }
+        box.discard()
+        return true
+    }
 
     func update(_ all: [HTTPCookie]) {
+        guard !discarded else { return }
         cookies = all.map { cookie in
             var item: [String: Any] = [
                 "name": cookie.name,
@@ -849,8 +934,13 @@ final class ModuleLoginSessionBox {
 /// 35 起「我的」页登录区共用，去 private）
 struct ModuleLoginWebTarget: Identifiable {
     let url: URL
-    let session = ModuleLoginSessionBox()
+    let session: ModuleLoginSessionBox
     var id: String { url.absoluteString }
+
+    init(url: URL, moduleId: String) {
+        self.url = url
+        session = ModuleLoginSessionBox(moduleId: moduleId)
+    }
 }
 
 /// 模块登录页（修复轮 20 条目 8；登录 cookie 全量
@@ -869,6 +959,7 @@ struct ModuleLoginWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
+        session.dataStore = configuration.websiteDataStore
         let webView = WKWebView(
             frame: .zero, configuration: configuration
         )

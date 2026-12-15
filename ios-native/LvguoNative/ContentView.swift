@@ -80,6 +80,9 @@ struct ContentView: View {
         }
         // 状态一致：正停在历史页签时关掉历史页签，
         // selection 不能指向已不存在的 tag（会留空白页）
+        .onChange(of: tabSelection.selected) { _, _ in
+            Haptics.selection()
+        }
         .onChange(of: appearance.historyTab) { _, shown in
             if !shown, tabSelection.selected == TabSelectionStore.history {
                 tabSelection.selected = TabSelectionStore.home

@@ -137,7 +137,6 @@ final class DownloadManager: ObservableObject {
     /// 访问不立即释放——迁移还要从旧目录复制文件，
     /// 先停访问会让复制读不到；统一在切回内置位置
     /// 时释放（endAccessingCustomFolder）
-    private var customFolderAccessURL: URL?
     private var accessedFolderURLs: [URL] = []
     /// 自定义文件夹书签失效、已回落默认位置（存储页
     /// 据此显示提示，不静默）
@@ -189,7 +188,6 @@ final class DownloadManager: ObservableObject {
                )
            ) {
             base = resolved.url
-            customFolderAccessURL = resolved.url
             accessedFolderURLs.append(resolved.url)
             _ = resolved.url.startAccessingSecurityScopedResource()
             if resolved.stale {
@@ -322,7 +320,6 @@ final class DownloadManager: ObservableObject {
             _ = url.startAccessingSecurityScopedResource()
             accessedFolderURLs.append(url)
         }
-        customFolderAccessURL = url
         customFolderFallback = false
     }
 
@@ -332,7 +329,6 @@ final class DownloadManager: ObservableObject {
             url.stopAccessingSecurityScopedResource()
         }
         accessedFolderURLs.removeAll()
-        customFolderAccessURL = nil
     }
 
     /// 迁移下载目录（存储页「更改下载位置」）：有在跑任务时

@@ -2408,6 +2408,7 @@ private struct FeedCellView: View {
         }
         guard started, session != nil else { return }
         let wasPlaying = engine.isPlaying
+        Haptics.tap()
         engine.togglePlayPause()
         flashGeneration += 1
         let generation = flashGeneration

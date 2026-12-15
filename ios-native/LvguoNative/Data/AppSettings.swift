@@ -228,6 +228,11 @@ final class AppearanceStore: ObservableObject {
     /// = 启动进收藏页签（2 号位），关 = 进首页；
     /// 只在启动时读一次，运行中改开关下次启动生效
     @Published var launchOnFavorites: Bool { didSet { save() } }
+    /// 震动反馈（用户定）：滑动不震、其余交互都震；
+    /// 开关默认开，强度 0-1 无极调节默认 0.8，
+    /// 保存时同步 Haptics 快照
+    @Published var hapticsEnabled: Bool { didSet { save() } }
+    @Published var hapticsIntensity: Double { didSet { save() } }
 
     private let file: URL
     private var loading = true
@@ -275,7 +280,15 @@ final class AppearanceStore: ObservableObject {
         blurAllCovers = source["blurAllCovers"] == nil
             ? true : JSON.dictBool(source["blurAllCovers"])
         launchOnFavorites = JSON.dictBool(source["launchOnFavorites"])
+        hapticsEnabled = source["hapticsEnabled"] == nil
+            ? true : JSON.dictBool(source["hapticsEnabled"])
+        let storedIntensity =
+            (source["hapticsIntensity"] as? NSNumber)?.doubleValue
+        hapticsIntensity = storedIntensity.map { min(1, max(0, $0)) } ?? 0.8
         loading = false
+        Haptics.update(
+            enabled: hapticsEnabled, intensity: hapticsIntensity
+        )
         // 用上面已读的结果判断（批次 C：原先把文件再读一遍）
         if stored == nil, dict != nil {
             save()
@@ -307,7 +320,12 @@ final class AppearanceStore: ObservableObject {
             "blurCoversLaunch": blurCoversLaunch,
             "blurAllCovers": blurAllCovers,
             "launchOnFavorites": launchOnFavorites,
+            "hapticsEnabled": hapticsEnabled,
+            "hapticsIntensity": hapticsIntensity,
         ], to: file)
+        Haptics.update(
+            enabled: hapticsEnabled, intensity: hapticsIntensity
+        )
     }
 }
 

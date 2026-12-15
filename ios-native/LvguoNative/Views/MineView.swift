@@ -435,6 +435,7 @@ struct MineView: View {
             let result = try await provider.login()
             handleLoginResult(result, module: module)
         } catch {
+            Haptics.error()
             loginNotice = LoginNotice(
                 text: "模块「\(module.name)」登录唤起失败：\(error)"
             )
@@ -455,7 +456,9 @@ struct MineView: View {
                 // 门控）：无历史能力的模块也要把登录会
                 // 话与 cookie 交回去
                 syncAfterLoginId = module.id
-                let target = ModuleLoginWebTarget(url: url)
+                let target = ModuleLoginWebTarget(
+                    url: url, moduleId: module.id
+                )
                 lastLoginSession = target.session
                 loginWebTarget = target
                 return
@@ -504,6 +507,7 @@ struct MineView: View {
     /// accountEntry("logout") + status 复查），以复
     /// 查结果为准提示，不假报成功；完了刷新账号状
     /// 态展示（顶部资料 + 退出按钮随之消失）
+    @MainActor
     private func invokeLogout(_ module: InstalledModule) async {
         guard let provider = moduleStore.provider(for: module.id) else {
             loginNotice = LoginNotice(
@@ -518,6 +522,19 @@ struct MineView: View {
         )
         do {
             let loggedOut = try await provider.logout()
+            // accountEntry logout 已成功（未抛错）：清
+            // 该模块登录页 cookie 库，防下次登录
+            // pullSession 交回旧会话；只清本模块登记
+            // 的会话盒，不影响其他源
+            let cleared = ModuleLoginSessionBox
+                .clearForLogout(moduleId: module.id)
+            if lastLoginSession?.moduleId == module.id {
+                lastLoginSession?.discard()
+                lastLoginSession = nil
+            }
+            DiaryStore.shared.add(
+                "退出登录清登录页 cookie：模块 \(module.id)（\(cleared ? "残留会话盒已清" : "无残留会话盒")）"
+            )
             await refreshLoginProfile()
             loginNotice = LoginNotice(
                 text: loggedOut
@@ -541,6 +558,9 @@ struct MineView: View {
         guard let moduleId = syncAfterLoginId else { return }
         syncAfterLoginId = nil
         let payload = lastLoginSession?.payload
+        // payload 已取出（值拷贝），清登录页 cookie
+        // 库与快照，不留旧会话给下次 pullSession
+        lastLoginSession?.discard()
         lastLoginSession = nil
         guard let module = loginModules.first(where: { $0.id == moduleId })
         else { return }
@@ -551,6 +571,9 @@ struct MineView: View {
             // 关页后刷新顶部资料（2.2.20）：刚登上的
             // 账号头像 + 名字立即显示出来
             await refreshLoginProfile()
+            if loggedInModuleIds.contains(module.id) {
+                Haptics.success()
+            }
             if module.manifest?.hasHistorySyncEntry == true
                 || module.manifest?.capabilities
                     .contains("history") == true {

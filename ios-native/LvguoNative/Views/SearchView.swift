@@ -156,6 +156,7 @@ struct SearchView: View {
                     Divider()
                 }
                 Button {
+                    Haptics.selection()
                     query = text
                     Task { await submit() }
                 } label: {

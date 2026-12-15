@@ -119,6 +119,7 @@ struct DramaDetailView: View {
     }
 
     private func toggleFavorite() {
+        Haptics.selection()
         let drama = displayDrama
         if let entry = historyStore.entry(forDramaId: drama.id) {
             historyStore.setFavorite(
@@ -410,8 +411,8 @@ struct DramaDetailView: View {
     /// 平字段直建条目（完整 drama 为底，扁平 id/sourceId/
     /// title/cover/totalEpisode 覆盖），季号/标签从
     /// remark/title 解析；同季多条时首条赢、与当前条目
-    /// 同 id 的那条可替换；当前季不在列表里时补当前条
-    /// 目兜底。返回按季号排好的全部可用季（调用方数够
+    /// 同 id 的那条可替换。模块给什么用什么，不补当前
+    /// 季。返回按季号排好的全部可用季（调用方数够
     /// 两季才显示）
     private func buildSeasons(
         from items: [[String: Any]]
@@ -423,19 +424,6 @@ struct DramaDetailView: View {
             if found[season] == nil || entry.id == activeItem.id {
                 found[season] = (season, label, entry)
             }
-        }
-        // 当前季兜底：模块列表没含当前季时补当前条目，
-        // 菜单里当前季才能对号高亮
-        if let parsed = SeriesSeason.parse(activeItem.title) {
-            if found[parsed.season] == nil {
-                found[parsed.season] = (
-                    parsed.season, parsed.label, activeItem
-                )
-            }
-        } else if seriesBase != nil, found[1] == nil {
-            // 当前条目无季标记：剧名即系列名，它本身
-            // 就是第一季（2.3.6），补进菜单
-            found[1] = (1, "第 1 季", activeItem)
         }
         return found.values.sorted { $0.season < $1.season }
     }
@@ -493,188 +481,28 @@ struct DramaDetailView: View {
         return (season, label, entry)
     }
 
-    /// 同系列各季查找（修复轮 30；轮 31 改多路）：当
-    /// 前标题能解析出季标记才查。命中判定 = 系列名
-    /// 一致，或系列头一致（各季副标题常不同，只靠全
-    /// 名互相搜不到——2.1.0 真机《全球死考》第七季没
-    /// 出选季行的根源）；查询两路：系列全名 2 页 +
-    /// 系列头 4 页。同季多条时优先与当前条目同 id
-    /// 的那条。不足两季不显示选季行。失败静默，但结
-    /// 果（含扫描数与命中数）记日记，下次不出选季行
-    /// 时凭日记就能定位卡在哪一环
+    /// 同系列各季查找：只调模块 seasons()，给什么
+    /// 用什么（内容决定归源，宿主不合成）；模块未
+    /// 声明能力/调用失败/不足两季都不显示选季行，
+    /// 不再回退标题搜索建季。结果记日记定位
     @MainActor
     private func lookupSeasons() async {
-        // 选季约定（2.3.5）：优先调模块 seasons()，扁
-        // 平字段直建菜单；不可用/报错/返回空时回退下
-        // 述标题搜索。空数组本身不是错误（短剧多数无
-        // 系列剧），回退后仍不足两季才不显示选季行
-        if provider.manifest.capabilities.contains("seasons") {
-            let fetched = await provider.fetchSeasons(
-                sourceId: activeItem.sourceId
-            )
-            if let items = fetched {
-                let built = buildSeasons(from: items)
-                if built.count >= 2 {
-                    seasons = built
-                    DiaryStore.shared.add(
-                        "选季：模块 seasons() 取回 \(items.count) 项，建菜单 \(built.count) 季"
-                    )
-                    return
-                }
-                DiaryStore.shared.add(
-                    "选季：模块 seasons() 取回 \(items.count) 项、可用 \(built.count) 季，回退标题搜索"
-                )
-            } else {
-                DiaryStore.shared.add(
-                    "选季：模块 seasons() 调用失败，回退标题搜索"
-                )
-            }
-        }
-        // 当前季（修复 2.3.6）：有标记按标记；无标记时
-        // 当前条目本身就是第一季（剧名即系列名），用
-        // 它当查询词找其他季——以前无标记直接 return，
-        // 查找根本不启动，第一季永不出现。
-        // 开头留痕（修复轮 32）：跑没跑、卡哪一环都有据
-        let parsed: SeriesSeason
-        let baseQuery: String
-        if let p = SeriesSeason.parse(activeItem.title) {
-            parsed = p
-            // 解析成功但查询词为空（标题只剩标记本身，
-            // 如只有「S1」）时也留痕，别静默 return
-            // （修复轮 35）
-            guard let q = SeriesSeason.searchQuery(for: activeItem.title)
-            else {
-                DiaryStore.shared.add(
-                    "选季查找：解析为第 \(p.season) 季但查询词为空，不查"
-                )
-                return
-            }
-            baseQuery = q
-            DiaryStore.shared.add(
-                "选季查找开始：《\(activeItem.title)》解析为第 \(p.season) 季"
-            )
-        } else if let base = seriesBase {
-            parsed = SeriesSeason.firstSeason(base: base)
-            let q = activeItem.title.trimmingCharacters(in: .whitespaces)
-            guard !q.isEmpty else {
-                DiaryStore.shared.add("选季查找：标题为空，不查")
-                return
-            }
-            baseQuery = q
-            DiaryStore.shared.add(
-                "选季查找开始：《\(activeItem.title)》无季标记，按第一季查"
-            )
-        } else {
-            DiaryStore.shared.add(
-                "选季查找开始：《\(activeItem.title)》标题无季标记，不查"
-            )
+        guard provider.manifest.capabilities.contains("seasons") else {
+            DiaryStore.shared.add("选季：模块未声明 seasons 能力，不显示选季行")
             return
         }
-        var found: [Int: (season: Int, label: String, entry: DramaItem)] = [:]
-        found[parsed.season] = (parsed.season, parsed.label, activeItem)
-        var queries: [(query: String, maxPage: Int)] = [(baseQuery, 2)]
-        // 全标题原样再搜一路（修复轮 33）：有的模块搜索
-        // 只认完整标题，去标记后的查询反而搜不到东西
-        let fullTitle = activeItem.title.trimmingCharacters(
-            in: .whitespaces
-        )
-        if fullTitle != baseQuery {
-            queries.append((fullTitle, 2))
+        guard let items = await provider.fetchSeasons(
+            sourceId: activeItem.sourceId
+        ) else {
+            DiaryStore.shared.add("选季：模块 seasons() 调用失败，不显示选季行")
+            return
         }
-        if let head = SeriesSeason.headQuery(for: activeItem.title)
-            ?? SeriesSeason.headPart(of: baseQuery),
-           head != baseQuery, head != fullTitle {
-            queries.append((head, 4))
-        }
-        // 当前条系列头只算一次：旧版逐候选 sameHead
-        // 把两侧标题的解析+切头全重跑一遍，扫几百条
-        // 候选就是几百次重复解析
-        let activeHead = SeriesSeason.headQuery(for: activeItem.title)
-            .map { SeriesSeason.normalizeBase($0) }
-        var scanned = 0
-        for plan in queries {
-          for attempt in 0..<3 {
-            do {
-                var page = 1
-                var hasMore = true
-                while hasMore, page <= plan.maxPage {
-                    let result = try await provider.search(
-                        page: page, query: plan.query
-                    )
-                    scanned += result.items.count
-                    for candidate in result.items {
-                        // 季号/标签/系列名（修复 2.3.6）：有标记
-                        // 按标记；无标记但归一化标题与系列名
-                        // 一致时算第一季——以前 parse 不出就
-                        // continue，第一季永不出现。
-                        let hitSeason: Int
-                        let hitLabel: String
-                        let hitBase: String
-                        if let hit = SeriesSeason.parse(candidate.title) {
-                            hitSeason = hit.season
-                            hitLabel = hit.label
-                            hitBase = hit.base
-                        } else if SeriesSeason.isFirstSeasonTitle(
-                            candidate.title, base: parsed.base
-                        ) {
-                            hitSeason = 1
-                            hitLabel = "第 1 季"
-                            hitBase = parsed.base
-                        } else {
-                            continue
-                        }
-                        let sameHead = (activeHead.map { $0.count >= 2 }
-                            ?? false)
-                            && SeriesSeason.headQuery(
-                                for: candidate.title
-                            ).map {
-                                SeriesSeason.normalizeBase($0)
-                            } == activeHead
-                        let sameSeries = hitBase == parsed.base || sameHead
-                        guard sameSeries else { continue }
-                        if let existing = found[hitSeason] {
-                            if candidate.id == activeItem.id {
-                                found[hitSeason] = (
-                                    hitSeason, hitLabel, candidate
-                                )
-                            } else if existing.entry.id != activeItem.id,
-                                      candidate.sourceId
-                                        == existing.entry.sourceId {
-                                continue
-                            }
-                        } else {
-                            found[hitSeason] = (
-                                hitSeason, hitLabel, candidate
-                            )
-                        }
-                    }
-                    hasMore = result.hasMore
-                    page += 1
-                }
-                break
-            } catch {
-                DiaryStore.shared.add(
-                    "选季查找失败（第 \(attempt + 1) 次）：\(error.localizedDescription)"
-                )
-                if attempt < 2 {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                }
-            }
-          }
-        }
+        let built = buildSeasons(from: items)
         DiaryStore.shared.add(
-            "选季查找：《\(activeItem.title)》扫 \(scanned) 条、命中 \(found.count) 季"
+            "选季：模块 seasons() 取回 \(items.count) 项，建菜单 \(built.count) 季"
         )
-        let sorted = found.values.sorted { $0.season < $1.season }
-        if sorted.count >= 2 {
-            seasons = sorted
-        } else {
-            // 不足两季不显示选季行：单独留痕，下次不出
-            // 选季行时一眼就能分清是「没查到」还是「只
-            // 有一季」（修复轮 35；扫/命中数见上一条）
-            DiaryStore.shared.add(
-                "选季不足两季（命中 \(sorted.count) 季），不显示选季行"
-            )
+        if built.count >= 2 {
+            seasons = built
         }
     }
 
@@ -786,6 +614,7 @@ struct DramaDetailView: View {
                     LazyHStack(spacing: 8) {
                         ForEach(0..<groupCount, id: \.self) { group in
                             Button {
+                                Haptics.selection()
                                 selectedGroup = group
                             } label: {
                                 Text(groupLabel(group))
@@ -816,6 +645,7 @@ struct DramaDetailView: View {
                 ForEach(Array(chapters[start..<end].enumerated()), id: \.offset) { offset, chapter in
                     let index = start + offset
                     Button {
+                        Haptics.selection()
                         if downloadMode {
                             Task { await enqueueDownload(chapter: chapter, index: index) }
                         } else {

@@ -34,8 +34,7 @@ struct ModuleProvider {
             .map { category in
                 CatalogCategory(
                     id: category.id,
-                    name: category.name.isEmpty ? category.id : category.name,
-                    recommendable: category.recommendable
+                    name: category.name.isEmpty ? category.id : category.name
                 )
             }
     }
@@ -193,8 +192,12 @@ struct ModuleProvider {
         guard let object = result as? [String: Any] else {
             throw ModuleError.bridge("模块详情格式无效")
         }
+        // detail 缺 drama 不合成空剧：报错呈现（内容归源）
+        guard let dramaDict = object["drama"] as? [String: Any] else {
+            throw ModuleError.bridge("模块详情缺少 drama")
+        }
         let drama = DramaItem.parse(
-            object["drama"] as? [String: Any] ?? [:],
+            dramaDict,
             fallbackSource: manifest.id
         )
         // 章节条数上限（批次 D）：长剧集数远不及此，
@@ -211,9 +214,9 @@ struct ModuleProvider {
     /// seasons(sourceId) → 季列表（选季约定，2.3.5）：
     /// 每项保留完整 drama 并补扁平字段 id/dramaId/
     /// sourceId/title/cover/remark/totalEpisode。返回
-    /// nil = 模块未声明能力、调用失败或形状不对（调
-    /// 用方回退标题搜索）；返回空数组 = 模块说无季
-    /// （调用方同样回退，空数组本身不是错误）。信封
+    /// nil = 模块未声明能力、调用失败或形状不对；
+    /// 返回空数组 = 模块说无季（空数组本身不是错误，
+    /// 调用方不显示选季行、不合成）。信封
     /// {ok,data}、data.items 或直接数组都认
     func fetchSeasons(sourceId: String) async -> [[String: Any]]? {
         guard manifest.capabilities.contains("seasons") else { return nil }
@@ -267,91 +270,7 @@ struct ModuleProvider {
         guard let media = result as? [String: Any] else {
             throw ModuleError.bridge("模块播放结果格式无效")
         }
-        Self.logPlanFieldAudit(media)
         return MediaPlan.parse(media)
-    }
-
-    /// 计划字段审计（修复轮 9）：只把字段名清单记进
-    /// 日记——外层键、变体键（全部变体取并集）、凭据
-    /// 键（外层与变体级 credentials 取并集）——任何
-    /// 字段的**值**都不读、不记。目的：看清模块在
-    /// 计划里实际给了哪些字段，尤其是是否自带解密
-    /// 相关字段；疑似字段只报名字存在，本轮不接线、
-    /// 不使用，等定夺。
-    private static func logPlanFieldAudit(_ media: [String: Any]) {
-        let outerKeys = media.keys.sorted()
-        var variantKeys = Set<String>()
-        var credentialKeys = Set<String>()
-        if let credentials = media["credentials"] as? [String: Any] {
-            credentialKeys.formUnion(credentials.keys)
-        }
-        var variantCount = 0
-        if let variants = media["variants"] as? [[String: Any]] {
-            variantCount = variants.count
-            for variant in variants {
-                variantKeys.formUnion(variant.keys)
-                if let credentials = variant["credentials"] as? [String: Any] {
-                    credentialKeys.formUnion(credentials.keys)
-                }
-            }
-        }
-        var line = "计划字段审计：外层 [\(outerKeys.joined(separator: ", "))]"
-        line += variantCount > 0
-            ? " · 变体×\(variantCount) [\(variantKeys.sorted().joined(separator: ", "))]"
-            : " · 变体 [无]"
-        line += credentialKeys.isEmpty
-            ? " · 凭据 [无]"
-            : " · 凭据 [\(credentialKeys.sorted().joined(separator: ", "))]"
-        DiaryStore.shared.add(line)
-        // 已知密钥字段（修复轮 10 已按老版口径接线）：
-        // cencKey / decryptionKey 是计划自带密钥的正
-        // 规字段，单独记一行——仍然只记名，值只由
-        // MediaPlan 解析在内存里使用
-        let knownKeyFields = ["cencKey", "decryptionKey"]
-        let presentKnown = knownKeyFields.filter {
-            outerKeys.contains($0) || variantKeys.contains($0)
-                || credentialKeys.contains($0)
-        }
-        if !presentKnown.isEmpty {
-            DiaryStore.shared.add(
-                "计划字段审计：含计划自带密钥字段 [\(presentKnown.joined(separator: ", "))]（值不记录，随所选变体使用）"
-            )
-        }
-        // 官方档位表（2.3.0 清晰度补档）：宿主此前从不读
-        // officialTiers；第 2、4 集 variants 只有 4 条时，
-        // 官方表里带地址的 1080P 已由 MediaPlan.parse 补进
-        // variants。此处只记摘要与计数（不记地址值），供下份
-        // 日记证明第 5 档是不是从官方表补来的
-        if let summary = MediaPlan.officialTierSummary(from: media) {
-            var line = "计划字段审计：\(summary)"
-            var counts: [String] = []
-            for key in ["officialTierCount", "officialAddressCount", "officialVariantCount"] {
-                if media[key] != nil {
-                    counts.append("\(key)=\(JSON.dictInt(media[key]))")
-                }
-            }
-            if !counts.isEmpty {
-                line += " · " + counts.joined(separator: " · ")
-            }
-            DiaryStore.shared.add(line)
-        }
-        // 其余疑似解密相关字段名：子串匹配（key/kid/drm/
-        // pssh/license/decrypt/cenc/widevine/fairplay），
-        // 命中只说明「有这个名字」，不取其值
-        let needles = [
-            "key", "kid", "drm", "pssh", "license", "licence",
-            "decrypt", "cenc", "widevine", "fairplay"
-        ]
-        let allNames = outerKeys + variantKeys.sorted() + credentialKeys.sorted()
-        let suspects = Array(Set(allNames.filter { name in
-            !knownKeyFields.contains(name)
-                && needles.contains { name.lowercased().contains($0) }
-        })).sorted()
-        if !suspects.isEmpty {
-            DiaryStore.shared.add(
-                "计划字段审计：发现疑似解密相关字段名 [\(suspects.joined(separator: ", "))]（只记名不取值，本轮不使用）"
-            )
-        }
     }
 
     /// account(command, payload) → 账号命令（资源页暂未用到，保留接口）
