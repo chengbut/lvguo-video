@@ -437,7 +437,7 @@ fun GlassChip(
                     if (highlight > 0f) drawRect(brush, alpha = highlight)
                 }
             }
-            .heightIn(min = LvSpace.touch)
+            .heightIn(min = if (small) 32.dp else LvSpace.touch)
             .semantics {
                 role = Role.Button
                 this.selected = selected

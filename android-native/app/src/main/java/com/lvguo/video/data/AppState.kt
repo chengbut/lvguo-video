@@ -6735,7 +6735,7 @@ class AppState(context: Context) {
                         "，账号侧待写回" +
                             (pushResult?.reason?.takeIf {
                                 it.isNotBlank()
-                            }?.let { "（$it）" } ?: "")
+                            }?.let { "（${it.take(24)}）" } ?: "")
                     pushResult != null ->
                         "，本机历史已合并"
                     else -> ""

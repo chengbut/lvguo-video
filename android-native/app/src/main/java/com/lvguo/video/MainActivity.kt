@@ -50,6 +50,7 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationRail
@@ -1782,7 +1783,7 @@ fun LvguoApp(
                                     Modifier
                                 }
                             )
-                            .padding(horizontal = 16.dp, vertical = 92.dp),
+                            .widthIn(max = 520.dp).padding(start = 16.dp, end = 16.dp, bottom = 92.dp),
                         action = {
                             TextButton(
                                 onClick = { appState.clearMessage() },

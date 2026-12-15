@@ -2412,7 +2412,7 @@ private fun AdultBadge() {
 
 /**
  * 315 模块行小胶囊（参考 iOS ResourcesView capsuleLabel）：
- * 高 32、横垫 14、13sp 半粗单行不截断；普通浅灰底、
+ * 高 32、横垫 11、13sp 半粗单行不截断；普通浅灰底、
  * prominent 深底浅字、destructive 红浅底。资源页模块
  * 动作一律小胶囊，不再 Material 大按钮撑行。
  */
@@ -2452,13 +2452,13 @@ private fun ModuleCapsuleButton(
         }
         Text(
             text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-            color = fg, maxLines = 1,
+            color = fg, maxLines = 1, softWrap = false,
         )
     }
 }
 
 /** 商店模块行（319 对齐 iOS 截图）：名 v版本 成人标 /
- * 简介两行 / 大小 KB，右侧安装·更新·已安装胶囊。 */
+ * 简介一行 / 大小并版本行，右侧安装·更新·已安装胶囊。 */
 @Composable
 private fun StoreModuleCard(
     item: CatalogModuleItem,
@@ -2485,7 +2485,7 @@ private fun StoreModuleCard(
                     )
                     if (module.version.isNotEmpty()) {
                         Text(
-                            "v${module.version}", fontSize = 13.sp,
+                            "v${module.version}" + if (module.sizeBytes > 0) " · ${(module.sizeBytes + 1023) / 1024} KB" else "", fontSize = 12.sp,
                             color = MaterialTheme.colorScheme
                                 .onSurfaceVariant,
                         )
@@ -2499,11 +2499,11 @@ private fun StoreModuleCard(
                         module.description, fontSize = 12.sp,
                         color = MaterialTheme.colorScheme
                             .onSurfaceVariant,
-                        maxLines = 2,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (module.sizeBytes > 0) {
+                if (false && module.sizeBytes > 0) {
                     Spacer(Modifier.height(2.dp))
                     Text(
                         "${(module.sizeBytes + 1023) / 1024} KB",
@@ -2784,7 +2784,7 @@ fun ResourcesScreen(
                                     text = if (storeUpdate.installing) {
                                         "更新中…"
                                     } else {
-                                        "更新到 v" +
+                                        "更新 v" +
                                             storeUpdate.module.version
                                     },
                                     prominent = true,

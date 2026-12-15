@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 352 // 2.7.0 资源页按钮换行卡片压缩手动安装布局同步提示
+        versionCode = 353 // 2.7.0 资源页优化续 首页胶囊压高商店卡一行提示限宽
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
