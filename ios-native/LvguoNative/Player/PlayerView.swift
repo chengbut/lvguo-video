@@ -453,6 +453,10 @@ final class PlaybackKeepAlive {
     private var bridge: PiPBridge?
     private var softwareEngine: PlaybackEngine?
     private var softwareBridge: SoftwarePiPBridge?
+    /// 首页播放触发的退小窗在途标记：停窗后 didStop
+    /// 回来前首页可能连续激活多次，只退一次；adopt
+    /// 新托管时复位
+    private var homeRetireInFlight = false
 
     /// 回到播放界面即刻收窗（应用内小窗规则）：新播
     /// 放页出现时，旧页托管的小窗（非本页两桥）立即
@@ -475,6 +479,70 @@ final class PlaybackKeepAlive {
                 "回到播放界面：收起旧页应用内小窗（软件内核）")
             softwareBridge.stop()
         }
+    }
+
+    /// 首页开始播放时自动退小窗并保存进度（用户定）：
+    /// 小窗还浮在首页上、首页条目又开始出声就是双窗
+    /// 双声。首页正式激活出声前调用——先把小窗当前
+    /// 进度经引擎 onProgress 落历史（会话回调还在，
+    /// 与播放页 saveProgressNow 同口径），再暂停停窗；
+    /// 托管引用留给 onStopped/watchAdoptedStart 按原
+    /// 路释放（软件桥延迟拆除也在那条路上），这里不
+    /// 抢拆。点窗回 App 交接态（窗已关、引擎还被托
+    /// 管续播）同样保存后停播释放。excluding 为首页
+    /// 本条引擎，万一同引擎不误退自己
+    func retireAdoptedPiPForHomePlayback(
+        excluding homeEngine: PlaybackEngine
+    ) {
+        guard !homeRetireInFlight else { return }
+        if let engine, engine !== homeEngine {
+            homeRetireInFlight = true
+            handoverWatch?.cancel()
+            saveAdoptedProgress(engine, software: false)
+            engine.pause()
+            if let bridge, bridge.isActiveOrStarting {
+                bridge.autoStartEnabled = false
+                bridge.stop()
+            } else {
+                bridge?.autoStartEnabled = false
+                self.engine = nil
+                self.bridge = nil
+                homeRetireInFlight = false
+            }
+        }
+        if let softwareEngine, softwareEngine !== homeEngine {
+            homeRetireInFlight = true
+            handoverWatch?.cancel()
+            saveAdoptedProgress(softwareEngine, software: true)
+            softwareEngine.pause()
+            if let softwareBridge,
+               softwareBridge.isActiveOrStarting {
+                softwareBridge.autoStartEnabled = false
+                softwareBridge.stop()
+            } else {
+                softwareBridge?.autoStartEnabled = false
+                softwareBridge?.runDeferredTeardown()
+                self.softwareEngine = nil
+                self.softwareBridge = nil
+                homeRetireInFlight = false
+            }
+        }
+    }
+
+    /// 退小窗前保存进度：位置/时长任一有效就经引擎
+    /// onProgress 落历史，续看从这里接
+    private func saveAdoptedProgress(
+        _ engine: PlaybackEngine, software: Bool
+    ) {
+        guard engine.duration > 0 || engine.currentTime > 0
+        else { return }
+        engine.onProgress?(engine.currentTime, engine.duration)
+        DiaryStore.shared.add(
+            "首页播放：自动退小窗并保存进度《"
+                + "\(engine.currentRequest?.title ?? "未知内容")》"
+                + " \(Int(engine.currentTime))/\(Int(engine.duration)) 秒"
+                + (software ? "（软件内核）" : "")
+        )
     }
 
     /// 离场启动小窗失败兜底：启动在途时页面已走，
@@ -569,6 +637,7 @@ final class PlaybackKeepAlive {
 
     func adopt(_ engine: PlaybackEngine, bridge: PiPBridge) {
         handoverWatch?.cancel()
+        homeRetireInFlight = false
         self.engine = engine
         self.bridge = bridge
         watchAdoptedStart(engine: engine, software: false)
@@ -603,6 +672,7 @@ final class PlaybackKeepAlive {
     /// 并执行延迟拆除，再释放托管。
     func adoptSoftware(_ engine: PlaybackEngine, bridge: SoftwarePiPBridge) {
         handoverWatch?.cancel()
+        homeRetireInFlight = false
         softwareEngine = engine
         softwareBridge = bridge
         watchAdoptedStart(engine: engine, software: true)

@@ -1067,7 +1067,11 @@ final class FeedShadowBox: ObservableObject {
             "推荐流激活：《\(item.title)》内嵌梯子直播第 "
                 + "\(chapter.episodeLabel) 集，跳过详情"
         )
-        if autoplay { engine.claimAudibleFocus() }
+        if autoplay {
+            // 首页播放自动退小窗保存进度（用户定）：出声前先退托管小窗，防双窗双声
+            PlaybackKeepAlive.shared.retireAdoptedPiPForHomePlayback(excluding: engine)
+            engine.claimAudibleFocus()
+        }
         engine.load(effectiveRequest(request), autoplay: autoplay)
         upgradePreviewSessionInBackground(chapter: chapter)
         return .loaded
@@ -1197,7 +1201,11 @@ final class FeedShadowBox: ObservableObject {
             // 载。预热不走本函数（走 loadShadowFrom
             // Caches、autoplay 恒假），autoplay 为假
             // 时同样不调，不误伤影子
-            if autoplay { engine.claimAudibleFocus() }
+            if autoplay {
+                // 首页播放自动退小窗保存进度（用户定）：出声前先退托管小窗，防双窗双声
+                PlaybackKeepAlive.shared.retireAdoptedPiPForHomePlayback(excluding: engine)
+                engine.claimAudibleFocus()
+            }
             engine.load(effectiveRequest(request), autoplay: autoplay)
             return .loaded
         }
@@ -1229,7 +1237,11 @@ final class FeedShadowBox: ObservableObject {
         )
         // 出声仲裁（2.2.16 补，格子侧）：与缓存命中
         // 支同口径，装载出声前先 claim（见上）
-        if autoplay { engine.claimAudibleFocus() }
+        if autoplay {
+            // 首页播放自动退小窗保存进度（用户定）：出声前先退托管小窗，防双窗双声
+            PlaybackKeepAlive.shared.retireAdoptedPiPForHomePlayback(excluding: engine)
+            engine.claimAudibleFocus()
+        }
         engine.load(effectiveRequest(resolved), autoplay: autoplay)
         return .loaded
     }
@@ -3035,6 +3047,8 @@ private struct FeedCellView: View {
                     engine.pause()
                     return
                 }
+                // 首页播放自动退小窗保存进度（用户定）：续播出声前先退托管小窗
+                PlaybackKeepAlive.shared.retireAdoptedPiPForHomePlayback(excluding: engine)
                 engine.claimAudibleFocus()
                 engine.play()
                 // 内嵌单集会话接管后后台升级完整选集
