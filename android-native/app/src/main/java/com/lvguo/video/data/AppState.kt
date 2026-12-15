@@ -1216,8 +1216,15 @@ class AppState(context: Context) {
     ): Boolean {
         val engine = moduleStore.currentEngine() ?: return false
         return try {
+            // 332 残缺分类表(有推荐组、无短剧类型题材组)
+            // 强制模块重拉题材,不吃模块内题材缓存
+            val incomplete = categories.isNotEmpty() &&
+                categories.any { it.group == "推荐" } &&
+                categories.none {
+                    it.group == "短剧类型" || it.group == "题材"
+                }
             val fresh = withContext(Dispatchers.IO) {
-                engine.categories()
+                engine.categories(force = incomplete)
             }
             if (generation != homeGeneration ||
                 fresh.isEmpty()
@@ -1342,8 +1349,21 @@ class AppState(context: Context) {
                 coldHeadHasStream = false
                 startColdRaceIfNeeded()
             }
-            val snapshotCategories = categories.map {
-                CatalogCategory(it.id, it.name, it.group)
+            // 332 残缺分类表不落盘:题材组缺失时存空表,
+            // 下次冷启动走无缓存路重拉类别,残缺表不钉死
+            // 首页(只剩真人/漫/AI/听书)。选中分类保留。
+            val incompleteCats = categories.isNotEmpty() &&
+                categories.any { it.group == "推荐" } &&
+                categories.none {
+                    it.group == "短剧类型" || it.group == "题材"
+                }
+            val snapshotCategories = if (incompleteCats) {
+                DiaryStore.add("首页类别残缺(无题材组)，不落盘缓存")
+                emptyList()
+            } else {
+                categories.map {
+                    CatalogCategory(it.id, it.name, it.group)
+                }
             }
             withContext(Dispatchers.IO) {
                 CatalogCache.save(
@@ -4967,6 +4987,10 @@ class AppState(context: Context) {
     fun moduleAccountAction(
         module: UiModuleItem?,
         forceWebPage: Boolean = false,
+        // 332 账号块同 iOS：已登录时「退出登录」与「登录」
+        // 双钮并存，点「登录」是重新登录/换账号，不许
+        // 误触发退出。
+        forceLogin: Boolean = false,
     ) {
         // 312 切换源用该源登录：不传模块时只认当前源，
         // 不再拿第一个带登录的源顶替、更不堆叠多源入口
@@ -4985,7 +5009,9 @@ class AppState(context: Context) {
             message = "「${target.name}」不支持账号登录/历史同步"
             return
         }
-        if (accountProfiles[target.id]?.loggedIn == true) {
+        if (!forceLogin &&
+            accountProfiles[target.id]?.loggedIn == true
+        ) {
             logoutModuleAccount(target)
             return
         }
@@ -5214,6 +5240,18 @@ class AppState(context: Context) {
                         waitSec * 1000L
                     smsLoginError = ""
                     smsLoginNotice = "验证码已发送，请查收短信"
+                } else if (msg.contains("繁忙")) {
+                    // 332 原生发码被官方风控繁忙(抖音 passport
+                    // 缺官方 SDK 材料):自动切网页登录完成,
+                    // 同 iOS 纯网页路,不让用户卡在弹窗重试
+                    smsLoginNotice = ""
+                    smsLoginError = ""
+                    DiaryStore.add(
+                        "原生发码繁忙，自动切网页登录：模块 ${target.id}",
+                    )
+                    smsLoginBusy = false
+                    smsLoginUseWebPage()
+                    return@launch
                 } else {
                     smsLoginNotice = ""
                     smsLoginError = msg.ifBlank {

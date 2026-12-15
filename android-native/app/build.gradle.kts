@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 331 // 类别行不自动滚到选中项同iOS 行首恒推荐发现题材+类别日记
+        versionCode = 332 // 类别404换片降级+残缺表不缓存 抖音发码繁忙切网页+桌面页默认缩放 账号块同iOS双钮
         versionName = "2.6.2"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

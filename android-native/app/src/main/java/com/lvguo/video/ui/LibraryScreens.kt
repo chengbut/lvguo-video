@@ -1263,20 +1263,23 @@ private fun MineEntryCard(
     }
 }
 
-/** 账号卡胶囊钮：浅色（同步历史）/ 深色（登录）。 */
+/** 账号卡胶囊钮：浅色（同步历史）/ 深色（登录）/
+ * 浅红（退出登录，同 iOS 账号块）。 */
 @Composable
 private fun AccountCapsule(
     text: String,
     dark: Boolean,
+    danger: Boolean = false,
     onClick: () -> Unit,
 ) {
     Box(
         Modifier.clip(RoundedCornerShape(50))
             .background(
-                if (dark) {
-                    MaterialTheme.colorScheme.onSurface
-                } else {
-                    MaterialTheme.colorScheme.onSurface
+                when {
+                    danger -> MaterialTheme.colorScheme.error
+                        .copy(alpha = if (glassDark()) 0.22f else 0.12f)
+                    dark -> MaterialTheme.colorScheme.onSurface
+                    else -> MaterialTheme.colorScheme.onSurface
                         .copy(alpha = if (glassDark()) 0.16f else 0.08f)
                 },
             )
@@ -1286,10 +1289,11 @@ private fun AccountCapsule(
     ) {
         Text(
             text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-            color = if (dark) {
-                MaterialTheme.colorScheme.background
-            } else {
-                MaterialTheme.colorScheme.onSurface
+            maxLines = 1,
+            color = when {
+                danger -> MaterialTheme.colorScheme.error
+                dark -> MaterialTheme.colorScheme.background
+                else -> MaterialTheme.colorScheme.onSurface
             },
         )
     }
@@ -1306,6 +1310,8 @@ fun MineScreen(
     onSettingsChange: (UiSettings) -> Unit = {},
     onOpenResources: () -> Unit = {},
     onModuleLogin: (UiModuleItem) -> Unit = {},
+    // 332 账号块同 iOS：已登录双钮并存，「登录」走重登
+    onModuleRelogin: (UiModuleItem) -> Unit = onModuleLogin,
     onSyncHistory: (UiModuleItem) -> Unit = {},
     onRefreshAccount: () -> Unit = {},
     onDiagnostics: () -> Unit = {},
@@ -1583,15 +1589,25 @@ fun MineScreen(
                             onSyncHistory(currentModule)
                         }
                         Spacer(Modifier.width(8.dp))
-                        AccountCapsule(
+                        // 332 账号块同 iOS：已登录时浅红
+                        // 「退出登录」+ 黑色「登录」双钮并存
+                        // （登录=重新登录/换账号）；未登录只
+                        // 显示黑色「登录」。
+                        if (currentModule.accountLoggedIn) {
+                            AccountCapsule(
+                                "退出登录", dark = false,
+                                danger = true,
+                            ) {
+                                onModuleLogin(currentModule)
+                            }
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        AccountCapsule("登录", dark = true) {
                             if (currentModule.accountLoggedIn) {
-                                "退出登录"
+                                onModuleRelogin(currentModule)
                             } else {
-                                "登录"
-                            },
-                            dark = true,
-                        ) {
-                            onModuleLogin(currentModule)
+                                onModuleLogin(currentModule)
+                            }
                         }
                     }
                 }

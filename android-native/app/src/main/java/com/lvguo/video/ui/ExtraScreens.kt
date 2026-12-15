@@ -129,7 +129,17 @@ fun LoginWebViewScreen(
     var autoRetryCount by remember { mutableStateOf(0) }
     // 主框架出错后紧跟的 onPageFinished 不许把错误文案清掉
     var httpErrorPending by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().imePadding().lvEntrance()) {
+    // 332 桌面登录页同 iOS 默认缩放/滚动:键盘不收缩
+    // WebView(imePadding 双重收缩会把 fixed 登录模态
+    // 顶部手机号行裁出屏外),移动页保持 imePadding。
+    Column(
+        Modifier.fillMaxSize()
+            .then(
+                if (desktopLoginPage) Modifier
+                else Modifier.imePadding(),
+            )
+            .lvEntrance(),
+    ) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -201,7 +211,10 @@ fun LoginWebViewScreen(
                     // 325 桌面登录页整页缩到屏宽内显示全，
                     // 并允许双指放大拖看；移动登录页仍不
                     // overview、不缩放，防输入框错位。
-                    settings.loadWithOverviewMode = desktopLoginPage
+                    // 332 桌面页不用 overview 整页缩(与官方
+                    // fixed 模态打架、顶部被裁):同 iOS
+                    // WKWebView 默认排版+双指缩放+页面滚动
+                    settings.loadWithOverviewMode = false
                     settings.setSupportZoom(desktopLoginPage)
                     settings.builtInZoomControls = desktopLoginPage
                     settings.displayZoomControls = false
@@ -397,7 +410,7 @@ fun LoginWebViewScreen(
                             }
                             CookieManager.getInstance().flush()
                             logFinalPath(finishedUrl)
-                            if (desktopLoginPage && view != null) {
+                            if (false && desktopLoginPage && view != null) {
                                 // 325 桌面页若带 device-width
                                 // viewport，overview 是 no-op、
                                 // user-scalable 还会锁缩放，弹窗
@@ -568,11 +581,8 @@ fun LoginWebViewScreen(
                         }
                     }
                     if (desktopLoginPage) {
-                        // 0 = 按 overview 自动算初始缩放，
-                        // 桌面页首屏完整落进屏宽
-                        setInitialScale(0)
                         DiaryStore.add(
-                            "登录页桌面适配：overview 整页适配 + 双指缩放",
+                            "登录页桌面适配：默认排版 + 双指缩放 + 滚动",
                         )
                     }
                     tag = url
@@ -584,12 +594,10 @@ fun LoginWebViewScreen(
                     // 325 同位置换登录目标时设置跟新页走，
                     // 不沿用上一页的 UA/overview/缩放
                     view.settings.userAgentString = effectiveUa
-                    view.settings.loadWithOverviewMode =
-                        desktopLoginPage
+                    view.settings.loadWithOverviewMode = false
                     view.settings.setSupportZoom(desktopLoginPage)
                     view.settings.builtInZoomControls =
                         desktopLoginPage
-                    if (desktopLoginPage) view.setInitialScale(0)
                     view.tag = url
                     view.loadUrl(url)
                 }
