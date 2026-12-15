@@ -1,12 +1,12 @@
 {
   "id": "ai2048",
   "name": "2048AI短剧",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048-1.0.12.zip",
-  "sha256": "65f298595ac33ffaac7918eb168bf5046f34e87d894c21d23a9a0e7d22b8ba1a",
-  "size": 13602,
-  "released_at": "2026-12-14T17:58:00.714476+00:00",
-  "note": "1.0.12：取流双代理线（官方 m3u8/proxy 主线+decode 备线，砍 CDN 直连死线），全路径总预算/失败降级/stale 兜底，动态分类+三榜单+搜索联想，官方变化自适应（字段多候选/参数降级/主站发现新域名/备用域名种子），封面分档"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ai2048-1.0.13.zip",
+  "sha256": "440dd08e88e018ca68a6174af55f81bef9fc31ad7b22feb53cc9941f781d0e2c",
+  "size": 13924,
+  "released_at": "2026-12-15T10:49:51.144606+00:00",
+  "note": "1.0.13 搜索优化：联想与正式搜索统一缓存互预热、联想预算2.5s、搜索总上限12s、域名发现只在快速全败时触发"
 }
