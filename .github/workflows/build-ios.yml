@@ -26,54 +26,54 @@ concurrency:
 jobs:
   build:
     strategy:
-        fail-fast: false
-        matrix:
-          os: [macos-15, macos-26]
-      runs-on:  ${{ matrix.os }}
-      timeout-minutes: 45
-      steps:
-        - uses: actions/checkout@v4
-  
-        - name: Select newest Xcode
-          run: |
-            ls -d /Applications/Xcode*.app || true
-            XCODE_APP="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1)"
-            if [ -n "$XCODE_APP" ]; then
-              echo "Selecting $XCODE_APP"
-              sudo xcode-select -s "$XCODE_APP"
-            fi
-            xcodebuild -version
-            xcrun --sdk iphoneos --show-sdk-version
-  
-        - name: Build (unsigned)
-          working-directory: ios-native
-          run: bash ci-build.sh
-  
-        - name: Surface build errors as annotations
-          if: failure()
-          working-directory: ios-native
-          run: |
-            if [ -f build.log ]; then
-              grep -E "error:|BUILD FAILED|The following build commands failed" build.log | head -n 8 | while IFS= read -r line; do
-                esc="$(printf '%s' "$line" | sed 's/%/%25/g; s/\r/%0D/g')"
-                echo "::error::$esc"
-              done
-            fi
-  
-        - name: Package unsigned IPA
-          working-directory: ios-native
-          run: |
-            APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/LvguoNative.app"
-            test -d "$APP_PATH"
-            rm -rf Payload lvguo-native-unsigned.ipa
-            mkdir -p Payload
-            cp -R "$APP_PATH" Payload/
-            /usr/bin/zip -9 -qry lvguo-native-unsigned.ipa Payload
-            ls -lh lvguo-native-unsigned.ipa
-  
-        - name: Upload artifact
-          uses: actions/upload-artifact@v4
-          with:
-            name: lvguo-native-ios-unsigned
-            path: ios-native/lvguo-native-unsigned.ipa
-            if-no-files-found: error
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on:  ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          XCODE_APP="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1)"
+          if [ -n "$XCODE_APP" ]; then
+            echo "Selecting $XCODE_APP"
+            sudo xcode-select -s "$XCODE_APP"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build (unsigned)
+        working-directory: ios-native
+        run: bash ci-build.sh
+
+      - name: Surface build errors as annotations
+        if: failure()
+        working-directory: ios-native
+        run: |
+          if [ -f build.log ]; then
+            grep -E "error:|BUILD FAILED|The following build commands failed" build.log | head -n 8 | while IFS= read -r line; do
+              esc="$(printf '%s' "$line" | sed 's/%/%25/g; s/\r/%0D/g')"
+              echo "::error::$esc"
+            done
+          fi
+
+      - name: Package unsigned IPA
+        working-directory: ios-native
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/LvguoNative.app"
+          test -d "$APP_PATH"
+          rm -rf Payload lvguo-native-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          /usr/bin/zip -9 -qry lvguo-native-unsigned.ipa Payload
+          ls -lh lvguo-native-unsigned.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lvguo-native-ios-unsigned
+          path: ios-native/lvguo-native-unsigned.ipa
+          if-no-files-found: error
