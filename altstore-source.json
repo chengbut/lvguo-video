@@ -16,11 +16,11 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "80",
+          "buildVersion": "81",
           "date": "2026-12-15",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.6.0/lvguo-2.6.0-ios-unsigned.ipa",
           "localizedDescription": "2.6.0：新增模块仓库（面板内直接拉取/更新模块）、全部模块适配（榜单/搜索联想/备用线路/退出登录/封面分档）、精简优化（删无用代码、撤内置旧模块、内存与包大小优化）",
-          "size": 14765590,
+          "size": 14779840,
           "version": "2.6.0"
         },
         {
