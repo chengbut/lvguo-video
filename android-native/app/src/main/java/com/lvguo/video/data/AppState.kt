@@ -1945,7 +1945,17 @@ class AppState(context: Context) {
             if (ts > 0 && System.currentTimeMillis() - ts >
                 30L * 24 * 3600 * 1000
             ) continue
-            // 映射源已卸载/停用就不认，重新预找
+            // 映射源已卸载/停用就不认，重新预找；
+            // 18+严格隔离：别名源成人标与抖音不一致不认
+            val candidateModule = moduleStore.modules
+                .firstOrNull { it.id == source }
+            val douyinAdult = moduleStore.modules
+                .firstOrNull { it.id == "douyin" }
+                ?.manifest?.adult == true
+            if (candidateModule == null ||
+                (candidateModule.manifest?.adult == true) !=
+                douyinAdult
+            ) continue
             if (moduleStore.engineFor(source) == null) continue
             out.add(
                 UiDrama(
@@ -2316,12 +2326,17 @@ class AppState(context: Context) {
             ?: drama.totalEpisodes
         val douyinSeason = agg6Season(drama.title)
         // 找源顺序：红果→西饭→黄果→ai2048→taiav；
-        // 成人标源已装且启用即用户自选，纳入找源
+        // 18+严格隔离：抖音非18+只在非18+源间换，
+        // 18+源只许18+间换，绝不跨界顶集
         val sourceOrder = listOf(
             "lvguo", "xifan", "hgai", "ai2048", "taiav",
         )
+        val douyinAdult = moduleStore.modules
+            .firstOrNull { it.id == "douyin" }
+            ?.manifest?.adult == true
         val modules = moduleStore.modules.filter {
-            it.enabled && it.isUsable && it.id != "douyin"
+            it.enabled && it.isUsable && it.id != "douyin" &&
+                (it.manifest?.adult == true) == douyinAdult
         }.sortedBy {
             sourceOrder.indexOf(it.id)
                 .takeIf { idx -> idx >= 0 } ?: 99
