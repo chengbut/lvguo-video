@@ -89,6 +89,29 @@ fun LoginWebViewScreen(
         listOf("Mobile", "Android", "iPhone", "iPad").none {
             effectiveUa.contains(it, ignoreCase = true)
         }
+    // 349 抖音桌面主页(/user/self)登录模态在安卓窄视口
+    // 里居中于980宽画布,344-348改视口/钉卡片全没命中,
+    // 348弹窗直接没了。改走 sso 专用 passport 页:自带
+    // width=device-width viewport(2026-12-16实测200),
+    // 按屏宽排版同iOS,扫码/验证码都在页内,不再注入
+    // 模态修正JS。cookie域.douyin.com,关页整串导出。
+    val loginUri = runCatching { Uri.parse(url) }.getOrNull()
+    val effectiveUrl = if (
+        desktopLoginPage &&
+        (loginUri?.host ?: "").endsWith("douyin.com") &&
+        loginUri?.host != "sso.douyin.com"
+    ) {
+        "https://sso.douyin.com/?service=" +
+            "https%3A%2F%2Fwww.douyin.com"
+    } else {
+        url
+    }
+    val ssoLoginPage = runCatching {
+        Uri.parse(effectiveUrl).host
+    }.getOrNull() == "sso.douyin.com"
+    // sso页有meta视口:wide viewport认meta按屏宽排,
+    // 不走桌面页关wide+钉缩放+模态JS那套
+    val desktopModalPage = desktopLoginPage && !ssoLoginPage
     fun closeWithCookies() {
         if (cookieHosts.isEmpty()) {
             onClose("", effectiveUa)
@@ -102,7 +125,7 @@ fun LoginWebViewScreen(
         val merged = LinkedHashMap<String, String>()
         for (host in cookieHosts) {
             val bare = host.removePrefix("*.")
-            for (candidate in listOf(bare, "www.$bare")) {
+            for (candidate in listOf(bare, "www.$bare", "sso.$bare")) {
                 val header = manager.getCookie(
                     "https://$candidate/",
                 ) ?: continue
@@ -154,7 +177,7 @@ fun LoginWebViewScreen(
                 Text("$moduleName 登录", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                 Text(
                     loadError.ifEmpty {
-                        if (desktopLoginPage) {
+                        if (desktopModalPage) {
                             "登录在模块自己的页面内完成，可双指缩放；" +
                                 "登录成功后点「完成」"
                         } else {
@@ -182,7 +205,7 @@ fun LoginWebViewScreen(
                 TextButton(onClick = {
                     loadError = ""
                     autoRetryCount = 0
-                    loginWebViewRef?.loadUrl(url)
+                    loginWebViewRef?.loadUrl(effectiveUrl)
                 }) { Text("重新加载") }
             }
         }
@@ -214,7 +237,7 @@ fun LoginWebViewScreen(
                     // （真机截图）。关掉后布局视口=WebView
                     // dp 宽，同 iOS WKWebView 窄视口排版，
                     // 模态按屏宽居中。移动页有 meta，保持开。
-                    settings.useWideViewPort = !desktopLoginPage
+                    settings.useWideViewPort = !desktopModalPage
                     // 332 桌面页不用 overview 整页缩(与官方
                     // fixed 模态打架、顶部被裁):同 iOS
                     // WKWebView 默认排版+双指缩放+页面滚动；
@@ -228,7 +251,7 @@ fun LoginWebViewScreen(
                     settings.textZoom = 100
                     // 347 初始缩放钉100:双指缩放残留会让
                     // 视口翻倍(日记720x1376),模态定位全错
-                    if (desktopLoginPage) setInitialScale(100)
+                    if (desktopModalPage) setInitialScale(100)
                     settings.layoutAlgorithm =
                         WebSettings.LayoutAlgorithm.NORMAL
                     isFocusable = true
@@ -277,7 +300,7 @@ fun LoginWebViewScreen(
                         target: WebView,
                         logResult: Boolean,
                     ) {
-                        if (!desktopLoginPage) return
+                        if (!desktopModalPage) return
                         val script = """
                             (function(){try{
                             var fix=function(){
@@ -585,7 +608,7 @@ fun LoginWebViewScreen(
                                     val webView = view
                                     val delayMs = 1500L * autoRetryCount
                                     webView?.postDelayed(
-                                        { webView.loadUrl(url) }, delayMs,
+                                        { webView.loadUrl(effectiveUrl) }, delayMs,
                                     )
                                 } else {
                                     loadError = "登录页打开失败" +
@@ -633,7 +656,7 @@ fun LoginWebViewScreen(
                             // 晚出现靠 JS 内 observer/定时，
                             // 这里再延迟重注入两次兜底（SPA
                             // 跳 passport 子域会再走一遍）。
-                            if (desktopLoginPage && view != null) {
+                            if (desktopModalPage && view != null) {
                                 injectDesktopModalFix(view, true)
                                 view.postDelayed(
                                     {
@@ -779,29 +802,34 @@ fun LoginWebViewScreen(
                             return true
                         }
                     }
-                    if (desktopLoginPage) {
+                    if (desktopModalPage) {
                         DiaryStore.add(
                             "登录页桌面适配：默认排版 + 双指缩放 + " +
                                 "模态顶部对齐限高滚动",
                         )
                     }
-                    tag = url
-                    loadUrl(url)
+                    tag = effectiveUrl
+                    if (ssoLoginPage) {
+                        DiaryStore.add(
+                            "登录页切sso专用页：host=sso.douyin.com",
+                        )
+                    }
+                    loadUrl(effectiveUrl)
                 }
             },
             update = { view ->
-                if (view.tag != url) {
+                if (view.tag != effectiveUrl) {
                     // 325 同位置换登录目标时设置跟新页走，
                     // 不沿用上一页的 UA/overview/缩放
                     view.settings.userAgentString = effectiveUa
                     view.settings.useWideViewPort =
-                        !desktopLoginPage
+                        !desktopModalPage
                     view.settings.loadWithOverviewMode = false
                     view.settings.setSupportZoom(desktopLoginPage)
                     view.settings.builtInZoomControls =
                         desktopLoginPage
-                    view.tag = url
-                    view.loadUrl(url)
+                    view.tag = effectiveUrl
+                    view.loadUrl(effectiveUrl)
                 }
             },
             // 312 关键：Column 里 fillMaxSize = 占满整屏高，
