@@ -388,16 +388,20 @@ struct MineView: View {
                 .font(.subheadline.weight(.medium))
                 .lineLimit(1)
             Spacer(minLength: 8)
-            // 所有源都加同步历史（与安卓 320 同口径）：
-            // 抖音没声明 history 能力旧门控把按钮藏了，
-            // 现无条件显示，无云端历史的源同步本机
-            Button {
-                Task { await invokeSyncHistory(module) }
-            } label: {
-                capsuleLabel("同步历史", busy: syncingModuleId == module.id)
+            // 同步历史只认 history 能力（用户定：只有
+            // 绿果/抖音带账号同步，其他源不显示）；
+            // 抖音补声明 history 后显示
+            if module.manifest?.hasHistoryCapability == true {
+                Button {
+                    Task { await invokeSyncHistory(module) }
+                } label: {
+                    capsuleLabel(
+                        "同步历史", busy: syncingModuleId == module.id
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(syncingModuleId != nil)
             }
-            .buttonStyle(.plain)
-            .disabled(syncingModuleId != nil)
             // 退出登录：仅已登录且模块有账号体系时出
             // 现（没声明登录的模块不显示）；先确认再退
             if loggedInModuleIds.contains(module.id),
@@ -597,13 +601,16 @@ struct MineView: View {
             if loggedInModuleIds.contains(module.id) {
                 Haptics.success()
             }
-            // 登录后自动同步一次（所有源，与安卓同口径）
-            await invokeSyncHistory(module)
+            // 登录后自动同步一次（只认 history 能力，
+            // 无账号同步的源不触发）
+            if module.manifest?.hasHistoryCapability == true {
+                await invokeSyncHistory(module)
+            }
         }
     }
 
     /// 同步历史：共享入口 HistorySyncRunner（与资源
-    /// 页每个源、安卓 syncHistory 同一条逻辑）
+    /// 页、安卓 syncHistory 同一条逻辑）
     private func invokeSyncHistory(_ module: InstalledModule) async {
         syncingModuleId = module.id
         defer { syncingModuleId = nil }

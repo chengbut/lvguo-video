@@ -282,23 +282,25 @@ struct ResourcesView: View {
                     .buttonStyle(.plain)
                     .disabled(!module.enabled || invokingLoginId != nil)
                 }
-                // 所有源都加同步历史（与安卓 320 同口
-                // 径）：抖音没声明 history 能力旧版资源
-                // 页根本没有同步按钮，现每源无条件显示，
-                // 登录后点它拉云端合并、无云端同步本机
-                Button {
-                    Task { await invokeSyncHistory(module) }
-                } label: {
-                    if syncingHistoryId == module.id {
-                        capsuleLabel("同步中…", busy: true)
-                    } else {
-                        capsuleLabel(
-                            "同步历史", systemImage: "arrow.triangle.2.circlepath"
-                        )
+                // 同步历史只认 history 能力（用户定：只
+                // 有绿果/抖音带账号同步，其他源不显示
+                // 同步按钮）；抖音补声明 history 后显示
+                if module.manifest?.hasHistoryCapability == true {
+                    Button {
+                        Task { await invokeSyncHistory(module) }
+                    } label: {
+                        if syncingHistoryId == module.id {
+                            capsuleLabel("同步中…", busy: true)
+                        } else {
+                            capsuleLabel(
+                                "同步历史",
+                                systemImage: "arrow.triangle.2.circlepath"
+                            )
+                        }
                     }
+                    .buttonStyle(.plain)
+                    .disabled(!module.enabled || syncingHistoryId != nil)
                 }
-                .buttonStyle(.plain)
-                .disabled(!module.enabled || syncingHistoryId != nil)
                 Button(role: .destructive) {
                     pendingDelete = module
                 } label: {
@@ -417,9 +419,11 @@ struct ResourcesView: View {
             let session = await provider.pullSession(payload: payload)
             if (session?["loggedIn"] as? Bool) == true {
                 Haptics.success()
-                // 登录后自动同步一次历史（与安卓同口径）
+                // 登录后自动同步一次历史（只认 history
+                // 能力，无账号同步的源不触发）
                 if let module = store.modules
-                    .first(where: { $0.id == moduleId }) {
+                    .first(where: { $0.id == moduleId }),
+                   module.manifest?.hasHistoryCapability == true {
                     message = await HistorySyncRunner.run(
                         module: module, provider: provider,
                         historyStore: historyStore
