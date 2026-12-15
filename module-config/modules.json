@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "4.0.9 搜索提速:结果充足单请求返回(串行7→1)/不重试退避/预算总8s单页5s联想1.2s/补季减半。",
+      "description": "类别404换片",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "7619737c34e68ffeeb6045201e267880483a833fe7e3933c509cc54cb4114260",
-      "size": 282905,
+      "sha256": "a88381a4afd603369411b0768f1f3bc59fa8eaa84cb5950c082b7acf9747ab18",
+      "size": 282529,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.9"
+      "version": "4.0.10"
     },
     {
       "adult": true,
