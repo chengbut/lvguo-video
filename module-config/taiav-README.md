@@ -6,7 +6,9 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/taiav-latest.json
 
-当前版本 1.1.8，sha256 `61a5cd290cb30b15ebc7b321f871d1cbaca36d7da7e92a681fcd572b6524a06d`。
+当前版本 1.1.9，sha256 `efb5062a7e6a6b8835999708e83ac8a24e1b401636da362051ddc8532e79984d`。
+
+1.1.9：搜索 stale 直返、perBase 3s+失败线冷却、本地标题索引联想、不触发逐条补抓详情。
 
 1.1.8：搜索提速（缓存新鲜期 30 分钟、空结果缓存、快线优先、解析去双份、无结果页识别）。
 
