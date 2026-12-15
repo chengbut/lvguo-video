@@ -810,8 +810,12 @@ struct HomeView: View {
         // 冷启动首帧闸：推荐流撤盖前封面只预取前
         // 6 条（首条封面 + 紧邻几条够看），不与首
         // 条视频抢带宽；撤盖回调再补全量窗口
-        let window = showsFeed && !feedFirstFrameLifted
-            ? 6 : 42
+        // 推荐流只预取紧邻 12 条封面（抖音卡顿修复）：
+        // 流内一屏一条，42 条封面下载+解码与影子预热/
+        // 整集预下同抢带宽 CPU，滑动掉帧；网格一屏
+        // 多条保留 42
+        let window = showsFeed
+            ? (feedFirstFrameLifted ? 12 : 6) : 42
         let end = min(start + window, items.count)
         CoverImageCache.prefetch(
             urls: items[start..<end].compactMap {

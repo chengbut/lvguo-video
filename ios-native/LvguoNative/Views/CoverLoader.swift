@@ -176,7 +176,7 @@ final class CoverImageCache {
                 // （AVIF/错误页）也算失败，换请求头变体
                 // 重试，而不是拿着坏数据直接灰格
                 await Self.downloadGate.acquire(
-                    highPriority: priority != .background
+                    highPriority: priority == .userInitiated
                 )
                 let downloaded = await Self.downloadDecoded(
                     url, maxPixelSize: maxPixelSize
@@ -489,6 +489,9 @@ struct CoverImageView: View {
     // 约 330px，384 足够清晰；单张解码内存比 512
     // 少约 44%。feed/播放页背景显式传 720 不受影响
     var maxPixelSize: CGFloat = 384
+    /// 加载优先级：推荐流非当前条传 .utility，封面
+    /// 下载/解码让位当前条播放与影子预热
+    var priority: TaskPriority = .userInitiated
 
     @State private var image: UIImage?
     @State private var fadedIn = false
@@ -526,7 +529,8 @@ struct CoverImageView: View {
         image = nil
         fadedIn = false
         let loaded = await CoverImageCache.shared.load(
-            url: url, maxPixelSize: maxPixelSize
+            url: url, maxPixelSize: maxPixelSize,
+            priority: priority
         )
         guard !Task.isCancelled, let loaded else { return }
         image = loaded

@@ -1014,7 +1014,8 @@ final class FeedShadowBox: ObservableObject {
     /// 与带宽（在途合并已消掉重复请求，这里只是错
     /// 开装载时刻，不是节流）
     func startPreheat() {
-        guard isCandidate, !isActiveItem, !started, !preheating,
+        guard isCandidate, candidateOffset == 1,
+              !isActiveItem, !started, !preheating,
               !context.gate.suspended else { return }
         preheating = true
         // 影子身份（2.2.6 线 1）：开流前先把声音掐掉
@@ -2002,8 +2003,13 @@ struct StationFeedView: View {
                 for: ahead, context: shadowContext
             )
             box.noteBecameCandidate(offset: offset)
-            // 冷启动首帧闸：撤盖前只登记候选、不预热
-            if firstFrameLifted {
+            // 冷启动首帧闸：撤盖前只登记候选、不预热。
+            // 影子引擎只预热 +1（抖音卡顿修复）：+2 只做
+            // 详情/地址/整集数据预取，不再开第二个引擎
+            // 离屏解码——双影子+当前条三路解码/取流同抢
+            // CPU 与带宽，滑动帧率被拖垮；滑到时 +2 变
+            // +1 再预热，地址缓存已热、接管不冷
+            if firstFrameLifted, offset == 1 {
                 box.startPreheat()
             }
         }
@@ -2131,14 +2137,18 @@ private struct FeedCellView: View {
     /// window（与播放页 windowSafeInsets 同源：本视图
     /// 链整体 ignoresSafeArea，SwiftUI 安全区恒为 0
     /// 不可用）；取不到窗口回落 34
-    private var feedBottomInset: CGFloat {
+    // 安全区底边距进程内只算一次：引擎每 0.5 秒发布
+    // 进度触发格子 body 重算，旧版每次都遍历
+    // connectedScenes 查窗口，纯浪费主线程
+    private static let cachedBottomInset: CGFloat = {
         let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
         let scene = scenes.first { $0.activationState == .foregroundActive }
             ?? scenes.first
         let bottom = scene?.keyWindow?.safeAreaInsets.bottom ?? 34
         return bottom + 62
-    }
+    }()
+    private var feedBottomInset: CGFloat { Self.cachedBottomInset }
 
     /// 画面填充：竖屏内容裁切铺满（红果式全屏观感），
     /// 横屏内容等比适配不裁切；尺寸未知前按竖屏处理
@@ -2192,7 +2202,8 @@ private struct FeedCellView: View {
                           !isLandscapeContent {
                     CoverImageView(
                         url: CoverURL.make(item.coverURL),
-                        maxPixelSize: 720
+                        maxPixelSize: 720,
+                        priority: isActive ? .userInitiated : .utility
                     )
                     // 封面按条目尺寸钉死（修复轮 20）：不再用
                     // maxWidth/.infinity 吃协商尺寸
@@ -2282,7 +2293,8 @@ private struct FeedCellView: View {
                 } else if !item.coverURL.isEmpty {
                     CoverImageView(
                         url: CoverURL.make(item.coverURL),
-                        maxPixelSize: 720
+                        maxPixelSize: 720,
+                        priority: isActive ? .userInitiated : .utility
                     )
                     .frame(width: cellSize.width, height: cellSize.height)
                     .clipped()

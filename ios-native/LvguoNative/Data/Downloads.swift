@@ -1603,6 +1603,15 @@ final class LocalFileServer {
         let busy = !activeFullWarmers.isEmpty
         if busy, !alreadyActive {
             queuedFullWarms.append(request)
+            // 队列封顶 2（抖音卡顿修复）：推荐流每滑一
+            // 条就排 +1/+2 两整集，旧版队列无上限、过期
+            // 条目也照下到底，整集下载长期与当前播放抢
+            // 带宽。只留最近 2 条，滑过的直接丢弃
+            if queuedFullWarms.count > 2 {
+                queuedFullWarms.removeFirst(
+                    queuedFullWarms.count - 2
+                )
+            }
         }
         let claimed = !alreadyActive && !busy
         if claimed {
