@@ -1104,7 +1104,7 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalItemSpacing = 18.dp) {
                     staggeredItemsIndexed(rankingItems, key = { _, it -> it.drama.id }) { index, item ->
-                        LaunchedEffect(index, rankingItems.size) {
+                        LaunchedEffect(index, rankingItems.size, rankingHasMore, rankingLoading) {
                             if (rankingHasMore && !rankingLoading &&
                                 index >= rankingItems.size - 6) {
                                 onLoadMoreRankings()
@@ -1397,7 +1397,7 @@ fun HomeScreen(
             ) {
                 itemsIndexed(items, key = { _, it -> it.id }) { index, drama ->
                     // 分页提前量（对齐 iOS）：滚到距尾部约两行就预拉下一页
-                    LaunchedEffect(index, items.size) {
+                    LaunchedEffect(index, items.size, hasMore, loading) {
                         if (hasMore && !loading &&
                             index >= items.size - 6
                         ) {

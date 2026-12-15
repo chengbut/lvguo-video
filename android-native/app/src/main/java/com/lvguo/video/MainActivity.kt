@@ -980,8 +980,10 @@ fun LvguoApp(
                                         .only(WindowInsetsSides.Top)
                                 )
                                 .windowInsetsPadding(
-                                    WindowInsets.navigationBars
-                                        .union(WindowInsets.ime)
+                                    (if (login != null)
+                                        WindowInsets.navigationBars
+                                    else WindowInsets.navigationBars
+                                        .union(WindowInsets.ime))
                                         .only(WindowInsetsSides.Bottom)
                                 )
                                 // 261: 横屏三键导航在侧边，补水平 inset

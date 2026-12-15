@@ -1327,6 +1327,7 @@ class AppState(context: Context) {
         selectedCategoryId = category.id
         val generation = ++homeGeneration
         homeWarning = ""
+        homeLoading = true
         scope.launch {
             loadFirstPage(generation = generation, keepItemsOnFailure = false)
         }
@@ -6082,7 +6083,7 @@ class AppState(context: Context) {
                     (profile.profilePending ||
                         profile.name.isBlank() ||
                         profile.avatarUrl.isBlank()))
-            val interval = if (incomplete) 30_000L else 300_000L
+            val interval = if (incomplete) 1_800_000L else 300_000L
             if (now - (accountRefreshAt[module.id] ?: 0L) >= interval) {
                 accountRefreshAt[module.id] = now
                 refreshAccountStatus(module.id)
@@ -6377,7 +6378,6 @@ class AppState(context: Context) {
                         msg.ifBlank { "未知错误" } +
                         "，本机 $local 条已保留、未完成同步"
                 }
-                refreshAccountStatus(module.id)
             } finally {
                 historySyncRunning.remove(module.id)
             }

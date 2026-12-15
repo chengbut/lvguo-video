@@ -1602,10 +1602,8 @@ fun MineScreen(
                             }
                             Spacer(Modifier.width(8.dp))
                         }
-                        AccountCapsule("登录", dark = true) {
-                            if (currentModule.accountLoggedIn) {
-                                onModuleRelogin(currentModule)
-                            } else {
+                        if (!currentModule.accountLoggedIn) {
+                            AccountCapsule("登录", dark = true) {
                                 onModuleLogin(currentModule)
                             }
                         }

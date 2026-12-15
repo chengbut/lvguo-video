@@ -141,6 +141,9 @@ object DiaryStore {
         var rewrite: List<Entry>? = null
         val seq: Long
         synchronized(lock) {
+            // 339 同文案连续失败只记一条，防404刷屏冲掉现场
+            val last = ring.lastOrNull()?.text
+            if (last != null && last.substringAfter("] ", "") == line) return
             seq = nextSeq
             nextSeq += 1
             ring.add(Entry(seq, entry))
@@ -565,34 +568,14 @@ class DiaryUploader(
         val snapshotMaxSeq = snapshot.lastOrNull()?.seq ?: 0L
         var watermark = prefs.getLong(WATERMARK_KEY, NO_WATERMARK)
         var firstUpload = false
-        // 日记#238→#240：环满 500 行后旧版全文哈希迁移必败
-        // （头部已截断，前缀哈希算不出），回退全量把已发的
-        // 500 行整批重发。哈希对不上时用环内最后一条
-        // 「已发送」自记行作锚点兜底：该行只在旧版成功后
-        // 写入，其后才是未发内容；发送从锚点前 30 行重叠
-        // 开始，覆盖旧版发送期间插入、未进快照的行防漏。
-        // 无锚点（从未成功发过/标记已截断出环）保持全量，
-        // 不丢行。
-        var anchorSeq: Long? = null
         if (watermark == NO_WATERMARK) {
             val migrated = migrateWatermarkFromHash(snapshot)
             if (migrated != null) {
                 watermark = migrated
-                prefs.edit().putLong(WATERMARK_KEY, watermark)
-                    .commit()
+                prefs.edit().putLong(WATERMARK_KEY, watermark).apply()
             } else {
-                val anchor = snapshot.lastOrNull {
-                    SENT_MARKER.containsMatchIn(it.text)
-                }
-                if (anchor != null) {
-                    anchorSeq = anchor.seq
-                    watermark = (anchor.seq - 31).coerceAtLeast(0L)
-                    prefs.edit().putLong(WATERMARK_KEY, watermark)
-                        .commit()
-                } else {
-                    watermark = 0L
-                    firstUpload = true
-                }
+                watermark = 0L
+                firstUpload = true
             }
         }
         val watermarkInvalid = watermark > snapshotMaxSeq &&
@@ -602,26 +585,11 @@ class DiaryUploader(
         } else {
             snapshot.filter { it.seq > watermark }
         }
-        val anchor = anchorSeq
-        val hasRealNew = if (anchor != null) {
-            // 重叠段本身不算新增（防无新内容也发一遍）；
-            // 但重叠段里有失败行时要发，那可能是旧版发送
-            // 期间插入、从未上报的故障记录。
-            pending.any { it.seq > anchor && !isSelfLog(it.text) } ||
-                pending.any {
-                    it.seq <= anchor && isFailureLine(it.text)
-                }
-        } else {
-            pending.any { !isSelfLog(it.text) }
-        }
+        val hasRealNew = pending.any { !isSelfLog(it.text) }
         val hasUnsentFailure = pending.any { isFailureLine(it.text) }
         val note = when {
             watermarkInvalid ->
                 "水位失效，本次全量补发 ${pending.size} 行"
-            anchor != null ->
-                "旧版迁移锚点增量上报：已发送标记后新增 " +
-                    "${pending.count { it.seq > anchor }} 行" +
-                    "（含标记前重叠段防漏，共 ${pending.size} 行）"
             firstUpload ->
                 "首次上报（建立水位），共 ${pending.size} 行"
             else -> {
@@ -1063,11 +1031,6 @@ class DiaryUploader(
         private const val CHECK_FINGERPRINT_KEY = "diaryUploadCheckFingerprintV1"
         private const val CHUNK_LIMIT = 60_000
         private const val MAX_RETRY = 4
-
-        /** 旧版成功上报后写入的自记行（迁移锚点，见
-         * planAutoUpload）；新版增量成功同样写此行。 */
-        private val SENT_MARKER =
-            Regex("""日记自动上报：已发送（\d+ 行）""")
 
         /** FNV-1a 64 位哈希（与 iOS 同口径，只比对变没变）。 */
         fun fnvHash(text: String): String {
