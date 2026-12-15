@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 347 // 2.7.0 抖音登录只认登录输入框+自动点登录钮+左右钉边
+        versionCode = 348 // 2.7.0 抖音登录dialog锚点+自动切验证码tab
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

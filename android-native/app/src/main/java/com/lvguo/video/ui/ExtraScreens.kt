@@ -359,10 +359,60 @@ fun LoginWebViewScreen(
                             firstTop=Math.round(nr.top);
                             firstBottom=Math.round(nr.bottom);
                             break;}
+                            // 348 dialog锚点:模态默认扫码tab时
+                            // 无登录input,347修不到卡片。认含
+                            // 扫码登录+验证码登录文本的最小卡片
+                            var dlg=0;
+                            if(fixed===0){
+                            var els=document.querySelectorAll(
+                            'div,section');
+                            var bestCard=null;var bestCardArea=1e18;
+                            for(var d=0;d<els.length;d++){
+                            var de=els[d];
+                            var dt=de.innerText||'';
+                            if(dt.indexOf('扫码登录')<0)continue;
+                            if(dt.indexOf('验证码登录')<0&&
+                            dt.indexOf('密码登录')<0)continue;
+                            var dr=de.getBoundingClientRect();
+                            if(dr.width<240||dr.height<160)continue;
+                            var darea=dr.width*dr.height;
+                            if(darea<bestCardArea){
+                            bestCardArea=darea;bestCard=de;}}
+                            if(bestCard){
+                            if(!(bestCard.dataset&&
+                            bestCard.dataset.lvguoFixed==='1')){
+                            set(bestCard,'position','fixed');
+                            set(bestCard,'top','12px');
+                            set(bestCard,'left','8px');
+                            set(bestCard,'right','8px');
+                            set(bestCard,'bottom','auto');
+                            set(bestCard,'transform','none');
+                            set(bestCard,'margin','0');
+                            set(bestCard,'width','auto');
+                            set(bestCard,'max-width','none');
+                            set(bestCard,'min-height','0');
+                            set(bestCard,'max-height',
+                            'calc(100vh - 24px)');
+                            set(bestCard,'overflow-y','auto');
+                            set(bestCard,'overflow-x','auto');
+                            set(bestCard,'box-sizing','border-box');
+                            set(bestCard,'z-index','2147483647');
+                            if(bestCard.dataset)
+                            bestCard.dataset.lvguoFixed='1';
+                            bestCard.scrollTop=0;}
+                            dlg=1;fixed++;
+                            // 自动切验证码tab露出手机号框
+                            if(loginInputs.length===0){
+                            var tabs=bestCard.querySelectorAll(
+                            'div,span,a,button,li');
+                            for(var t=0;t<tabs.length;t++){
+                            if((tabs[t].innerText||'').trim()
+                            ==='验证码登录'){tabs[t].click();
+                            break;}}}}}
                             // 没模态就自动点右上登录钮开模态,
                             // 最多点3次,点完observer会再修
                             var clicked=0;
-                            if(loginInputs.length===0){
+                            if(loginInputs.length===0&&dlg===0){
                             window.__lvguoLoginClicks=
                             window.__lvguoLoginClicks||0;
                             if(window.__lvguoLoginClicks<3){
@@ -384,7 +434,7 @@ fun LoginWebViewScreen(
                             return fixed+'/'+Math.round(vw)+'x'+
                             Math.round(vh)+'/in'+loginInputs.length+
                             ':'+firstTop+'-'+firstBottom+
-                            '/clk'+clicked;};
+                            '/clk'+clicked+'/dlg'+dlg;};
                             window.__lvguoFixLoginModal=fix;
                             var n=fix();
                             if(!window.__lvguoModalFixInstalled){
