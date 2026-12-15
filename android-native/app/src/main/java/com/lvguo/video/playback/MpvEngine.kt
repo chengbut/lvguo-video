@@ -228,7 +228,13 @@ class MpvEngine private constructor(
             // （跨代/跨引擎）每分钟最多记一条带合并计数，
             // 首条必记，窗口末自动汇总已合并条数。
             if (level <= MPVLib.MpvLogLevel.MPV_LOG_LEVEL_ERROR) {
-                lastErrorLog = clean
+                // 294：ytdl_hook 子进程噪声不是播放失败
+                // 原因，不许覆盖 lastErrorLog 冒充真因
+                // （日记照记聚合，诊断不丢）
+                val isYtdlNoise = "ytdl" in prefix.lowercase(Locale.US) ||
+                    clean.startsWith("Subprocess failed") ||
+                    "youtube-dl failed" in lower
+                if (!isYtdlNoise) lastErrorLog = clean
                 diaryAggregated(
                     logSignature(prefix, clean),
                     "mpv日志[$prefix] $clean",
@@ -382,6 +388,11 @@ class MpvEngine private constructor(
         // 不走 curl 流：其 TLS CA 包在 Android 上不可靠，
         // FFmpeg lavf 的 http/https 已够用
         setOption("curl-enabled", "no")
+        // 294 日记#230-232：Android 无 youtube-dl，关
+        // ytdl_hook，免开流失败后它拉子进程兜底报
+        // Subprocess failed: init 盖住真因还白等一轮；
+        // 本内核只播加密 MP4 直链，永不需要 yt-dlp
+        setOption("ytdl", "no")
         setOption("cache", "yes")
         setOption("cache-secs", "30")
         setOption("demuxer-max-bytes", "32MiB")
@@ -799,9 +810,12 @@ class MpvEngine private constructor(
             }
             return
         }
-        val detail = lastErrorLog.ifBlank { "mpv播放失败（error=$error）" }
+        val detail = lastErrorLog.ifBlank { "mpv加载错误（error=$error）" }
+        // 294：预载/可换源恢复的加载错误不落「播放失败：」
+        // 触发词，免每次预载挂一条就建失败日记（#231）；
+        // 终局失败由 UI 层落触发行
         DiaryStore.add(
-            "mpv播放失败：gen=$gen 主机 ${hostOf(request.url)} error=$error " +
+            "mpv加载错误：gen=$gen 主机 ${hostOf(request.url)} error=$error " +
                 "fileLoaded=$fileLoaded 首帧=$firstFrameSeen " +
                 "解码线索=$decoderSuspect 预载=${request.preload} $detail",
         )

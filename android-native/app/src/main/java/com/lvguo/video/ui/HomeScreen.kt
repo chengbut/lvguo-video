@@ -1597,8 +1597,19 @@ private fun FeedPage(
         // CONTAINER_MALFORMED 换源 30+ 次）：失败后跳过
         // 同主机其余变体（同源加密容器大概率全挂），直接
         // 试异主机线路；无异主机才报错，不逐条烧时间
-        val failedHost = variant?.url?.let {
+        // 294 日记#230-232：本地/瞬时错误（Subprocess、
+        // 内核创建失败、超时）与主机无关，只顺位试下一
+        // 条，不跳光同主机线路；确定性主机/容器类才跳
+        val lowerMsg = message.lowercase()
+        val skipSameHost = listOf(
+            "container_malformed", "parsing_container",
+            "parsing_manifest", "response code: 403",
+            "failed to open", "invalid response",
+        ).any { it in lowerMsg }
+        val failedHost = if (skipSameHost) variant?.url?.let {
             runCatching { android.net.Uri.parse(it).host }.getOrNull()
+        } else {
+            null
         }
         var next = variantIndex + 1
         while (next < playableVariants.size && failedHost != null &&
@@ -1611,11 +1622,20 @@ private fun FeedPage(
         if (next < playableVariants.size) {
             com.lvguo.video.data.DiaryStore.add(
                 "推荐流换源：《${drama.title}》当前变体失败" +
-                    "（$message），跳过同主机 " +
-                    "${next - variantIndex - 1} 条改试异主机线路"
+                    "（$message），" +
+                    if (skipSameHost) {
+                        "跳过同主机 ${next - variantIndex - 1} 条改试异主机线路"
+                    } else {
+                        "顺位试下一条线路"
+                    },
             )
             variantIndex = next
         } else {
+            // 294：终局才落「播放失败：」触发失败日记；
+            // 预载/换源可恢复的错误行已改非触发措辞
+            com.lvguo.video.data.DiaryStore.add(
+                "播放失败：推荐流《${drama.title}》全部线路失败：$message",
+            )
             playError = message
         }
     }
@@ -1705,15 +1725,15 @@ private fun FeedPage(
                     failedPlayer.value = player
                     FeedShadowRegistry.evict(drama.id, variant.url)
                     com.lvguo.video.data.DiaryStore.add(
-                        "推荐流播放报错：《${drama.title}》" +
+                        "推荐流播放错误（待换源）：《${drama.title}》" +
                             error.errorCodeName
                     )
                     // 当前页立即换源；预载页先暂存，变当前
                     // 立即换源（260，不吞错误等看门狗）
                     if (isCurrent) {
-                        advanceOrFail(error.message ?: "播放失败")
+                        advanceOrFail(error.message ?: "系统内核错误")
                     } else {
-                        preloadError = error.message ?: "播放失败"
+                        preloadError = error.message ?: "系统内核错误"
                     }
                 }
                 override fun onRenderedFirstFrame() {
@@ -1882,7 +1902,7 @@ private fun FeedPage(
                     }
                     override fun onError(message: String) {
                         com.lvguo.video.data.DiaryStore.add(
-                            "推荐流mpv播放报错：《${drama.title}》$message" +
+                            "推荐流mpv播放错误（待换源）：《${drama.title}》$message" +
                                 "（当前页=${isCurrentState.value}）",
                         )
                         if (isCurrentState.value) {

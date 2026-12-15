@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 293 // 日记216-218,223-224修bug:日记增量去重 mpv日志聚合 账号门控 登录502退避 taiav1.1.6列表文本适配 取流超时收敛 首页横版完整显示
+        versionCode = 294 // 日记226,227,230-232修bug:关ytdl_hook子进程噪声 失败按因跳主机 预载失败不误报日记 seasons空结果不缓存 status登录门控
         versionName = "2.6.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

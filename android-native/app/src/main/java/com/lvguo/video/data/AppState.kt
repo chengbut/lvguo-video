@@ -1942,7 +1942,9 @@ class AppState(context: Context) {
             val active = drama.copy(sourceId = sourceIdOf(drama)).toDramaItem()
             DetailSeasons.lookup(engine, active).map { it.toUi() }
         }
-        seasonsCache[drama.id] = found
+        // 294：空结果不缓存，seasons() 瞬时 0 项/标题
+        // 搜索瞬时失败后下次进详情还能重试出选季行
+        if (found.isNotEmpty()) seasonsCache[drama.id] = found
         return found
     }
 
@@ -4854,7 +4856,9 @@ class AppState(context: Context) {
         // 直接跳过，afterInstall/启用/同步后调用都经此门
         val manifest = moduleStore.modules
             .firstOrNull { it.id == moduleId }?.manifest
-        if (!hasAccountCapability(manifest)) return
+        // 294：status 只问登录能力模块，纯历史模块未
+        // 导出 accountEntry 会刷失败日记
+        if (!hasLoginCapability(manifest)) return
         val generation = (accountStatusGeneration[moduleId] ?: 0) + 1
         accountStatusGeneration[moduleId] = generation
         scope.launch {

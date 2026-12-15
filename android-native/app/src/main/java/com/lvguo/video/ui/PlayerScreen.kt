@@ -1083,7 +1083,7 @@ fun PlayerScreen(
                     "${it.javaClass.simpleName}: ${it.message ?: ""}"
                 }
             DiaryStore.add(
-                "播放报错：${error.errorCodeName}(${error.errorCode}) 主机 " +
+                "播放错误（进恢复链）：${error.errorCodeName}(${error.errorCode}) 主机 " +
                     hostOf(variant?.url ?: "") +
                     (variant?.decryptionScheme?.takeIf { it.isNotBlank() }
                         ?.let { " scheme=$it" } ?: "") +
@@ -1123,8 +1123,12 @@ fun PlayerScreen(
         // 只有 mpv 能解、其余只有系统内核的 ClearKey/硬解
         // 通路），解码/解析类失败直接走重取址/换变体恢复链
         val failedVariant = variant
+        // 294：本地错误（ytdl 子进程/内核）不记主机账，
+        // 免误判整台主机坏（日记#230-232）
+        val isLocalError = "Subprocess failed" in raw ||
+            "ytdl" in raw || "内核创建失败" in raw
         // 首帧前失败的变体记入排除集；同主机 ≥2 或实播 403 整台判死
-        if (!firstFrameSeen && failedVariant != null) {
+        if (!firstFrameSeen && failedVariant != null && !isLocalError) {
             excludedUrls = excludedUrls + failedVariant.url
             val host = hostOf(failedVariant.url)
             if (host.isNotBlank()) {
