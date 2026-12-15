@@ -6941,7 +6941,29 @@ class AppState(context: Context) {
                 return@launch
             }
             result.onSuccess { profile ->
-                accountProfiles[moduleId] = profile
+                // 361 status晚到不许把myProfile回填的关注/粉丝数
+                // 打回-1/0：新值缺失或为0而旧值有数时保留旧数
+                val oldProfile = accountProfiles[moduleId]
+                accountProfiles[moduleId] = if (oldProfile != null) {
+                    profile.copy(
+                        followingCount = if (
+                            profile.followingCount > 0
+                        ) {
+                            profile.followingCount
+                        } else {
+                            oldProfile.followingCount
+                        },
+                        followerCount = if (
+                            profile.followerCount > 0
+                        ) {
+                            profile.followerCount
+                        } else {
+                            oldProfile.followerCount
+                        },
+                    )
+                } else {
+                    profile
+                }
                 publishModules()
                 if (profile.loggedIn) maybeKeepAlive(moduleId)
             }.onFailure { e ->

@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 360 // 2.7.0 我的页顶部紧凑 关注粉丝数量显示
+        versionCode = 361 // 2.7.0 我的页顶部紧凑 关注粉丝数量显示 status不覆盖回填
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
