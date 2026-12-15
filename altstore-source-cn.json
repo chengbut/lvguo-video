@@ -16,6 +16,14 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
+          "buildVersion": "107",
+          "date": "2026-12-16",
+          "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v2.6.2/lvguo-2.6.2-ios-unsigned.ipa",
+          "localizedDescription": "2.6.2：加载优化、详情季数、18+分组、增量更新、同步历史",
+          "size": 14610504,
+          "version": "2.6.2"
+        },
+        {
           "buildVersion": "93",
           "date": "2026-12-15",
           "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v2.6.1/lvguo-2.6.1-ios-unsigned.ipa",
