@@ -319,6 +319,11 @@ fun Modifier.glassSurface(
     specular: Boolean = false,
     // 282 加实：底钮等关键控件垫近不透明底，不透字
     solid: Boolean = false,
+    // 304 首页控件加实体感：垫约七成实底，仍透一点视频
+    // 色、保留折射边；纯渐变暗档白 .10/.03/.07 压在
+    // 视频上近乎全透，控件像浮字。solid 的 .94 太死板，
+    // 首页顶栏/圆钮/胶囊走 dense 这一档
+    dense: Boolean = false,
 ): Modifier {
     val dark = glassDark()
     val shadowColor = Color.Black.copy(alpha = if (dark) 0.22f else 0.10f)
@@ -344,11 +349,11 @@ fun Modifier.glassSurface(
                 endY = size.height,
             )
             onDrawBehind {
-                if (solid) {
+                if (solid || dense) {
                     drawRect(
                         if (dark) Color(0xFF2B2B30)
                         else Color.White,
-                        alpha = 0.94f,
+                        alpha = if (solid) 0.94f else 0.72f,
                     )
                 }
                 drawRect(faceBrush)
@@ -378,6 +383,8 @@ fun GlassChip(
     text: String,
     selected: Boolean = false,
     small: Boolean = false,
+    // 304 首页分类/榜单胶囊加实体感（见 glassSurface dense）
+    dense: Boolean = false,
     onClick: () -> Unit = {},
 ) {
     val shape = RoundedCornerShape(50)
@@ -385,8 +392,8 @@ fun GlassChip(
     val morphMs = lvMotionDuration(LvMotion.MEDIUM)
     val face by animateColorAsState(
         targetValue = if (selected) {
-            if (dark) Color.White.copy(alpha = 0.22f)
-            else Color.Black.copy(alpha = 0.10f)
+            if (dark) Color.White.copy(alpha = if (dense) 0.32f else 0.22f)
+            else Color.Black.copy(alpha = if (dense) 0.16f else 0.10f)
         } else {
             Color.Transparent
         },
@@ -412,7 +419,7 @@ fun GlassChip(
             scaleX = pressScale
             scaleY = pressScale
         }
-            .glassSurface(shape, elevation = 2.dp)
+            .glassSurface(shape, elevation = 2.dp, dense = dense)
             .background(face, shape)
             .drawWithCache {
                 // 高光 Brush 按尺寸缓存，动画只改 alpha 参数，
@@ -552,10 +559,10 @@ fun GlassBottomBar(
             backgroundColor = bg,
             tint = HazeTint(
                 when {
-                    dark && realBlur -> Color.Black.copy(alpha = 0.08f)
-                    dark -> Color.Black.copy(alpha = 0.55f)
-                    realBlur -> Color.White.copy(alpha = 0.20f) // 301 奶白磨砂
-                    else -> Color.White.copy(alpha = 0.72f)
+                    dark && realBlur -> Color.Black.copy(alpha = 0.45f) // 304 首页底栏加实体感，原 .08 压视频上太透
+                    dark -> Color.Black.copy(alpha = 0.72f)
+                    realBlur -> Color.White.copy(alpha = 0.55f) // 301 奶白磨砂，304 加实体感原 .20
+                    else -> Color.White.copy(alpha = 0.85f)
                 }
             ),
             // 260：30->24dp 模糊 + 关噪点 shader，底栏压在
@@ -571,7 +578,7 @@ fun GlassBottomBar(
     m = if (hazeState != null) {
         m.hazeEffect(state = hazeState, style = hazeStyle)
     } else {
-        m.glassSurface(shape, elevation = 0.dp, specular = true)
+        m.glassSurface(shape, elevation = 0.dp, specular = true, solid = true) // 304 首页底栏假玻璃垫实底，原渐变压视频上太透
     }
     if (hazeState != null) {
         // 有限终点描边（旧 border 渐变 endY=∞，同 glassSurface）；
@@ -639,9 +646,9 @@ fun GlassBottomBar(
                     .clip(indicatorShape)
                     .background(
                         if (dark) {
-                            Color.White.copy(alpha = 0.20f)
+                            Color.White.copy(alpha = 0.30f) // 304 药丸加实
                         } else {
-                            Color.Black.copy(alpha = 0.07f) // 301 浅灰药丸
+                            Color.Black.copy(alpha = 0.12f) // 301 浅灰药丸，304 加实
                         },
                         indicatorShape,
                     )

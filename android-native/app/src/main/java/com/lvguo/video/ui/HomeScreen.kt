@@ -13,6 +13,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -409,7 +410,7 @@ fun EmptyState(
         if (actionLabel != null && onAction != null) {
             Spacer(Modifier.height(20.dp))
             Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))
-                .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                .glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = true)
                 .clickable { onAction() }
                 .padding(horizontal = 20.dp, vertical = 12.dp)) {
                 Text(actionLabel, fontSize = 15.sp, fontWeight = FontWeight.Medium)
@@ -441,7 +442,7 @@ fun GlassIconButton(
     ) {
         Box(
             Modifier.size(size)
-                .glassSurface(RoundedCornerShape(50), elevation = 2.dp),
+                .glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = true),
             contentAlignment = Alignment.Center,
         ) {
             LvIconView(icon, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface)
@@ -469,7 +470,7 @@ private fun EyeGlassButton(
     ) {
       Box(
         Modifier.size(size)
-            .glassSurface(RoundedCornerShape(50), elevation = 2.dp),
+            .glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = true),
         contentAlignment = Alignment.Center,
       ) {
         Canvas(Modifier.size(20.dp)) {
@@ -655,7 +656,7 @@ fun HomeScreen(
                 top = if (feedOverlay) 4.dp else 16.dp, bottom = 8.dp,
             ), verticalAlignment = Alignment.CenterVertically) {
             if (sourceName.isNotBlank()) {
-                Box(Modifier.height(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                Box(Modifier.height(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = true)
                     .padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
                     Text(sourceName, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, color = MaterialTheme.colorScheme.onSurface)
@@ -707,7 +708,7 @@ fun HomeScreen(
             ) {
                 items(categories, key = { it.id }) { c ->
                     Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
-                        GlassChip(c.name, selected = !showRankings && c.id == selectedCategoryId) {
+                        GlassChip(c.name, selected = !showRankings && c.id == selectedCategoryId, dense = true) {
                             showRankings = false
                             onCategory(c)
                         }
@@ -724,6 +725,7 @@ fun HomeScreen(
                         GlassChip(
                             b.name.ifBlank { "榜单" },
                             selected = showRankings && b.id == selectedRankingBoardId,
+                            dense = true,
                         ) {
                             showRankings = true
                             onSelectRankingBoard(b.id)
@@ -737,9 +739,9 @@ fun HomeScreen(
             // 错误卡 + 重试（对照 iOS stationContent errorText 卡片）
             Row(
                 Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
-                    .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
+                    .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp, dense = true)
                     .background(
-                        MaterialTheme.colorScheme.error.copy(alpha = 0.08f),
+                        MaterialTheme.colorScheme.error.copy(alpha = 0.14f), // 304 错误卡加实
                         RoundedCornerShape(16.dp),
                     )
                     .padding(12.dp),
@@ -830,7 +832,7 @@ fun HomeScreen(
             if (isTv) {
                 // TV 搜索（11.7）：常驻查询行 + 遥控字母键盘，不弹系统键盘
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)
-                    .glassSurface(RoundedCornerShape(16.dp), elevation = 3.dp)
+                    .glassSurface(RoundedCornerShape(16.dp), elevation = 3.dp, dense = true)
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     LvIconView(LvIcon.SEARCH, size = 20.dp,
@@ -862,7 +864,7 @@ fun HomeScreen(
                     runCatching { searchFocus.requestFocus() }
                 }
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)
-                    .glassSurface(RoundedCornerShape(28.dp), elevation = 3.dp, specular = true)
+                    .glassSurface(RoundedCornerShape(28.dp), elevation = 3.dp, specular = true, dense = true)
                     .padding(start = 8.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(query, { query = it; onQueryChange(it) },
@@ -913,7 +915,7 @@ fun HomeScreen(
                 ) {
                     lazyItemsIndexed(searchSuggestions, key = { i, s -> "$i:$s" }) { _, s ->
                         Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
-                            GlassChip(s) { query = s; onSearch(s) }
+                            GlassChip(s, dense = true) { query = s; onSearch(s) }
                         }
                     }
                 }
@@ -1465,10 +1467,10 @@ fun HomeScreen(
                 Row(
                     Modifier.fillMaxWidth()
                         .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
-                        .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
+                        .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp, dense = true)
                         .background(
                             MaterialTheme.colorScheme.error
-                                .copy(alpha = 0.08f),
+                                .copy(alpha = 0.14f),
                             RoundedCornerShape(16.dp),
                         )
                         .padding(12.dp),
@@ -2102,7 +2104,7 @@ private fun FeedPage(
                 // iOS flashSymbol：40 semibold、white .95、padding 20、
                 // black .35 圆底（直径 80）
                 Box(Modifier.align(Alignment.Center).size(80.dp)
-                    .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(50)),
+                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(50)), // 304 暂停圆底加实
                     contentAlignment = Alignment.Center) {
                     LvIconView(
                         LvIcon.PAUSE, size = 40.dp,
@@ -2137,7 +2139,7 @@ private fun FeedPage(
                 Text(
                     "播放失败：$errorText", color = Color.White, fontSize = 13.sp,
                     modifier = Modifier.background(
-                        Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp)
+                        Color.Black.copy(alpha = 0.70f), RoundedCornerShape(8.dp) // 304 错误提示加实
                     ).padding(10.dp),
                 )
                 Spacer(Modifier.height(10.dp))
@@ -2200,8 +2202,16 @@ private fun FeedPage(
                 Modifier.weight(1f, fill = false)
                     .tvFocusHighlight(RoundedCornerShape(50))
                     .clip(RoundedCornerShape(50))
+                    // 304 信息胶囊加实体感：原白 .22 压亮
+                    // 画面上近乎隐形，改黑 .48 实底+细亮边，
+                    // 白字在任何画面上都读得清
                     .background(
-                        Color.White.copy(alpha = 0.22f),
+                        Color.Black.copy(alpha = 0.48f),
+                        RoundedCornerShape(50),
+                    )
+                    .border(
+                        1.dp,
+                        Color.White.copy(alpha = 0.35f),
                         RoundedCornerShape(50),
                     )
                     .clickable {
@@ -2254,7 +2264,7 @@ private fun CurrentFileSourceCard(source: FileSource, onClick: () -> Unit) {
     // iOS fileContent 当前源卡：regular 玻璃、圆角 16、padding 14
     Box(
         Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(16.dp))
-            .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
+            .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp, dense = true)
             .clickable { onClick() }
     ) {
         Row(
@@ -2278,7 +2288,7 @@ private fun CurrentFileSourceCard(source: FileSource, onClick: () -> Unit) {
                     )
                     Box(
                         Modifier.clip(RoundedCornerShape(50))
-                            .glassSurface(RoundedCornerShape(50), elevation = 1.dp)
+                            .glassSurface(RoundedCornerShape(50), elevation = 1.dp, dense = true)
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     ) {
                         Text("当前", fontSize = 10.sp)
