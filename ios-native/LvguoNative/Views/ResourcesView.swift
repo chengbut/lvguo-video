@@ -317,7 +317,8 @@ struct ResourcesView: View {
                scheme == "https" || scheme == "http" {
                 lastLoginModuleId = module.id
                 let target = ModuleLoginWebTarget(
-                    url: url, moduleId: module.id
+                    url: url, moduleId: module.id,
+                    userAgent: JSON.dictString(dict["userAgent"])
                 )
                 lastLoginSession = target.session
                 loginWebTarget = target
@@ -696,7 +697,7 @@ final class ModuleLoginSessionBox {
     /// webUserAgent 与之同值），登录页设同值，模块
     /// 拿到的会话与后续取流同指纹；payload 里一并
     /// 透传，模块可据此对齐自己声明的 UA
-    let userAgent = ModuleHostBridge.defaultUserAgent
+    var userAgent = ModuleHostBridge.defaultUserAgent
     private(set) var cookies: [[String: Any]] = []
     /// 登录页的非持久化数据存储（makeUIView 注入）：
     /// 关页交付 payload 后与退出登录时显式清 cookie，
@@ -806,9 +807,16 @@ struct ModuleLoginWebTarget: Identifiable {
     let session: ModuleLoginSessionBox
     var id: String { url.absoluteString }
 
-    init(url: URL, moduleId: String) {
+    init(url: URL, moduleId: String, userAgent: String = "") {
         self.url = url
         session = ModuleLoginSessionBox(moduleId: moduleId)
+        // 模块返回的 UA 优先：登录页与模块取流同一套
+        // 指纹（抖音是桌面 Chrome UA，宿主强塞 iPhone
+        // UA 打开桌面登录页会跳移动版/空白、无登录界面）
+        let ua = userAgent.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+        if !ua.isEmpty { session.userAgent = ua }
     }
 }
 
@@ -879,7 +887,30 @@ struct ModuleLoginWebView: UIViewRepresentable {
             _ webView: WKWebView,
             didFinish navigation: WKNavigation!
         ) {
+            DiaryStore.shared.add(
+                "模块登录页加载完成：\(webView.url?.host ?? "?")\(webView.url?.path ?? "")"
+            )
             harvest()
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFail navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            DiaryStore.shared.add(
+                "模块登录页加载失败：\(error.localizedDescription)"
+            )
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            DiaryStore.shared.add(
+                "模块登录页加载失败（初始）：\(error.localizedDescription)"
+            )
         }
     }
 }

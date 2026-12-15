@@ -456,7 +456,8 @@ struct MineView: View {
                 // 话与 cookie 交回去
                 syncAfterLoginId = module.id
                 let target = ModuleLoginWebTarget(
-                    url: url, moduleId: module.id
+                    url: url, moduleId: module.id,
+                    userAgent: JSON.dictString(dict["userAgent"])
                 )
                 lastLoginSession = target.session
                 loginWebTarget = target
