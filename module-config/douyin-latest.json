@@ -1,12 +1,12 @@
 {
   "id": "douyin",
   "name": "抖音短剧",
-  "version": "1.0.8",
+  "version": "1.0.10",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.8.zip",
-  "sha256": "9e7fef4ff303c9bdabf02c126f0f8a7103cf3d55761babc2a948942c9c5779fb",
-  "size": 83431,
-  "released_at": "2026-12-15T18:15:17.281596+00:00",
-  "note": "1.0.8推荐流/首开提速：推荐流页缓存+补拉、stale先上屏+warmup预热、feed内嵌梯子首播免detail、needsExtraMetadata=false、封面小图、预算收紧、ttwid封顶3.5s。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin-1.0.10.zip",
+  "sha256": "80332371b51bf8b4c5e913b0631c65ad2ccfb4568251621409cc1c1cdcdc1ba9",
+  "size": 85632,
+  "released_at": "2026-12-15T18:21:58.891929+00:00",
+  "note": "1.0.10搜索验证码风控：阶梯冷却首次2分钟复发5/10分钟、冷却期重试不续期、验证码后不匿名重试、>=10条命中跳过video减扇出、联想限速500ms、文案带暂停分钟、host.pageFetch页面内fetch桥可选接入。"
 }
