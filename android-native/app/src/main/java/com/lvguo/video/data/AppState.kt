@@ -5884,8 +5884,28 @@ class AppState(context: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                DiaryStore.add("历史同步失败：模块 ${module.id}（${e.message}）")
-                message = "同步历史失败：${e.message ?: "未知错误"}"
+                // 322 同步历史 404 修：资料/历史接口 404
+                // （账号片口径，同登录 404）不算同步失败，
+                // 回落本机历史同步并说明，登录态不作废
+                val msg = e.message ?: ""
+                if (msg.contains("404")) {
+                    publishHistory()
+                    val local = historyStore.entries.count {
+                        it.source == module.id
+                    }
+                    DiaryStore.add(
+                        "历史同步404回落：模块 ${module.id}" +
+                            "（$msg）本机该源历史 $local 条",
+                    )
+                    message = "已同步本机「${module.name}」" +
+                        "历史 $local 条（账号历史接口暂不可用）"
+                } else {
+                    DiaryStore.add(
+                        "历史同步失败：模块 ${module.id}（$msg）",
+                    )
+                    message = "同步历史失败：" +
+                        msg.ifBlank { "未知错误" }
+                }
                 refreshAccountStatus(module.id)
             }
         }

@@ -1552,19 +1552,6 @@ fun MineScreen(
                 }
             }
         }
-        // 289设置不藏深:常用直达快捷行
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            GlassChip("资源", small = true) { onOpenResources() }
-            GlassChip("播放", small = true) { expandedSection = "播放" }
-            GlassChip("外观", small = true) { expandedSection = "外观" }
-            GlassChip("下载", small = true) { expandedSection = "下载" }
-            GlassChip("检查更新", small = true) {
-                updateFlow.startCheck(manual = true, autoDownload = true, silent = false)
-            }
-        }
         MineEntryCard(
             kind = "resources", title = "资源",
             subtitle = modules.firstOrNull { it.isCurrent }
@@ -2553,9 +2540,6 @@ fun ResourcesScreen(
     onSyncHistory: (UiModuleItem) -> Unit = {},
 ) {
     var installUrl by remember { mutableStateOf("") }
-    // 319 iOS 式：资源页只列已安装，点「添加模块」
-    // 切到模块仓库（商店+手动安装）
-    var showAddModule by remember { mutableStateOf(false) }
     var pendingRemoveModule by remember { mutableStateOf<UiModuleItem?>(null) }
     // 模块商店（289）：行状态/安装中/失败全在 AppState
     // 强通道发布，UI 只留成人确认；打开资源页刷新一次
@@ -2621,22 +2605,12 @@ fun ResourcesScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
             Text(
-                if (showAddModule) "添加站源模块" else "资源",
+                "资源",
                 fontSize = 19.sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.align(Alignment.Center),
             )
-            Box(
-                Modifier.align(
-                    if (showAddModule) Alignment.CenterStart
-                    else Alignment.CenterEnd,
-                ),
-            ) {
-                GlassChip(
-                    if (showAddModule) "取消" else "完成",
-                ) {
-                    if (showAddModule) showAddModule = false
-                    else onBack()
-                }
+            Box(Modifier.align(Alignment.CenterEnd)) {
+                GlassChip("完成") { onBack() }
             }
         }
         LazyColumn(
@@ -2646,7 +2620,6 @@ fun ResourcesScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (!showAddModule) {
             item {
                 Text(
                     "站源 · 模块管理", fontSize = 15.sp,
@@ -2654,28 +2627,6 @@ fun ResourcesScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(start = 4.dp, top = 4.dp),
                 )
-            }
-            item {
-                GlassCard(Modifier.fillMaxWidth()) {
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .clickable { showAddModule = true }
-                            .padding(horizontal = 18.dp, vertical = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement =
-                            Arrangement.spacedBy(12.dp),
-                    ) {
-                        Text(
-                            "＋", fontSize = 20.sp,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                        )
-                        Text(
-                            "添加模块", fontSize = 17.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-                }
             }
             item {
                 Text(
@@ -2841,8 +2792,6 @@ fun ResourcesScreen(
                     }
                 }
             }
-            }
-            if (showAddModule) {
             item {
                 Row(
                     Modifier.padding(start = 4.dp, top = 4.dp),
@@ -2980,7 +2929,6 @@ fun ResourcesScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 4.dp),
                 )
-            }
             }
         }
     }
