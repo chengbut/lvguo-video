@@ -978,7 +978,11 @@ private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
 }
 
 @Composable
-private fun ValueRow(title: String, value: String, onClick: () -> Unit = {}) {
+private fun ValueRow(
+    title: String, value: String,
+    showChevron: Boolean = true,
+    onClick: () -> Unit = {},
+) {
     // 长文案当副标题排（备份/删除等说明），短值右对齐（当前选择）
     val longValue = value.length > 14
     Column {
@@ -1010,11 +1014,13 @@ private fun ValueRow(title: String, value: String, onClick: () -> Unit = {}) {
                 )
                 Spacer(Modifier.width(6.dp))
             }
-            LvIconView(
-                LvIcon.CHEVRON_RIGHT, size = 13.dp,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    .copy(alpha = 0.7f),
-            )
+            if (showChevron) {
+                LvIconView(
+                    LvIcon.CHEVRON_RIGHT, size = 13.dp,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        .copy(alpha = 0.7f),
+                )
+            }
         }
     }
 }
@@ -1044,6 +1050,13 @@ private fun ChoiceRow(
                 Column(
                     Modifier.fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 24.dp)
+                        .clickable(
+                            interactionSource = remember {
+                                androidx.compose.foundation.interaction
+                                    .MutableInteractionSource()
+                            },
+                            indication = null,
+                        ) {}
                         .glassSurface(
                             RoundedCornerShape(28.dp),
                             elevation = 10.dp, specular = true,
@@ -1763,25 +1776,25 @@ fun MineScreen(
                     onSettingsChange(settings.copy(blurAllCovers = it))
                 }
             }
-            ValueRow(
+            ChoiceRow(
                 "开屏自动模糊封面",
-                when {
-                    !settings.blurCoversButton ->
-                        "需先打开在主页显示模糊封面按钮"
-                    settings.blurCoversLaunch == "adult" -> "仅限制级"
-                    settings.blurCoversLaunch == "all" -> "全部"
+                when (settings.blurCoversLaunch) {
+                    "adult" -> "仅限制级"
+                    "all" -> "全部"
                     else -> "关闭"
                 },
-            ) {
-                if (settings.blurCoversButton) {
-                    val opts = listOf("off", "adult", "all")
-                    onSettingsChange(settings.copy(
-                        blurCoversLaunch = opts[
-                            (opts.indexOf(settings.blurCoversLaunch) + 1)
-                                .mod(opts.size)
-                        ],
-                    ))
-                }
+                listOf(
+                    "off" to "关闭", "adult" to "仅限制级",
+                    "all" to "全部",
+                ),
+            ) { onSettingsChange(settings.copy(blurCoversLaunch = it)) }
+            if (!settings.blurCoversButton) {
+                Text(
+                    "需先打开「在主页显示模糊封面按钮」后生效",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
             }
         }
         MineEntryCard(
@@ -1796,7 +1809,7 @@ fun MineScreen(
             // 播放内核按流自动分工、不可选（255 起）：带密钥
             // MP4 走 libmpv 解密，其余走系统内核。旧内核偏好/
             // 记忆/失败换核已删，这里只摆说明不摆假开关
-            ValueRow("播放内核", "自动") {}
+            ValueRow("播放内核", "自动", showChevron = false) {}
             Text(
                 "加密 MP4 自动用 libmpv 内核解密播放，其余内容用系统内核，无需手动切换。",
                 fontSize = 12.sp,
@@ -1953,35 +1966,45 @@ fun MineScreen(
             SwitchRow("长按倍速", "", settings.longPressBoostEnabled) {
                 onSettingsChange(settings.copy(longPressBoostEnabled = it))
             }
-            ValueRow("长按倍速倍率", "${settings.longPressSpeed}x") {
-                val speeds = listOf(1.5f, 2f, 2.5f, 3f, 4f)
-                val next = speeds[(speeds.indexOf(settings.longPressSpeed) + 1).mod(speeds.size)]
-                onSettingsChange(settings.copy(longPressSpeed = next))
+            ChoiceRow(
+                "长按倍速倍率", "${settings.longPressSpeed}x",
+                listOf(1.5f, 2f, 2.5f, 3f, 4f)
+                    .map { it.toString() to "${it}x" },
+            ) {
+                onSettingsChange(
+                    settings.copy(longPressSpeed = it.toFloat()),
+                )
             }
-            ValueRow(
+            ChoiceRow(
                 "长按倍速区域",
                 if (settings.boostZone == "sides") "两侧中间条" else "中央区域",
+                listOf("center" to "中央区域", "sides" to "两侧中间条"),
+            ) { onSettingsChange(settings.copy(boostZone = it)) }
+            ChoiceRow(
+                "区域宽度",
+                "${(settings.boostZoneWidth * 100).toInt()}%",
+                listOf(0.2f, 0.26f, 0.34f, 0.42f, 0.5f, 0.6f)
+                    .map { it.toString() to "${(it * 100).toInt()}%" },
             ) {
-                onSettingsChange(settings.copy(
-                    boostZone = if (settings.boostZone == "sides") "center" else "sides"))
-            }
-            ValueRow("区域宽度", "${(settings.boostZoneWidth * 100).toInt()}%") {
-                val opts = listOf(0.2f, 0.26f, 0.34f, 0.42f, 0.5f, 0.6f)
-                val idx = opts.indexOfFirst { kotlin.math.abs(it - settings.boostZoneWidth) < 0.01f }
-                onSettingsChange(settings.copy(boostZoneWidth = opts[(idx + 1).mod(opts.size)]))
-            }
-            ValueRow("默认画面比例", when (settings.videoFit) {
-                "stretch" -> "拉伸"; "crop" -> "裁切"; "fitWidth" -> "等宽"
-                "fitHeight" -> "等高"; "original" -> "原始"; "4:3" -> "4:3"
-                "16:9" -> "16:9"; else -> "自动"
-            }) {
-                val opts = listOf(
-                    "auto", "stretch", "crop", "fitWidth", "fitHeight",
-                    "original", "4:3", "16:9",
+                onSettingsChange(
+                    settings.copy(boostZoneWidth = it.toFloat()),
                 )
-                onSettingsChange(settings.copy(
-                    videoFit = opts[(opts.indexOf(settings.videoFit) + 1).mod(opts.size)]))
             }
+            ChoiceRow(
+                "默认画面比例",
+                when (settings.videoFit) {
+                    "stretch" -> "拉伸"; "crop" -> "裁切"
+                    "fitWidth" -> "等宽"; "fitHeight" -> "等高"
+                    "original" -> "原始"; "4:3" -> "4:3"
+                    "16:9" -> "16:9"; else -> "自动"
+                },
+                listOf(
+                    "auto" to "自动", "stretch" to "拉伸",
+                    "crop" to "裁切", "fitWidth" to "等宽",
+                    "fitHeight" to "等高", "original" to "原始",
+                    "4:3" to "4:3", "16:9" to "16:9",
+                ),
+            ) { onSettingsChange(settings.copy(videoFit = it)) }
         }
         MineEntryCard(
             kind = "danmaku", title = "弹幕",
@@ -2015,20 +2038,20 @@ fun MineScreen(
                     if (expandedSection == "下载") null else "下载"
             },
         ) {
-            ValueRow(
+            ChoiceRow(
                 "默认画质",
                 when (settings.downloadQuality) {
                     1080 -> "1080P"; 720 -> "720P"; 480 -> "480P"
                     else -> "自动（优先高清）"
                 },
+                listOf(
+                    "0" to "自动（优先高清）", "1080" to "1080P",
+                    "720" to "720P", "480" to "480P",
+                ),
             ) {
-                val opts = listOf(0, 1080, 720, 480)
-                onSettingsChange(settings.copy(
-                    downloadQuality = opts[
-                        (opts.indexOf(settings.downloadQuality) + 1)
-                            .mod(opts.size)
-                    ],
-                ))
+                onSettingsChange(
+                    settings.copy(downloadQuality = it.toInt()),
+                )
             }
             SwitchRow(
                 "默认包含 VIP 集",
@@ -2037,9 +2060,13 @@ fun MineScreen(
             ) {
                 onSettingsChange(settings.copy(includeVip = it))
             }
-            ValueRow("同时下载数量", "${settings.downloadConcurrency}") {
-                val next = settings.downloadConcurrency % 6 + 1
-                onSettingsChange(settings.copy(downloadConcurrency = next))
+            ChoiceRow(
+                "同时下载数量", "${settings.downloadConcurrency}",
+                (1..6).map { it.toString() to it.toString() },
+            ) {
+                onSettingsChange(
+                    settings.copy(downloadConcurrency = it.toInt()),
+                )
             }
             SwitchRow(
                 "按站源分类保存",
@@ -2071,13 +2098,14 @@ fun MineScreen(
                     "剩余 ${StorageKit.sizeText(storage.freeBytes)}" +
                         " · ${storage.downloadFileCount} 个下载文件",
                 ) { onRefreshStorage() }
-                ValueRow("下载", StorageKit.sizeText(storage.downloadsBytes))
-                ValueRow("模块", StorageKit.sizeText(storage.modulesBytes))
-                ValueRow("缓存", StorageKit.sizeText(storage.cacheBytes))
-                ValueRow("其他数据", StorageKit.sizeText(storage.otherBytes))
+                ValueRow("下载", StorageKit.sizeText(storage.downloadsBytes), showChevron = false)
+                ValueRow("模块", StorageKit.sizeText(storage.modulesBytes), showChevron = false)
+                ValueRow("缓存", StorageKit.sizeText(storage.cacheBytes), showChevron = false)
+                ValueRow("其他数据", StorageKit.sizeText(storage.otherBytes), showChevron = false)
                 ValueRow(
                     "当前下载目录",
                     storage.downloadDirMode.ifEmpty { "应用可见目录" },
+                    showChevron = false,
                 )
                 Text(
                     storage.downloadDirPath,
@@ -2097,30 +2125,32 @@ fun MineScreen(
             val currentDirMode = remember(dirTick) {
                 DownloadDirSettings.mode(mineContext)
             }
-            ValueRow(
-                "下载目录 · 内部存储",
-                if (currentDirMode == DownloadDirMode.INTERNAL) {
-                    "当前"
-                } else {
-                    "卸载应用时一并删除"
+            ChoiceRow(
+                "下载目录",
+                when (currentDirMode) {
+                    DownloadDirMode.INTERNAL -> "内部存储"
+                    DownloadDirMode.CUSTOM -> "自定义文件夹"
+                    else -> "应用可见目录"
                 },
-            ) { switchDir(DownloadDirMode.INTERNAL) }
-            ValueRow(
-                "下载目录 · 应用可见目录",
-                if (currentDirMode == DownloadDirMode.EXTERNAL) {
-                    "当前"
-                } else {
-                    "文件管理器可见，卸载时删除"
-                },
-            ) { switchDir(DownloadDirMode.EXTERNAL) }
-            ValueRow(
-                "下载目录 · 自定义文件夹",
-                if (currentDirMode == DownloadDirMode.CUSTOM) {
-                    "当前，点选可更换"
-                } else {
-                    "卸载保留，选内部存储里的文件夹"
-                },
-            ) { if (!dirBusy) dirPicker.launch(null) }
+                listOf(
+                    "internal" to "内部存储",
+                    "external" to "应用可见目录",
+                    "custom" to "自定义文件夹",
+                ),
+            ) { pick ->
+                when (pick) {
+                    "internal" -> switchDir(DownloadDirMode.INTERNAL)
+                    "custom" -> if (!dirBusy) dirPicker.launch(null)
+                    else -> switchDir(DownloadDirMode.EXTERNAL)
+                }
+            }
+            Text(
+                "内部存储卸载时一并删除；应用可见目录文件管理器可见、" +
+                    "卸载时删除；自定义文件夹卸载保留",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 20.dp),
+            )
             if (dirStatus.isNotEmpty()) {
                 Text(
                     dirStatus,
@@ -2158,25 +2188,24 @@ fun MineScreen(
                     modifier = Modifier.padding(horizontal = 20.dp),
                 )
             }
-            ValueRow(
+            ChoiceRow(
                 "连接方式",
                 when (settings.proxyMode) {
                     "direct" -> "直连"
                     "manual" -> "手动代理"
                     else -> "自动"
                 },
-            ) {
-                when (settings.proxyMode) {
-                    "auto" -> onSettingsChange(
-                        settings.copy(proxyMode = "direct"),
-                    )
-                    "direct" -> {
-                        proxyDraft = settings.proxyUrl
-                        proxyEditTarget = ""
-                    }
-                    else -> onSettingsChange(
-                        settings.copy(proxyMode = "auto"),
-                    )
+                listOf(
+                    "auto" to "自动", "direct" to "直连",
+                    "manual" to "手动代理",
+                ),
+            ) { pick ->
+                if (pick == "manual" && settings.proxyUrl.isBlank()) {
+                    // 没填过地址先弹输入, 保存后才切手动代理
+                    proxyDraft = settings.proxyUrl
+                    proxyEditTarget = ""
+                } else {
+                    onSettingsChange(settings.copy(proxyMode = pick))
                 }
             }
             if (settings.proxyMode == "auto") {
@@ -2206,7 +2235,7 @@ fun MineScreen(
                 )
                 proxyModules.forEach { module ->
                     val mode = settings.sourceProxyModes[module.id] ?: "follow"
-                    ValueRow(
+                    ChoiceRow(
                         module.name,
                         when (mode) {
                             "auto" -> "自动"
@@ -2214,28 +2243,31 @@ fun MineScreen(
                             "manual" -> "手动代理"
                             else -> "跟随全局"
                         },
-                    ) {
-                        when (mode) {
-                            "follow" -> onSettingsChange(settings.copy(
-                                sourceProxyModes =
-                                    settings.sourceProxyModes +
-                                        (module.id to "auto"),
-                            ))
-                            "auto" -> onSettingsChange(settings.copy(
-                                sourceProxyModes =
-                                    settings.sourceProxyModes +
-                                        (module.id to "direct"),
-                            ))
-                            "direct" -> {
+                        listOf(
+                            "follow" to "跟随全局", "auto" to "自动",
+                            "direct" to "直连", "manual" to "手动代理",
+                        ),
+                    ) { pick ->
+                        when {
+                            pick == "follow" -> onSettingsChange(
+                                settings.copy(
+                                    sourceProxyModes =
+                                        settings.sourceProxyModes -
+                                            module.id,
+                                ),
+                            )
+                            pick == "manual" &&
+                                settings.sourceProxyUrls[module.id]
+                                    .isNullOrBlank() -> {
                                 proxyDraft =
-                                    settings.sourceProxyUrls[module.id] ?: ""
+                                    settings.sourceProxyUrls[module.id]
+                                        ?: ""
                                 proxyEditTarget = module.id
                             }
                             else -> onSettingsChange(settings.copy(
                                 sourceProxyModes =
-                                    settings.sourceProxyModes - module.id,
-                                sourceProxyUrls =
-                                    settings.sourceProxyUrls - module.id,
+                                    settings.sourceProxyModes +
+                                        (module.id to pick),
                             ))
                         }
                     }
@@ -2277,7 +2309,11 @@ fun MineScreen(
             },
         ) {
             if (follows.isEmpty()) {
-                ValueRow("还没有追剧", "在详情页点「追剧」关注，有新集会在这里提醒") {}
+                ValueRow(
+                    "还没有追剧",
+                    "在详情页点「追剧」关注，有新集会在这里提醒",
+                    showChevron = false,
+                ) {}
             } else {
                 follows.forEach { entry ->
                     val hasUpdate = entry.latestEpisodes > entry.knownEpisodes

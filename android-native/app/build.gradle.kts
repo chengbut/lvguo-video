@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 294 // 日记226,227,230-232修bug:关ytdl_hook子进程噪声 失败按因跳主机 预载失败不误报日记 seasons空结果不缓存 status登录门控
+        versionCode = 295 // 设置全弹窗可选:代理连接方式/站源代理/画质/倍速/比例/下载目录等轮换行改液态玻璃选项弹窗 无动作行去箭头
         versionName = "2.6.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
