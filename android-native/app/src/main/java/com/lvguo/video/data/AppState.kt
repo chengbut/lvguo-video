@@ -978,7 +978,7 @@ class AppState(context: Context) {
                 val cats = withContext(Dispatchers.IO) { engine.categories() }
                 if (generation != homeGeneration) return@launch
                 val withMixed = applyMixedCategory(cats.map {
-                    UiCategory(it.id, it.name)
+                    UiCategory(it.id, it.name, it.group)
                 })
                 categories = withMixed
                 selectedCategoryId = when {
@@ -1017,7 +1017,7 @@ class AppState(context: Context) {
             it.id == MIXED_CATEGORY_ID
         }
         categories = applyMixedCategory(cached.categories.map {
-            UiCategory(it.id, it.name)
+            UiCategory(it.id, it.name, it.group)
         })
         selectedCategoryId = cached.selectedCategory
         // 老版本缓存（无合成项）默认选中是第一个真实分类，升级后改选
@@ -1231,7 +1231,7 @@ class AppState(context: Context) {
             val fresh = withContext(Dispatchers.IO) { engine.categories() }
             if (generation != homeGeneration || fresh.isEmpty()) return
             categories = applyMixedCategory(fresh.map {
-                UiCategory(it.id, it.name)
+                UiCategory(it.id, it.name, it.group)
             })
         } catch (e: CancellationException) {
             throw e
@@ -1347,7 +1347,7 @@ class AppState(context: Context) {
                 startColdRaceIfNeeded()
             }
             val snapshotCategories = categories.map {
-                CatalogCategory(it.id, it.name)
+                CatalogCategory(it.id, it.name, it.group)
             }
             withContext(Dispatchers.IO) {
                 CatalogCache.save(
@@ -1593,7 +1593,15 @@ class AppState(context: Context) {
         val cats = cats.distinctBy { it.id }
         val componentCount = mixedComponents(cats).size
         val hasSynthetic = cats.any { it.id == MIXED_CATEGORY_ID }
+        // 308 类别按模块提供的来：模块自带推荐（红果
+        // recommend/黄果热门推荐）时不再合成第二个「推荐」
+        val moduleHasRecommend = cats.any {
+            it.id != MIXED_CATEGORY_ID && it.name.contains("推荐")
+        }
         return when {
+            moduleHasRecommend && hasSynthetic ->
+                cats.filter { it.id != MIXED_CATEGORY_ID }
+            moduleHasRecommend -> cats
             componentCount >= 2 && !hasSynthetic ->
                 listOf(UiCategory(MIXED_CATEGORY_ID, "推荐")) + cats
             componentCount < 2 && hasSynthetic ->

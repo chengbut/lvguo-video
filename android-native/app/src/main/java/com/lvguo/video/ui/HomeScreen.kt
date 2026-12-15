@@ -21,6 +21,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -136,7 +137,10 @@ import com.lvguo.video.module.RankingBoard
  * CatalogCategory）对应。module 层落地后只在回调层做 Models -> Ui* 映射。
  * rawJson 保留模块原始章节 JSON，resolveMedia 时原样回传（同 iOS ChapterItem.raw）。
  */
-data class UiCategory(val id: String = "", val name: String = "")
+data class UiCategory(
+    val id: String = "", val name: String = "",
+    val group: String = "", // 308 模块分组，弹窗按组展示
+)
 
 // 285 @Immutable：tags/headers 构造后从不原地改（全仓只读），
 // 标注后 FeedPage/DramaCard 参数判稳，滑动期父级重组
@@ -1519,6 +1523,17 @@ fun HomeScreen(
         BackHandler(enabled = showCategoryPicker) {
             showCategoryPicker = false
         }
+        if (showCategoryPicker) {
+            // 308 点弹窗外关闭（透明层盖网格、不盖顶部胶囊）
+            Box(
+                Modifier.fillMaxSize().clickable(
+                    interactionSource = remember {
+                        MutableInteractionSource()
+                    },
+                    indication = null,
+                ) { showCategoryPicker = false }
+            )
+        }
         Column(
             Modifier.align(Alignment.TopStart).fillMaxWidth()
                 .statusBarsPadding()
@@ -1526,14 +1541,19 @@ fun HomeScreen(
             Row(
                 Modifier.fillMaxWidth()
                     .padding(start = 20.dp, end = 20.dp, top = 8.dp)
-                    .height(58.dp)
-                    .glassSurface(
-                        RoundedCornerShape(50), elevation = 8.dp,
-                        specular = true, dense = true,
-                    )
-                    .padding(horizontal = 8.dp),
+                    .height(58.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                // 308 胶囊缩到最小：只包「推荐」小钮，不再全宽条
+                Box(
+                    Modifier.height(58.dp)
+                        .glassSurface(
+                            RoundedCornerShape(50), elevation = 8.dp,
+                            specular = true, dense = true,
+                        )
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
                 val pickerLabel = when {
                     showRankings -> rankingBoards.firstOrNull {
                         it.id == selectedRankingBoardId
@@ -1542,20 +1562,21 @@ fun HomeScreen(
                         it.id == selectedCategoryId
                     }?.name?.ifBlank { "推荐" } ?: "推荐"
                 }
-                GlassChip(
-                    pickerLabel + " \u25BE",
-                    selected = true,
-                    small = true, dense = false,
-                ) { showCategoryPicker = !showCategoryPicker }
+                    GlassChip(
+                        pickerLabel + " \u25BE",
+                        selected = true,
+                        small = true, dense = false,
+                    ) { showCategoryPicker = !showCategoryPicker }
+                }
                 Spacer(Modifier.weight(1f))
                 if (showBlurButton) {
-                    EyeGlassButton(
-                        coverBlurred, size = 36.dp, dense = false,
-                    ) { onToggleBlur() }
+                    EyeGlassButton(coverBlurred, size = 36.dp) {
+                        onToggleBlur()
+                    }
                 }
                 GlassIconButton(
                     LvIcon.SEARCH, size = 36.dp,
-                    contentDescription = "搜索", dense = false,
+                    contentDescription = "搜索",
                 ) {
                     showCategoryPicker = false
                     query = ""
@@ -1597,27 +1618,46 @@ fun HomeScreen(
                         )
                     }
                     if (categories.isNotEmpty()) {
-                        FlowRow(
-                            horizontalArrangement =
-                                Arrangement.spacedBy(8.dp),
-                            verticalArrangement =
-                                Arrangement.spacedBy(8.dp),
-                        ) {
-                            categories.forEach { c ->
-                                GlassChip(
-                                    c.name.ifBlank { "推荐" },
-                                    selected = !showRankings &&
-                                        c.id == selectedCategoryId,
-                                    small = true, dense = false, // 307 弹窗内单层
-                                ) {
-                                    showCategoryPicker = false
-                                    if (!showRankings &&
-                                        c.id == selectedCategoryId
+                        // 308 按模块分组展示（组序/组内序都按
+                        // 模块提供），无分组的源平铺一排
+                        val groups = categories.groupBy {
+                            it.group
+                        }
+                        groups.forEach { (group, cats) ->
+                            if (group.isNotBlank()) {
+                                Text(
+                                    group,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                )
+                            }
+                            FlowRow(
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(8.dp),
+                                verticalArrangement =
+                                    Arrangement.spacedBy(8.dp),
+                            ) {
+                                cats.forEach { c ->
+                                    GlassChip(
+                                        c.name.ifBlank { "推荐" },
+                                        selected = !showRankings &&
+                                            c.id ==
+                                            selectedCategoryId,
+                                        small = true,
+                                        dense = false,
                                     ) {
-                                        onRefresh()
-                                    } else {
-                                        showRankings = false
-                                        onCategory(c)
+                                        showCategoryPicker = false
+                                        if (!showRankings &&
+                                            c.id ==
+                                            selectedCategoryId
+                                        ) {
+                                            onRefresh()
+                                        } else {
+                                            showRankings = false
+                                            onCategory(c)
+                                        }
                                     }
                                 }
                             }

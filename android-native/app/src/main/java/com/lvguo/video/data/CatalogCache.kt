@@ -72,7 +72,10 @@ object CatalogCache {
             val id = ModuleJson.str(category.opt("id"))
             if (id.isEmpty()) continue
             categories.add(
-                CatalogCategory(id, ModuleJson.str(category.opt("name")))
+                CatalogCategory(
+                    id, ModuleJson.str(category.opt("name")),
+                    ModuleJson.str(category.opt("group")),
+                )
             )
         }
         return Payload(
@@ -90,7 +93,7 @@ object CatalogCache {
                 "categories",
                 JSONArray().apply {
                     payload.categories.forEach {
-                        put(JSONObject().put("id", it.id).put("name", it.name))
+                        put(JSONObject().put("id", it.id).put("name", it.name).put("group", it.group))
                     }
                 },
             )

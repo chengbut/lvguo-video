@@ -80,7 +80,10 @@ object ModuleJson {
     }
 }
 
-data class CatalogCategory(val id: String, val name: String) {
+data class CatalogCategory(
+    val id: String, val name: String,
+    val group: String = "", // 308 模块提供的分组（类型/题材等）
+) {
     companion object {
         fun parseList(value: Any?): List<CatalogCategory> {
             val array = when (value) {
@@ -96,6 +99,10 @@ data class CatalogCategory(val id: String, val name: String) {
                     CatalogCategory(
                         id = ModuleJson.str(dict.opt("id")),
                         name = ModuleJson.str(dict.opt("name")),
+                        group = ModuleJson.str(dict.opt("group"))
+                            .ifEmpty {
+                                ModuleJson.str(dict.opt("kind"))
+                            },
                     )
                 )
             }

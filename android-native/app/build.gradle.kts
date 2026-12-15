@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 307 // 首页玻璃微信胶囊半透灰白 类别缩推荐缩放弹窗按模块原序 搜索结果缓存本地先上屏
+        versionCode = 308 // 类别弹窗去双推荐按模块分组 胶囊缩最小 点外关闭
         versionName = "2.6.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
