@@ -54,6 +54,15 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
+/** 326 历史回推结构化结果：accepted 是模块合并后总条数，
+ *  pushed 是实际写回账号侧条数，两者不能混报。 */
+data class PushHistoryResult(
+    val accepted: Int,
+    val pushed: Int? = null,
+    val skipped: Int? = null,
+    val reason: String = "",
+)
+
 /**
  * 模块 JS 引擎（对齐 iOS ModuleRunner + ModuleProvider）。
  *
@@ -314,7 +323,7 @@ class ModuleEngine(
      * 返回错误/缺 accepted 字段一律返回 null 不抛错，推送失败绝不
      * 影响拉取结果。返回模块接受的条数。
      */
-    fun pushHistory(items: JSONArray): Int? {
+    fun pushHistory(items: JSONArray): PushHistoryResult? {
         val raw = runCatching {
             accountEntry("pushHistory", JSONObject().put("items", items))
         }.getOrNull() ?: return null
@@ -325,7 +334,25 @@ class ModuleEngine(
         if (!data.has("accepted") || data.opt("accepted") === JSONObject.NULL) {
             return null
         }
-        return ModuleJson.int(data.opt("accepted"))
+        return PushHistoryResult(
+            accepted = ModuleJson.int(data.opt("accepted")),
+            pushed = if (data.has("pushed") &&
+                data.opt("pushed") !== JSONObject.NULL
+            ) {
+                ModuleJson.int(data.opt("pushed"))
+            } else {
+                null
+            },
+            skipped = if (data.has("skipped") &&
+                data.opt("skipped") !== JSONObject.NULL
+            ) {
+                ModuleJson.int(data.opt("skipped"))
+            } else {
+                null
+            },
+            reason = ModuleJson.str(data.opt("reason"))
+                .ifEmpty { ModuleJson.str(data.opt("pushReason")) },
+        )
     }
 
     /** 模块是否声明弹幕能力（manifest capabilities 含 danmaku）。 */

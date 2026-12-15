@@ -15,6 +15,7 @@ import com.lvguo.video.module.ModuleException
 import com.lvguo.video.module.ModuleJson
 import com.lvguo.video.module.ModuleManifest
 import com.lvguo.video.module.ModuleStore
+import com.lvguo.video.module.PushHistoryResult
 import com.lvguo.video.module.RankingBoard
 import com.lvguo.video.ui.CoverLoader
 import com.lvguo.video.ui.DanmakuPrefs
@@ -83,6 +84,7 @@ data class AccountProfile(
     val historyCount: Int = -1,
     /** status 原样状态文案（message/statusText，模块给了才有）。 */
     val statusText: String = "",
+    val profilePending: Boolean = false,
 ) {
     /** 界面一行摘要（对齐 iOS accountStatusSummary 文案）。 */
     val summaryText: String
@@ -124,6 +126,13 @@ data class MiniPlayerState(
  * 同一剧同一集的 resolveMedia 用 in-flight 表去重，推荐流预取与
  * 全屏播放共用同一份变体缓存。
  */
+
+/** 326 历史回推结果：区分未登录/无条目/失败/模块已接收。 */
+private data class HistoryPushOutcome(
+    val state: String,
+    val sent: Int = 0,
+    val result: PushHistoryResult? = null,
+)
 class AppState(context: Context) {
     private val appContext = context.applicationContext
     private val moduleStore = ModuleStore(appContext)
@@ -513,6 +522,8 @@ class AppState(context: Context) {
     private var followPeriodicStarted = false
     /** 历史推送防抖（6.6）：moduleId -> 待推送任务，进度连写只推最后一轮。 */
     private val historyPushJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+    private val historySyncRunning =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /** 当前条目所属模块（切源识别旧源条目残留，对齐 iOS itemsModuleId）。 */
     private var itemsModuleId = ""
     /** 旧版单开关 blurCovers 迁移标记（load 时落盘新键，见 readSettings）。 */
@@ -749,13 +760,19 @@ class AppState(context: Context) {
     private fun manifestFor(moduleId: String): ModuleManifest? =
         moduleStore.modules.firstOrNull { it.id == moduleId }?.manifest
 
-    /** 历史同步能力（history 入口/能力任一，pushHistory 同口径）。 */
+    /**
+     * 历史同步能力（326 真同步口径）：只认 history 入口/
+     * history/historySync/syncBidirectional，account 只是
+     * 账号通道不等于有历史（抖音有账号无历史，误判会
+     * 必失败+回推刷日记）。
+     */
     private fun hasHistoryCapability(
         manifest: ModuleManifest?,
     ): Boolean = manifest != null &&
         (manifest.hasHistorySyncEntry ||
             manifest.capabilities.any {
-                it == "history" || it == "account"
+                it == "history" || it == "historySync" ||
+                    it == "syncBidirectional"
             })
 
     /** 登录会话能力：pullSession 只对这类模块调，纯历史
@@ -828,7 +845,8 @@ class AppState(context: Context) {
                 desc = m.manifest?.description?.ifEmpty { m.loadError } ?: m.loadError,
                 enabled = m.enabled,
                 isCurrent = m.id == moduleStore.currentSourceId,
-                hasLogin = hasAccountCapability(m.manifest),
+                hasLogin = hasLoginCapability(m.manifest),
+                hasHistory = hasHistoryCapability(m.manifest),
                 loginStateText = accountProfiles[m.id]?.summaryText ?: "",
                 accountName = accountProfiles[m.id]?.name ?: "",
                 accountAvatarUrl = accountProfiles[m.id]?.avatarUrl ?: "",
@@ -3666,6 +3684,9 @@ class AppState(context: Context) {
     fun deleteHistory(item: UiHistoryItem) {
         historyStore.remove(item.drama.id)
         publishHistory()
+        scheduleHistoryPush(
+            item.source.ifEmpty { moduleStore.currentSourceId },
+        )
     }
 
     /** 只清当前源历史（同 iOS 清空当前源历史）。 */
@@ -3677,6 +3698,7 @@ class AppState(context: Context) {
             historyStore.clear(source)
         }
         publishHistory()
+        if (source.isNotEmpty()) scheduleHistoryPush(source)
     }
 
     /** 清空当前源收藏只摘收藏标记，不删观看进度。 */
@@ -3691,7 +3713,9 @@ class AppState(context: Context) {
 
     private fun publishHistory() {
         val format = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
-        historyItems = historyStore.entries.map { entry ->
+        historyItems = historyStore.entries
+            .sortedByDescending { it.updatedAt }
+            .map { entry ->
             UiHistoryItem(
                 drama = entry.toDramaItem().toUi(),
                 chapterTitle = if (entry.episodeLabel.isNotEmpty()) {
@@ -5208,7 +5232,9 @@ class AppState(context: Context) {
                 smsLoginNotice = ""
                 message = "「${target.name}」登录成功"
                 refreshAccountStatus(target.id)
-                syncHistory(target)
+                if (hasHistoryCapability(manifestFor(target.id))) {
+                    syncHistory(target)
+                }
                 resumeFeedPreloadAfterLogin()
             } catch (e: CancellationException) {
                 throw e
@@ -5535,10 +5561,17 @@ class AppState(context: Context) {
                 refreshAccountStatus(request.moduleId)
                 when {
                     outcome.loggedIn -> {
-                        message = "登录成功，正在同步历史…"
-                        modules.firstOrNull {
-                            it.id == request.moduleId
-                        }?.let { syncHistory(it) }
+                        if (hasHistoryCapability(
+                                manifestFor(request.moduleId),
+                            )
+                        ) {
+                            message = "登录成功，正在同步历史…"
+                            modules.firstOrNull {
+                                it.id == request.moduleId
+                            }?.let { syncHistory(it) }
+                        } else {
+                            message = "登录成功"
+                        }
                     }
                     outcome.reason == "no-account-capability" ->
                         message = "「${request.moduleName}」" +
@@ -5747,6 +5780,86 @@ class AppState(context: Context) {
         )
     }
 
+    /**
+     * 326 账号资料宽容解析：status/profile 顶层与
+     * user/profile/account 嵌套都认，昵称/头像别名给全；
+     * 未登录强制清昵称头像，防残留假登录。
+     */
+    private fun parseAccountProfile(
+        data: JSONObject,
+        fallback: AccountProfile? = null,
+    ): AccountProfile {
+        val candidates = listOfNotNull(
+            data,
+            data.optJSONObject("user"),
+            data.optJSONObject("profile"),
+            data.optJSONObject("account"),
+            data.optJSONObject("data"),
+        )
+        fun firstText(keys: List<String>): String {
+            for (candidate in candidates) {
+                for (key in keys) {
+                    val value = ModuleJson.str(candidate.opt(key))
+                    if (value.isNotBlank()) return value
+                }
+            }
+            return ""
+        }
+        fun firstBool(key: String): Boolean? {
+            for (candidate in candidates) {
+                if (candidate.has(key) &&
+                    candidate.opt(key) !== JSONObject.NULL
+                ) {
+                    return ModuleJson.bool(candidate.opt(key))
+                }
+            }
+            return null
+        }
+        val loggedIn = firstBool("loggedIn")
+            ?: fallback?.loggedIn ?: false
+        val name = firstText(
+            listOf(
+                "name", "nickname", "nickName", "userName",
+                "username", "displayName",
+            ),
+        ).ifBlank { fallback?.name ?: "" }
+        val avatar = firstText(
+            listOf(
+                "avatar", "avatarUrl", "avatar_url",
+                "avatarLarge", "headImg", "headimgurl",
+                "head_img", "headUrl", "head_url",
+                "avatarThumb", "avatarThumbUrl", "userAvatar",
+                "profileImage", "icon",
+            ),
+        ).ifBlank { fallback?.avatarUrl ?: "" }
+        val historyCount = candidates.firstNotNullOfOrNull {
+            if (it.has("historyCount")) {
+                ModuleJson.int(it.opt("historyCount"))
+            } else {
+                null
+            }
+        } ?: fallback?.historyCount ?: -1
+        return AccountProfile(
+            loggedIn = loggedIn,
+            name = if (loggedIn) name else "",
+            avatarUrl = if (loggedIn) {
+                avatar.takeIf {
+                    it.startsWith("http://") ||
+                        it.startsWith("https://")
+                } ?: ""
+            } else {
+                ""
+            },
+            historyCount = historyCount,
+            statusText = firstText(
+                listOf("statusText", "message"),
+            ).ifBlank { fallback?.statusText ?: "" },
+            profilePending = loggedIn &&
+                (firstBool("profilePending") == true ||
+                    name.isBlank() || avatar.isBlank()),
+        )
+    }
+
     fun refreshAccountStatuses() {
         modules.filter { it.hasLogin }.forEach { refreshAccountStatus(it.id) }
     }
@@ -5769,42 +5882,34 @@ class AppState(context: Context) {
                     val raw = engine.accountEntry("status")
                     val data = unwrapAccountEnvelope(raw) as? JSONObject
                         ?: throw ModuleException("模块未返回账号状态")
-                    val avatar = listOf(
-                        "avatar", "avatarUrl", "avatar_url", "headImg", "headimgurl",
-                    ).firstNotNullOfOrNull { key ->
-                        ModuleJson.str(data.opt(key)).ifEmpty { null }
-                    } ?: ""
-                    val loggedIn = ModuleJson.bool(data.opt("loggedIn"))
-                    AccountProfile(
-                        loggedIn = loggedIn,
-                        // 未登录时不展示残留昵称/头像：模块退出
-                        // 登录只清会话字段，status 里旧昵称头像
-                        // 还在，照单全收会让账号卡看起来像还
-                        // 登录着（状态真实性）
-                        name = if (!loggedIn) {
-                            ""
-                        } else {
-                            ModuleJson.str(data.opt("name"))
-                                .ifEmpty { ModuleJson.str(data.opt("nickname")) }
-                                .ifEmpty { ModuleJson.str(data.opt("nickName")) }
-                        },
-                        // 头像只认 http(s) 直链（同 iOS accountProfile）
-                        avatarUrl = if (!loggedIn) {
-                            ""
-                        } else {
-                            avatar.takeIf {
-                                it.startsWith("http://") ||
-                                    it.startsWith("https://")
-                            } ?: ""
-                        },
-                        historyCount = if (data.has("historyCount")) {
-                            ModuleJson.int(data.opt("historyCount"))
-                        } else {
-                            -1
-                        },
-                        statusText = ModuleJson.str(data.opt("statusText"))
-                            .ifEmpty { ModuleJson.str(data.opt("message")) },
-                    )
+                    var profile = parseAccountProfile(data)
+                    // 326 登录时资料没拉到（profilePending/
+                    // 无昵称头像）主动补拉 profile，不让我的
+                    // 页长期无名无头像；补拉失败保留 status。
+                    if (profile.loggedIn &&
+                        (profile.profilePending ||
+                            profile.name.isBlank() ||
+                            profile.avatarUrl.isBlank())
+                    ) {
+                        val filled = runCatching {
+                            val profileData = unwrapAccountEnvelope(
+                                engine.accountEntry("profile"),
+                            ) as? JSONObject
+                                ?: throw ModuleException(
+                                    "模块未返回账号资料",
+                                )
+                            parseAccountProfile(profileData, profile)
+                        }.getOrNull()
+                        if (filled != null) {
+                            profile = filled
+                            DiaryStore.add(
+                                "账号资料补全：模块 $moduleId " +
+                                    "昵称=${profile.name.isNotBlank()} " +
+                                    "头像=${profile.avatarUrl.isNotBlank()}",
+                            )
+                        }
+                    }
+                    profile
                 }
             }
             if (accountStatusGeneration[moduleId] != generation) {
@@ -5863,9 +5968,19 @@ class AppState(context: Context) {
                     )
                     refreshAccountStatus(moduleId)
                 }
-                true -> DiaryStore.add(
-                    "会话保活：模块 $moduleId 会话有效",
-                )
+                true -> {
+                    DiaryStore.add(
+                        "会话保活：模块 $moduleId 会话有效",
+                    )
+                    val profile = accountProfiles[moduleId]
+                    if (profile != null &&
+                        (profile.profilePending ||
+                            profile.name.isBlank() ||
+                            profile.avatarUrl.isBlank())
+                    ) {
+                        refreshAccountStatus(moduleId)
+                    }
+                }
                 null -> DiaryStore.add(
                     "会话保活：模块 $moduleId 探测未完成（不影响当前状态）",
                 )
@@ -5883,95 +5998,136 @@ class AppState(context: Context) {
      * 错误（「尚未登录…」）原样展示。
      */
     fun syncHistory(module: UiModuleItem) {
-        // 无历史能力模块入口即停：旧版先 pullSession 再
-        // 抛「未声明历史同步」刷失败日记（ai2048/taiav）
         if (!hasHistoryCapability(manifestFor(module.id))) {
-            // 320 所有源都加同步历史：无账号历史的源
-            // 同步本机历史（刷新发布+计数），不报错
+            // 326 真同步口径：无账号历史能力如实说明，
+            // 不再把数本机条数冒充已同步。
             publishHistory()
             val local = historyStore.entries.count {
                 it.source == module.id
             }
             DiaryStore.add(
-                "历史同步：模块 ${module.id} 无账号历史，" +
-                    "本机该源历史 $local 条已同步",
+                "历史同步：模块 ${module.id} 不支持账号历史同步，" +
+                    "本机该源历史 $local 条未与账号同步",
             )
-            message = "已同步本机「${module.name}」历史 $local 条"
+            message = "「${module.name}」不支持账号历史同步，" +
+                "本机历史 $local 条未与账号同步"
+            return
+        }
+        if (!historySyncRunning.add(module.id)) {
+            message = "「${module.name}」历史正在同步…"
             return
         }
         message = "正在同步「${module.name}」历史…"
         scope.launch {
             try {
-                val (count, pushed) = withContext(Dispatchers.IO) {
+                val outcome = withContext(Dispatchers.IO) {
                     val engine = moduleStore.engineFor(module.id)
                         ?: throw ModuleException("模块不可用")
-                    // pullSession 自带登录能力门控：纯历史
-                    // 模块此处直接跳过，不调 accountEntry
+                    var freshLoggedIn: Boolean? = null
                     if (accountProfiles[module.id]?.loggedIn != true) {
-                        pullSessionBlocking(module.id)
+                        freshLoggedIn =
+                            pullSessionBlocking(module.id).loggedIn
                     }
                     val manifest = engine.manifest
-                    val raw = when {
-                        manifest.hasHistorySyncEntry ->
-                            engine.account(manifest.historySyncEntry, null)
-                        manifest.capabilities.contains("history") ||
-                            manifest.capabilities.contains("account") ->
-                            engine.accountEntry("history")
-                        else -> throw ModuleException("该模块未声明历史同步")
+                    fun fetchHistory(): Any? {
+                        val payload = JSONObject().put("limit", 100)
+                        return when {
+                            manifest.hasHistorySyncEntry ->
+                                engine.account(
+                                    manifest.historySyncEntry, payload,
+                                )
+                            hasHistoryCapability(manifest) ->
+                                engine.accountEntry("history", payload)
+                            else -> throw ModuleException(
+                                "该模块未声明历史同步",
+                            )
+                        }
                     }
-                    val merged = mergeSyncedHistory(
-                        unwrapAccountEnvelope(raw), module.id,
+                    val raw = try {
+                        fetchHistory()
+                    } catch (e: Exception) {
+                        // 会话刚失效时接回一次再重试一轮。
+                        if (hasLoginCapability(manifest) &&
+                            (e.message ?: "").contains("未登录")
+                        ) {
+                            freshLoggedIn =
+                                pullSessionBlocking(module.id).loggedIn
+                            fetchHistory()
+                        } else {
+                            throw e
+                        }
+                    }
+                    val data = unwrapAccountEnvelope(raw)
+                    val hasMore = (data as? JSONObject)
+                        ?.opt("hasMore")?.let { ModuleJson.bool(it) }
+                        ?: false
+                    val merged = mergeSyncedHistory(data, module.id)
+                    Triple(
+                        merged,
+                        pushHistoryBlocking(
+                            module.id,
+                            knownLoggedIn = freshLoggedIn,
+                        ),
+                        hasMore,
                     )
-                    merged to pushHistoryBlocking(module.id)
                 }
+                val (count, push, hasMore) = outcome
                 publishHistory()
+                val pushResult = push.result
+                val pushedCount = pushResult?.pushed
+                val pushText = when {
+                    push.state == "failed" ->
+                        "，回推失败（下次同步重试）"
+                    push.state == "notLoggedIn" ->
+                        "，未登录未回推本机历史"
+                    push.state == "noItems" -> ""
+                    pushResult != null &&
+                        pushResult.accepted == 0 && push.sent > 0 ->
+                        "，模块未接受本机历史"
+                    pushedCount != null && pushedCount < push.sent ->
+                        "，模块已接收合并，账号侧待写回" +
+                            (pushResult?.reason?.takeIf {
+                                it.isNotBlank()
+                            }?.let { "（$it）" } ?: "")
+                    pushResult != null ->
+                        "，模块已接收合并本机历史"
+                    else -> ""
+                }
                 DiaryStore.add(
                     "历史同步：模块 ${module.id} 并入 $count 条" +
-                        when {
-                            pushed == null -> "，本地无可回推条目"
-                            pushed < 0 -> "，回推失败"
-                            // 模块 accepted 是合并后总条数
-                            // （含账号侧已有），不是本次接受数
-                            else -> "，回推后模块合并共 $pushed 条"
-                        },
+                        "，回推状态=${push.state} 发送=${push.sent}" +
+                        " accepted=${push.result?.accepted}" +
+                        " pushed=${push.result?.pushed}" +
+                        " reason=${push.result?.reason ?: ""}" +
+                        if (hasMore) "，账号侧还有更多未拉全" else "",
                 )
-                message = when {
-                    pushed != null && pushed < 0 ->
-                        "已同步 $count 条观看历史，回推失败（下次同步重试）"
-                    count > 0 && pushed != null ->
-                        "已同步 $count 条观看历史，已回推本机历史"
-                    count > 0 -> "已同步 $count 条观看历史"
-                    pushed != null && pushed > 0 ->
-                        "没有新的观看历史，已回推本机历史"
-                    else -> "没有新的观看历史"
-                }
+                message = (if (count > 0) {
+                    "已同步 $count 条观看历史"
+                } else {
+                    "没有新的观看历史"
+                }) + pushText +
+                    if (hasMore) "（仅最近一批，未全量）" else ""
                 refreshAccountStatus(module.id)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // 322 同步历史 404 修：资料/历史接口 404
-                // （账号片口径，同登录 404）不算同步失败，
-                // 回落本机历史同步并说明，登录态不作废
+                // 326：404 也是同步失败，不冒充已同步；
+                // 本机历史保留，登录态不作废。
                 val msg = e.message ?: ""
-                if (msg.contains("404")) {
-                    publishHistory()
-                    val local = historyStore.entries.count {
-                        it.source == module.id
-                    }
-                    DiaryStore.add(
-                        "历史同步404回落：模块 ${module.id}" +
-                            "（$msg）本机该源历史 $local 条",
-                    )
-                    message = "已同步本机「${module.name}」" +
-                        "历史 $local 条（账号历史接口暂不可用）"
-                } else {
-                    DiaryStore.add(
-                        "历史同步失败：模块 ${module.id}（$msg）",
-                    )
-                    message = "同步历史失败：" +
-                        msg.ifBlank { "未知错误" }
+                publishHistory()
+                val local = historyStore.entries.count {
+                    it.source == module.id
                 }
+                DiaryStore.add(
+                    "历史同步失败：模块 ${module.id}（$msg）" +
+                        "本机该源历史 $local 条已保留",
+                )
+                message = "账号历史同步失败：" +
+                    msg.ifBlank { "未知错误" } +
+                    "，本机 $local 条已保留、未完成同步"
                 refreshAccountStatus(module.id)
+            } finally {
+                historySyncRunning.remove(module.id)
             }
         }
     }
@@ -6005,13 +6161,20 @@ class AppState(context: Context) {
      * 为 ISO 字符串。返回模块接受条数；本地无条目/模块未声明
      * 能力返回 null；推了但模块未接受返回 -1（调用方明示）。
      */
-    private fun pushHistoryBlocking(moduleId: String): Int? {
-        // 已知未登录就不推：模块 pushHistory 必抛「尚未登录」，
-        // 每次进度防抖都白跑一趟引擎还刷一条失败日记。状态
-        // 未知（还没查过）时照常尝试，不因没查过就漏推
-        if (accountProfiles[moduleId]?.loggedIn == false) return null
-        val engine = moduleStore.engineFor(moduleId) ?: return null
-        if (!hasHistoryCapability(engine.manifest)) return null
+    private fun pushHistoryBlocking(
+        moduleId: String,
+        knownLoggedIn: Boolean? = null,
+    ): HistoryPushOutcome {
+        val loggedIn = knownLoggedIn
+            ?: accountProfiles[moduleId]?.loggedIn
+        if (loggedIn == false) {
+            return HistoryPushOutcome("notLoggedIn")
+        }
+        val engine = moduleStore.engineFor(moduleId)
+            ?: return HistoryPushOutcome("failed")
+        if (!hasHistoryCapability(engine.manifest)) {
+            return HistoryPushOutcome("unsupported")
+        }
         val items = JSONArray()
         for (entry in historyStore.entries) {
             if (entry.source != moduleId) continue
@@ -6037,16 +6200,33 @@ class AppState(context: Context) {
                     .put("favorite", entry.favorite)
             )
         }
-        if (items.length() == 0) return null
-        val accepted = engine.pushHistory(items)
-        if (accepted == null) {
+        // 326 删除墓碑随回推发 deleted 标记；模块不认时
+        // 宿主墓碑仍拦本地复活。
+        for ((dramaId, deletedAt) in historyStore.tombstones) {
+            if (!dramaId.startsWith("$moduleId:")) continue
+            val sourceId = dramaId.substringAfter(":", dramaId)
+            items.put(
+                JSONObject()
+                    .put("id", sourceId)
+                    .put("sourceId", sourceId)
+                    .put("seriesId", sourceId)
+                    .put("dramaId", dramaId)
+                    .put("deleted", true)
+                    .put("updatedAt", HistoryEntry.isoString(deletedAt))
+            )
+        }
+        if (items.length() == 0) {
+            return HistoryPushOutcome("noItems")
+        }
+        val result = engine.pushHistory(items)
+        if (result == null) {
             DiaryStore.add(
                 "历史回推失败：模块 $moduleId（未实现或返回异常），" +
                     "拉取结果不受影响",
             )
-            return -1
+            return HistoryPushOutcome("failed", items.length())
         }
-        return accepted
+        return HistoryPushOutcome("ok", items.length(), result)
     }
 
     /**
@@ -6084,28 +6264,43 @@ class AppState(context: Context) {
             is JSONArray -> payload
             is JSONObject -> payload.optJSONArray("items")
                 ?: payload.optJSONArray("history")
-                ?: return 0
-            else -> return 0
+                ?: throw ModuleException("模块历史返回格式异常")
+            else -> throw ModuleException("模块历史返回格式异常")
         }
         var merged = 0
-        // 条数封顶：模块合并结果含本地缓存全量，异常膨胀时
-        // 不许把本机历史表冲爆（本机上限 300，取 1000 余量）
-        for (i in 0 until minOf(rows.length(), 1000)) {
-            val dict = rows.optJSONObject(i) ?: continue
+        var dropped = 0
+        // 326 按时间升序合并：record 置顶，最终最新在最前；
+        // 超量只取最新 1000，不让旧条目挤掉新条目。
+        val dicts = (0 until rows.length())
+            .mapNotNull { rows.optJSONObject(it) }
+            .sortedByDescending { syncedTimeMillis(it) }
+            .take(1000)
+            .sortedBy { syncedTimeMillis(it) }
+        dropped += rows.length() -
+            (0 until rows.length()).count {
+                rows.optJSONObject(it) != null
+            }
+        for (dict in dicts) {
             var sourceId = ModuleJson.str(dict.opt("sourceId"))
             if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("seriesId"))
             if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("id"))
             if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("dramaId"))
             sourceId = sourceId.removePrefix("$moduleId:")
             val rawTitle = ModuleJson.str(dict.opt("title"))
-            if (sourceId.isEmpty() && rawTitle.isEmpty()) continue
+            if (sourceId.isEmpty() && rawTitle.isEmpty()) {
+                dropped++
+                continue
+            }
             if (sourceId.isEmpty()) sourceId = "title:$rawTitle"
             val dramaId = "$moduleId:$sourceId"
             val existing = historyStore.entryFor(dramaId)
             // 标题为空但本机有旧条目时保留旧标题，不整条丢弃
             // （进度/收藏更新照常并入）
             val title = rawTitle.ifEmpty { existing?.title ?: "" }
-            if (title.isEmpty()) continue
+            if (title.isEmpty()) {
+                dropped++
+                continue
+            }
             val label = ModuleJson.str(dict.opt("episodeLabel"))
             val episode = ModuleJson.int(dict.opt("episode"))
             val episodeIndex: Int
@@ -6134,13 +6329,54 @@ class AppState(context: Context) {
                     episodeIndex = existing?.episodeIndex ?: 0
                 }
             }
+            val favoriteOnly = ModuleJson.bool(
+                dict.opt("favoriteOnly"),
+            ) || (dict.has("episode") &&
+                ModuleJson.int(dict.opt("episode")) == 0)
+            val finalEpisodeIndex = if (favoriteOnly &&
+                existing != null
+            ) {
+                existing.episodeIndex
+            } else {
+                episodeIndex
+            }
+            val finalEpisodeLabel = if (favoriteOnly &&
+                existing != null
+            ) {
+                existing.episodeLabel
+            } else {
+                episodeLabel
+            }
             val updatedAt = syncedTimeMillis(dict)
+            val tombstone = historyStore.tombstones[dramaId]
+            if (tombstone != null && updatedAt <= tombstone) {
+                continue
+            }
             // 本地更新的进度不被旧同步覆盖；时间相同且关键
             // 字段一致视为无变化跳过——重复同步不许把条目
             // 反复置顶、计数虚高（幂等）
             if (existing != null && updatedAt > 0 &&
                 existing.updatedAt > updatedAt
             ) {
+                // 收藏独立判定：本地进度更新也不能吞掉
+                // 账号侧收藏标记。
+                val remoteFavorite = when {
+                    dict.has("favorite") &&
+                        dict.opt("favorite") !== JSONObject.NULL ->
+                        ModuleJson.bool(dict.opt("favorite"))
+                    dict.has("isFavorite") &&
+                        dict.opt("isFavorite") !== JSONObject.NULL ->
+                        ModuleJson.bool(dict.opt("isFavorite"))
+                    else -> null
+                }
+                if (remoteFavorite != null &&
+                    existing.favorite != remoteFavorite
+                ) {
+                    historyStore.setFavorite(
+                        dramaId, remoteFavorite,
+                    )
+                    merged++
+                }
                 continue
             }
             val favoriteValue = when {
@@ -6166,10 +6402,17 @@ class AppState(context: Context) {
             val duration = syncedSeconds(
                 dict, "durationMs", "durationSeconds", "duration",
             )
-            val effectivePosition = if (position > 0) {
-                position
-            } else {
-                existing?.position ?: 0.0
+            val hasPosition = listOf(
+                "positionMs", "positionSeconds", "position",
+            ).any {
+                dict.has(it) && dict.opt(it) !== JSONObject.NULL
+            }
+            val effectivePosition = when {
+                position > 0 -> position
+                hasPosition && existing != null &&
+                    finalEpisodeIndex != existing.episodeIndex -> 0.0
+                favoriteOnly -> existing?.position ?: 0.0
+                else -> existing?.position ?: 0.0
             }
             val effectiveDuration = if (duration > 0) {
                 duration
@@ -6178,11 +6421,20 @@ class AppState(context: Context) {
             }
             if (existing != null && updatedAt > 0 &&
                 existing.updatedAt == updatedAt &&
-                existing.episodeIndex == episodeIndex &&
+                existing.episodeIndex == finalEpisodeIndex &&
+                existing.episodeLabel == finalEpisodeLabel &&
                 existing.position == effectivePosition &&
                 existing.duration == effectiveDuration &&
                 existing.favorite == favoriteValue &&
-                existing.title == title
+                existing.title == title &&
+                existing.coverURL == cover.ifEmpty {
+                    existing.coverURL
+                } &&
+                existing.totalEpisodes == if (total > 0) {
+                    total
+                } else {
+                    existing.totalEpisodes
+                }
             ) {
                 continue
             }
@@ -6198,8 +6450,8 @@ class AppState(context: Context) {
                     } else {
                         existing?.totalEpisodes ?: 0
                     },
-                    episodeIndex = episodeIndex,
-                    episodeLabel = episodeLabel,
+                    episodeIndex = finalEpisodeIndex,
+                    episodeLabel = finalEpisodeLabel,
                     position = effectivePosition,
                     duration = effectiveDuration,
                     // 模块没给时间（updatedAt=0）时不许打上同步
@@ -6219,6 +6471,14 @@ class AppState(context: Context) {
                 historyStore.setFavorite(dramaId, favoriteValue)
             }
             merged++
+        }
+        if (rows.length() > 0 && dropped >= rows.length()) {
+            throw ModuleException("模块历史条目格式异常")
+        }
+        if (dropped > 0) {
+            DiaryStore.add(
+                "历史同步：模块 $moduleId 丢弃格式异常条目 $dropped 条",
+            )
         }
         return merged
     }
@@ -6252,15 +6512,30 @@ class AppState(context: Context) {
      * 顺序全乱且本地新进度被旧同步覆盖）；timestamp 同口径。
      */
     private fun syncedTimeMillis(dict: JSONObject): Long {
-        HistoryEntry.parseIso(dict.opt("updatedAt"))?.let { return it }
-        for (key in listOf("updatedAt", "timestamp")) {
+        val now = System.currentTimeMillis()
+        fun clamp(value: Long): Long =
+            if (value > now + 5 * 60_000L) now else value
+        for (key in listOf(
+            "updatedAt", "timestamp", "collectedAt",
+            "lastWatchTime", "lastWatchedAt",
+        )) {
+            HistoryEntry.parseIso(dict.opt(key))?.let {
+                return clamp(it)
+            }
+        }
+        for (key in listOf(
+            "updatedAt", "timestamp", "collectedAt",
+            "lastWatchTime", "lastWatchedAt",
+        )) {
             val value = doubleOf(dict.opt(key))
             if (value > 0) {
-                return if (value > 4_000_000_000.0) {
-                    value.toLong()
-                } else {
-                    (value * 1000).toLong()
-                }
+                return clamp(
+                    if (value > 4_000_000_000.0) {
+                        value.toLong()
+                    } else {
+                        (value * 1000).toLong()
+                    },
+                )
             }
         }
         return 0L

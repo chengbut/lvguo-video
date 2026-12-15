@@ -122,6 +122,7 @@ data class UiModuleItem(
     val enabled: Boolean = true,
     val isCurrent: Boolean = false,
     val hasLogin: Boolean = false,
+    val hasHistory: Boolean = false,
     val loginStateText: String = "",     // 未登录/已登录/检测中…
     val accountName: String = "",
     val accountAvatarUrl: String = "",
@@ -1480,6 +1481,8 @@ fun MineScreen(
         // 不再把多个源的登录行堆叠在一张卡里（太丑）。
         // 当前源无登录能力时只摆当前源名+无需登录，无按钮。
         val currentModule = modules.firstOrNull { it.isCurrent }
+        // 326 我的页头像昵称对齐 iOS：第一行头像+昵称+
+        // 当前源，第二行源名+同步历史+登录/退出。
         Column(
             Modifier.fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 6.dp)
@@ -1491,7 +1494,8 @@ fun MineScreen(
                         .copy(alpha = 0.05f),
                     RoundedCornerShape(28.dp),
                 )
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (currentModule != null &&
@@ -1501,16 +1505,40 @@ fun MineScreen(
                         currentModule.accountAvatarUrl,
                         currentModule.accountName
                             .ifBlank { currentModule.name },
-                        Modifier.size(40.dp).clip(CircleShape),
+                        Modifier.size(48.dp).clip(CircleShape),
+                        maxPixelSize = 160,
+                        placeholderIcon = LvIcon.PERSON,
                     )
-                    Spacer(Modifier.width(12.dp))
+                } else {
+                    Box(
+                        Modifier.size(48.dp).clip(CircleShape)
+                            .background(
+                                MaterialTheme.colorScheme
+                                    .surfaceVariant,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        LvIconView(
+                            LvIcon.PERSON, size = 24.dp,
+                            tint = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
                 }
+                Spacer(Modifier.width(12.dp))
                 Column(
                     Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        currentModule?.name ?: "绿果视频",
+                        when {
+                            currentModule == null -> "绿果视频"
+                            currentModule.accountName.isNotBlank() ->
+                                currentModule.accountName
+                            currentModule.accountLoggedIn -> "已登录"
+                            currentModule.hasLogin -> "未登录"
+                            else -> currentModule.name
+                        },
                         fontSize = 19.sp,
                         fontWeight = FontWeight.Bold, maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1519,35 +1547,47 @@ fun MineScreen(
                         when {
                             currentModule == null -> "尚未选择源"
                             !currentModule.hasLogin ->
-                                "当前源无需登录"
-                            else -> currentModule.accountName
-                                .ifBlank { currentModule.name } +
-                                " · " +
-                                currentModule.loginStateText
-                                    .ifBlank { "检测中…" }
+                                "当前源 · ${currentModule.name}"
+                            currentModule.loginStateText
+                                .startsWith("状态查询失败") ->
+                                "当前源 · ${currentModule.name} · " +
+                                    currentModule.loginStateText
+                            currentModule.loginStateText.isBlank() ->
+                                "当前源 · ${currentModule.name} · 检测中…"
+                            else ->
+                                "当前源 · ${currentModule.name}"
                         },
                         fontSize = 13.sp, maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                if (currentModule != null) {
-                    // 320 所有源都加同步历史（无账号源同步本机）
+            }
+            if (currentModule != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        currentModule.name,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
                     AccountCapsule("同步历史", dark = false) {
                         onSyncHistory(currentModule)
                     }
                     if (currentModule.hasLogin) {
-                    Spacer(Modifier.width(8.dp))
-                    AccountCapsule(
-                        if (currentModule.accountLoggedIn) {
-                            "退出登录"
-                        } else {
-                            "登录"
-                        },
-                        dark = true,
-                    ) {
-                        onModuleLogin(currentModule)
-                    }
+                        Spacer(Modifier.width(8.dp))
+                        AccountCapsule(
+                            if (currentModule.accountLoggedIn) {
+                                "退出登录"
+                            } else {
+                                "登录"
+                            },
+                            dark = true,
+                        ) {
+                            onModuleLogin(currentModule)
+                        }
                     }
                 }
             }

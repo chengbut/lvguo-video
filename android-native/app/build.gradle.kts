@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 325 // 抖音网页登录桌面适配 资源删中间层 类别用模块的
+        versionCode = 326 // 账号历史真同步 我的页头像昵称 导航滑切按钮缩放
         versionName = "2.6.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

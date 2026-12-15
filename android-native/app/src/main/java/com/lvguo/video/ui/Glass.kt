@@ -516,24 +516,16 @@ fun GlassBottomBar(
     selectedIndex: Int = -1,
     tabCount: Int = 0,
     onDragSelect: (Int) -> Unit = {},
-    content: @Composable RowScope.() -> Unit,
+    // 326 导航左右滑：外框不动，内部按钮按与滑动位置的
+    // 距离动态缩放，scaleFor(index) 给每个按钮倍率。
+    content: @Composable RowScope.((Int) -> Float) -> Unit,
 ) {
     // 282 椭圆导航栏：全圆角胶囊（用户定，改回椭圆）
     val shape = RoundedCornerShape(50)
     var dragXPx by remember { mutableFloatStateOf(-1f) }
-    // 282 拖动弹性放大：拖动中整栏+药丸放大，松手停留
-    // 弹簧回弹缩放（低阻尼 overshoot），减动效归零。
-    val dragScale by animateFloatAsState(
-        targetValue = if (dragXPx >= 0f) 1.04f else 1f,
-        animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
-            tween(0)
-        } else {
-            spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium)
-        },
-        label = "navDragScale",
-    )
+    // 326 外框不动：删整栏拖动放大，只缩放内部按钮/药丸。
     val pillScale by animateFloatAsState(
-        targetValue = if (dragXPx >= 0f) 1.18f else 1f,
+        targetValue = if (dragXPx >= 0f) 1.12f else 1f,
         animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
             tween(0)
         } else {
@@ -544,9 +536,7 @@ fun GlassBottomBar(
     val dark = glassDark()
     val bg = MaterialTheme.colorScheme.background
     val realBlur = Build.VERSION.SDK_INT >= 31
-    var m = Modifier.graphicsLayer {
-            scaleX = dragScale; scaleY = dragScale
-        }
+    var m = Modifier
         .navigationBarsPadding()
         .padding(start = 20.dp, end = 20.dp, bottom = 10.dp) // 301 微信式悬浮胶囊边距
         .shadow(
@@ -693,6 +683,41 @@ fun GlassBottomBar(
                     }
             )
         }
+        // 按钮缩放位置：拖动跟手，松手弹簧落到选中格，
+        // 相邻按钮随进度此消彼长。
+        val densityForScale = LocalDensity.current
+        val settledPos by animateFloatAsState(
+            targetValue = selectedIndex.coerceAtLeast(0).toFloat(),
+            animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
+                tween(0)
+            } else {
+                spring(
+                    dampingRatio = 0.55f,
+                    stiffness = Spring.StiffnessMedium,
+                )
+            },
+            label = "navButtonPos",
+        )
+        val buttonPos = if (dragXPx >= 0f && tabCount > 0) {
+            val segmentPx = with(densityForScale) {
+                (maxWidth / tabCount).toPx()
+            }
+            val insetPx = with(densityForScale) { 5.dp.toPx() }
+            ((dragXPx - insetPx) / segmentPx)
+                .coerceIn(0f, (tabCount - 1).coerceAtLeast(0).toFloat())
+        } else {
+            settledPos
+        }
+        val scaleFor: (Int) -> Float = { index ->
+            if (selectedIndex < 0 && dragXPx < 0f) {
+                1f
+            } else {
+                val proximity = (1f - kotlin.math.abs(
+                    buttonPos - index,
+                )).coerceIn(0f, 1f)
+                1f + 0.16f * proximity
+            }
+        }
         Row(
             Modifier.height(58.dp) /*301胶囊高*/.pointerInput(tabCount, selectedIndex) {
                 if (tabCount <= 0 || selectedIndex < 0) return@pointerInput
@@ -721,8 +746,9 @@ fun GlassBottomBar(
                 )
             },
             verticalAlignment = Alignment.CenterVertically,
-            content = content,
-        )
+        ) {
+            content(scaleFor)
+        }
     }
 }
 

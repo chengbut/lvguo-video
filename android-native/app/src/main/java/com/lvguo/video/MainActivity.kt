@@ -1829,8 +1829,8 @@ fun LvguoApp(
                           showDiagnostics = false
                       }
                   },
-              ) {
-                  visibleTabs.forEach { t ->
+              ) { scaleFor ->
+                  visibleTabs.forEachIndexed { tabIndex, t ->
                       val selected = anySelected && tab == t
                       // 选中图标轻微放大 1.12（Flutter _CapsuleTab
                       // AnimatedScale 250ms enter），与指示胶囊滑动
@@ -1841,7 +1841,9 @@ fun LvguoApp(
                       val tabPressed by tabInteraction
                           .collectIsPressedAsState()
                       val iconScale by animateFloatAsState(
-                          targetValue = when { tabPressed -> 0.92f; selected -> 1.08f; else -> 1f },
+                          // 326 选中/滑动缩放由底栏 scaleFor 给
+                          // 整个按钮，这里只叠按压回缩。
+                          targetValue = if (tabPressed) 0.92f else 1f,
                           // 282 停留弹性缩放：选中/按压弹簧
                           // overshoot 回弹，减动效归零
                           animationSpec = if (
@@ -1869,6 +1871,12 @@ fun LvguoApp(
                       )
                       Column(
                           Modifier.weight(1f).fillMaxHeight()
+                              .graphicsLayer {
+                                  val buttonScale =
+                                      scaleFor(tabIndex) * iconScale
+                                  scaleX = buttonScale
+                                  scaleY = buttonScale
+                              }
                               .tvFocusHighlight(RoundedCornerShape(18.dp))
                               .clip(RoundedCornerShape(18.dp))
                               .semantics {
@@ -1890,10 +1898,7 @@ fun LvguoApp(
                           com.lvguo.video.ui.LvIconView(
                               t.icon, size = 20.dp,
                               tint = tabTint,
-                              modifier = Modifier.graphicsLayer {
-                                  scaleX = iconScale
-                                  scaleY = iconScale
-                              },
+                              modifier = Modifier,
                           )
                           Text(
                               t.label, fontSize = 10.sp, lineHeight = 11.sp,

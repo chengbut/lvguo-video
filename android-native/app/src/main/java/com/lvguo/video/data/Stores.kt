@@ -138,6 +138,10 @@ class HistoryStore(context: Context) {
     @Volatile var entries: List<HistoryEntry> = load()
         private set
 
+    /** 326 删除墓碑 dramaId -> deletedAt，防同步复活。 */
+    @Volatile var tombstones: Map<String, Long> = loadTombstones()
+        private set
+
     val favorites: List<HistoryEntry> get() = entries.filter { it.favorite }
 
     fun entryFor(dramaId: String): HistoryEntry? =
@@ -149,6 +153,10 @@ class HistoryStore(context: Context) {
     @Synchronized
     fun record(entry: HistoryEntry) {
         var next = entry.normalized()
+        if (tombstones.containsKey(next.dramaId)) {
+            tombstones = tombstones - next.dramaId
+            saveTombstones()
+        }
         val old = entryFor(next.dramaId)
         if (old != null && old.favorite) next = next.copy(favorite = true)
         val rest = entries.filter { it.dramaId != next.dramaId }
@@ -178,6 +186,10 @@ class HistoryStore(context: Context) {
     /** 收藏一条尚不在历史里的剧（详情页收藏）：建条目并置收藏。 */
     @Synchronized
     fun favoriteEntry(entry: HistoryEntry) {
+        if (tombstones.containsKey(entry.dramaId)) {
+            tombstones = tombstones - entry.dramaId
+            saveTombstones()
+        }
         if (entryFor(entry.dramaId) != null) {
             // 本机收藏动作刷新 updatedAt，同步合并时才赢得了
             // 账号侧旧状态（同 toggle 路径的 touch 口径）
@@ -200,20 +212,32 @@ class HistoryStore(context: Context) {
     @Synchronized
     fun remove(dramaId: String) {
         entries = entries.filter { it.dramaId != dramaId }
+        tombstones = tombstones +
+            (dramaId to System.currentTimeMillis())
         save()
+        saveTombstones()
     }
 
     @Synchronized
     fun clear() {
+        val now = System.currentTimeMillis()
+        tombstones = tombstones +
+            entries.associate { it.dramaId to now }
         entries = emptyList()
         save()
+        saveTombstones()
     }
 
     /** 只清某个模块的历史（收藏条目也一并清，与 iOS clear(source:) 同口径）。 */
     @Synchronized
     fun clear(source: String) {
+        val now = System.currentTimeMillis()
+        tombstones = tombstones + entries
+            .filter { it.source == source }
+            .associate { it.dramaId to now }
         entries = entries.filter { it.source != source }
         save()
+        saveTombstones()
     }
 
     private fun capped(list: List<HistoryEntry>): List<HistoryEntry> {
@@ -244,9 +268,35 @@ class HistoryStore(context: Context) {
         prefs.edit().putString(KEY_HISTORY, array.toString()).apply()
     }
 
+    private fun loadTombstones(): Map<String, Long> {
+        val text = prefs.getString(KEY_TOMBSTONES, null)
+            ?: return emptyMap()
+        val dict = try { JSONObject(text) } catch (e: Exception) {
+            return emptyMap()
+        }
+        val out = LinkedHashMap<String, Long>()
+        val keys = dict.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val value = dict.optLong(key, 0L)
+            if (value > 0) out[key] = value
+        }
+        return out
+    }
+
+    private fun saveTombstones() {
+        val dict = JSONObject()
+        // 墓碑只留最近 500 条，防无限膨胀。
+        tombstones.entries.sortedByDescending { it.value }
+            .take(500).forEach { dict.put(it.key, it.value) }
+        prefs.edit().putString(KEY_TOMBSTONES, dict.toString())
+            .apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "lvguo_data"
         private const val KEY_HISTORY = "history"
+        private const val KEY_TOMBSTONES = "history_tombstones"
         const val LIMIT = 300
     }
 }

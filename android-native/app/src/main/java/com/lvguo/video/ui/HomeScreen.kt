@@ -219,6 +219,7 @@ fun CoverImage(
     fit: Boolean = false,
     /** 图到位后回报真实宽高比（1.12 瀑布流钳制用）；null = 不需要。 */
     onBitmapRatio: ((Float) -> Unit)? = null,
+    placeholderIcon: LvIcon = LvIcon.PLAY,
 ) {
     var bitmap by remember(url) { mutableStateOf(CoverLoader.cached(url)) }
     var fadedIn by remember(url) {
@@ -321,7 +322,7 @@ fun CoverImage(
         } else {
             // iOS CoverFrameContent 占位：quaternary 底 + secondary 图标
             LvIconView(
-                LvIcon.PLAY, size = 28.dp,
+                placeholderIcon, size = 28.dp,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
