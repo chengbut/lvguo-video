@@ -3,12 +3,12 @@
     {
       "id": "lvguo",
       "name": "红果短剧",
-      "version": "4.0.2",
-      "description": "4.0.2 账号登录优化:发码业务拒绝不扇出(防风控加重)、passport字段自适应、验码/会话桥资料抖动不踢会话、探活判真+刷新头像、资料缓存;含4.0.1取流提速与官方变化自适应。",
+      "version": "4.0.3",
+      "description": "4.0.3 app侧清单:搜索总预算12s/结果充足跳过听书/补季砍半/联想2s/每页20条;网格分类kind/group+题材页24条按热度排;含4.0.2登录优化与4.0.1取流提速。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "sha256": "fd1ae3918744e14fb107f729c09a3385e739f8ae0ffd30a6fe122cda064660f7",
-      "size": 277534
+      "sha256": "fec821e797a1315ff8dd557785c782e99428162672e946749f332387b310bb67",
+      "size": 278327
     },
     {
       "id": "hgai",
