@@ -1,5 +1,6 @@
 package com.lvguo.video.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -125,6 +126,7 @@ data class UiModuleItem(
     val isCurrent: Boolean = false,
     val hasLogin: Boolean = false,
     val hasHistory: Boolean = false,
+    val adult: Boolean = false, // 354 manifest adult 声明，资源页非18+/18+分组
     val loginStateText: String = "",     // 未登录/已登录/检测中…
     val accountName: String = "",
     val accountAvatarUrl: String = "",
@@ -2568,13 +2570,225 @@ private fun StoreModuleCard(
     }
 }
 
+/** 354 分组标题（非18+ / 18+，资源页与模块仓库共用）。 */
+@Composable
+private fun ModuleGroupTitle(text: String) {
+    Text(
+        text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+    )
+}
+
 /**
- * 资源页（对齐 iOS ResourcesView）：只剩站源模块与商店——
- * 已安装模块在顶部（318 挪入资源页首位），商店随后、
- * 手动安装最后；已安装管理（设当前/启停/
- * 首页展示/登录/卸载，卸载先确认并说明保留数据）。
+ * 354 大胶囊行（照 iOS 图）：「添加模块」「选择本地文件」
+ * 「下载并安装」整行大胶囊；prominent 深底浅字，
+ * 普通浅灰底。文字单行不截断。
+ */
+@Composable
+private fun BigCapsuleRow(
+    text: String,
+    showPlus: Boolean = false,
+    prominent: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val fg = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+        prominent -> MaterialTheme.colorScheme.background
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val bg = when {
+        prominent && enabled -> MaterialTheme.colorScheme.onSurface
+        prominent -> MaterialTheme.colorScheme.onSurface
+            .copy(alpha = 0.25f)
+        else -> iosCardColor()
+    }
+    Row(
+        Modifier.fillMaxWidth().height(52.dp)
+            .clip(RoundedCornerShape(50))
+            .background(bg)
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.onSurface
+                    .copy(alpha = 0.06f),
+                RoundedCornerShape(50),
+            )
+            .clickable(enabled = enabled) { onClick() }
+            .padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        if (showPlus) {
+            Canvas(Modifier.size(16.dp)) {
+                val stroke = 2.dp.toPx()
+                drawLine(
+                    fg,
+                    Offset(size.width / 2, 0f),
+                    Offset(size.width / 2, size.height),
+                    stroke, StrokeCap.Round,
+                )
+                drawLine(
+                    fg,
+                    Offset(0f, size.height / 2),
+                    Offset(size.width, size.height / 2),
+                    stroke, StrokeCap.Round,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(
+            text, fontSize = 16.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = fg, maxLines = 1, softWrap = false,
+        )
+    }
+}
+
+/**
+ * 354 已安装模块卡（紧凑）：名/当前/成人标 + 启停开关，
+ * 动作全小胶囊 FlowRow 自动换行不截断——设为当前、
+ * 更新（有新版时）、模块登录/同步历史（仅账号源）、
+ * 卸载；末行首页展示推荐流/网格。
  */
 @OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun InstalledModuleCard(
+    module: UiModuleItem,
+    adult: Boolean,
+    homeMode: String,
+    storeUpdate: CatalogModuleItem?,
+    onSetCurrent: (UiModuleItem) -> Unit,
+    onToggleEnabled: (UiModuleItem, Boolean) -> Unit,
+    onSetModuleHomeMode: (UiModuleItem, String) -> Unit,
+    onRemoveRequest: (UiModuleItem) -> Unit,
+    onModuleLogin: (UiModuleItem) -> Unit,
+    onSyncHistory: (UiModuleItem) -> Unit,
+    onUpdateRequest: (CatalogModuleItem) -> Unit,
+) {
+    val m = module
+    val isCurrentSource = m.isCurrent && m.enabled
+    GlassCard(Modifier.fillMaxWidth()) {
+        // 316 每源高度压缩:内垫16->10,行距收紧
+        Column(
+            Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(
+                    Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            m.name, fontSize = 16.sp,
+                            fontWeight = if (isCurrentSource) {
+                                FontWeight.SemiBold
+                            } else {
+                                FontWeight.Normal
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (isCurrentSource) CurrentBadge()
+                        if (adult) AdultBadge()
+                    }
+                    Text(
+                        listOf(
+                            m.id,
+                            m.version.takeIf { it.isNotBlank() }
+                                ?.let { "v$it" } ?: "",
+                        ).filter { it.isNotBlank() }
+                            .joinToString(" · "),
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Switch(m.enabled, { onToggleEnabled(m, it) })
+            }
+            Spacer(Modifier.height(6.dp))
+            // 352 按钮多时自动换行，卸载不再被挤成「卸」
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (!isCurrentSource) {
+                    ModuleCapsuleButton(
+                        text = "设为当前",
+                        enabled = m.enabled,
+                        onClick = { onSetCurrent(m) },
+                    )
+                }
+                if (storeUpdate != null) {
+                    ModuleCapsuleButton(
+                        text = if (storeUpdate.installing) {
+                            "更新中…"
+                        } else {
+                            "更新 v" + storeUpdate.module.version
+                        },
+                        prominent = true,
+                        busy = storeUpdate.installing,
+                        enabled = !storeUpdate.installing,
+                        onClick = { onUpdateRequest(storeUpdate) },
+                    )
+                }
+                // 328/354 只有账号源（红果/抖音）显示
+                // 模块登录+同步历史，其他源隐藏。
+                if (m.hasLogin) {
+                    ModuleCapsuleButton(
+                        text = if (m.accountLoggedIn) {
+                            "退出登录"
+                        } else {
+                            "模块登录"
+                        },
+                        onClick = { onModuleLogin(m) },
+                    )
+                    ModuleCapsuleButton(
+                        text = "同步历史",
+                        onClick = { onSyncHistory(m) },
+                    )
+                }
+                ModuleCapsuleButton(
+                    text = "卸载", destructive = true,
+                    onClick = { onRemoveRequest(m) },
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    "首页展示", fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                GlassChip(
+                    "推荐流", selected = homeMode == "feed",
+                    small = true,
+                ) { onSetModuleHomeMode(m, "feed") }
+                GlassChip(
+                    "网格", selected = homeMode == "grid",
+                    small = true,
+                ) { onSetModuleHomeMode(m, "grid") }
+            }
+        }
+    }
+}
+
+/**
+ * 资源页（354 照 iOS 图分组）：本体顶部「添加模块」大
+ * 胶囊行，点它才打开仓库界面（模块仓库非18+/18+分组、
+ * 选择本地文件大胶囊、输入下载地址+下载并安装）；
+ * 本体只放已安装模块，按非18+/18+分组标题。成人判定
+ * 先认 UiModuleItem.adult（manifest 声明），仓库索引
+ * 已拉到时再以索引 adult 兜底（本地装的模块不在索引
+ * 里时靠前者）。卸载先确认并说明保留数据。
+ */
 @Composable
 fun ResourcesScreen(
     modules: List<UiModuleItem>,
@@ -2594,17 +2808,30 @@ fun ResourcesScreen(
     onModuleLogin: (UiModuleItem) -> Unit = {},
     onSyncHistory: (UiModuleItem) -> Unit = {},
 ) {
+    var showStore by remember { mutableStateOf(false) }
     var installUrl by remember { mutableStateOf("") }
-    var pendingRemoveModule by remember { mutableStateOf<UiModuleItem?>(null) }
+    var pendingRemoveModule by remember {
+        mutableStateOf<UiModuleItem?>(null)
+    }
     // 模块商店（289）：行状态/安装中/失败全在 AppState
     // 强通道发布，UI 只留成人确认；打开资源页刷新一次
-    // 索引（动态目录，模块更新自动出现）
+    // 索引（动态目录，模块更新自动出现；已安装分组的
+    // 成人判定也靠它兜底）
     var pendingAdultInstall by remember {
         mutableStateOf<CatalogModuleItem?>(null)
     }
     LaunchedEffect(Unit) { onRefreshCatalog() }
+    // 354 仓库界面里按系统返回先回资源页本体，不直接关页
+    BackHandler(enabled = showStore) { showStore = false }
     fun startStoreInstall(item: CatalogModuleItem) {
         onInstallCatalogModule(item)
+    }
+    fun requestStoreInstall(item: CatalogModuleItem) {
+        if (item.module.adult) {
+            pendingAdultInstall = item
+        } else {
+            startStoreInstall(item)
+        }
     }
     pendingAdultInstall?.let { item ->
         GlassAlertDialog(
@@ -2653,6 +2880,206 @@ fun ResourcesScreen(
             },
         )
     }
+
+    val catalogAdultIds = catalogItems
+        .filter { it.module.adult }
+        .map { it.module.id }
+        .toSet()
+    fun isAdultModule(m: UiModuleItem): Boolean =
+        m.adult || m.id in catalogAdultIds
+
+    if (showStore) {
+        // 354 仓库界面：模块仓库非18+/18+分组，随后选择
+        // 本地文件大胶囊、输入下载地址+下载并安装
+        Column(Modifier.fillMaxSize().lvEntrance()) {
+            Box(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                Box(Modifier.align(Alignment.CenterStart)) {
+                    GlassChip("返回") { showStore = false }
+                }
+                Text(
+                    "添加模块",
+                    fontSize = 19.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+                Box(Modifier.align(Alignment.CenterEnd)) {
+                    GlassChip("完成") { onBack() }
+                }
+            }
+            LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 16.dp, end = 16.dp,
+                    top = 8.dp, bottom = 96.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                item {
+                    Row(
+                        Modifier.padding(start = 4.dp, top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "模块仓库", fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        GlassChip("刷新") { onRefreshCatalog() }
+                    }
+                }
+                if (catalogLoading && catalogItems.isEmpty()) {
+                    item {
+                        Row(
+                            Modifier.padding(4.dp),
+                            verticalAlignment =
+                                Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(
+                                Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                "正在拉取模块索引…", fontSize = 14.sp,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                        }
+                    }
+                } else if (catalogError.isNotEmpty() &&
+                    catalogItems.isEmpty()
+                ) {
+                    item {
+                        GlassCard(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(16.dp)) {
+                                Text(
+                                    "模块索引拉取失败",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    catalogError, fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Button(onClick = onRefreshCatalog) {
+                                    Text("重试")
+                                }
+                            }
+                        }
+                    }
+                } else if (catalogItems.isEmpty()) {
+                    item {
+                        Text(
+                            "商店暂无模块。", fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier.padding(4.dp),
+                        )
+                    }
+                }
+                if (catalogError.isNotEmpty() &&
+                    catalogItems.isNotEmpty()
+                ) {
+                    item {
+                        Text(
+                            "索引刷新失败，显示上次列表：$catalogError",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(4.dp),
+                        )
+                    }
+                }
+                val normalCatalog = catalogItems
+                    .filter { !it.module.adult }
+                val adultCatalog = catalogItems
+                    .filter { it.module.adult }
+                if (normalCatalog.isNotEmpty()) {
+                    item { ModuleGroupTitle("非18+") }
+                    items(
+                        normalCatalog,
+                        key = { "s-" + it.module.id },
+                    ) { item ->
+                        StoreModuleCard(
+                            item = item,
+                            installed = modules.firstOrNull {
+                                it.id == item.module.id
+                            },
+                            onInstall = { requestStoreInstall(item) },
+                            onSetCurrent = onSetCurrent,
+                        )
+                    }
+                }
+                if (adultCatalog.isNotEmpty()) {
+                    item { ModuleGroupTitle("18+") }
+                    items(
+                        adultCatalog,
+                        key = { "s-" + it.module.id },
+                    ) { item ->
+                        StoreModuleCard(
+                            item = item,
+                            installed = modules.firstOrNull {
+                                it.id == item.module.id
+                            },
+                            onInstall = { requestStoreInstall(item) },
+                            onSetCurrent = onSetCurrent,
+                        )
+                    }
+                }
+                item {
+                    BigCapsuleRow("选择本地文件") {
+                        onInstallFromFile()
+                    }
+                }
+                item { ModuleGroupTitle("输入下载地址") }
+                item {
+                    // 352 URL 框独占一行，不再被按钮挤成窄高框
+                    Column(
+                        verticalArrangement =
+                            Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            installUrl, { installUrl = it },
+                            Modifier.fillMaxWidth(),
+                            placeholder = {
+                                Text("模块包 URL（.zip）")
+                            },
+                            singleLine = true,
+                        )
+                        BigCapsuleRow(
+                            "下载并安装",
+                            prominent = true,
+                            enabled = installUrl.isNotBlank(),
+                        ) {
+                            onInstallFromUrl(installUrl.trim())
+                            installUrl = ""
+                        }
+                    }
+                }
+                item {
+                    Text(
+                        "模块来自 GitHub 仓库，更新后这里会出现「更新」。",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                }
+            }
+        }
+        return
+    }
+
     Column(Modifier.fillMaxSize().lvEntrance()) {
         // 319 对齐 iOS 截图：标题居中，右上「完成」胶囊
         Box(
@@ -2676,316 +3103,89 @@ fun ResourcesScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item {
-                Text(
-                    "已安装模块", fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 4.dp, top = 2.dp),
-                )
+                // 354 顶部「添加模块」大胶囊行，点它才打开
+                // 仓库界面（进页顺带刷新一次索引）
+                BigCapsuleRow("添加模块", showPlus = true) {
+                    showStore = true
+                    onRefreshCatalog()
+                }
             }
             if (modules.isEmpty()) {
                 item {
                     Text(
-                        "还没有资源模块，粘贴模块包 URL 安装。",
-                        fontSize = 17.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(4.dp),
-                    )
-                }
-            }
-            items(modules, key = { "m-" + it.id }) { m ->
-                val isCurrentSource = m.isCurrent && m.enabled
-                val mode = if (moduleHomeModes[m.id] == "grid") {
-                    "grid"
-                } else {
-                    "feed"
-                }
-                GlassCard(Modifier.fillMaxWidth()) {
-                    // 316 每源高度压缩:内垫16->10,行距收紧
-                    Column(
-                        Modifier.padding(
-                            horizontal = 14.dp, vertical = 10.dp,
-                        ),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(
-                                Modifier.weight(1f),
-                                verticalArrangement =
-                                    Arrangement.spacedBy(2.dp),
-                            ) {
-                                Row(
-                                    verticalAlignment =
-                                        Alignment.CenterVertically,
-                                    horizontalArrangement =
-                                        Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        m.name, fontSize = 16.sp,
-                                        fontWeight = if (isCurrentSource) {
-                                            FontWeight.SemiBold
-                                        } else {
-                                            FontWeight.Normal
-                                        },
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (isCurrentSource) {
-                                        CurrentBadge()
-                                    }
-                                    val storeItem = catalogItems
-                                        .firstOrNull {
-                                            it.module.id == m.id
-                                        }
-                                    if (storeItem?.module?.adult ==
-                                        true
-                                    ) {
-                                        AdultBadge()
-                                    }
-                                }
-                                Text(
-                                    listOf(
-                                        m.id,
-                                        m.version.takeIf {
-                                            it.isNotBlank()
-                                        }?.let { "v$it" } ?: "",
-                                    ).filter { it.isNotBlank() }
-                                        .joinToString(" · "),
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Switch(m.enabled, { onToggleEnabled(m, it) })
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        // 352 按钮多时自动换行，卸载不再被挤成「卸」
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (!isCurrentSource) {
-                                ModuleCapsuleButton(
-                                    text = "设为当前",
-                                    enabled = m.enabled,
-                                    onClick = { onSetCurrent(m) },
-                                )
-                            }
-                            val storeUpdate = catalogItems
-                                .firstOrNull { it.module.id == m.id }
-                                ?.takeIf {
-                                    it.state ==
-                                        CatalogModuleState
-                                            .UPDATE_AVAILABLE
-                                }
-                            if (storeUpdate != null) {
-                                ModuleCapsuleButton(
-                                    text = if (storeUpdate.installing) {
-                                        "更新中…"
-                                    } else {
-                                        "更新 v" +
-                                            storeUpdate.module.version
-                                    },
-                                    prominent = true,
-                                    busy = storeUpdate.installing,
-                                    enabled = !storeUpdate.installing,
-                                    onClick = {
-                                        if (storeUpdate.module.adult) {
-                                            pendingAdultInstall =
-                                                storeUpdate
-                                        } else {
-                                            startStoreInstall(storeUpdate)
-                                        }
-                                    },
-                                )
-                            }
-                            // 328 只有账号源（红果/抖音）显示
-                            // 同步历史+登录，其他源隐藏。
-                            if (m.hasLogin) {
-                                ModuleCapsuleButton(
-                                    text = "同步历史",
-                                    onClick = { onSyncHistory(m) },
-                                )
-                            }
-                            if (m.hasLogin) {
-                                ModuleCapsuleButton(
-                                    text = if (m.accountLoggedIn) {
-                                        "退出登录"
-                                    } else {
-                                        "模块登录"
-                                    },
-                                    onClick = { onModuleLogin(m) },
-                                )
-                            }
-                            ModuleCapsuleButton(
-                                text = "卸载", destructive = true,
-                                onClick = { pendingRemoveModule = m },
-                            )
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                "首页展示", fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme
-                                    .onSurfaceVariant,
-                            )
-                            GlassChip("推荐流", selected = mode == "feed", small = true) {
-                                onSetModuleHomeMode(m, "feed")
-                            }
-                            GlassChip("网格", selected = mode == "grid", small = true) {
-                                onSetModuleHomeMode(m, "grid")
-                            }
-                        }
-                    }
-                }
-            }
-            item {
-                Row(
-                    Modifier.padding(start = 4.dp, top = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "模块仓库", fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    GlassChip("刷新") { onRefreshCatalog() }
-                }
-            }
-            if (catalogLoading && catalogItems.isEmpty()) {
-                item {
-                    Row(
-                        Modifier.padding(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CircularProgressIndicator(
-                            Modifier.size(18.dp), strokeWidth = 2.dp,
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            "正在拉取模块索引…", fontSize = 14.sp,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                        )
-                    }
-                }
-            } else if (catalogError.isNotEmpty() &&
-                catalogItems.isEmpty()
-            ) {
-                item {
-                    GlassCard(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(16.dp)) {
-                            Text(
-                                "模块索引拉取失败", fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                catalogError, fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme
-                                    .onSurfaceVariant,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            Button(onClick = onRefreshCatalog) {
-                                Text("重试")
-                            }
-                        }
-                    }
-                }
-            } else if (catalogItems.isEmpty()) {
-                item {
-                    Text(
-                        "商店暂无模块。", fontSize = 14.sp,
+                        "还没有安装站源模块。点「添加模块」，选择本地文件或输入下载地址安装。",
+                        fontSize = 15.sp,
                         color = MaterialTheme.colorScheme
                             .onSurfaceVariant,
                         modifier = Modifier.padding(4.dp),
                     )
                 }
             }
-            if (catalogError.isNotEmpty() &&
-                catalogItems.isNotEmpty()
-            ) {
-                item {
-                    Text(
-                        "索引刷新失败，显示上次列表：$catalogError",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.error,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(4.dp),
-                    )
-                }
-            }
-            items(
-                catalogItems,
-                key = { "s-" + it.module.id },
-            ) { item ->
-                StoreModuleCard(
-                    item = item,
-                    installed = modules.firstOrNull {
-                        it.id == item.module.id
-                    },
-                    onInstall = {
-                        if (item.module.adult) {
-                            pendingAdultInstall = item
+            val normalModules = modules
+                .filter { !isAdultModule(it) }
+            val adultModules = modules
+                .filter { isAdultModule(it) }
+            if (normalModules.isNotEmpty()) {
+                item { ModuleGroupTitle("非18+") }
+                items(normalModules, key = { "m-" + it.id }) { m ->
+                    InstalledModuleCard(
+                        module = m,
+                        adult = false,
+                        homeMode = if (moduleHomeModes[m.id] ==
+                            "grid"
+                        ) {
+                            "grid"
                         } else {
-                            startStoreInstall(item)
-                        }
-                    },
-                    onSetCurrent = onSetCurrent,
-                )
-            }
-            item {
-                Text(
-                    "手动安装", fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 4.dp, top = 8.dp),
-                )
-            }
-            item {
-                // 352 URL 框独占一行，不再被两个按钮挤成窄高框
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        installUrl, { installUrl = it },
-                        Modifier.fillMaxWidth(),
-                        placeholder = { Text("模块包 URL（.zip）") },
-                        singleLine = true,
-                    )
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                    ) {
-                        ModuleCapsuleButton(
-                            text = "选择本地文件",
-                            onClick = onInstallFromFile,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        ModuleCapsuleButton(
-                            text = "安装", prominent = true,
-                            onClick = {
-                                if (installUrl.isNotBlank()) {
-                                    onInstallFromUrl(installUrl.trim())
-                                    installUrl = ""
-                                }
+                            "feed"
+                        },
+                        storeUpdate = catalogItems
+                            .firstOrNull { it.module.id == m.id }
+                            ?.takeIf {
+                                it.state == CatalogModuleState
+                                    .UPDATE_AVAILABLE
                             },
-                        )
-                    }
+                        onSetCurrent = onSetCurrent,
+                        onToggleEnabled = onToggleEnabled,
+                        onSetModuleHomeMode = onSetModuleHomeMode,
+                        onRemoveRequest = {
+                            pendingRemoveModule = it
+                        },
+                        onModuleLogin = onModuleLogin,
+                        onSyncHistory = onSyncHistory,
+                        onUpdateRequest = { requestStoreInstall(it) },
+                    )
                 }
             }
-            item {
-                Text(
-                    "模块来自 GitHub 仓库，更新后这里会出现「更新」。",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 4.dp),
-                )
+            if (adultModules.isNotEmpty()) {
+                item { ModuleGroupTitle("18+") }
+                items(adultModules, key = { "m-" + it.id }) { m ->
+                    InstalledModuleCard(
+                        module = m,
+                        adult = true,
+                        homeMode = if (moduleHomeModes[m.id] ==
+                            "grid"
+                        ) {
+                            "grid"
+                        } else {
+                            "feed"
+                        },
+                        storeUpdate = catalogItems
+                            .firstOrNull { it.module.id == m.id }
+                            ?.takeIf {
+                                it.state == CatalogModuleState
+                                    .UPDATE_AVAILABLE
+                            },
+                        onSetCurrent = onSetCurrent,
+                        onToggleEnabled = onToggleEnabled,
+                        onSetModuleHomeMode = onSetModuleHomeMode,
+                        onRemoveRequest = {
+                            pendingRemoveModule = it
+                        },
+                        onModuleLogin = onModuleLogin,
+                        onSyncHistory = onSyncHistory,
+                        onUpdateRequest = { requestStoreInstall(it) },
+                    )
+                }
             }
         }
     }

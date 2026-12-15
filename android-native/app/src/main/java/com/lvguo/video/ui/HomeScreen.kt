@@ -22,6 +22,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -84,6 +86,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -99,10 +102,18 @@ import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.text.input.ImeAction
@@ -110,6 +121,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.semantics.Role
@@ -126,6 +138,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import com.lvguo.video.playback.MpvEngine
 import com.lvguo.video.data.UiRankingItem
 import com.lvguo.video.module.RankingBoard
@@ -634,6 +649,269 @@ fun HomeScreen(
     val columns = gridColumns() // span lambda 非 Composable，先捕获列数
     // 独立搜索页（2.1）：推入式全屏，返回键先退搜索页不退首页
     BackHandler(enabled = searching) { searching = false }
+    // 354 首页手势（网格下拉刷新 + 左右滑切类别）：类别/榜单
+    // 胶囊表与胶囊行状态上提，横滑切类要按胶囊行同序定位
+    // 上/下一个并把胶囊行滚到选中项。329 合并去重口径不变：
+    // 类别按模块原样原序在前、榜单在后，同名只留类别，
+    // 类别/榜单各自内部也按 id+名称去重防重复 key。
+    val chipCategories = remember(categories) {
+        categories.filter { it.name.isNotBlank() }
+            .distinctBy { it.id }
+            .distinctBy { it.name.trim() }
+    }
+    val chipBoards = remember(rankingBoards, chipCategories) {
+        val categoryNames = chipCategories
+            .map { it.name.trim() }.toSet()
+        rankingBoards
+            .filter {
+                it.name.isNotBlank() &&
+                    it.name.trim() !in categoryNames
+            }
+            .distinctBy { it.id }
+            .distinctBy { it.name.trim() }
+    }
+    val categoryListState = rememberLazyListState()
+    val gestureScope = rememberCoroutineScope()
+    val gestureDensity = LocalDensity.current
+    // 阈值（354 明确口径）：下拉阻尼后位移满 72dp 松手刷新、
+    // 位移封顶 110dp；横滑满 72dp 且横向位移 ≥ 纵向 1.8 倍
+    // 才切类，纵滑浏览/斜滑不误切。
+    val pullTriggerPx = with(gestureDensity) { 72.dp.toPx() }
+    val pullMaxPx = with(gestureDensity) { 110.dp.toPx() }
+    val swipeThresholdPx = with(gestureDensity) { 72.dp.toPx() }
+    val chipScrollLeadPx = with(gestureDensity) { 56.dp.roundToPx() }
+    var pullOffsetPx by remember { mutableFloatStateOf(0f) }
+    var pullRefreshing by remember { mutableStateOf(false) }
+    // 本次下拉刷的是榜单还是类别：刷新完成判定认对应 loading
+    var pullForRankings by remember { mutableStateOf(false) }
+    var lastSwipeAtMs by remember { mutableLongStateOf(0L) }
+    // 手势只挂网格内容区：推荐流 pager 上屏时整套手势不挂，
+    // 上下滑切视频零干扰；榜单/空态/骨架（pager 不在屏）照常
+    // 可下拉/横滑。TV 无触摸通路不挂。搜索页在内容区外返回。
+    val homeGesturesEnabled = !isTv &&
+        !(mode == HomeMode.FEED && items.isNotEmpty() && !showRankings)
+    // 内容区当前是否可滚：空态/骨架无滚动子项，nestedScroll
+    // 收不到 overscroll，下拉改走竖拖兜底（见内容区修饰符）
+    val homeContentScrollable = if (showRankings) {
+        rankingItems.isNotEmpty()
+    } else {
+        items.isNotEmpty()
+    }
+    // 松手结算下拉：过阈值且不在刷新/加载中才触发一次，
+    // 刷新走现有路径（类别/推荐 onRefresh=refreshHome，
+    // 榜单 onSelectRankingBoard 重拉第一页），防重复触发。
+    val settlePullState = rememberUpdatedState { allowTrigger: Boolean ->
+        if (pullOffsetPx > 0f) {
+            val busy = pullRefreshing ||
+                if (showRankings) rankingLoading else loading
+            val shouldRefresh = allowTrigger && !busy &&
+                pullOffsetPx >= pullTriggerPx
+            pullOffsetPx = 0f
+            if (shouldRefresh) {
+                pullForRankings = showRankings
+                if (showRankings) {
+                    if (selectedRankingBoardId.isNotBlank()) {
+                        onSelectRankingBoard(selectedRankingBoardId)
+                        pullRefreshing = true
+                    }
+                } else {
+                    onRefresh()
+                    pullRefreshing = true
+                }
+            }
+        }
+    }
+    // 刷新指示收尾：等对应 loading 亮起再熄灭才算刷完；
+    // 类别刷新先拉类别表、loading 可能晚亮（缓存路径），
+    // 给 4 秒等亮起、20 秒等熄灭，超时解锁防指示卡死。
+    // 全程 pullRefreshing 守卫，期间再下拉不重复触发。
+    val pullLoadingState = rememberUpdatedState(
+        if (pullForRankings) rankingLoading else loading,
+    )
+    LaunchedEffect(pullRefreshing) {
+        if (!pullRefreshing) return@LaunchedEffect
+        val sawLoading = withTimeoutOrNull(4_000L) {
+            snapshotFlow { pullLoadingState.value }.first { it }
+            true
+        } ?: false
+        if (sawLoading) {
+            withTimeoutOrNull(20_000L) {
+                snapshotFlow { pullLoadingState.value }.first { !it }
+            }
+        } else {
+            // loading 始终没亮（极快完成/无源）：指示至少
+            // 停留 600ms 防闪烁，也作重复下拉冷却
+            delay(600L)
+        }
+        pullRefreshing = false
+    }
+    // 左右滑切类别：按胶囊行同序（类别+榜单）切上/下一个，
+    // 到头/到尾不回绕；切完把胶囊行滚到选中项（留 56dp
+    // 前导，不贴边）。331 口径不破：点选/首屏仍不自动滚，
+    // 只有横滑切类这一次滚动。300ms 内不连切防一次手势
+    // 误触发两次。
+    val switchBySwipeState = rememberUpdatedState { delta: Int ->
+        val nowMs = System.currentTimeMillis()
+        val total = chipCategories.size + chipBoards.size
+        if (total > 1 && nowMs - lastSwipeAtMs >= 300L) {
+            val current = if (showRankings) {
+                val boardIndex = chipBoards.indexOfFirst {
+                    it.id == selectedRankingBoardId
+                }
+                if (boardIndex >= 0) {
+                    chipCategories.size + boardIndex
+                } else {
+                    -1
+                }
+            } else {
+                chipCategories.indexOfFirst {
+                    it.id == selectedCategoryId
+                }
+            }
+            // 当前选中不在胶囊表（空选中/已下架）：任一方向
+            // 先落到首项，不跳过内容
+            val target = if (current < 0) 0 else current + delta
+            if (target in 0 until total && target != current) {
+                lastSwipeAtMs = nowMs
+                if (target < chipCategories.size) {
+                    showRankings = false
+                    onCategory(chipCategories[target])
+                } else {
+                    showRankings = true
+                    onSelectRankingBoard(
+                        chipBoards[target - chipCategories.size].id,
+                    )
+                }
+                gestureScope.launch {
+                    runCatching {
+                        categoryListState.animateScrollToItem(
+                            target, -chipScrollLeadPx,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    // 网格下拉的 nestedScroll 通路：网格滚到顶后继续下拉的
+    // overscroll（onPostScroll 未消费的向下位移）按 0.5 阻尼
+    // 累计；上推先收起下拉位移再滚网格。只认手指拖动
+    // （Drag），fling 惯性 overscroll 不累计、不误触发刷新。
+    val pullMaxPxState = rememberUpdatedState(pullMaxPx)
+    val swipeThresholdPxState = rememberUpdatedState(swipeThresholdPx)
+    val pullConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (source == NestedScrollSource.Drag &&
+                    pullOffsetPx > 0f && available.y < 0f
+                ) {
+                    val consumeY = maxOf(available.y, -pullOffsetPx)
+                    pullOffsetPx += consumeY
+                    return Offset(0f, consumeY)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                if (source == NestedScrollSource.Drag &&
+                    available.y > 0f && !pullRefreshing
+                ) {
+                    pullOffsetPx = (pullOffsetPx + available.y * 0.5f)
+                        .coerceAtMost(pullMaxPxState.value)
+                    // 向下 overscroll 全吃掉，不露系统回弹光晕
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(
+                available: Velocity,
+            ): Velocity {
+                // 松手带速度：先结算下拉（慢松手无 fling 时由
+                // 内容区抬手监听结算，两路幂等只触发一次）；
+                // 已在刷新时吃掉向下 fling 防网格回弹
+                if (pullOffsetPx > 0f) {
+                    settlePullState.value(true)
+                    return available
+                }
+                return if (pullRefreshing && available.y > 0f) {
+                    available
+                } else {
+                    Velocity.Zero
+                }
+            }
+        }
+    }
+    // 331 行首口径延续：类别异步上屏（榜单先到）时胶囊行
+    // 回到行首「推荐…」，不被锚点钉在榜单项上（旧版靠整行
+    // 换 key 重建，状态上提后改显式回滚，只在类别由无到有
+    // 这一次，之后选中变化/点选绝不自动滚）
+    var categoriesArrived by remember {
+        mutableStateOf(chipCategories.isNotEmpty())
+    }
+    LaunchedEffect(chipCategories.isNotEmpty()) {
+        if (chipCategories.isNotEmpty() && !categoriesArrived) {
+            categoriesArrived = true
+            if (categoryListState.layoutInfo.totalItemsCount > 0) {
+                runCatching { categoryListState.scrollToItem(0) }
+            }
+        } else if (chipCategories.isEmpty()) {
+            categoriesArrived = false
+        }
+    }
+    // 下拉刷新指示：悬浮内容区顶部中央玻璃胶囊，随下拉位移
+    // 下移+渐显；过阈值转圈提示松手，刷新中常驻转圈
+    @Composable
+    fun PullRefreshIndicator() {
+        if (pullOffsetPx <= 0f && !pullRefreshing) return
+        val fraction = if (pullRefreshing) {
+            1f
+        } else {
+            (pullOffsetPx / pullTriggerPx).coerceIn(0f, 1f)
+        }
+        Box(
+            Modifier.fillMaxWidth()
+                .graphicsLayer {
+                    translationY = if (pullRefreshing) {
+                        pullTriggerPx * 0.55f
+                    } else {
+                        pullOffsetPx * 0.55f
+                    }
+                    alpha = fraction
+                }
+                .padding(top = 6.dp),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            Row(
+                Modifier.glassSurface(
+                    RoundedCornerShape(50), elevation = 2.dp, dense = true,
+                ).padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (pullRefreshing || fraction >= 1f) {
+                    CircularProgressIndicator(
+                        Modifier.size(16.dp), strokeWidth = 2.dp,
+                    )
+                }
+                Text(
+                    when {
+                        pullRefreshing -> "刷新中…"
+                        fraction >= 1f -> "松开刷新"
+                        else -> "下拉刷新"
+                    },
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         // 推荐流真全屏（对齐 iOS 截图）：流独占整屏，顶部只悬浮
         // 一行——左源名胶囊、右搜索圆钮；分类胶囊行（推荐/真人剧
@@ -649,6 +927,17 @@ fun HomeScreen(
         // 不合成、不重排、不按组改写。329 类别+榜单合并
         // 一行去重（类别在前、榜单在后，同名只留类别）。
         LaunchedEffect(feedOverlay) { onFeedOverlayChange(feedOverlay) }
+        // 354 胶囊行状态上提后不再随 feed/搜索进出销毁：
+        // 胶囊行重新上屏（退 feed 全屏/退搜索）显式回行首，
+        // 延续旧版状态销毁重建的行首口径（331）；网格内
+        // 点选/横滑切类不触发此 effect，横滑滚到的选中项不被拽回
+        LaunchedEffect(feedOverlay, searching) {
+            if (!feedOverlay && !searching &&
+                categoryListState.layoutInfo.totalItemsCount > 0
+            ) {
+                runCatching { categoryListState.scrollToItem(0) }
+            }
+        }
         @Composable
         fun HomeHeader() {
             // iOS 悬浮页头：h16/top4、源名胶囊高 36、圆钮 36；
@@ -699,40 +988,14 @@ fun HomeScreen(
         }
         @Composable
         fun HomeChips() {
-        // 329 类别+榜单合并一行去重：类别按模块原样原序在前，
-        // 榜单接在后面；同名只留一个（类别优先，如模块类别里
-        // 已有「总热播榜」时榜单板同名项不再重复出现），
-        // 类别/榜单各自内部也按 id+名称去重防重复 key。
-        val chipCategories = remember(categories) {
-            categories.filter { it.name.isNotBlank() }
-                .distinctBy { it.id }
-                .distinctBy { it.name.trim() }
-        }
-        val chipBoards = remember(rankingBoards, chipCategories) {
-            val categoryNames = chipCategories
-                .map { it.name.trim() }.toSet()
-            rankingBoards
-                .filter {
-                    it.name.isNotBlank() &&
-                        it.name.trim() !in categoryNames
-                }
-                .distinctBy { it.id }
-                .distinctBy { it.name.trim() }
-        }
+        // 329 类别+榜单合并一行去重（表与行状态 354 上提至
+        // HomeScreen 顶部，横滑切类共用同序同状态）。
         if (chipCategories.isNotEmpty() || chipBoards.isNotEmpty()) {
             // 胶囊横排 spacing 8（iOS LazyHStack）。331 同 iOS：
-            // 绝不自动滚到选中项，行首恒为「推荐 发现 题材…」。
-            // 329 的 primed 守卫被榜单先上屏消耗（榜单同步读
-            // 清单、类别缓存异步上屏），随后 selectedCategoryId
-            // 变为缓存选中时 effect 重跑滚到选中项，推荐/发现/
-            // 题材被顶出屏外，用户看就是「类别根本没改」。
-            // 只保留手动横滑，点选也不滚动（iOS 同口径）。
-            // 类别就绪时整行换 key 重建：榜单先组合、类别随后
-            // 插入行首时，带 key 的 LazyRow 锚点保持会把首个
-            // 榜单项钉在原位、类别仍在屏外；重建后行首恒为
-            // 类别首项（推荐）。
-            key(chipCategories.isNotEmpty()) {
-            val categoryListState = rememberLazyListState()
+            // 点选/首屏绝不自动滚到选中项，行首恒为「推荐
+            // 发现 题材…」；354 唯一例外是内容区左右滑切类后
+            // 把行滚到新选中项。类别异步上屏回行首、退 feed/
+            // 搜索回行首的 effect 在 HomeScreen 顶部。
             LazyRow(
                 state = categoryListState,
                 contentPadding = PaddingValues(horizontal = 16.dp),
@@ -758,7 +1021,6 @@ fun HomeScreen(
                         }
                     }
                 }
-            }
             }
             Spacer(Modifier.height(8.dp))
         }
@@ -1078,6 +1340,106 @@ fun HomeScreen(
             return@Column
         }
         if (!feedOverlay) HomeChips() // 305 网格分类进悬浮胶囊
+        // 354 手势容器：只包内容区（胶囊行/页头在外，横滑
+        // 胶囊行与内容区横滑切类互不抢；纵向网格滚动照常，
+        // 只有滚到顶的向下 overscroll 进下拉刷新）。推荐流
+        // pager 上屏时 homeGesturesEnabled=false，整套修饰符
+        // 不挂，上下滑切视频零干扰。
+        val homeGestureModifier = if (!homeGesturesEnabled) {
+            Modifier
+        } else {
+            Modifier
+                .nestedScroll(pullConnection)
+                // 抬手监听（Initial 遍只看不消费）：慢松手无
+                // fling 时 nestedScroll 不结算，靠这里松手
+                // 结算下拉；与 onPreFling 两路幂等只触发一次
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(
+                                PointerEventPass.Initial,
+                            )
+                            if (pullOffsetPx > 0f &&
+                                event.changes.none { it.pressed }
+                            ) {
+                                settlePullState.value(
+                                    event.type ==
+                                        PointerEventType.Release,
+                                )
+                            }
+                        }
+                    }
+                }
+                // 左右滑切类别：横向过系统 slop 才起拖（纵滑
+                // 先被网格消费时本检测自动取消），松手按
+                // 72dp + 横纵比 1.8 判定，左滑下一类、
+                // 右滑上一类。起拖后消费事件，卡片点按与
+                // 网格纵滚不再跟随这一次横滑
+                .pointerInput(Unit) {
+                    var totalX = 0f
+                    var totalY = 0f
+                    detectHorizontalDragGestures(
+                        onDragStart = { totalX = 0f; totalY = 0f },
+                        onHorizontalDrag = { change, dragAmount ->
+                            totalX += dragAmount
+                            totalY += change.positionChange().y
+                            change.consume()
+                        },
+                        onDragEnd = {
+                            val dx = totalX
+                            val dy = totalY
+                            totalX = 0f
+                            totalY = 0f
+                            if (kotlin.math.abs(dx) >=
+                                swipeThresholdPxState.value &&
+                                kotlin.math.abs(dx) >=
+                                kotlin.math.abs(dy) * 1.8f
+                            ) {
+                                switchBySwipeState.value(
+                                    if (dx < 0f) 1 else -1,
+                                )
+                            }
+                        },
+                        onDragCancel = { totalX = 0f; totalY = 0f },
+                    )
+                }
+                .then(
+                    if (homeContentScrollable) {
+                        Modifier
+                    } else {
+                        // 空态/骨架无滚动子项：竖拖兜底下拉，
+                        // 阻尼/阈值/结算与网格 overscroll 同口径
+                        Modifier.pointerInput(Unit) {
+                            detectVerticalDragGestures(
+                                onDragEnd = {
+                                    settlePullState.value(true)
+                                },
+                                onDragCancel = {
+                                    settlePullState.value(false)
+                                },
+                            ) { change, dragAmount ->
+                                if (!pullRefreshing) {
+                                    pullOffsetPx = if (dragAmount > 0f) {
+                                        (pullOffsetPx +
+                                            dragAmount * 0.5f)
+                                            .coerceAtMost(
+                                                pullMaxPxState.value,
+                                            )
+                                    } else {
+                                        (pullOffsetPx + dragAmount)
+                                            .coerceAtLeast(0f)
+                                    }
+                                }
+                                change.consume()
+                            }
+                        }
+                    },
+                )
+        }
+        Box(
+            Modifier.weight(1f).fillMaxWidth()
+                .then(homeGestureModifier),
+        ) {
         if (showRankings) {
             when {
                 rankingLoading && rankingItems.isEmpty() -> Column(
@@ -1441,6 +1803,9 @@ fun HomeScreen(
                 }
             }
         }
+        // 354 下拉刷新指示悬浮内容区顶部（不占布局、不挡触摸）
+        PullRefreshIndicator()
+        } // 354 手势容器 Box
     }
     if (feedOverlay) {
         // 真全屏悬浮层：只有顶行（源胶囊+搜索）；分类/榜单胶囊

@@ -895,6 +895,7 @@ class AppState(context: Context) {
                 enabled = m.enabled,
                 isCurrent = m.id == moduleStore.currentSourceId,
                 hasLogin = hasLoginCapability(m.manifest),
+                adult = m.manifest?.adult == true,
                 hasHistory = hasHistoryCapability(m.manifest),
                 loginStateText = accountProfiles[m.id]?.summaryText ?: "",
                 accountName = accountProfiles[m.id]?.name ?: "",
