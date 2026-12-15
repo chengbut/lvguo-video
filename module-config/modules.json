@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "同步头像",
+      "description": "模块出错修复",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "1c4ec67511c016b0c9b039d1345b2f094d65a96d1f1662917e3d00fd11c9a181",
-      "size": 289005,
+      "sha256": "7272759b72f8084853a3fb71df4e667bbee746e344fb30cb9e6e875826d97134",
+      "size": 288187,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.17"
+      "version": "4.0.16"
     },
     {
       "adult": true,
@@ -42,13 +42,13 @@
     },
     {
       "adult": false,
-      "description": "抖音短剧 1.0.7 网格封面修复",
+      "description": "抖音短剧 1.0.8 推荐流首开提速",
       "id": "douyin",
       "name": "抖音短剧",
-      "sha256": "6cde9a050d134a353df3f9f90b84c6e69777713e67acf160b98464e5fef59ff5",
-      "size": 81292,
+      "sha256": "9e7fef4ff303c9bdabf02c126f0f8a7103cf3d55761babc2a948942c9c5779fb",
+      "size": 83431,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-      "version": "1.0.7"
+      "version": "1.0.8"
     },
     {
       "id": "xifan",
