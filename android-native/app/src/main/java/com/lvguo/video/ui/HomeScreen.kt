@@ -624,9 +624,6 @@ fun HomeScreen(
     var mode by remember(initialMode) { mutableStateOf(initialMode) }
     var searching by remember { mutableStateOf(false) }
     var showRankings by remember { mutableStateOf(false) }
-    var showCategoryPicker by remember { mutableStateOf(false) } // 307 类别弹窗
-    // 314 切源关类别弹窗，不拿旧源类别顶新源
-    LaunchedEffect(sourceName) { showCategoryPicker = false }
     var query by remember { mutableStateOf("") }
     val isTv = LocalIsTv.current
     val columns = gridColumns() // span lambda 非 Composable，先捕获列数
@@ -1441,65 +1438,75 @@ fun HomeScreen(
         }
     }
     if (gridTop) {
-        // 307 网格顶部悬浮液态玻璃胶囊（同下方导航栏/微信
-        // 底胶囊：半透灰白磨砂+细亮边，左右边距 20，不刷
-        // 全白）：类别缩成最小点击——只显示当前种类（默认
-        // 「推荐」）一个小胶囊，点击以缩放效果展开弹窗，
-        // 弹窗里按模块提供的类别原样原序选择，选后展示
-        // 该类别推荐；榜单也收进弹窗。statusBarsPadding
-        // 自避状态栏不重叠，源名/标志/刷新钮已删
-        BackHandler(enabled = showCategoryPicker) {
-            showCategoryPicker = false
-        }
-        if (showCategoryPicker) {
-            // 314 遮罩压暗下层：弹窗实体不透明，不与海报
-            // 文字重叠混读；点外关闭
-            Box(
-                Modifier.fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.35f))
-                    .clickable(
-                    interactionSource = remember {
-                        MutableInteractionSource()
-                    },
-                    indication = null,
-                ) { showCategoryPicker = false }
-            )
-        }
+        // 321 网格顶部改 iOS 样：分类横排一排（模块原样
+        // 原序，横滚），不再缩成「推荐」小钮弹窗；榜单
+        // 跟在分类后同排。悬浮液态玻璃胶囊，避状态栏
         Column(
             Modifier.align(Alignment.TopStart).fillMaxWidth()
                 .statusBarsPadding()
         ) {
             Row(
                 Modifier.fillMaxWidth()
-                    .padding(start = 20.dp, end = 20.dp, top = 8.dp)
-                    .height(58.dp),
+                    .padding(start = 16.dp, end = 16.dp, top = 8.dp)
+                    .height(58.dp)
+                    .glassSurface(
+                        RoundedCornerShape(50), elevation = 8.dp,
+                        specular = true, dense = true,
+                    )
+                    .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // 308 胶囊缩到最小：只包「推荐」小钮，不再全宽条
-                Box(
-                    Modifier.height(58.dp)
-                        .glassSurface(
-                            RoundedCornerShape(50), elevation = 8.dp,
-                            specular = true, dense = true,
-                        )
-                        .padding(horizontal = 8.dp),
-                    contentAlignment = Alignment.Center,
+                val categoryListState = rememberLazyListState()
+                LaunchedEffect(selectedCategoryId, showRankings) {
+                    val idx = if (showRankings) {
+                        categories.size + rankingBoards
+                            .indexOfFirst {
+                                it.id == selectedRankingBoardId
+                            }
+                    } else {
+                        categories.indexOfFirst {
+                            it.id == selectedCategoryId
+                        }
+                    }
+                    if (idx >= 0) {
+                        categoryListState.animateScrollToItem(idx)
+                    }
+                }
+                LazyRow(
+                    state = categoryListState,
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                val pickerLabel = when {
-                    showRankings -> rankingBoards.firstOrNull {
-                        it.id == selectedRankingBoardId
-                    }?.name?.ifBlank { "榜单" } ?: "榜单"
-                    else -> categories.firstOrNull {
-                        it.id == selectedCategoryId
-                    }?.name?.ifBlank { "推荐" } ?: "推荐"
+                    items(categories, key = { "c-" + it.id }) { c ->
+                        GlassChip(
+                            c.name.ifBlank { "推荐" },
+                            selected = !showRankings &&
+                                c.id == selectedCategoryId,
+                            small = true, dense = true,
+                        ) {
+                            if (!showRankings &&
+                                c.id == selectedCategoryId
+                            ) {
+                                onRefresh()
+                            } else {
+                                showRankings = false
+                                onCategory(c)
+                            }
+                        }
+                    }
+                    items(rankingBoards, key = { "r-" + it.id }) { b ->
+                        GlassChip(
+                            b.name.ifBlank { "榜单" },
+                            selected = showRankings &&
+                                b.id == selectedRankingBoardId,
+                            small = true, dense = true,
+                        ) {
+                            showRankings = true
+                            onSelectRankingBoard(b.id)
+                        }
+                    }
                 }
-                    GlassChip(
-                        pickerLabel + " \u25BE",
-                        selected = true,
-                        small = true, dense = false,
-                    ) { showCategoryPicker = !showCategoryPicker }
-                }
-                Spacer(Modifier.weight(1f))
                 if (showBlurButton) {
                     EyeGlassButton(coverBlurred, size = 36.dp) {
                         onToggleBlur()
@@ -1509,137 +1516,9 @@ fun HomeScreen(
                     LvIcon.SEARCH, size = 36.dp,
                     contentDescription = "搜索",
                 ) {
-                    showCategoryPicker = false
                     query = ""
                     onResetSearch()
                     searching = true
-                }
-            }
-            AnimatedVisibility(
-                visible = showCategoryPicker,
-                enter = scaleIn(
-                    initialScale = 0.6f,
-                    transformOrigin = TransformOrigin(0.12f, 0f),
-                ) + fadeIn(),
-                exit = scaleOut(
-                    targetScale = 0.7f,
-                    transformOrigin = TransformOrigin(0.12f, 0f),
-                ) + fadeOut(),
-            ) {
-                Column(
-                    Modifier.fillMaxWidth()
-                        .padding(start = 20.dp, end = 20.dp, top = 8.dp)
-                        // 314 实体弹窗：近不透明实底+细边+阴影，
-                        // 不再半透玻璃压海报重叠看不清
-                        .shadow(16.dp, RoundedCornerShape(28.dp))
-                        .clip(RoundedCornerShape(28.dp))
-                        .background(
-                            MaterialTheme.colorScheme.surface
-                                .copy(alpha = 0.98f),
-                        )
-                        .border(
-                            1.dp,
-                            MaterialTheme.colorScheme.onSurface
-                                .copy(alpha = 0.08f),
-                            RoundedCornerShape(28.dp),
-                        )
-                        .heightIn(max = 420.dp)
-                        .verticalScroll(rememberScrollState())
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    // 314 按源显示：弹窗头标当前源名，类别
-                    // 只认当前源模块提供的原样原序
-                    Text(
-                        sourceName.ifBlank { "当前源" } + " · 类别",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    if (categories.isEmpty() &&
-                        rankingBoards.isEmpty()
-                    ) {
-                        Text(
-                            "这个源没有提供类别",
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                        )
-                    }
-                    if (categories.isNotEmpty()) {
-                        // 308 按模块分组展示（组序/组内序都按
-                        // 模块提供），无分组的源平铺一排
-                        val groups = categories.groupBy {
-                            it.group
-                        }
-                        groups.forEach { (group, cats) ->
-                            if (group.isNotBlank()) {
-                                Text(
-                                    group,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                )
-                            }
-                            FlowRow(
-                                horizontalArrangement =
-                                    Arrangement.spacedBy(8.dp),
-                                verticalArrangement =
-                                    Arrangement.spacedBy(8.dp),
-                            ) {
-                                cats.forEach { c ->
-                                    GlassChip(
-                                        c.name.ifBlank { "推荐" },
-                                        selected = !showRankings &&
-                                            c.id ==
-                                            selectedCategoryId,
-                                        small = true,
-                                        dense = true,
-                                    ) {
-                                        showCategoryPicker = false
-                                        if (!showRankings &&
-                                            c.id ==
-                                            selectedCategoryId
-                                        ) {
-                                            onRefresh()
-                                        } else {
-                                            showRankings = false
-                                            onCategory(c)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (rankingBoards.isNotEmpty()) {
-                        Text(
-                            "榜单",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                        )
-                        FlowRow(
-                            horizontalArrangement =
-                                Arrangement.spacedBy(8.dp),
-                            verticalArrangement =
-                                Arrangement.spacedBy(8.dp),
-                        ) {
-                            rankingBoards.forEach { b ->
-                                GlassChip(
-                                    b.name.ifBlank { "榜单" },
-                                    selected = showRankings &&
-                                        b.id ==
-                                        selectedRankingBoardId,
-                                    small = true, dense = true,
-                                ) {
-                                    showCategoryPicker = false
-                                    showRankings = true
-                                    onSelectRankingBoard(b.id)
-                                }
-                            }
-                        }
-                    }
                 }
             }
             if (warning.isNotBlank()) {
