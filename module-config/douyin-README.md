@@ -1,4 +1,4 @@
-# 抖音短剧源（douyin）1.0.13
+# 抖音短剧源（douyin）1.0.14
 
 绿果模块：对齐抖音官方网页接口的短剧源。
 
@@ -16,9 +16,9 @@
 - 弹幕、源保护：限速、风控熔断停扇出、播放永不熔断、业务拒绝不扇出
 
 ## 包信息
-- version: 1.0.13
-- sha256: d8087ae2ff81796226f172458f1c0cb7e5532dc5ae4e1e47ce010d35ca91b20d
-- size: 100899 bytes
+- version: 1.0.14
+- sha256: f33f4163bd686e029ce63c85b3b29d8dff083ab7179683ce13dd5366bbcc80d2
+- size: 102885 bytes
 - zip 结构: douyin/main.js + douyin/manifest.json（单层目录）
 
 ## 未验项
@@ -33,4 +33,6 @@
 
 - 追剧功能（1.0.12）：followList 官方收藏短剧/合集与本机追剧合并（未登录本机可用、logout 不清）；follow/unfollow 写官方收藏接口候选（series/collect、mix/collect、series/cancel/collect/multi 兜底，业务拒绝不扇出、失败 pendingSync 本机落盘下轮补推不报错）；新集标记 latestEpisode/hasUpdate/newEpisodeCount/updateBadge，followSeen 清角标；取消墓碑同步不复活；自动同步 30 分钟节流、同状态重复零请求防互踢；manifest 声明 follow/favorites 能力与 followSyncEntry=followList。
 
-- 短视频模式（1.0.13）：manifest 声明 shortVideoMode 能力 + settings 开关项 shortVideoMode（默认关，打开首页固定推荐流）；feed 条目带 author/authorSecUid/authorUid/authorAvatar/caption/音乐/点赞评论收藏分享计数与 liked/collected/followingAuthor 状态；accountEntry shortLike/shortCollect/shortShare/shortComments（半屏评论分页+楼中楼）/shortCommentPost/followAuthor/authorProfile（封面/头像/获赞/关注/粉丝/简介/抖音号+作品网格分页）走官方接口候选多路，写动作 800ms 节流防互踢、业务拒绝不扇出、失败不抛错，未登录只读（写回 needLogin 零请求），宿主只呈现双端一致。
+- 短视频模式（1.0.14）：manifest 声明 shortVideoMode 能力 + settings 开关项 shortVideoMode（默认关，打开首页固定推荐流）；feed 条目带 author/authorSecUid/authorUid/authorAvatar/caption/音乐/点赞评论收藏分享计数与 liked/collected/followingAuthor 状态；accountEntry shortLike/shortCollect/shortShare/shortComments（半屏评论分页+楼中楼）/shortCommentPost/followAuthor/authorProfile（封面/头像/获赞/关注/粉丝/简介/抖音号+作品网格分页）走官方接口候选多路，写动作 800ms 节流防互踢、业务拒绝不扇出、失败不抛错，未登录只读（写回 needLogin 零请求），宿主只呈现双端一致。
+
+- 短剧/短视频严格区分（1.0.14）：短剧目录/搜索/推荐只回 series/mix 整剧（contentType=drama），短视频模式 recommendations('shortVideo')/shortVideoFeed/catalogPage shortVideo 走 tab/feed 只回单 aweme（contentType=shortVideo、showEpisodeBar=false）；删除点赞/收藏/分享动作及计数状态，头像 authorAvatar/avatar 双写；关注保留，新增 myProfile/followingList/followerList/unfollowAuthor。
