@@ -826,6 +826,16 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         if !isAutoRetry {
             autoStartRetryUsed = false
         }
+        // 无帧不开窗（03:52 日记）：引擎 loading/恢复重开时层
+        // readyForDisplay=false、末 PTS 无，硬开只得到竖版黑窗
+        // 且窗内重开重置时间线。手动提示、自动重试一次
+        if let source = sourceProvider?(),
+           !source.layer.isReadyForDisplay || source.tap.formatToken == nil {
+            DiaryStore.shared.add("软件内核小窗启动拦截：采样层尚无可显示帧，不开黑窗")
+            if manual { onFailed?("画面加载中，稍后再开小窗") }
+            else { scheduleAutoStartRetry() }
+            return
+        }
         let controllerBefore = controller
         refreshController()
         guard let controller else {

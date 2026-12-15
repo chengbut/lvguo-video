@@ -1111,6 +1111,10 @@ struct PlayerPage: View {
         DiaryStore.shared.add(
             "小窗按钮点击（当前内核：\(engine.activeKernel.displayName)）"
         )
+        guard engine.phase == .ready, engine.duration > 0 else {
+            DiaryStore.shared.add("小窗启动拦截：引擎未就绪（\(engine.phase)），不开黑窗")
+            return
+        }
         if engine.activeKernel == .software {
             softwarePipBridge.start()
         } else if pipBridge.isPossible {
@@ -3410,8 +3414,9 @@ struct PlayerPage: View {
         // 达，不再叠一层黑罩转圈；切集装载在途（无卡
         // 的自动连播）同样不出浮层（2.2.1 线 B）——
         // 画面留上一集末帧，新集就绪直接交接
-        if engine.phase == .loading || initialResolving,
-           episodeCard == nil, !switchLoadActive {
+        if (engine.phase == .loading || initialResolving),
+           episodeCard == nil, !switchLoadActive,
+           !pipBridge.isActive, !softwarePipBridge.isActive {
             ZStack {
                 Color.black.opacity(0.55).ignoresSafeArea()
                 VStack(spacing: 12) {
