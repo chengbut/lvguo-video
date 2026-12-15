@@ -1,12 +1,12 @@
 {
   "id": "lvguo",
   "name": "绿果视频",
-  "version": "4.0.16",
+  "version": "4.0.17",
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.16.zip",
-  "sha256": "7272759b72f8084853a3fb71df4e667bbee746e344fb30cb9e6e875826d97134",
-  "size": 288187,
-  "released_at": "2026-12-15T17:43:46.000980+00:00",
-  "note": "4.0.16 风控限流不扇出+空壳负缓存+题材补拉封顶，修模块出错占池。"
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.17.zip",
+  "sha256": "1c4ec67511c016b0c9b039d1345b2f094d65a96d1f1662917e3d00fd11c9a181",
+  "size": 289005,
+  "released_at": "2026-12-15T18:09:57.460707+00:00",
+  "note": "4.0.17 资料空壳判定+假昵称+登录设备+历史limit1000，修同步404无头像。"
 }
