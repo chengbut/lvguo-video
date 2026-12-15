@@ -1775,8 +1775,16 @@ struct PlayerPage: View {
         // 不在这里直接重装——scenePhase 回前台恢复已
         // 跑过一遍，直接重装会与它重复 load
         .onOpenURL { url in
+            // 只认在屏页/真在播引擎（日记 311）：残留
+            // 在导航栈与各页签里的旧播放页会同时收到
+            // 同一次点岛 URL，同秒刷多条不同剧名、还
+            // 各自排续播复查可能误续旧引擎。合格者再
+            // 经全局认领去重，一次点岛只处理一页
             guard url.scheme == "lvguo",
-                  url.host == "now-playing" else { return }
+                  url.host == "now-playing",
+                  isOnScreen || engine.isPlaying,
+                  PlaybackActivityManager.claimIslandReturn()
+            else { return }
             DiaryStore.shared.add(
                 "点岛回播：回到播放页《\(activeRequest.title)》"
                     + "（引擎 \(engine.phase) · 位置 \(Int(engine.currentTime)) 秒）"
@@ -2360,7 +2368,13 @@ struct PlayerPage: View {
     }
 
     private func reloadFailedEngineIfNeeded(source: String) {
-        guard engine.phase == .failed else { return }
+        // 暂停态不自动整段重装（日记 310/311）：后台
+        // 播放关时切后台暂停、链在后台落失败，回前
+        // 台旧版在此整段重装并 autoplay 出声，绕过
+        // 暂停意图、也绕过引擎待消费的切后台硬解失
+        // 效标记（重装新链硬解再死一轮）。保持失败
+        // 态等用户点播，play() 凭标记直接软解重开
+        guard engine.phase == .failed, !engine.isPaused else { return }
         if let last = lastFailedReloadAt,
            Date().timeIntervalSince(last) < 5 {
             return

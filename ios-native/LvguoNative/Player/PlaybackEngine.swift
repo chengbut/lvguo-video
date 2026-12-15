@@ -2565,6 +2565,101 @@ final class PlaybackEngine: ObservableObject {
     /// 基线随 beginSession 归零），load/shutdown/
     /// retire 当场取消
     private var hardwareDecodeBurstTask: Task<Void, Never>?
+    /// 切后台硬解失效快照（日记 310/311）：播放页
+    /// 引擎在软件内核硬解播放中切后台时，记下当刻
+    /// 硬解错误计数。VideoToolbox 会话退后台即可能
+    /// 被系统作废（-12903 级联），旧版回前台后仍按
+    /// 普通停滞走「重建硬解 ×2 → 软解 → 换变体」
+    /// 阶梯，后台期间各看门狗还照常落锤烧步数，
+    /// 约 30 秒落失败页。快照非空 = 本硬解会话跨过
+    /// 一次后台且尚未在前台证明健康；其后硬解错误
+    /// 增量 ≥20（与卡顿定性同口径）即定性会话已
+    /// 死：后台只标记不烧阶梯，回前台/点播直接改
+    /// 软解同位置重开。健康推进（见
+    /// noteSoftwareProgress）/新会话打开/新链/关停
+    /// 时清除
+    private var backgroundHardwareDecodeErrorSnapshot: Int?
+    /// 切后台硬解失效已实证（增量 ≥20）但尚未消费：
+    /// 后台检出、或回前台时暂停/小窗中不便立即重开
+    /// 时置位，待回前台接管/小窗关闭/用户点播时由
+    /// consumeBackgroundHardwareDecodeFailure 消费
+    private var backgroundHardwareDecodeInvalidated = false
+    /// 回前台当刻位置：健康推进判定锚点（位置越过
+    /// 它 2 秒且画面上屏、硬解错误未爆发，才算本
+    /// 会话跨后台后仍健康，清快照）
+    private var foregroundReturnPosition: Double?
+
+    /// 切后台后硬解错误增量（无快照 = 本会话没跨
+    /// 过后台，返回 nil）；计数随新会话 beginSession
+    /// 归零时快照已由打开口重定基，增量不为负
+    private var backgroundHardwareDecodeErrorDelta: Int? {
+        guard let snapshot = backgroundHardwareDecodeErrorSnapshot
+        else { return nil }
+        return max(
+            0,
+            FFmpegDiaryLogHandler.shared.decodeErrorCount - snapshot
+        )
+    }
+
+    /// 本硬解会话是否已实证被切后台作废
+    private var backgroundHardwareDecodeFailed: Bool {
+        backgroundHardwareDecodeInvalidated
+            || (backgroundHardwareDecodeErrorDelta ?? 0) >= 20
+    }
+
+    /// 清切后台硬解快照（会话已证明健康/已被新会话
+    /// 取代/链重置时调用）
+    private func clearBackgroundHardwareDecodeSnapshot() {
+        backgroundHardwareDecodeErrorSnapshot = nil
+        backgroundHardwareDecodeInvalidated = false
+        foregroundReturnPosition = nil
+    }
+
+    /// 后台检出硬解失效时只标记不烧阶梯：置位待消
+    /// 费标记并落一行（重复检出不刷日记）
+    private func markBackgroundHardwareDecodeInvalidated(
+        source: String
+    ) {
+        guard !backgroundHardwareDecodeInvalidated else { return }
+        backgroundHardwareDecodeInvalidated = true
+        DiaryStore.shared.add(
+            "\(source)：切后台后硬解错误增量 "
+                + "\(backgroundHardwareDecodeErrorDelta ?? 0)，"
+                + "硬解会话已失效；不在后台烧恢复阶梯，"
+                + "回前台直接改软解重开"
+        )
+    }
+
+    /// 消费切后台硬解失效：直接改 FFmpeg 软解同计划
+    /// 同位置重开，不走硬解重建 ×2、不换变体、不重
+    /// 取址。返回是否已消费（未实证失效/已是软解/
+    /// 无当前请求时返回假，调用方走原路）
+    @discardableResult
+    private func consumeBackgroundHardwareDecodeFailure(
+        source: String
+    ) -> Bool {
+        guard activeKernel == .software,
+              !chainForceSoftwareDecode,
+              backgroundHardwareDecodeFailed,
+              let current = currentRequest else { return false }
+        let delta = backgroundHardwareDecodeErrorDelta ?? 0
+        clearBackgroundHardwareDecodeSnapshot()
+        chainDecodeStallEvidence = "切后台后硬解错误增量 \(delta)"
+        // 与恢复链解码阶梯的软解最后一搏同口径：链
+        // 龄已超 75 秒时顺延 20 秒预算，不让软解刚
+        // 打开就被总时限收口
+        if chainActiveElapsed > 75 {
+            chainStartedAt = chainStartedAt.addingTimeInterval(20)
+        }
+        DiaryStore.shared.add(
+            "\(source)：切后台硬解会话失效（硬解错误增量 "
+                + "\(delta)），直接改 FFmpeg 软解同位置重开，"
+                + "不走硬解重建/换变体阶梯"
+        )
+        escalateToSoftwareDecode(reason: source, current: current)
+        return true
+    }
+
     /// 本次内核打开的首帧证据已到（软件内核 = 首帧
     /// 已渲染；系统内核 = 条目 readyToPlay，与播放页
     /// 切集卡的既有口径一致）；每次打开由 arm 复位
@@ -2855,6 +2950,7 @@ final class PlaybackEngine: ObservableObject {
         firstFrameWatchdogTask = nil
         hardwareDecodeBurstTask?.cancel()
         hardwareDecodeBurstTask = nil
+        clearBackgroundHardwareDecodeSnapshot()
         intentToPlay = false
         player.pause()
         itemStatusObservation?.invalidate()
@@ -2901,6 +2997,7 @@ final class PlaybackEngine: ObservableObject {
         retryTask?.cancel()
         retryTask = nil
         recovering = false
+        clearBackgroundHardwareDecodeSnapshot()
         DiaryStore.shared.add(
             "装载已随释放作废（\(reason)）：看门狗与恢复链终止"
         )
@@ -3135,6 +3232,13 @@ final class PlaybackEngine: ObservableObject {
         intentToPlay = autoplay
         currentRequest = request
         pendingStartPosition = request.startPosition
+        // 残留 seek 状态随新装载作废（日记 311）：
+        // 旧装载的 seek 超时/完成回调迟到时不许对
+        // 新内容再发一记旧目标 seek 把位置拽走
+        avSeekTarget = nil
+        avSeekSerial += 1
+        softwareSeekInFlight = false
+        softwareSeekSerial += 1
         outroFired = false
         progressTick = 0
         currentTime = 0
@@ -3202,6 +3306,10 @@ final class PlaybackEngine: ObservableObject {
             chainSawHTTP403 = false
             chainForceSoftwareDecode = false
             chainRecoverySteps = 0
+            // 切后台硬解快照随新链清除（日记 310/311）：
+            // 新播放的新会话没跨过后台，旧快照不许毒
+            // 到它（链内重开不经此块，快照保留）
+            clearBackgroundHardwareDecodeSnapshot()
             // 后台标记按本链发起方式落定（2.2.17）：
             // autoplay 为假 = 后台预热/影子装载起链
             chainIsBackground = !autoplay
@@ -4711,11 +4819,12 @@ final class PlaybackEngine: ObservableObject {
         if pendingStartPosition > 1 {
             let target = pendingStartPosition
             pendingStartPosition = 0
-            player.seek(
-                to: CMTime(seconds: target, preferredTimescale: 600),
-                toleranceBefore: .zero,
-                toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600)
-            ) { _ in
+            // 续播 seek 走守卫路径（日记 311）：seek
+            // 落地前 tick 还会报 seek 前的旧位置（如
+            // 续播 35.867 秒后位置跳回 103 秒并被写
+            // 回历史），守卫期间不采纳远离目标的旧位
+            seekAV(to: target) { [weak self] in
+                guard let self else { return }
                 if self.intentToPlay { self.play() }
             }
         } else if intentToPlay {
@@ -5006,6 +5115,26 @@ final class PlaybackEngine: ObservableObject {
         if chainForceSoftwareDecode {
             routed.forceSoftwareDecode = true
         }
+        // 切后台硬解快照随会话打开重定基（日记
+        // 310/311）：软解会话无硬解可失效，清快照；
+        // 后台新开的硬解会话从出生就跨后台，基线归
+        // 零（beginSession 已把计数归零）待回前台凭
+        // 增量判定；前台新开的硬解会话没跨过后台，
+        // 清旧快照不误伤；影子接管的会话在后台预开
+        // 过、快照在场时同样归零重定基
+        if routed.forceSoftwareDecode {
+            clearBackgroundHardwareDecodeSnapshot()
+        } else if UIApplication.shared.applicationState != .active {
+            backgroundHardwareDecodeErrorSnapshot = 0
+            backgroundHardwareDecodeInvalidated = false
+            foregroundReturnPosition = nil
+        } else if shadowAdopted == nil {
+            clearBackgroundHardwareDecodeSnapshot()
+        } else if backgroundHardwareDecodeErrorSnapshot != nil {
+            backgroundHardwareDecodeErrorSnapshot = 0
+            backgroundHardwareDecodeInvalidated = false
+            foregroundReturnPosition = nil
+        }
         // 软解生效留痕（#108）：旧版标记注入无日记，
         // 恢复链换变体后是否仍走软解无从核对——每次
         // 打开落一行，巡查可直接确认标记跨变体保留
@@ -5156,6 +5285,31 @@ final class PlaybackEngine: ObservableObject {
                     )
                     return
                 }
+            }
+            // 切后台硬解失效（日记 310/311）：30 秒
+            // 兜底正是旧版「切后台约 30 秒落失败」的
+            // 落锤点——会话跨后台且硬解错误已爆发时
+            // 不落失败进恢复链：回前台直接软解；仍
+            // 在后台/小窗中只标记并顺延兜底等消费时
+            // 机（软解重开会武装自己的兜底，本只顺
+            // 延的到点时 phase 多半已转 ready 自行作
+            // 废）
+            if self.backgroundHardwareDecodeFailed {
+                if UIApplication.shared.applicationState == .active,
+                   !self.softwarePipActuallyBlocking,
+                   self.consumeBackgroundHardwareDecodeFailure(
+                       source: "回前台加载兜底"
+                   ) {
+                    return
+                }
+                self.markBackgroundHardwareDecodeInvalidated(
+                    source: "加载兜底"
+                )
+                self.scheduleSoftwareLoadFallback(
+                    generation: generation,
+                    deferrals: 0
+                )
+                return
             }
             self.softwareKernelFailed(
                 message: "软件内核加载超时（30 秒没有开始播放）",
@@ -5343,6 +5497,28 @@ final class PlaybackEngine: ObservableObject {
             logSoftwareError(error)
         }
         let fullText = error.map { Self.softwareErrorText($0) } ?? message
+        // 切后台硬解失效（日记 310/311）：会话跨后台
+        // 且硬解错误已爆发时，内核报错的根源是 VT
+        // 会话被作废，不按格式类换系统内核、也不进
+        // 恢复链换变体——后台/暂停/小窗中只标记待
+        // 消费，回前台直接软解。严格 403 是数据面
+        // 证据，不被旧解码定性钉死，照旧进链
+        if backgroundHardwareDecodeFailed,
+           !Self.failureLooksLikeHTTP403Strict(fullText) {
+            if UIApplication.shared.applicationState != .active
+                || !intentToPlay
+                || softwarePipActuallyBlocking {
+                markBackgroundHardwareDecodeInvalidated(
+                    source: "软件内核失败"
+                )
+                return
+            }
+            if consumeBackgroundHardwareDecodeFailure(
+                source: "回前台软件内核失败"
+            ) {
+                return
+            }
+        }
         switch kind {
         case .http, .network:
             handleFailure(
@@ -5679,12 +5855,22 @@ final class PlaybackEngine: ObservableObject {
         time: Double, duration: Double, buffered: Double, playing: Bool
     ) {
         guard activeKernel == .software else { return }
-        currentTime = time
         if duration.isFinite, duration > 0 {
             self.duration = duration
         }
         bufferedPosition = buffered
         isPlaying = playing
+        // seek 在飞时远离目标的进度是 seek 前的旧
+        // 位置（日记 311：seek 35.867 后位置跳
+        // 103）：不采纳、不写历史、不触发片尾/A-B，
+        // 界面位置钉在目标位等落地（完成回调或进
+        // 入目标 2 秒内解除，6 秒超时兜底回原位）
+        if softwareSeekInFlight,
+           abs(time - softwareSeekIssuedTarget) > 2 {
+            currentTime = softwareSeekLatestTarget
+            return
+        }
+        currentTime = time
         // seek 落地探测（优化轮 ㉔）：内核 seek 完成
         // 回调没来时，位置进入目标 2 秒内也算落地
         if softwareSeekInFlight,
@@ -5718,6 +5904,26 @@ final class PlaybackEngine: ObservableObject {
             }
         }
         recordChainSuccessIfNeeded(kernel: .software, position: time)
+        // 切后台硬解健康证明（日记 310/311）：回前台
+        // 后位置越过锚点 2 秒、首帧已渲染且画面上
+        // 屏（或小窗真在播）、硬解错误增量未爆发，
+        // 说明本 VT 会话跨后台后仍活着，清快照回正
+        // 常阶梯口径；增量已爆发时不清——位置可能
+        // 是音频/墙钟推算，画面早已冻住
+        if backgroundHardwareDecodeErrorSnapshot != nil,
+           !backgroundHardwareDecodeInvalidated,
+           (backgroundHardwareDecodeErrorDelta ?? 0) < 20,
+           let returnPosition = foregroundReturnPosition,
+           phase == .ready, softwareFirstFrameSeen,
+           time > returnPosition + 2,
+           softwarePipActuallyBlocking
+            || (softwareControl?.kernelIsPresented() ?? false) {
+            clearBackgroundHardwareDecodeSnapshot()
+            DiaryStore.shared.add(
+                "回前台后硬解会话健康（位置已推进至 "
+                    + "\(Int(time)) 秒且画面上屏），清切后台快照"
+            )
+        }
         // 呈现检查（修复轮 6）：已就绪 5 秒后仍未满足
         // 上屏条件（首帧已渲染 + 视图在 window 内且
         // frame 非零）→ 明确记「在播但画面未上屏」并
@@ -5941,6 +6147,17 @@ final class PlaybackEngine: ObservableObject {
             lastProgressAt = Date()
             if phase == .ready { softwareReadyAt = Date() }
             DiaryStore.shared.add("软件内核小窗关闭：卡死判定基线已重置（恢复宽限）")
+            // 切后台硬解失效待消费（日记 310/311）：
+            // 回前台时小窗托管中暂缓的直接软解，在小
+            // 窗关闭、页面已回前台且仍有播放意图时消
+            // 费；仍在后台关小窗则继续待消费，不在后
+            // 台重开烧阶梯
+            if intentToPlay,
+               UIApplication.shared.applicationState == .active {
+                consumeBackgroundHardwareDecodeFailure(
+                    source: "小窗关闭回前台"
+                )
+            }
         }
         onSoftwarePiPActivity?(active)
     }
@@ -6015,6 +6232,27 @@ final class PlaybackEngine: ObservableObject {
         if UIApplication.shared.applicationState != .active,
            intentToPlay {
             beginPlaybackBackgroundLeaseIfNeeded()
+        }
+        // 切后台硬解失效（日记 310/311）：本会话跨过
+        // 后台且硬解错误增量已爆发，停滞根源已定性
+        // 为 VT 会话被作废——后台只标记待消费（不在
+        // 后台重建硬解烧阶梯，刷新停滞基线防看门狗
+        // 每拍重复进），回前台直接软解，不先重建两
+        // 次硬解再兜底
+        if backgroundHardwareDecodeFailed {
+            if UIApplication.shared.applicationState != .active
+                || softwarePipActuallyBlocking {
+                markBackgroundHardwareDecodeInvalidated(
+                    source: "后台停滞判定"
+                )
+                lastProgressAt = Date()
+                return
+            }
+            if consumeBackgroundHardwareDecodeFailure(
+                source: "回前台停滞判定"
+            ) {
+                return
+            }
         }
         let (isDecode, evidence) = softwareStallIsDecodeStall()
         // 链级定性落账（2.2.17）：判过解码停滞就把
@@ -6108,7 +6346,7 @@ final class PlaybackEngine: ObservableObject {
         // 路径都靠请求自带标记才不丢软解
         currentRequest?.forceSoftwareDecode = true
         DiaryStore.shared.add(
-            "解码停滞软解兜底：重建上限已用满仍无首帧，改 FFmpeg 软解"
+            "解码停滞软解兜底：改 FFmpeg 软解"
                 + "重开同一变体（\(reason)；链内首帧超时 "
                 + "\(firstFrameTimeoutsThisChain) 次 · 解码重建 "
                 + "\(decodeRebuildsThisChain)/2 次）"
@@ -6167,6 +6405,26 @@ final class PlaybackEngine: ObservableObject {
                 if count < baseline {
                     // 新会话 beginSession 已把计数归零
                     // （本监测未及重新武装）：基线跟随
+                    baseline = count
+                    candidateAt = nil
+                    continue
+                }
+                // 切后台硬解失效（日记 310/311）：会话
+                // 跨过后台且硬解错误增量已爆发时，后台
+                // 只标记待回前台直接软解，不进停滞阶梯
+                // 在后台重建硬解（新 VT 会话在后台同样
+                // 会被作废，纯烧步数）；已回前台则不在
+                // 此拦截，下面的爆发确认照常进
+                // handleSoftwareStall，由它凭快照直接软
+                // 解。基线前移防回前台后拿后台增量重复
+                // 触发普通爆发阶梯
+                if self.backgroundHardwareDecodeErrorSnapshot != nil,
+                   UIApplication.shared.applicationState != .active,
+                   (self.backgroundHardwareDecodeErrorDelta ?? 0)
+                    >= 20 {
+                    self.markBackgroundHardwareDecodeInvalidated(
+                        source: "后台硬解爆发监测"
+                    )
                     baseline = count
                     candidateAt = nil
                     continue
@@ -6461,6 +6719,35 @@ final class PlaybackEngine: ObservableObject {
                         continue
                     }
                 }
+                // 切后台硬解失效（日记 310/311）：会话
+                // 跨后台后硬解错误已爆发、无首帧，根源
+                // 已定性，不计首帧超时、不等第二次超时
+                // 再重建——后台/暂停/小窗中悬停等待消
+                // 费时机（与无表面悬停同口径），回前台
+                // 有播放意图直接软解。App 挂起期间本任
+                // 务被冻结、回前台第一拍 waited 已远超
+                // 8 秒，也在此直接软解，不落恢复链换
+                // 变体
+                if self.activeKernel == .software,
+                   self.backgroundHardwareDecodeFailed {
+                    if UIApplication.shared.applicationState
+                        != .active
+                        || !self.intentToPlay
+                        || self.softwarePipActuallyBlocking {
+                        self.markBackgroundHardwareDecodeInvalidated(
+                            source: "首帧看门狗"
+                        )
+                        waitStart = Date()
+                        stormSampleBytes = -1
+                        stormSampleStart = nil
+                        continue
+                    }
+                    if self.consumeBackgroundHardwareDecodeFailure(
+                        source: "回前台首帧看门狗"
+                    ) {
+                        return
+                    }
+                }
                 // 首帧超时计数（2.2.14，小修 B）：同链
                 // 累计，供下面的解码重建定性用；随新链
                 // 在 load() 与 decodeRebuildsThisChain
@@ -6620,6 +6907,17 @@ final class PlaybackEngine: ObservableObject {
         // 否则长暂停后一恢复就被看门狗误判卡死
         lastProgressAt = Date()
         if activeKernel == .software {
+            // 切后台硬解已失效待消费（日记 310/311）：
+            // 后台暂停回来点播、或失败态点播时，不对
+            // 死会话 kernelPlay 空转等爆发监测再走重
+            // 建阶梯，直接软解同位置重开（重开后由内
+            // 核按 intentToPlay 自动起播）
+            if consumeBackgroundHardwareDecodeFailure(
+                source: "点播"
+            ) {
+                isPlaying = true
+                return
+            }
             // 失败态空转（2.3.0，症状 1 H3）：死会话的
             // kernelPlay 无操作，却把 isPlaying 置 true，
             // 堵死回前台补续播的 !isPlaying 判据——失败态
@@ -6664,6 +6962,11 @@ final class PlaybackEngine: ObservableObject {
     private var softwareSeekLatestTarget: Double = 0
     private var softwareSeekOrigin: Double = 0
     private var softwareSeekSerial = 0
+    /// 系统内核 seek 在飞目标（日记 311）：落地前
+    /// tick 报的仍是 seek 前旧位置，靠它守卫不采
+    /// 纳；完成回调清掉，串号防旧回调清新 seek
+    private var avSeekTarget: Double?
+    private var avSeekSerial = 0
 
     func seek(to seconds: Double) {
         let target = max(0, seconds)
@@ -6675,11 +6978,32 @@ final class PlaybackEngine: ObservableObject {
             requestSoftwareSeek(target)
             return
         }
+        seekAV(to: target)
+    }
+
+    /// 系统内核 seek（日记 311）：先把界面位置钉
+    /// 到目标并立守卫，落地前 tick 的旧位置不采
+    /// 纳（见 tick）；完成回调撤守卫，之后位置以
+    /// 内核实报为准（关键帧落点偏差如实显示）
+    private func seekAV(
+        to target: Double, completion: (() -> Void)? = nil
+    ) {
+        avSeekSerial += 1
+        let serial = avSeekSerial
+        avSeekTarget = target
+        currentTime = target
+        lastPosition = target
+        lastProgressAt = Date()
         player.seek(
             to: CMTime(seconds: target, preferredTimescale: 600),
             toleranceBefore: .zero,
             toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600)
-        )
+        ) { [weak self] _ in
+            if let self, self.avSeekSerial == serial {
+                self.avSeekTarget = nil
+            }
+            completion?()
+        }
     }
 
     /// 软件内核 seek 入口（优化轮 ㉔）：一串 seek 只
@@ -6898,6 +7222,31 @@ final class PlaybackEngine: ObservableObject {
             scheduleRecovery(reason: reason, raw: raw, attempt: recoveryAttempts)
             return
         }
+        // 切后台硬解失效拦截（日记 310/311）：会话跨
+        // 后台且硬解错误已爆发时，失败（首帧超时/
+        // 加载兜底/内核报错汇到这里）根源已定性为
+        // VT 会话被作废——后台只标记待消费，不记变
+        // 体排除之外的任何阶梯步数、不落失败页；回
+        // 前台直接软解，不先重建硬解。403/回环打开
+        // 失败是数据面证据，照旧进链
+        if activeKernel == .software,
+           backgroundHardwareDecodeFailed,
+           !loopbackOpenFailure,
+           !Self.failureLooksLikeHTTP403Strict(raw) {
+            if UIApplication.shared.applicationState != .active
+                || !intentToPlay
+                || softwarePipActuallyBlocking {
+                markBackgroundHardwareDecodeInvalidated(
+                    source: "恢复链入口"
+                )
+                return
+            }
+            if consumeBackgroundHardwareDecodeFailure(
+                source: "回前台恢复链入口"
+            ) {
+                return
+            }
+        }
         // 解码定性阶梯拦截（#108）：本链已定性解码停
         // 滞时，后续失败（首帧超时/加载兜底/内核报
         // 错）不再进变体轮换——各变体同编码同解码
@@ -7112,6 +7461,24 @@ final class PlaybackEngine: ObservableObject {
         if chainSuspendedSince == nil {
             chainSuspendedSince = Date()
         }
+        // 切后台硬解快照（日记 310/311）：软件内核
+        // 硬解会话跨后台可能被系统作废，先记下硬解
+        // 错误计数基线，回前台凭增量定性。播放页在
+        // 本函数之后才按后台播放开关 pause()，故此
+        // 处不以 intentToPlay 为门槛——后台暂停的会
+        // 话同样会失效，点播时凭快照直接软解。已有
+        // 快照（上轮回前台尚未证明健康）保留最早基
+        // 线，增量累计不清零
+        if activeKernel == .software,
+           !chainForceSoftwareDecode,
+           !(currentRequest?.forceSoftwareDecode ?? false),
+           !(softwareRequest?.forceSoftwareDecode ?? false),
+           phase == .ready || phase == .loading,
+           backgroundHardwareDecodeErrorSnapshot == nil {
+            backgroundHardwareDecodeErrorSnapshot =
+                FFmpegDiaryLogHandler.shared.decodeErrorCount
+            foregroundReturnPosition = nil
+        }
         // 后台恢复租约（2.3.7，R1）：有播放意图时
         // 开始——音频在退后台瞬间/之后短暂断掉时，
         // 系统会挂起 App，恢复链跑不起来；租约给
@@ -7130,10 +7497,18 @@ final class PlaybackEngine: ObservableObject {
         // 额度仍须复位
         endPlaybackBackgroundLease()
         softwareControl?.resetSelfPauseHeal()
-        guard let since = chainSuspendedSince else { return }
-        chainSuspendedSince = nil
-        let suspended = Date().timeIntervalSince(since)
-        chainSuspendedTotal += suspended
+        // 挂起段可能已被后台健康推进的进度回调结算
+        // 掉（chainSuspendedSince 置空），此时 suspended
+        // 记 0 继续往下走——切后台硬解快照的回前台
+        // 判定不能被这个提前返回吞掉（日记 310/311）
+        let suspended: TimeInterval
+        if let since = chainSuspendedSince {
+            chainSuspendedSince = nil
+            suspended = Date().timeIntervalSince(since)
+            chainSuspendedTotal += suspended
+        } else {
+            suspended = 0
+        }
         // 停滞基线同步扣除后台时长（2.2.16）：卡顿/
         // 停滞看门狗（软件内核进度回调内判定 + 独立
         // 看门狗 + 系统内核 tick，三处同吃
@@ -7177,6 +7552,37 @@ final class PlaybackEngine: ObservableObject {
             DiaryStore.shared.add(
                 "恢复链计时：已扣除后台挂起 \(Int(suspended.rounded())) 秒"
             )
+        }
+        // 切后台硬解失效回前台处置（日记 310/311）：
+        // 快照在场先记健康判定锚点；增量已实证失效
+        // 时，有播放意图且不在小窗托管中就直接软解
+        // 重开（播放页随后的 recoverAfterBackground
+        // 见 phase 已转 loading，不会再补 play/重装
+        // 抢同一引擎）；暂停（后台播放关）或小窗中
+        // 只标记待消费，分别由 play() 与小窗关闭消
+        // 费，不擅自出声、不与小窗交接打架。增量未
+        // 爆发（App 被挂起、错误还没来得及打）时快
+        // 照保留：恢复后爆发由爆发监测/停滞入口凭
+        // 快照直接软解，健康推进则清快照
+        if backgroundHardwareDecodeErrorSnapshot != nil {
+            foregroundReturnPosition = currentTime
+            if backgroundHardwareDecodeFailed {
+                if intentToPlay, !softwarePipActuallyBlocking {
+                    consumeBackgroundHardwareDecodeFailure(
+                        source: "回前台"
+                    )
+                } else {
+                    markBackgroundHardwareDecodeInvalidated(
+                        source: "回前台"
+                    )
+                    DiaryStore.shared.add(
+                        "回前台硬解已失效："
+                            + (intentToPlay
+                                ? "小窗托管中，待小窗关闭直接软解"
+                                : "保持暂停，点播时直接软解")
+                    )
+                }
+            }
         }
     }
 
@@ -8091,6 +8497,20 @@ final class PlaybackEngine: ObservableObject {
         // 内核写回的进度（其进度走 noteSoftwareProgress）
         guard activeKernel == .avplayer else { return }
         let position = time.seconds.isFinite ? time.seconds : 0
+        // seek 在飞守卫（日记 311）：远离目标的实
+        // 报是 seek 前旧位置，不采纳、不写历史、
+        // 不触发片尾/A-B/停滞判定，位置钉在目标位
+        if let seekTarget = avSeekTarget,
+           abs(position - seekTarget) > 2 {
+            currentTime = seekTarget
+            if let item = player.currentItem {
+                let itemDuration = item.duration.seconds
+                if itemDuration.isFinite {
+                    duration = itemDuration
+                }
+            }
+            return
+        }
         currentTime = position
         if let item = player.currentItem {
             let itemDuration = item.duration.seconds

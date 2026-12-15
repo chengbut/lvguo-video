@@ -486,18 +486,36 @@ struct ModuleProvider {
     /// 该字段也按未实现处理。解包沿用 accountProfile
     /// 的方式（{ok,data} 信封或直接字典）
     func pushHistory(items: [[String: Any]]) async -> Int? {
-        // 分批回推（日记 294：单次全量回推模块限速
-        // 写回超 60 秒，accountEntry 超时报废实例）：
-        // 每批 50 条、单批 45 秒守门，批间不并发；
-        // 任一批失败返回已接受数（全失败才 nil），
-        // 调用方下次同步按增量重试未推部分
+        // 分批回推（日记 294/311：模块限速逐条写回，
+        // 50 条一批仍超 45 秒守门、accountEntry 超时
+        // 报废实例且整批进度全丢）：批大小降到 10
+        // 起步并按实测耗时自适应——一批耗时超 20 秒
+        // 下一批减半（下限 2），快于 5 秒回涨（上限
+        // 10）；超时/抛错时把该批拆半重试而不是整
+        // 段放弃，拆到 2 条仍失败才返回已接受数（全
+        // 失败才 nil），调用方下次同步按增量重试
         var acceptedTotal = 0
         var anyAccepted = false
+        var batchSize = 10
+        var queue: [[[String: Any]]] = []
         var index = 0
         while index < items.count {
-            let batch = Array(items[index..<min(index + 50, items.count)])
+            let batch = Array(
+                items[index..<min(index + batchSize, items.count)])
             index += batch.count
+            queue.append(batch)
+        }
+        while !queue.isEmpty {
+            var batch = queue.removeFirst()
+            if batch.count > batchSize {
+                // 自适应缩批后，排队中的大批先切下尾部
+                // 重新排队，本批只推 batchSize 条
+                let tail = Array(batch[batchSize...])
+                batch = Array(batch[..<batchSize])
+                queue.insert(tail, at: 0)
+            }
             let raw: Any?
+            let startedAt = Date()
             do {
                 raw = try await pool.call(
                     "accountEntry",
@@ -505,7 +523,25 @@ struct ModuleProvider {
                     timeout: 45
                 )
             } catch {
+                if Task.isCancelled {
+                    return anyAccepted ? acceptedTotal : nil
+                }
+                if batch.count > 2 {
+                    let half = batch.count / 2
+                    DiaryStore.shared.add(
+                        "历史回推：\(batch.count) 条一批失败/超时，拆半重试")
+                    batchSize = max(2, half)
+                    queue.insert(Array(batch[half...]), at: 0)
+                    queue.insert(Array(batch[..<half]), at: 0)
+                    continue
+                }
                 return anyAccepted ? acceptedTotal : nil
+            }
+            let elapsed = Date().timeIntervalSince(startedAt)
+            if elapsed > 20 {
+                batchSize = max(2, batchSize / 2)
+            } else if elapsed < 5, batchSize < 10 {
+                batchSize = min(10, batchSize * 2)
             }
             guard let dict = raw as? [String: Any] else {
                 return anyAccepted ? acceptedTotal : nil

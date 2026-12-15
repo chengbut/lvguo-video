@@ -26,6 +26,22 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
     /// 第二次翻转会被同秒去重吞掉、岛冻在暂停态
     private var lastReportedIsPlaying: Bool?
     private var lastReportedDuration: Double?
+    /// 点岛回播认领时刻（日记 311）：导航栈/页签里
+    /// 残留的多个播放页会同时收到同一次
+    /// lvguo://now-playing（同秒刷 10 条不同剧名），
+    /// 全局只许第一个合格页面认领，其余静默落空
+    private static var lastIslandReturnClaimAt: Date?
+
+    /// 点岛回播认领：2 秒内只放行一次
+    static func claimIslandReturn() -> Bool {
+        let now = Date()
+        if let last = lastIslandReturnClaimAt,
+           now.timeIntervalSince(last) < 2 {
+            return false
+        }
+        lastIslandReturnClaimAt = now
+        return true
+    }
 
     func attach(engine: PlaybackEngine) {
         self.engine = engine
@@ -257,6 +273,7 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
     @objc private func handlePlay(
         _ event: MPRemoteCommandEvent
     ) -> MPRemoteCommandHandlerStatus {
+        guard sessionActive else { return .commandFailed }
         engine?.play()
         return .success
     }
@@ -264,6 +281,7 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
     @objc private func handlePause(
         _ event: MPRemoteCommandEvent
     ) -> MPRemoteCommandHandlerStatus {
+        guard sessionActive else { return .commandFailed }
         engine?.pause()
         return .success
     }
@@ -271,7 +289,7 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
     @objc private func handleToggle(
         _ event: MPRemoteCommandEvent
     ) -> MPRemoteCommandHandlerStatus {
-        guard let engine else { return .commandFailed }
+        guard sessionActive, let engine else { return .commandFailed }
         if engine.isPlaying {
             engine.pause()
         } else {
@@ -283,7 +301,8 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
     @objc private func handleSeek(
         _ event: MPRemoteCommandEvent
     ) -> MPRemoteCommandHandlerStatus {
-        guard let positionEvent = event
+        guard sessionActive,
+              let positionEvent = event
                 as? MPChangePlaybackPositionCommandEvent
         else { return .commandFailed }
         engine?.seek(to: positionEvent.positionTime)
