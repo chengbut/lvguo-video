@@ -1,1 +1,10 @@
-IyDnvZHpo57njKvmupAgbmNhdCAxLjAuMAoKQVBQIOaOpeWPo+WMv+WQjeWPlua1ge+8jOWFjeeZu+W9leWFjSBWSVDjgILnlLXlvbEv6L+e57ut5YmnL+WKqOa8qy/nu7zoibrnuqrlvZUv55+t5Ymn5LqU6aKR6YGT77yM5pCc57SiL+aOqOiNkC/mppzljZXjgIIKCi0g5Li757q/6LaF5riFMu+8muW5suWHgCAxMDgwUO+8jOivpuaDheWGheW1jOebtOmTvumbtuino+aekAotIOWkh+e6v+aegemAn+iTneWFie+8muS4juS4u+e6v+WQjOa1geW8guiKgueCue+8m+mHh+mbhue6v+acq+S9jeWFnOW6le+8iOWPr+iDveW4puW5v+WRiuWtl+W5le+8iQotIOmrmOWzsOaKl+WNoei9u+mHj+etlueVpe+8muS4jea1i+mAny/kuI3nq57pgJ8v5LiN6aKE5Y+W5omH5Ye6L+S4jeaOoua0u++8m+WPlua1geacgOWkmiAyIOS4quefrei2heaXtuivt+axguaLv+Wkh+e6v+S6pOWuv+S4u+WIh+e6v++8m+e6v+i3r+WBpeW6t+WtpuS5oOaFoue6v+mZjeadg++8m3Rva2VuL+ivpuaDheaMgeS5hee8k+WtmOOAguS4jeaLluiuvuWkh+OAggotIOazqOaEj++8muS4u+e6v+S4uiBJUCDnmoQgSFRUUFMg5Zyw5Z2A77yM5a6/5Li76ZyA5a+5IElQIOS4u+acuuaUvuihjOivgeS5puagoemqjO+8iOWPjOerr+mFjeWll+S4re+8ieOAggoKc2hhMjU2IDM5OWY4ZGYxYWE5ZGFlNGU1MzY2OGRhZTEzYjg2ZDRiNmNhZWE3OGJjZmEzMjdiNTU2ZmRlNjE4YzJkYTYyNWXvvIxzaXplIDExODI244CCCg==
+# 网飞猫源 ncat 1.0.0
+
+APP 接口匿名取流，免登录免 VIP。电影/连续剧/动漫/综艺纪录/短剧五频道，搜索/推荐/榜单。
+
+- 主线超清2：干净 1080P，详情内嵌直链零解析
+- 备线极速蓝光：与主线同流异节点；采集线末位兜底（可能带广告字幕）
+- 高峰抗卡轻量策略：不测速/不竞速/不预取扇出/不探活；取流最多 2 个短超时请求拿备线交宿主切线；线路健康学习慢线降权；token/详情持久缓存。不拖设备。
+- 注意：主线为 IP 的 HTTPS 地址，宿主需对 IP 主机放行证书校验（双端配套中）。
+
+sha256 399f8df1aa9dae4e53668dae13b86d4b6caea78bcfa327b556fde618c2da625e，size 11826。
