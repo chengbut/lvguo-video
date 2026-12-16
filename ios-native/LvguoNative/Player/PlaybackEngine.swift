@@ -419,6 +419,8 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
     /// 拖动改向时旧预取取消，不与正式播放抢带宽
     private struct PrefetchState {
         var url: URL
+        var key: String
+        var headers: [String: String]
         var data = Data()
         var contentType = ""
     }
@@ -534,6 +536,21 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
 
     func unregister(_ key: String) {
         lock.lock()
+        // 切集串段防护：旧集预取取消、旧集分片缓存清掉，
+        // 同名分片 URL 不许把上一集的段回放给下一集
+        var staleTasks: [URLSessionDataTask] = []
+        for (id, prefetch) in prefetches where prefetch.key == key {
+            prefetches.removeValue(forKey: id)
+            if let task = activeTasks.removeValue(forKey: id) {
+                staleTasks.append(task)
+            }
+        }
+        let prefix = key + "|"
+        for cacheKey in segmentCache.keys.filter({ $0.hasPrefix(prefix) }) {
+            if let old = segmentCache.removeValue(forKey: cacheKey) {
+                segmentCacheBytes -= old.data.count
+            }
+        }
         entries.removeValue(forKey: key)
         roles.removeValue(forKey: key)
         containers.removeValue(forKey: key)
@@ -541,6 +558,7 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         segmentOKCounts.removeValue(forKey: key)
         contentTypeLogged = contentTypeLogged.filter { !$0.hasPrefix(key) }
         lock.unlock()
+        staleTasks.forEach { $0.cancel() }
     }
 
     /// 关停（修复轮 15，返回闪退候选 4）：URLSession 以
@@ -745,10 +763,10 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         // 整段数据被塞到错误偏移上，资产直接损坏打不开。
         var requestedFrom: Int64 = 0
         var requestedLength = 0
-        if let dataRequest = loadingRequest.dataRequest,
-           !dataRequest.requestsAllDataToEndOfResource {
+        if let dataRequest = loadingRequest.dataRequest {
             let start = dataRequest.requestedOffset
-            let length = dataRequest.requestedLength
+            let length = dataRequest.requestsAllDataToEndOfResource
+                ? 0 : dataRequest.requestedLength
             if start > 0 || length > 0 {
                 requestedFrom = start
                 requestedLength = length
@@ -762,9 +780,22 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         // 分片缓存命中（网飞猫 seek 无感）：已播区间/
         // 预取落点直接内存回放，零网络等待。只对整段
         // 或段内 Range 回放，越界走网络如实取
-        if let cached = cachedSegment(url: realURL) {
+        if let cached = cachedSegment(url: realURL, key: key) {
             let total = cached.data.count
             let start = Int(requestedFrom)
+            if start >= total {
+                // 段尾 EOF 探针：空回放收尾，不发越界 Range 撞 416
+                if let info = loadingRequest.contentInformationRequest {
+                    if !cached.contentType.isEmpty {
+                        info.contentType = cached.contentType
+                    }
+                    info.contentLength = Int64(total)
+                    info.isByteRangeAccessSupported = true
+                }
+                loadingRequest.dataRequest?.respond(with: Data())
+                loadingRequest.finishLoading()
+                return
+            }
             if start >= 0, start < total {
                 let end = requestedLength > 0
                     ? min(total, start + requestedLength) : total
@@ -796,6 +827,15 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         // 正式取段最高优先级，压过预取/影子抢带宽
         task.priority = URLSessionTask.highPriority
         lock.lock()
+        if isShutdown {
+            lock.unlock()
+            task.cancel()
+            loadingRequest.finishLoading(with: NSError(
+                domain: "LvguoPlayback", code: -3,
+                userInfo: [NSLocalizedDescriptionKey: "播放已结束"]
+            ))
+            return
+        }
         activeTasks[task.taskIdentifier] = task
         pending[task.taskIdentifier] = StreamingState(
             request: loadingRequest, entry: entry, key: key,
@@ -826,6 +866,15 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         let task = session.dataTask(with: request)
         task.priority = URLSessionTask.highPriority
         lock.lock()
+        if isShutdown {
+            lock.unlock()
+            task.cancel()
+            loadingRequest.finishLoading(with: NSError(
+                domain: "LvguoPlayback", code: -3,
+                userInfo: [NSLocalizedDescriptionKey: "播放已结束"]
+            ))
+            return
+        }
         activeTasks[task.taskIdentifier] = task
         wholeLoads[task.taskIdentifier] = WholeLoad(
             request: loadingRequest, entry: entry, key: key
@@ -859,11 +908,11 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
     // MARK: 分片缓存与 seek 预取（网飞猫长片无感）
 
     /// 入缓存（调用方已持锁外语义：本函数自带锁）
-    private func storeSegment(_ data: Data, contentType: String, url: URL) {
+    private func storeSegment(_ data: Data, contentType: String, url: URL, key: String) {
         guard !data.isEmpty, data.count <= Self.segmentCacheItemLimit else { return }
         lock.lock()
         segmentCacheClock += 1
-        let cacheKey = url.absoluteString
+        let cacheKey = key + "|" + url.absoluteString
         if let old = segmentCache[cacheKey] {
             segmentCacheBytes -= old.data.count
         }
@@ -879,13 +928,14 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         lock.unlock()
     }
 
-    private func cachedSegment(url: URL) -> SegmentCacheEntry? {
+    private func cachedSegment(url: URL, key: String) -> SegmentCacheEntry? {
         lock.lock()
         defer { lock.unlock() }
-        guard var entry = segmentCache[url.absoluteString] else { return nil }
+        let cacheKey = key + "|" + url.absoluteString
+        guard var entry = segmentCache[cacheKey] else { return nil }
         segmentCacheClock += 1
         entry.lastUse = segmentCacheClock
-        segmentCache[url.absoluteString] = entry
+        segmentCache[cacheKey] = entry
         return entry
     }
 
@@ -921,7 +971,7 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         lock.unlock()
         staleTasks.forEach { $0.cancel() }
         for target in targets {
-            if inFlight.contains(target) || cachedSegment(url: target) != nil {
+            if inFlight.contains(target) || cachedSegment(url: target, key: key) != nil {
                 continue
             }
             var request = URLRequest(url: target)
@@ -933,8 +983,13 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
             // 预取让正式播放先行：低优先级排队
             task.priority = URLSessionTask.lowPriority
             lock.lock()
+            if isShutdown {
+                lock.unlock()
+                task.cancel()
+                continue
+            }
             activeTasks[task.taskIdentifier] = task
-            prefetches[task.taskIdentifier] = PrefetchState(url: target)
+            prefetches[task.taskIdentifier] = PrefetchState(url: target, key: key, headers: entry.headers)
             lock.unlock()
             task.resume()
         }
@@ -1040,6 +1095,12 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         if http.statusCode == 200,
            mime.contains("mpegurl") || mime.contains("m3u8") {
             lock.lock()
+            // 终态认领：已被取消/关停摘表的请求不许复活
+            guard pending[dataTask.taskIdentifier]?.request === state.request else {
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
             pending.removeValue(forKey: dataTask.taskIdentifier)
             wholeLoads[dataTask.taskIdentifier] = WholeLoad(
                 request: state.request, entry: state.entry,
@@ -1050,6 +1111,11 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
             return
         }
         lock.lock()
+        guard pending[dataTask.taskIdentifier]?.request === state.request else {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
         pending[dataTask.taskIdentifier] = state
         lock.unlock()
         guard let info = state.request.contentInformationRequest else {
@@ -1183,9 +1249,12 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
             state.sniffBuffer.append(chunk)
             let verdict = Self.sniffPlaylist(state.sniffBuffer)
             if verdict == nil, state.sniffBuffer.count < 4096 {
-                // 还判不了：先攒着，等下一块数据
+                // 还判不了：先攒着，等下一块数据（已被取消
+                // 摘表的请求不写回复活）
                 lock.lock()
-                pending[dataTask.taskIdentifier] = state
+                if pending[dataTask.taskIdentifier]?.request === state.request {
+                    pending[dataTask.taskIdentifier] = state
+                }
                 lock.unlock()
                 return
             }
@@ -1197,6 +1266,10 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
                     // 里的子地址绕开代理或根本不被认成列表，
                     // 资产直接 Cannot Open
                     lock.lock()
+                    guard pending[dataTask.taskIdentifier]?.request === state.request else {
+                        lock.unlock()
+                        return
+                    }
                     pending.removeValue(forKey: dataTask.taskIdentifier)
                     wholeLoads[dataTask.taskIdentifier] = WholeLoad(
                         request: state.request, entry: state.entry,
@@ -1258,7 +1331,9 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
             }
         }
         lock.lock()
-        pending[dataTask.taskIdentifier] = state
+        if pending[dataTask.taskIdentifier]?.request === state.request {
+            pending[dataTask.taskIdentifier] = state
+        }
         lock.unlock()
     }
 
@@ -1275,7 +1350,7 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
             if error == nil {
                 storeSegment(
                     prefetch.data, contentType: prefetch.contentType,
-                    url: prefetch.url
+                    url: prefetch.url, key: prefetch.key
                 )
             }
             return
@@ -1323,7 +1398,8 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
            state.response?.statusCode == 200,
            Int64(buffer.count) == state.respondedBytes {
             storeSegment(
-                buffer, contentType: state.cacheContentType, url: cacheURL
+                buffer, contentType: state.cacheContentType, url: cacheURL,
+                key: state.key
             )
         }
         logStreamingCompletion(state, response: task.response)
@@ -1438,10 +1514,11 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         lock.lock()
         let entry = pending[task.taskIdentifier]?.entry
             ?? wholeLoads[task.taskIdentifier]?.entry
+        let prefetchHeaders = prefetches[task.taskIdentifier]?.headers
         lock.unlock()
         var request = request
-        if let entry {
-            for (name, value) in entry.headers where request.value(forHTTPHeaderField: name) == nil {
+        if let headers = entry?.headers ?? prefetchHeaders {
+            for (name, value) in headers where request.value(forHTTPHeaderField: name) == nil {
                 request.setValue(value, forHTTPHeaderField: name)
             }
         }
@@ -6449,7 +6526,7 @@ final class PlaybackEngine: ObservableObject {
     static func planSummary(_ request: PlaybackRequest) -> String {
         var parts: [String] = []
         parts.append(request.playlistText != nil ? "类型 播放列表文本" : "类型 直链")
-        parts.append("主机 \(request.url?.host ?? "无")")
+        parts.append("主机 \(request.url?.scheme ?? "?")://\(request.url?.host ?? "无")")
         parts.append("变体 \(max(request.variants.count, 1))")
         if let text = request.playlistText {
             let encrypted = text.contains("#EXT-X-KEY")
@@ -7428,10 +7505,9 @@ final class PlaybackEngine: ObservableObject {
         // 飞猫 seek 无感）：卡过一次加深到 30 秒后不
         // 复位，后续每次 seek 的「攒够」门槛都更深、
         // 越 seek 越慢；复位回场景基线，stall 再加深
-        if let item = player.currentItem {
-            item.preferredForwardBufferDuration =
-                currentRequest?.isFeedContext == true ? 12 : 15
-        }
+        // 不复位 stall 加深过的前向缓冲：138 复位到 15
+        // 后晚高峰线路 seek 落地反复欠载碎卡，装前正常
+        // 的口径是只加深不回退
         player.seek(
             to: CMTime(seconds: target, preferredTimescale: 600),
             toleranceBefore: CMTime(seconds: 1, preferredTimescale: 600),
@@ -7457,12 +7533,13 @@ final class PlaybackEngine: ObservableObject {
                         }
                         .map { $0.end.seconds - target }
                         .max() ?? 0
-                    if item.isPlaybackLikelyToKeepUp || ahead >= 1.5 {
+                    if item.isPlaybackLikelyToKeepUp || ahead >= 4 {
                         // seek 完成回调队列未定，抢播与
                         // @Published 回主线程发
                         DispatchQueue.main.async { [weak self] in
                             guard let self, self.intentToPlay,
-                                  self.avSeekSerial == serial else { return }
+                                  self.avSeekSerial == serial,
+                                  self.player.currentItem === item else { return }
                             self.player.playImmediately(
                                 atRate: self.playbackRate
                             )
