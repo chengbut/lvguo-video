@@ -1119,9 +1119,10 @@ fun LvguoApp(
             }
             var attempt = 0
             while (attempt <= 3) {
+                // requestFocus() 无返回值：不抛异常即已发出
                 val focused = runCatching {
                     tvTabFocusRequester.requestFocus()
-                }.getOrDefault(false)
+                }.isSuccess
                 if (focused) {
                     tvTopFocusDone = true
                     break

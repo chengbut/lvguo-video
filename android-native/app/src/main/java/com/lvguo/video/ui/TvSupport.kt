@@ -174,7 +174,6 @@ fun Modifier.tvFocusHighlight(
         .graphicsLayer {
             scaleX = scale.value
             scaleY = scale.value
-            translationZ = if (focused) 1f else 0f
         }
         .border(
             // TV 常驻 2dp 只换色不改布局；手机保持 0 不回归
@@ -221,7 +220,6 @@ fun Modifier.tvCoverFocus(
         .graphicsLayer {
             scaleX = scale.value
             scaleY = scale.value
-            translationZ = if (focused) 1f else 0f
         }
         .border(
             width = 2.dp,
@@ -252,9 +250,11 @@ fun Modifier.tvInitialFocus(key: Any? = Unit): Modifier = composed {
         if (isTv) {
             var attempt = 0
             while (attempt <= 3) {
+                // requestFocus() 无返回值（compose 1.7）：抛异常=失败，
+                // 不抛=已发出请求；靠重试覆盖未就绪，不读返回值
                 val focused = runCatching {
                     requester.requestFocus()
-                }.getOrDefault(false)
+                }.isSuccess
                 if (focused) break
                 attempt++
                 if (attempt <= 3) {

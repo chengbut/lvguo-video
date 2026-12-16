@@ -2158,8 +2158,8 @@ fun PlayerScreen(
         val failure = failureText.isNotBlank()
         if (isTv) {
             fun request(requester: FocusRequester): Boolean =
-                runCatching { requester.requestFocus() }
-                    .getOrDefault(false)
+                // requestFocus() 无返回值：不抛异常即已发出
+                runCatching { requester.requestFocus() }.isSuccess
             val castClosed = prev.cast && !showCast
             val closedTarget = when {
                 prev.episodes && !showEpisodes -> "episodes"
