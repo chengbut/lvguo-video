@@ -379,6 +379,10 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         var response: HTTPURLResponse?
         /// 本任务实际发出的 Range 起点（0 = 没发 Range）
         var requestedFrom: Int64 = 0
+        /// 本次 dataRequest 只要的字节数（0 = 全段）：
+        /// respond 封顶用，服务器忽略 Range 回全段时
+        /// 不把整段塞进只要几字节的探针请求（#373）
+        var requestedLength: Int = 0
         /// 服务器对 Range 请求回 200 时要丢弃的响应前缀字节数
         var skipBytes: Int64 = 0
         /// 嗅探缓冲：判定是否播放列表前先攒住、不回数据
@@ -757,6 +761,11 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         for (name, value) in entry.headers {
             request.setValue(value, forHTTPHeaderField: name)
         }
+        // 分片禁 gzip：压缩长度与解压字节对不上，
+        // contentLength 失实会被 -12881 拒收（#373）
+        if request.value(forHTTPHeaderField: "Accept-Encoding") == nil {
+            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        }
         // Range 必须按 requestedOffset 发：新数据请求的
         // currentOffset 一开始就等于 requestedOffset，旧写法
         // 判 currentOffset == 0 导致偏移请求从不带 Range、
@@ -840,6 +849,7 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         pending[task.taskIdentifier] = StreamingState(
             request: loadingRequest, entry: entry, key: key,
             requestedFrom: requestedFrom,
+            requestedLength: requestedLength,
             cacheBuffer: cacheable ? Data() : nil,
             cacheURL: cacheable ? realURL : nil
         )
@@ -1182,11 +1192,25 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
            let total = range.split(separator: "/").last, let value = Int64(total) {
             length = value
             byteRangeSupported = true
-        } else if http.value(forHTTPHeaderField: "Accept-Ranges") == "bytes" {
+        } else if (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "")
+            .lowercased().contains("bytes") {
+            byteRangeSupported = true
+        }
+        // 分片角色一律声明支持字节范围：Range 透传 +
+        // 200 skip 对齐本就实现了随机访问；源站缺
+        // Accept-Ranges 时填 false，AVPlayer 探针后
+        // 无从续取直接 -12881（日记 #373 网飞猫）
+        if isSegmentRole || http.statusCode == 206 {
             byteRangeSupported = true
         }
         if length >= 0 { info.contentLength = length }
         info.isByteRangeAccessSupported = byteRangeSupported
+        if isSegmentRole {
+            logContentTypeOnce(
+                key: state.key, kind: "|segdiag",
+                line: "分片诊断：status \(http.statusCode) expected \(http.expectedContentLength) range \(http.value(forHTTPHeaderField: "Content-Range") ?? "无") acceptRanges \(http.value(forHTTPHeaderField: "Accept-Ranges") ?? "无") encoding \(http.value(forHTTPHeaderField: "Content-Encoding") ?? "无") 请求偏移 \(state.requestedFrom) 请求长 \(state.requestedLength) 填长 \(length)"
+            )
+        }
         // 分片缓存回放要带同一 UTI（纠正后的值），记回状态
         if state.cacheBuffer != nil, http.statusCode == 200 {
             lock.lock()
@@ -1315,9 +1339,37 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
                 chunk = chunk.subdata(in: Int(drop)..<chunk.count)
             }
         }
+        // respond 封顶：只要探针几字节时不塞整段
+        var cappedFull = false
+        if state.requestedLength > 0 {
+            let remaining = Int64(state.requestedLength)
+                - state.respondedBytes
+            if remaining <= 0 {
+                chunk = Data()
+                cappedFull = true
+            } else if Int64(chunk.count) > remaining {
+                chunk = chunk.subdata(in: 0..<Int(remaining))
+                cappedFull = true
+            }
+        }
         if !chunk.isEmpty, let dataRequest = state.request.dataRequest {
             dataRequest.respond(with: chunk)
             state.respondedBytes += Int64(chunk.count)
+        }
+        if cappedFull,
+           state.respondedBytes >= Int64(state.requestedLength) {
+            // 探针已喂满：取消下载并收尾，正式请求随后到
+            lock.lock()
+            let claimed = pending.removeValue(
+                forKey: dataTask.taskIdentifier
+            )?.request === state.request
+            activeTasks.removeValue(forKey: dataTask.taskIdentifier)
+            lock.unlock()
+            if claimed {
+                dataTask.cancel()
+                state.request.finishLoading()
+            }
+            return
         }
         // 边播边攒分片缓存（整段 200 才攒，超限弃攒
         // 不影响播放）：seek 回来内存回放
@@ -1517,6 +1569,13 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         let prefetchHeaders = prefetches[task.taskIdentifier]?.headers
         lock.unlock()
         var request = request
+        // 跨主机跳转系统会丢 Range：贴回原请求的，
+        // 否则最终 200 全段塞进探针请求（#373）
+        if request.value(forHTTPHeaderField: "Range") == nil,
+           let range = task.originalRequest?
+               .value(forHTTPHeaderField: "Range") {
+            request.setValue(range, forHTTPHeaderField: "Range")
+        }
         if let headers = entry?.headers ?? prefetchHeaders {
             for (name, value) in headers where request.value(forHTTPHeaderField: name) == nil {
                 request.setValue(value, forHTTPHeaderField: name)
@@ -3762,7 +3821,13 @@ final class PlaybackEngine: ObservableObject {
         // 其余计划把全部可播变体（含所选地址的隐含
         // 目标）列出来，所选地址被覆盖时格式探针不
         // 再单独起结构探针（见下方审计节）
-        let auditTargets = request.isLocal
+        // HLS 播放列表不做变体审计：审计探的是 MP4
+        // moov/加密条目，对 .m3u8 永远「未判定」，门控
+        // 却要等探针往返才打开（日记 #373 网飞猫每轮
+        // 恢复白等 0.3-2 秒，六轮叠加就是播放极卡）
+        let isPlaylistURL = request.url?.pathExtension
+            .lowercased() == "m3u8"
+        let auditTargets = request.isLocal || isPlaylistURL
             ? [] : Self.variantAuditTargets(for: request)
         auditCoversChosen = auditTargets.contains {
             $0.isSelected && $0.url != nil && $0.url == request.url
@@ -3782,6 +3847,7 @@ final class PlaybackEngine: ObservableObject {
         // 播放），结果进日记；失败定性与失败页摘要用它
         activeProbe = nil
         if let url = request.url, request.playlistText == nil, !request.isLocal,
+           !isPlaylistURL,
            url.scheme == "http" || url.scheme == "https" {
             activeProbe = MediaFormatProbe.start(
                 url: url, headers: request.headers, sourceId: request.sourceId
@@ -4305,11 +4371,11 @@ final class PlaybackEngine: ObservableObject {
     private func buildAsset(
         for request: PlaybackRequest
     ) -> (asset: AVURLAsset, loaderKey: String?, usedProxy: Bool)? {
-        // IP 字面量 https（网飞猫配套）：证书与 IP
-        // 对不上，AVPlayer 直连必被系统校验拒且无
-        // 放行口——强制走资源代理，由代理侧
-        // IPLiteralTLS 放行；同理下面的 -12881
-        // 跳代理直连对它必然失败，一并豁免
+        // IP 字面量 https（网飞猫配套）：默认走资源
+        // 代理由代理侧 IPLiteralTLS 放行证书；但日记
+        // #373 实证代理分片被 -12881 拒收、136 前直连
+        // 反而能播——代理失败记忆命中时不再强制代理，
+        // 直连优先（直连再败由失败分支落软件内核）
         let ipLiteralHTTPS = IPLiteralTLS.isIPLiteralHTTPS(request.url)
         let needsProxy = !request.headers.isEmpty
             || request.playlistText != nil
@@ -4321,7 +4387,6 @@ final class PlaybackEngine: ObservableObject {
         // 见 ProxyFailureMemoryStore）
         if needsProxy, request.playlistText == nil,
            let url = request.url, !request.isLocal,
-           !ipLiteralHTTPS,
            ProxyFailureMemoryStore.shouldSkipProxy(for: request) {
             DiaryStore.shared.add(
                 "路由：该来源代理曾 -12881 失败，直接走直链+请求头"
@@ -5199,11 +5264,11 @@ final class PlaybackEngine: ObservableObject {
                     }
                     if self.currentLoadUsedProxy, !self.triedDirectFallback,
                        let request = self.currentRequest,
-                       request.url != nil, !request.isLocal,
-                       // IP 字面量 https 直连必死于证书校验
-                       // （AVPlayer 无放行口，网飞猫配套），
-                       // 跳过直连档直接进恢复预算
-                       !IPLiteralTLS.isIPLiteralHTTPS(request.url) {
+                       request.url != nil, !request.isLocal {
+                        // IP 字面量 https 也试直连：日记 #373
+                        // 代理分片 -12881 循环换线不出画，
+                        // 136 前直连能播；证书真不过时直连
+                        // 失败分支立刻落软件内核，不进恢复预算
                         // 打开失败兜底（恢复阶梯新增一档）：绕开
                         // 资源代理，AVURLAsset 带 headers 直连再
                         // 试一次；直连也失败才进恢复预算
@@ -5218,6 +5283,23 @@ final class PlaybackEngine: ObservableObject {
                         }
                         DiaryStore.shared.add("代理打开失败，改走直链+请求头重试：\(raw)")
                         self.installDirectFallback(generation: generation)
+                    } else if !self.proxyFailureRaw.isEmpty,
+                              !self.triedSoftwareThisChain,
+                              KernelPreferenceStore.current == .auto,
+                              let request = self.currentRequest,
+                              IPLiteralTLS.isIPLiteralHTTPS(request.url) {
+                        // 代理与直连都败的 IP https 线：同线
+                        // 换变体重开只会重复 -12881（日记
+                        // #373 六轮循环），直接换软件内核
+                        // （tls_verify=0 已下发）同计划再试
+                        DiaryStore.shared.add(
+                            "路由：IP 线代理与直连均失败，换软件内核"
+                        )
+                        var routed = request
+                        if self.currentTime > 1 {
+                            routed.startPosition = self.currentTime
+                        }
+                        self.startSoftwareKernel(routed, generation: generation)
                     } else if !self.proxyFailureRaw.isEmpty {
                         self.handleFailure(
                             reason: "open_exception",
@@ -5274,7 +5356,10 @@ final class PlaybackEngine: ObservableObject {
         // 代理条目成功打开：清除该来源/主机的 -12881
         // 失败记忆，后续恢复正常走代理（记忆只作兜底）
         if currentLoadUsedProxy, !triedDirectFallback,
-           let request = currentRequest {
+           let request = currentRequest,
+           // IP 线 ready 只是播放列表打开，分片还没验：
+           // 此时清记忆会把刚记的 -12881 抹掉（#373）
+           !IPLiteralTLS.isIPLiteralHTTPS(request.url) {
             ProxyFailureMemoryStore.clear(for: request)
         }
         // 首帧证据（2.2.2 线 C）：系统内核以条目
@@ -5390,6 +5475,15 @@ final class PlaybackEngine: ObservableObject {
     /// AVPlayerItem 失败时的系统错误原文（含错误日志里的底层原因）
     static func rawErrorText(_ item: AVPlayerItem) -> String {
         var text = item.error?.localizedDescription ?? "未知错误"
+        // 带上错误码：-12881 等定性靠它，localized
+        // 文案里没有（日记 #373 分片失败漏检根源）
+        if let error = item.error as NSError? {
+            text += " [\(error.domain) \(error.code)]"
+        }
+        if let event = item.errorLog()?.events.last,
+           event.errorStatusCode != 0 {
+            text += " [errorLog \(event.errorStatusCode)]"
+        }
         if let event = item.errorLog()?.events.last,
            let comment = event.errorComment, !comment.isEmpty,
            !text.contains(comment) {
@@ -7700,6 +7794,30 @@ final class PlaybackEngine: ObservableObject {
             )
         }
         guard !recovering, phase != .failed else { return }
+        // IP 线代理分片 -12881 中心拦截（日记 #373）：
+        // 播放列表 ready 后分片才失败走 FailedToPlayToEnd，
+        // 绕过打开失败的直连/换核档进恢复链换线循环。
+        // 此处一处覆盖全部入口：记失败记忆（下集直连
+        // 优先），本集立刻换软件内核，不烧恢复预算
+        if activeKernel == .avplayer, currentLoadUsedProxy,
+           !triedSoftwareThisChain,
+           KernelPreferenceStore.current == .auto,
+           let request = currentRequest, request.url != nil,
+           !request.isLocal,
+           IPLiteralTLS.isIPLiteralHTTPS(request.url),
+           raw.contains("-12881")
+               || raw.contains("custom url not redirect") {
+            ProxyFailureMemoryStore.record(for: request)
+            DiaryStore.shared.add(
+                "路由：IP 线代理分片 -12881，换软件内核"
+            )
+            var routed = request
+            if currentTime > 1 {
+                routed.startPosition = currentTime
+            }
+            startSoftwareKernel(routed, generation: loadGeneration)
+            return
+        }
         // 变体轮换记账（2.2.5 线 A）：本次打开在出首
         // 帧前失败（首帧看门狗/加载兜底/内核报错都
         // 汇到这里），把实际打开的所选变体地址记入
@@ -9342,7 +9460,8 @@ final class PlaybackEngine: ObservableObject {
             }
             self.handleFailure(
                 reason: "open_exception",
-                raw: error?.localizedDescription ?? self.lastRawError,
+                raw: Self.rawErrorText(item)
+                    + " " + (error?.localizedDescription ?? ""),
                 formatFatal: formatFatal,
                 generation: generation
             )
