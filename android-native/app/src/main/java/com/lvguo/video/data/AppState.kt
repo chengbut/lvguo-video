@@ -938,9 +938,19 @@ class AppState(context: Context) {
                 val modulesText = modules
                     .joinToString("、") { "${it.name} ${it.version}" }
                 diaryUploader.reportDevice(modulesText)
+            } else {
+                // 不静默：模块一直没就绪，本次没上报的原因
+                // 记日记；打开「我的设备」时 loadDevices
+                // 发现无本机会补报，不等下次启动。
+                DiaryStore.add(
+                    "我的设备：模块列表未就绪，本次启动未上报本机",
+                )
             }
         }
-        if ((settings.diaryUploadEnabled || tvDevice) &&
+        // 内置令牌在场全自动：手机存量开关为关也做一次
+        // 连接检测，状态不长期停在「尚未检测」。
+        if ((settings.diaryUploadEnabled || tvDevice ||
+                BuiltinDiaryToken.hasBuiltin()) &&
             BuiltinDiaryToken.effectiveToken(appContext).isNotEmpty() &&
             diaryUploader.lastConnectionCheck() == null
         ) {
@@ -980,6 +990,8 @@ class AppState(context: Context) {
         if (homeFeedCaliber) armColdGate()
         searchHistory = readSearchHistory()
         publishHistory()
+        // 380 启动节流同步绿果账号（未配置/未登录不打网络）
+        maybeAutoSyncLvguo()
         applyProxySettings(settings)
         downloadStore.wifiOnly = settings.downloadWifiOnly
         downloadStore.maxConcurrent = settings.downloadConcurrency
@@ -5508,6 +5520,21 @@ class AppState(context: Context) {
         // 6.6：进度落盘后防抖推送给所属模块（模块未实现 pushHistory
         // 时静默无-op，见 pushHistoryBlocking）
         scheduleHistoryPush(drama.source.ifEmpty { moduleStore.currentSourceId })
+        // 380 续播点入绿果账号离线队列（同剧 30 秒至多
+        // 一次，防播放中每周期写队列落盘）
+        val progressNow = System.currentTimeMillis()
+        if (progressNow -
+            (lvguoProgressEnqueueAt[drama.id] ?: 0L) >= 30_000L
+        ) {
+            lvguoProgressEnqueueAt[drama.id] = progressNow
+            historyStore.entryFor(drama.id)?.let { entry ->
+                lvguoEnqueue {
+                    it.enqueueProgress(
+                        SyncHistoryRecord.from(entry),
+                    )
+                }
+            }
+        }
         // 首页/搜索列表的「看过」标记即时跟上，不等下次刷新
         if (homeItems.any { it.id == drama.id && !it.watched }) {
             homeItems = homeItems.map {
@@ -5542,6 +5569,8 @@ class AppState(context: Context) {
             )
         }
         publishHistory()
+        // 380 收藏改动入绿果账号离线队列
+        enqueueLvguoHistory(drama.id)
         // 收藏改动同步给模块（更新时间戳后回推，模块按新旧合并；
         // 不推的话下一轮同步会被账号侧旧收藏状态顶掉）
         scheduleHistoryPush(drama.source.ifEmpty { moduleStore.currentSourceId })
@@ -5550,7 +5579,14 @@ class AppState(context: Context) {
     fun isFavorite(dramaId: String): Boolean = historyStore.isFavorite(dramaId)
 
     fun deleteHistory(item: UiHistoryItem) {
+        val entry = historyStore.entryFor(item.drama.id)
         historyStore.remove(item.drama.id)
+        // 380 删除墓碑入绿果账号离线队列，防别台复活
+        enqueueLvguoHistoryDeleted(
+            item.drama.id,
+            entry?.source ?: item.source,
+            entry?.resolvedSourceId ?: "",
+        )
         publishHistory()
         scheduleHistoryPush(
             item.source.ifEmpty { moduleStore.currentSourceId },
@@ -5560,10 +5596,19 @@ class AppState(context: Context) {
     /** 只清当前源历史（同 iOS 清空当前源历史）。 */
     fun clearHistory() {
         val source = moduleStore.currentSourceId
+        val doomed = historyStore.entries.filter {
+            source.isEmpty() || it.source == source
+        }
         if (source.isEmpty()) {
             historyStore.clear()
         } else {
             historyStore.clear(source)
+        }
+        // 380 清空逐条墓碑入绿果账号离线队列
+        doomed.forEach {
+            enqueueLvguoHistoryDeleted(
+                it.dramaId, it.source, it.resolvedSourceId,
+            )
         }
         publishHistory()
         if (source.isNotEmpty()) scheduleHistoryPush(source)
@@ -5572,9 +5617,13 @@ class AppState(context: Context) {
     /** 清空当前源收藏只摘收藏标记，不删观看进度。 */
     fun clearFavorites() {
         val source = moduleStore.currentSourceId
-        historyStore.favorites
+        val cleared = historyStore.favorites
             .filter { source.isEmpty() || it.source == source }
-            .forEach { historyStore.setFavorite(it.dramaId, false, touch = true) }
+        cleared.forEach {
+            historyStore.setFavorite(it.dramaId, false, touch = true)
+        }
+        // 380 取消收藏入绿果账号离线队列
+        cleared.forEach { enqueueLvguoHistory(it.dramaId) }
         publishHistory()
         if (source.isNotEmpty()) scheduleHistoryPush(source)
     }
@@ -5613,6 +5662,7 @@ class AppState(context: Context) {
 
     fun toggleHistoryFavorite(item: UiHistoryItem) {
         historyStore.setFavorite(item.drama.id, !item.favorite, touch = true)
+        enqueueLvguoHistory(item.drama.id)
         publishHistory()
         scheduleHistoryPush(
             item.drama.source.ifEmpty { moduleStore.currentSourceId },
@@ -6082,6 +6132,14 @@ class AppState(context: Context) {
     fun toggleFollow(drama: UiDrama) {
         if (followStore.isFollowing(drama.id)) {
             followStore.unfollow(drama.id)
+            // 380 取消追剧墓碑入绿果账号离线队列
+            enqueueLvguoFollowDeleted(
+                drama.id,
+                drama.source.ifEmpty {
+                    moduleStore.currentSourceId
+                },
+                sourceIdOf(drama),
+            )
             syncFollowToSource(
                 drama.source.ifEmpty { moduleStore.currentSourceId },
                 sourceIdOf(drama), "unfollow", drama,
@@ -6103,6 +6161,14 @@ class AppState(context: Context) {
                     latestEpisodes = known,
                 )
             )
+            // 380 追剧入绿果账号离线队列
+            followStore.entryFor(drama.id)?.let { entry ->
+                lvguoEnqueue {
+                    it.enqueueFollow(
+                        SyncFollowRecord.from(entry),
+                    )
+                }
+            }
             syncFollowToSource(
                 drama.source.ifEmpty { moduleStore.currentSourceId },
                 sourceIdOf(drama), "follow", drama,
@@ -6116,6 +6182,10 @@ class AppState(context: Context) {
         val entry = followStore.entryFor(dramaId)
         if (followStore.unfollow(dramaId)) {
             if (entry != null) {
+                // 380 取消追剧墓碑入绿果账号离线队列
+                enqueueLvguoFollowDeleted(
+                    dramaId, entry.source, entry.sourceId,
+                )
                 syncFollowToSource(entry.source, entry.sourceId, "unfollow")
             }
             publishFollows()
@@ -8892,6 +8962,257 @@ class AppState(context: Context) {
      * 点同步历史能把会话接回来），仍未登录则模块的真实
      * 错误（「尚未登录…」）原样展示。
      */
+
+    // 380 绿果自有账号同步接线：真实 HTTP 客户端单例
+    // （AppState 装配，UI 经 MainActivity 传入同一份）。
+    // status()/baseUrl() 只读本机缓存不打网络；联网只
+    // 发生在登录/注册/立即同步与下方节流自动同步。
+    val lvguoSyncClient = HttpLvguoSyncClient(appContext)
+    private val lvguoSyncRunning =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var lvguoSyncQueued = false
+    @Volatile private var lvguoLastAutoSyncAt = 0L
+    private val lvguoProgressEnqueueAt = HashMap<String, Long>()
+
+    /** 变更入离线队列：未配置服务地址不攒队（配置时
+     *  客户端会清旧队列，攒了也白攒；登录后 syncNow
+     *  全表比对水位补推）。入队失败绝不拖垮主流程。 */
+    private fun lvguoEnqueue(
+        block: (HttpLvguoSyncClient) -> Unit,
+    ) {
+        if (lvguoSyncClient.baseUrl().isEmpty()) return
+        runCatching { block(lvguoSyncClient) }
+    }
+
+    private fun enqueueLvguoHistory(dramaId: String) {
+        val entry = historyStore.entryFor(dramaId) ?: return
+        lvguoEnqueue {
+            it.enqueueHistory(SyncHistoryRecord.from(entry))
+        }
+    }
+
+    private fun enqueueLvguoHistoryDeleted(
+        dramaId: String, source: String, sourceId: String,
+    ) {
+        val src = source.ifEmpty {
+            dramaId.substringBefore(':', "")
+        }
+        val sid = sourceId.ifEmpty {
+            dramaId.substringAfter(':', "")
+        }
+        if (src.isEmpty() || sid.isEmpty()) return
+        lvguoEnqueue { it.enqueueHistoryDeleted(src, sid) }
+    }
+
+    private fun enqueueLvguoFollowDeleted(
+        dramaId: String, source: String, sourceId: String,
+    ) {
+        val src = source.ifEmpty {
+            dramaId.substringBefore(':', "")
+        }
+        val sid = sourceId.ifEmpty {
+            dramaId.substringAfter(':', "")
+        }
+        if (src.isEmpty() || sid.isEmpty()) return
+        lvguoEnqueue { it.enqueueFollowDeleted(src, sid) }
+    }
+
+    /**
+     * 绿果账号全量同步（立即同步/自动同步共用）：本机
+     * 历史全表（含删除墓碑）+ 追剧现表喂 syncNow（推
+     * 队列+增量 → 拉取 → 按源隔离合并、账号同刻优先），
+     * 结果落 HistoryStore/FollowStore 并刷新界面。失败
+     * 如实回 Result.failure，不假成功。单飞：并发调用
+     * 直接如实报正在同步。
+     */
+    suspend fun syncLvguoAccountNow():
+        Result<LvguoSyncOutcome> {
+        if (!lvguoSyncRunning.compareAndSet(false, true)) {
+            return Result.failure(
+                IllegalStateException(
+                    "绿果账号正在同步，请稍候",
+                ),
+            )
+        }
+        try {
+            val result = withContext(Dispatchers.IO) {
+                val entries = historyStore.entries
+                val entryIds = entries
+                    .mapTo(HashSet()) { it.dramaId }
+                val localHistory = entries.map {
+                    SyncHistoryRecord.from(it)
+                } + historyStore.tombstones.entries
+                    .filter { (id, at) ->
+                        id !in entryIds && at > 0
+                    }
+                    .map { (id, at) ->
+                        SyncHistoryRecord(
+                            source = id.substringBefore(
+                                ':', "",
+                            ),
+                            sourceId = id.substringAfter(
+                                ':', id,
+                            ),
+                            dramaId = id,
+                            updatedAt = at,
+                            deleted = true,
+                        )
+                    }
+                val localFollows = followStore.entries.map {
+                    SyncFollowRecord.from(it)
+                }
+                lvguoSyncClient.syncNow(
+                    localHistory, localFollows,
+                )
+            }
+            result.onSuccess { outcome ->
+                withContext(Dispatchers.Main.immediate) {
+                    applyLvguoSyncOutcome(outcome)
+                }
+            }
+            if (result.isSuccess) {
+                lvguoLastAutoSyncAt =
+                    System.currentTimeMillis()
+            }
+            return result
+        } finally {
+            lvguoSyncRunning.set(false)
+            if (lvguoSyncQueued) {
+                lvguoSyncQueued = false
+                maybeAutoSyncLvguo(force = true)
+            }
+        }
+    }
+
+    /** syncNow 合并结果落盘：历史整表（同步期间本机新
+     *  改动不被覆盖）、墓碑记本机、追剧逐条合并保留
+     *  本机检查状态；最后刷新界面。主线程调用。 */
+    private fun applyLvguoSyncOutcome(
+        outcome: LvguoSyncOutcome,
+    ) {
+        val outcomeById = outcome.history
+            .associateBy { it.dramaId.ifEmpty { it.key } }
+        // 同步联网期间本机新看/改的条目（结果里没有或
+        // 本机更新）保留，不被整表替换冲掉
+        val keepLocal = historyStore.entries.filter { e ->
+            val o = outcomeById[e.dramaId]
+            o == null || e.updatedAt > o.updatedAt
+        }
+        val keepIds = keepLocal.mapTo(HashSet()) { it.dramaId }
+        val active = keepLocal + outcome.activeHistory
+            .filter {
+                it.dramaId.ifEmpty { it.key } !in keepIds
+            }
+            .map { record ->
+                HistoryEntry(
+                    dramaId = record.dramaId
+                        .ifEmpty { record.key },
+                    source = record.source,
+                    sourceId = record.sourceId,
+                    title = record.title,
+                    coverURL = record.coverURL,
+                    totalEpisodes = record.totalEpisodes,
+                    episodeIndex = record.episodeIndex,
+                    episodeLabel = record.episodeLabel,
+                    position = record.position,
+                    duration = record.duration,
+                    updatedAt = record.updatedAt,
+                    favorite = record.favorite,
+                )
+            }
+        // 账号侧复活的条目先 record 清本机墓碑，再整表
+        // 落盘恢复合并顺序（replaceAll 不清墓碑）
+        for (entry in active) {
+            val tomb = historyStore.tombstones[entry.dramaId]
+            if (tomb != null && entry.updatedAt >= tomb) {
+                historyStore.record(entry)
+            }
+        }
+        historyStore.replaceAll(active)
+        for (record in outcome.history.filter { it.deleted }) {
+            val id = record.dramaId.ifEmpty { record.key }
+            if (id.isEmpty() || id in keepIds) continue
+            val tomb = historyStore.tombstones[id]
+            // 墓碑已不旧于删除记录不重复 remove，防每轮
+            // 同步把墓碑时间顶新、反复重推
+            if (tomb == null || tomb < record.updatedAt) {
+                historyStore.remove(id)
+            }
+        }
+        for (record in outcome.activeFollows) {
+            val id = record.dramaId.ifEmpty { record.key }
+            if (id.isEmpty()) continue
+            val local = followStore.entryFor(id)
+            val merged = FollowEntry(
+                dramaId = id,
+                source = record.source
+                    .ifEmpty { local?.source ?: "" },
+                sourceId = record.sourceId
+                    .ifEmpty { local?.sourceId ?: "" },
+                title = record.title
+                    .ifEmpty { local?.title ?: "" },
+                coverUrl = record.coverUrl
+                    .ifEmpty { local?.coverUrl ?: "" },
+                knownEpisodes = record.knownEpisodes,
+                latestEpisodes = maxOf(
+                    local?.latestEpisodes ?: 0,
+                    record.knownEpisodes,
+                ),
+                followedAt = if (record.followedAt > 0) {
+                    record.followedAt
+                } else {
+                    local?.followedAt
+                        ?: System.currentTimeMillis()
+                },
+                lastCheckedAt = local?.lastCheckedAt ?: 0L,
+                failures = local?.failures ?: 0,
+                finished = local?.finished ?: false,
+            )
+            if (local == null) {
+                followStore.follow(merged)
+            } else {
+                followStore.update(merged)
+            }
+        }
+        for (record in outcome.follows.filter { it.deleted }) {
+            val id = record.dramaId.ifEmpty { record.key }
+            if (id.isNotEmpty()) followStore.unfollow(id)
+        }
+        publishHistory()
+        publishFollows()
+    }
+
+    /**
+     * 自动同步节流入口（启动/回前台/源官方同步之后）：
+     * 未配置/未登录只读本机状态直接返回不打网络；10
+     * 分钟内至多一轮（force 绕节流，源同步后账号优先
+     * 应用用）；正在同步时 force 排队补一轮，防源合并
+     * 结果没被账号结果盖过。失败只进日记不弹提示。
+     */
+    fun maybeAutoSyncLvguo(force: Boolean = false) {
+        if (lvguoSyncClient.baseUrl().isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (!force &&
+            now - lvguoLastAutoSyncAt < 10 * 60_000L
+        ) {
+            return
+        }
+        if (lvguoSyncRunning.get()) {
+            if (force) lvguoSyncQueued = true
+            return
+        }
+        lvguoLastAutoSyncAt = now
+        scope.launch {
+            // status() 只读本机缓存，不打同步服务
+            if (lvguoSyncClient.status().state !=
+                LvguoSyncState.PAIRED
+            ) {
+                return@launch
+            }
+            syncLvguoAccountNow()
+        }
+    }
+
     fun syncHistory(
         module: UiModuleItem,
         successPrefix: String = "",
@@ -9027,6 +9348,9 @@ class AppState(context: Context) {
                 }) + pushText +
                     if (hasMore) "（仅最近一批，未全量）" else ""
                 refreshAccountStatus(module.id)
+                // 380 源官方同步合并之后再应用绿果账号
+                // 同步，冲突以绿果账号为准（优先级最高）
+                maybeAutoSyncLvguo(force = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -9702,7 +10026,11 @@ class AppState(context: Context) {
 
     // MARK: - 日记自动上报（对齐 iOS DiaryUploader + MineView）
 
-    fun onForeground() = diaryUploader.noteForegroundActive()
+    fun onForeground() {
+        diaryUploader.noteForegroundActive()
+        // 380 回前台节流同步绿果账号（10 分钟至多一轮）
+        maybeAutoSyncLvguo()
+    }
 
     /** 播放失败落日记（触发自动上报钩子，与 iOS 同口径）。 */
     fun notePlaybackFailure(reason: String) {

@@ -1952,7 +1952,7 @@ fun PlayerScreen(
         // 够大时才写，免隐藏 chrome 时整屏周期重组。
         // 档位（见循环末 delay）：AB 100ms 保底、后台 2s、
         // 暂停 1s、稳定播放且 chrome 隐藏 1s、其余前台
-        // 活跃期 TV 500ms / 手机 250ms（原口径）。
+        // 活跃期 500ms（380 手机对齐 TV，首帧前 250ms）。
         var lastProgressSavedAt = System.currentTimeMillis()
         var lastProgressSavedChapter = chapterIndex
         var lastProgressSavedPosMs = -1L
@@ -2212,8 +2212,11 @@ fun PlayerScreen(
             // 看门狗 6s 判定节奏；失败页静止可降）；
             // 稳定播放且 chrome/面板全隐藏 1s（临近跳
             // 片尾点 10s 内回活跃档，免切集晚 1s）；
-            // 其余前台活跃期 TV 500ms / 手机 250ms
-            // （267/ TV 原口径，chrome 在看保进度顺滑）
+            // 其余前台活跃期 500ms（380 手机对齐 TV：
+            // 250ms 写 positionMs 连带底栏胶囊整棵 4 次/秒
+            // 重组是播放掉帧源；进度条 0.5s 步进在短剧时长
+            // 下约 1-2px、时间文字本就 1s 一跳，观感不变）。
+            // 首帧未出保 250ms 快撤海报，不拖无感起播
             val nearOutroSkip = autoAdvance && skipOutroSec > 0 &&
                 sampledDurationMs > skipOutroSec * 1000L &&
                 sampledPosMs >= sampledDurationMs -
@@ -2232,8 +2235,8 @@ fun PlayerScreen(
                         (firstFrameSeen ||
                             failureText.isNotBlank()) -> 1_000L
                     stableHidden -> 1_000L
-                    isTv -> 500L
-                    else -> 250L
+                    !firstFrameSeen -> 250L
+                    else -> 500L
                 },
             )
         }
@@ -2260,9 +2263,13 @@ fun PlayerScreen(
             clockText = ""
             return@LaunchedEffect
         }
+        // 380 formatter 复用 + 同分钟不写状态：旧版每秒新建
+        // SimpleDateFormat 且无条件写 clockText，整屏每秒
+        // 一次无效重组（显示只到分钟）
+        val clockFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
         while (true) {
-            clockText = SimpleDateFormat("HH:mm", Locale.getDefault())
-                .format(Date())
+            val nowText = clockFormat.format(Date())
+            if (nowText != clockText) clockText = nowText
             delay(1000)
         }
     }

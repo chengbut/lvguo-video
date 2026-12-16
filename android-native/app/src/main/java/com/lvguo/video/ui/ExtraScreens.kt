@@ -42,6 +42,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -62,6 +63,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.DisposableEffect
 import com.lvguo.video.data.CrashReporter
 import com.lvguo.video.data.DiaryStore
 import com.lvguo.video.data.DownloadDirSettings
@@ -95,6 +97,7 @@ private const val TV_QR_POLL_JS = """
 (function(){try{
 var out={state:'waiting',qr:'',hint:''};
 var H=__QR_HINTS__;
+var EXTRACT=__QR_EXTRACT__;
 var text=document.body?(document.body.innerText||''):'';
 function vis(win,r){return r.width>=40&&r.height>=40&&
 r.bottom>0&&r.right>0&&r.top<win.innerHeight&&
@@ -257,8 +260,20 @@ window[key+'At']=nowT;
 window[key+'Clicks']=(window[key+'Clicks']||0)+1;
 els[i].click();return true;}
 return false;}
-out.qr=hintQr()||scanDoc(document);
-if(!out.qr){
+function hintQrVisible(){
+if(!H||!H.qrSelectors)return false;
+for(var i=0;i<H.qrSelectors.length;i++){
+var els;
+try{els=document.querySelectorAll(H.qrSelectors[i]);}
+catch(selErr3){continue;}
+for(var j=0;j<els.length;j++){
+var r=els[j].getBoundingClientRect();
+if(r.width>=40&&r.height>=40&&shown(window,els[j]))
+return true;}}
+return false;}
+if(EXTRACT){out.qr=hintQr()||scanDoc(document);}
+else if(hintQrVisible()){out.qr='visible';out.hint='hint-qr';}
+if(EXTRACT&&!out.qr){
 var frames=document.querySelectorAll('iframe');
 for(var f=0;f<frames.length&&!out.qr;f++){
 try{
@@ -280,6 +295,7 @@ if(!out.qr&&/登录成功(?!后|将|可|即)/.test(text)){
 out.state='loggedin';return JSON.stringify(out);}
 if(text.indexOf('已扫码')>=0||text.indexOf('扫码成功')>=0||
 text.indexOf('手机上确认')>=0||text.indexOf('请在手机确认')>=0){
+window.__lvguoQrSeen=1;
 out.state='scanned';return JSON.stringify(out);}
 var hintExpired=false;
 if(H&&H.expiredTexts){
@@ -306,10 +322,14 @@ if((btns[k].innerText||'').trim()==='点击刷新'){
 window.__lvguoQrRefreshAt=now;
 btns[k].click();out.hint='clicked-refresh';break;}}}
 return JSON.stringify(out);}
-if(out.qr){out.state='qr';return JSON.stringify(out);}
+if(out.qr){window.__lvguoQrSeen=1;
+out.state='qr';return JSON.stringify(out);}
 // hints 点选顺序：先登录入口开弹窗，再切扫码（二维码
 // 已可见时上面已返回，不会 toggle 切回去）；全 miss
-// 落回下面通用文案点选
+// 落回下面通用文案点选。二维码出现过就停自动点选：
+// 用户手动切验证码/密码 tab 时不许跟用户抢（toggle
+// 型扫码钮连点还会把二维码切回去）
+if(window.__lvguoQrSeen)return JSON.stringify(out);
 if(H&&clickSelectors(H.loginTriggerSelectors,
 '__lvguoHintTrigger',5)){
 out.hint='clicked-hint-trigger';
@@ -394,10 +414,10 @@ els[i].className.baseVal!==undefined)?
 els[i].className.baseVal:(els[i].className||''))+' '+
 (els[i].id||'')+' '+((els[i].parentElement&&
 els[i].parentElement.className)||'');
-els[i].style.setProperty('width','300px','important');
-els[i].style.setProperty('height','300px','important');
-els[i].style.setProperty('min-width','300px','important');
-els[i].style.setProperty('min-height','300px','important');
+els[i].style.setProperty('width',__QR_SIZE__+'px','important');
+els[i].style.setProperty('height',__QR_SIZE__+'px','important');
+els[i].style.setProperty('min-width',__QR_SIZE__+'px','important');
+els[i].style.setProperty('min-height',__QR_SIZE__+'px','important');
 if(/qr|qrcode|scan/i.test(hint))first=els[i];
 else if(!first)first=els[i];
 n++;}}
@@ -558,7 +578,9 @@ private fun TvQrLoginOverlay(
  * TV 不露网页——WebView 后台加载，宿主原生大图显示提取
  * 的二维码供手机扫，轮询检测已登录后自动关页核验；
  * 顶部钮 TV 为「取消」（不标记登录、不走核验），手机
- * 为「完成」。关页后由数据层 importCookie/pullSession/
+ * 为「完成」。手机带 qrHints 同走扫码优先：自动调出
+ * 二维码放大露在页面上，成功信号自动关页核验。关页
+ * 后由数据层 importCookie/pullSession/
  * verifyStatus 核验，核验通过才报登录成功。
  */
 @Composable
@@ -586,11 +608,16 @@ fun LoginWebViewScreen(
     // 宿主默认手机 UA 打开只会拿到移动页、无二维码
     // （真机三家都不显示）。TV 扫码登录对这三家改用
     // 与模块 fetch 同串桌面 UA，桌面模态修正（自动点
-    // 登录开弹窗/钉卡片）随之生效。模块给了 UA 不动，
-    // 手机端不动。
+    // 登录开弹窗/钉卡片）随之生效。手机同理：带
+    // qrHints 的三平台登录靠桌面弹窗出二维码，模块
+    // 没给 UA 时手机默认 iPhone UA 只拿到移动页、无
+    // 二维码可扫（qrHints 在手机端此前无人消费）。
+    // 桌面 UA 与模块 fetch/网页播放同串，身份固定
+    // 不轮换，只占原网页终端名额。模块给了 UA 不动。
     val loginHost = runCatching { Uri.parse(url).host }
         .getOrNull()?.lowercase() ?: ""
-    val tvDesktopLoginHost = isTv && userAgent.isEmpty() &&
+    val tvDesktopLoginHost = (isTv || qrHints != null) &&
+        userAgent.isEmpty() &&
         listOf("qq.com", "iqiyi.com", "youku.com").any {
             loginHost == it || loginHost.endsWith(".$it")
         }
@@ -660,7 +687,7 @@ fun LoginWebViewScreen(
     // 轮询 JS 注入 hints JSON（org.json 编码+U+2028/29
     // 转义防注入，同网页原生化口径）；无 hints 注 null
     // 走通用提取
-    val tvQrPollJs = remember(qrHints) {
+    val tvQrPollJs = remember(qrHints, isTv) {
         val hintsJson = qrHints?.let { h ->
             fun arr(list: List<String>) =
                 org.json.JSONArray(list)
@@ -688,7 +715,14 @@ fun LoginWebViewScreen(
                 .replace("\u2028", "\\u2028")
                 .replace("\u2029", "\\u2029")
         } ?: "null"
+        // TV 提取二维码转原生大图；手机页面本身露二维码，
+        // 只观察状态（成功/已扫码/过期）不提取，省 dataURL
+        // 往返。两端共用点选/成功判定，成功都只关页核验
         TV_QR_POLL_JS.replace("__QR_HINTS__", hintsJson)
+            .replace(
+                "__QR_EXTRACT__",
+                if (isTv) "true" else "false",
+            )
     }
     fun closeWithCookies() {
         if (tvClosed) return
@@ -824,7 +858,9 @@ fun LoginWebViewScreen(
             // 晚出现，onPageFinished 那几发赶不上）
             if (tvQrRevealed && tvQrWaitSec % 6 == 0) {
                 loginWebViewRef?.evaluateJavascript(
-                    TV_QR_ENLARGE_JS, null,
+                    TV_QR_ENLARGE_JS.replace(
+                        "__QR_SIZE__", "300",
+                    ), null,
                 )
             }
             // 会话 cookie 信号：只在已扫码后认，防误报
@@ -966,6 +1002,120 @@ fun LoginWebViewScreen(
             }
         }
     }
+    // 手机三平台扫码轮询（qrHints 消费补齐，此前只 TV
+    // 跑）：JS 按 hints 自动点登录入口→切扫码→二维码
+    // 露在页面上（截图后在官方 App 扫相册，或另一台
+    // 手机扫）；宿主只观察 DOM 成功文案与成功 cookie
+    // 新出现（基线在二维码首次出现时拍，已扫码后才认
+    // cookie 信号防游客 cookie 误报），命中即关页走
+    // 既有 importCookie/pullSession/verifyStatus 核验，
+    // 核验通过才报成功。不探活、不打平台接口、不轮换
+    // 身份；二维码出现过 JS 停自动点选，用户手动切
+    // 验证码/密码登录不被抢，登录后点「完成」照常核验。
+    var phoneQrStatus by remember { mutableStateOf("") }
+    var phoneQrScanned by remember { mutableStateOf(false) }
+    var phoneCookieBaseline by remember {
+        mutableStateOf<Set<String>?>(null)
+    }
+    var phoneQrHintLogged by remember { mutableStateOf("") }
+    LaunchedEffect(isTv, effectiveUrl, qrHints) {
+        if (isTv || qrHints == null || !qrHints.autoOpenQr) {
+            return@LaunchedEffect
+        }
+        fun cookieMap(): Map<String, String> {
+            if (cookieHosts.isEmpty()) return emptyMap()
+            val manager = CookieManager.getInstance()
+            val merged = LinkedHashMap<String, String>()
+            for (host in cookieHosts) {
+                val bare = host.removePrefix("*.")
+                for (candidate in
+                    listOf(bare, "www.$bare", "sso.$bare")) {
+                    val header = manager.getCookie(
+                        "https://$candidate/",
+                    ) ?: continue
+                    for (part in header.split(";")) {
+                        val kv = part.trim()
+                        val eq = kv.indexOf('=')
+                        if (eq > 0) {
+                            merged[kv.substring(0, eq)] =
+                                kv.substring(eq + 1)
+                        }
+                    }
+                }
+            }
+            return merged
+        }
+        while (!tvClosed) {
+            kotlinx.coroutines.delay(
+                if (phoneQrStatus == "qr") {
+                    qrHints.pollIntervalMs
+                } else {
+                    1200L
+                },
+            )
+            if (tvClosed) break
+            // 会话 cookie 信号：只在已扫码后认，防误报
+            if (phoneQrScanned &&
+                phoneCookieBaseline != null
+            ) {
+                val fresh = cookieMap().entries.firstOrNull {
+                    it.key in qrHints.successCookieNames &&
+                        it.key !in phoneCookieBaseline!! &&
+                        it.value.length >= 8
+                }
+                if (fresh != null) {
+                    DiaryStore.add(
+                        "登录页手机检测到已登录" +
+                            "（会话cookie:${fresh.key}），关页核验",
+                    )
+                    closeWithCookies()
+                    break
+                }
+            }
+            val webView = loginWebViewRef ?: continue
+            webView.evaluateJavascript(tvQrPollJs) { result ->
+                if (tvClosed) return@evaluateJavascript
+                val raw = runCatching {
+                    org.json.JSONTokener(result ?: "null")
+                        .nextValue() as? String
+                }.getOrNull() ?: return@evaluateJavascript
+                val obj = runCatching {
+                    org.json.JSONObject(raw)
+                }.getOrNull() ?: return@evaluateJavascript
+                val state = obj.optString("state")
+                val hint = obj.optString("hint")
+                if (hint.isNotEmpty() &&
+                    hint != phoneQrHintLogged
+                ) {
+                    phoneQrHintLogged = hint
+                    DiaryStore.add("登录页手机扫码轮询：$hint")
+                }
+                when (state) {
+                    "loggedin" -> {
+                        DiaryStore.add(
+                            "登录页手机检测到已登录" +
+                                "（页面标记），关页核验",
+                        )
+                        closeWithCookies()
+                    }
+                    "scanned" -> {
+                        phoneQrScanned = true
+                        phoneQrStatus = "scanned"
+                    }
+                    "expired" -> phoneQrStatus = "expired"
+                    "qr" -> {
+                        if (phoneQrStatus != "scanned") {
+                            phoneQrStatus = "qr"
+                        }
+                        if (phoneCookieBaseline == null) {
+                            phoneCookieBaseline =
+                                cookieMap().keys.toSet()
+                        }
+                    }
+                }
+            }
+        }
+    }
     // 332 桌面登录页同 iOS 默认缩放/滚动:键盘不收缩
     // WebView(imePadding 双重收缩会把 fixed 登录模态
     // 顶部手机号行裁出屏外),移动页保持 imePadding。
@@ -1017,6 +1167,14 @@ fun LoginWebViewScreen(
                         } else if (isTv) {
                             "用手机扫下方二维码登录，成功后自动核验；" +
                                 "点「取消」不算登录"
+                        } else if (qrHints != null &&
+                            qrHints.autoOpenQr
+                        ) {
+                            "二维码调出后用" +
+                                qrHints.scanApp.ifEmpty { "官方 App" } +
+                                "扫码（可截图后扫相册），成功后" +
+                                "自动核验；也可切验证码/密码登录，" +
+                                "登录后点「完成」"
                         } else if (desktopModalPage) {
                             "登录在模块自己的页面内完成，可双指缩放；" +
                                 "登录成功后点「完成」"
@@ -1296,13 +1454,20 @@ fun LoginWebViewScreen(
                     // 登录页）：近方形 canvas/img 二维码放大到
                     // 280px 大屏可扫；找不到不硬改页面结构。
                     fun injectTvQrFix(target: WebView) {
-                        if (!isTv) return
+                        // TV 放大到大屏可扫；手机带 qrHints
+                        // 放大到 260px 截图/另一台手机可扫，
+                        // 窄屏不溢出钉边卡片
+                        if (!isTv && qrHints == null) return
+                        if (qrHints?.enlargeQr == false) return
                         if (loginWebViewRef !== target) return
-                        val script = TV_QR_ENLARGE_JS
+                        val script = TV_QR_ENLARGE_JS.replace(
+                            "__QR_SIZE__",
+                            if (isTv) "300" else "260",
+                        )
                         runCatching {
                             target.evaluateJavascript(script) { result ->
                                 DiaryStore.add(
-                                    "登录页TV二维码放大：" +
+                                    "登录页二维码放大：" +
                                         result.orEmpty().trim('"'),
                                 )
                             }
@@ -1317,6 +1482,7 @@ fun LoginWebViewScreen(
                         val script = """
                             (function(){try{
                             var lvguoTv=${if (isTv) 1 else 0};
+                            var lvguoQrFirst=${if (qrHints?.autoOpenQr == true) 1 else 0};
                             var fix=function(){
                             var vw=window.innerWidth||0;
                             var vh=window.innerHeight||0;
@@ -1438,9 +1604,10 @@ fun LoginWebViewScreen(
                             bestCard.dataset.lvguoFixed='1';
                             bestCard.scrollTop=0;}
                             dlg=1;fixed++;
-                            // TV 扫码优先:不切验证码tab,放大
-                            // 二维码(canvas/img)到大屏可扫尺寸
-                            if(lvguoTv){
+                            // 扫码优先(TV/手机qrHints):不切
+                            // 验证码tab,放大二维码(canvas/img)
+                            // 到可扫尺寸(TV280/手机260)
+                            if(lvguoTv||lvguoQrFirst){
                             var qrs=bestCard.querySelectorAll(
                             'canvas,img');
                             for(var q=0;q<qrs.length;q++){
@@ -1448,13 +1615,17 @@ fun LoginWebViewScreen(
                             if(qr.width>=60&&qr.width<=420&&
                             Math.abs(qr.width-qr.height)<
                             qr.width*0.4){
-                            set(qrs[q],'width','280px');
-                            set(qrs[q],'height','280px');
-                            set(qrs[q],'min-width','280px');
-                            set(qrs[q],'min-height','280px');}}}
+                            var qrPx=lvguoTv?'280px':'260px';
+                            set(qrs[q],'width',qrPx);
+                            set(qrs[q],'height',qrPx);
+                            set(qrs[q],'min-width',qrPx);
+                            set(qrs[q],'min-height',qrPx);}}}
                             // 自动切验证码tab露出手机号框
-                            // (TV 不切:扫码 tab 才是零输入)
-                            if(loginInputs.length===0&&!lvguoTv){
+                            // (TV/手机qrFirst不切:扫码优先,
+                            // 且observer重跑会把用户手动切
+                            // 到的扫码tab再切回去)
+                            if(loginInputs.length===0&&!lvguoTv&&
+                            !lvguoQrFirst){
                             var tabs=bestCard.querySelectorAll(
                             'div,span,a,button,li');
                             for(var t=0;t<tabs.length;t++){
@@ -1729,9 +1900,12 @@ fun LoginWebViewScreen(
                                     4000L,
                                 )
                             }
-                            // TV 扫码放大（二维码常晚于
-                            // onPageFinished 出现，延迟重试）
-                            if (isTv && view != null) {
+                            // 扫码放大（二维码常晚于
+                            // onPageFinished 出现，延迟重试；
+                            // 手机带 qrHints 同走）
+                            if ((isTv || qrHints != null) &&
+                                view != null
+                            ) {
                                 injectTvQrFix(view)
                                 view.postDelayed(
                                     { injectTvQrFix(view) }, 2000L,
@@ -2453,8 +2627,10 @@ fun DiagnosticsScreen(
  * 快退键=∓30 秒、上下=音量、下一首/频道+=+60 秒、上一首/
  * 频道-=-60 秒、停止=暂停+唤顶栏、MENU/INFO=顶栏开关、字幕
  * 键=切字幕轨、数字键=跳百分比；音量键交系统；顶栏可见时
- * 方向键走顶栏焦点。真机未验：各站 DOM 不同，JS 为 hints+
- * 通用 best-effort，失败仍可手动点页面播放/全屏。
+ * 方向键走顶栏焦点。手机同口径原生化：横屏+藏系统栏+
+ * 顶栏 overlay 4 秒自藏（点屏顶唤回），只剩视频画面。
+ * 真机未验：各站 DOM 不同，JS 为 hints+通用
+ * best-effort，失败仍可手动点页面播放/全屏。
  */
 @Composable
 fun WebPlaybackScreen(
@@ -2473,6 +2649,7 @@ fun WebPlaybackScreen(
     // 隐藏或 MENU/INFO 关）后焦点归根节点吃播放键。WebView
     // 本身不抢初始焦点（桌面页无 TV 焦点设计）。
     val isTv = LocalIsTv.current
+    val context = LocalContext.current
     var topBarVisible by remember { mutableStateOf(true) }
     val rootFocus = remember { FocusRequester() }
     var loading by remember { mutableStateOf(true) }
@@ -2502,8 +2679,14 @@ fun WebPlaybackScreen(
     // 优先调已装 JS 的 kick(true) 复位重试，不整页重载
     val injectJs = remember(hints, effectiveBorderless) {
         buildWebNativeInjectJs(
-            if (effectiveBorderless && hints != null) {
-                hints.copy(
+            if (effectiveBorderless) {
+                // embed 无边框：官方播放器本身铺满，不藏
+                // 元素免误伤控件；hints 为空也要关通用藏
+                // chrome（此前空 hints 反而默认开，与有
+                // hints 口径不一致），锁滚动/播放/画质/
+                // 全屏照常
+                (hints ?: com.lvguo.video.module
+                    .WebNativeHints()).copy(
                     hideSelectors = emptyList(),
                     hideChrome = false,
                 )
@@ -2597,10 +2780,54 @@ fun WebPlaybackScreen(
             onClose()
         }
     }
-    // TV 顶栏自动隐藏：隐藏后焦点归根节点吃播放键，防焦点随
-    // 顶栏/卡死小条移除而丢失、遥控失联
-    LaunchedEffect(isTv, topBarVisible, customView, stalled) {
-        if (isTv && topBarVisible && customView == null) {
+    // 手机原生化沉浸：横屏+藏系统栏，只剩视频画面
+    // （此前手机顶栏常驻+竖屏+状态/导航栏都在，不算
+    // 全屏）。退出恢复进页前方向与系统栏，不抢
+    // MainActivity 的方向设置。TV 恒横屏不参与。
+    DisposableEffect(isTv) {
+        if (isTv) {
+            onDispose { }
+        } else {
+            val activity = context.findHostActivity()
+            val previousOrientation =
+                activity?.requestedOrientation
+            activity?.requestedOrientation =
+                android.content.pm.ActivityInfo
+                    .SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            val window = activity?.window
+            val controller = window?.let {
+                androidx.core.view.WindowCompat
+                    .getInsetsController(it, it.decorView)
+            }
+            controller?.systemBarsBehavior =
+                androidx.core.view.WindowInsetsControllerCompat
+                    .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller?.hide(
+                androidx.core.view.WindowInsetsCompat
+                    .Type.systemBars(),
+            )
+            onDispose {
+                controller?.show(
+                    androidx.core.view.WindowInsetsCompat
+                        .Type.systemBars(),
+                )
+                if (previousOrientation != null) {
+                    activity?.requestedOrientation =
+                        previousOrientation
+                }
+            }
+        }
+    }
+    // 顶栏自动隐藏（手机/TV 同口径）：进页露 4 秒告知
+    // 关闭/刷新/官方App 入口，之后只剩视频；点屏顶
+    // 区域或卡死/报错时再露。TV 隐藏后焦点归根节点
+    // 吃播放键，防焦点随顶栏移除丢失、遥控失联
+    LaunchedEffect(
+        isTv, topBarVisible, customView, stalled, loadError,
+    ) {
+        if (topBarVisible && customView == null &&
+            !stalled && loadError.isEmpty()
+        ) {
             kotlinx.coroutines.delay(4000L)
             topBarVisible = false
         }
@@ -2613,7 +2840,11 @@ fun WebPlaybackScreen(
     // 卡死兜底：25 秒未回报 playing 显示可重试小条（不盖页面），
     // 并自动重注入一次；之后只等用户点重试，不整页重载循环
     LaunchedEffect(stallNonce, webViewEpoch) {
-        kotlinx.coroutines.delay(25_000L)
+        // 主路线 25 秒未播放切原页；原页再等 15 秒出
+        // 卡死小条（官方App 兜底），不让用户等满 50 秒
+        kotlinx.coroutines.delay(
+            if (fellBack) 15_000L else 25_000L,
+        )
         if (!playing && !renderGone) {
             // 主路线超时未播放：先切原页，再不行才出小条
             if (switchToFallback("超时")) return@LaunchedEffect
@@ -2624,9 +2855,9 @@ fun WebPlaybackScreen(
             }
         }
     }
-    val showTopBar = !isTv || (topBarVisible && customView == null)
-    Column(
-        Modifier.fillMaxSize()
+    val showTopBar = topBarVisible && customView == null
+    Box(
+        Modifier.fillMaxSize().background(Color.Black)
             .then(
                 if (isTv) {
                     Modifier.focusRequester(rootFocus).focusable()
@@ -2792,6 +3023,9 @@ fun WebPlaybackScreen(
     ) {
         if (showTopBar) Row(
             Modifier.fillMaxWidth()
+                .align(Alignment.TopCenter)
+                .zIndex(2f)
+                .background(Color.Black.copy(alpha = 0.55f))
                 .padding(
                     horizontal = if (isTv) 24.dp else 8.dp,
                     vertical = 4.dp,
@@ -2807,6 +3041,7 @@ fun WebPlaybackScreen(
                 title.ifEmpty { platform },
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
+                color = Color.White,
                 maxLines = 1,
                 modifier = Modifier.weight(1f),
             )
@@ -2828,7 +3063,18 @@ fun WebPlaybackScreen(
         if (loadError.isNotEmpty()) {
             Row(
                 Modifier.fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                    .align(Alignment.TopCenter)
+                    .zIndex(2f)
+                    .padding(
+                        start = 16.dp, end = 16.dp,
+                        top = if (showTopBar) 52.dp else 4.dp,
+                        bottom = 4.dp,
+                    )
+                    .background(
+                        Color.Black.copy(alpha = 0.65f),
+                        RoundedCornerShape(12.dp),
+                    )
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -2843,6 +3089,14 @@ fun WebPlaybackScreen(
                         RoundedCornerShape(50),
                     ),
                 ) { Text("重新加载") }
+                // 网页失败才官方App兜底：报错行直接给入口，
+                // 不必先唤顶栏
+                TextButton(
+                    onClick = onOpenOfficialApp,
+                    modifier = Modifier.tvFocusHighlight(
+                        RoundedCornerShape(50),
+                    ),
+                ) { Text("官方App") }
             }
         }
         Box(Modifier.fillMaxSize()) {
@@ -2852,6 +3106,24 @@ fun WebPlaybackScreen(
                         WebView(ctx).apply {
                             webViewRef = this
                             keepScreenOn = true
+                            // 手机点屏顶区域唤顶栏（只观察
+                            // 不拦截，播放器手势照常）；其余
+                            // 区域点按不打扰画面
+                            if (!isTv) {
+                                setOnTouchListener { v, event ->
+                                    if (event.action ==
+                                        android.view.MotionEvent
+                                            .ACTION_DOWN &&
+                                        event.y < 72f *
+                                        v.resources
+                                            .displayMetrics.density
+                                    ) {
+                                        topBarVisible =
+                                            !topBarVisible
+                                    }
+                                    false
+                                }
+                            }
                             // 可聚焦（点按/方向键下移可进页），
                             // 但初始焦点在顶栏，不主动抢焦点
                             isFocusable = true
@@ -3367,6 +3639,17 @@ fun WebPlaybackScreen(
     }
 }
 
+/** Context 链里找 Activity（沉浸横屏/藏系统栏用）。 */
+private fun android.content.Context.findHostActivity():
+    android.app.Activity? {
+    var ctx: android.content.Context? = this
+    while (ctx is android.content.ContextWrapper) {
+        if (ctx is android.app.Activity) return ctx
+        ctx = ctx.baseContext
+    }
+    return ctx as? android.app.Activity
+}
+
 /** JS bridge 名（注入 JS 经此回报 playing/ready 撤转圈）。 */
 private const val WEB_BRIDGE_NAME = "lvguoWebBridge"
 
@@ -3606,7 +3889,8 @@ var QUALITY_RANK=['4K','臻彩','蓝光','1080','超清','720',
   '高清','流畅','标清'];
 var state={played:false,notified:false,playClicks:0,
   closeClicks:0,qualityTries:0,qualityDone:false,
-  qualityTimer:null,fsTried:false,ticks:0,stable:0,
+  qualityTimer:null,fsTried:false,fsTries:0,ticks:0,stable:0,
+  mutedTried:false,unmuteTried:false,
   deadline:Date.now()+30000,poll:null,observer:null,
   lastObs:0,obsTimer:null,container:null,video:null};
 function injectCss(){
@@ -3672,7 +3956,8 @@ function disabledEl(el){
     if(el.disabled)return true;
     if(el.getAttribute('aria-disabled')==='true')return true;
     var c=' '+(el.className||'')+' ';
-    return / disabled | lock | locked /.test(c);
+    return /(^|[-_ ])(disabled|lock|locked)([-_ ]|$)/
+      .test(c);
   }catch(e){return false;}
 }
 function tryClick(sels){
@@ -3842,7 +4127,7 @@ function pickQuality(box){
       var el=items[j];
       var t=(el.textContent||'').trim();
       if(t.indexOf(label)!==0&&t.indexOf(label)<0)continue;
-      if(/开通|购买|升级/.test(t))continue;
+      if(/开通|购买|升级|付费|专享|星钻|SVIP/i.test(t))continue;
       if(disabledEl(el))continue;
       var c=' '+(el.className||'')+' ';
       if(/ active | selected | current /.test(c)||
@@ -3884,12 +4169,20 @@ function tryQuality(box){
   },400);
 }
 function tryFullscreen(box,v){
-  if(state.fsTried)return;
-  state.fsTried=true;
-  if(tryClick(fsSels))return;
+  // 已进 HTML5 全屏（宿主 customView）不再点；官方钮
+  // 晚渲染/首点没生效时有限重试，不再一试定终身
+  // （手机无手势 requestFullscreen 常被拒，官方钮
+  // 才是主路，点不到要等它出现再点）
+  if(document.fullscreenElement){state.fsTried=true;return;}
+  if(state.fsTries>=3){state.fsTried=true;return;}
+  state.fsTries++;
+  if(tryClick(fsSels)){
+    // 点中官方钮多半已切全屏；仍给后续 tick 复核机会
+    if(state.fsTries>=2)state.fsTried=true;
+    return;
+  }
   try{
-    if(!document.fullscreenElement&&box&&
-      box.requestFullscreen){
+    if(box&&box.requestFullscreen){
       var p=box.requestFullscreen();
       if(p&&p.catch)p.catch(function(){});
     }
@@ -3930,6 +4223,24 @@ function tick(){
       if(v.paused&&state.ticks%2===0){
         if(!tryClick(playSels))genericPlayClick(box);
       }
+      // 有声自动播放与播放钮都推不动时静音兜底先出
+      // 画面（无感优先于有声），播起来再试恢复声音
+      if(v.paused&&!state.mutedTried&&state.ticks>=8){
+        state.mutedTried=true;
+        try{
+          v.muted=true;
+          var mp=v.play();
+          if(mp&&mp.catch)mp.catch(function(){});
+        }catch(e){}
+      }
+    }
+    if(!v.paused&&state.mutedTried&&v.muted&&
+      !state.unmuteTried){
+      state.unmuteTried=true;
+      setTimeout(function(){
+        try{v.muted=false;if(v.volume===0)v.volume=1;}
+        catch(e){}
+      },1000);
     }
     if(!v.paused){
       state.played=true;
@@ -3980,7 +4291,8 @@ window.__lvguoKick=function(reset){
     if(reset){
       state.deadline=Date.now()+30000;
       state.qualityTries=0;state.qualityDone=false;
-      state.fsTried=false;state.playClicks=0;
+      state.fsTried=false;state.fsTries=0;state.playClicks=0;
+      state.mutedTried=false;state.unmuteTried=false;
       state.closeClicks=0;state.stable=0;
       state.notified=false;
     }

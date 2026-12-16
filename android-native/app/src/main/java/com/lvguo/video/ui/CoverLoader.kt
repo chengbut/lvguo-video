@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -205,19 +206,31 @@ object CoverLoader {
                     fromDisk = false
                 }
                 val data = bytes ?: continue
+                // 380 解码是 CPU 活，走 Default 池不占 IO 池
+                // 线程（旧版在 IO scope 里解，快滑时解码排队
+                // 堵下载/读盘）；信号量仍封顶并发路数
                 bitmap = decodeSemaphore.withPermit {
-                    downsampled(data, maxPixelSize)
+                    withContext(Dispatchers.Default) {
+                        downsampled(data, maxPixelSize)
+                    }
                 }
                 if (bitmap == null && maxPixelSize > 512) {
                     // 大图档解码失败降到小图档再试
                     bitmap = decodeSemaphore.withPermit {
-                        downsampled(data, 512)
+                        withContext(Dispatchers.Default) {
+                            downsampled(data, 512)
+                        }
                     }
                     downgraded = bitmap != null
                 }
                 if (bitmap != null) {
-                    // 解码验过才落盘，坏数据不进磁盘缓存
-                    if (!fromDisk) storeDiskData(url, data)
+                    // 解码验过才落盘，坏数据不进磁盘缓存。
+                    // 380 落盘异步：旧版同步写盘完才返回封面，
+                    // 滚动中新封面被写盘 IO 挡在上屏前（掉帧+
+                    // 灰格停留）；异步写失败至多下次重下
+                    if (!fromDisk) {
+                        scope.launch { storeDiskData(url, data) }
+                    }
                     break
                 }
                 if (fromDisk) {
@@ -286,7 +299,13 @@ object CoverLoader {
                             !inFlight.containsKey("$url#big") &&
                             !isNegativelyCached(url)
                         ) {
-                            load(url, 384)
+                            // 380 预取按网格档 512 解：旧版 384
+                            // 入缓存后网格请求 512 判定长边
+                            // 不够、再走磁盘二次解码，预取白
+                            // 解一遍还多一次读盘；512 一次到位
+                            // （内存 LRU 有界，单图 RGB_565
+                            // 约 0.75MB 封顶）
+                            load(url, 512)
                         }
                     }
                 } finally {
@@ -453,7 +472,9 @@ object CoverLoader {
         val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size, options)
             ?: return null
         val longest = maxOf(bitmap.width, bitmap.height)
-        if (longest <= maxPixelSize * 13 / 10) return bitmap
+        if (longest <= maxPixelSize * 13 / 10) {
+            return bitmap.preparedForDraw()
+        }
         val scale = maxPixelSize.toFloat() / longest
         val scaled = Bitmap.createScaledBitmap(
             bitmap,
@@ -462,6 +483,19 @@ object CoverLoader {
             true,
         )
         if (scaled !== bitmap) bitmap.recycle()
-        return scaled
+        return scaled.preparedForDraw()
+    }
+
+    /**
+     * 380 解码线程预上传 GPU：旧版 bitmap 首次绘制时才在
+     * 渲染线程上传纹理，快滑时新封面成批上屏=成批上传
+     * 抢帧。prepareToDraw（API 29+）在后台先备好，
+     * 低 API 跳过（minSdk 26 守卫防 NoSuchMethod）。
+     */
+    private fun Bitmap.preparedForDraw(): Bitmap {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            runCatching { prepareToDraw() }
+        }
+        return this
     }
 }
