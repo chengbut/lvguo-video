@@ -558,6 +558,8 @@ class DownloadStore(context: Context) {
 
     private fun open(url: String, headers: Map<String, String>): HttpURLConnection {
         val conn = ProxySettings.openHttp(url, currentSourceId.get())
+        // 366 IP 证书线下载（网飞猫超清2列表/分片）单连接放行
+        TlsCompat.applyIfNeeded(conn, TlsCompat.isIpLiteralHttps(url))
         conn.connectTimeout = 15_000
         conn.readTimeout = 30_000
         conn.instanceFollowRedirects = true

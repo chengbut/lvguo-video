@@ -48,6 +48,8 @@ class MpvEngine private constructor(
         val speed: Float,
         val proxyUrl: String?,
         val preload: Boolean = false,
+        /** 366 IP 证书线：关 tls-verify（每条重设，不串）。 */
+        val tlsInsecure: Boolean = false,
     )
 
     private val main = Handler(Looper.getMainLooper())
@@ -497,6 +499,7 @@ class MpvEngine private constructor(
         speed: Float = 1f,
         proxyUrl: String? = null,
         preload: Boolean = false,
+        tlsInsecure: Boolean = false,
     ) {
         if (released || parked) return
         // 267 hwdec 成功档记忆：本机 mediacodec 直出若
@@ -510,13 +513,13 @@ class MpvEngine private constructor(
         desiredMuted = muted
         val request = LoadRequest(
             url, headers, keyHex, startMs, loop, autoplay,
-            muted, speed, proxyUrl, preload,
+            muted, speed, proxyUrl, preload, tlsInsecure,
         )
         // 285 挂起请求代次：同 url 二次 load 时旧 surfaceWait
         // 不许提前执行新 pending（旧版只按 url 对号）
         val requestGen = ++loadRequestGeneration
         DiaryStore.add(
-            "mpv路由：加密MP4走libmpv 主机 ${hostOf(url)} " +
+            "mpv路由：${if (tlsInsecure) "IP证书线" else "加密MP4"}走libmpv 主机 ${hostOf(url)} " +
                 "循环=$loop 起播=${startMs}ms surface=$surfaceAttached " +
                 "预载=$preload",
         )
@@ -664,6 +667,12 @@ class MpvEngine private constructor(
         // 与 ExoPlayer auto 的差异记入已知边界）
         // 261: null 也显式清空，池复用不串上一条手动代理
         setOption("http-proxy", request.proxyUrl ?: "")
+        // 366 每条重设 tls-verify：IP 证书线关、其余开，
+        // 池复用不许上一条的放行串到普通域名流
+        setOption(
+            "tls-verify",
+            if (request.tlsInsecure) "no" else "yes",
+        )
         setOption(
             "demuxer-lavf-o",
             "seg_max_retry=3,strict=experimental," +
@@ -671,8 +680,16 @@ class MpvEngine private constructor(
                 "reconnect_streamed=1,reconnect_delay_max=5," +
                 "probesize=524288,analyzeduration=500000," +
                 "allowed_extensions=ALL," +
-                "protocol_whitelist=[http,https,tcp,tls,crypto,data,file]," +
-                "decryption_key=${request.keyHex}",
+                "protocol_whitelist=[http,https,tcp,tls,crypto,data,file]" +
+                // 无密钥（IP 证书 HLS）不带空 decryption_key，
+                // 免 lavf 把空串当密钥报错；tls_verify 同步关
+                // 覆盖分片/子列表子请求
+                (if (request.keyHex.isNotBlank()) {
+                    ",decryption_key=${request.keyHex}"
+                } else {
+                    ""
+                }) +
+                (if (request.tlsInsecure) ",tls_verify=0" else ""),
         )
         // 266 vo=gpu 只在缺失时设：已开着再设会重建 vo，
         // 首帧/画面闪断（attach 后同口径）；285 再加 700ms

@@ -455,7 +455,14 @@ object HeadedMediaProxy {
         val out = socket.getOutputStream()
         var conn: HttpURLConnection? = null
         try {
-            conn = ProxySettings.openHttp(entry.url, entry.sourceId).apply {
+            conn = ProxySettings.openHttp(entry.url, entry.sourceId).also {
+                // 366 IP 证书线投屏转发单连接放行（子资源同口径）
+                com.lvguo.video.data.TlsCompat.applyIfNeeded(
+                    it,
+                    com.lvguo.video.data.TlsCompat
+                        .isIpLiteralHttps(entry.url),
+                )
+            }.apply {
                 requestMethod = method
                 connectTimeout = 15_000
                 readTimeout = 30_000

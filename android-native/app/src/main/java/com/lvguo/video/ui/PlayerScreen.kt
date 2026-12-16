@@ -1576,6 +1576,7 @@ fun PlayerScreen(
                 autoplay = true,
                 muted = muted,
                 speed = speed,
+                tlsInsecure = variant.tlsInsecure,
                 proxyUrl = mpvProxyFor(
                     request.drama.source.ifEmpty { null },
                 ),

@@ -218,9 +218,13 @@ fun sanitizeHeaders(
  * 密钥只会报晦涩的 demux 错误，落日记走系统内核恢复链。
  */
 fun usesMpvKernel(variant: UiVariant): Boolean =
-    variant.decryptionKeyHex.isNotBlank() &&
-        !isHlsOrDash(variant) &&
-        mpvKeyHex(variant) != null
+    // 366 IP 直连 HTTPS 证书不匹配（网飞猫超清2 HLS）：
+    // Exo 数据源无从放行证书，走 libmpv 关 tls-verify
+    // （302 跳另一 IP、分片同 IP 一并容忍）
+    variant.tlsInsecure ||
+        (variant.decryptionKeyHex.isNotBlank() &&
+            !isHlsOrDash(variant) &&
+            mpvKeyHex(variant) != null)
 
 /** 变体密钥归一为 32 位小写 hex（mpv decryption_key 用）；
  * 非法返回 null。密钥只在内存流转，不落盘不进日志。 */

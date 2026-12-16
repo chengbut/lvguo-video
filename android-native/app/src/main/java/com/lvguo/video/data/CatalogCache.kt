@@ -202,6 +202,8 @@ object CatalogCache {
                 },
                 isDefault = v.isDefault,
                 quality = v.quality,
+                // 366 tls 标记随流池走，冷启动 IP 证书线不丢路由
+                tlsInsecure = v.tlsInsecure,
             )
         }
 
@@ -274,6 +276,10 @@ object CatalogCache {
                             headers = headers,
                             isDefault = ModuleJson.bool(v.opt("isDefault")),
                             quality = ModuleJson.int(v.opt("quality")),
+                            // 老缓存无标记时按地址重判 IP-HTTPS
+                            tlsInsecure = ModuleJson.bool(
+                                v.opt("tlsInsecure"),
+                            ) || TlsCompat.isIpLiteralHttps(url),
                         )
                     )
                 }
@@ -379,6 +385,7 @@ object CatalogCache {
                                                     )
                                                     .put("isDefault", v.isDefault)
                                                     .put("quality", v.quality)
+                                                    .put("tlsInsecure", v.tlsInsecure)
                                             )
                                         }
                                     },

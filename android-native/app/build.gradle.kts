@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 365 // 2.7.0 引擎初始化超时重试+串行建WebView；短信登录no-ticket误判未登录致回推被拦修复（日记#334/#335）
+        versionCode = 366 // 2.7.0 网飞猫配套：IP直连HTTPS证书线容忍(mpv tls-verify关/探针/fetch/下载/投屏单连接放行)+线路名透传
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

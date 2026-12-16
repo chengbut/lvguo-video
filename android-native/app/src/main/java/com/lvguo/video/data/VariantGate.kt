@@ -94,6 +94,9 @@ object VariantGate {
     private fun cacheKeyOf(variant: UiVariant, url: String, sourceId: String?): String {
         val material = buildString {
             append(url).append('|').append(sourceId ?: "")
+            // 366 tls 容忍与否结论不同（IP 证书线严格探必
+            // TLS 异常记未知被降权），缓存键必须区分
+            append("|tls=").append(variant.tlsInsecure)
             for ((k, v) in variant.headers.entries
                 .sortedBy { it.key.lowercase() }) {
                 append('|').append(k.lowercase()).append('=').append(v)
@@ -361,7 +364,9 @@ object VariantGate {
     ): ProbeResult {
         val host = hostOf(url)
         return try {
-            val fetched = fetchHead(url, variant.headers, sourceId)
+            val fetched = fetchHead(
+                url, variant.headers, sourceId, variant.tlsInsecure,
+            )
             if (fetched.status != 200 && fetched.status != 206) {
                 // 3xx（重定向跟随失败）/429/5xx 是瞬时或未知状态，
                 // 记未知不判死；只有 403/404 等明确拒绝才记不可达
@@ -381,7 +386,10 @@ object VariantGate {
                 classification.encrypted == null && child != null
             ) {
                 classification = runCatching {
-                    val sub = fetchHead(child, variant.headers, sourceId)
+                    val sub = fetchHead(
+                        child, variant.headers, sourceId,
+                        variant.tlsInsecure,
+                    )
                     if (sub.status == 200 || sub.status == 206) {
                         val subClass = classify(
                             sub.bytes, sub.contentType, sub.finalUrl,
@@ -428,12 +436,19 @@ object VariantGate {
         url: String,
         headers: Map<String, String>,
         sourceId: String?,
+        tlsInsecure: Boolean = false,
     ): Fetched {
         var currentUrl = url
         var previousHost: String? = null // 309 同播放源口径
         var redirects = 0
         while (true) {
             val conn = ProxySettings.openHttp(currentUrl, sourceId)
+            // 366 IP 证书线单连接放行（含 302 跳另一 IP）；
+            // 标记或当前地址本身 IP-HTTPS 才放行
+            TlsCompat.applyIfNeeded(
+                conn,
+                tlsInsecure || TlsCompat.isIpLiteralHttps(currentUrl),
+            )
             try {
                 conn.connectTimeout = CONNECT_TIMEOUT_MS
                 conn.readTimeout = READ_TIMEOUT_MS

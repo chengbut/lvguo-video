@@ -216,6 +216,8 @@ data class UiVariant(
      * （CatalogCache 落盘清洗不带此字段）、不进日志。
      */
     val playlistText: String = "",
+    /** 366 IP 直连 HTTPS 证书容忍（网飞猫超清2）：走 libmpv 关 tls-verify。 */
+    val tlsInsecure: Boolean = false,
 )
 
 data class PlayRequest(
@@ -2375,6 +2377,7 @@ private fun FeedPage(
                     autoplay = isCurrent,
                     muted = !isCurrent,
                     preload = !isCurrent,
+                    tlsInsecure = mpvVariant.tlsInsecure,
                     proxyUrl = mpvProxyFor(
                         drama.source.ifBlank { null },
                     ),

@@ -1388,7 +1388,11 @@ class HostBridge(
         val url = try { URL(urlString) } catch (e: Exception) { null }
         val host = url?.host.orEmpty()
         if (url == null || host.isEmpty()) return envelope("error" to "请求地址无效")
-        if (!manifest.allowsHost(host)) {
+        // 366 网飞猫媒体 CDN 是动态 IP，清单无从声明；
+        // IP 字面量主机放行（域名仍须声明），tls 容忍见 perform
+        if (!manifest.allowsHost(host) &&
+            !com.lvguo.video.data.TlsCompat.isIpLiteral(host)
+        ) {
             return envelope("error" to "模块清单未声明访问 $host")
         }
         val ticket = ModuleJson.int(payload.opt("ticket"))
@@ -1437,6 +1441,8 @@ class HostBridge(
             timeoutMs = if (timeoutMs > 0) timeoutMs else 15_000,
             followRedirects = ModuleJson.bool(payload.opt("followRedirects")),
             limit = limit,
+            insecureTls = ModuleJson.bool(payload.opt("tlsInsecure")) ||
+                ModuleJson.bool(payload.opt("insecureTls")),
         )) {
             is Outcome.Oversized -> envelope(
                 "error" to "${manifest.name}返回的数据过大或读取失败", "oversized" to true
@@ -1645,7 +1651,9 @@ class HostBridge(
         val url = try { URL(urlString) } catch (e: Exception) { null }
         val host = url?.host.orEmpty()
         if (url == null || host.isEmpty()) return envelope("error" to "请求地址无效")
-        if (!manifest.allowsHost(host)) {
+        if (!manifest.allowsHost(host) &&
+            !com.lvguo.video.data.TlsCompat.isIpLiteral(host)
+        ) {
             return envelope("error" to "模块清单未声明访问 $host")
         }
         var referer = ModuleJson.str(payload.opt("referer"))
@@ -1697,6 +1705,9 @@ class HostBridge(
                     if (bodyBytes == null) "GET" else "POST",
                     headers, bodyBytes, timeoutMs,
                     followRedirects = true, limit = 16 shl 20,
+                    insecureTls = ModuleJson.bool(
+                        payload.opt("tlsInsecure"),
+                    ) || ModuleJson.bool(payload.opt("insecureTls")),
                 )) {
                     is Outcome.Oversized -> {
                         lastError = "站源返回的数据过大"
@@ -2431,12 +2442,21 @@ class HostBridge(
         timeoutMs: Int,
         followRedirects: Boolean,
         limit: Int,
+        insecureTls: Boolean = false,
     ): Outcome {
         var connection: HttpURLConnection? = null
         return try {
             connection = com.lvguo.video.data.ProxySettings.openHttp(
                 url.toString(), manifest.id,
-            ).apply {
+            ).also { conn ->
+                // 366 IP 证书线（网飞猫超清2列表/分片）单连接
+                // 放行：显式标记或地址本身 IP-HTTPS；域名严格
+                com.lvguo.video.data.TlsCompat.applyIfNeeded(
+                    conn,
+                    insecureTls || com.lvguo.video.data.TlsCompat
+                        .isIpLiteralHttps(url.toString()),
+                )
+            }.apply {
                 requestMethod = method
                 // 连接 10s 还建不起来基本是死/慢主机，
                 // 不等满 timeoutMs 才失败换候选

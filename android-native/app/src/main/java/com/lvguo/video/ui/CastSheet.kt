@@ -105,13 +105,28 @@ fun CastSheet(
         statusText = "正在投到「${device.name}」…"
         scope.launch {
             val ok = withContext(Dispatchers.IO) {
-                val playUrl = if (headers.isEmpty()) {
+                // 366 IP 证书线无头也必须走本机代理：直给电视
+                // 电视自己校验 IP 证书照样挂；代理侧单连接放行
+                val needProxy = headers.isNotEmpty() ||
+                    com.lvguo.video.data.TlsCompat
+                        .isIpLiteralHttps(variantUrl)
+                val playUrl = if (!needProxy) {
                     variantUrl
                 } else {
                     val token = HeadedMediaProxy.register(
                         variantUrl, headers, sourceId,
                     )
-                    HeadedMediaProxy.lanUrl(token)
+                    HeadedMediaProxy.lanUrl(token)?.let { lan ->
+                        // 代理地址无扩展名电视误判 mp4 拒播；
+                        // HLS 补后缀（代理只认首段 token，兼容）
+                        if (variantUrl.substringBefore("?")
+                                .endsWith(".m3u8", true)
+                        ) {
+                            "$lan/index.m3u8"
+                        } else {
+                            lan
+                        }
+                    }
                 }
                 if (playUrl.isNullOrEmpty()) {
                     false

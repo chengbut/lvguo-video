@@ -3983,12 +3983,18 @@ class AppState(context: Context) {
             if (isDefault) defaultMarked = true
             UiVariant(
                 id = "${variant.quality}#$index",
-                label = if (variant.quality > 0) "${variant.quality}P" else "线路${index + 1}",
+                // 366 线路名优先（网飞猫同 1080 多线路靠
+                // 超清2/极速蓝光/IK 区分），无名才用画质
+                label = variant.label.ifBlank {
+                    if (variant.quality > 0) "${variant.quality}P"
+                    else "线路${index + 1}"
+                },
                 url = variant.url,
                 headers = variant.headers,
                 isDefault = isDefault,
                 decryptionKeyHex = variant.decryptionKeyHex,
                 quality = variant.quality,
+                tlsInsecure = variant.tlsInsecure,
                 // 列表文本随变体走（此前在此丢弃，播放器只能
                 // 重拉列表）；同址无文本时回落计划主文本，
                 // 异址降档不套主列表

@@ -343,6 +343,15 @@ data class MediaVariant(
     val playlistText: String = "",
     val headers: Map<String, String> = emptyMap(),
     val durationMs: Long = 0,
+    /** 线路名（网飞猫 超清2/极速蓝光/IK…）：同画质多线路靠它区分切线。 */
+    val label: String = "",
+    /**
+     * 366：IP 直连 HTTPS 证书不匹配容忍（网飞猫超清2）。
+     * 模块显式声明 tlsInsecure，或地址本身是 IP 字面量
+     * HTTPS 时自动为真；播放走 libmpv 关 tls-verify，
+     * 探针/取列表单连接放行。普通域名永不自动放行。
+     */
+    val tlsInsecure: Boolean = false,
     /**
      * 计划自带的 CENC 解密密钥（hex）。红线：只在内存里流转——
      * 绝不落盘、绝不进日志，日志只记「有/无」。
@@ -365,6 +374,9 @@ data class MediaPlan(
     val durationMs: Long = 0,
     /** 所选变体自带的 CENC 密钥（hex；红线同 MediaVariant）。 */
     val decryptionKeyHex: String = "",
+    /** 所选变体线路名/tls 容忍（同 MediaVariant 口径）。 */
+    val label: String = "",
+    val tlsInsecure: Boolean = false,
     val variants: List<MediaVariant> = emptyList(),
 ) {
     val isPlayable: Boolean get() = url.isNotEmpty() || playlistText.isNotEmpty()
@@ -487,12 +499,34 @@ data class MediaPlan(
             if (durationMs <= 0 && sameAsOuter) {
                 durationMs = ModuleJson.long(fallback?.opt("durationMs"))
             }
+            // 线路名只认变体自身（lineName/label/name），不回落
+            // 外层：外层 name 多是剧名，套到每条线路全同名。
+            // 同址变体缺名才回落外层 lineName/label。
+            var label = ""
+            for (key in listOf("lineName", "label", "name")) {
+                label = ModuleJson.str(dict.opt(key)).trim()
+                if (label.isNotEmpty()) break
+            }
+            if (label.isEmpty() && sameAsOuter) {
+                for (key in listOf("lineName", "label")) {
+                    label = ModuleJson.str(fallback?.opt(key)).trim()
+                    if (label.isNotEmpty()) break
+                }
+            }
+            val tlsInsecure = ModuleJson.bool(field("tlsInsecure")) ||
+                ModuleJson.bool(field("insecureTls")) ||
+                ModuleJson.bool(field("allowInsecureTls")) ||
+                (dict.has("tlsVerify") &&
+                    !ModuleJson.bool(dict.opt("tlsVerify"))) ||
+                com.lvguo.video.data.TlsCompat.isIpLiteralHttps(url)
             return MediaVariant(
                 quality = quality,
                 url = url,
                 playlistText = absolutizePlaylist(playlistText, url),
                 headers = headers,
                 durationMs = durationMs,
+                label = label,
+                tlsInsecure = tlsInsecure,
                 decryptionKeyHex = keyHex,
             )
         }
@@ -634,7 +668,16 @@ data class MediaPlan(
                     // 备用 CDN 不带主档列表文本：文本里分片/密钥
                     // 已补成主 CDN 绝对地址，带着它播备用等于
                     // 仍走主 CDN，备用失去意义；备用自拉列表
-                    variants.add(variant.copy(url = url, playlistText = ""))
+                    variants.add(
+                        variant.copy(
+                            url = url, playlistText = "",
+                            // 备用地址自判 tls：主线域名、备线 IP 时
+                            // 不许继承主线的严格校验把备线判死
+                            tlsInsecure = variant.tlsInsecure ||
+                                com.lvguo.video.data.TlsCompat
+                                    .isIpLiteralHttps(url),
+                        ),
+                    )
                 }
             }
         }
@@ -693,6 +736,8 @@ data class MediaPlan(
                 playlistText = effective.playlistText,
                 durationMs = effective.durationMs,
                 decryptionKeyHex = effective.decryptionKeyHex,
+                label = effective.label,
+                tlsInsecure = effective.tlsInsecure,
                 variants = variants.ifEmpty { listOf(outer) },
             )
         }
