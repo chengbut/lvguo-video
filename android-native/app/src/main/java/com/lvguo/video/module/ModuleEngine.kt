@@ -817,7 +817,20 @@ class ModuleEngine(
             }
         }
         try {
-            loadWeb(instance)
+            try {
+                loadWeb(instance)
+            } catch (e: Exception) {
+                // 365 日记#334：WebView 初始化超时是瞬时失败
+                // （provider 冷启/主线程忙），立刻换一只新
+                // WebView 重试一次，不等 60 秒缓存到期才自愈；
+                // 期间账号/分类/首页全线失败就是这么来的
+                if ((e.message ?: "").contains("初始化超时")) {
+                    bridge.log("WebView 引擎初始化超时，立即重试一次")
+                    loadWeb(instance)
+                } else {
+                    throw e
+                }
+            }
         } catch (e: Exception) {
             val message = "模块代码加载失败：${e.message ?: "未知错误"}" +
                 if (rhinoLoadError.isNotEmpty()) {
@@ -826,7 +839,17 @@ class ModuleEngine(
                     ""
                 }
             instance.loadError = message
-            instance.loadErrorAt = System.currentTimeMillis()
+            // 365 瞬时初始化超时只毒化 5 秒（回拨 loadErrorAt
+            // 实现），真坏模块仍按 LOAD_RETRY_MS 60 秒节流，
+            // 不每次调用都付全量加载代价
+            instance.loadErrorAt = if (
+                (e.message ?: "").contains("初始化超时")
+            ) {
+                System.currentTimeMillis() -
+                    (LOAD_RETRY_MS - TRANSIENT_LOAD_RETRY_MS)
+            } else {
+                System.currentTimeMillis()
+            }
             throw ModuleException(message)
         }
         noteInstanceLoaded(instance)
@@ -933,6 +956,20 @@ class ModuleEngine(
      * console 错误里取。阻塞等待，调用方在实例执行器线程。
      */
     private fun loadWeb(instance: Instance) {
+        // 365 日记#334：池里 4-8 个实例冷启同时建 WebView
+        // 互相挤主线程/provider 初始化，整批等不到
+        // onPageFinished 一起超时。全引擎串行加载，一只
+        // 热了后面的就快；只在实例 executor 线程阻塞，
+        // 主线程不持锁，无死锁面
+        webLoadLock.lock()
+        try {
+            loadWebLocked(instance)
+        } finally {
+            webLoadLock.unlock()
+        }
+    }
+
+    private fun loadWebLocked(instance: Instance) {
         val mainHandler = Handler(Looper.getMainLooper())
         val ready = CountDownLatch(1)
         var createError: String? = null
@@ -955,6 +992,16 @@ class ModuleEngine(
                     )
 
                     override fun onPageFinished(view: WebView?, url: String?) {
+                        ready.countDown()
+                    }
+
+                    // 365 空白 data 页 onPageFinished 偶发不来
+                    // （日记#334 等满 15 秒超时），内容可见
+                    // 同样算就绪，哪个先到用哪个
+                    override fun onPageCommitVisible(
+                        view: WebView?,
+                        url: String?,
+                    ) {
                         ready.countDown()
                     }
                 }
@@ -1190,6 +1237,12 @@ class ModuleEngine(
 
         /** 加载失败实例的重试间隔，见 ensureLoaded。 */
         private const val LOAD_RETRY_MS = 60_000L
+
+        /** 365 瞬时初始化超时的毒化时长，见 ensureLoaded。 */
+        private const val TRANSIENT_LOAD_RETRY_MS = 5_000L
+
+        /** 365 全引擎串行建 WebView 的锁，见 loadWeb。 */
+        private val webLoadLock = ReentrantLock()
     }
 }
 

@@ -6689,6 +6689,14 @@ class AppState(context: Context) {
                 DiaryStore.add(
                     "原生短信登录：模块 ${target.id} 登录成功",
                 )
+                // 365 日记#335：原生短信登录不走网页票据桥，
+                // 登录成功当场把登录态记上；否则紧接着的
+                // syncHistory 会去 pullSession 取票，模块回
+                // no-ticket 被误判未登录，回推被拦（历史
+                // 明明拉合并成功）。资料细节随后 status 补
+                accountProfiles[target.id] =
+                    (accountProfiles[target.id] ?: AccountProfile())
+                        .copy(loggedIn = true)
                 smsLoginRequest = null
                 smsLoginNotice = ""
                 clearSourceCooldown(target.id)
@@ -7217,9 +7225,31 @@ class AppState(context: Context) {
             } as? JSONObject
                 ?: return PullSessionOutcome(false, "模块未返回登录会话结果")
         }
-        val loggedIn = ModuleJson.bool(data.opt("loggedIn"))
+        var loggedIn = ModuleJson.bool(data.opt("loggedIn"))
         val count = ModuleJson.int(data.opt("historyCount"))
         val reason = ModuleJson.str(data.opt("reason"))
+        // 365 日记#335：no-ticket 只说明没有待完成的网页
+        // 登录票据，不等于未登录——原生短信登录的会话
+        // 已在模块里落盘。回 status 以模块保存的会话
+        // 为准再下结论，status 也说未登录才算未登录
+        if (!loggedIn && reason == "no-ticket" &&
+            cookieHeader.isBlank()
+        ) {
+            val statusLoggedIn = runCatching {
+                val statusRaw = engine.accountEntry("status")
+                val statusData = unwrapAccountEnvelope(statusRaw)
+                    as? JSONObject
+                statusData != null &&
+                    ModuleJson.bool(statusData.opt("loggedIn"))
+            }.getOrDefault(false)
+            if (statusLoggedIn) {
+                loggedIn = true
+                DiaryStore.add(
+                    "登录会话取回：模块 $moduleId no-ticket" +
+                        " 但 status 已登录，按已登录处理",
+                )
+            }
+        }
         val error = ModuleJson.str(data.opt("error"))
             .ifEmpty { ModuleJson.str(data.opt("message")) }
         val serviceVersion = ModuleJson.str(data.opt("serviceVersion"))
@@ -7718,6 +7748,13 @@ class AppState(context: Context) {
                         }
                     }
                     val data = unwrapAccountEnvelope(raw)
+                    // 365 日记#335：云端历史拉取成功本身就证明
+                    // 会话有效，覆盖 pullSession 的假阴性
+                    // （no-ticket），不让回推门控误拦；
+                    // 模块侧 pushHistory 仍有自己的登录门控
+                    if (freshLoggedIn == false) {
+                        freshLoggedIn = true
+                    }
                     val hasMore = (data as? JSONObject)
                         ?.opt("hasMore")?.let { ModuleJson.bool(it) }
                         ?: false
