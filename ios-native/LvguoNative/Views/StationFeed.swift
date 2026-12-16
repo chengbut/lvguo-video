@@ -655,7 +655,7 @@ final class FeedResolveCache {
     /// 两者都和首条起播抢带宽/连接。撤盖后由父级
     /// releaseDeferredWarm 一次性放行积压的预热
     var deferWarmUntilFirstFrame = true
-    private var pendingWarm: [PlaybackRequest] = []
+    private var pendingWarm: [(request: PlaybackRequest, warmFull: Bool)] = []
     /// 错峰放行任务句柄：切源时取消，旧源积压的探
     /// 针/整集预下不许在新源首条起播期继续发
     private var deferredWarmTask: Task<Void, Never>?
@@ -672,10 +672,14 @@ final class FeedResolveCache {
         // 0.5 秒发，整集预下另有单并发队列兜底
         deferredWarmTask?.cancel()
         deferredWarmTask = Task { @MainActor in
-            for request in pending {
+            for entry in pending {
                 if Task.isCancelled { break }
-                PlaybackEngine.warmVariantGate(for: request)
-                LocalFileServer.shared.warmProxyFull(for: request)
+                PlaybackEngine.warmVariantGate(for: entry.request)
+                if entry.warmFull {
+                    LocalFileServer.shared.warmProxyFull(
+                        for: entry.request
+                    )
+                }
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
         }
@@ -740,7 +744,8 @@ final class FeedResolveCache {
 
     func prefetch(
         item: DramaItem, provider: ModuleProvider,
-        detailCache: FeedDetailCache, entry: StationHistoryEntry?
+        detailCache: FeedDetailCache, entry: StationHistoryEntry?,
+        warmFull: Bool = true
     ) {
         let id = item.id
         guard storage[id] == nil, inFlight[id] == nil else { return }
@@ -787,16 +792,34 @@ final class FeedResolveCache {
                 // 播抢同一条链路），撤盖后统一放行
                 if self.deferWarmUntilFirstFrame {
                     let key = resolved.request.url?.absoluteString
-                    if !self.pendingWarm.contains(where: {
-                        $0.url?.absoluteString == key
-                    }) {
-                        self.pendingWarm.append(resolved.request)
+                    if let existing = self.pendingWarm.firstIndex(
+                        where: {
+                            $0.request.url?.absoluteString == key
+                        }
+                    ) {
+                        // 同条先以 +2 身份积压、后变 +1：
+                        // 整集预下资格升级不丢
+                        if warmFull {
+                            self.pendingWarm[existing].warmFull = true
+                        }
+                    } else {
+                        self.pendingWarm.append(
+                            (request: resolved.request,
+                             warmFull: warmFull)
+                        )
                     }
                 } else {
                     PlaybackEngine.warmVariantGate(for: resolved.request)
-                    LocalFileServer.shared.warmProxyFull(
-                        for: resolved.request
-                    )
+                    // +2 只探门控不整集预下（首页播放
+                    // 卡）：+1 影子预热+整集预下已两路
+                    // 取流，+2 再整集下载第三路同抢当
+                    // 前条带宽；滑到 +2 变 +1 时地址已
+                    // 热、再预下不迟
+                    if warmFull {
+                        LocalFileServer.shared.warmProxyFull(
+                            for: resolved.request
+                        )
+                    }
                 }
             }
             return resolved?.request
@@ -2122,7 +2145,8 @@ struct StationFeedView: View {
                 resolveCache.prefetch(
                     item: ahead, provider: provider,
                     detailCache: detailCache,
-                    entry: historyStore.entry(forDramaId: ahead.id)
+                    entry: historyStore.entry(forDramaId: ahead.id),
+                    warmFull: offset == 1
                 )
             }
         }
@@ -2541,8 +2565,12 @@ private struct FeedCellView: View {
             // Q3），故流内停用交接帧、只用本条封面
             // 出画前盖图在场时打底层同图不重复渲染：
             // 两层同为本条封面整屏图，旧版同时挂两份
-            // CoverImageView 全屏解码绘制，纯浪费
-            if !started || coverLifted {
+            // CoverImageView 全屏解码绘制，纯浪费。
+            // 出画后系统内核画面整屏盖住封面（竖屏裁
+            // 切铺满），打底层继续挂着只是每帧多合成
+            // 一张整屏图+模糊（首页播放卡）——撤掉；
+            // 软件内核表面重建瞬间可能露黑，保留打底
+            if !started || engine.activeKernel == .software {
                 if let handoff = gate.handoff(for: item.id),
                    !coverLifted {
                     // 上一条末帧打底：新条未起播前画面
@@ -2671,8 +2699,8 @@ private struct FeedCellView: View {
             .allowsHitTesting(false)
             // 信息区（修复轮 29，用户 22:20 定）：简介
             // 整段删掉；剧名+集数+状态+箭头合并成一个
-            // 玻璃胶囊控件，点它进全屏，其余区域点按
-            // 只暂停/播放。剧名过长在控件内横向滚动
+            // 玻璃胶囊控件，点它与点画面一样直进播放
+            // 器模式。剧名过长在控件内横向滚动
             // （跑马灯）。命中只落在胶囊本身（content
             // Shape 钉死），所见即所触、不留隐形热区。
             // 短视频模式严格区分：整颗短剧胶囊（剧名/
@@ -2810,6 +2838,8 @@ private struct FeedCellView: View {
                 box.activationGeneration += 1
                 activating = false
                 resolving = false
+                // 直进播放器的等待随滑走取消，不迟到弹页
+                openingFull = false
                 // 末帧交接（用户定：切视频不许黑屏/
                 // 封面）：滑走当刻采末帧存闸门，新条
                 // 首帧前盖它、首帧到即撤。采帧异步，
@@ -2919,21 +2949,62 @@ private struct FeedCellView: View {
         max(80, cellSize.width - 72)
     }
 
-    /// 信息区点按（修复轮 28）：唯一的进全屏入口；
+    /// 信息区点按：直接进播放器模式（全屏播放页）；
     /// 失败态点按先重试激活
     private func handleInfoTap() {
+        openPlayerDirectly()
+    }
+
+    /// 首页播放直接播放器模式（用户定）：短剧条目
+    /// 点画面/信息胶囊整面直进全屏播放页，不再只
+    /// 在流内暂停/播放——进度、seek、倍速、选集
+    /// 都在播放器里。会话还没备好（详情/取址在
+    /// 途）时先亮等待圈、备好即进，不吞这次点按；
+    /// 滑走/失败则收圈放弃，不迟到弹页
+    private func openPlayerDirectly() {
         if failed {
             started = false
             Task { await activateIfNeeded() }
             return
         }
-        guard started, session != nil, !openingFull else { return }
-        openFullScreen()
+        guard !openingFull, !showPlayer else { return }
+        Haptics.tap()
+        if session != nil {
+            openFullScreen()
+            return
+        }
+        openingFull = true
+        if !started {
+            Task { await activateIfNeeded() }
+        }
+        Task {
+            for _ in 0..<150 {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard openingFull, isActive, !showPlayer else {
+                    openingFull = false
+                    return
+                }
+                if failed { break }
+                if session != nil {
+                    openingFull = false
+                    openFullScreen()
+                    return
+                }
+            }
+            openingFull = false
+        }
     }
 
-    /// 画面区点按（修复轮 28）：只暂停/播放，中央
-    /// 闪现对应图标；失败态点按重试激活
+    /// 画面区点按：短剧直进播放器模式（见
+    /// openPlayerDirectly）；短视频模式保持抖音式
+    /// 点按暂停/播放+中央闪现图标，不串短剧播放
+    /// 器（集数/选集不该出现在短视频里）；
+    /// 失败态点按重试激活
     private func handleSurfaceTap() {
+        if !shortVideoMode {
+            openPlayerDirectly()
+            return
+        }
         if failed {
             started = false
             Task { await activateIfNeeded() }

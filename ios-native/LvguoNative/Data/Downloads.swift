@@ -2246,6 +2246,10 @@ final class MediaProxyFullWarmer: NSObject, URLSessionDataDelegate {
         )
         session = created
         let dataTask = created.dataTask(with: request)
+        // 整集预下是后台活：低优先级让当前播放取流
+        // 先行（首页播放卡：预下与当前条同抢带宽，
+        // 同优先级时缓冲见底反复卡顿）
+        dataTask.priority = URLSessionTask.lowPriority
         dataTask.resume()
     }
 

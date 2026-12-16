@@ -4656,19 +4656,19 @@ final class PlaybackEngine: ObservableObject {
     /// 触发，就绪处理在观察装好后按当前状态补发一
     /// 次（见函数尾）
     private func installItem(_ item: AVPlayerItem, generation: Int) {
-        // 推荐流前向缓冲目标（修复轮 23）：默认 0 是
-        // 「由系统决定」，馈流里实测后半集容易饿缓冲
-        // 卡顿——馈流条目显式给 5 秒前向缓冲目标（只
-        // 影响缓冲深度，不推迟起播判定）；播放页请求
-        // 不带标记、维持系统默认，与馈流同内容对比后
-        // 定此值
+        // 前向缓冲目标（修复轮 23）：默认 0 是「由
+        // 系统决定」，馈流后半集容易饿缓冲卡顿，显
+        // 式给目标（只影响缓冲深度，不推迟起播）
         // 画质不封顶、流畅深缓冲：HLS 自适应不许被
-        // 码率/分辨率上限压低；前向缓冲馈流 5 秒、
-        // 播放页 15 秒兜抖动（不推迟起播判定）
+        // 码率/分辨率上限压低；前向缓冲馈流 12 秒、
+        // 播放页 15 秒兜抖动（不推迟起播判定）。
+        // 馈流旧值 5 秒：影子预热/整集预下同抢带宽
+        // 时当前条缓冲见底反复卡顿（首页播放卡），
+        // 加深到 12 秒吸收抖动，画质不降
         item.preferredPeakBitRate = 0
         item.preferredMaximumResolution = .zero
         item.preferredForwardBufferDuration =
-            currentRequest?.isFeedContext == true ? 5 : 15
+            currentRequest?.isFeedContext == true ? 12 : 15
         // 变速音调算法钉 timeDomain（2.4.0 音画同步）：
         // 默认 spectral 延迟更高，倍速下音频处理延迟
         // 与画面时钟差更明显；timeDomain 延迟低、同步稳

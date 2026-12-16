@@ -814,47 +814,119 @@ struct ModuleProvider {
         }
         // status 的关注/粉丝是旧资料快照：资料没刷
         // 过时源回 0 占位，宿主照显就是假 0（真机
-        // 截图）。已登录且两数皆 0/缺失时调源
-        // myProfile（抖音 1.0.14）拿真值；myProfile
-        // ok 才认数（含真 0），拿不到就撤下展示，
-        // 不摆假 0
+        // 截图），上一版改成拿不到就藏，用户反馈数
+        // 字还是不显示。根因三处：① myProfile 传空
+        // payload，源 accountProfile 见旧资料直接回
+        // 快照不刷新，拿回的还是 0；② 走 shortAction
+        // 被 manifest.shortVideoActions 名单门控，装
+        // 的是旧版模块（名单没 myProfile）时直接被
+        // 宿主拦下、根本没调到源；③ 两数皆 0 才补
+        // 拉，一边真值一边 0 占位时永远不补。现改：
+        // 任一数缺失/为 0 就直调 accountEntry
+        // myProfile（绕名单门控，未知动作源回 ok=
+        // false 无害），payload 带 force 让源刷新过
+        // 期资料（源内 6 小时新鲜缓存仍生效，不频
+        // 繁打 profile/self 防互踢）；force 后仍双 0
+        // 再带 manual 真刷新一次，宿主侧 10 分钟节
+        // 流。myProfile ok 才认数（含真 0），拿不到
+        // 才撤下展示，不摆假 0
+        var socialNote = ""
         if profile.loggedIn, supportsShortVideo,
-           profile.followingCount == 0,
-           profile.followerCount == 0,
-           let mine = await shortAction(
-               "myProfile", payload: [:]),
-           JSON.dictBool(mine["ok"]) {
-            profile.followingCount = JSON.dictInt(
-                mine["followingCount"]
-                    ?? mine["following_count"])
-            profile.followerCount = JSON.dictInt(
-                mine["followerCount"]
-                    ?? mine["follower_count"]
-                    ?? mine["fansCount"])
-            profile.hasFollowingCount = true
-            profile.hasFollowerCount = true
-            if profile.name.isEmpty {
-                profile.name = JSON.dictString(
-                    mine["name"] ?? mine["nickname"])
+           !profile.hasFollowingCount
+            || !profile.hasFollowerCount
+            || profile.followingCount == 0
+            || profile.followerCount == 0 {
+            func fetchMine(
+                _ payload: [String: Any]
+            ) async -> [String: Any]? {
+                guard let raw = await accountEntry(
+                    action: "myProfile", payload: payload
+                ), let mine = Self.unwrapAccountEnvelope(raw)
+                    as? [String: Any],
+                   JSON.dictBool(mine["ok"]) else {
+                    return nil
+                }
+                return mine
             }
-            if profile.avatarURL == nil {
-                let text = JSON.nativeText(
-                    mine["avatar"] ?? mine["authorAvatar"])
-                if let url = URL(string: text),
-                   url.scheme?.lowercased() == "https"
-                    || url.scheme?.lowercased() == "http" {
-                    profile.avatarURL = url
-                    avatarField = "myProfile.avatar"
+            func mineCounts(
+                _ mine: [String: Any]
+            ) -> (following: Int, follower: Int) {
+                let dicts: [[String: Any]] = [
+                    mine,
+                    (mine["profile"] as? [String: Any]) ?? [:],
+                    (mine["raw"] as? [String: Any]) ?? [:],
+                    (mine["user"] as? [String: Any]) ?? [:],
+                ]
+                func pick(_ keys: [String]) -> Int {
+                    var best = 0
+                    for dict in dicts {
+                        for key in keys {
+                            best = max(
+                                best, JSON.dictInt(dict[key]))
+                        }
+                    }
+                    return best
+                }
+                return (
+                    pick(["followingCount", "following_count"]),
+                    pick(["followerCount", "follower_count",
+                          "fansCount", "fans_count",
+                          "mplatform_followers_count"])
+                )
+            }
+            var mine = await fetchMine(["force": true])
+            var counts = mine.map(mineCounts)
+                ?? (following: 0, follower: 0)
+            if counts.following == 0, counts.follower == 0 {
+                // force 仍双 0：源新鲜缓存里就是 0 快
+                // 照，manual 绕缓存真拉一次；10 分钟
+                // 内只拉一次，防每次进我的页都打官方
+                let throttleKey =
+                    "myProfileManualAt.\(manifest.id)"
+                let last = UserDefaults.standard
+                    .double(forKey: throttleKey)
+                if Date().timeIntervalSince1970 - last > 600 {
+                    UserDefaults.standard.set(
+                        Date().timeIntervalSince1970,
+                        forKey: throttleKey)
+                    if let manual = await fetchMine(
+                        ["force": true, "manual": true]) {
+                        mine = manual
+                        counts = mineCounts(manual)
+                    }
                 }
             }
-        } else if profile.loggedIn, supportsShortVideo,
-                  profile.followingCount == 0,
-                  profile.followerCount == 0 {
-            profile.hasFollowingCount = false
-            profile.hasFollowerCount = false
+            if let mine {
+                profile.followingCount = max(
+                    profile.followingCount, counts.following)
+                profile.followerCount = max(
+                    profile.followerCount, counts.follower)
+                profile.hasFollowingCount = true
+                profile.hasFollowerCount = true
+                socialNote = "，关注/粉丝已取"
+                if profile.name.isEmpty {
+                    profile.name = JSON.dictString(
+                        mine["name"] ?? mine["nickname"])
+                }
+                if profile.avatarURL == nil {
+                    let text = JSON.nativeText(
+                        mine["avatar"] ?? mine["authorAvatar"])
+                    if let url = URL(string: text),
+                       url.scheme?.lowercased() == "https"
+                        || url.scheme?.lowercased() == "http" {
+                        profile.avatarURL = url
+                        avatarField = "myProfile.avatar"
+                    }
+                }
+            } else if profile.followingCount == 0,
+                      profile.followerCount == 0 {
+                profile.hasFollowingCount = false
+                profile.hasFollowerCount = false
+                socialNote = "，关注/粉丝未取到"
+            }
         }
         DiaryStore.shared.add(
-            "账号资料读取：模块 \(manifest.id)（\(profile.loggedIn ? "已登录" : "未登录")，有头像：\(profile.avatarURL == nil ? "否" : "是")\(avatarField.isEmpty ? "" : "（字段：\(avatarField)）")）"
+            "账号资料读取：模块 \(manifest.id)（\(profile.loggedIn ? "已登录" : "未登录")，有头像：\(profile.avatarURL == nil ? "否" : "是")\(avatarField.isEmpty ? "" : "（字段：\(avatarField)）")\(socialNote)）"
         )
         return profile
     }

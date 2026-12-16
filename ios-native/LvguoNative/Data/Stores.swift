@@ -119,9 +119,12 @@ enum AppData {
                 }
                 try fileManager.copyItem(at: url, to: backup)
             } catch {
-                DiaryStore.shared.add(
-                    "数据文件备份失败（\(url.lastPathComponent)）：\(error.localizedDescription)"
-                )
+                // writeJSON 可能在后台队列执行（历史
+                // 异步落盘），日记内存环只许主线程碰
+                let message = "数据文件备份失败（\(url.lastPathComponent)）：\(error.localizedDescription)"
+                DispatchQueue.main.async {
+                    DiaryStore.shared.add(message)
+                }
             }
         }
         try? data.write(to: url, options: [.atomic])
@@ -960,8 +963,24 @@ final class HistoryStore: ObservableObject {
         save()
     }
 
+    /// 落盘串行队列（首页卡顿修复）：record 每 5 秒
+    /// 一次，旧版主线程同步全量序列化（1000 条）+
+    /// 读旧文件比对 + 拷 .bak + 原子写，播放中每
+    /// 5 秒卡一帧。快照（COW 数组拷贝）后投后台
+    /// 串行写，顺序不乱；合并/清空等结构变更同走
+    /// 此路，至多晚毫秒级落盘
+    private let saveQueue = DispatchQueue(
+        label: "com.lvguo.video.history-save", qos: .utility
+    )
+
     private func save() {
-        AppData.writeJSON(entries.map { $0.toJSON() }, to: file)
+        let snapshot = entries
+        let file = file
+        saveQueue.async {
+            AppData.writeJSON(
+                snapshot.map { $0.toJSON() }, to: file
+            )
+        }
     }
 }
 
