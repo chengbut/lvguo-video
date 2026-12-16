@@ -733,6 +733,13 @@ fun HomeScreen(
     val chipScrollLeadPx = with(gestureDensity) { 56.dp.roundToPx() }
     var pullOffsetPx by remember { mutableFloatStateOf(0f) }
     var pullRefreshing by remember { mutableStateOf(false) }
+    // 374 双圈互斥：下拉胶囊圈上屏时，榜单中心圈/网格页脚圈
+    // 不再同现，任一时刻至多一个加载圈
+    val pullSpinnerVisible by remember {
+        derivedStateOf {
+            pullRefreshing || pullOffsetPx >= pullTriggerPx
+        }
+    }
     // 本次下拉刷的是榜单还是类别：刷新完成判定认对应 loading
     var pullForRankings by remember { mutableStateOf(false) }
     var lastSwipeAtMs by remember { mutableLongStateOf(0L) }
@@ -920,6 +927,10 @@ fun HomeScreen(
     // 下移+渐显；过阈值转圈提示松手，刷新中常驻转圈
     @Composable
     fun PullRefreshIndicator() {
+        // 374 双圈：网格下拉刷新中切到推荐流，胶囊圈不残留叠中心圈
+        if (mode == HomeMode.FEED && items.isNotEmpty() &&
+            !showRankings && !searching
+        ) return
         if (pullOffsetPx <= 0f && !pullRefreshing) return
         val fraction = if (pullRefreshing) {
             1f
@@ -1498,8 +1509,10 @@ fun HomeScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    CircularProgressIndicator()
-                    Spacer(Modifier.height(12.dp))
+                    if (!pullSpinnerVisible) {
+                        CircularProgressIndicator()
+                        Spacer(Modifier.height(12.dp))
+                    }
                     Text("正在加载榜单…", fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -1859,7 +1872,11 @@ fun HomeScreen(
                 }
                 if (hasMore) item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(Modifier.fillMaxWidth(), Alignment.Center) {
-                        if (loading) CircularProgressIndicator()
+                        if (loading) {
+                            if (!pullSpinnerVisible) {
+                                CircularProgressIndicator()
+                            }
+                        }
                         else Box(Modifier.fillMaxWidth()
                             .heightIn(min = 44.dp)
                             .tvFocusHighlight(RoundedCornerShape(50))
@@ -2667,12 +2684,8 @@ private fun FeedPage(
                     onClick = { retryFromError() },
                 ) { Text("重试") }
             }
-            isCurrent && player == null && mpvEngine == null &&
-                (resolving || variant == null) ->
-                CircularProgressIndicator(
-                    color = Color.White,
-                    modifier = Modifier.align(Alignment.Center),
-                )
+            // 374 双圈：取流中心圈删掉，首帧前覆盖层中心圈已覆盖
+            // 全部取流/缓冲态；暂停时只显暂停图标，不再同心双圈
         }
         // 底部渐变罩（iOS FeedCellView）：高 160、clear→black .65
         Box(
@@ -2737,7 +2750,9 @@ private fun FeedPage(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                if (resolving) {
+                // 374 双圈：中心圈在（首帧前）胶囊不转，相邻页不漏圈；
+                // 首帧后重取流才显胶囊小圈
+                if (resolving && isCurrent && firstFrameSeen) {
                     CircularProgressIndicator(
                         color = Color.White,
                         modifier = Modifier.size(16.dp),

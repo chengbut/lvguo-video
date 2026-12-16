@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 373 // 2.7.0 网飞猫默认网格补：修371/372 LibraryScreens分组标题@Composable被默认模式助手顶走的编译断
+        versionCode = 374 // 2.7.0 流畅双圈：首页/播放页加载圈单一来源互斥，落定帧去整树重组+历史发布防抖
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

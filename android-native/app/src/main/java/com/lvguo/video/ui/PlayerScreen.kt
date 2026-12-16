@@ -743,7 +743,7 @@ fun PlayerScreen(
                 recoveryGeneration++
                 recovering = false; recoveryInFlight = false
                 chainStartedAt = 0L; attempts = 0; refreshes = 0
-                if (recoveryText == "正在准备播放") recoveryText = ""
+                recoveryText = "" // 374 首帧无条件清恢复文字，防残留盖画面双圈
                 if (prefetchedChapter != chapterIndex &&
                     request.chapterVariants.isEmpty()
                 ) {
@@ -1489,7 +1489,7 @@ fun PlayerScreen(
         recoveryGeneration++
         recovering = false; recoveryInFlight = false
         chainStartedAt = 0L; attempts = 0; refreshes = 0
-        if (recoveryText == "正在准备播放") recoveryText = ""
+        recoveryText = "" // 374 首帧无条件清恢复文字，防残留盖画面双圈
         if (prefetchedChapter != chapterIndex &&
             request.chapterVariants.isEmpty()
         ) {
@@ -1662,13 +1662,12 @@ fun PlayerScreen(
                     if (pictureOut || advanced) {
                         firstFrameSeen = true
                         buffering = false
-                        if (recoveryText == "正在准备播放") {
-                            recoveryText = ""
-                        }
+                        // 374 画面已出无条件清恢复文字，防残留盖画面
+                        recoveryText = ""
                     }
                 }
-                if (firstFrameSeen &&
-                    recoveryText == "正在准备播放"
+                if (firstFrameSeen && playing &&
+                    recoveryText.isNotEmpty()
                 ) {
                     recoveryText = ""
                 }
@@ -2590,7 +2589,11 @@ fun PlayerScreen(
                 )
                 } // CompositionLocalProvider（285 touchSlop）
             }
-            if (bufferingShown && failureText.isBlank() && !recovering &&
+            // 374 双圈：准备态（恢复/准备文字/无变体）统一走下方
+            // 转圈+文字，裸缓冲圈只在非准备态出现，永不同现
+            val preparing = recovering ||
+                recoveryText.isNotBlank() || variant == null
+            if (bufferingShown && failureText.isBlank() && !preparing &&
                 !(firstFrameSeen && playing)
             ) {
                 CircularProgressIndicator(color = Color.White)
@@ -2733,7 +2736,7 @@ fun PlayerScreen(
                         }) { Text("返回") }
                     }
                 }
-            } else if ((recovering || recoveryText.isNotBlank()) &&
+            } else if (preparing &&
                 // 266 画面已出/正在播就不许准备提示盖画面
                 !(firstFrameSeen && playing)
             ) {
@@ -2748,8 +2751,6 @@ fun PlayerScreen(
                         color = Color.White, fontSize = 13.sp,
                     )
                 }
-            } else if (variant == null) {
-                Text("正在准备播放", color = Color.White, fontSize = 13.sp)
             }
         }
         // 275 目标集封面卡：与视频整块同速平移（dragY ± 实测

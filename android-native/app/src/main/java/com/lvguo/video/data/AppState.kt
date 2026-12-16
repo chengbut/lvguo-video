@@ -292,10 +292,13 @@ class AppState(context: Context) {
     /** 当前模块是否声明 adult（封面模糊「仅限制级」判定）。 */
     var currentModuleAdult by mutableStateOf(false)
         private set
-    /** 推荐流停留位置（切 tab/进详情返回后恢复，不回第一条）。 */
-    var feedPageIndex by mutableStateOf(0)
+    /** 推荐流停留位置（切 tab/进详情返回后恢复，不回第一条）。
+     *  374 流畅：普通变量不进 Compose 状态——每页落定写它曾让
+     *  根层+HomeScreen 整树重组（正撞新页建播放器帧）；消费方
+     *  只在 pager 重建时读一次恢复下标，无需响应式。 */
+    var feedPageIndex = 0
         private set
-    var feedPageItemId by mutableStateOf("")
+    var feedPageItemId = ""
         private set
     var historyItems by mutableStateOf<List<UiHistoryItem>>(emptyList())
         private set
@@ -636,6 +639,8 @@ class AppState(context: Context) {
     private var followPeriodicStarted = false
     /** 历史推送防抖（6.6）：moduleId -> 待推送任务，进度连写只推最后一轮。 */
     private val historyPushJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+    /** 374 流畅：进度记录的历史发布合并防抖任务（见 recordProgress）。 */
+    private var publishHistoryJob: Job? = null
     private val historySyncRunning =
         java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     // 327 模块声明 history 却回未知操作（旧版模块）时
@@ -4937,7 +4942,14 @@ class AppState(context: Context) {
                 updatedAt = System.currentTimeMillis(),
             )
         )
-        publishHistory()
+        // 374 流畅：publishHistory 是主线程全表排序+映射（上限
+        // 1000 条），连滑每页都发会卡落定帧；进度路径 600ms
+        // 合并防抖只发一次，收藏/删除等显式操作仍立即发布
+        publishHistoryJob?.cancel()
+        publishHistoryJob = scope.launch {
+            delay(600)
+            publishHistory()
+        }
         // 6.6：进度落盘后防抖推送给所属模块（模块未实现 pushHistory
         // 时静默无-op，见 pushHistoryBlocking）
         scheduleHistoryPush(drama.source.ifEmpty { moduleStore.currentSourceId })
@@ -5013,6 +5025,9 @@ class AppState(context: Context) {
     }
 
     private fun publishHistory() {
+        // 374 显式发布作废待发防抖，防 600ms 内重复全表发布
+        publishHistoryJob?.cancel()
+        publishHistoryJob = null
         val format = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
         historyItems = historyStore.entries
             .sortedByDescending { it.updatedAt }
