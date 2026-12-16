@@ -1837,7 +1837,7 @@ fun HomeScreen(
                         ) {
                             return@onPreviewKeyEvent false
                         }
-                        when (event.nativeKeyCode) {
+                        when (event.key.nativeKeyCode) {
                             android.view.KeyEvent.KEYCODE_DPAD_DOWN,
                             android.view.KeyEvent.KEYCODE_CHANNEL_DOWN,
                             android.view.KeyEvent.KEYCODE_PAGE_DOWN -> {

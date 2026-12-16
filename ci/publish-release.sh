@@ -14,8 +14,7 @@
 # Release 不存在自动建。TV 资产名含版本号，同版本
 # 已在 Release 里就不重传（避免手机日常推送让 TV
 # 用户反复收到同版本更新提示），TV 升版才换包。
-# 手机保持原口径每次覆盖上传：手机同 versionName
-# 只升 versionCode 是日常迭代，不能被跳过逻辑卡住。
+# 手机同版本资产不重传，TV 推送不影响手机包。
 # 发布逻辑全在
 # 本脚本，workflow 保持静态；改发布方式只改本文件走
 # 普通推送（workflow 触发路径含 ci/**）。
@@ -136,10 +135,10 @@ echo "包内容核验通过：TV leanback+双 ABI，手机无 leanback"
 
 ensure_release "$TAG" "绿果 $VERSION" \
   "安卓手机 $VERSION ($CODE) 自动构建。TV 版独立发布见 $TV_TAG。"
-# 手机每次覆盖上传（同 versionName 升 versionCode 是日常迭代）。
-gh release upload "$TAG" "$PHONE" --clobber --repo "$REPO"
-echo "手机资产 $PHONE 已覆盖上传到 $TAG"
-PHONE_ACTION="已上传"
+# 手机资产同版本不重传：TV 独立迭代的推送不覆盖手机包，
+# 手机发新包升 versionName（资产名变化）才上传。
+upload_if_new_version "$TAG" "$PHONE" "手机"
+PHONE_ACTION="$UPLOAD_ACTION"
 
 ensure_release "$TV_TAG" "绿果 TV $TV_VERSION" \
   "安卓 TV $TV_VERSION ($TV_CODE) 自动构建，独立版本号，同版本资产不重复上传，升版才换包。" \
