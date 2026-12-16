@@ -1293,10 +1293,10 @@ struct MediaPlan {
         // 不降画质也不必重新问模块取流
         var seenBackup = Set<String>()
         var backups: [String] = []
-        for candidate in effective.backupUrls
-            + playable.filter {
-                $0.quality == effective.quality
-            }.map(\.url) {
+        let sameQualityUrls = playable
+            .filter { $0.quality == effective.quality }
+            .map(\.url)
+        for candidate in effective.backupUrls + sameQualityUrls {
             let text = candidate.trimmingCharacters(
                 in: .whitespacesAndNewlines)
             guard text.hasPrefix("https://")
