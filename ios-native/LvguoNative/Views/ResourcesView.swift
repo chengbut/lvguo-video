@@ -711,7 +711,8 @@ struct ResourcesView: View {
             // 重复登录=新会话易挤掉官方 App
             if (dict["alreadyLoggedIn"] as? Bool) == true
                 || (dict["skipLoginPage"] as? Bool) == true
-                || (dict["doNotOpen"] as? Bool) == true {
+                || (dict["doNotOpen"] as? Bool) == true
+                || (dict["shouldOpen"] as? Bool) == false {
                 Haptics.success()
                 presentMessage("模块「\(module.name)」已登录，无需重复登录。")
                 return
@@ -734,7 +735,15 @@ struct ResourcesView: View {
                     userAgent: JSON.dictString(dict["userAgent"]),
                     accountId: slotId,
                     cookieDomains: JSON.dictStringArray(
-                        dict["cookieDomains"])
+                        dict["cookieDomains"]),
+                    // 三平台 1.0.5 qrHints：能力+
+                    // 域名+平台三重门控才注入自动
+                    // 调二维码，旧源 nil 行为不变
+                    qrHints: LoginQrHints.gated(
+                        loginPage: dict,
+                        manifest: module.manifest,
+                        loginURL: url,
+                        expectedPlatform: slotId)
                 )
                 if loginWebTarget != nil {
                     // 已有登录页在呈现：排队链式打开
@@ -1342,15 +1351,22 @@ struct ModuleLoginWebTarget: Identifiable {
     let url: URL
     let title: String
     let session: ModuleLoginSessionBox
+    /// 登录二维码提示（三平台 1.0.5 qrHints）：
+    /// 调用方已过能力+平台+域名三重门控才传，
+    /// 登录页注入自动调出二维码放大居中；
+    /// 无 hints 旧源为 nil，登录页行为不变
+    var qrHints: LoginQrHints? = nil
     var id: String { url.absoluteString }
 
     init(
         url: URL, moduleId: String, title: String = "",
         userAgent: String = "", accountId: String = "",
-        cookieDomains: [String] = []
+        cookieDomains: [String] = [],
+        qrHints: LoginQrHints? = nil
     ) {
         self.url = url
         self.title = title
+        self.qrHints = qrHints
         session = ModuleLoginSessionBox(moduleId: moduleId)
         session.accountId = accountId
         session.cookieDomains = cookieDomains
@@ -1395,8 +1411,14 @@ struct ModuleLoginPopupView: View {
                     .font(.headline)
                     .foregroundStyle(.white)
                     .lineLimit(1)
-                    Text("登录")
-                        .font(.caption)
+                    Text(
+                        target.qrHints.map {
+                            $0.scanApp.isEmpty
+                                ? "扫码登录"
+                                : "用 \($0.scanApp) 扫一扫"
+                        } ?? "登录"
+                    )
+                    .font(.caption)
                         .foregroundStyle(.white.opacity(0.55))
                 }
                 Spacer()
@@ -1414,7 +1436,12 @@ struct ModuleLoginPopupView: View {
             .padding(.top, 14)
             .padding(.bottom, 12)
             ModuleLoginWebView(
-                url: target.url, session: target.session
+                url: target.url, session: target.session,
+                qrHints: target.qrHints,
+                // 扫码成功综合判定成立自动关页走
+                // 同一 pullSession 路径，用户不用
+                // 再点「完成」；手动关闭不变
+                onAutoSuccess: onClose
             )
             .clipShape(
                 RoundedRectangle(cornerRadius: 16)
@@ -1433,18 +1460,318 @@ struct ModuleLoginPopupView: View {
     }
 }
 
+/// 登录二维码注入脚本（三平台 1.0.5 qrHints）：
+/// 整包 hints 经 JSON 编码传参（选择器不拼进 JS
+/// 字符串，防模块输入跳出脚本）；只在登录页域名/
+/// cookie 域名内生效，跳去其他域名不注入。流程：
+/// 点登录入口 → 切扫码方式（二维码已可见绝不再
+/// 点 toggle 钮防切回去）→ 二维码放大居中 →
+/// 失效文案出现点刷新。只观察 DOM 回报状态，
+/// 绝不打任何接口探活（保护账号第一）；选不到
+/// 元素逐个容错，点按有次数上限与冷却，不轰炸
+enum LoginQrHintsScript {
+    static func make(
+        hints: LoginQrHints,
+        allowedHosts: [String]
+    ) -> String? {
+        let payload: [String: Any] = [
+            "allowedHosts": allowedHosts,
+            "enlargeQr": hints.enlargeQr,
+            "loginTriggerSelectors":
+                hints.loginTriggerSelectors,
+            "loginMethodSelectors":
+                hints.loginMethodSelectors,
+            "loginMethodTexts": hints.loginMethodTexts,
+            "qrSelectors": hints.qrSelectors,
+            "refreshSelectors": hints.refreshSelectors,
+            "expiredTexts": hints.expiredTexts,
+            "successTexts": hints.successTexts,
+            "pollIntervalMs": hints.pollIntervalMs,
+        ]
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: payload),
+            var json = String(data: data, encoding: .utf8)
+        else { return nil }
+        json = json.replacingOccurrences(
+            of: "</", with: "<\\/")
+            .replacingOccurrences(
+                of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(
+                of: "\u{2029}", with: "\\u2029")
+        let template = #"""
+        (function(){try{
+        var H=__HINTS_JSON__;
+        if(window.__lvguoQrHints)return;
+        var host=(location.hostname||'').toLowerCase();
+        var allowed=(H.allowedHosts||[]).some(function(d){
+          return host===d||host.endsWith('.'+d);});
+        if(!allowed)return;
+        window.__lvguoQrHints=1;
+        function report(state){try{
+          window.webkit.messageHandlers.lvguoQrHints
+            .postMessage(state);
+        }catch(e){}}
+        function visible(el){if(!el)return false;
+          var r=el.getBoundingClientRect();
+          if(r.width<=0||r.height<=0)return false;
+          var st=getComputedStyle(el);
+          return st.display!=='none'
+            &&st.visibility!=='hidden'
+            &&st.opacity!=='0'
+            &&st.pointerEvents!=='none';}
+        function area(el){var r=el.getBoundingClientRect();
+          return r.width*r.height;}
+        function findFirst(sels,largest){
+          for(var i=0;i<(sels||[]).length;i++){
+            var els=[];
+            try{document.querySelectorAll(sels[i])
+              .forEach(function(el){
+                if(visible(el))els.push(el);});
+            }catch(e){}
+            if(els.length){
+              els.sort(function(a,b){
+                return largest?area(b)-area(a)
+                  :area(a)-area(b);});
+              return els[0];
+            }
+          }
+          return null;
+        }
+        function clickEl(el){
+          if(!el)return false;
+          // 安全兜底：绝不点退出/注销/支付类
+          // 元素与密码/提交控件（选择器偏宽时
+          // 防误点，自动点按只为调出二维码）
+          try{
+            var label=(el.innerText||el.textContent
+              ||el.value||'').trim();
+            if(/退出|注销|支付|付款/.test(label))
+              return false;
+            if(el.tagName==='INPUT'
+               &&/password|submit/.test(
+                 (el.type||'').toLowerCase()))
+              return false;
+          }catch(e){}
+          var target=el;
+          try{
+            if(!/^(A|BUTTON|INPUT)$/.test(el.tagName)
+               &&el.getAttribute('role')!=='button'){
+              var up=el.closest
+                ?el.closest('a,button,[role="button"]')
+                :null;
+              if(up&&visible(up)
+                 &&area(up)<innerWidth*innerHeight*0.5)
+                target=up;
+            }
+            var r=target.getBoundingClientRect();
+            if(r.bottom<0||r.top>innerHeight)
+              target.scrollIntoView({block:'center'});
+            target.click();
+            return true;
+          }catch(e){return false;}
+        }
+        function clickByText(texts){
+          var cands=[];
+          try{document.querySelectorAll(
+            'a,button,[role="button"],span,div,li')
+            .forEach(function(el){
+              if(!visible(el))return;
+              if(area(el)>innerWidth*innerHeight*0.4)
+                return;
+              var t=(el.innerText||el.textContent||'')
+                .trim();
+              if(t&&t.length<=40)cands.push([el,t]);
+            });}catch(e){}
+          for(var pass=0;pass<2;pass++){
+            for(var i=0;i<(texts||[]).length;i++){
+              var hits=cands.filter(function(c){
+                return pass===0?c[1]===texts[i]
+                  :c[1].indexOf(texts[i])>=0;});
+              if(hits.length){
+                hits.sort(function(a,b){
+                  return area(a[0])-area(b[0]);});
+                return clickEl(hits[0][0]);
+              }
+            }
+          }
+          return false;
+        }
+        function bodyHas(texts){
+          var body=document.body
+            ?(document.body.innerText||''):'';
+          return (texts||[]).some(function(t){
+            return t&&body.indexOf(t)>=0;});
+        }
+        function enlarge(el){
+          if(!H.enlargeQr||!el)return;
+          try{
+            if(el.dataset
+               &&el.dataset.lvguoQrEnlarged==='1')
+              return;
+            var r=el.getBoundingClientRect();
+            var target=Math.min(innerWidth*0.72,
+              innerHeight*0.55);
+            var scale=1;
+            if(r.width>0&&r.width<target*0.92)
+              scale=Math.min(target/r.width,2.4);
+            var st=el.style;
+            st.setProperty('position','relative',
+              'important');
+            st.setProperty('z-index','2147483000',
+              'important');
+            st.setProperty('background','#fff',
+              'important');
+            st.setProperty('border-radius','12px',
+              'important');
+            st.setProperty('box-shadow',
+              '0 8px 40px rgba(0,0,0,.35)','important');
+            if(el.tagName==='IMG'
+               ||el.tagName==='CANVAS')
+              st.setProperty('padding','10px',
+                'important');
+            if(scale>1.05){
+              st.setProperty('transform',
+                'scale('+scale.toFixed(3)+')',
+                'important');
+              st.setProperty('transform-origin',
+                'center center','important');
+            }
+            if(el.dataset)
+              el.dataset.lvguoQrEnlarged='1';
+            el.scrollIntoView({block:'center'});
+          }catch(e){}
+        }
+        var qrSeen=false,qrAbsent=0,lastQrState=null;
+        var triggerAttempts=0,methodAttempts=0;
+        var lastTriggerAt=0,lastMethodAt=0;
+        var lastRefreshAt=0,refreshAttempts=0;
+        var successReported=false;
+        var tickCount=0,baselineSuccess=false;
+        var startedAt=Date.now();
+        function tick(){
+          tickCount++;
+          var now=Date.now();
+          var qr=findFirst(H.qrSelectors,true);
+          var qrVisible=false;
+          if(qr){
+            var r=qr.getBoundingClientRect();
+            qrVisible=r.width>=40&&r.height>=40;
+          }
+          if(qrVisible){
+            qrSeen=true;qrAbsent=0;
+            enlarge(qr);
+            if(lastQrState!==true){
+              lastQrState=true;
+              report({event:'qr',qrVisible:true});
+            }
+          }else if(qrSeen){
+            qrAbsent++;
+            if(qrAbsent>=2&&lastQrState!==false){
+              lastQrState=false;
+              report({event:'qr',qrVisible:false});
+            }
+          }
+          var successNow=bodyHas(H.successTexts);
+          if(tickCount<=2&&successNow)
+            baselineSuccess=true;
+          if(qrSeen&&successNow&&!baselineSuccess
+             &&!successReported){
+            successReported=true;
+            report({event:'successText',
+              qrVisible:qrVisible});
+            return;
+          }
+          if(qrSeen&&refreshAttempts<5
+             &&bodyHas(H.expiredTexts)
+             &&now-lastRefreshAt>5000){
+            var refresh=findFirst(
+              H.refreshSelectors,false);
+            if(refresh&&clickEl(refresh)){
+              refreshAttempts++;
+              lastRefreshAt=now;
+              report({event:'expired',
+                qrVisible:qrVisible});
+              return;
+            }
+          }
+          if(qrVisible)return;
+          // 切扫码优先于点入口：弹窗已开时再点
+          // 入口可能把弹窗关掉；二维码已可见时
+          // 上面已 return，toggle 钮不会被切回去
+          if(methodAttempts<8
+             &&now-lastMethodAt>2500){
+            var method=findFirst(
+              H.loginMethodSelectors,false);
+            if(method&&clickEl(method)){
+              methodAttempts++;
+              lastMethodAt=now;
+              return;
+            }
+          }
+          if(triggerAttempts<4
+             &&now-lastTriggerAt>4000){
+            var trigger=findFirst(
+              H.loginTriggerSelectors,false);
+            if(trigger&&clickEl(trigger)){
+              triggerAttempts++;
+              lastTriggerAt=now;
+              return;
+            }
+          }
+          if(methodAttempts<8
+             &&now-lastMethodAt>2500
+             &&clickByText(H.loginMethodTexts)){
+            methodAttempts++;
+            lastMethodAt=now;
+          }
+        }
+        tick();
+        var timer=setInterval(function(){
+          if(Date.now()-startedAt>15*60*1000){
+            clearInterval(timer);return;
+          }
+          tick();
+        },800);
+        var moTimer=null;
+        try{
+          var mo=new MutationObserver(function(){
+            if(moTimer)return;
+            moTimer=setTimeout(function(){
+              moTimer=null;tick();
+            },300);
+          });
+          mo.observe(document.documentElement,
+            {childList:true,subtree:true});
+          setTimeout(function(){mo.disconnect();},
+            120000);
+        }catch(e){}
+        }catch(e){}})();
+        """#
+        return template.replacingOccurrences(
+            of: "__HINTS_JSON__", with: json)
+    }
+}
+
 /// 模块登录页（修复轮 20 条目 8；登录 cookie 全量
 /// 导出轮改造）：按模块隔离的持久化数据存储（与内
 /// 嵌网页播放共用同一库，登录一次播放免登；各模
 /// 块互不串站，退出登录整库清空），UA 与模块取流
-/// 对齐；不注入脚本、不挂消息通道，页面输入宿主
-/// 仍接触不到，只在关页时把 cookie 全量交模块
+/// 对齐。qrHints 在时注入自动调二维码脚本并挂
+/// 状态消息通道（只收二维码可见/失效/成功文案
+/// 状态，不读页面输入）；无 hints 时不注入脚本、
+/// 不挂通道，页面输入宿主仍接触不到，只在关页
+/// 时把 cookie 全量交模块
 struct ModuleLoginWebView: UIViewRepresentable {
     let url: URL
     let session: ModuleLoginSessionBox
+    var qrHints: LoginQrHints? = nil
+    var onAutoSuccess: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(session: session)
+        Coordinator(
+            session: session, qrHints: qrHints,
+            loginHost: url.host ?? "",
+            onAutoSuccess: onAutoSuccess)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -1452,6 +1779,34 @@ struct ModuleLoginWebView: UIViewRepresentable {
         configuration.websiteDataStore =
             ModuleWebDataStore.store(for: session.moduleId)
         session.dataStore = configuration.websiteDataStore
+        if let hints = qrHints {
+            var hosts = Set<String>()
+            if let host = url.host {
+                hosts.insert(host.lowercased())
+            }
+            for domain in session.cookieDomains {
+                let normalized = domain.lowercased()
+                    .trimmingCharacters(
+                        in: CharacterSet(charactersIn: "."))
+                if !normalized.isEmpty {
+                    hosts.insert(normalized)
+                }
+            }
+            if let source = LoginQrHintsScript.make(
+                hints: hints,
+                allowedHosts: Array(hosts).sorted()) {
+                configuration.userContentController
+                    .addUserScript(WKUserScript(
+                        source: source,
+                        injectionTime: .atDocumentEnd,
+                        forMainFrameOnly: true))
+                configuration.userContentController.add(
+                    context.coordinator,
+                    name: "lvguoQrHints")
+                DiaryStore.shared.add(
+                    "登录二维码提示生效：平台 \(hints.platform.isEmpty ? session.accountId : hints.platform)，入口选择器 \(hints.loginTriggerSelectors.count)，扫码选择器 \(hints.loginMethodSelectors.count)，二维码选择器 \(hints.qrSelectors.count)，只观察不探活")
+            }
+        }
         let webView = WKWebView(
             frame: .zero, configuration: configuration
         )
@@ -1461,34 +1816,196 @@ struct ModuleLoginWebView: UIViewRepresentable {
             .add(context.coordinator)
         context.coordinator.cookieStore =
             configuration.websiteDataStore.httpCookieStore
+        context.coordinator.harvest()
         webView.load(URLRequest(url: url))
         return webView
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(
+        _ uiView: WKWebView, context: Context
+    ) {
+        context.coordinator.onAutoSuccess = onAutoSuccess
+    }
 
     static func dismantleUIView(
         _ uiView: WKWebView, coordinator: Coordinator
     ) {
         coordinator.harvest()
+        uiView.configuration.userContentController
+            .removeScriptMessageHandler(
+                forName: "lvguoQrHints")
         if let store = coordinator.cookieStore {
             store.remove(coordinator)
         }
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate,
-        WKHTTPCookieStoreObserver {
+        WKHTTPCookieStoreObserver, WKScriptMessageHandler {
         let session: ModuleLoginSessionBox
+        let qrHints: LoginQrHints?
+        let loginHost: String
+        var onAutoSuccess: (() -> Void)?
         var cookieStore: WKHTTPCookieStore?
+        // 扫码成功综合判定状态：二维码见过 +
+        // （成功文案新出现，或成功 cookie 新出现/
+        // 变化且二维码消失），单信号不自动关页
+        private var qrSeen = false
+        private var qrSeenAt: Date?
+        private var qrGoneAfterSeen = false
+        private var successTextSeen = false
+        private var baselineSuccessCookies:
+            [String: String]?
+        private var successCookieChanged = false
+        private var autoClosed = false
+        private var loggedQrVisible = false
+        private var loggedExpired = false
 
-        init(session: ModuleLoginSessionBox) {
+        init(
+            session: ModuleLoginSessionBox,
+            qrHints: LoginQrHints? = nil,
+            loginHost: String = "",
+            onAutoSuccess: (() -> Void)? = nil
+        ) {
             self.session = session
+            self.qrHints = qrHints
+            self.loginHost = loginHost
+            self.onAutoSuccess = onAutoSuccess
         }
 
         func harvest() {
-            cookieStore?.getAllCookies { [session] all in
-                session.update(all)
+            cookieStore?.getAllCookies { [weak self] all in
+                guard let self else { return }
+                self.session.update(all)
+                self.evaluateSuccessCookies(all)
             }
+        }
+
+        private func evaluateSuccessCookies(
+            _ all: [HTTPCookie]
+        ) {
+            guard let hints = qrHints,
+                  !hints.successCookieNames.isEmpty
+            else { return }
+            let domains = session.cookieDomains.map {
+                $0.lowercased().trimmingCharacters(
+                    in: CharacterSet(charactersIn: "."))
+            }.filter { !$0.isEmpty }
+            var current: [String: String] = [:]
+            for cookie in all
+            where hints.successCookieNames
+                .contains(cookie.name) {
+                let domain = cookie.domain.lowercased()
+                    .trimmingCharacters(
+                        in: CharacterSet(charactersIn: "."))
+                if !domains.isEmpty,
+                   !domains.contains(where: {
+                       domain == $0
+                           || domain.hasSuffix("." + $0)
+                   }) {
+                    continue
+                }
+                current[cookie.name + "|" + domain]
+                    = cookie.value
+            }
+            guard let baseline = baselineSuccessCookies
+            else {
+                baselineSuccessCookies = current
+                return
+            }
+            if current.contains(where: {
+                baseline[$0.key] != $0.value
+            }) {
+                successCookieChanged = true
+                evaluateAutoSuccess()
+            }
+        }
+
+        private func evaluateAutoSuccess() {
+            guard !autoClosed, qrSeen,
+                  onAutoSuccess != nil
+            else { return }
+            let cookiePath = successCookieChanged
+                && qrGoneAfterSeen
+                && (qrSeenAt.map {
+                    Date().timeIntervalSince($0) > 4
+                } ?? false)
+            // 成功文案只作触发复核：须与成功
+            // cookie 变化或二维码消失互证才关页，
+            // 不凭页面一句话交付会话（防误判/
+            // 页面脚本伪造成功消息）
+            let textPath = successTextSeen
+                && (successCookieChanged
+                    || qrGoneAfterSeen)
+            guard textPath || cookiePath
+            else { return }
+            autoClosed = true
+            DiaryStore.shared.add(
+                "登录二维码扫码成功判定成立（成功文案 \(successTextSeen)，成功 cookie 变化 \(successCookieChanged)，二维码已消失 \(qrGoneAfterSeen)），自动关页交 pullSession")
+            // 先等最后一批 cookie 进快照再关页，
+            // 防 pullSession 交回半截会话
+            if let cookieStore {
+                cookieStore.getAllCookies {
+                    [weak self] all in
+                    self?.session.update(all)
+                    DispatchQueue.main.async {
+                        self?.onAutoSuccess?()
+                    }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    [weak self] in
+                    self?.onAutoSuccess?()
+                }
+            }
+        }
+
+        func userContentController(
+            _ userContentController: WKUserContentController,
+            didReceive message: WKScriptMessage
+        ) {
+            guard message.name == "lvguoQrHints",
+                  message.frameInfo.isMainFrame,
+                  let body = message.body as? [String: Any]
+            else { return }
+            // 只认登录页/cookie 域名内的回报
+            let host = (message.frameInfo.request.url?
+                .host ?? loginHost).lowercased()
+            let domains = session.cookieDomains.map {
+                $0.lowercased().trimmingCharacters(
+                    in: CharacterSet(charactersIn: "."))
+            }
+            let allowed = host == loginHost.lowercased()
+                || domains.contains {
+                    host == $0 || host.hasSuffix("." + $0)
+                }
+            guard allowed else { return }
+            let event = body["event"] as? String ?? ""
+            let qrVisible = (body["qrVisible"] as? Bool)
+                ?? false
+            if qrVisible {
+                if !qrSeen {
+                    qrSeen = true
+                    qrSeenAt = Date()
+                }
+                qrGoneAfterSeen = false
+                if !loggedQrVisible {
+                    loggedQrVisible = true
+                    DiaryStore.shared.add(
+                        "登录二维码已调出并放大居中：\(host)")
+                }
+            } else if qrSeen, event == "qr" {
+                qrGoneAfterSeen = true
+            }
+            if event == "successText", qrSeen {
+                successTextSeen = true
+            }
+            if event == "expired", !loggedExpired {
+                loggedExpired = true
+                DiaryStore.shared.add(
+                    "登录二维码失效，已点刷新选择器：\(host)")
+            }
+            harvest()
+            evaluateAutoSuccess()
         }
 
         func cookiesDidChange(
@@ -1496,6 +2013,28 @@ struct ModuleLoginWebView: UIViewRepresentable {
         ) {
             self.cookieStore = cookieStore
             harvest()
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction:
+                WKNavigationAction,
+            decisionHandler: @escaping (
+                WKNavigationActionPolicy) -> Void
+        ) {
+            // qrHints 登录页只放行网页导航：官方页
+            // 拉起外部 App 的自定义 scheme 拦下留
+            // 页内，防踢出内嵌页丢会话收集；无
+            // hints 的旧源登录页不改变行为
+            if qrHints != nil,
+               let scheme = navigationAction.request
+                   .url?.scheme?.lowercased(),
+               !["http", "https", "about", "data",
+                 "blob"].contains(scheme) {
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
         }
 
         func webView(

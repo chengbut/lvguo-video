@@ -878,7 +878,8 @@ struct MineView: View {
             // 防互踢（抖音 1.0.11）：已登录不开登录页
             if (dict["alreadyLoggedIn"] as? Bool) == true
                 || (dict["skipLoginPage"] as? Bool) == true
-                || (dict["doNotOpen"] as? Bool) == true {
+                || (dict["doNotOpen"] as? Bool) == true
+                || (dict["shouldOpen"] as? Bool) == false {
                 Haptics.success()
                 presentLoginNotice("模块「\(module.name)」已登录，无需重复登录。"
                 )
@@ -906,7 +907,15 @@ struct MineView: View {
                     userAgent: JSON.dictString(dict["userAgent"]),
                     accountId: slotId,
                     cookieDomains: JSON.dictStringArray(
-                        dict["cookieDomains"])
+                        dict["cookieDomains"]),
+                    // 三平台 1.0.5 qrHints：能力+
+                    // 域名+平台三重门控才注入自动
+                    // 调二维码，旧源 nil 行为不变
+                    qrHints: LoginQrHints.gated(
+                        loginPage: dict,
+                        manifest: module.manifest,
+                        loginURL: url,
+                        expectedPlatform: slotId)
                 )
                 if loginWebTarget != nil {
                     // 已有登录页在呈现：排队等关页后

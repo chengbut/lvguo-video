@@ -105,6 +105,15 @@ struct ModuleManifest: Equatable {
     var hasBorderlessPlayback: Bool {
         capabilities.contains("borderlessPlayback")
     }
+    /// 登录二维码提示（三平台 1.0.5 qrLoginHints）：
+    /// loginPage.qrHints/loginQrHints 给登录入口/
+    /// 扫码切换/二维码/刷新选择器，宿主登录页注入
+    /// 自动调出二维码放大居中、只观察 DOM/cookie
+    /// 判成功绝不探活；未声明能力的源回 hints
+    /// 也不注入（防任意源借登录页自动点按）
+    var hasQrLoginHints: Bool {
+        capabilities.contains("qrLoginHints")
+    }
     /// 点集走取址判 external/web 的源（不进宿主
     /// 播放器、无流可预热、不可下载）
     var hasOffHostPlayback: Bool {
@@ -181,7 +190,7 @@ struct ModuleManifest: Equatable {
         "pageFetch", "follow", "favorites",
         "shortVideo", "shortVideoMode",
         "externalPlayback", "multiAccount", "webPlayback", "webNativeHints",
-        "borderlessPlayback",
+        "borderlessPlayback", "qrLoginHints",
         "noPrefetch",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验

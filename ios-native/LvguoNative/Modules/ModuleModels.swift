@@ -650,6 +650,223 @@ struct WebNativeHints: Equatable {
     }
 }
 
+/// 登录二维码提示（三平台 1.0.5 qrLoginHints）：
+/// loginPage.qrHints（loginQrHints 同内容别名）
+/// 给登录入口/扫码切换/二维码/刷新选择器 +
+/// 成功/失效文案与成功 cookie 候选名，宿主登录
+/// 页注入 JS 自动点入口→切扫码→二维码放大居中。
+/// 选择器是模块给的不可信输入：限条数/长度并
+/// 剔除能破坏脚本的字符，注入时整包 JSON 编码
+/// 传参绝不拼 JS 字符串。pollHint 只要探活
+/// （probe/backgroundProbe 任一为真）整份不认——
+/// 只观察页面 DOM/cookie 判成功，保护账号第一。
+/// 已登录守卫在调用方（skipLoginPage 不开页），
+/// hints 内 autoOpenQr=false 同样整份不认
+struct LoginQrHints: Equatable {
+    var version: Int = 0
+    var platform: String = ""
+    var platformName: String = ""
+    /// 用哪个 App 扫（展示文案，如「微信 / QQ」）
+    var scanApp: String = ""
+    var enlargeQr: Bool = false
+    var loginTriggerSelectors: [String] = []
+    var loginMethodSelectors: [String] = []
+    /// 选择器全 miss 时按文案找可点元素兜底
+    var loginMethodTexts: [String] = []
+    var qrSelectors: [String] = []
+    var refreshSelectors: [String] = []
+    var expiredTexts: [String] = []
+    var successTexts: [String] = []
+    /// 成功 cookie 候选名：只认「新出现/变化」，
+    /// 且须与成功文案或二维码消失综合判，
+    /// 不凭单个 cookie 存在判登录（匿名态也可能有）
+    var successCookieNames: [String] = []
+    /// 观察间隔（pollHint.intervalMs，钳 1000–5000）
+    var pollIntervalMs: Int = 1500
+
+    var isEmpty: Bool {
+        qrSelectors.isEmpty
+            && loginTriggerSelectors.isEmpty
+            && loginMethodSelectors.isEmpty
+            && loginMethodTexts.isEmpty
+    }
+
+    private static func selectors(
+        _ value: Any?, limit: Int = 16
+    ) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in JSON.dictStringArray(value).prefix(limit) {
+            let text = raw.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            let lower = text.lowercased()
+            guard !text.isEmpty, text.count <= 200,
+                  !text.contains("{"),
+                  !text.contains("}"),
+                  !text.contains("<"),
+                  !text.contains(";"),
+                  !text.contains("\\"),
+                  !text.contains("@"),
+                  !text.contains("\n"),
+                  !lower.contains(":has("),
+                  !lower.contains("url("),
+                  !lower.contains("/*"),
+                  seen.insert(text).inserted
+            else { continue }
+            out.append(text)
+        }
+        return out
+    }
+
+    private static func texts(
+        _ value: Any?, limit: Int = 16
+    ) -> [String] {
+        var seen = Set<String>()
+        return JSON.dictStringArray(value).prefix(limit)
+            .compactMap {
+                let text = $0.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                guard !text.isEmpty, text.count <= 32,
+                      seen.insert(text).inserted
+                else { return nil }
+                return text
+            }
+    }
+
+    /// 从 loginPage 返回解析：qrHints 优先、
+    /// loginQrHints 别名兜底，逐份试解析（空壳
+    /// 不遮蔽完整别名）。expectedPlatform 非空时
+    /// hints 平台对不上整份不认（防串平台选择器）；
+    /// 顶层 autoOpenQr/qrFirst 显式 false 也不认
+    static func parse(
+        loginPage dict: [String: Any],
+        expectedPlatform: String = ""
+    ) -> LoginQrHints? {
+        if (dict["autoOpenQr"] as? Bool) == false
+            || (dict["qrFirst"] as? Bool) == false {
+            return nil
+        }
+        for key in ["qrHints", "loginQrHints"] {
+            guard let hintsDict = dict[key]
+                as? [String: Any], !hintsDict.isEmpty,
+                // 自动点按是强动作：顶层或 hints
+                // 须显式 autoOpenQr/qrFirst=true
+                // 才认，缺失按关处理回落手动登录
+                (dict["autoOpenQr"] as? Bool) == true
+                    || (dict["qrFirst"] as? Bool) == true
+                    || (hintsDict["autoOpenQr"]
+                        as? Bool) == true
+                    || (hintsDict["qrFirst"]
+                        as? Bool) == true,
+                let parsed = parseOne(
+                    hintsDict,
+                    expectedPlatform: expectedPlatform)
+            else { continue }
+            return parsed
+        }
+        return nil
+    }
+
+    /// 三重门控解析（调用方统一口径）：manifest
+    /// 声明 qrLoginHints 能力 + 登录页域名在
+    /// manifest.hosts 内 + hints 平台与账号槽位
+    /// 对得上，才认 hints 注入；任一不过回 nil
+    /// 走旧登录页（手动点扫码/短信照常）
+    static func gated(
+        loginPage dict: [String: Any],
+        manifest: ModuleManifest?,
+        loginURL: URL,
+        expectedPlatform: String = ""
+    ) -> LoginQrHints? {
+        guard let manifest, manifest.hasQrLoginHints,
+              let host = loginURL.host,
+              manifest.allowsHost(host)
+        else { return nil }
+        return parse(
+            loginPage: dict,
+            expectedPlatform: expectedPlatform)
+    }
+
+    private static func parseOne(
+        _ dict: [String: Any],
+        expectedPlatform: String
+    ) -> LoginQrHints? {
+        // 版本语义未知不猜：只认 version=1
+        guard JSON.dictInt(dict["version"]) == 1
+        else { return nil }
+        // 已登录守卫的 hints 侧信号：autoOpenQr/
+        // qrFirst 显式 false = 不要自动调二维码
+        if (dict["autoOpenQr"] as? Bool) == false
+            || (dict["qrFirst"] as? Bool) == false {
+            return nil
+        }
+        var hints = LoginQrHints()
+        hints.version = 1
+        hints.platform = JSON.dictString(dict["platform"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !expectedPlatform.isEmpty,
+           !hints.platform.isEmpty,
+           hints.platform != expectedPlatform {
+            return nil
+        }
+        hints.platformName = JSON.dictString(
+            dict["platformName"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        hints.scanApp = JSON.dictString(dict["scanApp"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if hints.scanApp.count > 40 {
+            hints.scanApp = String(hints.scanApp.prefix(40))
+        }
+        // enlargeQr 缺失按开（源给了 hints 即要
+        // 二维码放大居中），显式 false 才关
+        hints.enlargeQr = (dict["enlargeQr"] as? Bool) ?? true
+        hints.loginTriggerSelectors = selectors(
+            dict["loginTriggerSelectors"])
+        hints.loginMethodSelectors = selectors(
+            dict["loginMethodSelectors"])
+        hints.loginMethodTexts = texts(
+            dict["loginMethodTexts"])
+        hints.qrSelectors = selectors(dict["qrSelectors"])
+        hints.refreshSelectors = selectors(
+            dict["refreshSelectors"])
+        hints.expiredTexts = texts(dict["expiredTexts"])
+        if let success = dict["successHints"]
+            as? [String: Any] {
+            hints.successTexts = texts(success["texts"])
+            hints.successCookieNames = texts(
+                success["cookieNames"], limit: 16)
+                .filter { name in
+                    name.allSatisfy {
+                        $0.isLetter || $0.isNumber
+                            || $0 == "_" || $0 == "-"
+                            || $0 == "."
+                    }
+                }
+        }
+        if let poll = dict["pollHint"] as? [String: Any] {
+            // 探活口径整份拒绝：宿主只观察 DOM/
+            // cookie，绝不后台轮询平台接口校验
+            // 登录态（保护账号第一）
+            if JSON.dictBool(poll["probe"])
+                || JSON.dictBool(poll["backgroundProbe"]) {
+                return nil
+            }
+            let mode = JSON.dictString(poll["mode"])
+                .lowercased()
+            if !mode.isEmpty,
+               mode != "observe-page-cookie" {
+                return nil
+            }
+            let interval = JSON.dictInt(poll["intervalMs"])
+            if interval > 0 {
+                hints.pollIntervalMs = min(
+                    max(interval, 1000), 5000)
+            }
+        }
+        return hints.isEmpty ? nil : hints
+    }
+}
+
 /// resolveMedia 的结果 → 播放计划（对应 Dart 侧 PlaybackPlan）。
 /// 全部变体都保留：播放页的清晰度切换与恢复时的「备用线路」
 /// 直接用变体重开，不必再问模块。
