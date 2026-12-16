@@ -74,6 +74,16 @@ struct HistoryView: View {
                             }
                         } else {
                             Button("清空当前源历史", role: .destructive) {
+                                // 自有同步墓碑：删除须留痕，
+                                // 否则启用同步后被其他设备复活
+                                OwnSyncCoordinator.shared.noteDeleted(
+                                    dramaIds: historyStore.entries
+                                        .filter {
+                                            $0.source
+                                                == moduleStore.currentSourceId
+                                        }
+                                        .map { $0.dramaId }
+                                )
                                 historyStore.clear(source: moduleStore.currentSourceId)
                             }
                         }
@@ -304,6 +314,10 @@ struct HistoryView: View {
                                                 )
                                             }
                                             Button("删除记录", role: .destructive) {
+                                                OwnSyncCoordinator.shared
+                                                    .noteDeleted(
+                                                        dramaIds: [entry.dramaId]
+                                                    )
                                                 historyStore.remove(dramaId: entry.dramaId)
                                             }
                                         }
