@@ -1831,13 +1831,13 @@ fun HomeScreen(
                     .focusRequester(shortFocus)
                     .onFocusChanged { shortRootFocused = it.isFocused }
                     .focusable()
-                    .onPreviewKeyEvent { event ->
+                    .onPreviewKeyEvent { keyEvent ->
                         if (sheetOpen ||
-                            event.type != KeyEventType.KeyDown
+                            keyEvent.type != KeyEventType.KeyDown
                         ) {
                             return@onPreviewKeyEvent false
                         }
-                        when (event.key.nativeKeyCode) {
+                        when (keyEvent.key.nativeKeyCode) {
                             android.view.KeyEvent.KEYCODE_DPAD_DOWN,
                             android.view.KeyEvent.KEYCODE_CHANNEL_DOWN,
                             android.view.KeyEvent.KEYCODE_PAGE_DOWN -> {
