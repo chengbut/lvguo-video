@@ -195,7 +195,7 @@ fun TvDetailHeader(
             Modifier.size(width = 220.dp, height = 330.dp)
                 .clip(RoundedCornerShape(14.dp)),
             blur = blurCover,
-            maxPixelSize = 512,
+            maxPixelSize = 960, // 显示220dp宽,长边960≈宽640,走#big缓存键不与网格小图互顶
         )
         Spacer(Modifier.width(28.dp))
         Column(Modifier.weight(1f)) {
@@ -203,13 +203,13 @@ fun TvDetailHeader(
                 Text(
                     drama.title.ifBlank { "短剧" },
                     fontSize = 34.sp, lineHeight = 40.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.Bold, color = Color.White,
                     maxLines = 2, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(12.dp))
                 TvRoundButton(LvIcon.CHEVRON_LEFT, onBack,
-                    tint = MaterialTheme.colorScheme.onSurface)
+                    tint = Color.White)
             }
             val meta = listOf(
                 drama.score.takeIf { it.isNotBlank() }?.let { "评分 $it" } ?: "",
@@ -221,7 +221,7 @@ fun TvDetailHeader(
                 Spacer(Modifier.height(8.dp))
                 Text(
                     meta, fontSize = 16.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = Color.White.copy(alpha = 0.72f),
                 )
             }
             if (drama.tags.isNotEmpty()) {
@@ -232,7 +232,7 @@ fun TvDetailHeader(
                 ) {
                     drama.tags.take(5).forEach { tag ->
                         Text(
-                            tag, fontSize = 13.sp,
+                            tag, fontSize = 13.sp, color = Color.White,
                             modifier = Modifier
                                 .background(
                                     MaterialTheme.colorScheme.onSurface
@@ -249,7 +249,7 @@ fun TvDetailHeader(
                 Row(verticalAlignment = Alignment.Top) {
                     Text(
                         drama.desc, fontSize = 16.sp, lineHeight = 24.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = Color.White.copy(alpha = 0.86f),
                         maxLines = if (descExpanded) Int.MAX_VALUE else 3,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
@@ -259,6 +259,7 @@ fun TvDetailHeader(
                         Text(
                             if (descExpanded) "收起" else "展开",
                             fontSize = 15.sp, fontWeight = FontWeight.Medium,
+                            color = Color.White,
                             modifier = Modifier
                                 .tvFocusHighlight(RoundedCornerShape(8.dp))
                                 .background(
@@ -330,7 +331,7 @@ private fun TvPillButton(
             .tvFocusHighlight(RoundedCornerShape(50))
             .background(
                 MaterialTheme.colorScheme.onSurface
-                    .copy(alpha = if (selected) 0.28f else 0.12f),
+                    .copy(alpha = if (selected) 0.34f else 0.18f),
                 RoundedCornerShape(50),
             )
             .semantics {
@@ -342,7 +343,7 @@ private fun TvPillButton(
             .padding(horizontal = 24.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+        Text(label, fontSize = 16.sp, fontWeight = FontWeight.Medium, color = Color.White)
     }
 }
 

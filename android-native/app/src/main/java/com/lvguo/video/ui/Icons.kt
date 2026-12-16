@@ -88,18 +88,23 @@ fun LvIconView(
                 else drawPath(p, tint, style = Stroke(width = w * 0.08f))
             }
             LvIcon.DOWNLOAD -> {
-                drawCircle(tint, radius = x(0.44f), center = Offset(x(0.5f), y(0.5f)))
-                drawLine(cutout, Offset(x(0.5f), y(0.26f)), Offset(x(0.5f), y(0.62f)), w * 0.11f, StrokeCap.Round)
-                val p = Path().apply {
-                    moveTo(x(0.34f), y(0.50f)); lineTo(x(0.5f), y(0.68f))
-                    lineTo(x(0.66f), y(0.50f)); lineTo(x(0.58f), y(0.50f))
-                    lineTo(x(0.5f), y(0.59f)); lineTo(x(0.42f), y(0.50f)); close()
+                // 下箭头入托盘（描边式）：旧实心圆镂空箭头
+                // 小尺寸下箭杆+横线糊成感叹号，TV 真机已证
+                val sw = w * 0.10f
+                drawLine(tint, Offset(x(0.5f), y(0.10f)), Offset(x(0.5f), y(0.56f)), sw, StrokeCap.Round)
+                drawLine(tint, Offset(x(0.30f), y(0.38f)), Offset(x(0.5f), y(0.58f)), sw, StrokeCap.Round)
+                drawLine(tint, Offset(x(0.70f), y(0.38f)), Offset(x(0.5f), y(0.58f)), sw, StrokeCap.Round)
+                val tray = Path().apply {
+                    moveTo(x(0.14f), y(0.62f)); lineTo(x(0.14f), y(0.84f))
+                    quadraticTo(x(0.14f), y(0.90f), x(0.20f), y(0.90f))
+                    lineTo(x(0.80f), y(0.90f))
+                    quadraticTo(x(0.86f), y(0.90f), x(0.86f), y(0.84f))
+                    lineTo(x(0.86f), y(0.62f))
                 }
-                drawPath(p, cutout)
-                drawLine(cutout, Offset(x(0.34f), y(0.76f)), Offset(x(0.66f), y(0.76f)), w * 0.09f, StrokeCap.Round)
+                drawPath(tray, tint, style = Stroke(width = sw, cap = StrokeCap.Round))
             }
             LvIcon.PERSON -> {
-                drawCircle(tint, radius = x(0.44f), center = Offset(x(0.5f), y(0.5f)))
+                drawCircle(tint, radius = x(0.40f), center = Offset(x(0.5f), y(0.5f)))
                 drawCircle(cutout, radius = x(0.16f), center = Offset(x(0.5f), y(0.40f)))
                 drawArc(cutout, 180f, 180f, true,
                     topLeft = Offset(x(0.22f), y(0.52f)),

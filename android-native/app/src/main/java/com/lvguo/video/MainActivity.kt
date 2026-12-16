@@ -73,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.zIndex
@@ -1066,77 +1067,115 @@ fun LvguoApp(
                 // overscan 覆盖登录页（完成钮不贴边被裁），
                 // 播放页与 TV 短视频全屏不垫
                 if (isTv && playRequest == null && !tvShortFullscreen) {
-                    PaddingValues(horizontal = 48.dp, vertical = 27.dp)
+                    // overscan 安全边距：左右 48/上下 32，
+                    // 导航胶囊与内容都不贴屏边（真机反馈贴边）
+                    PaddingValues(horizontal = 48.dp, vertical = 32.dp)
                 } else {
                     PaddingValues(0.dp)
                 }
             )
           ) {
-            // TV tvOS 式顶部导航：居中横排胶囊，焦点放大浮起，
-            // 替代左侧 NavigationRail；冷启动初始焦点落选中项。
-            // 子页（详情/资源/诊断/网页播放）是 tvOS 子页：
-            // 藏顶部导航，焦点只在子页内（返回/播放钮初始
-            // 焦点），BACK 走既有 BackHandler 退子页，不与
-            // 导航串焦、顶栏不压子页内容
+            // TV 顶部导航：与手机端同款悬浮胶囊液态玻璃
+            // （整条胶囊容器 glassSurface dense 实体面 +
+            // 悬浮阴影，顶部居中），选中项白色胶囊保留；
+            // 焦点另走对比色框（选中白胶囊上黑框、未选中
+            // 白框）+ 放大，与选中态一眼分开。冷启动初始
+            // 焦点落选中项。子页（详情/资源/诊断/网页播放）
+            // 藏顶部导航，焦点只在子页内，BACK 退子页。
+            // 导航占布局高度（不悬浮压内容），overscan
+            // 边距由外层 Column 统一给（48/32）
             if (isTv && playRequest == null && login == null &&
                 !tvShortFullscreen && noSubPage &&
                 appState.webPlayRequest == null
             ) {
                 Row(
-                    Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                    Modifier.fillMaxWidth().zIndex(2f)
+                        .padding(top = 2.dp, bottom = 14.dp),
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    visibleTabs.forEach { t ->
-                        val selected = tab == t
-                        Row(
-                            Modifier.padding(horizontal = 4.dp)
-                                .tvFocusHighlight(RoundedCornerShape(50))
-                                .then(
-                                    if (selected && !tvTopFocusDone) {
-                                        Modifier.tvInitialFocus(tab)
+                    Row(
+                        Modifier
+                            .shadow(
+                                16.dp, RoundedCornerShape(50),
+                                clip = false,
+                                ambientColor =
+                                    Color.Black.copy(alpha = 0.40f),
+                                spotColor =
+                                    Color.Black.copy(alpha = 0.40f),
+                            )
+                            .glassSurface(
+                                RoundedCornerShape(50), dense = true,
+                            )
+                            .padding(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement =
+                            Arrangement.spacedBy(2.dp),
+                    ) {
+                        visibleTabs.forEach { t ->
+                            val selected = tab == t
+                            Row(
+                                Modifier
+                                    .tvFocusHighlight(
+                                        RoundedCornerShape(50),
+                                        focusedBorderColor = if (selected) {
+                                            Color.Black
+                                                .copy(alpha = 0.85f)
+                                        } else {
+                                            Color.White
+                                                .copy(alpha = 0.95f)
+                                        },
+                                        focusedScale = 1.08f,
+                                    )
+                                    .then(
+                                        if (selected && !tvTopFocusDone) {
+                                            Modifier.tvInitialFocus(tab)
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        if (selected) {
+                                            Color.White
+                                                .copy(alpha = 0.92f)
+                                        } else {
+                                            Color.Transparent
+                                        },
+                                    )
+                                    .clickable {
+                                        tab = t
+                                        detailDrama = null
+                                        showResources = false
+                                        showDiagnostics = false
+                                    }
+                                    .padding(
+                                        horizontal = 22.dp,
+                                        vertical = 10.dp,
+                                    ),
+                                verticalAlignment =
+                                    Alignment.CenterVertically,
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(8.dp),
+                            ) {
+                                com.lvguo.video.ui.LvIconView(
+                                    t.icon, size = 20.dp,
+                                    tint = if (selected) {
+                                        Color.Black
                                     } else {
-                                        Modifier
+                                        Color.White
                                     },
                                 )
-                                .clip(RoundedCornerShape(50))
-                                .background(
-                                    if (selected) {
-                                        Color.White.copy(alpha = 0.92f)
+                                Text(
+                                    t.label, fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (selected) {
+                                        Color.Black
                                     } else {
-                                        Color.White.copy(alpha = 0.10f)
+                                        Color.White
                                     },
                                 )
-                                .clickable {
-                                    tab = t
-                                    detailDrama = null
-                                    showResources = false
-                                    showDiagnostics = false
-                                }
-                                .padding(
-                                    horizontal = 22.dp, vertical = 10.dp,
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement =
-                                Arrangement.spacedBy(8.dp),
-                        ) {
-                            com.lvguo.video.ui.LvIconView(
-                                t.icon, size = 20.dp,
-                                tint = if (selected) {
-                                    Color.Black
-                                } else {
-                                    Color.White
-                                },
-                            )
-                            Text(
-                                t.label, fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (selected) {
-                                    Color.Black
-                                } else {
-                                    Color.White
-                                },
-                            )
+                            }
                         }
                     }
                 }

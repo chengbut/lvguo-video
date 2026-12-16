@@ -134,7 +134,13 @@ fun Modifier.tvBlockFocus(blocked: Boolean): Modifier =
  * 中性色时边框仍可见（MainActivity 白色档已给中性 primary）。
  */
 // 用 composed 而非 @Composable：调用点含 forEach 等非组合 lambda，@Composable 扩展在那里未解析。
-fun Modifier.tvFocusHighlight(shape: Shape = RoundedCornerShape(12.dp)): Modifier = composed {
+fun Modifier.tvFocusHighlight(
+    shape: Shape = RoundedCornerShape(12.dp),
+    // 焦点框色可调：选中白胶囊上白框看不见，调用方按
+    // 选中态传黑框，焦点与选中一眼分开（默认白框不变）
+    focusedBorderColor: Color = Color.White.copy(alpha = 0.95f),
+    focusedScale: Float = 1.06f,
+): Modifier = composed {
     var focused by remember { mutableStateOf(false) }
     // TV 低端 GPU：焦点只做 graphicsLayer 缩放（动画值在
     // layer 块读，不逐帧重组/重排）+ 常驻 2dp 描边换色。
@@ -142,7 +148,7 @@ fun Modifier.tvFocusHighlight(shape: Shape = RoundedCornerShape(12.dp)): Modifie
     // 主因；浮起感靠放大+zIndex+亮描边。120ms 跟手。
     // 手机触摸不产生焦点，表现与原来一致
     val scale = animateFloatAsState(
-        targetValue = if (focused) 1.06f else 1f,
+        targetValue = if (focused) focusedScale else 1f,
         animationSpec = tween(120),
         label = "tvFocusScale",
     )
@@ -153,7 +159,7 @@ fun Modifier.tvFocusHighlight(shape: Shape = RoundedCornerShape(12.dp)): Modifie
             // TV 常驻 2dp 只换色不改布局；手机保持 0 不回归
             width = if (LocalIsTv.current) 2.dp else 0.dp,
             color = if (focused) {
-                Color.White.copy(alpha = 0.95f)
+                focusedBorderColor
             } else {
                 Color.Transparent
             },

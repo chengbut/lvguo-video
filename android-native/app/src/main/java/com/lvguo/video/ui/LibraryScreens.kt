@@ -436,12 +436,12 @@ private fun PosterGridCell(
             },
         )
     }
-    var tvFocused by remember { mutableStateOf(false) }
     Column(
         Modifier.then(
             if (isTv) {
-                // 焦点框只框海报，标题/状态在框外下方完整显示
-                Modifier.onFocusChanged { tvFocused = it.hasFocus }
+                // 焦点框只框海报（海报 Box 自感知整卡焦点），
+                // 标题/状态在框外下方完整显示
+                Modifier
             } else {
                 Modifier.tvFocusHighlight(RoundedCornerShape(16.dp))
             },
@@ -487,8 +487,11 @@ private fun PosterGridCell(
             Modifier.fillMaxWidth().aspectRatio(2f / 3f)
                 .then(
                     if (isTv) {
-                        Modifier.tvCoverFocus(
-                            RoundedCornerShape(16.dp), tvFocused,
+                        // 细白框 2dp + 轻放大，无阴影发光；
+                        // 文字仍在框外下方（整卡焦点感知）
+                        Modifier.tvFocusHighlight(
+                            RoundedCornerShape(16.dp),
+                            focusedScale = 1.04f,
                         )
                     } else {
                         Modifier
@@ -595,12 +598,60 @@ fun HistoryScreen(
     var focusTick by remember { mutableStateOf(0) }
     val title = if (favoritesOnly) "收藏" else "历史"
     Column(Modifier.fillMaxSize()) {
-        PageHeader(title, if (items.isNotEmpty()) "清空" else null) {
-            onClearAll()
+        if (isTv) {
+            // TV 标题左对齐正常位置，当前源弱化并入标题行，
+            // 同步/清空收右侧，不再单独一行突兀文字
+            Row(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    title, fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = tvTitleColor(), maxLines = 1,
+                )
+                if (sourceName.isNotBlank()) {
+                    Text(
+                        "  ·  $sourceName", fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.45f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                if (onSyncHistory != null) {
+                    TextButton(
+                        onClick = onSyncHistory,
+                        modifier = Modifier
+                            .tvFocusHighlight(RoundedCornerShape(50)),
+                    ) {
+                        Text(
+                            "同步历史", fontSize = 13.sp,
+                            color = tvSubColor(),
+                        )
+                    }
+                }
+                if (items.isNotEmpty()) {
+                    TextButton(
+                        onClick = onClearAll,
+                        modifier = Modifier
+                            .tvFocusHighlight(RoundedCornerShape(50)),
+                    ) {
+                        Text(
+                            "清空", fontSize = 13.sp,
+                            color = tvSubColor(),
+                        )
+                    }
+                }
+            }
+        } else {
+            PageHeader(title, if (items.isNotEmpty()) "清空" else null) {
+                onClearAll()
+            }
+            SearchCapsule(query) { query = it }
         }
-        // TV 页内搜索隐藏：文本框弹系统 IME，历史量方向键翻找更快
-        if (!isTv) SearchCapsule(query) { query = it }
-        if (sourceName.isNotBlank() || onSyncHistory != null) {
+        if (!isTv && (sourceName.isNotBlank() || onSyncHistory != null)) {
             Row(
                 Modifier.fillMaxWidth()
                     .padding(horizontal = 20.dp, vertical = 2.dp),
@@ -655,16 +706,17 @@ fun HistoryScreen(
             "更早" to shown.filter { it.updatedAt < todayStart },
         ).filter { it.second.isNotEmpty() }
         LazyVerticalGrid(
-            // TV 在通用分档上再加密 2 列（8~10 列），
-            // 海报不再过大、一屏多露
+            // TV 历史卡缩小加密：通用分档 +4，钳 8~10 列
+            // （960dp 屏 10 列、窄屏 8 列），不再大卡占屏
             columns = GridCells.Fixed(
-                if (isTv) (gridColumns() + 2).coerceAtMost(10)
+                if (isTv) (gridColumns() + 4).coerceIn(8, 10)
                 else gridColumns(),
             ),
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                start = if (isTv) 32.dp else 16.dp,
-                end = if (isTv) 32.dp else 16.dp,
+                // 外层已有 overscan 48，内层只留 16 对齐标题行
+                start = if (isTv) 16.dp else 16.dp,
+                end = if (isTv) 16.dp else 16.dp,
                 top = if (isTv) 4.dp else 8.dp,
                 bottom = if (isTv) 32.dp else 96.dp,
             ),
@@ -1381,8 +1433,9 @@ private fun SectionTitle(text: String) {
 @Composable
 private fun MineEntryIcon(kind: String) {
     val tint = MaterialTheme.colorScheme.onSurface
+    val isTv = LocalIsTv.current
     Box(
-        Modifier.size(46.dp).clip(CircleShape)
+        Modifier.size(if (isTv) 38.dp else 46.dp).clip(CircleShape)
             .background(
                 MaterialTheme.colorScheme.onSurface.copy(
                     alpha = if (glassDark()) 0.14f else 0.07f,
@@ -1390,7 +1443,7 @@ private fun MineEntryIcon(kind: String) {
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(24.dp)) {
+        Canvas(Modifier.size(if (isTv) 20.dp else 24.dp)) {
             val w = size.width
             val h = size.height
             fun x(f: Float) = w * f
@@ -1530,7 +1583,10 @@ private fun MineEntryCard(
     )
     Column(
         Modifier.fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .padding(
+                horizontal = 16.dp,
+                vertical = if (isTv) 3.dp else 4.dp,
+            )
             .clip(RoundedCornerShape(20.dp))
             .background(iosCardColor())
             .border(
@@ -1549,18 +1605,29 @@ private fun MineEntryCard(
                     },
                 )
                 .clickable { onToggle() }
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(
+                    horizontal = 16.dp,
+                    vertical = if (isTv) 8.dp else 12.dp,
+                ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             MineEntryIcon(kind)
-            Spacer(Modifier.width(16.dp))
+            Spacer(Modifier.width(if (isTv) 14.dp else 16.dp))
             Column(
                 Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                verticalArrangement = Arrangement.spacedBy(
+                    if (isTv) 2.dp else 3.dp,
+                ),
             ) {
-                Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    subtitle, fontSize = 13.sp, maxLines = 1,
+                    title,
+                    fontSize = if (isTv) 15.sp else 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    subtitle,
+                    fontSize = if (isTv) 12.sp else 13.sp,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -2082,9 +2149,18 @@ fun MineScreen(
         mutableStateOf(UpdateChecker.checkEnabled(mineContext))
     }
     UpdateFlowDialog(updateFlow)
+    // TV 限宽居中不拉满；顶部视口留边，滚动行不贴顶栏被切
+    Box(
+        Modifier.fillMaxSize(),
+        contentAlignment = Alignment.TopCenter,
+    ) {
     Column(
-        Modifier.fillMaxSize()
-            .padding(horizontal = if (isTv) 120.dp else 0.dp)
+        Modifier.widthIn(max = if (isTv) 900.dp else 10000.dp)
+            .fillMaxWidth()
+            .padding(
+                top = if (isTv) 14.dp else 0.dp,
+                bottom = if (isTv) 8.dp else 0.dp,
+            )
             .verticalScroll(rememberScrollState()),
     ) {
         // 360 顶部紧凑：不再留54dp标题行，账号卡直接顶上
@@ -3278,6 +3354,7 @@ fun MineScreen(
             }
         }
         Spacer(Modifier.height(if (isTv) 24.dp else 96.dp))
+    }
     }
 }
 

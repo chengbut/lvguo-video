@@ -297,6 +297,8 @@ fun DetailScreen(
         // 266 设备自适应边距：窄屏 12 / 常规 16 / 宽屏 24，
         // 不再所有设备写死 16 挤成一团或空得过分
         val pagePad = when {
+            // TV 在全局 overscan(48) 内再垫 32，海报/选集不贴边
+            isTv -> 32.dp
             maxWidth >= 600.dp -> 24.dp
             maxWidth >= 360.dp -> 16.dp
             else -> 12.dp
@@ -730,6 +732,8 @@ fun DetailScreen(
                             "选集（${chapters.size}）"
                         },
                         fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                        color = if (isTv) Color.White
+                            else MaterialTheme.colorScheme.onSurface,
                     )
                     Spacer(Modifier.weight(1f))
                     // 275 下载入口从底部胶囊挪到选集标题行，
@@ -803,7 +807,8 @@ fun DetailScreen(
                     }
                     Text(
                         if (descending) "倒序" else "正序",
-                        fontSize = 13.sp, color = primary,
+                        fontSize = 13.sp,
+                        color = if (isTv) Color.White else primary,
                         modifier = Modifier
                             .tvFocusHighlight(RoundedCornerShape(6.dp))
                             .heightIn(min = 44.dp)
@@ -988,7 +993,7 @@ fun DetailScreen(
                 // 266 底部避让按设备算：双胶囊高约 52 + 上下
                 // 间距 16 + 导航栏 inset，末行选集不被遮挡，
                 // 也不再写死 112 在手势条设备上空一大截
-                Spacer(Modifier.height(if (isTv) 24.dp else 76.dp + navBottom))
+                Spacer(Modifier.height(if (isTv) 56.dp else 76.dp + navBottom))
             }
         }
       }
