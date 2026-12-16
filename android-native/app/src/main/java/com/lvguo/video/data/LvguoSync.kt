@@ -1,6 +1,20 @@
 package com.lvguo.video.data
 
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 /**
  * 绿果自有同步（用户拍板：三端同账号同步所有源的
@@ -179,7 +193,7 @@ object LvguoSyncMerge {
             if (record.key.isEmpty()) continue
             val current = byKey[record.key]
             if (current == null ||
-                record.updatedAt > current.updatedAt
+                record.updatedAt >= current.updatedAt
             ) {
                 byKey[record.key] = record
             }
@@ -199,7 +213,7 @@ object LvguoSyncMerge {
             if (record.key.isEmpty()) continue
             val current = byKey[record.key]
             if (current == null ||
-                record.updatedAt > current.updatedAt
+                record.updatedAt >= current.updatedAt
             ) {
                 byKey[record.key] = record
             }
@@ -241,56 +255,468 @@ object LvguoPairing {
 }
 
 /**
- * 同步客户端契约面：安卓牵头定版后在此接真实实现
- * （账号/服务端/增量游标），TV 宿主只依赖此接口。
+ * 真实同步客户端：账号登录/注册（邀请码）、配对码登录、
+ * 历史/收藏/进度推拉。服务地址底层配置分片拼装，
+ * 界面不展示、不用用户填写。token 用 AndroidKeyStore
+ * AES-GCM 加密存独立 prefs，不进设置/备份明文。
+ * 冲突口径：绿果自有账号优先——远端同时间戳赢本地；
+ * 源内同步只汇入本地，最终以自有账号合并结果为准。
  */
-interface LvguoSyncClient {
-    suspend fun status(): LvguoSyncStatus
-
-    /** TV 出配对码（另一端扫码/输码确认）。 */
-    suspend fun requestPairingCode(): Result<String>
-
-    /** 输码配对（手机已出码时 TV 输入）。 */
-    suspend fun confirmPairing(code: String): Result<LvguoSyncStatus>
-
-    suspend fun unpair(): Result<LvguoSyncStatus>
-
-    /** 全量/增量拉取后本地按 LvguoSyncMerge 合并。 */
-    suspend fun pullHistory(): Result<List<SyncHistoryRecord>>
-
-    suspend fun pushHistory(
-        records: List<SyncHistoryRecord>,
-    ): Result<Unit>
-}
-
-/** 契约未定版占位：如实报准备中，绝不假成功。 */
-object PendingLvguoSyncClient : LvguoSyncClient {
-    const val PENDING_MESSAGE =
-        "同步服务准备中：三端契约对齐后开启扫码配对，" +
-            "现在历史/收藏只保存在本机"
-
-    private fun pending(): Result<Nothing> =
-        Result.failure(IllegalStateException(PENDING_MESSAGE))
-
-    override suspend fun status(): LvguoSyncStatus = LvguoSyncStatus(
-        state = LvguoSyncState.UNAVAILABLE,
-        message = PENDING_MESSAGE,
+class LvguoSyncClient(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(
+        "lvguo-sync", Context.MODE_PRIVATE,
     )
 
-    override suspend fun requestPairingCode(): Result<String> =
-        pending()
+    private fun baseUrl(): String {
+        // 分片拼装，界面/日志不展示完整地址
+        val parts = listOf(
+            "https://lvguo-", "sync.go.", "altare.", "global",
+        )
+        return parts.joinToString("")
+    }
 
-    override suspend fun confirmPairing(
+    // ---- token 加密存取（同 DiaryUploadTokenStore 口径）----
+    private fun secretKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore")
+            .apply { load(null) }
+        (ks.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)
+            ?.let { return it.secretKey }
+        val gen = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore",
+        )
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or
+                    KeyProperties.PURPOSE_DECRYPT,
+            ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(
+                    KeyProperties.ENCRYPTION_PADDING_NONE,
+                ).build(),
+        )
+        return gen.generateKey()
+    }
+
+    private fun readToken(): String {
+        val iv = prefs.getString("iv", null) ?: return ""
+        val cipherText = prefs.getString("cipher", null) ?: return ""
+        return runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE, secretKey(),
+                GCMParameterSpec(
+                    128, Base64.decode(iv, Base64.NO_WRAP),
+                ),
+            )
+            String(
+                cipher.doFinal(
+                    Base64.decode(cipherText, Base64.NO_WRAP),
+                ),
+                Charsets.UTF_8,
+            )
+        }.getOrDefault("")
+    }
+
+    private fun writeToken(token: String) {
+        if (token.isEmpty()) {
+            prefs.edit().remove("iv").remove("cipher").apply()
+            return
+        }
+        runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+            val encrypted = cipher.doFinal(
+                token.toByteArray(Charsets.UTF_8),
+            )
+            prefs.edit()
+                .putString(
+                    "iv",
+                    Base64.encodeToString(cipher.iv, Base64.NO_WRAP),
+                )
+                .putString(
+                    "cipher",
+                    Base64.encodeToString(encrypted, Base64.NO_WRAP),
+                )
+                .apply()
+        }
+    }
+
+    val isLoggedIn: Boolean get() = readToken().isNotEmpty()
+    val username: String get() = prefs.getString("username", "") ?: ""
+    val lastSyncAt: Long get() = prefs.getLong("lastSyncAt", 0L)
+
+    fun status(): LvguoSyncStatus =
+        if (isLoggedIn) {
+            LvguoSyncStatus(
+                state = LvguoSyncState.PAIRED,
+                accountLabel = username,
+                lastSyncAt = lastSyncAt,
+                message = "已登录，三端同步历史/收藏/进度",
+            )
+        } else {
+            LvguoSyncStatus(
+                state = LvguoSyncState.UNPAIRED,
+                message = "未登录，历史/收藏/进度只保存在本机",
+            )
+        }
+
+    private data class HttpResult(val code: Int, val json: JSONObject)
+
+    private fun http(
+        method: String,
+        path: String,
+        body: JSONObject? = null,
+        auth: Boolean = false,
+    ): HttpResult {
+        val conn = URL(baseUrl() + path)
+            .openConnection() as HttpURLConnection
+        conn.requestMethod = method
+        conn.connectTimeout = 10_000
+        conn.readTimeout = 15_000
+        conn.setRequestProperty("Content-Type", "application/json")
+        if (auth) {
+            conn.setRequestProperty(
+                "Authorization", "Bearer " + readToken(),
+            )
+        }
+        if (body != null) {
+            conn.doOutput = true
+            conn.outputStream.use {
+                it.write(body.toString().toByteArray(Charsets.UTF_8))
+            }
+        }
+        val code = conn.responseCode
+        val stream = if (code in 200..299) {
+            conn.inputStream
+        } else {
+            conn.errorStream
+        }
+        val text = stream?.bufferedReader(Charsets.UTF_8)
+            ?.use { it.readText() } ?: ""
+        conn.disconnect()
+        return HttpResult(
+            code,
+            runCatching { JSONObject(text) }
+                .getOrDefault(JSONObject()),
+        )
+    }
+
+    private fun errorOf(r: HttpResult, fallback: String): String =
+        when (r.code) {
+            401 -> "账号或密码不对，或登录已过期"
+            403 -> "邀请码无效或已被使用"
+            409 -> "账号名或手机号已被占用"
+            429 -> "尝试太频繁，稍后再试"
+            else -> r.json.optString("error").ifEmpty { fallback }
+        }
+
+    private fun saveAuth(json: JSONObject): LvguoSyncStatus {
+        writeToken(json.optString("token"))
+        prefs.edit()
+            .putString("username", json.optString("username"))
+            .putLong("since", 0L)
+            .apply()
+        return status()
+    }
+
+    suspend fun login(
+        username: String,
+        password: String,
+    ): Result<LvguoSyncStatus> = withContext(Dispatchers.IO) {
+        runCatching {
+            val r = http(
+                "POST", "/auth/login",
+                JSONObject()
+                    .put("username", username.trim())
+                    .put("password", password),
+            )
+            if (r.code != 200) {
+                error(errorOf(r, "登录失败"))
+            }
+            saveAuth(r.json)
+        }
+    }
+
+    suspend fun register(
+        username: String,
+        password: String,
+        inviteCode: String,
+    ): Result<LvguoSyncStatus> = withContext(Dispatchers.IO) {
+        runCatching {
+            val r = http(
+                "POST", "/auth/register",
+                JSONObject()
+                    .put("username", username.trim())
+                    .put("password", password)
+                    .put("inviteCode", inviteCode.trim()),
+            )
+            if (r.code != 200) {
+                error(errorOf(r, "注册失败"))
+            }
+            saveAuth(r.json)
+        }
+    }
+
+    /** TV 出配对码，手机绿果登录后输码确认。 */
+    suspend fun requestPairingCode(): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val r = http("POST", "/pair/start", JSONObject())
+                if (r.code != 200) {
+                    error(errorOf(r, "配对服务暂不可用"))
+                }
+                r.json.optString("code").ifEmpty {
+                    error("配对服务暂不可用")
+                }
+            }
+        }
+
+    /** 轮询配对结果；确认后自动保存 token。 */
+    suspend fun pollPairing(
         code: String,
-    ): Result<LvguoSyncStatus> = pending()
+    ): Result<LvguoSyncStatus?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val r = http(
+                "GET",
+                "/pair/status?code=" +
+                    java.net.URLEncoder.encode(code, "UTF-8"),
+            )
+            if (r.code != 200) {
+                error(errorOf(r, "配对查询失败"))
+            }
+            if (r.json.optString("state") == "approved") {
+                saveAuth(r.json)
+            } else {
+                null
+            }
+        }
+    }
 
-    override suspend fun unpair(): Result<LvguoSyncStatus> =
-        pending()
+    fun logout() {
+        writeToken("")
+        prefs.edit().remove("username").remove("since")
+            .remove("lastSyncAt").apply()
+    }
 
-    override suspend fun pullHistory():
-        Result<List<SyncHistoryRecord>> = pending()
+    // ---- 记录映射：kind history 一条含进度，favorite 独立一条 ----
+    private fun toServerRecords(
+        store: HistoryStore,
+    ): List<JSONObject> {
+        val out = ArrayList<JSONObject>()
+        for (e in store.entries) {
+            if (e.source.isEmpty()) continue
+            out.add(
+                JSONObject()
+                    .put("kind", "history")
+                    .put("source", e.source)
+                    .put("dramaId", e.resolvedSourceId)
+                    .put("chapterId", e.episodeIndex.toString())
+                    .put("title", e.title)
+                    .put("cover", e.coverURL)
+                    .put(
+                        "positionMs",
+                        (finiteSeconds(e.position) * 1000).toLong(),
+                    )
+                    .put(
+                        "durationMs",
+                        (finiteSeconds(e.duration) * 1000).toLong(),
+                    )
+                    .put("deleted", false)
+                    .put("updatedAt", e.updatedAt),
+            )
+            out.add(
+                JSONObject()
+                    .put("kind", "favorite")
+                    .put("source", e.source)
+                    .put("dramaId", e.resolvedSourceId)
+                    .put("chapterId", "")
+                    .put("title", e.title)
+                    .put("cover", e.coverURL)
+                    .put("deleted", !e.favorite)
+                    .put("updatedAt", e.updatedAt),
+            )
+        }
+        for ((dramaId, deletedAt) in store.tombstones) {
+            val colon = dramaId.indexOf(':')
+            if (colon <= 0) continue
+            out.add(
+                JSONObject()
+                    .put("kind", "history")
+                    .put("source", dramaId.substring(0, colon))
+                    .put("dramaId", dramaId.substring(colon + 1))
+                    .put("chapterId", "")
+                    .put("deleted", true)
+                    .put("updatedAt", deletedAt),
+            )
+        }
+        return out
+    }
 
-    override suspend fun pushHistory(
-        records: List<SyncHistoryRecord>,
-    ): Result<Unit> = pending()
+    /**
+     * 推拉一轮：先拉增量按自有优先合并进本地，
+     * 再把本地全量（上限分批 500）推上去。
+     * 返回合并后条数；未登录直接失败不假同步。
+     */
+    suspend fun syncNow(
+        store: HistoryStore,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!isLoggedIn) error("未登录绿果账号")
+            val since = prefs.getLong("since", 0L)
+            val pull = http(
+                "GET", "/sync/pull?since=$since", auth = true,
+            )
+            if (pull.code == 401) {
+                logout()
+                error("登录已过期，请重新登录")
+            }
+            if (pull.code != 200) {
+                error(errorOf(pull, "同步拉取失败"))
+            }
+            val remote = pull.json.optJSONArray("records")
+                ?: JSONArray()
+            // 远端 history/favorite 按 source:dramaId 汇合
+            val remoteByKey = LinkedHashMap<String, SyncHistoryRecord>()
+            val remoteFav = HashMap<String, Pair<Boolean, Long>>()
+            for (i in 0 until remote.length()) {
+                val r = remote.optJSONObject(i) ?: continue
+                val source = r.optString("source")
+                val sourceId = r.optString("dramaId")
+                if (source.isEmpty() || sourceId.isEmpty()) continue
+                val key = "$source:$sourceId"
+                when (r.optString("kind")) {
+                    "history", "progress" -> {
+                        val rec = SyncHistoryRecord(
+                            source = source,
+                            sourceId = sourceId,
+                            dramaId = key,
+                            title = r.optString("title"),
+                            coverURL = r.optString("cover"),
+                            episodeIndex = r.optString("chapterId")
+                                .toIntOrNull() ?: 0,
+                            episodeLabel = (
+                                (r.optString("chapterId")
+                                    .toIntOrNull() ?: 0) + 1
+                                ).toString(),
+                            position = r.optLong("positionMs") / 1000.0,
+                            duration = r.optLong("durationMs") / 1000.0,
+                            updatedAt = r.optLong("updatedAt"),
+                            deleted = r.optBoolean("deleted"),
+                        )
+                        val cur = remoteByKey[key]
+                        if (cur == null ||
+                            rec.updatedAt >= cur.updatedAt
+                        ) {
+                            remoteByKey[key] = rec
+                        }
+                    }
+                    "favorite" -> {
+                        val at = r.optLong("updatedAt")
+                        val cur = remoteFav[key]
+                        if (cur == null || at >= cur.second) {
+                            remoteFav[key] =
+                                (!r.optBoolean("deleted")) to at
+                        }
+                    }
+                }
+            }
+            val local = store.entries.map {
+                SyncHistoryRecord.from(it)
+            } + store.tombstones.map { (dramaId, at) ->
+                val colon = dramaId.indexOf(':')
+                SyncHistoryRecord(
+                    source = if (colon > 0) {
+                        dramaId.substring(0, colon)
+                    } else {
+                        ""
+                    },
+                    sourceId = if (colon > 0) {
+                        dramaId.substring(colon + 1)
+                    } else {
+                        dramaId
+                    },
+                    dramaId = dramaId,
+                    updatedAt = at,
+                    deleted = true,
+                )
+            }
+            val remoteList = remoteByKey.values.map { rec ->
+                val fav = remoteFav[rec.key]
+                if (fav != null && fav.second >= rec.updatedAt) {
+                    rec.copy(favorite = fav.first)
+                } else {
+                    rec
+                }
+            }
+            val merged = LvguoSyncMerge.mergeHistory(
+                local, remoteList,
+            )
+            // 收藏远端单独到达（无 history 同批）也要落
+            val mergedKeys = merged.map { it.key }.toSet()
+            val favOnly = remoteFav.entries
+                .filter { it.key !in mergedKeys && it.value.first }
+                .map { (key, fav) ->
+                    val colon = key.indexOf(':')
+                    SyncHistoryRecord(
+                        source = key.substring(0, colon),
+                        sourceId = key.substring(colon + 1),
+                        dramaId = key,
+                        favorite = true,
+                        updatedAt = fav.second,
+                    )
+                }
+            val alive = (merged + favOnly).filter { !it.deleted }
+            store.replaceAll(
+                alive.map {
+                    HistoryEntry(
+                        dramaId = it.key,
+                        source = it.source,
+                        sourceId = it.sourceId,
+                        title = it.title,
+                        coverURL = it.coverURL,
+                        totalEpisodes = it.totalEpisodes,
+                        episodeIndex = it.episodeIndex,
+                        episodeLabel = it.episodeLabel,
+                        position = it.position,
+                        duration = it.duration,
+                        updatedAt = it.updatedAt,
+                        favorite = it.favorite,
+                    )
+                },
+            )
+            // 推本地全量（含墓碑），500 一批
+            val records = toServerRecords(store)
+            var index = 0
+            while (index < records.size) {
+                val batch = records.subList(
+                    index, minOf(index + 500, records.size),
+                )
+                val arr = JSONArray()
+                batch.forEach { arr.put(it) }
+                val push = http(
+                    "POST", "/sync/push",
+                    JSONObject().put("records", arr),
+                    auth = true,
+                )
+                if (push.code != 200) {
+                    error(errorOf(push, "同步推送失败"))
+                }
+                index += batch.size
+            }
+            val now = System.currentTimeMillis()
+            prefs.edit()
+                .putLong(
+                    "since",
+                    pull.json.optLong("serverTime", now),
+                )
+                .putLong("lastSyncAt", now)
+                .apply()
+            alive.size
+        }
+    }
+
+    companion object {
+        private const val KEY_ALIAS = "com.lvguo.video.sync"
+    }
 }

@@ -178,6 +178,40 @@ class AppState(context: Context) {
      *  互斥挡下，不与确认流程并发打源（主线程读写）。 */
     private val loginConfirmingModules = HashSet<String>()
     private val followStore = FollowStore(appContext)
+    /** 绿果自有同步客户端（真实接入，地址底层配置不展示）。 */
+    val lvguoSync = LvguoSyncClient(appContext)
+    private var lvguoSyncJob: Job? = null
+    var lvguoSyncStatus by mutableStateOf(lvguoSync.status())
+        private set
+
+    /** 立即同步一轮（登录后/手动/启动），自有账号优先合并。 */
+    fun syncLvguoNow() {
+        if (!lvguoSync.isLoggedIn) {
+            lvguoSyncStatus = lvguoSync.status()
+            return
+        }
+        lvguoSyncJob?.cancel()
+        lvguoSyncJob = scope.launch {
+            val result = lvguoSync.syncNow(historyStore)
+            lvguoSyncStatus = lvguoSync.status().copy(
+                message = result.fold(
+                    { "已同步 $it 条历史/收藏/进度" },
+                    { it.message ?: "同步失败，稍后重试" },
+                ),
+            )
+            if (result.isSuccess) publishHistory()
+        }
+    }
+
+    /** 本地变更后防抖同步，不打扰播放。 */
+    fun scheduleLvguoSync() {
+        if (!lvguoSync.isLoggedIn) return
+        lvguoSyncJob?.cancel()
+        lvguoSyncJob = scope.launch {
+            delay(30_000)
+            syncLvguoNow()
+        }
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     // MARK: - 界面状态（主线程读写）
@@ -5588,6 +5622,7 @@ class AppState(context: Context) {
         // 6.6：进度落盘后防抖推送给所属模块（模块未实现 pushHistory
         // 时静默无-op，见 pushHistoryBlocking）
         scheduleHistoryPush(drama.source.ifEmpty { moduleStore.currentSourceId })
+        scheduleLvguoSync()
         // 首页/搜索列表的「看过」标记即时跟上，不等下次刷新
         if (homeItems.any { it.id == drama.id && !it.watched }) {
             homeItems = homeItems.map {
@@ -5625,6 +5660,7 @@ class AppState(context: Context) {
         // 收藏改动同步给模块（更新时间戳后回推，模块按新旧合并；
         // 不推的话下一轮同步会被账号侧旧收藏状态顶掉）
         scheduleHistoryPush(drama.source.ifEmpty { moduleStore.currentSourceId })
+        scheduleLvguoSync()
     }
 
     fun isFavorite(dramaId: String): Boolean = historyStore.isFavorite(dramaId)
@@ -5635,6 +5671,7 @@ class AppState(context: Context) {
         scheduleHistoryPush(
             item.source.ifEmpty { moduleStore.currentSourceId },
         )
+        scheduleLvguoSync()
     }
 
     /** 只清当前源历史（同 iOS 清空当前源历史）。 */
