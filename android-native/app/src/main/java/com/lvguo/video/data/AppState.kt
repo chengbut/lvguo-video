@@ -166,6 +166,10 @@ class AppState(context: Context) {
      *  accountActionRunning 一起构成「登录进行中」，期间
      *  feed 预载降级让路，见 pauseFeedPreloadForLogin）。 */
     private var loginSessionConfirming = false
+    /** 379 账号确认中集合（模块 id）：关页核验/已登录
+     *  复查/短信核验/退出确认期间，同模块再点登录/退出
+     *  互斥挡下，不与确认流程并发打源（主线程读写）。 */
+    private val loginConfirmingModules = HashSet<String>()
     private val followStore = FollowStore(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -803,11 +807,23 @@ class AppState(context: Context) {
         diaryUploader.bootstrap()
         // 378 我的设备：启动后延迟上报本机（节流在
         // DiaryUploader 内，版本变或隔 6 小时才真发）
+        // 379 启动 8 秒模块列表可能还没发布（publishModules
+        // 在另一协程 IO 后）：空模块行不上报——reportDevice
+        // 会写 6 小时节流时间戳，空行被锁死。等模块就绪
+        // 再报（至多约 10 分钟）；仍为空（无模块/安装失败）
+        // 本次不上报、不写节流，下次启动再报
         scope.launch {
             delay(8_000)
-            val modulesText = modules
-                .joinToString("、") { "${it.name} ${it.version}" }
-            diaryUploader.reportDevice(modulesText)
+            var waitedMs = 0L
+            while (modules.isEmpty() && waitedMs < 600_000L) {
+                delay(15_000)
+                waitedMs += 15_000L
+            }
+            if (modules.isNotEmpty()) {
+                val modulesText = modules
+                    .joinToString("、") { "${it.name} ${it.version}" }
+                diaryUploader.reportDevice(modulesText)
+            }
         }
         if (settings.diaryUploadEnabled &&
             diaryTokenDraft.isNotEmpty() &&
@@ -1306,7 +1322,7 @@ class AppState(context: Context) {
                 selectedCategoryId = ""
                 homeHasMore = false
                 homeWarning =
-                    "还没有可用源模块，去「我的 → 资源模块管理」安装"
+                    "还没有可用源模块，去「我的 → 资源」安装"
                 homeLoading = false
                 return@launch
             }
@@ -6213,7 +6229,7 @@ class AppState(context: Context) {
                         else -> {
                             moduleCatalogError =
                                 "商店里没有可默认安装的非成人模块，" +
-                                    "请在资源页模块商店手动选择"
+                                    "请在「我的 → 资源」模块商店手动选择"
                             message = moduleCatalogError
                         }
                     }
@@ -6712,6 +6728,16 @@ class AppState(context: Context) {
             message = "「${target.name}」不支持账号登录/历史同步"
             return
         }
+        // 379 确认期互斥：同模块登录核验/退出确认中
+        // （或登录入口唤起中）再点登录/退出直接挡下，
+        // 不与确认流程并发打源、不误触发退出
+        if (target.id in loginConfirmingModules ||
+            target.id in accountActionRunning
+        ) {
+            message = "正在核验「${accountName.ifEmpty { target.name }}」" +
+                "登录状态，请稍候…"
+            return
+        }
         val slotLoggedIn = if (accountId.isNotEmpty()) {
             accountProfiles[target.id]?.accounts
                 ?.firstOrNull { it.id == accountId }?.loggedIn == true
@@ -6817,9 +6843,26 @@ class AppState(context: Context) {
                     },
                 )
                 // 355 防互踢：源回 alreadyLoggedIn 不开页
+                // 379 不查槽位不报已核验：回源 status 查
+                // 目标槽位（单账号查顶层）通过才写已核验，
+                // 查不到明说未核验到
                 if (ModuleJson.bool(dict?.opt("alreadyLoggedIn")) || ModuleJson.bool(dict?.opt("skipLoginPage"))) {
-                    message = "「${accountName.ifEmpty { target.name }}」" +
-                        "已登录（已核验）"
+                    val who = accountName.ifEmpty { target.name }
+                    message = "正在核验「$who」登录状态…"
+                    loginConfirmingModules.add(target.id)
+                    val verified = try {
+                        withContext(Dispatchers.IO) {
+                            verifyStatusBlocking(target.id, accountId)
+                        }
+                    } finally {
+                        loginConfirmingModules.remove(target.id)
+                    }
+                    message = if (verified) {
+                        "「$who」已登录（已核验）"
+                    } else {
+                        "未核验到「$who」登录：模块称已登录但" +
+                            "状态复查未确认，请重试"
+                    }
                     refreshAccountStatus(target.id)
                     return@launch
                 }
@@ -7037,6 +7080,30 @@ class AppState(context: Context) {
                 if (!loggedIn) {
                     throw ModuleException("登录未完成，请重试")
                 }
+                // 379 短信登录同门终局复查：验码回 loggedIn
+                // 只是提示，status 复查通过才写登录态/报
+                // 成功，不乐观写 loggedIn=true（单账号同
+                // 口径）；未核验到保留弹窗明说，不假报
+                smsLoginNotice = "正在核验登录状态…"
+                loginConfirmingModules.add(target.id)
+                val verified = try {
+                    withContext(Dispatchers.IO) {
+                        verifyStatusBlocking(target.id, "")
+                    }
+                } finally {
+                    loginConfirmingModules.remove(target.id)
+                }
+                if (!verified) {
+                    smsLoginNotice = ""
+                    smsLoginError = "未核验到「${target.name}」登录：" +
+                        "状态复查未确认，请稍后重试或改用网页登录"
+                    DiaryStore.add(
+                        "原生短信登录：模块 ${target.id} 未核验到" +
+                            "（status 复查未确认）",
+                    )
+                    refreshAccountStatus(target.id)
+                    return@launch
+                }
                 DiaryStore.add(
                     "原生短信登录：模块 ${target.id} 登录成功",
                 )
@@ -7051,10 +7118,14 @@ class AppState(context: Context) {
                 smsLoginRequest = null
                 smsLoginNotice = ""
                 clearSourceCooldown(target.id)
-                message = "「${target.name}」登录成功"
                 refreshAccountStatus(target.id)
+                // 379 成功文案作 sync 前缀，不被同步提示覆盖
+                val successText =
+                    "「${target.name}」登录成功（已核验）"
                 if (hasHistoryCapability(manifestFor(target.id))) {
-                    syncHistory(target)
+                    syncHistory(target, successText)
+                } else {
+                    message = successText
                 }
                 resumeFeedPreloadAfterLogin()
             } catch (e: CancellationException) {
@@ -7186,6 +7257,14 @@ class AppState(context: Context) {
             message = "「${module.name}」不支持账号登录"
             return
         }
+        // 379 确认期互斥：核验中不许并发退出；退出
+        // 本身也进确认集合，期间再点登录/退出挡下
+        if (module.id in loginConfirmingModules) {
+            message = "正在核验「${accountName.ifEmpty { module.name }}」" +
+                "登录状态，请稍候…"
+            return
+        }
+        loginConfirmingModules.add(module.id)
         message = "正在退出「${module.name}」登录…"
         scope.launch {
             try {
@@ -7288,6 +7367,8 @@ class AppState(context: Context) {
                 DiaryStore.add("模块退出登录失败：模块 ${module.id}（${e.message}）")
                 message = "退出登录失败：${e.message ?: "未知错误"}"
                 refreshAccountStatus(module.id)
+            } finally {
+                loginConfirmingModules.remove(module.id)
             }
         }
     }
@@ -7306,6 +7387,7 @@ class AppState(context: Context) {
         // 确认期间继续算登录进行中：feed 预载保持让路，
         // 退避重试不与预载争抢（日记 #223）
         loginSessionConfirming = true
+        loginConfirmingModules.add(request.moduleId)
         pauseFeedPreloadForLogin()
         // 378 登录核验：关页不直接报成功，先回源查
         // 该平台状态，查到才报成功
@@ -7436,9 +7518,40 @@ class AppState(context: Context) {
                     delay(retryDelayMs)
                     outcome = pullWithinBudget()
                 }
+                // 379 终局复查：import/pull 回登录只是提示
+                // （顶层/任一槽位都可能冒充目标平台），回源
+                // status 查目标 accountId 槽位 loggedIn 才
+                // 报成功；复查同样吃 60s 总预算，到点未
+                // 确认按未核验到处理，不假报、不清 cookie、
+                // 不同步
+                var verified = false
+                if (outcome.loggedIn && !budgetExhausted) {
+                    val remainingMs = confirmDeadlineMs -
+                        System.currentTimeMillis()
+                    if (remainingMs > 0L) {
+                        val verifyDeferred =
+                            scope.async(Dispatchers.IO) {
+                                verifyStatusBlocking(
+                                    request.moduleId,
+                                    request.accountId,
+                                )
+                            }
+                        verified = withTimeoutOrNull(remainingMs) {
+                            verifyDeferred.await()
+                        } ?: run {
+                            verifyDeferred.cancel()
+                            budgetExhausted = true
+                            DiaryStore.add(
+                                "登录终局复查总预算到点（60s），" +
+                                    "放弃等待，按未核验到处理",
+                            )
+                            false
+                        }
+                    }
+                }
                 refreshAccountStatus(request.moduleId)
                 when {
-                    outcome.loggedIn -> {
+                    outcome.loggedIn && verified -> {
                         clearSourceCooldown(request.moduleId)
                         // 355 cookie 只留模块一份：导入确认后
                         // 清 WebView 副本，防两份会话分叉互踢
@@ -7460,11 +7573,18 @@ class AppState(context: Context) {
                                 manifestFor(request.moduleId),
                             )
                         ) {
-                            message = "「$verifyName」登录成功" +
-                                "（已核验），正在同步历史…"
-                            modules.firstOrNull {
+                            // 379 成功文案作 sync 前缀，
+                            // 不被「正在同步…」覆盖
+                            val successText =
+                                "「$verifyName」登录成功（已核验）"
+                            val syncTarget = modules.firstOrNull {
                                 it.id == request.moduleId
-                            }?.let { syncHistory(it) }
+                            }
+                            if (syncTarget != null) {
+                                syncHistory(syncTarget, successText)
+                            } else {
+                                message = successText
+                            }
                         } else {
                             message = "「$verifyName」登录成功（已核验）"
                         }
@@ -7477,6 +7597,11 @@ class AppState(context: Context) {
                                 },
                         )
                     }
+                    outcome.loggedIn -> message =
+                        "未核验到「$verifyName」登录：模块已收到" +
+                            "登录会话，但状态复查未确认目标账号" +
+                            "已登录。稍后点「同步历史」即可接回；" +
+                            "也可以重新打开登录页再试"
                     outcome.reason == "no-account-capability" ->
                         message = "「${request.moduleName}」" +
                             "不支持账号登录"
@@ -7493,6 +7618,7 @@ class AppState(context: Context) {
                 }
             } finally {
                 loginSessionConfirming = false
+                loginConfirmingModules.remove(request.moduleId)
                 resumeFeedPreloadAfterLogin()
             }
         }
@@ -7540,6 +7666,115 @@ class AppState(context: Context) {
         }
         // 业务拒绝明确不重试（其余未知失败也不盲重试）
         return false
+    }
+
+    /**
+     * 379 多账号槽位按 id 合并：新槽位替换同 id 旧值，
+     * 缺失槽位保留旧值、新出现的槽位追加在后。status
+     * 部分回 accounts 时不整份替换误伤另两家。
+     */
+    private fun mergeAccountSlots(
+        old: List<ModuleAccountSlot>,
+        new: List<ModuleAccountSlot>,
+    ): List<ModuleAccountSlot> {
+        if (old.isEmpty()) return new
+        if (new.isEmpty()) return old
+        val merged = old.toMutableList()
+        for (slot in new) {
+            val index = merged.indexOfFirst { it.id == slot.id }
+            if (index >= 0) {
+                merged[index] = slot
+            } else {
+                merged.add(slot)
+            }
+        }
+        return merged
+    }
+
+    /**
+     * 379 登录终局复查（后台线程调用）：回源查 status，
+     * accountId 非空只认 status.accounts/platforms 中
+     * 目标槽位 loggedIn——槽位列表缺失/目标槽位缺失
+     * 一律未核验到，顶层 loggedIn 与别家已登录都不
+     * 冒充；单账号（accountId 空）认顶层 loggedIn
+     * （无顶层字段时认任一槽位，单账号源槽位即自身）。
+     * 退避重试至多 3 次（间隔 1.5s/3s，同现有退避
+     * 量级），查不到返回 false 由调用方明说未核验到，
+     * 不假报成功。日记只记模块/平台/结果/尝试次数，
+     * 绝不记会话值；只查同一模块 status，不扇出。
+     */
+    private fun verifyStatusBlocking(
+        moduleId: String,
+        accountId: String,
+    ): Boolean {
+        val engine = moduleStore.engineFor(moduleId)
+        var attempts = 0
+        var verified = false
+        if (engine != null) {
+            val retryDelaysMs = listOf(1_500L, 3_000L)
+            for (attempt in 0..retryDelaysMs.size) {
+                if (attempt > 0) {
+                    try {
+                        Thread.sleep(retryDelaysMs[attempt - 1])
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+                attempts++
+                verified = runCatching {
+                    val data = unwrapAccountEnvelope(
+                        engine.accountEntry("status"),
+                    ) as? JSONObject ?: return@runCatching false
+                    val candidates = listOfNotNull(
+                        data,
+                        data.optJSONObject("user"),
+                        data.optJSONObject("profile"),
+                        data.optJSONObject("account"),
+                        data.optJSONObject("data"),
+                        data.optJSONObject("raw"),
+                    )
+                    val slots = candidates
+                        .firstNotNullOfOrNull { candidate ->
+                            ModuleAccountSlot.parseList(
+                                candidate.opt("accounts")
+                                    ?: candidate.opt("platforms"),
+                            ).takeIf { it.isNotEmpty() }
+                        } ?: emptyList()
+                    if (accountId.isNotEmpty()) {
+                        slots.firstOrNull { it.id == accountId }
+                            ?.loggedIn == true
+                    } else {
+                        val topLoggedIn = candidates
+                            .firstNotNullOfOrNull { candidate ->
+                                if (candidate.has("loggedIn") &&
+                                    candidate.opt("loggedIn") !==
+                                    JSONObject.NULL
+                                ) {
+                                    ModuleJson.bool(
+                                        candidate.opt("loggedIn"),
+                                    )
+                                } else {
+                                    null
+                                }
+                            } ?: false
+                        topLoggedIn || slots.any { it.loggedIn }
+                    }
+                }.getOrDefault(false)
+                if (verified) break
+            }
+        }
+        DiaryStore.add(
+            "登录终局复查：模块 $moduleId" +
+                (if (accountId.isNotEmpty()) {
+                    " 平台 $accountId"
+                } else {
+                    ""
+                }) + " 结果=" +
+                (if (verified) "通过" else "未核验到") +
+                " 尝试=$attempts",
+        )
+        return verified
     }
 
     /**
@@ -7872,11 +8107,16 @@ class AppState(context: Context) {
         }
         // 369 多账号：status.accounts/platforms 给各平台
         // 登录态，任一已登录即整体已登录（对齐 iOS）
-        val statusAccounts = candidates.firstNotNullOfOrNull {
-            ModuleAccountSlot.parseList(
-                it.opt("accounts") ?: it.opt("platforms"),
-            ).takeIf { slots -> slots.isNotEmpty() }
-        } ?: fallback?.accounts ?: emptyList()
+        // 379 status 部分回 accounts 时按 id 合并，
+        // 缺失槽位保留旧值，不整份替换误伤另两家
+        val statusAccounts = mergeAccountSlots(
+            fallback?.accounts ?: emptyList(),
+            candidates.firstNotNullOfOrNull {
+                ModuleAccountSlot.parseList(
+                    it.opt("accounts") ?: it.opt("platforms"),
+                ).takeIf { slots -> slots.isNotEmpty() }
+            } ?: emptyList(),
+        )
         val loggedIn = (firstBool("loggedIn")
             ?: fallback?.loggedIn ?: false) ||
             statusAccounts.any { it.loggedIn }
@@ -8033,6 +8273,21 @@ class AppState(context: Context) {
                     val data = unwrapAccountEnvelope(raw) as? JSONObject
                         ?: throw ModuleException("模块未返回账号状态")
                     var profile = parseAccountProfile(data)
+                    // 379 status 部分回槽位：与旧资料按 id
+                    // 合并，缺失槽位保留旧值（另两家不误伤）
+                    val oldAccounts =
+                        accountProfiles[moduleId]?.accounts
+                            ?: emptyList()
+                    if (oldAccounts.isNotEmpty()) {
+                        val mergedAccounts = mergeAccountSlots(
+                            oldAccounts, profile.accounts,
+                        )
+                        profile = profile.copy(
+                            accounts = mergedAccounts,
+                            loggedIn = profile.loggedIn ||
+                                mergedAccounts.any { it.loggedIn },
+                        )
+                    }
                     // 369 manifest 槽位补齐 status 没给的平台行
                     val manifestSlots = manifest?.accountSlots
                         ?: emptyList()
@@ -8087,7 +8342,16 @@ class AppState(context: Context) {
                 // 打回-1/0：新值缺失或为0而旧值有数时保留旧数
                 val oldProfile = accountProfiles[moduleId]
                 accountProfiles[moduleId] = if (oldProfile != null) {
+                    // 379 发布前再与最新旧槽位按 id 合并：
+                    // status 部分回槽位时缺失的另两家保留
+                    // 旧值，不被整份替换打回未登录
+                    val mergedAccounts = mergeAccountSlots(
+                        oldProfile.accounts, profile.accounts,
+                    )
                     profile.copy(
+                        accounts = mergedAccounts,
+                        loggedIn = profile.loggedIn ||
+                            mergedAccounts.any { it.loggedIn },
                         followingCount = if (
                             profile.followingCount > 0
                         ) {
@@ -8107,7 +8371,9 @@ class AppState(context: Context) {
                     profile
                 }
                 publishModules()
-                if (profile.loggedIn) maybeKeepAlive(moduleId)
+                if (accountProfiles[moduleId]?.loggedIn == true) {
+                    maybeKeepAlive(moduleId)
+                }
             }.onFailure { e ->
                 // 查不到状态不许冒充「未登录」：有旧资料保留旧的，
                 // 没有就把失败原因摆到账号卡上，并记日记
@@ -8184,7 +8450,17 @@ class AppState(context: Context) {
      * 点同步历史能把会话接回来），仍未登录则模块的真实
      * 错误（「尚未登录…」）原样展示。
      */
-    fun syncHistory(module: UiModuleItem) {
+    fun syncHistory(
+        module: UiModuleItem,
+        successPrefix: String = "",
+    ) {
+        // 379 登录成功后同步：成功文案作前缀保留，
+        // 不被「正在同步…」覆盖（完成/失败同样带前缀）
+        val prefix = if (successPrefix.isEmpty()) {
+            ""
+        } else {
+            "$successPrefix，"
+        }
         if (!hasHistoryCapability(manifestFor(module.id)) ||
             historyLatched(module.id)
         ) {
@@ -8198,20 +8474,20 @@ class AppState(context: Context) {
                 "历史同步：模块 ${module.id} 不支持账号历史同步，" +
                     "本机该源历史 $local 条未与账号同步",
             )
-            message = if (historyLatched(module.id)) {
+            message = prefix + (if (historyLatched(module.id)) {
                 "「${module.name}」当前模块版本不支持历史同步，" +
                     "请在模块仓库更新模块；本机历史 $local 条未同步"
             } else {
                 "「${module.name}」不支持账号历史同步，" +
                     "本机历史 $local 条未与账号同步"
-            }
+            })
             return
         }
         if (!historySyncRunning.add(module.id)) {
-            message = "「${module.name}」历史正在同步…"
+            message = prefix + "「${module.name}」历史正在同步…"
             return
         }
-        message = "正在同步「${module.name}」历史…"
+        message = prefix + "正在同步「${module.name}」历史…"
         scope.launch {
             try {
                 val outcome = withContext(Dispatchers.IO) {
@@ -8302,7 +8578,7 @@ class AppState(context: Context) {
                         " reason=${push.result?.reason ?: ""}" +
                         if (hasMore) "，账号侧还有更多未拉全" else "",
                 )
-                message = (if (count > 0) {
+                message = prefix + (if (count > 0) {
                     "已同步 $count 条观看历史"
                 } else {
                     "没有新的观看历史"
@@ -8330,14 +8606,14 @@ class AppState(context: Context) {
                     "历史同步失败：模块 ${module.id}（$msg）" +
                         "本机该源历史 $local 条已保留",
                 )
-                message = if (historyLatched(module.id)) {
+                message = prefix + (if (historyLatched(module.id)) {
                     "「${module.name}」当前模块版本不支持历史同步，" +
                         "请在模块仓库更新模块；本机 $local 条已保留"
                 } else {
                     "账号历史同步失败：" +
                         msg.ifBlank { "未知错误" } +
                         "，本机 $local 条已保留、未完成同步"
-                }
+                })
             } finally {
                 historySyncRunning.remove(module.id)
             }
@@ -8471,7 +8747,7 @@ class AppState(context: Context) {
             throw ModuleException(
                 ModuleJson.str(dict.opt("error"))
                     .ifEmpty { ModuleJson.str(dict.opt("message")) }
-                    .ifEmpty { "模块账号入口返回失败" },
+                    .ifEmpty { "登录入口返回失败" },
             )
         }
         val data = dict.opt("data")

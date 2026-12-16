@@ -2372,8 +2372,13 @@ fun HomeScreen(
             !hasModule && items.isEmpty() && !loading -> EmptyState(
                 "还没有可用的站源模块",
                 "去资源页", onOpenResources,
-                description =
-                    "去「资源」页从 URL 安装一个模块，或先装内置示例模块验证链路。",
+                // 379 TV 资源页无「从 URL 安装/内置示例模块」
+                // 入口，文案按 isTv 分开不指向不存在入口
+                description = if (isTv) {
+                    "去「资源」页安装一个模块。"
+                } else {
+                    "去「资源」页从 URL 安装一个模块，或先装内置示例模块验证链路。"
+                },
             )
             loading && items.isEmpty() -> HomeSkeletonGrid(columns, 8.dp)
             items.isEmpty() -> EmptyState(
@@ -3301,11 +3306,13 @@ private fun FeedPage(
                 }
                 // 263: 首帧信号可能在 surface 挂上前发过而
                 // 丢失（声音已出、转圈不撤）。每 250ms 查
-                // vo+视频尺寸，真有画面才撤海报；纯音频
-                // vo 为空不误撤（261 有声无画口径保留）。
-                // 266 放宽：isPlaying+video-params>0 即认
-                // 首帧（current-vo 读不到时旧口径画面已出
-                // 海报不撤）；或 vo+尺寸+位置推进
+                // 真实视频帧信号才撤海报；纯音频 vo 为空
+                // 不误撤（261 有声无画口径保留）。
+                // 379 收紧：位置推进/video-params alone 不认
+                // 首帧（纯音频位置照样推进，认假首帧撤海报
+                // 露黑屏）；须 vo 出画或 hwdec 实际启用+尺寸
+                // （hasRealVideoFrame，引擎 checkFirstFrame
+                // 同口径）
                 if (!firstFrameSeen &&
                     mpvEngine.bufferedMs() > 0 &&
                     mpvEngine.checkFirstFrame(
@@ -3314,10 +3321,9 @@ private fun FeedPage(
                 ) {
                     firstFrameSeen = true
                 } else if (!firstFrameSeen && isCurrent &&
-                    ((mpvEngine.isPlaying &&
-                        mpvEngine.videoParamsReady()) ||
-                        (mpvEngine.hasVideoFrame() &&
-                            positionMs.longValue > 0))
+                    mpvEngine.hasRealVideoFrame() &&
+                    (mpvEngine.isPlaying ||
+                        positionMs.longValue > 0)
                 ) {
                     firstFrameSeen = true
                 }

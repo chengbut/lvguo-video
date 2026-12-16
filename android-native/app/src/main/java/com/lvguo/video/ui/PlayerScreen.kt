@@ -108,6 +108,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.layout.onSizeChanged
@@ -811,7 +812,15 @@ fun PlayerScreen(
                 // 301 首帧即作废旧恢复链,防迟到恢复切回上一集(#248)
                 recoveryGeneration++
                 recovering = false; recoveryInFlight = false
-                chainStartedAt = 0L; attempts = 0; refreshes = 0
+                // 379 首帧不清恢复预算：attempts/refreshes
+                // 只在 375 成功门槛（推进30s/缓冲领先10s，
+                // 轮询处）清零。旧版首帧即清，停滞-恢复-
+                // 首帧-再停滞无限循环永不触 6 次/75s 上限。
+                // 链时钟重基准到首帧时刻，免成功播放/暂停
+                // 时长算进下一链 75s 预算误判终局
+                if (chainStartedAt != 0L) {
+                    chainStartedAt = System.currentTimeMillis()
+                }
                 recoveryText = "" // 374 首帧无条件清恢复文字，防残留盖画面双圈
                 if (prefetchedChapter != chapterIndex &&
                     request.chapterVariants.isEmpty()
@@ -1036,6 +1045,10 @@ fun PlayerScreen(
             request.variants.getOrNull(variantIndex)
         else -> null
     }
+    // 379 轮询协程（LaunchedEffect(player)）捕获的普通
+    // val variant 是启动时快照，切集后日记主机记上一集；
+    // 经 rememberUpdatedState 读当前变体
+    val variantState = rememberUpdatedState(variant)
     // 本地下载直达（chapterVariants 非空）：无重取址可用
     val isLocalSource = request.chapterVariants.isNotEmpty()
 
@@ -1158,6 +1171,9 @@ fun PlayerScreen(
         // 本轮恢复已派发重装：放行下一次报错再进恢复链
         recoveryInFlight = false
         overrideVariant = chosen; overrideChapter = chapterIndex
+        // 379 每代重装重新武装成功门槛：旧版 successCleared
+        // 一集只清一次，后续恢复预算再无清零通路
+        successCleared = false
         pendingStartMs = keepPosMs
         // 285 位置状态同步到续播点：不清则提前结束判定
         // maxOf(curPos, positionMs) 会拿重装前的旧位置误判
@@ -1616,7 +1632,12 @@ fun PlayerScreen(
         // 301 首帧即作废旧恢复链,防迟到恢复切回上一集(#248)
         recoveryGeneration++
         recovering = false; recoveryInFlight = false
-        chainStartedAt = 0L; attempts = 0; refreshes = 0
+        // 379 首帧不清恢复预算（同系统内核口径）：清零
+        // 只认 375 成功门槛推进30s/缓冲领先10s，防停滞-
+        // 恢复-首帧无限循环；链时钟重基准免误算 75s
+        if (chainStartedAt != 0L) {
+            chainStartedAt = System.currentTimeMillis()
+        }
         recoveryText = "" // 374 首帧无条件清恢复文字，防残留盖画面双圈
         if (prefetchedChapter != chapterIndex &&
             request.chapterVariants.isEmpty()
@@ -1649,6 +1670,9 @@ fun PlayerScreen(
                 ) {
                     player.seekTo(pendingStartMs)
                 }
+                // 379 续播点消费即清零：旧版不清，后续重装/
+                // 变体刷新再跑装载会跳回旧续播点
+                pendingStartMs = 0L
                 player.playWhenReady = true
                 return@LaunchedEffect
             }
@@ -1656,9 +1680,15 @@ fun PlayerScreen(
         errorText = ""
         if (recoveryText == "正在准备播放") recoveryText = ""
         firstFrameSeen = false
+        // 379 每代装载重新武装 375 成功门槛（同 reloadWith）
+        successCleared = false
         loadStartedAt = System.currentTimeMillis()
         val start = maxOf(pendingStartMs, skipIntroSec * 1000L)
             .takeIf { pendingStartMs > 1000L || skipIntroSec > 0 } ?: 0L
+        // 379 续播点消费即清零：旧版不清，变体 url 刷新/
+        // loadTick 再跑装载会跳回旧续播点（恢复/切画质/
+        // 重试路径都会在重装前重设 pendingStartMs）
+        pendingStartMs = 0L
         loadStartPosMs = start
         // 双核分工（255 起）：带密钥 MP4 走 libmpv（FFmpeg
         // 原生 CENC 解密），其余走系统内核（无密钥直通 /
@@ -1763,6 +1793,12 @@ fun PlayerScreen(
         var lastBuffered = 0L
         var watchdogExtensions = 0
         var watchdogForLoad = 0L
+        // 379 Exo 状态日记限频限量（对齐 mpv 5s/40条）：
+        // 旧版 ticks%20 无上限，AB 循环 100ms tick 时
+        // 2s 一条、长卡顿刷爆 500 条环形日记
+        var exoDiaryCount = 0
+        var exoDiaryForLoad = 0L
+        var lastExoDiaryAt = 0L
         while (true) {
             if (!scrubbing) {
                 positionMs = curPosMs()
@@ -1778,21 +1814,33 @@ fun PlayerScreen(
                 }
                 // mpv 播放态轮询兜底（pause 属性回调为主）
                 if (engine != null) playing = engine.isPlaying
-                // 266 首帧/准备提示多信号判定，不只靠单一
-                // 首帧回调：isPlaying+video-params>0（mpv）/
-                // isPlaying+视频尺寸（Exo）/位置越过起点推进，
-                // 任一成立即认画面已出，撤准备文字+转圈
+                // 379 首帧轮询判定收紧：mpv 须真实视频帧
+                // 信号（vo 出画/hwdec 实际启用+尺寸），位置
+                // 推进 alone 不撤遮挡——纯音频位置照样推进，
+                // 旧口径认假首帧露黑屏。Exo 须在播+视频
+                // 尺寸+位置越过起点（回调为首要信号，轮询
+                // 只兜底回调丢失）
                 if (!firstFrameSeen && failureText.isBlank()) {
                     val pictureOut = if (engine != null) {
-                        engine.isPlaying && engine.videoParamsReady()
+                        engine.isPlaying && engine.hasRealVideoFrame()
                     } else {
-                        player.isPlaying && player.videoSize.width > 0
+                        player.isPlaying &&
+                            player.videoSize.width > 0 &&
+                            positionMs > loadStartPosMs + 250L
                     }
-                    val advanced = positionMs > loadStartPosMs + 250L &&
-                        (engine?.isPlaying == true || player.isPlaying)
-                    if (pictureOut || advanced) {
+                    if (pictureOut) {
                         firstFrameSeen = true
                         buffering = false
+                        // 379 轮询认帧与回调同口径：作废旧
+                        // 恢复链+重武装停滞看门狗，但不清
+                        // 预算（清零只认 375 成功门槛）
+                        recoveryGeneration++
+                        recovering = false
+                        recoveryInFlight = false
+                        if (chainStartedAt != 0L) {
+                            chainStartedAt =
+                                System.currentTimeMillis()
+                        }
                         // 374 画面已出无条件清恢复文字，防残留盖画面
                         recoveryText = ""
                     }
@@ -1887,16 +1935,26 @@ fun PlayerScreen(
             }
             // 375 Exo 周期状态日记（对齐 mpv 5s 状态行）：
             // 只在缓冲领先 <5s 或缓冲中记，正常播放不刷屏；
-            // 下轮卡顿可看供给速率（缓冲末端推进 vs 实时）
-            if (ticks % 20 == 0 && mpvEngine == null &&
-                firstFrameSeen && positionMs > 0 &&
+            // 下轮卡顿可看供给速率（缓冲末端推进 vs 实时）。
+            // 379 限频 5s、每代装载上限 40 条；主机取当前
+            // 变体（variantState，旧捕获快照记上一集）
+            if (exoDiaryForLoad != loadStartedAt) {
+                exoDiaryForLoad = loadStartedAt
+                exoDiaryCount = 0
+            }
+            if (mpvEngine == null && firstFrameSeen &&
+                positionMs > 0 && exoDiaryCount < 40 &&
+                now - lastExoDiaryAt >= 5_000L &&
                 (buffering || curBufferedMs() - positionMs < 5_000L)
             ) {
+                exoDiaryCount++
+                lastExoDiaryAt = now
                 DiaryStore.add(
-                    "Exo状态：位置=${positionMs}ms " +
+                    "Exo状态#$exoDiaryCount：位置=${positionMs}ms " +
                         "缓冲末端=${curBufferedMs()}ms " +
                         "领先=${curBufferedMs() - positionMs}ms " +
-                        "缓冲中=$buffering 主机=${hostOf(variant?.url ?: "")}",
+                        "缓冲中=$buffering " +
+                        "主机=${hostOf(variantState.value?.url ?: "")}",
                 )
             }
             // 267 轮询 500->250ms：进度/首帧判定/看门狗

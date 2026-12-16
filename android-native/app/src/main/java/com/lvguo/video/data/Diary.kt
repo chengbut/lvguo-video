@@ -15,6 +15,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -22,6 +24,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.security.KeyStore
 import java.text.SimpleDateFormat
@@ -1042,6 +1045,18 @@ class DiaryUploader(
     // 节流上报一条评论（机器标记+人读行），列表按设备
     // 编号去重取最近一次。不取串号/IMEI/位置/账号名，
     // 编号本机随机生成；不心跳，版本变或隔 6 小时才报。
+    // 注意：设备登记目前蹭日记上报开关（sendBlockers 含
+    // 开关检查），是否拆独立开关默认关待用户拍板，未擅改
+    // 开关语义；上报字段如实披露见 DEVICE_REPORT_DISCLOSURE，
+    // 设置页文案须与之对齐，不得再写「不带设备信息」。
+
+    // 注册表查找/创建单飞：同进程内上报与拉列表并发时只
+    // 一条线找/建注册表，防建出两条致列表分裂（跨设备
+    // 同时首建仍可能重复，靠查找时取最小编号收敛）。
+    private val deviceIssueMutex = Mutex()
+    // 本机上报单飞：并发触发只发一条，防节流时间未落盘
+    // 前两条线都通过节流检查重复评论。
+    private val deviceReportMutex = Mutex()
 
     val selfDeviceId: String
         get() {
@@ -1086,38 +1101,46 @@ class DiaryUploader(
         ) {
             return
         }
-        runCatching {
-            val parts = repoParts ?: return
-            val token = DiaryUploadTokenStore
-                .readToken(appContext)
-            if (token.isEmpty()) return
-            val first = prefs.getLong(DEVICE_FIRST_KEY, now)
-                .takeIf { it > 0 } ?: now
-            val info = JSONObject()
-                .put("id", selfDeviceId)
-                .put("alias", deviceModel())
-                .put("form", deviceForm())
-                .put("model", deviceModel())
-                .put("os", "Android ${Build.VERSION.RELEASE}")
-                .put("versionName", versionName)
-                .put("versionCode", versionCode)
-                .put("modules", modulesText)
-                .put("firstSeen", first)
-                .put("lastSeen", now)
-            val number = ensureDeviceIssue(parts, token)
-            addComment(
-                parts, token, number,
-                "<!--lvguo-device:$info-->\n" +
-                    "${deviceModel()} · ${deviceForm()} · " +
-                    "绿果 $versionName($versionCode)",
-            )
-            prefs.edit()
-                .putLong(DEVICE_REPORT_AT_KEY, now)
-                .putInt(DEVICE_REPORT_VER_KEY, versionCode)
-                .apply()
-            DiaryStore.add("我的设备：本机已上报（$versionName/$versionCode）")
-        }.onFailure { e ->
-            DiaryStore.add("我的设备：上报失败（${e.message}）")
+        // 单飞：已有上报在跑直接跳过（失败不推进节流，
+        // 下次启动/触发会再报，不丢登记）。
+        if (!deviceReportMutex.tryLock()) return
+        try {
+            runCatching {
+                val parts = repoParts ?: return
+                val token = DiaryUploadTokenStore
+                    .readToken(appContext)
+                if (token.isEmpty()) return
+                val first = prefs.getLong(DEVICE_FIRST_KEY, now)
+                    .takeIf { it > 0 } ?: now
+                val info = JSONObject()
+                    .put("id", selfDeviceId)
+                    .put("alias", deviceModel())
+                    .put("form", deviceForm())
+                    .put("model", deviceModel())
+                    .put("os", "Android ${Build.VERSION.RELEASE}")
+                    .put("versionName", versionName)
+                    .put("versionCode", versionCode)
+                    .put("modules", modulesText)
+                    .put("firstSeen", first)
+                    .put("lastSeen", now)
+                withDeviceIssue(parts, token) { number ->
+                    addComment(
+                        parts, token, number,
+                        "<!--lvguo-device:$info-->\n" +
+                            "${deviceModel()} · ${deviceForm()} · " +
+                            "绿果 $versionName($versionCode)",
+                    )
+                }
+                prefs.edit()
+                    .putLong(DEVICE_REPORT_AT_KEY, now)
+                    .putInt(DEVICE_REPORT_VER_KEY, versionCode)
+                    .apply()
+                DiaryStore.add("我的设备：本机已上报（$versionName/$versionCode）")
+            }.onFailure { e ->
+                DiaryStore.add("我的设备：上报失败（${e.message}）")
+            }
+        } finally {
+            deviceReportMutex.unlock()
         }
     }
 
@@ -1133,31 +1156,42 @@ class DiaryUploader(
                 transportReason = "令牌为空，先在日记设置里填令牌",
             )
         }
-        val number = ensureDeviceIssue(parts, token)
-        val byId = LinkedHashMap<String, DeviceInfo>()
-        var page = 1
-        while (page <= 5) {
-            val arr = getJsonArray(
-                "https://api.github.com/repos/" +
-                    "${parts.first}/${parts.second}" +
-                    "/issues/$number/comments" +
-                    "?per_page=100&page=$page" +
-                    "&sort=created&direction=desc",
-                token,
-            )
-            for (i in 0 until arr.length()) {
-                val body = arr.optJSONObject(i)
-                    ?.optString("body") ?: continue
-                val info = parseDeviceMarker(body) ?: continue
-                val old = byId[info.id]
-                if (old == null || info.lastSeen >= old.lastSeen) {
-                    byId[info.id] = info
+        return withDeviceIssue(parts, token) { number ->
+            val byId = LinkedHashMap<String, DeviceInfo>()
+            // 接口 per_page 上限 100，只能靠翻页：最新在前
+            // 翻 20 页共 2000 条（旧版 5 页/500 条，评论涨
+            // 满后久未上线的旧设备会被挤出列表消失）。每台
+            // 至多 6 小时/版本变才报一条，2000 条足够覆盖
+            // 常见装机数下数十天的登记；再往上每开一次列表
+            // 就多打请求耗配额、拖慢加载，不无上限翻。残留：
+            // 最近一次登记落在 2000 条之外的设备仍会缺席，
+            // 它下次上报即回到列表。
+            var page = 1
+            while (page <= 20) {
+                val arr = getJsonArray(
+                    "https://api.github.com/repos/" +
+                        "${parts.first}/${parts.second}" +
+                        "/issues/$number/comments" +
+                        "?per_page=100&page=$page" +
+                        "&sort=created&direction=desc",
+                    token,
+                )
+                for (i in 0 until arr.length()) {
+                    val body = arr.optJSONObject(i)
+                        ?.optString("body") ?: continue
+                    val info = parseDeviceMarker(body) ?: continue
+                    val old = byId[info.id]
+                    // 最新在前：同 lastSeen 先到的是后登记的，
+                    // 不被更旧的同刻记录覆盖。
+                    if (old == null || info.lastSeen > old.lastSeen) {
+                        byId[info.id] = info
+                    }
                 }
+                if (arr.length() < 100) break
+                page++
             }
-            if (arr.length() < 100) break
-            page++
+            byId.values.sortedByDescending { it.lastSeen }
         }
-        return byId.values.sortedByDescending { it.lastSeen }
     }
 
     private fun parseDeviceMarker(body: String): DeviceInfo? {
@@ -1186,57 +1220,180 @@ class DiaryUploader(
         )
     }
 
+    /**
+     * 在注册表 issue 上执行 [block]；缓存的 issue 号已失效
+     * （被删/仓库换了导致 404）时清缓存、重新查找或重建后
+     * 只重试一次，防旧缓存永久卡死登记与列表。重找仍是同
+     * 一号（多半是无权访问而非失效）则不重试、原样抛错，
+     * 免得重复发评论。
+     */
+    private suspend fun <T> withDeviceIssue(
+        parts: Pair<String, String>, token: String,
+        block: suspend (Int) -> T,
+    ): T {
+        val number = ensureDeviceIssue(parts, token)
+        try {
+            return block(number)
+        } catch (e: DiaryUploadException) {
+            if (e.status != 404) throw e
+            clearDeviceIssueCache(parts)
+            val retry = ensureDeviceIssue(parts, token)
+            if (retry == number) throw e
+            return block(retry)
+        }
+    }
+
+    // 缓存绑仓库存「owner/repo#号」：换上报仓库后旧号绝不
+    // 误用到新仓（旧版裸号缓存一律忽略，首次重新查找）。
+    private fun cachedDeviceIssue(
+        parts: Pair<String, String>,
+    ): Int {
+        val raw = prefs.getString(DEVICE_ISSUE_KEY, null)
+            ?: return 0
+        val prefix = "${parts.first}/${parts.second}#"
+        if (!raw.startsWith(prefix)) return 0
+        return raw.removePrefix(prefix).toIntOrNull()
+            ?.takeIf { it > 0 } ?: 0
+    }
+
+    private fun cacheDeviceIssue(
+        parts: Pair<String, String>, number: Int,
+    ) {
+        prefs.edit().putString(
+            DEVICE_ISSUE_KEY,
+            "${parts.first}/${parts.second}#$number",
+        ).apply()
+    }
+
+    private fun clearDeviceIssueCache(
+        parts: Pair<String, String>,
+    ) {
+        val raw = prefs.getString(DEVICE_ISSUE_KEY, null)
+        if (raw != null &&
+            raw.startsWith("${parts.first}/${parts.second}#")
+        ) {
+            prefs.edit().remove(DEVICE_ISSUE_KEY).apply()
+        }
+    }
+
     private suspend fun ensureDeviceIssue(
         parts: Pair<String, String>, token: String,
-    ): Int {
-        val cached = prefs.getInt(DEVICE_ISSUE_KEY, 0)
-        if (cached > 0) return cached
-        val issues = getJsonArray(
-            "https://api.github.com/repos/" +
-                "${parts.first}/${parts.second}" +
-                "/issues?state=all&per_page=100",
-            token,
-        )
-        for (i in 0 until issues.length()) {
-            val issue = issues.optJSONObject(i) ?: continue
-            if (issue.has("pull_request")) continue
-            if (issue.optString("title")
-                    .startsWith(DEVICE_ISSUE_TITLE)
-            ) {
-                val number = issue.optInt("number")
-                if (number > 0) {
-                    prefs.edit()
-                        .putInt(DEVICE_ISSUE_KEY, number)
-                        .apply()
-                    return number
-                }
-            }
+    ): Int = deviceIssueMutex.withLock {
+        val cached = cachedDeviceIssue(parts)
+        if (cached > 0) return@withLock cached
+        findDeviceIssue(parts, token)?.let { found ->
+            cacheDeviceIssue(parts, found)
+            return@withLock found
         }
         val number = createIssue(
             parts, token, DEVICE_ISSUE_TITLE,
             "绿果各端设备注册表：每台装机节流上报一条，" +
-                "app 内「我的设备」按编号去重展示。",
+                "app 内「我的设备」按编号去重展示。\n\n" +
+                DEVICE_REPORT_DISCLOSURE,
         )
-        prefs.edit().putInt(DEVICE_ISSUE_KEY, number).apply()
-        return number
+        cacheDeviceIssue(parts, number)
+        number
+    }
+
+    /**
+     * 找已有注册表：先标题搜索（日记 issue 再多也不怕被
+     * 挤出第一页），搜索无果/失败再按创建时间正序翻列表
+     * 兜底（搜索索引对新建 issue 有延迟，列表接口即时；
+     * 注册表通常建得早，正序先撞见）。多条重复注册表时
+     * 取最小编号，各设备收敛到同一条。都找不到返回 null，
+     * 由调用方创建。
+     */
+    private suspend fun findDeviceIssue(
+        parts: Pair<String, String>, token: String,
+    ): Int? {
+        val query = URLEncoder.encode(
+            "repo:${parts.first}/${parts.second} " +
+                "in:title \"$DEVICE_ISSUE_MARKER\"",
+            "UTF-8",
+        )
+        val searched = runCatching {
+            getJsonObject(
+                "https://api.github.com/search/issues" +
+                    "?q=$query&per_page=100",
+                token,
+            ).optJSONArray("items")
+        }.getOrNull()
+        if (searched != null) {
+            var best = 0
+            for (i in 0 until searched.length()) {
+                val issue = searched.optJSONObject(i) ?: continue
+                if (issue.has("pull_request")) continue
+                if (!issue.optString("title")
+                        .startsWith(DEVICE_ISSUE_TITLE)
+                ) {
+                    continue
+                }
+                val number = issue.optInt("number")
+                if (number > 0 && (best == 0 || number < best)) {
+                    best = number
+                }
+            }
+            if (best > 0) return best
+        }
+        // 兜底翻页：per_page 上限 100，翻 10 页共 1000 条；
+        // 搜索已覆盖更深的情况，这里只补索引延迟窗口。
+        var page = 1
+        while (page <= 10) {
+            val issues = getJsonArray(
+                "https://api.github.com/repos/" +
+                    "${parts.first}/${parts.second}" +
+                    "/issues?state=all&per_page=100&page=$page" +
+                    "&sort=created&direction=asc",
+                token,
+            )
+            for (i in 0 until issues.length()) {
+                val issue = issues.optJSONObject(i) ?: continue
+                if (issue.has("pull_request")) continue
+                if (issue.optString("title")
+                        .startsWith(DEVICE_ISSUE_TITLE)
+                ) {
+                    val number = issue.optInt("number")
+                    if (number > 0) return number
+                }
+            }
+            if (issues.length() < 100) break
+            page++
+        }
+        return null
     }
 
     private suspend fun getJsonArray(
         url: String, token: String,
-    ): JSONArray = withContext(Dispatchers.IO) {
+    ): JSONArray =
+        runCatching { JSONArray(getJsonText(url, token)) }
+            .getOrElse { e ->
+                if (e is DiaryUploadException) throw e
+                throw DiaryUploadException(
+                    transportReason = "服务器响应异常",
+                )
+            }
+
+    private suspend fun getJsonObject(
+        url: String, token: String,
+    ): JSONObject =
+        runCatching { JSONObject(getJsonText(url, token)) }
+            .getOrElse { e ->
+                if (e is DiaryUploadException) throw e
+                throw DiaryUploadException(
+                    transportReason = "服务器响应异常",
+                )
+            }
+
+    private suspend fun getJsonText(
+        url: String, token: String,
+    ): String = withContext(Dispatchers.IO) {
         val conn = openConnection(url, token)
         try {
             val status = conn.responseCode
             if (status !in 200..299) {
                 throw DiaryUploadException(status = status)
             }
-            val text = conn.inputStream.bufferedReader()
-                .use { it.readText() }
-            runCatching { JSONArray(text) }.getOrElse {
-                throw DiaryUploadException(
-                    transportReason = "服务器响应异常",
-                )
-            }
+            conn.inputStream.bufferedReader().use { it.readText() }
         } catch (e: DiaryUploadException) {
             throw e
         } catch (e: Exception) {
@@ -1262,8 +1419,25 @@ class DiaryUploader(
         private const val DEVICE_FIRST_KEY = "deviceRegistryFirstV1"
         private const val DEVICE_REPORT_AT_KEY = "deviceRegistryReportAtV1"
         private const val DEVICE_REPORT_VER_KEY = "deviceRegistryReportVerV1"
-        private const val DEVICE_ISSUE_KEY = "deviceRegistryIssueV1"
+        // V2 存「owner/repo#号」绑仓库；V1 裸号不读。
+        private const val DEVICE_ISSUE_KEY = "deviceRegistryIssueV2"
         private const val DEVICE_ISSUE_TITLE = "[设备注册表] 绿果各端设备"
+        private const val DEVICE_ISSUE_MARKER = "设备注册表"
+
+        /**
+         * 设备上报如实披露（设置页与注册表 issue 正文共用
+         * 同一份文案，防两处口径漂移）：开启日记自动上报
+         * 后设备登记随之开启这点必须明说，不得写「不带
+         * 设备信息」。
+         */
+        const val DEVICE_REPORT_DISCLOSURE =
+            "开启日记自动上报后，本机还会把设备信息节流上报到" +
+                "同一仓库的「设备注册表」（版本变化或间隔 6 小时" +
+                "才报一条）：本机随机生成的设备编号、设备别名/机型、" +
+                "端（手机/平板/电视）、系统版本、绿果版本、" +
+                "已装模块与版本、首次/最近在线时间；" +
+                "不取串号、IMEI、位置与账号名。" +
+                "令牌只存本机加密存储；留空则不发送。"
         private const val CHUNK_LIMIT = 60_000
         private const val MAX_RETRY = 4
 

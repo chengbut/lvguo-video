@@ -1986,6 +1986,10 @@ fun LvguoApp(
                                     m.id, action, extra, cb,
                                 )
                             },
+                            devices = appState.devices,
+                            devicesLoading = appState.devicesLoading,
+                            devicesError = appState.devicesError,
+                            onLoadDevices = { appState.loadDevices() },
                         )
                         }
                         }

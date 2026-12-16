@@ -118,6 +118,10 @@ class MpvEngine private constructor(
     // 285 vo 整条重载上限：每次重载都会再挂复检，vo 持续
     // 失败时不许 1.2 秒一轮无限重载抢带宽；load() 清零
     @Volatile private var voReloadCount = 0
+    // 379 350ms video-reload 上限：attach/play 反复调度时
+    // 旧版每轮都 video-reload 无上限，闪断+抢带宽；每条
+    // load 最多 3 次，调度延迟随次数退避（350/700/1400ms）
+    @Volatile private var videoReloadCount = 0
     // 285 文件未载入时 vo 复检延后轮次上限（慢网 >3s
     // 载入不许放弃复检、载入后纯音频无人管；load 清零）
     @Volatile private var voRecoveryReschedules = 0
@@ -521,6 +525,7 @@ class MpvEngine private constructor(
         hwdecIndex = lastGoodHwdecIndex
         silentFallbackTried = false
         voReloadCount = 0
+        videoReloadCount = 0
         voRecoveryReschedules = 0
         desiredAutoplay = autoplay
         desiredMuted = muted
@@ -748,41 +753,105 @@ class MpvEngine private constructor(
 
 
     /**
-     * 262 静默回退：首帧后 hwdec-current 为 no/空 = 硬解没
+     * 262 静默回退：首帧后 hwdec-current 为 no = 硬解没
      * 真正启用（无 error 日志、旧恢复链永不触发，整条软解
      * 卡顿）。延迟 800ms 复核（避开属性未就绪瞬间），未到
-     * 链尾则进一档重载一次；每条流只试一次防循环。
+     * 链尾则进一档重载一次；每条流只试一次防循环。379
+     * 未知值重试、vo 复检同步核，见下。静默回退重载
+     * 每条流只试一次，位置保留整条重载进一档。
      */
-    private fun scheduleSilentHwdecCheck() {
+    private fun silentHwdecFallback(
+        request: LoadRequest,
+        actual: String,
+        source: String,
+    ): Boolean {
+        if (silentFallbackTried ||
+            hwdecIndex >= HWDEC_CHAIN.lastIndex
+        ) return false
+        silentFallbackTried = true
+        val failed = HWDEC_CHAIN[hwdecIndex]
+        hwdecIndex++
+        DiaryStore.add(
+            "mpv硬解静默回退：$failed 首帧后 hwdec-current=$actual，" +
+                "改 ${HWDEC_CHAIN[hwdecIndex]} 重载 来源=$source " +
+                "主机 ${hostOf(request.url)}",
+        )
+        executeLoad(
+            (currentLoad ?: request).copy(startMs = positionMs()),
+        )
+        return true
+    }
+
+    private fun scheduleSilentHwdecCheck(attempt: Int, gen: Long) {
         val request = currentLoad ?: return
         if (request.preload || silentFallbackTried) return
-        // 285 按代校验：play() 复制 currentLoad 不许作废复检
-        val gen = loadGeneration
         main.postDelayed({
             if (released || gen != loadGeneration || !loadActive ||
-                !surfaceAttached || silentFallbackTried
+                !surfaceAttached || silentFallbackTried ||
+                currentLoad?.preload == true
             ) return@postDelayed
             val actual = propString("hwdec-current")
-            // 266 hwdec-current="?"（属性读不到）/空/null 是
-            // 未知不是软解，不盲目切 mediacodec-copy 整条
-            // 重载（重载本身就闪断+可能更卡）；只有明确
-            // "no"（真软解）才进一档
-            if (actual == "no" &&
-                hwdecIndex < HWDEC_CHAIN.lastIndex
-            ) {
-                silentFallbackTried = true
-                val failed = HWDEC_CHAIN[hwdecIndex]
-                hwdecIndex++
-                DiaryStore.add(
-                    "mpv硬解静默回退：$failed 首帧后 hwdec-current=$actual，" +
-                        "改 ${HWDEC_CHAIN[hwdecIndex]} 重载 " +
-                        "主机 ${hostOf(request.url)}",
-                )
-                executeLoad(
-                    (currentLoad ?: request).copy(startMs = positionMs()),
+            when {
+                actual.startsWith("mediacodec") -> {
+                    lastGoodHwdecIndex = hwdecIndex
+                    persistLastGoodHwdec(hwdecIndex)
+                }
+                // 266 只有明确 "no"（真软解）才进一档；
+                // 链尾 "no" 是软解兜底档本身，标记已试
+                // 防 vo 复检反复核
+                actual == "no" -> {
+                    if (!silentHwdecFallback(
+                            currentLoad ?: request, actual, "首帧复检",
+                        )
+                    ) {
+                        silentFallbackTried = true
+                    }
+                }
+                // 379 "?"（属性读不到）/空/null 是未知不是
+                // 软解：旧版查一次就放弃，hwdec 迟到变 "no"
+                // 再无人管、整条软解卡顿。800ms 间隔重试
+                // 共 4 次，仍未知才放弃（不盲目重载闪断）
+                attempt < 3 -> {
+                    diaryAggregated(
+                        "hwdec-unknown-retry",
+                        "mpv hwdec未知重试：gen=$gen " +
+                            "hwdec-current=$actual 第${attempt + 1}次",
+                        main,
+                    )
+                    scheduleSilentHwdecCheck(attempt + 1, gen)
+                }
+                else -> diaryAggregated(
+                    "hwdec-unknown-giveup",
+                    "mpv hwdec未知放弃：gen=$gen " +
+                        "hwdec-current=$actual 重试4次仍未知",
+                    main,
                 )
             }
         }, 800)
+    }
+
+    /** 379 vo 复检（1200/3000ms）同步核 hwdec：旧版只看
+     * vo，vo 在但 hwdec 静默变 "no"/未知时复检直接放行。
+     * 只在首帧已出（解码器已定型）时核，免起播瞬态误重载；
+     * 预载不重载抢带宽，转当前时 play() 再核。 */
+    private fun auditHwdecAtVoRecheck(gen: Long, source: String) {
+        val request = currentLoad ?: return
+        if (request.preload || silentFallbackTried ||
+            !firstFrameSeen
+        ) return
+        when (val actual = propString("hwdec-current")) {
+            "no" -> {
+                if (!silentHwdecFallback(request, actual, source)) {
+                    silentFallbackTried = true
+                }
+            }
+            "", "?", "null" ->
+                scheduleSilentHwdecCheck(0, gen)
+            else -> if (actual.startsWith("mediacodec")) {
+                lastGoodHwdecIndex = hwdecIndex
+                persistLastGoodHwdec(hwdecIndex)
+            }
+        }
     }
 
     /**
@@ -885,12 +954,27 @@ class MpvEngine private constructor(
         return videoParamsReady()
     }
 
+    /** hwdec 实际值有效：mediacodec 已真正启用（"no" 软解/
+     * "?" 未知/空都不算）。 */
+    fun hwdecActualValid(): Boolean =
+        !released && propString("hwdec-current")
+            .startsWith("mediacodec")
+
+    /** 379 真实视频帧信号：视频尺寸已知且（vo 已出画或
+     * hwdec 实际启用）。位置推进/video-params 单独成立
+     * 不算——纯音频位置照样推进、参数 demux 阶段就有，
+     * 旧口径认假首帧撤遮挡露黑屏。vo 属性偶发读不到
+     * （266）时 hwdec 实际值兜底；软解档 vo 可读走前者。 */
+    fun hasRealVideoFrame(): Boolean =
+        !released && videoParamsReady() &&
+            (!voMissing() || hwdecActualValid())
+
     /**
-     * 266 首帧判定放宽：vo+尺寸（hasVideoFrame）或
-     * isPlaying+video-params>0 任一成立即认首帧。旧口径
-     * current-vo 属性偶发读不到（"?"）时画面已出、海报/
-     * 转圈却一直盖着。纯音频 video-params 为 0 不误认；
-     * 预载暂停 isPlaying=false 且无 surface 亦不误认。
+     * 379 首帧判定收紧：须真实视频帧信号
+     * （hasRealVideoFrame：尺寸+vo 出画/hwdec 实际启用）。
+     * 266 的 isPlaying+video-params 口径会认假首帧——纯
+     * 音频/vo 未开时位置推进、参数已知，遮挡撤掉露黑屏。
+     * 预载暂停 vo+尺寸仍可认（不要求 isPlaying）。
      */
     fun checkFirstFrame(source: String = ""): Boolean {
         // 285 suppress 残留自愈：载入 3 秒后画面已在出，
@@ -900,7 +984,7 @@ class MpvEngine private constructor(
             loadStartedAt > 0L &&
             (SystemClock.elapsedRealtime() - loadStartedAt in
                 3_001L..MAX_PLAUSIBLE_LOAD_ELAPSED_MS) &&
-            (hasVideoFrame() || (isPlaying && videoParamsReady()))
+            hasRealVideoFrame()
         ) {
             synchronized(endFileLock) { suppressEndFileCount = 0 }
             fileLoaded = true
@@ -914,9 +998,7 @@ class MpvEngine private constructor(
             currentLoad == null || !loadActive ||
             suppressEndFileCount > 0
         ) return firstFrameSeen
-        if (!hasVideoFrame() && !(isPlaying && videoParamsReady())) {
-            return false
-        }
+        if (!hasRealVideoFrame()) return false
         firstFrameSeen = true
         if (propString("hwdec-current").startsWith("mediacodec")) {
             lastGoodHwdecIndex = hwdecIndex
@@ -932,7 +1014,7 @@ class MpvEngine private constructor(
                 "丢帧=${propString("frame-drop-count")}",
         )
         post { listener.onFirstFrame() }
-        scheduleSilentHwdecCheck()
+        scheduleSilentHwdecCheck(0, loadGeneration)
         startStatsDiary()
         return true
     }
@@ -1050,6 +1132,10 @@ class MpvEngine private constructor(
             currentLoad != null
         fun needsRecovery(): Boolean =
             voMissing() || (forceFrameCheck && !hasVideoFrame())
+        // 379 video-reload 退避：已重绑次数越多等越久
+        // （350/700/1400/2800ms），上限在 runnable 内判
+        val videoReloadDelay =
+            350L shl videoReloadCount.coerceAtMost(3)
         main.postDelayed({
             if (!stillValid()) return@postDelayed
             if (!needsRecovery()) {
@@ -1059,11 +1145,25 @@ class MpvEngine private constructor(
             // 未载入时 vo 本就可能未初始化，不 video-reload
             // 打断 opening；1200/3000ms 阶段再判
             if (!fileLoaded && positionMs() <= 0L) return@postDelayed
+            // 379 video-reload 上限 3 次/条：超限不再重绑，
+            // 交 1200/3000ms 整条重载（已有 2 次上限）与
+            // UI 看门狗恢复链，不无限闪断
+            if (videoReloadCount >= 3) {
+                diaryAggregated(
+                    "video-reload-cap",
+                    "mpv video-reload已达上限3次：gen=$gen " +
+                        "来源=$source vo=${propString("current-vo")}",
+                    main,
+                )
+                return@postDelayed
+            }
+            videoReloadCount++
             DiaryStore.add(
                 "mpv vo复检350仍无画面：gen=$gen 来源=$source " +
                     "vo=${propString("current-vo")} " +
                     "尺寸就绪=${videoParamsReady()} 预载=${currentLoad?.preload} " +
-                    "位置=${positionMs()}ms，video-reload重绑",
+                    "位置=${positionMs()}ms，video-reload重绑" +
+                    "第$videoReloadCount 次",
             )
             enableVo("vo复检350")
             runCatching { mpv.setPropertyString("vid", "auto") }
@@ -1081,11 +1181,14 @@ class MpvEngine private constructor(
                     )
                 }
             }
-        }, 350)
+        }, videoReloadDelay)
         for (delayMs in longArrayOf(1_200L, 3_000L)) {
             main.postDelayed({
                 if (!stillValid()) return@postDelayed
                 if (!needsRecovery()) {
+                    // 379 复检同步核 hwdec（旧版只看 vo 直接
+                    // 放行，hwdec 静默 "no"/未知无人管）
+                    auditHwdecAtVoRecheck(gen, "vo复检${delayMs}ms")
                     checkFirstFrame("vo复检${delayMs}ms")
                     return@postDelayed
                 }
@@ -1234,6 +1337,11 @@ class MpvEngine private constructor(
                     "预载后 ${loadElapsedText(loadStartedAt)} " +
                     "vo=${propString("current-vo")} surface=$surfaceAttached",
             )
+            // 379 预载期首帧的 hwdec 复检被 preload 挡掉，
+            // 转当前后补核（未知重试/"no" 静默回退）
+            if (firstFrameSeen) {
+                scheduleSilentHwdecCheck(0, loadGeneration)
+            }
         }
         // 285 转当前/恢复播放时 vo 空（预载期恢复暂缓或
         // 失败）立即重新启用+调度，不等下次 attach；
@@ -1402,6 +1510,7 @@ class MpvEngine private constructor(
         fileLoaded = false
         decoderHintSeen = false
         silentFallbackTried = false
+        videoReloadCount = 0
         hwdecIndex = 0
         lastErrorLog = ""
         statsCount = 0
@@ -1728,6 +1837,7 @@ class MpvEngine private constructor(
                     engine.fileLoaded = false
                     engine.decoderHintSeen = false
                     engine.silentFallbackTried = false
+                    engine.videoReloadCount = 0
                     engine.desiredAutoplay = null
                     engine.desiredMuted = null
                     engine.attachedSurface = null

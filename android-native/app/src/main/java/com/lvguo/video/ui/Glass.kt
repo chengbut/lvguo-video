@@ -399,6 +399,12 @@ fun GlassChip(
     text: String,
     selected: Boolean = false,
     small: Boolean = false,
+    // 379 紧凑档（多账号行登录/退出胶囊）：手机 28dp
+    // 压行高，TV 34dp 保遥控焦点目标（small 档 TV 只有
+    // 32dp 且是选季/分类口径，不挪用）；compact 优先于
+    // small。danger = 退出类红字浅红底（同账号卡旧口径）。
+    compact: Boolean = false,
+    danger: Boolean = false,
     // 304 首页分类/榜单胶囊加实体感（见 glassSurface dense）
     dense: Boolean = false,
     modifier: Modifier = Modifier,
@@ -406,11 +412,15 @@ fun GlassChip(
 ) {
     val shape = RoundedCornerShape(50)
     val dark = glassDark()
+    val isTv = LocalIsTv.current
+    val dangerColor = MaterialTheme.colorScheme.error
     // TV 选中态硬切：颜色动画逐帧重组胶囊，遥控连移时叠加掉帧
-    val morphMs = if (LocalIsTv.current) 0
+    val morphMs = if (isTv) 0
     else lvMotionDuration(LvMotion.MEDIUM)
     val face by animateColorAsState(
-        targetValue = if (selected) {
+        targetValue = if (danger) {
+            dangerColor.copy(alpha = if (dark) 0.22f else 0.12f)
+        } else if (selected) {
             if (dark) Color.White.copy(alpha = if (dense) 0.28f else 0.22f)
             else Color.Black.copy(alpha = if (dense) 0.16f else 0.10f)
         } else {
@@ -455,7 +465,13 @@ fun GlassChip(
                     if (highlight > 0f) drawRect(brush, alpha = highlight)
                 }
             }
-            .heightIn(min = if (small) 32.dp else LvSpace.touch)
+            .heightIn(
+                min = when {
+                    compact -> if (isTv) 34.dp else 28.dp
+                    small -> 32.dp
+                    else -> LvSpace.touch
+                },
+            )
             .semantics {
                 role = Role.Button
                 this.selected = selected
@@ -466,14 +482,34 @@ fun GlassChip(
                 interactionSource = interaction,
                 indication = LocalIndication.current,
             ) { onClick() }
-            .padding(horizontal = if (small) 12.dp else 14.dp, vertical = 7.dp),
+            .padding(
+                horizontal = when {
+                    compact -> if (isTv) 12.dp else 10.dp
+                    small -> 12.dp
+                    else -> 14.dp
+                },
+                vertical = if (compact) 4.dp else 7.dp,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
-            fontSize = if (small) 13.sp else 15.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = MaterialTheme.colorScheme.onSurface,
+            fontSize = when {
+                compact -> if (isTv) 13.sp else 12.sp
+                small -> 13.sp
+                else -> 15.sp
+            },
+            // compact 是动作胶囊（登录/退出），恒 semibold
+            fontWeight = if (selected || compact) {
+                FontWeight.SemiBold
+            } else {
+                FontWeight.Normal
+            },
+            color = if (danger) {
+                dangerColor
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
