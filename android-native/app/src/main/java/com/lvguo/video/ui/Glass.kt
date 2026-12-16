@@ -417,7 +417,7 @@ fun GlassChip(
     // TV 选中态硬切：颜色动画逐帧重组胶囊，遥控连移时叠加掉帧
     val morphMs = if (isTv) 0
     else lvMotionDuration(LvMotion.MEDIUM)
-    val face by animateColorAsState(
+    val faceState = animateColorAsState(
         targetValue = if (danger) {
             dangerColor.copy(alpha = if (dark) 0.22f else 0.12f)
         } else if (selected) {
@@ -429,15 +429,16 @@ fun GlassChip(
         animationSpec = tween(morphMs, easing = LvMotion.standard),
         label = "chipFace",
     )
-    val highlight by animateFloatAsState(
+    val highlightState = animateFloatAsState(
         targetValue = if (selected) 1f else 0f,
         animationSpec = tween(morphMs, easing = LvMotion.standard),
         label = "chipHighlight",
     )
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val pressScale by animateFloatAsState(
-        targetValue = if (pressed) 0.97f else 1f,
+    val pressScaleState = animateFloatAsState(
+        // TV 已有焦点放大，按压再叠一层缩放动画纯占帧
+        targetValue = if (pressed && !isTv) 0.97f else 1f,
         animationSpec = tween(
             lvMotionDuration(LvMotion.SHORT), easing = LvMotion.standard,
         ),
@@ -445,11 +446,14 @@ fun GlassChip(
     )
     Box(
         modifier.graphicsLayer {
-            scaleX = pressScale
-            scaleY = pressScale
+            // State.value 在 layer 块读，绘制相位
+            scaleX = pressScaleState.value
+            scaleY = pressScaleState.value
         }
             .glassSurface(shape, elevation = 2.dp, dense = dense)
-            .background(face, shape)
+            // face 在 drawBehind 读：颜色动画不逐帧
+            // 重组胶囊（glassSurface 已 clip 到 shape）
+            .drawBehind { drawRect(faceState.value) }
             .drawWithCache {
                 // 高光 Brush 按尺寸缓存，动画只改 alpha 参数，
                 // 不逐帧重建渐变 shader（有限 endY）
@@ -462,7 +466,8 @@ fun GlassChip(
                     endY = size.height,
                 )
                 onDrawBehind {
-                    if (highlight > 0f) drawRect(brush, alpha = highlight)
+                    val h = highlightState.value
+                    if (h > 0f) drawRect(brush, alpha = h)
                 }
             }
             .heightIn(
@@ -480,7 +485,9 @@ fun GlassChip(
             .tvFocusHighlight(shape)
             .clickable(
                 interactionSource = interaction,
-                indication = LocalIndication.current,
+                // TV 遥控确认不要水波纹动画占帧
+                indication = if (isTv) null
+                else LocalIndication.current,
             ) { onClick() }
             .padding(
                 horizontal = when {
@@ -540,14 +547,21 @@ fun GlassCard(
     // 289动画全覆盖:卡片按压缩放回弹
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val pressScale by animateFloatAsState(
-        if (pressed) 0.98f else 1f, LvMotion.springSnappy, label = "cardPress",
+    val isTv = LocalIsTv.current
+    val pressScaleState = animateFloatAsState(
+        // TV 焦点放大已够，按压 spring 长尾逐帧重绘整卡
+        if (pressed && !isTv) 0.98f else 1f,
+        LvMotion.springSnappy, label = "cardPress",
     )
     if (onClick != null) m = m.tvFocusHighlight(shape).clickable(
-        interactionSource = interaction, indication = LocalIndication.current,
+        interactionSource = interaction,
+        indication = if (isTv) null else LocalIndication.current,
         role = Role.Button,
     ) { onClick() }
-    Box(m.graphicsLayer { scaleX = pressScale; scaleY = pressScale }) { content() }
+    Box(m.graphicsLayer {
+        scaleX = pressScaleState.value
+        scaleY = pressScaleState.value
+    }) { content() }
 }
 
 /**

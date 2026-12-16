@@ -76,7 +76,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.zIndex
@@ -1172,14 +1171,10 @@ fun LvguoApp(
                         ) {
                             Box(
                                 Modifier
-                                    .shadow(
-                                        16.dp, RoundedCornerShape(50),
-                                        clip = false,
-                                        ambientColor = Color.Black
-                                            .copy(alpha = 0.40f),
-                                        spotColor = Color.Black
-                                            .copy(alpha = 0.40f),
-                                    )
+                                    // TV 无大阴影：16dp 软阴影在
+                                    // 焦点缩放/内容滚动时整条
+                                    // 重绘，低端盒子掉帧；实体
+                                    // 玻璃面+描边定边足够
                                     .glassSurface(
                                         RoundedCornerShape(50),
                                         dense = true,
@@ -1201,14 +1196,7 @@ fun LvguoApp(
                     }
                     Row(
                         Modifier
-                            .shadow(
-                                16.dp, RoundedCornerShape(50),
-                                clip = false,
-                                ambientColor =
-                                    Color.Black.copy(alpha = 0.40f),
-                                spotColor =
-                                    Color.Black.copy(alpha = 0.40f),
-                            )
+                            // 同上：导航胶囊去 16dp 阴影
                             .glassSurface(
                                 RoundedCornerShape(50), dense = true,
                             )
@@ -1221,7 +1209,9 @@ fun LvguoApp(
                             val selected = tab == t
                             Row(
                                 Modifier
-                                    .clip(RoundedCornerShape(50))
+                                    // 带形 background 代替 clip：
+                                    // clip 在焦点缩放 layer 外会
+                                    // 把放大后的胶囊裁回原框
                                     .background(
                                         if (selected) {
                                             Color.White
@@ -1229,6 +1219,7 @@ fun LvguoApp(
                                         } else {
                                             Color.Transparent
                                         },
+                                        RoundedCornerShape(50),
                                     )
                                     // 焦点环必须在 background
                                     // 之后、clickable 之前：

@@ -10,6 +10,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -17,7 +18,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -159,12 +159,23 @@ fun Modifier.tvFocusHighlight(
     // 手机触摸不产生焦点，表现与原来一致
     val scale = animateFloatAsState(
         targetValue = if (focused) focusedScale else 1f,
-        animationSpec = tween(120),
+        // 90ms 跟手：120ms 时连按方向键两张卡动画叠
+        // 滚动，低端 TV 肉眼掉帧；缩短动画占帧时长
+        animationSpec = tween(90),
         label = "tvFocusScale",
     )
     this
         .onFocusChanged { focused = it.hasFocus }
-        .zIndex(if (focused) 1f else 0f)
+        // graphicsLayer 在 border 外层：框与内容同层
+        // 缩放一次合成；旧序 border 在 layer 外、内容
+        // 在 layer 内，逐帧两层分别重绘。translationZ
+        // 代替 zIndex 修饰符：zIndex 变化触发父级
+        // relayout，layer 属性只走绘制相位
+        .graphicsLayer {
+            scaleX = scale.value
+            scaleY = scale.value
+            translationZ = if (focused) 1f else 0f
+        }
         .border(
             // TV 常驻 2dp 只换色不改布局；手机保持 0 不回归
             width = if (LocalIsTv.current) 2.dp else 0.dp,
@@ -175,10 +186,6 @@ fun Modifier.tvFocusHighlight(
             },
             shape = shape,
         )
-        .graphicsLayer {
-            scaleX = scale.value
-            scaleY = scale.value
-        }
 }
 
 /**
@@ -186,22 +193,36 @@ fun Modifier.tvFocusHighlight(
  * 片名与状态文字在框外下方完整显示，不被框切。焦点状态由整卡
  * clickable 的 onFocusChanged 传入，这里只绘制。
  */
-fun Modifier.tvCoverFocus(shape: Shape, focused: Boolean): Modifier = composed {
+fun Modifier.tvCoverFocus(
+    shape: Shape,
+    // 传 State 而非 Boolean：焦点翻转只重组本 modifier
+    // 工厂，不连带整张卡（CoverImage/标题）重组——
+    // 旧版 tvFocused 在 DramaCard 体内读，每次移焦
+    // 失焦+获焦两张卡全量重组，是掉帧大头
+    focusedState: State<Boolean>,
+): Modifier = composed {
     // TV 门控：调用方已按 isTv 挂载，这里再兜一层——
     // 界面模式运行时切回手机/新调用方漏门控时，手机
-    // 触摸焦点不许冒白框/放大/阴影，整段原样返回
+    // 触摸焦点不许冒白框/放大，整段原样返回
     val isTv = LocalIsTv.current
+    val focused = focusedState.value
     val scale = animateFloatAsState(
-        targetValue = if (isTv && focused) 1.06f else 1f,
-        animationSpec = tween(120),
+        targetValue = if (isTv && focused) 1.05f else 1f,
+        animationSpec = tween(90),
         label = "tvCoverScale",
     )
     if (!isTv) {
         this
     } else {
         this
-        .zIndex(if (focused) 1f else 0f)
-        .shadow(if (focused) 10.dp else 0.dp, shape, clip = false)
+        // 删 10dp 焦点阴影：阴影随缩放逐帧重绘整卡，
+        // 低端 GPU 最贵；浮起靠放大+白框+translationZ。
+        // graphicsLayer 外层包 border，框图同层缩放
+        .graphicsLayer {
+            scaleX = scale.value
+            scaleY = scale.value
+            translationZ = if (focused) 1f else 0f
+        }
         .border(
             width = 2.dp,
             color = if (focused) {
@@ -211,10 +232,6 @@ fun Modifier.tvCoverFocus(shape: Shape, focused: Boolean): Modifier = composed {
             },
             shape = shape,
         )
-        .graphicsLayer {
-            scaleX = scale.value
-            scaleY = scale.value
-        }
     }
 }
 

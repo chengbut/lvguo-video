@@ -345,7 +345,6 @@ fun CoverImage(
         animationSpec = tween(150, easing = LvMotion.standard), // 262 淡入缩短，滑动中少占帧
         label = "coverFade",
     )
-    val alpha by alphaState
     // 285 淡入完成只翻转一次（derivedStateOf 不逐帧重组）：
     // 完成后撤 graphicsLayer，全屏海报不再常驻一层离屏合成，
     // pager 滑动时三页海报直接绘制少一层 GPU 合成
@@ -398,7 +397,9 @@ fun CoverImage(
                     if (!fadeDone || blurEffect != null) {
                         Modifier.graphicsLayer {
                             // alpha 在绘制相位读，淡入不逐帧重组整格
-                            this.alpha = alpha
+                            // alphaState.value 在 layer 块读：
+                            // 绘制相位，不逐帧重组整格
+                            this.alpha = alphaState.value
                             renderEffect = blurEffect
                         }
                     } else {
@@ -441,13 +442,15 @@ fun DramaCard(
     // 标题 footnote medium 13 预留两行、集数 caption2 11 secondary；
     // TV 三米外看标题放大到 15、副标题 12
     val coverRadius = if (effectiveVariableRatio) 10.dp else 14.dp
-    var tvFocused by remember { mutableStateOf(false) }
+    // State 对象传给 tvCoverFocus：卡体内不读 .value，
+    // 移焦不重组整卡（见 TvSupport.tvCoverFocus）
+    val tvFocusedState = remember { mutableStateOf(false) }
     Column(
         modifier.then(
             if (isTv) {
                 // 焦点框只框海报（见 CoverImage 外层 Box），
                 // 整卡只感知焦点状态，片名/副标题在框外
-                Modifier.onFocusChanged { tvFocused = it.hasFocus }
+                Modifier.onFocusChanged { tvFocusedState.value = it.hasFocus }
             } else {
                 Modifier.tvFocusHighlight(RoundedCornerShape(14.dp))
             },
@@ -456,7 +459,7 @@ fun DramaCard(
         Box(
             if (isTv) {
                 Modifier.tvCoverFocus(
-                    RoundedCornerShape(coverRadius), tvFocused,
+                    RoundedCornerShape(coverRadius), tvFocusedState,
                 )
             } else {
                 Modifier

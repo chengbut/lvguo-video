@@ -217,6 +217,91 @@ private val VIDEO_FIT_KEYS = listOf(
  * variants 为空/不属于当前集时回调 onNeedVariants 让数据层 resolveMedia；
  * chapterVariants 非空（本地下载）时切集直达不走模块。
  */
+/** 别名：部分调用方以 VideoPlayerScreen 引用播放屏，与 PlayerScreen 同签名转发。 */
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class, UnstableApi::class)
+@Composable
+fun VideoPlayerScreen(
+    request: PlayRequest,
+    defaultSpeed: Float = 1f,
+    longPressSpeed: Float = 2f,
+    skipIntroSec: Int = 0,
+    skipOutroSec: Int = 0,
+    backgroundPlay: Boolean = true,
+    autoPip: Boolean = true,
+    showClock: Boolean = false,
+    showSpeedMeter: Boolean = false,
+    swipeLevels: Boolean = true,
+    startMuted: Boolean = false,
+    keepScreenAwake: Boolean = true,
+    recordHistory: Boolean = true,
+    doubleTapSeek: Boolean = true,
+    swipeEpisodes: Boolean = false,
+    longPressBoostEnabled: Boolean = true,
+    boostZone: String = "center",
+    boostZoneWidth: Float = 0.34f,
+    videoFit: String = "auto",
+    autoAdvance: Boolean = true,
+    danmakuEnabled: Boolean = true,
+    danmakuPrefs: DanmakuPrefs = DanmakuPrefs(),
+    onLoadDanmaku: (chapterIndex: Int, (List<DanmakuItem>) -> Unit) -> Unit =
+        { _, callback -> callback(emptyList()) },
+    onBack: () -> Unit = {},
+    onChapterChange: (Int) -> Unit = {},
+    onNeedVariants: (chapterIndex: Int) -> Unit = {},
+    onRecoverResolve: suspend (chapterIndex: Int) -> List<UiVariant> = { emptyList() },
+    onPrefetchNeighbors: (chapterIndex: Int) -> Unit = {},
+    onSpeedChange: (Float) -> Unit = {},
+    onProgress: (chapterIndex: Int, positionMs: Long, durationMs: Long) -> Unit = { _, _, _ -> },
+    onToggleFavorite: () -> Unit = {},
+    isFavorite: Boolean = false,
+    onDownloadChapter: (Int) -> Unit = {},
+    onError: (String) -> Unit = {},
+    // 下一集变体窥探（影子预开用；只取址不切集，父级保证无副作用）。
+    // 内核按流自动分工：带密钥 MP4 走 libmpv，其余系统内核，无偏好项
+    onPeekVariants: suspend (chapterIndex: Int) -> List<UiVariant> = { emptyList() },
+    // Batch 8：应用内迷你播放器登记（4.29；MainActivity 渲染小窗）
+    onMiniPlayer: (MiniPlayerState) -> Unit = {},
+) {
+    PlayerScreen(
+        request = request,
+        defaultSpeed = defaultSpeed,
+        longPressSpeed = longPressSpeed,
+        skipIntroSec = skipIntroSec,
+        skipOutroSec = skipOutroSec,
+        backgroundPlay = backgroundPlay,
+        autoPip = autoPip,
+        showClock = showClock,
+        showSpeedMeter = showSpeedMeter,
+        swipeLevels = swipeLevels,
+        startMuted = startMuted,
+        keepScreenAwake = keepScreenAwake,
+        recordHistory = recordHistory,
+        doubleTapSeek = doubleTapSeek,
+        swipeEpisodes = swipeEpisodes,
+        longPressBoostEnabled = longPressBoostEnabled,
+        boostZone = boostZone,
+        boostZoneWidth = boostZoneWidth,
+        videoFit = videoFit,
+        autoAdvance = autoAdvance,
+        danmakuEnabled = danmakuEnabled,
+        danmakuPrefs = danmakuPrefs,
+        onLoadDanmaku = onLoadDanmaku,
+        onBack = onBack,
+        onChapterChange = onChapterChange,
+        onNeedVariants = onNeedVariants,
+        onRecoverResolve = onRecoverResolve,
+        onPrefetchNeighbors = onPrefetchNeighbors,
+        onSpeedChange = onSpeedChange,
+        onProgress = onProgress,
+        onToggleFavorite = onToggleFavorite,
+        isFavorite = isFavorite,
+        onDownloadChapter = onDownloadChapter,
+        onError = onError,
+        onPeekVariants = onPeekVariants,
+        onMiniPlayer = onMiniPlayer,
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class, UnstableApi::class)
 @Composable
 fun PlayerScreen(
