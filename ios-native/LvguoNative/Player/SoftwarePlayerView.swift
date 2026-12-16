@@ -655,6 +655,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
                 "软件内核小窗：控制器拆除时 isActive 仍为真，同步复位（防 didStop 丢失卡死）"
             )
             isActive = false
+            onActivityChanged?(false)
         }
         // 场景挂起补启一并作废（2.2.10）
         clearSceneDeferredStart()
@@ -821,6 +822,7 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
     var isActiveOrStarting: Bool {
         isActive || pendingStart || startRequestInFlight
             || sceneDeferredStartManual != nil
+            || autoStartRetryWork != nil
     }
 
     func start() { start(manual: true) }
@@ -920,6 +922,14 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
             guard let self else { return }
             self.autoStartRetryWork = nil
             guard !self.isActive else { return }
+            // 过期不重试：页内已恢复接管/表面已呈上时，
+            // 迟到的自动重试不许再把小窗拉起来遮挡
+            guard !self.deferredStartIsStale else {
+                DiaryStore.shared.add(
+                    "软件内核小窗自动启动重试作废：已过期（页内已接管）"
+                )
+                return
+            }
             DiaryStore.shared.add(
                 "软件内核小窗自动启动重试一次（回桌面时首启未就绪）"
             )
@@ -1014,6 +1024,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
         // 把已停的启动误判为「2.5 秒无响应」弹 toast
         if isActive {
             isActive = false
+            // 真→假补发活动变化：引擎靠它重置卡死基线，
+            // didStop 可能永不到，不能只等 delegate
+            onActivityChanged?(false)
         }
         startWatchdog?.cancel()
         startWatchdog = nil
@@ -2369,6 +2382,11 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         private weak var container: SoftwarePlayerContainerView?
         private weak var engine: PlaybackEngine?
         private var currentURL: URL?
+        /// 当前层打开参数（同 URL 重开判定）：force 变化
+        /// 或 startPosition 差 >0.5 时即使 URL 没变也要
+        /// layer.set 重开，微小位置差不频繁重开
+        private var currentForceSoftwareDecode: Bool?
+        private var currentStartPosition: Double = 0
         private var finished = false
         /// 拆除已执行（修复轮 15，候选 2）：拆除单次化
         /// 守门，且 delegate 回调凭它断开回写通道
@@ -2561,6 +2579,8 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 kernelPause()
             }
             currentURL = url
+            currentForceSoftwareDecode = request.forceSoftwareDecode
+            currentStartPosition = request.startPosition
             finished = false
             firstFrameReported = false
             trackInfoReported = false
@@ -2684,12 +2704,25 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         func update(request: PlaybackRequest, fit: VideoFitMode) {
             guard let layer else { return }
             applyFit(fit)
-            if let url = request.url, url != currentURL {
+            // 同 URL 重开不被吞：url/force 任一变化、或
+            // startPosition 差 >0.5 即重开（小窗回 App
+            // 同址续播、软解阶梯同址重开都走这里）
+            let urlChanged = request.url != nil
+                && request.url != currentURL
+            let forceChanged = currentForceSoftwareDecode != nil
+                && request.forceSoftwareDecode
+                    != currentForceSoftwareDecode
+            let startChanged = abs(
+                request.startPosition - currentStartPosition
+            ) > 0.5
+            if let url = request.url,
+               urlChanged || forceChanged || startChanged {
                 // 切集影子接管（2.2.6 线 2）：新地址正
                 // 是影子预开的那一集且已首帧就绪——提
                 // 升影子层为主层，跳过下面的重开；目
                 // 标不是影子那一集时影子先作废再走原路
-                if adoptShadowIfMatching(url: url, fit: fit) {
+                if urlChanged, !forceChanged,
+                   adoptShadowIfMatching(url: url, fit: fit) {
                     return
                 }
                 if shadowLayer != nil {
@@ -2699,6 +2732,9 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                     )
                 }
                 currentURL = url
+                currentForceSoftwareDecode =
+                    request.forceSoftwareDecode
+                currentStartPosition = request.startPosition
                 finished = false
                 firstFrameReported = false
                 trackInfoReported = false
@@ -2740,6 +2776,10 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
             let oldLayer = layer
             oldLayer?.player.view?.removeFromSuperview()
             oldLayer?.stop()
+            currentForceSoftwareDecode =
+                shadowRequest?.forceSoftwareDecode
+            currentStartPosition =
+                shadowRequest?.startPosition ?? 0
             shadowLayer = nil
             shadowRequest = nil
             layer = shadow

@@ -538,6 +538,16 @@ final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URL
         return key
     }
 
+    /// 显式新装载复活（关停迟到回调修复）：shutdown 后
+    /// 引擎被 load() 复用时清关停旗，会话在 session
+    /// getter 里按需重建；旧登记表已在 shutdown 清空，
+    /// 不会把旧条目的迟到回调接回来
+    func revive() {
+        lock.lock()
+        isShutdown = false
+        lock.unlock()
+    }
+
     func unregister(_ key: String) {
         lock.lock()
         // 切集串段防护：旧集预取取消、旧集分片缓存清掉，
@@ -3406,6 +3416,12 @@ final class PlaybackEngine: ObservableObject {
     func shutdown() {
         guard !didShutdown else { return }
         didShutdown = true
+        // 关停即推进代次+作废装载：迟到的播完/stall/
+        // KVO/看门狗回调按旧代次一律落空，不许复活已
+        // 退出页面（托管小窗路径不调 shutdown，不误杀；
+        // 引擎被显式 load() 复用时在 load 入口清标记）
+        loadGeneration += 1
+        loadRetired = true
         // 切集影子随引擎关停释放（2.2.6 线 2）：赶在
         // 软件内核同步关停之前，待命层先拆
         releaseEpisodeShadow(reason: "引擎关停")
@@ -3644,6 +3660,13 @@ final class PlaybackEngine: ObservableObject {
 
     /// loadKind：initial 首载 / switch 切集（超时按 swap_no_start 归因）
     func load(_ request: PlaybackRequest, autoplay: Bool = true, isSwitch: Bool = false) {
+        // 显式新装载 = 复活许可：清关停标记并复活资源
+        // 代理（shutdown 已推进代次，旧回调仍按旧代次
+        // 落空）；loadRetired 在下方随新装载复位
+        if didShutdown {
+            didShutdown = false
+            resourceLoader.revive()
+        }
         // 全局单声音：autoplay 装载即宣告出声意图，
         // 就绪后会自行 play——装载当刻先停掉其他有
         // 出声意图的引擎，别等它出声了才仲裁（那时
@@ -3869,8 +3892,16 @@ final class PlaybackEngine: ObservableObject {
                         _ = MP4StructureProbe.start(
                             url: probeURL, headers: request.headers,
                             sourceId: request.sourceId
-                        ) { findings in
+                        ) { [weak self] findings in
                             DiaryStore.shared.add(findings.line)
+                            // codec 透传路由：hvc1/hev1 直走软件
+                            guard let self,
+                                  generation == self.loadGeneration
+                            else { return }
+                            self.routeHvc1ToSoftwareIfNeeded(
+                                codec: findings.video?.codec,
+                                generation: generation
+                            )
                         }
                     }
                     // 探针晚于最终失败到达时，补进失败页
@@ -3892,11 +3923,15 @@ final class PlaybackEngine: ObservableObject {
                        self.activeKernel == .software,
                        self.phase != .ready,
                        !self.triedAVPlayerThisChain,
+                       // 来源记忆为软件时探针 MP4 判定不覆盖：
+                       // 容器支持 != 编码（hvc1 等）系统能解
+                       KernelMemoryStore.shared.kernel(for: request)
+                           != .software,
                        KernelPreferenceStore.current == .auto,
                        let current = self.currentRequest,
                        current.decryptionKeyHex.isEmpty {
                         DiaryStore.shared.add(
-                            "路由：探针判定 \(verdict.container) 系统内核支持，切系统内核（不被来源记忆覆盖）"
+                            "路由：探针判定 \(verdict.container) 系统内核支持，切系统内核（来源记忆非软件）"
                         )
                         var routed = current
                         if self.currentTime > 1 {
@@ -3967,6 +4002,33 @@ final class PlaybackEngine: ObservableObject {
     /// 下结构上播不了的组合（带密钥选了系统、只有播
     /// 放列表文本选了软件）不静默换核：日记 + 页面
     /// 提示（noticeText）双通道明示后才回退
+    /// hvc1/hev1 路由：结构探针/变体审计拿到视频
+    /// codec 时，HEVC 条目系统内核常以 -11829/-12848
+    /// 拒收——未就绪、未试软件、自动档、无密钥时直
+    /// 接切软件并记负记忆（该来源记软件），不等系统
+    /// 内核先失败一轮。已在软件/已就绪/强制档不动
+    private func routeHvc1ToSoftwareIfNeeded(
+        codec: String?, generation: Int
+    ) {
+        guard let codec, codec == "hvc1" || codec == "hev1",
+              generation == loadGeneration, !didShutdown,
+              activeKernel == .avplayer, phase != .ready,
+              !triedSoftwareThisChain,
+              KernelPreferenceStore.current == .auto,
+              let current = currentRequest, current.url != nil,
+              current.decryptionKeyHex.isEmpty
+        else { return }
+        DiaryStore.shared.add(
+            "路由：探针视频编码 \(codec)，直走软件内核并记来源记忆"
+        )
+        KernelMemoryStore.shared.record(.software, for: current)
+        var routed = current
+        if currentTime > 1 {
+            routed.startPosition = currentTime
+        }
+        startSoftwareKernel(routed, generation: generation)
+    }
+
     private func notifyKernelFallback(_ message: String) {
         DiaryStore.shared.add("路由：\(message)")
         noticeText = message
@@ -4028,8 +4090,7 @@ final class PlaybackEngine: ObservableObject {
                 "路由：来源已记住\(memoryKernel.displayName)，优先使用"
             )
         }
-        if memoryKernel == .software, request.url != nil,
-           probeVerdict?.support != .supported {
+        if memoryKernel == .software, request.url != nil {
             startSoftwareKernel(request, generation: generation)
             return
         }
@@ -4692,7 +4753,12 @@ final class PlaybackEngine: ObservableObject {
         // 优先、其余按序号，剩下的切集 load 时门控
         // 实探补齐——预热本是后台活，不许一排探针
         // 和当前播放抢带宽
-        let orderedPending = pending.values.sorted {
+        // 403 主机跳过预热探针：已知被拒主机不再发探
+        // 针抢带宽，也不刷新其 403 记忆 TTL
+        let warmable = pending.values.filter {
+            !Host403MemoryStore.isBlocked(host: $0.url?.host)
+        }
+        let orderedPending = warmable.sorted {
             ($0.isSelected ? 0 : 1, $0.number)
                 < ($1.isSelected ? 0 : 1, $1.number)
         }.prefix(2)
@@ -4722,9 +4788,9 @@ final class PlaybackEngine: ObservableObject {
                 variantVerdictCacheLock.lock()
                 variantProbeInFlight.remove(job.key)
                 variantVerdictCacheLock.unlock()
-                if findings.httpStatus == 403 {
-                    Host403MemoryStore.record(host: job.url.host)
-                }
+                // 后台预热探针不记/不刷新 403 TTL：预热
+                // 403 只说明该变体此刻被拒，TTL 只由实播
+                // 403 记账（handleFailure/审计实探）
                 storeVariantVerdict(
                     verdict(from: findings), for: job.key
                 )
@@ -4819,6 +4885,13 @@ final class PlaybackEngine: ObservableObject {
                 onTargetVerdict?(target, verdict)
             }
             if generation == self.loadGeneration {
+                // codec 透传路由：所选变体 hvc1/hev1 直走软件
+                if group.contains(where: { $0.isSelected }) {
+                    self.routeHvc1ToSoftwareIfNeeded(
+                        codec: findings?.video?.codec,
+                        generation: generation
+                    )
+                }
                 for target in group {
                     DiaryStore.shared.add(Self.variantAuditLine(
                         target: target, verdict: verdict, findings: findings
@@ -4860,6 +4933,16 @@ final class PlaybackEngine: ObservableObject {
             // 语义分毫不动；跳过结论不入静态结论缓
             // 存（与「未判定不入缓存」的既有口径一
             // 致）。代理对正常首开的重试语义不在此列
+            if Host403MemoryStore.isBlocked(host: url.host) {
+                DispatchQueue.main.async {
+                    deliver(
+                        group,
+                        .unknown("主机在 403 记忆期内，跳过探针"),
+                        nil
+                    )
+                }
+                continue
+            }
             if let host = url.host,
                chainHTTP403Hosts.contains(host) {
                 DispatchQueue.main.async {
@@ -5146,8 +5229,9 @@ final class PlaybackEngine: ObservableObject {
             failNow(reason: "open_exception", raw: "没有可播放的地址")
             return
         }
-        if built.usedProxy {
-            currentLoadUsedProxy = true
+        currentLoadUsedProxy = built.usedProxy
+        if let oldKey = loaderKey, oldKey != built.loaderKey {
+            resourceLoader.unregister(oldKey)
         }
         loaderKey = built.loaderKey
         installItem(asset: built.asset, generation: generation)
@@ -5168,8 +5252,9 @@ final class PlaybackEngine: ObservableObject {
               let player = shadowPlayer else { return false }
         shadowItemObservation?.invalidate()
         player.replaceCurrentItem(with: nil)
-        if shadowUsedProxy {
-            currentLoadUsedProxy = true
+        currentLoadUsedProxy = shadowUsedProxy
+        if let oldKey = loaderKey, oldKey != shadowLoaderKey {
+            resourceLoader.unregister(oldKey)
         }
         loaderKey = shadowLoaderKey
         resetShadowSlot()
@@ -5247,6 +5332,13 @@ final class PlaybackEngine: ObservableObject {
                     ) || self.failureIsFormatFatal
                     if formatFatal {
                         self.chainFormatFatal = true
+                        // 负记忆：-11829/-12848 类拒收后该
+                        // 来源记软件，下次起播不再先撞系统
+                        if let request = self.currentRequest {
+                            KernelMemoryStore.shared.record(
+                                .software, for: request
+                            )
+                        }
                     }
                     if formatFatal, !self.triedSoftwareThisChain,
                        KernelPreferenceStore.current == .auto,
@@ -5323,7 +5415,10 @@ final class PlaybackEngine: ObservableObject {
         }
         presentationObservation = item.observe(\AVPlayerItem.presentationSize, options: [.new]) { [weak self] item, _ in
             DispatchQueue.main.async {
-                self?.presentationSize = item.presentationSize
+                guard let self, generation == self.loadGeneration,
+                      !self.didShutdown,
+                      self.player.currentItem === item else { return }
+                self.presentationSize = item.presentationSize
             }
         }
         observeItemNotifications(item, generation: generation)
@@ -5359,9 +5454,13 @@ final class PlaybackEngine: ObservableObject {
         // 失败记忆，后续恢复正常走代理（记忆只作兜底）
         if currentLoadUsedProxy, !triedDirectFallback,
            let request = currentRequest,
-           // IP 线 ready 只是播放列表打开，分片还没验：
-           // 此时清记忆会把刚记的 -12881 抹掉（#373）
-           !IPLiteralTLS.isIPLiteralHTTPS(request.url) {
+           // IP 线/HLS ready 只是播放列表打开，分片还没
+           // 验：此时清记忆会把刚记的 -12881 抹掉
+           // （#373）；分片推进后在 recordChainSuccess
+           // 里清
+           !IPLiteralTLS.isIPLiteralHTTPS(request.url),
+           request.playlistText == nil,
+           request.url?.pathExtension.lowercased() != "m3u8" {
             ProxyFailureMemoryStore.clear(for: request)
         }
         // 首帧证据（2.2.2 线 C）：系统内核以条目
@@ -6598,6 +6697,12 @@ final class PlaybackEngine: ObservableObject {
                   softwareControl?.kernelIsPresented() ?? false else { return }
         }
         chainSuccessRecorded = true
+        // 分片已真推进（位置越过起始点）：代理 -12881
+        // 失败记忆到此才清，HLS 播放列表 ready 不清
+        if kernel == .avplayer, currentLoadUsedProxy,
+           !triedDirectFallback {
+            ProxyFailureMemoryStore.clear(for: request)
+        }
         // 真播出进度才清恢复预算：与上面的
         // 成功判定同一口径（位置越过起始点 1 秒、软件
         // 内核另有首帧与上屏证据）。旧版在 item
@@ -6766,8 +6871,11 @@ final class PlaybackEngine: ObservableObject {
         let bufferFull = duration > 0
             && bufferedPosition >= duration - 0.5
         let decodeErrors = FFmpegDiaryLogHandler.shared.decodeErrorCount
-        let isDecode = bufferedAhead >= 10 || bufferFull
-            || decodeErrors >= 20
+        // bufferFull 不得单独定性：短片/近片尾天然缓冲
+        // 至尾，须叠加硬解错误或缓冲领先才算解码停滞
+        let isDecode = bufferedAhead >= 10 || decodeErrors >= 20
+            || (bufferFull
+                && (decodeErrors >= 20 || bufferedAhead >= 10))
         let evidence = "缓冲领先 \(Int(bufferedAhead)) 秒"
             + (bufferFull ? "（已缓冲至片尾）" : "")
             + " · 硬解错误计数 \(decodeErrors)"
@@ -6817,6 +6925,23 @@ final class PlaybackEngine: ObservableObject {
     private func handleSoftwareStall(generation: Int) {
         guard generation == loadGeneration,
               activeKernel == .software else { return }
+        // 后台/暂停/近片尾只标记不进阶梯：非前台且小
+        // 窗未真播时位置停滞多为系统挂起，App 主动暂停
+        // 本就不该判停滞，距片尾 <=10 秒等播完收尾；
+        // 刷新基线防看门狗每拍重复进，回前台/续播后
+        // 真停滞仍会被重新检出
+        let nearEnd = duration > 0 && duration - currentTime <= 10
+        if !intentToPlay || nearEnd
+            || (UIApplication.shared.applicationState != .active
+                && !softwarePipActuallyBlocking) {
+            if backgroundHardwareDecodeFailed {
+                markBackgroundHardwareDecodeInvalidated(
+                    source: "后台停滞判定（只标记）"
+                )
+            }
+            lastProgressAt = Date()
+            return
+        }
         // 后台恢复租约（2.3.7，R1）：后台检出停滞
         // 时开始——退后台后一段时间才出现的停滞，
         // 退后台那一刻的租约可能已到期，重开一个
@@ -7078,8 +7203,9 @@ final class PlaybackEngine: ObservableObject {
     /// （intentToPlay = false）不触发；代次变化（切
     /// 集/重开）或切走软件内核时自停
     private func armSoftwareStallWatchdog(generation: Int) {
+        guard !didShutdown, !loadRetired else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            guard let self,
+            guard let self, !self.didShutdown, !self.loadRetired,
                   generation == self.loadGeneration,
                   self.activeKernel == .software else { return }
             self.armSoftwareStallWatchdog(generation: generation)
@@ -7098,8 +7224,9 @@ final class PlaybackEngine: ObservableObject {
 
     /// 加载看门狗：30 秒没就绪且毫无进度 → 超时失败，不许无限转圈
     private func scheduleLoadTimeout(generation: Int) {
+        guard !didShutdown, !loadRetired else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-            guard let self,
+            guard let self, !self.didShutdown, !self.loadRetired,
                   generation == self.loadGeneration,
                   self.phase == .loading,
                   self.player.currentItem?.status != .readyToPlay else { return }
@@ -7200,6 +7327,17 @@ final class PlaybackEngine: ObservableObject {
                 guard self.phase == .loading
                         || (self.activeKernel == .software
                             && self.phase == .ready) else { return }
+                // 后台不落锤（与 chainSuspended 挂起口径
+                // 对齐）：非前台且小窗未真播时首帧计时悬
+                // 停、挂起段不计入 8 秒，回前台从悬停点
+                // 重新计时，不拿后台冻结时长判超时
+                if UIApplication.shared.applicationState != .active,
+                   !self.softwarePipActuallyBlocking {
+                    waitStart = Date()
+                    stormSampleBytes = -1
+                    stormSampleStart = nil
+                    continue
+                }
                 // 首帧证据对齐（2.2.9）：软件内核的证
                 // 据置位只挂在 KSPlayer 状态委托回调
                 // 里（SoftwarePlayerView 状态回调内查
@@ -7483,6 +7621,10 @@ final class PlaybackEngine: ObservableObject {
     // MARK: 播放控制
 
     func play() {
+        // 关停门：迟到的续播（中断结束/stall 自愈/看门
+        // 狗）不许把已关停引擎拉回出声；显式 load 已清
+        // 标记，正常复用不受影响
+        guard !didShutdown, !loadRetired else { return }
         // 全局单声音：任何新播放开始前先停掉其他有
         // 出声意图的引擎（含缓冲中未 isPlaying 的），
         // 不靠各调用方记得 claim
@@ -7830,7 +7972,7 @@ final class PlaybackEngine: ObservableObject {
         // 绕过打开失败的直连/换核档进恢复链换线循环。
         // 此处一处覆盖全部入口：记失败记忆（下集直连
         // 优先），本集立刻换软件内核，不烧恢复预算
-        if activeKernel == .avplayer, currentLoadUsedProxy,
+        if activeKernel == .avplayer,
            !triedSoftwareThisChain,
            KernelPreferenceStore.current == .auto,
            let request = currentRequest, request.url != nil,
@@ -7838,9 +7980,13 @@ final class PlaybackEngine: ObservableObject {
            IPLiteralTLS.isIPLiteralHTTPS(request.url),
            raw.contains("-12881")
                || raw.contains("custom url not redirect") {
-            ProxyFailureMemoryStore.record(for: request)
+            // 不论代理/直连：IP 线 -12881 且未试软件即换
+            // 核；代理失败记忆只在真走代理时记
+            if currentLoadUsedProxy {
+                ProxyFailureMemoryStore.record(for: request)
+            }
             DiaryStore.shared.add(
-                "路由：IP 线代理分片 -12881，换软件内核"
+                "路由：IP 线 -12881（\(currentLoadUsedProxy ? "代理" : "直连")），换软件内核"
             )
             var routed = request
             if currentTime > 1 {
@@ -8114,17 +8260,36 @@ final class PlaybackEngine: ObservableObject {
     private func withTimeout<T>(
         seconds: Double, _ operation: @escaping () async -> T?
     ) async -> T? {
-        await withTaskGroup(of: T?.self) { group in
-            group.addTask { await operation() }
-            group.addTask {
+        // continuation 竞速硬超时：task group 取消后仍
+        // 等不响应取消的取址收尾，超时不硬；先到者
+        // resume、迟到结果丢弃
+        final class Once: @unchecked Sendable {
+            private let lock = NSLock()
+            private var resumed = false
+            func claim() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if resumed { return false }
+                resumed = true
+                return true
+            }
+        }
+        return await withCheckedContinuation { continuation in
+            let once = Once()
+            Task {
+                let value = await operation()
+                if once.claim() {
+                    continuation.resume(returning: value)
+                }
+            }
+            Task {
                 try? await Task.sleep(
                     nanoseconds: UInt64(seconds * 1_000_000_000)
                 )
-                return nil
+                if once.claim() {
+                    continuation.resume(returning: nil)
+                }
             }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
         }
     }
 
@@ -9082,6 +9247,12 @@ final class PlaybackEngine: ObservableObject {
             // 密钥的通用播放器解不开——如实写明，不用
             // 笼统的「打开失败」掩盖定性
             text = "该集所有变体均为加密流（encv/enca），通用播放器无密钥不可解。"
+        } else if (chainSawHTTP403
+            || Self.failureLooksLikeHTTP403Strict(raw)), !isLocal {
+            // HTTP 403 优先于格式定性：节点拒绝不报格式损坏
+            text = "视频打开失败：播放节点拒绝访问（403），"
+                + "已等待节点恢复并多次重试仍未成功。"
+                + "可稍后重试、换一集或选择其他清晰度。"
         } else if let verdict = probeVerdict, verdict.support == .unsupported, !isLocal {
             // 容器已定性为系统播放器不支持：直接写明
             // 格式，不再用笼统的「视频打开失败」掩盖定性
@@ -9175,7 +9346,11 @@ final class PlaybackEngine: ObservableObject {
             // 结果回来发现代次已变就收手，不顶掉新集
             let generation = loadGeneration
             retryTask = Task { [weak self] in
-                let fresh = await onRecover("manual_retry", 0)
+                // 手动重试取址 20 秒硬超时：超时回落当前
+                // 请求重开，不无限转圈等取址
+                let fresh = await self?.withTimeout(seconds: 20) {
+                    await onRecover("manual_retry", 0)
+                } ?? nil
                 // 2.2.11：与恢复链同类口子——关停/取消
                 // 后取址回来不许重装（retryTask 的取消
                 // 同样只 cancel 任务，不拦取址回来后的
@@ -9474,7 +9649,9 @@ final class PlaybackEngine: ObservableObject {
         notificationObservers.append(center.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
         ) { [weak self] _ in
-            guard let self, generation == self.loadGeneration else { return }
+            guard let self, generation == self.loadGeneration,
+                  !self.didShutdown, !self.loadRetired,
+                  self.player.currentItem === item else { return }
             if self.duration > 0 {
                 self.onProgress?(self.duration, self.duration)
             }
@@ -9497,7 +9674,9 @@ final class PlaybackEngine: ObservableObject {
         notificationObservers.append(center.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
         ) { [weak self] note in
-            guard let self, generation == self.loadGeneration else { return }
+            guard let self, generation == self.loadGeneration,
+                  !self.didShutdown, !self.loadRetired,
+                  self.player.currentItem === item else { return }
             let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             let formatFatal = Self.isFormatFatalError(
                 error.map { $0 as NSError }
@@ -9519,7 +9698,10 @@ final class PlaybackEngine: ObservableObject {
         notificationObservers.append(center.addObserver(
             forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main
         ) { [weak self] _ in
-            guard let self, self.intentToPlay else { return }
+            guard let self, self.intentToPlay, !self.didShutdown,
+                  !self.loadRetired,
+                  generation == self.loadGeneration,
+                  self.player.currentItem === item else { return }
             // 卡顿自适应不降画质：加深前向缓冲兜抖动
             item.preferredForwardBufferDuration = min(
                 30, item.preferredForwardBufferDuration + 5)
@@ -9528,7 +9710,10 @@ final class PlaybackEngine: ObservableObject {
                     + " \(Int(item.preferredForwardBufferDuration)) 秒，"
                     + "1 秒后抢恢复")
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                guard let self, self.intentToPlay, !self.recovering else { return }
+                guard let self, self.intentToPlay, !self.recovering,
+                      !self.didShutdown, !self.loadRetired,
+                      generation == self.loadGeneration,
+                      self.player.currentItem === item else { return }
                 // 小窗/前台画面已冻过一次：缓冲够播一截就
                 // playImmediately 抢恢复，不再等系统按
                 // automaticallyWaitsToMinimizeStalling 的
@@ -9561,6 +9746,7 @@ final class PlaybackEngine: ObservableObject {
             switch type {
             case .began:
                 self.wasPlayingBeforeInterruption = self.intentToPlay
+                    && !self.didShutdown && !self.loadRetired
                 DiaryStore.shared.add(
                     "音频中断开始（中断前\(self.intentToPlay ? "在播" : "未在播")）"
                 )
@@ -9571,13 +9757,17 @@ final class PlaybackEngine: ObservableObject {
                 // 中断方可能已使会话失活，不先激活续播
                 // 可能无声；只在中断前在播时补调，失败
                 // 也不拦续播（activate 内部已记日记）
-                if self.wasPlayingBeforeInterruption {
+                if self.wasPlayingBeforeInterruption, self.intentToPlay,
+                   !self.didShutdown, !self.loadRetired {
                     Self.activateAudioSession()
                 }
-                if self.wasPlayingBeforeInterruption, options.contains(.shouldResume) {
+                if self.wasPlayingBeforeInterruption, self.intentToPlay,
+                   !self.didShutdown, !self.loadRetired,
+                   options.contains(.shouldResume) {
                     DiaryStore.shared.add("音频中断结束：系统建议续播，恢复播放")
                     self.play()
-                } else if self.wasPlayingBeforeInterruption, self.intentToPlay {
+                } else if self.wasPlayingBeforeInterruption, self.intentToPlay,
+                          !self.didShutdown, !self.loadRetired {
                     // 无 shouldResume 也按意图续播（2.2.4
                     // 线 A）：系统不给建议不等于用户想停，
                     // 中断前在播、意图仍在就接着播——原先

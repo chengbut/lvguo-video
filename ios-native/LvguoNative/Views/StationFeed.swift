@@ -1923,6 +1923,10 @@ struct StationFeedView: View {
     @State private var loadingMore = false
     /// 冷启动扩池只做一次（修复轮 29）
     @State private var poolWidened = false
+    /// 扩池/续拉共用的在途页码守门（同池代次内）：
+    /// 两路同拉一页会重复打源、页码互相覆盖
+    @State private var inFlightCatalogPage: Int?
+    @State private var inFlightCatalogGeneration = -1
     /// 池子代次：切分类/切源换池时自增，在途扩池与
     /// 续拉回来先对代次——旧版无守门，旧池的扩池
     /// 任务会把旧分类条目拼进新池（串池）
@@ -2241,15 +2245,28 @@ struct StationFeedView: View {
                 )
             }
         }
-        if hasMore, !loadingMore, index >= items.count - 3 {
+        if hasMore, !loadingMore, index >= items.count - 3,
+           inFlightCatalogPage != page + 1
+               || inFlightCatalogGeneration != poolGeneration {
             loadingMore = true
             let generation = poolGeneration
+            let next = page + 1
+            inFlightCatalogPage = next
+            inFlightCatalogGeneration = generation
             Task {
-                defer { loadingMore = false }
+                defer {
+                    // 换池后旧续拉收尾不许清新池标记
+                    if generation == poolGeneration {
+                        loadingMore = false
+                        if inFlightCatalogPage == next {
+                            inFlightCatalogPage = nil
+                        }
+                    }
+                }
                 do {
-                    let next = page + 1
                     let result = try await provider.catalogPage(
-                        page: next, category: categoryId
+                        page: next, category: categoryId,
+                        timeout: 20
                     )
                     guard generation == poolGeneration else { return }
                     var seen = Set(items.map(\.id))
@@ -2258,6 +2275,12 @@ struct StationFeedView: View {
                     })
                     page = next
                     hasMore = result.hasMore
+                    // 扩池曾因同页在途/失败复位时，
+                    // 续拉落地后补扩池（在途标记随
+                    // 本任务 defer 清除后扩池才跑）
+                    if !poolWidened {
+                        Task { await widenPool() }
+                    }
                 } catch {
                     // 续拉失败保持现状，下次滑动再试
                 }
@@ -2271,6 +2294,12 @@ struct StationFeedView: View {
     /// 旧引擎），新批按官方顺序上池、回第一条
     private func resetPool(with newItems: [DramaItem]) {
         poolGeneration += 1
+        // 清旧池分页标记再补 precheck（下方
+        // prefetchNextAndMaybeLoadMore）：不清
+        // loadingMore 时新池尾部续拉被旧标记堵死
+        loadingMore = false
+        inFlightCatalogPage = nil
+        inFlightCatalogGeneration = -1
         shadowRegistry.disposeAll(shadowReason: "切源换池")
         var seen = Set<String>()
         let deduped = newItems.filter {
@@ -2378,12 +2407,31 @@ struct StationFeedView: View {
         poolWidened = true
         let generation = poolGeneration
         var pulled = 0
+        var failed = false
         while hasMore, pulled < 3 {
-            let next = page + 1
-            guard let result = try? await provider.catalogPage(
-                page: next, category: categoryId
-            ) else { break }
             guard generation == poolGeneration else { return }
+            let next = page + 1
+            // 与续拉共用在途页码守门：同页已在拉
+            // 就停本次扩池（复位后下次可重试）
+            if inFlightCatalogPage == next,
+               inFlightCatalogGeneration == generation {
+                failed = true
+                break
+            }
+            inFlightCatalogPage = next
+            inFlightCatalogGeneration = generation
+            let result = try? await provider.catalogPage(
+                page: next, category: categoryId, timeout: 20
+            )
+            if inFlightCatalogPage == next,
+               inFlightCatalogGeneration == generation {
+                inFlightCatalogPage = nil
+            }
+            guard generation == poolGeneration else { return }
+            guard let result else {
+                failed = true
+                break
+            }
             var seen = Set(items.map(\.id))
             let fresh = result.items.filter {
                 seen.insert($0.id).inserted
@@ -2392,6 +2440,11 @@ struct StationFeedView: View {
             page = next
             hasMore = result.hasMore
             pulled += 1
+        }
+        // 扩池失败复位：不复位则本池生命周期内
+        // 再不扩池、池子一直浅（换池已复位的不动）
+        if failed, generation == poolGeneration {
+            poolWidened = false
         }
         if pulled > 0 {
             reorderUpcoming()

@@ -192,6 +192,10 @@ struct ModuleManifest: Equatable {
         "externalPlayback", "multiAccount", "webPlayback", "webNativeHints",
         "borderlessPlayback", "qrLoginHints",
         "noPrefetch",
+        // comments：短视频评论（抖音 shortComments/
+        // shortCommentPost），宿主已消费，登记后不再
+        // 记未知能力日记
+        "comments",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
@@ -444,6 +448,11 @@ struct ModuleAccountSlot: Identifiable, Equatable {
     var sessionStale: Bool = false
     var needsRelogin: Bool = false
     var sessionHint: String = ""
+    /// 本平台 cookie 域名（status.accounts /
+    /// manifest multiAccount.accounts 给）：槽位
+    /// 退出时只删本平台 WK cookie，拿不到绝不借
+    /// login() 探路、也不报完全成功
+    var cookieDomains: [String] = []
 
     static func parseList(_ value: Any?) -> [ModuleAccountSlot] {
         var seen = Set<String>()
@@ -491,6 +500,17 @@ struct ModuleAccountSlot: Identifiable, Equatable {
                 dict["needsRelogin"])
                 || slot.sessionExpired || slot.sessionStale
             slot.sessionHint = firstText(["sessionHint"])
+            slot.cookieDomains = JSON.dictStringArray(
+                dict["cookieDomains"])
+                .map {
+                    $0.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                        .lowercased()
+                        .trimmingCharacters(
+                            in: CharacterSet(
+                                charactersIn: "."))
+                }
+                .filter { !$0.isEmpty }
             // 失效会话绝不算已登录（源已如此回，宿主
             // 再守一道，防旧源/别名形状误报）
             if slot.sessionExpired { slot.loggedIn = false }

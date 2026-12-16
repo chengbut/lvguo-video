@@ -2581,6 +2581,9 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
     private var rangeStart: Int64 = 0
     private var rangeExpectedBytes: Int64 = -1
     private var resumeAttempts = 0
+    /// 上次续传时的已转发字节：续传后有字节推进即
+    /// 重置连续失败预算（封顶仍为 6 次连续无推进）
+    private var lastResumeForwardedBytes: Int64 = 0
     private var resumeRangeOverride: String?
     // 头部预热消费（优化轮 2.2.1 线 D）：命中预热时
     // 头部先暂存不发，等上游对续传起点的校验通过才
@@ -2844,7 +2847,9 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
         guard !finished, !aborted else { return }
         let variant = variantOrder[variantIndex]
         var request = URLRequest(url: remoteURL)
-        request.timeoutInterval = 20
+        // 流式代理超时 20→120 秒：慢 CDN/长片分片
+        // 20 秒无字节即断会误杀健康慢流，续传兜底仍在
+        request.timeoutInterval = 120
         for (name, value) in registration.headers {
             request.setValue(value, forHTTPHeaderField: name)
         }
@@ -3249,7 +3254,14 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
                     "媒体代理：\(logDescription) 传输中断：\(nsError.domain) \(nsError.code)（已转发 \(forwardedBytes) 字节）"
                 )
             }
-            if nsError.domain == NSURLErrorDomain,
+            // 背压 suspend 期间的失败不计续传预算：
+            // 是本端主动暂停远端任务，不是上游断流
+            if taskSuspended {
+                taskSuspended = false
+                if tryResume(countAttempt: false) {
+                    return
+                }
+            } else if nsError.domain == NSURLErrorDomain,
                nsError.code != NSURLErrorCancelled,
                tryResume() {
                 return
@@ -3289,17 +3301,25 @@ final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDel
     /// 接回同一条客户端流。上限 3 次；客户端已断开
     /// （aborted）或已收全时不续。返回 true 表示已安
     /// 排续传、本轮不要收尾
-    private func tryResume() -> Bool {
+    private func tryResume(countAttempt: Bool = true) -> Bool {
         // 本次请求应收的字节数：定端 Range 按其长度，
         // 开放 Range / 全量按总长折算；已收满不续
         let target = rangeExpectedBytes >= 0
             ? rangeExpectedBytes
             : (totalLength > 0 ? totalLength - rangeStart : -1)
+        // 有字节推进重置连续预算：上次续传后又转发了
+        // 新字节，说明链路活着，不该累计到封顶
+        if forwardedBytes > lastResumeForwardedBytes {
+            resumeAttempts = 0
+        }
         guard committed, !aborted, !finished,
               target > 0,
               forwardedBytes < target,
-              resumeAttempts < 3 else { return false }
-        resumeAttempts += 1
+              resumeAttempts < 6 else { return false }
+        if countAttempt {
+            resumeAttempts += 1
+        }
+        lastResumeForwardedBytes = forwardedBytes
         let resumeFrom = rangeStart + forwardedBytes
         if rangeExpectedBytes >= 0 {
             // 定端 Range：续传也封顶在原请求末端，不多送

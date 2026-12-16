@@ -1,5 +1,6 @@
 import ActivityKit
 import MediaPlayer
+import UIKit
 
 /// 灵动岛 / 锁屏正在播放（修复轮 29）：播放页进
 /// 入时启动一条 Live Activity（锁屏横幅 + 灵动
@@ -31,6 +32,14 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
     /// lvguo://now-playing（同秒刷 10 条不同剧名），
     /// 全局只许第一个合格页面认领，其余静默落空
     private static var lastIslandReturnClaimAt: Date?
+    /// 后台 begin 挂起：Live Activity 只能在前台
+    /// request，后台记 pending、回前台经 update 补 begin
+    private var pendingBegin: (title: String, episodeLabel: String)?
+    /// update 串行化：Activity.update 异步并发会乱序
+    /// 落地（旧 state 盖新），在途时只合并最新 state
+    private var activityUpdateTask: Task<Void, Never>?
+    private var pendingActivityState:
+        PlaybackActivityAttributes.ContentState?
 
     /// 点岛回播认领：2 秒内只放行一次
     static func claimIslandReturn() -> Bool {
@@ -73,6 +82,25 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
             )
             return
         }
+        // 后台不 request 新活动（系统会拒且旧岛已被
+        // end 的话岛就此丢失）：记 pending，回前台
+        // update 时补 begin；锁屏正在播放照常维护
+        guard UIApplication.shared.applicationState == .active
+        else {
+            pendingBegin = (title: title, episodeLabel: episodeLabel)
+            self.title = title
+            self.episodeLabel = episodeLabel
+            wireRemoteCommands()
+            updateNowPlaying(
+                isPlaying: engine?.isPlaying ?? true,
+                elapsed: engine?.currentTime ?? 0,
+                duration: engine?.duration ?? 0
+            )
+            DiaryStore.shared.add(
+                "灵动岛活动挂起：后台不新建，回前台补开始")
+            return
+        }
+        pendingBegin = nil
         self.title = title
         self.episodeLabel = episodeLabel
         lastReportedSecond = -1
@@ -80,10 +108,11 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
         lastReportedDuration = 0
         wireRemoteCommands()
         updateNowPlaying(isPlaying: true, elapsed: 0, duration: 0)
-        // 上一页残留的活动先收掉，避免叠两条
-        for stale in Activity<PlaybackActivityAttributes>.activities {
-            Task { await stale.end(nil, dismissalPolicy: .immediate) }
-        }
+        // 旧活动先留着：新活动 request 成功后才 end
+        // 旧的，request 失败旧岛还在，不至于岛全丢
+        let staleActivities =
+            Activity<PlaybackActivityAttributes>.activities
+        let previousActivity = activity
         guard ActivityAuthorizationInfo().areActivitiesEnabled
         else {
             // 埋点（2.3.0，未证实清单 3）：系统关了实时
@@ -103,16 +132,23 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
         // 后台先 end 旧活动再请求新活动，请求失败时旧
         // 岛已灭、新岛未生（症状 5 H3），无行则无从取证
         do {
-            activity = try Activity.request(
+            let created = try Activity.request(
                 attributes: attributes,
                 content: ActivityContent(state: state, staleDate: nil)
             )
+            activity = created
+            for stale in staleActivities where stale.id != created.id {
+                Task {
+                    await stale.end(nil, dismissalPolicy: .immediate)
+                }
+            }
             DiaryStore.shared.add(
                 "灵动岛活动已开始：《\(title)》\(episodeLabel)")
         } catch {
-            activity = nil
+            // request 失败保留旧活动，不 end 它
+            activity = previousActivity
             DiaryStore.shared.add(
-                "灵动岛活动开始失败：\(error.localizedDescription)")
+                "灵动岛活动开始失败（保留旧活动）：\(error.localizedDescription)")
         }
     }
 
@@ -123,6 +159,17 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
         episodeLabel: String
     ) {
         guard sessionActive else { return }
+        // 回前台补 begin：后台挂起的新活动在前台
+        // update 到达时补上（begin 内部会 update 一次）
+        if let pending = pendingBegin,
+           UIApplication.shared.applicationState == .active {
+            pendingBegin = nil
+            // 后台挂起时已把 title 写成新剧名，补 begin
+            // 前清掉，防同剧名早退把旧活动误认成新活动
+            self.title = ""
+            begin(title: pending.title, episodeLabel: pending.episodeLabel)
+            return
+        }
         let second = Int(elapsed)
         let episodeChanged = episodeLabel != self.episodeLabel
         let playingChanged = lastReportedIsPlaying != isPlaying
@@ -166,10 +213,26 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
             isPlaying: isPlaying, episodeLabel: episodeLabel,
             progress: progress
         )
-        Task {
-            await activity.update(
-                ActivityContent(state: state, staleDate: nil)
-            )
+        // 串行+合并最新：在途 update 未落地时只记最
+        // 新 state，落地后补发一次，不并发乱序
+        if activityUpdateTask != nil {
+            pendingActivityState = state
+            return
+        }
+        activityUpdateTask = Task { [weak self] in
+            var current: PlaybackActivityAttributes.ContentState?
+                = state
+            while let next = current {
+                await activity.update(
+                    ActivityContent(state: next, staleDate: nil)
+                )
+                guard let self else { return }
+                current = self.pendingActivityState
+                self.pendingActivityState = nil
+                if current == nil {
+                    self.activityUpdateTask = nil
+                }
+            }
         }
     }
 
@@ -195,6 +258,10 @@ final class PlaybackActivityManager: NSObject, ObservableObject {
         // 先关会话门：end 后迟到的 update/markPaused
         // 一律落空，不把已收掉的岛/锁屏信息写回来
         sessionActive = false
+        pendingBegin = nil
+        pendingActivityState = nil
+        activityUpdateTask?.cancel()
+        activityUpdateTask = nil
         lastReportedIsPlaying = nil
         lastReportedDuration = nil
         if let activity {

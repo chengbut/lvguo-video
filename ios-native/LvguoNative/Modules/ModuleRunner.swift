@@ -194,7 +194,13 @@ final class ModuleHostBridge {
            let gate = sessionGates[gateKey] {
             return (existing, gate)
         }
-        let configuration = URLSessionConfiguration.default
+        // 三变体统一 ephemeral + 关共享 cookie
+        // 罐：cookie 只认模块显式 Cookie 头，宿主
+        // 不替模块存/带 cookie，防多平台串会话；
+        // 登录 cookie 走 WK 按模块隔离库，不受影响
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
         ProxySettings.configure(
             configuration,
             effective: ProxySettings.effective(forModule: manifest.id)
@@ -230,6 +236,8 @@ final class ModuleHostBridge {
                 return (existing, gate)
             }
             let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpCookieStorage = nil
+            configuration.httpShouldSetCookies = false
             ProxySettings.configure(
                 configuration,
                 effective: ProxySettings.effective(forModule: manifest.id)
@@ -457,7 +465,7 @@ final class ModuleHostBridge {
     private func perform(
         _ request: URLRequest, timeout: TimeInterval,
         followRedirects: Bool = true, maxBytes: Int = 8 << 20,
-        strictBudget: Bool = false
+        strictBudget: Bool = false, deadline: Date? = nil
     ) -> FetchOutcome {
         var request = request
         let host = request.url?.host?.lowercased() ?? ""
@@ -500,11 +508,14 @@ final class ModuleHostBridge {
         for variant in TransportVariant.allCases where !order.contains(variant) {
             order.append(variant)
         }
-        let deadline = Date().addingTimeInterval(
-            strictBudget ? timeout : timeout + 10)
+        // 调用方给了总 deadline（webFetch+直连共
+        // 用一条）就以它为准，严格预算不被追加
+        let effectiveDeadline = deadline
+            ?? Date().addingTimeInterval(
+                strictBudget ? timeout : timeout + 10)
         var lastOutcome: FetchOutcome = .failure("请求未完成", nil)
         for (index, variant) in order.enumerated() {
-            let remaining = deadline.timeIntervalSinceNow
+            let remaining = effectiveDeadline.timeIntervalSinceNow
             if index > 0,
                remaining < (strictBudget ? 0.8 : 3) { break }
             var attempt = request
@@ -536,7 +547,7 @@ final class ModuleHostBridge {
                 // 严格预算下退避也算预算：剩余不够就
                 // 不睡，把时间留给下一次尝试本身
                 let backoff = strictBudget
-                    ? min(0.4, max(0, deadline.timeIntervalSinceNow - 0.8))
+                    ? min(0.4, max(0, effectiveDeadline.timeIntervalSinceNow - 0.8))
                     : 0.4
                 if backoff > 0 {
                     Thread.sleep(forTimeInterval: backoff)
@@ -587,7 +598,21 @@ final class ModuleHostBridge {
             }
         }
         let timeoutMs = JSON.dictInt(payload["timeoutMs"])
-        request.timeoutInterval = timeoutMs > 0 ? Double(timeoutMs) / 1000.0 : 30
+        // timeoutMs 钳 <=30 秒：模块给再大也不许
+        // 一次 fetch 占满池守门
+        request.timeoutInterval = timeoutMs > 0
+            ? min(30, max(0.1, Double(timeoutMs) / 1000.0))
+            : 30
+        // 严格预算总 deadline：webFetch 与直连
+        // perform 共用，任一阶段烧掉的时间都从
+        // 同一条预算扣，不各自重开一轮
+        let fetchDeadline: Date? = timeoutMs > 0
+            ? Date().addingTimeInterval(
+                request.timeoutInterval) : nil
+        func remainingBudget() -> TimeInterval {
+            fetchDeadline?.timeIntervalSinceNow
+                ?? request.timeoutInterval
+        }
         let limitValue = JSON.dictInt(payload["limit"])
         // 上限钳制（批次 D）：模块给的 limit 不设防时
         // 可大到让流式累计失去意义，64MB 为绝对上限
@@ -607,11 +632,13 @@ final class ModuleHostBridge {
                    url: url,
                    method: request.httpMethod ?? "GET"
                ),
+           remainingBudget() > 0.5,
            let web = tryWebFetch(
                url: url, method: request.httpMethod ?? "GET",
                headers: headerDict,
                bodyText: payload["bodyText"] as? String,
-               timeout: request.timeoutInterval, limit: limit
+               timeout: remainingBudget(), limit: limit,
+               strictBudget: timeoutMs > 0
            ) {
             return webEnvelope(
                 web, host: host, anyStatus: anyStatus,
@@ -622,7 +649,8 @@ final class ModuleHostBridge {
         switch perform(
             request, timeout: request.timeoutInterval,
             followRedirects: followRedirects, maxBytes: limit,
-            strictBudget: timeoutMs > 0
+            strictBudget: timeoutMs > 0,
+            deadline: fetchDeadline
         ) {
         case .oversized:
             return envelope([
@@ -633,12 +661,13 @@ final class ModuleHostBridge {
             // 抖音搜索直连失败：同请求改页面内 fetch
             // 重试一次（页面上下文与 Cookie 身份一致）
             if isDouyinSearch(url: url, method: request.httpMethod ?? "GET"),
-               !binary,
+               !binary, remainingBudget() > 1,
                let web = tryWebFetch(
                    url: url, method: request.httpMethod ?? "GET",
                    headers: headerDict,
                    bodyText: payload["bodyText"] as? String,
-                   timeout: request.timeoutInterval, limit: limit
+                   timeout: remainingBudget(), limit: limit,
+                   strictBudget: timeoutMs > 0
                ), !Self.isVerifyRisk(
                    status: web.status, headers: web.headers,
                    body: web.body
@@ -678,7 +707,7 @@ final class ModuleHostBridge {
             // 空包）：同签名请求改页面内 fetch 重试一次；
             // 页面也回风控则原样交回模块熔断，不连环重试
             if isDouyinSearch(url: url, method: request.httpMethod ?? "GET"),
-               !binary,
+               !binary, remainingBudget() > 1,
                Self.isVerifyRisk(
                    status: status, headers: headers, body: data
                ),
@@ -686,7 +715,8 @@ final class ModuleHostBridge {
                    url: url, method: request.httpMethod ?? "GET",
                    headers: headerDict,
                    bodyText: payload["bodyText"] as? String,
-                   timeout: request.timeoutInterval, limit: limit
+                   timeout: remainingBudget(), limit: limit,
+                   strictBudget: timeoutMs > 0
                ), !Self.isVerifyRisk(
                    status: web.status, headers: web.headers,
                    body: web.body
@@ -748,12 +778,21 @@ final class ModuleHostBridge {
 
     private func tryWebFetch(
         url: URL, method: String, headers: [String: String],
-        bodyText: String?, timeout: TimeInterval, limit: Int
+        bodyText: String?, timeout: TimeInterval, limit: Int,
+        strictBudget: Bool = false
     ) -> WebFetchResult? {
+        // 严格预算：timeout 是总 deadline 的剩余
+        // 量，不套 6 秒下限、不另加排队等待，总
+        // 等待封顶剩余预算；非严格保持旧口径
         WebFetchBridge.perform(
             moduleId: manifest.id, url: url, method: method,
             headers: headers, bodyText: bodyText,
-            timeout: min(12, max(6, timeout)), limit: limit
+            timeout: strictBudget
+                ? min(12, max(0.5, timeout))
+                : min(12, max(6, timeout)),
+            limit: limit,
+            waitLimit: strictBudget
+                ? max(0.5, timeout) : nil
         )
     }
 
@@ -994,11 +1033,11 @@ final class ModuleHostBridge {
         // timeoutMs 就把它当本次 fetchText 的总预算
         // （含重试/退避/多候选），单次超时按剩余预算
         // 收紧，不再固定 12 秒×2 次把模块的线路预算
-        // 烧穿；没给（0）保持旧行为。钳制 1~60 秒
+        // 烧穿；没给（0）保持旧行为。钳制 <=30 秒
         let budgetMs = JSON.dictInt(payload["timeoutMs"])
         let deadline: Date? = budgetMs > 0
             ? Date().addingTimeInterval(
-                min(60, max(1, Double(budgetMs) / 1000.0))
+                min(30, max(0.1, Double(budgetMs) / 1000.0))
             )
             : nil
         var lastError = "请求失败"
@@ -1130,7 +1169,15 @@ final class ModuleHostBridge {
             return envelope(["error": "请求地址无效"])
         }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 30
+        // timeoutMs 严格预算（钳 <=30 秒）：给了
+        // 就封顶总时长，不再固定 30+10 跨变体重试
+        let playlistTimeoutMs =
+            JSON.dictInt(payload["timeoutMs"])
+        let playlistTimeout = playlistTimeoutMs > 0
+            ? min(30, max(0.1,
+                Double(playlistTimeoutMs) / 1000.0))
+            : 30
+        request.timeoutInterval = playlistTimeout
         var referer = JSON.dictString(payload["referer"])
         if let credentials = MediaCredentials.parse(payload["credentials"]) {
             if !credentials.cookie.isEmpty {
@@ -1149,7 +1196,11 @@ final class ModuleHostBridge {
         if !referer.isEmpty {
             request.setValue(referer, forHTTPHeaderField: "Referer")
         }
-        switch perform(request, timeout: 30, maxBytes: 4 << 20) {
+        switch perform(
+            request, timeout: playlistTimeout,
+            maxBytes: 4 << 20,
+            strictBudget: playlistTimeoutMs > 0
+        ) {
         case .oversized:
             return envelope(["error": "播放列表过大或读取失败"])
         case .failure(let message, _):
@@ -1202,13 +1253,18 @@ final class ModuleHostBridge {
     /// 存在于文本抓取 fetchProviderRequest——已在 fetchText
     /// 里对齐，故这里单地址即与 Go 等价。
     private func fetchPlaylistRaw(
-        urlString: String, referer: String, credentials: MediaCredentials?
+        urlString: String, referer: String,
+        credentials: MediaCredentials?,
+        timeoutMs: Int = 0
     ) -> (playlist: String, finalURL: String, error: String?) {
         guard let url = URL(string: urlString) else {
             return ("", "", "播放列表地址无效")
         }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 30
+        let playlistTimeout = timeoutMs > 0
+            ? min(30, max(0.1, Double(timeoutMs) / 1000.0))
+            : 30
+        request.timeoutInterval = playlistTimeout
         var effectiveReferer = referer
         if let credentials {
             if !credentials.cookie.isEmpty {
@@ -1227,7 +1283,11 @@ final class ModuleHostBridge {
         if !effectiveReferer.isEmpty {
             request.setValue(effectiveReferer, forHTTPHeaderField: "Referer")
         }
-        switch perform(request, timeout: 30, maxBytes: 4 << 20) {
+        switch perform(
+            request, timeout: playlistTimeout,
+            maxBytes: 4 << 20,
+            strictBudget: timeoutMs > 0
+        ) {
         case .oversized:
             return ("", "", "播放列表过大或读取失败")
         case .failure(let message, _):
@@ -1276,7 +1336,8 @@ final class ModuleHostBridge {
             let fetched = fetchPlaylistRaw(
                 urlString: urlString,
                 referer: JSON.dictString(media["referer"]),
-                credentials: credentials
+                credentials: credentials,
+                timeoutMs: JSON.dictInt(media["timeoutMs"])
             )
             if let fetchError = fetched.error {
                 return envelope(["error": finish
@@ -1346,10 +1407,30 @@ final class ModuleHostBridge {
         return stateDirectory.appendingPathComponent("module-\(manifest.id)-\(safeName)")
     }
 
+    /// 同一状态文件串行锁（跨池实例共用一份）：
+    /// 多实例并发 saveState 同一文件时串行落盘，
+    /// 不互相截断；不同文件互不阻塞
+    private static let stateLocksLock = NSLock()
+    private static var stateLocks: [String: NSLock] = [:]
+
+    private func stateLock(for file: URL) -> NSLock {
+        Self.stateLocksLock.lock()
+        defer { Self.stateLocksLock.unlock() }
+        if let existing = Self.stateLocks[file.path] {
+            return existing
+        }
+        let created = NSLock()
+        Self.stateLocks[file.path] = created
+        return created
+    }
+
     func loadStateEnvelope(_ name: String) -> String {
         // 对齐 Go LoadState：状态文件不存在返回空串、不报错
         //（模块首次运行先读后写是常态，报错会把整条链路打断）
         let file = stateFileURL(name)
+        let lock = stateLock(for: file)
+        lock.lock()
+        defer { lock.unlock() }
         // 状态文件大小上限（批次 D）：先查大小，
         // 超大文件不整份读入（与 saveState 同口径）
         let size = (try? FileManager.default
@@ -1363,16 +1444,24 @@ final class ModuleHostBridge {
 
     /// 返回空串表示成功，否则是错误信息（shim 负责抛错）
     func saveState(_ name: String, _ value: String) -> String {
+        let file = stateFileURL(name)
+        let lock = stateLock(for: file)
+        lock.lock()
+        defer { lock.unlock() }
         // 对齐 Go SaveState：空值 = 删除状态文件
         if value.isEmpty {
-            try? FileManager.default.removeItem(at: stateFileURL(name))
+            try? FileManager.default.removeItem(at: file)
             return ""
         }
         guard value.utf8.count <= 16 << 20 else {
             return "状态保存失败"
         }
         do {
-            try Data(value.utf8).write(to: stateFileURL(name))
+            // 原子写：写临时文件再改名，进程被杀/
+            // 并发读都不会看到半截状态（会话/身份
+            // 状态写坏会逼模块重登，防封关键）
+            try Data(value.utf8).write(
+                to: file, options: [.atomic])
             return ""
         } catch {
             return "状态保存失败"
@@ -2315,7 +2404,8 @@ var __hostObject = {
     var env = JSON.parse(__host_fetchPlaylist(JSON.stringify({
       url: String(request.url || ''),
       referer: request.referer || '',
-      credentials: request.credentials || null
+      credentials: request.credentials || null,
+      timeoutMs: request.timeoutMs || 0
     })));
     if (env.error) { throw new Error(env.error); }
     return {
@@ -2767,24 +2857,27 @@ final class ModuleRuntimePool {
         self.stateDirectory = stateDirectory
     }
 
-    /// timeout（修复轮 17）：单次调用的竞速时限覆盖，
+    /// timeout（修复轮 17）：单次调用的时限覆盖，
     /// 只供首页冷启动路径缩短用（首页传 20 秒）；nil
-    /// 走全局 60 秒守门（与 Go moduleCallTimeout 一致，
-    /// 其余调用方口径不变）。注意排队等待的 60 秒上限
-    /// 不随此参数变——池有 4 个实例，首页等待一般不是
-    /// 瓶颈，瓶颈是单个慢调用本身
+    /// 走全局 60 秒守门（与 Go moduleCallTimeout 一致）。
+    /// 时限含排队：入口定 deadline，acquire 只用
+    /// 剩余时间等槽，执行竞速也只用剩余——排队
+    /// 59 秒再执行 60 秒的总时长不复存在
     func call(
         _ function: String, arguments: [Any],
         timeout: TimeInterval? = nil
     ) async throws -> Any? {
         let effectiveTimeout = timeout ?? Self.callTimeout
+        let deadline = Date().addingTimeInterval(
+            effectiveTimeout)
         // 首播优先：detail/resolveMedia 排队时优先
         // 于 warmup/账号/首页刷新等后台调用唤醒，
         // 切源扇出占满 4 槽时取址不排最后
         let priority = function == "detail"
             || function == "resolveMedia"
         let acquireStart = Date()
-        let runtime = try await acquire(priority: priority)
+        let runtime = try await acquire(
+            priority: priority, deadline: deadline)
         let queueMs = Int(
             Date().timeIntervalSince(acquireStart) * 1000
         )
@@ -2793,8 +2886,13 @@ final class ModuleRuntimePool {
                 "模块调用排队：\(function) 等槽 \(queueMs)ms"
             )
         }
+        let remaining = deadline.timeIntervalSinceNow
+        if remaining <= 0 {
+            release(runtime)
+            throw ModuleError.bridge("模块响应超时，请重试")
+        }
         do {
-            let result = try await raceCallTimeout(seconds: effectiveTimeout) {
+            let result = try await raceCallTimeout(seconds: remaining) {
                 try await runtime.call(function, arguments: arguments)
             }
             release(runtime)
@@ -2952,15 +3050,24 @@ final class ModuleRuntimePool {
     }
 
     private func acquire(
-        isPrewarm: Bool = false, priority: Bool = false
+        isPrewarm: Bool = false, priority: Bool = false,
+        deadline: Date? = nil
     ) async throws -> ModuleRuntime {
+        let effectiveDeadline = deadline
+            ?? Date().addingTimeInterval(Self.callTimeout)
         while true {
+            if Date() >= effectiveDeadline {
+                throw ModuleError.bridge(
+                    "模块响应超时，请重试")
+            }
             lock.lock()
             // 有优先等待者时非优先调用不插队抢空闲
             if !priority,
                waiters.contains(where: { $0.priority && !$0.claimed }) {
                 lock.unlock()
-                try await waitForSlot(priority: priority)
+                try await waitForSlot(
+                    priority: priority,
+                    deadline: effectiveDeadline)
                 continue
             }
             if let entry = idle.popLast() {
@@ -2968,10 +3075,12 @@ final class ModuleRuntimePool {
                 return entry.runtime
             }
             // 预热在途且池中无空闲：等预热实例落地
-            // 直接用，避免与预热各 evaluate 一份
-            if !isPrewarm, let prewarmTask {
+            // 直接用，避免与预热各 evaluate 一份；
+            // 短睡轮询而非死等，deadline 到即超时
+            if !isPrewarm, prewarmTask != nil {
                 lock.unlock()
-                await prewarmTask.value
+                try await Task.sleep(
+                    nanoseconds: 100_000_000)
                 continue
             }
             if created < limit {
@@ -3004,14 +3113,19 @@ final class ModuleRuntimePool {
                 }
             }
             lock.unlock()
-            try await waitForSlot(priority: priority)
+            try await waitForSlot(
+                priority: priority,
+                deadline: effectiveDeadline)
         }
     }
 
     /// 等一个「名额有变」的信号：被 release/retire 唤醒
-    /// 后回 acquire 循环重判；60 秒无人释放则超时抛错；
-    /// Task 取消即从等待队列摘除（修复轮 15，N1）
-    private func waitForSlot(priority: Bool = false) async throws {
+    /// 后回 acquire 循环重判；到调用 deadline 仍无
+    /// 人释放则超时抛错（排队计入总时限）；Task
+    /// 取消即从等待队列摘除（修复轮 15，N1）
+    private func waitForSlot(
+        priority: Bool = false, deadline: Date
+    ) async throws {
         let waiter = Waiter()
         waiter.priority = priority
         try await withTaskCancellationHandler {
@@ -3041,7 +3155,8 @@ final class ModuleRuntimePool {
                 waiters.append(waiter)
                 lock.unlock()
                 DispatchQueue.global().asyncAfter(
-                    deadline: .now() + Self.callTimeout
+                    deadline: .now() + max(
+                        0, deadline.timeIntervalSinceNow)
                 ) { [weak self, weak waiter] in
                     guard let self, let waiter else { return }
                     self.failWaiter(

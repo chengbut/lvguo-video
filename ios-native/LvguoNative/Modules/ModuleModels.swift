@@ -1263,23 +1263,51 @@ struct MediaPlan {
         // 超限截断防解析与选流被超大数组拖慢
         plan.variants = rawVariants.prefix(64)
             .map { variant(from: $0, fallback: media) }
-        // 选流只在模块 variants 内，宿主不补档（内容决定归源）
-        plan.qualities = plan.variants.map(\.quality).sorted(by: >)
-        // 选画质最高且可播的变体（对齐原逻辑：先看带 URL 的，
-        // 其次带播放列表文本的）；变体都不可用时回落到外层字段
-        // 最高画质优先不降：档位→分辨率→码率择优
+        // 选流只在可播变体（url 或 playlistText）
+        // 内先比画质：旧版先挑带 URL 的最高档，
+        // 高档只有 playlistText 时被低档 URL 顶掉
+        // 降画质。最高画质优先不降：档位→分辨率
+        // →码率择优，同档同参才优先带 URL 的
         func best(_ list: [MediaVariant]) -> MediaVariant? {
             list.max {
-                ($0.quality, $0.width * $0.height, $0.bitrate)
-                    < ($1.quality, $1.width * $1.height, $1.bitrate)
+                ($0.quality, $0.width * $0.height,
+                 $0.bitrate, $0.url.isEmpty ? 0 : 1)
+                    < ($1.quality, $1.width * $1.height,
+                       $1.bitrate, $1.url.isEmpty ? 0 : 1)
             }
         }
-        let chosen = best(plan.variants.filter { !$0.url.isEmpty })
-            ?? best(plan.variants.filter { !$0.playlistText.isEmpty })
+        let playable = plan.variants.filter(\.isPlayable)
+        let chosen = best(playable)
         let outer = variant(from: media, fallback: nil)
         let effective = chosen ?? outer
+        // qualities 只留可播唯一正档：不可播/0 档/
+        // 重复档不进清晰度菜单（点了播不了）
+        let qualitySource = playable.isEmpty
+            && outer.isPlayable ? [outer] : playable
+        plan.qualities = Array(Set(
+            qualitySource.map(\.quality).filter { $0 > 0 }
+        )).sorted(by: >)
         plan.url = effective.url
-        plan.backupUrls = effective.backupUrls
+        // 同档其他可播变体的 url 并入备用线路
+        // （去重、封顶 8）：主线路失败切同档备用，
+        // 不降画质也不必重新问模块取流
+        var seenBackup = Set<String>()
+        var backups: [String] = []
+        for candidate in effective.backupUrls
+            + playable.filter {
+                $0.quality == effective.quality
+            }.map(\.url) {
+            let text = candidate.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard text.hasPrefix("https://")
+                    || text.hasPrefix("http://"),
+                  text != effective.url,
+                  seenBackup.insert(text).inserted
+            else { continue }
+            backups.append(text)
+            if backups.count >= 8 { break }
+        }
+        plan.backupUrls = backups
         plan.playlistText = effective.playlistText
         // 选流丢列表文本兜底：finishMedia 把拉好的播放
         // 列表注入外层 playlist，所选变体没带 playlist
@@ -1308,6 +1336,7 @@ struct MediaPlan {
             plan.playlistText = ""
             plan.backupUrls = []
             plan.variants = []
+            plan.qualities = []
         }
         plan.quality = effective.quality
         plan.durationMs = effective.durationMs

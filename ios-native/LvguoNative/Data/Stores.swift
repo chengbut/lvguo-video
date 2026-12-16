@@ -443,6 +443,11 @@ struct StationHistoryEntry: Identifiable {
     /// 收藏标记（修复轮 27）：随条目落盘；进度回写
     /// （HistoryStore.record）必须保留，不许覆盖掉
     var favorite: Bool = false
+    /// 收藏标记的独立时间戳（绿果账号同步）：收藏/
+    /// 取消与观看进度分开判新旧，否则继续看会把
+    /// 别处取消的收藏复活、旧进度借收藏时间回滚。
+    /// nil=旧数据未记，同步时以 updatedAt 兜底
+    var favoriteUpdatedAt: Date?
     /// 同步来的收藏标记是否由模块明确给出（2.2.20）：
     /// 瞬态标记，不进 toJSON/fromJSON、不落盘——合
     /// 并时模块给了才以模块为准，没给保留本机旧标记
@@ -460,7 +465,7 @@ struct StationHistoryEntry: Identifiable {
     var episodeNumber: Int { Int(episodeLabel) ?? episodeIndex + 1 }
 
     func toJSON() -> [String: Any] {
-        [
+        var dict: [String: Any] = [
             "dramaId": dramaId,
             "source": source,
             "sourceId": sourceId,
@@ -475,6 +480,10 @@ struct StationHistoryEntry: Identifiable {
             "favorite": favorite,
             "videoId": videoId,
         ]
+        if let favoriteUpdatedAt {
+            dict["favoriteUpdatedAt"] = AppData.isoString(favoriteUpdatedAt)
+        }
+        return dict
     }
 
     /// 回推给模块的条目字典（2.2.22 B1）：字段名与拉取
@@ -526,6 +535,7 @@ struct StationHistoryEntry: Identifiable {
         entry.position = (dict["position"] as? NSNumber)?.doubleValue ?? 0
         entry.duration = (dict["duration"] as? NSNumber)?.doubleValue ?? 0
         entry.favorite = JSON.dictBool(dict["favorite"])
+        entry.favoriteUpdatedAt = AppData.parseISODate(dict["favoriteUpdatedAt"])
         entry.videoId = JSON.dictString(dict["videoId"])
         entry.updatedAt = AppData.parseISODate(dict["updatedAt"]) ?? Date(timeIntervalSince1970: 0)
         return entry
@@ -594,8 +604,9 @@ enum ModuleHistorySync {
             return []
         }
         var result: [StationHistoryEntry] = []
-        // 条数封顶 1000：异常膨胀不冲爆本机历史表
-        for case let dict as [String: Any] in rows.prefix(1000) {
+        // 条数封顶与历史表上限同口径 3000：异常
+        // 膨胀不冲爆本机历史表
+        for case let dict as [String: Any] in rows.prefix(3000) {
             let title = JSON.dictString(dict["title"])
             var entry = StationHistoryEntry()
             entry.source = moduleId
@@ -748,18 +759,21 @@ final class HistoryStore: ObservableObject {
     @Published private(set) var entries: [StationHistoryEntry] = []
 
     private let file: URL
-    /// 全局上限 1000（日记 294：旧 300 全局上限下本地
-    /// 独有 294 条受保护，云端 489 条只挤进 6 条、截掉
-    /// 483 条；单源云端已近 500，多源共用 300 必丢。
-    /// 与同步解析封顶 1000 同口径）
-    static let limit = 1000
+    private let dataDirectory: URL
+    /// 全局上限 3000（多源共用一张表：单源云端
+    /// 已近 500，旧上限 1000 下多源同步互相挤
+    /// 掉；mergeSynced 另有每源保底，落盘走既有
+    /// 后台串行队列，3000 条序列化不卡主线程）
+    static let limit = 3000
 
     init(dataDirectory: URL) {
+        self.dataDirectory = dataDirectory
         file = dataDirectory.appendingPathComponent("history.json")
         if let rows = AppData.readJSON(file) as? [Any] {
-            entries = rows
+            entries = Array(rows
                 .compactMap { ($0 as? [String: Any]).flatMap(StationHistoryEntry.fromJSON) }
                 .sorted { $0.updatedAt > $1.updatedAt }
+                .prefix(Self.limit))
         }
     }
 
@@ -779,6 +793,9 @@ final class HistoryStore: ObservableObject {
         // 收藏标记从旧条目继承，不许被新条目冲掉
         if let old = entries.first(where: { $0.dramaId == entry.dramaId }) {
             if old.favorite { entry.favorite = true }
+            if entry.favoriteUpdatedAt == nil {
+                entry.favoriteUpdatedAt = old.favoriteUpdatedAt
+            }
             if entry.videoId.isEmpty { entry.videoId = old.videoId }
         }
         var next = entries.filter { $0.dramaId != entry.dramaId }
@@ -798,15 +815,33 @@ final class HistoryStore: ObservableObject {
     /// 有历史全挤掉（2.2.20 同步丢数据根因）。
     private static func capped(
         _ entries: [StationHistoryEntry],
-        protectedIds: Set<String>
+        protectedIds: Set<String>,
+        floorIds: Set<String> = []
     ) -> [StationHistoryEntry] {
         let sorted = entries.sorted { $0.updatedAt > $1.updatedAt }
         guard sorted.count > limit else { return sorted }
-        let keptProtected = sorted.filter { protectedIds.contains($0.dramaId) }
-        let rest = sorted.filter { !protectedIds.contains($0.dramaId) }
-        let kept = Array(keptProtected.prefix(limit))
-        let keptRest = Array(rest.prefix(max(limit - kept.count, 0)))
-        return (kept + keptRest).sorted { $0.updatedAt > $1.updatedAt }
+        // 保底（每源同步条目最新若干）先留，再留
+        // 受保护（本地独有/新收藏），余下按新旧
+        // 取满；三段去重不重叠计数
+        var keptIds = Set<String>()
+        var kept: [StationHistoryEntry] = []
+        for tier in [floorIds, protectedIds] {
+            for entry in sorted
+            where tier.contains(entry.dramaId)
+                && keptIds.insert(entry.dramaId).inserted {
+                kept.append(entry)
+                if kept.count >= limit { break }
+            }
+            if kept.count >= limit { break }
+        }
+        if kept.count < limit {
+            for entry in sorted
+            where !keptIds.contains(entry.dramaId) {
+                kept.append(entry)
+                if kept.count >= limit { break }
+            }
+        }
+        return kept.sorted { $0.updatedAt > $1.updatedAt }
     }
 
     /// 模块历史同步合并（修复轮 35）：把模块经 account
@@ -917,7 +952,24 @@ final class HistoryStore: ObservableObject {
         let protectedIds = Set(
             next.lazy.map { $0.dramaId }.filter { !mergedIds.contains($0) }
         )
-        entries = Self.capped(next, protectedIds: protectedIds)
+        // 每源保底：本次同步条目按源各留最新 300
+        // 条不被截断（多源共用上限时单源同步不
+        // 把另一源刚同步的挤光）
+        var floorIds = Set<String>()
+        var bySource: [String: [StationHistoryEntry]] = [:]
+        for entry in next where mergedIds.contains(entry.dramaId) {
+            bySource[entry.source, default: []].append(entry)
+        }
+        for group in bySource.values {
+            for entry in group
+                .sorted(by: { $0.updatedAt > $1.updatedAt })
+                .prefix(300) {
+                floorIds.insert(entry.dramaId)
+            }
+        }
+        entries = Self.capped(
+            next, protectedIds: protectedIds,
+            floorIds: floorIds)
         if next.count > Self.limit {
             let keptLocal = entries.filter { !mergedIds.contains($0.dramaId) }.count
             let keptSynced = entries.count - keptLocal
@@ -937,8 +989,10 @@ final class HistoryStore: ObservableObject {
         entries[index].favorite = favorite
         // 收藏/取消收藏是写操作（2.2.22 C1）：时间戳
         // 更新为现在，否则双向合并时新旧判错（旧时间
-        // 的收藏改动会被模块的旧条目盖掉）
+        // 的收藏改动会被模块的旧条目盖掉）。收藏独立
+        // 时间戳同步更新（绿果账号按它判收藏新旧）
         entries[index].updatedAt = Date()
+        entries[index].favoriteUpdatedAt = entries[index].updatedAt
         save()
     }
 
@@ -952,6 +1006,7 @@ final class HistoryStore: ObservableObject {
         }
         var entry = entry
         entry.favorite = true
+        entry.favoriteUpdatedAt = Date()
         // 新收藏的条目受保护（2.2.22 A2）：截断只挤
         // 掉最旧的非保护条目，不许把新收藏本身挤掉
         entries.insert(entry, at: 0)
@@ -962,6 +1017,73 @@ final class HistoryStore: ObservableObject {
     func remove(dramaId: String) {
         entries.removeAll { $0.dramaId == dramaId }
         save()
+        OwnSyncCoordinator.shared.noteDeleted(
+            dramaIds: [dramaId],
+            dataDirectory: dataDirectory)
+    }
+
+    /// 批量删除：一次落盘 + 一次墓碑落盘，不逐
+    /// 条 remove 反复 save。recordTombstone=false
+    /// 供自有同步应用远端墓碑时用（不把墓碑时
+    /// 间刷新成现在，防误杀他设备的新编辑）
+    func removeMany(
+        dramaIds: Set<String>,
+        recordTombstone: Bool = true
+    ) {
+        guard !dramaIds.isEmpty else { return }
+        entries.removeAll { dramaIds.contains($0.dramaId) }
+        save()
+        if recordTombstone {
+            OwnSyncCoordinator.shared.noteDeleted(
+                dramaIds: Array(dramaIds),
+                dataDirectory: dataDirectory)
+        }
+    }
+
+    /// 应用远端收藏标记（绿果账号同步）：按收藏
+    /// 独立时间戳判新旧，不动观看进度与 updatedAt
+    /// （整条 LWW 会让继续看复活已取消的收藏）。
+    /// 条目不存在且收藏=true 时用 template 建零进
+    /// 度收藏条目；取消且不存在时无操作。返回是否
+    /// 实际改变。
+    @discardableResult
+    func applySyncedFavorite(
+        dramaId: String, favorite: Bool, at date: Date,
+        template: StationHistoryEntry?
+    ) -> Bool {
+        if let index = entries.firstIndex(
+            where: { $0.dramaId == dramaId }) {
+            let known = entries[index].favoriteUpdatedAt
+                ?? entries[index].updatedAt
+            guard date > known else { return false }
+            let changed = entries[index].favorite != favorite
+            entries[index].favorite = favorite
+            entries[index].favoriteUpdatedAt = date
+            save()
+            return changed
+        }
+        guard favorite, var entry = template else { return false }
+        entry.favorite = true
+        entry.favoriteUpdatedAt = date
+        entry.updatedAt = date
+        entries.insert(entry, at: 0)
+        entries = Self.capped(entries, protectedIds: [dramaId])
+        save()
+        return true
+    }
+
+    /// 绿果账号推送成功后给旧条目补收藏时间戳
+    /// （favoriteUpdatedAt 为 nil 的存量条目以其
+    /// updatedAt 固化，之后取消收藏能正确判新旧）
+    func noteFavoriteSynced(dramaIds: Set<String>) {
+        var changed = false
+        for index in entries.indices
+        where dramaIds.contains(entries[index].dramaId)
+            && entries[index].favoriteUpdatedAt == nil {
+            entries[index].favoriteUpdatedAt = entries[index].updatedAt
+            changed = true
+        }
+        if changed { save() }
     }
 
     /// 按源清空（2.3.1）：只删该模块的条目，其他源
@@ -969,8 +1091,16 @@ final class HistoryStore: ObservableObject {
     /// 空菜单只清当前源，绝不能继续调全清
     func clear(source: String) {
         guard !source.isEmpty else { return }
+        let removedIds = entries
+            .filter { $0.source == source }
+            .map(\.dramaId)
         entries.removeAll { $0.source == source }
         save()
+        if !removedIds.isEmpty {
+            OwnSyncCoordinator.shared.noteDeleted(
+                dramaIds: removedIds,
+                dataDirectory: dataDirectory)
+        }
     }
 
     /// 落盘串行队列（首页卡顿修复）：record 每 5 秒
@@ -1004,11 +1134,47 @@ final class HistoryStore: ObservableObject {
 /// 登录态不作废；其余错误原样展示
 @MainActor
 enum HistorySyncRunner {
+    /// 按模块单飞 + 失败退避：同模块并发同步
+    /// 只跑一轮；失败后非手动触发在退避窗内
+    /// 直接回落，不连环打源账号接口。手动同步
+    /// （manual=true）可绕退避，但不绕单飞
+    private static var inFlight: Set<String> = []
+    private static var lastFailureAt: [String: Date] = [:]
+    private static var failureCount: [String: Int] = [:]
+
+    private static func noteFailure(_ moduleId: String) {
+        lastFailureAt[moduleId] = Date()
+        failureCount[moduleId] =
+            (failureCount[moduleId] ?? 0) + 1
+    }
+
+    private static func noteSuccess(_ moduleId: String) {
+        lastFailureAt[moduleId] = nil
+        failureCount[moduleId] = nil
+    }
+
     static func run(
         module: InstalledModule,
         provider: ModuleProvider?,
-        historyStore: HistoryStore
+        historyStore: HistoryStore,
+        manual: Bool = false
     ) async -> String {
+        if inFlight.contains(module.id) {
+            return "「\(module.name)」历史同步进行中，请稍候。"
+        }
+        if !manual,
+           let last = lastFailureAt[module.id] {
+            let count = failureCount[module.id] ?? 1
+            let delay = min(
+                600.0, 30.0 * pow(2.0, Double(count - 1)))
+            if Date().timeIntervalSince(last) < delay {
+                DiaryStore.shared.add(
+                    "历史同步退避中：模块 \(module.id)（上次失败后 \(Int(delay)) 秒内非手动不重试）")
+                return "上次同步失败，稍后再试。"
+            }
+        }
+        inFlight.insert(module.id)
+        defer { inFlight.remove(module.id) }
         let localCount = historyStore.entries
             .filter { $0.source == module.id }.count
         func localFallback(_ reason: String) -> String {
@@ -1028,7 +1194,10 @@ enum HistorySyncRunner {
         // 未登录先试 pullSession 接回会话（登录页验完
         // 码关页时会话还没到，点同步能接回来）
         if module.manifest?.supportsAccount == true {
-            let profile = await provider.accountProfile()
+            // 手动同步/登录关页都 force 刷新登录
+            // 态，不拿缓存旧态决定要不要 pullSession
+            let profile = await provider.accountProfile(
+                force: true)
             if profile?.loggedIn != true {
                 _ = await provider.pullSession()
             }
@@ -1039,6 +1208,7 @@ enum HistorySyncRunner {
                 from: payload, moduleId: module.id
             )
             let (merged, favorites) = historyStore.mergeSynced(parsed)
+            noteSuccess(module.id)
             DiaryStore.shared.add(
                 "历史同步：模块 \(module.id) 返回 \(parsed.count) 条、并入 \(merged) 条（其中收藏 \(favorites) 条）"
             )
@@ -1086,6 +1256,7 @@ enum HistorySyncRunner {
                 }
             }
             if pushFailed {
+                noteFailure(module.id)
                 return "已同步 \(merged) 条观看历史，"
                     + "回推失败（下次同步重试）"
             }
@@ -1101,6 +1272,7 @@ enum HistorySyncRunner {
             return "没有新的观看历史"
         } catch {
             let message = "\(error)"
+            noteFailure(module.id)
             DiaryStore.shared.add(
                 "历史同步失败：模块 \(module.id)（\(message)）"
             )

@@ -44,6 +44,15 @@ struct HomeView: View {
     @State private var prefetchedNextPage = 0
     @State private var prefetchedNextItems: [DramaItem] = []
     @State private var prefetchedNextHasMore = false
+    /// 预拉命中的模块/代次对号：切源/切分类后旧
+    /// 预拉不许拼进新源/新分类（只认分类+页码时
+    /// 不同源同分类名会串页）
+    @State private var prefetchedNextModuleId = ""
+    @State private var prefetchedNextGeneration = -1
+    @State private var prefetchingGeneration = -1
+    /// 网格分页失败就地提示（页脚错误+重试），
+    /// 不只记日记让用户对着「加载更多」猜
+    @State private var loadMoreErrorText: String?
     @State private var prefetchingNext = false
     /// 在途预拉的分类/页码与任务句柄：滚到尾部时
     /// loadNextPage 等它到货直接消费，不再另发一
@@ -312,8 +321,11 @@ struct HomeView: View {
                 applyStationMode()
                 feedFirstFrameLifted = false
                 if itemsModuleId != newId {
+                    firstPageGeneration += 1
                     loadingMoreToken += 1
                     loadingMore = false
+                    loadMoreErrorText = nil
+                    clearPrefetchedNext()
                     items = []
                     itemsModuleId = newId
                     categories = []
@@ -737,6 +749,20 @@ struct HomeView: View {
                             }
                         }
                         .opacity(0.6)
+                    } else if let loadMoreErrorText {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(loadMoreErrorText)
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                            Button("重试") {
+                                Task { await loadMoreGrid() }
+                            }
+                            .font(.footnote.weight(.medium))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
                     } else {
                         Button {
                             Task { await loadMoreGrid() }
@@ -819,7 +845,11 @@ struct HomeView: View {
             hasMore = false
         }
         loading = !restoredFromCache
-        defer { loading = false }
+        defer {
+            if store.currentSourceId == provider.manifest.id {
+                loading = false
+            }
+        }
         if restoredFromCache, !selectedCategory.isEmpty {
             // 冷启动首帧闸（首条无感播放）：有缓存时
             // 推荐流已按缓存首条起播，分类/第一页并
@@ -862,9 +892,13 @@ struct HomeView: View {
             return
         }
         do {
-            categories = try await provider.categories(
+            let freshCategories = try await provider.categories(
                 timeout: Self.homeCallTimeout
             )
+            // 切源后旧源分类表不许落地顶掉新源
+            guard store.currentSourceId == provider.manifest.id
+            else { return }
+            categories = freshCategories
             selectedCategory = shortVideoCategoryId.isEmpty
                 ? (categories.first?.id ?? "")
                 : shortVideoCategoryId
@@ -896,10 +930,14 @@ struct HomeView: View {
     @MainActor
     private func refreshCategories() async {
         guard let provider = store.currentProvider() else { return }
+        let moduleId = provider.manifest.id
         do {
             let fresh = try await provider.categories(
                 timeout: Self.homeCallTimeout
             )
+            // 落地对号：刷新期间切了源，旧源分类表
+            // 不许写进新源首页（enforce 也会误钉）
+            guard store.currentSourceId == moduleId else { return }
             if !fresh.isEmpty {
                 categories = fresh
                 // 分类表晚到：短视频固定推荐流补钉
@@ -999,6 +1037,11 @@ struct HomeView: View {
         } else {
             seen = []
         }
+        // 本轮条目归属先认领：落地守门靠它识别
+        // 期间切源（onChange 已把 itemsModuleId
+        // 改成新源，旧响应对不上号直接丢弃）
+        itemsModuleId = provider.manifest.id
+        loadMoreErrorText = nil
         loading = true
         errorText = nil
         defer { if generation == firstPageGeneration { loading = false } }
@@ -1008,9 +1051,12 @@ struct HomeView: View {
                 refresh: refresh, seen: seen,
                 timeout: Self.homeCallTimeout
             )
-            // 已被更新的第一页请求取代：旧响应直接丢弃，
-            // 不覆盖新分类条目/选中态
-            guard generation == firstPageGeneration else { return }
+            // 已被更新的第一页请求取代/切了分类/切了
+            // 源：旧响应直接丢弃，不覆盖新分类条目
+            guard generation == firstPageGeneration,
+                  selectedCategory == category,
+                  itemsModuleId == provider.manifest.id
+            else { return }
             // 换批后 seen 把新批全过滤掉（源只过滤不
             // 补拉时可能）：保留当前批不给空白首页，
             // 下次下拉 refreshSeq 再递增换下一批
@@ -1025,8 +1071,7 @@ struct HomeView: View {
             // 换批成功通知推荐流整池重置到新批；旧批
             // 预拉的下一页作废，防新旧批拼接
             if refresh { feedRefreshGeneration += 1 }
-            prefetchedNextItems = []
-            prefetchedNextPage = 0
+            clearPrefetchedNext()
             itemsModuleId = provider.manifest.id
             page = 1
             hasMore = result.hasMore
@@ -1037,7 +1082,10 @@ struct HomeView: View {
             // 下次冷启动缓存即满屏。相邻分类预拉排
             // 填满之后，不与首屏续拉抢 JS 池
             await fillGridFirstScreen()
-            guard generation == firstPageGeneration else { return }
+            guard generation == firstPageGeneration,
+                  selectedCategory == category,
+                  itemsModuleId == provider.manifest.id
+            else { return }
             PageDataCache.storeList(
                 key: PageDataCache.catalogKey(
                     moduleId: provider.manifest.id,
@@ -1062,7 +1110,10 @@ struct HomeView: View {
                 errorText = result.warning
             }
         } catch {
-            guard generation == firstPageGeneration else { return }
+            guard generation == firstPageGeneration,
+                  selectedCategory == category,
+                  itemsModuleId == provider.manifest.id
+            else { return }
             if Self.isCancellation(error) {
                 // 取消不是失败（2.2.13，缺陷 5）：被取
                 // 消的刷新不许清条目、不许记失败行
@@ -1126,12 +1177,13 @@ struct HomeView: View {
         while hasMore, items.count < Self.gridFillTarget,
               extraPages < Self.gridFillMaxExtraPages,
               stationMode == .grid, token == fillingToken {
-            let before = items.count
             let grew = await loadNextPage()
             extraPages += 1
-            // 失败/空页/全重复不再续拉：页脚留
-            // 「加载更多」手动重试，不轰炸源
-            if !grew || items.count == before { break }
+            // 失败即停（页脚留重试）；全重复/空页
+            // 页码已推进、hasMore 还在时继续续拉，
+            // 受 extraPages 上限封顶，不因一页全
+            // 重复就首屏不满停死
+            if !grew { break }
         }
         if items.count > startCount {
             DiaryStore.shared.add(
@@ -1149,15 +1201,21 @@ struct HomeView: View {
         let category = selectedCategory
         let next = page + 1
         let generation = firstPageGeneration
-        // 预拉命中：直接拼上，不转圈、不等网络
+        loadMoreErrorText = nil
+        // 预拉命中（分类+页码+模块+代次全对号）：
+        // 直接拼上，不转圈、不等网络
         if prefetchedNextCategory == category,
            prefetchedNextPage == next,
+           prefetchedNextModuleId == provider.manifest.id,
+           prefetchedNextGeneration == generation,
            !prefetchedNextItems.isEmpty {
             items = Self.deduped(items + prefetchedNextItems)
             page = next
             hasMore = prefetchedNextHasMore
             prefetchedNextItems = []
             prefetchedNextPage = 0
+            prefetchedNextModuleId = ""
+            prefetchedNextGeneration = -1
             prefetchCovers()
             schedulePrefetchNextPage()
             return true
@@ -1183,12 +1241,16 @@ struct HomeView: View {
             else { return false }
             if prefetchedNextCategory == category,
                prefetchedNextPage == next,
+               prefetchedNextModuleId == provider.manifest.id,
+               prefetchedNextGeneration == generation,
                !prefetchedNextItems.isEmpty {
                 items = Self.deduped(items + prefetchedNextItems)
                 page = next
                 hasMore = prefetchedNextHasMore
                 prefetchedNextItems = []
                 prefetchedNextPage = 0
+                prefetchedNextModuleId = ""
+                prefetchedNextGeneration = -1
                 prefetchCovers()
                 loadingMore = false
                 schedulePrefetchNextPage()
@@ -1215,11 +1277,16 @@ struct HomeView: View {
             schedulePrefetchNextPage()
             return true
         } catch {
-            // 已有内容时分页失败不顶错误横幅，只记日记，
-            // 用户再滚/点加载更多可重试
+            // 切分类/切源后旧分页失败不许写新页脚
+            guard generation == firstPageGeneration,
+                  selectedCategory == category,
+                  itemsModuleId == provider.manifest.id
+            else { return false }
             if items.isEmpty {
                 errorText = error.localizedDescription
             } else {
+                // 页脚就地显错误+重试，不只记日记
+                loadMoreErrorText = error.localizedDescription
                 DiaryStore.shared.add(
                     "首页加载更多失败，保留现有内容：\(error.localizedDescription)"
                 )
@@ -1252,12 +1319,18 @@ struct HomeView: View {
         prefetchingNext = true
         prefetchingCategory = category
         prefetchingPage = next
+        prefetchingGeneration = generation
         prefetchNextTask = Task { @MainActor in
             defer {
-                prefetchingNext = false
-                prefetchingCategory = ""
-                prefetchingPage = 0
-                prefetchNextTask = nil
+                // 切源/切分类已取消并清标记、可能已
+                // 排新预拉：旧任务收尾不许清新标记
+                if prefetchingGeneration == generation {
+                    prefetchingNext = false
+                    prefetchingCategory = ""
+                    prefetchingPage = 0
+                    prefetchingGeneration = -1
+                    prefetchNextTask = nil
+                }
             }
             try? await Task.sleep(nanoseconds: 400_000_000)
             // 不再因 loadingMore 作废：尾格触发的
@@ -1279,6 +1352,8 @@ struct HomeView: View {
                 prefetchedNextPage = next
                 prefetchedNextItems = Self.deduped(result.items)
                 prefetchedNextHasMore = result.hasMore
+                prefetchedNextModuleId = moduleId
+                prefetchedNextGeneration = generation
                 // 下一页条目已预拉，封面顺带低优先预取
                 // 前 24 张：拼上网格时封面已在缓存，不再
                 // 整页灰格等下载（可见格高优先排其前）
@@ -1288,6 +1363,24 @@ struct HomeView: View {
                 )
             }
         }
+    }
+
+    /// 清预拉缓存并取消在途预拉（切源/切分类/
+    /// 第一页落地共用）：标记一并清，旧任务收尾
+    /// 靠 prefetchingGeneration 对号不误清新标记
+    private func clearPrefetchedNext() {
+        prefetchedNextCategory = ""
+        prefetchedNextPage = 0
+        prefetchedNextItems = []
+        prefetchedNextHasMore = false
+        prefetchedNextModuleId = ""
+        prefetchedNextGeneration = -1
+        prefetchNextTask?.cancel()
+        prefetchNextTask = nil
+        prefetchingNext = false
+        prefetchingCategory = ""
+        prefetchingPage = 0
+        prefetchingGeneration = -1
     }
 
     /// 切类别统一入口（点胶囊/左右滑共用）：缓存新
@@ -1316,14 +1409,21 @@ struct HomeView: View {
             return
         }
         Haptics.selection()
+        // 任何切换先作废在途第一页：新鲜缓存路径
+        // 不发新请求，旧分类慢响应回来也凭代次
+        // 丢弃，不许顶回已切走的分类
+        firstPageGeneration += 1
+        clearPrefetchedNext()
+        loadMoreErrorText = nil
         withAnimation(GlassAnim.select) {
             selectedCategory = categoryId
         }
-        prefetchedNextItems = []
-        prefetchedNextPage = 0
         loadingMoreToken += 1
         loadingMore = false
         if applyCachedCategory(categoryId) {
+            // 新鲜缓存直接上屏：复位旧分类的
+            // loading，不让骨架/尾格守门一直挡着
+            loading = false
             if items.count < Self.gridFillTarget, hasMore {
                 Task { @MainActor in
                     await fillGridFirstScreen()

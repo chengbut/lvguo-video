@@ -66,10 +66,14 @@ struct LvguoNativeApp: App {
             HistoryPushDebouncer.shared.schedule {
                 guard let provider = modules.provider(for: source)
                 else { return }
+                // 播放上报用缓存登录态（provider 层
+                // TTL+单飞），不每轮 force 打 status；
+                // 防抖被新一轮取消后不补推旧条目
                 if let profile = await provider.accountProfile(),
                    !profile.loggedIn {
                     return
                 }
+                if Task.isCancelled { return }
                 // 只推刚记录的最新一条（日记 294：播放
                 // 上报全量回推 300 条，模块限速写回超
                 // 60 秒超时报废实例）；全量增量同步走

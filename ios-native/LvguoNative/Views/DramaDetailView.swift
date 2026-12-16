@@ -68,7 +68,7 @@ struct DramaDetailView: View {
     /// resolvingIndex 的开始时刻：取址/下载入队
     /// 挂死时防连点守卫会把所有播放按钮永久
     /// 锁死且无任何提示（继续播放无反应嫌疑
-    /// 之一）；超过 20 秒视为卡死，点播时自愈
+    /// 之一）；超过 60 秒视为卡死，点播时自愈
     /// 清掉再走，不让用户对着死按钮干点
     @State private var resolvingSince: Date?
     /// 全屏呈现单值：播放页（修复轮 34 单值
@@ -100,6 +100,9 @@ struct DramaDetailView: View {
     /// 时为空，选季行不出现
     @State private var seasons: [(season: Int, label: String, entry: DramaItem)] = []
     @State private var seasonLookupDone = false
+    /// 用户手动选过集数组/章节季：之后详情刷新
+    /// 到集不再 align 覆盖用户选择（切季复位）
+    @State private var manualSeasonSelection = false
     /// 单条目内章节 season 分组当前选中（对齐安卓
     /// 330：与跨条目各季整合到同一「选季」一行，
     /// 点章节季筛集、点跨条目季换条目重拉）
@@ -295,11 +298,17 @@ struct DramaDetailView: View {
                 }
                 return
             }
-            // 角标与条目无关，照常刷新；页面状态
-            // 只在仍是同一条目时写，切季后旧季结
-            // 果不许翻新季星标/追剧钮
-            if let result = await provider.followList(force: false) {
-                FollowBadgeStore.shared.updateCount = result.updateCount
+            // 角标刷新不阻塞追剧钮：setFollow 已
+            // 落地，followList 挪后台（旧版串行等
+            // 它回来才解锁按钮）；新一轮操作已开始
+            // 时旧角标结果不写，免覆盖更新的计数
+            Task { @MainActor in
+                if let result = await provider.followList(
+                    force: false
+                ), token == followToken {
+                    FollowBadgeStore.shared.updateCount =
+                        result.updateCount
+                }
             }
             guard activeItem.id == itemId else {
                 // 收藏同步按捕获的旧季剧目落目标值，
@@ -376,10 +385,13 @@ struct DramaDetailView: View {
                         .frame(width: 34, height: 34)
                         .background(
                             .primary.opacity(0.08), in: Circle())
+                        // 视觉圆 34，命中框扩到 44
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.leading, 16)
-                .padding(.top, 8)
+                .padding(.leading, 11)
+                .padding(.top, 3)
                 .accessibilityLabel("关闭详情")
             }
         }
@@ -515,6 +527,9 @@ struct DramaDetailView: View {
                     }
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.red.opacity(0.8))
+                    .frame(minWidth: 44, minHeight: 44,
+                           alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -806,6 +821,10 @@ struct DramaDetailView: View {
     /// 详情到集后对齐选季与分组：续播集所在章节季先
     /// 选中、分组停在续播集那组（无续播停第一组）
     private func alignSeasonSelectionToResume() {
+        // 只在首次到集/用户未手动选过时对齐：
+        // 缓存先行后网络刷新再到集，不许把用户
+        // 刚选的组/季顶回续播组
+        guard !manualSeasonSelection else { return }
         guard let index = resumeIndex,
               chapters.indices.contains(index) else {
             selectedGroup = 0
@@ -860,6 +879,7 @@ struct DramaDetailView: View {
                     ForEach(extraChapterSeasons, id: \.self) { label in
                         Button {
                             Haptics.selection()
+                            manualSeasonSelection = true
                             chapterSeason = label
                             selectedGroup = 0
                         } label: {
@@ -902,6 +922,7 @@ struct DramaDetailView: View {
             chapters = []
             chapterSeason = ""
             selectedGroup = 0
+            manualSeasonSelection = false
             errorText = nil
             message = nil
             resolvingIndex = nil
@@ -1048,6 +1069,9 @@ struct DramaDetailView: View {
         guard let items = await provider.fetchSeasons(
             sourceId: activeItem.sourceId
         ) else {
+            // 失败复位：下次 loadDetail（重试/切季）
+            // 还能再查，不因一次失败整页没选季行
+            seasonLookupDone = false
             DiaryStore.shared.add("选季：模块 seasons() 调用失败，不显示选季行")
             return
         }
@@ -1199,6 +1223,7 @@ struct DramaDetailView: View {
                         ForEach(0..<groupCount, id: \.self) { group in
                             Button {
                                 Haptics.selection()
+                                manualSeasonSelection = true
                                 selectedGroup = group
                             } label: {
                                 Text(groupLabel(group))
@@ -1206,7 +1231,8 @@ struct DramaDetailView: View {
                                         selectedGroup == group ? .semibold : .regular
                                     ))
                                     .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                             .glassEffect(
@@ -1250,7 +1276,7 @@ struct DramaDetailView: View {
                                 .font(.footnote)
                                 .lineLimit(1)
                         }
-                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                         .contentShape(
                             RoundedRectangle(cornerRadius: 12))
                     }
@@ -1643,12 +1669,14 @@ struct DramaDetailView: View {
 
     /// 防连点守卫（继续播放无反应修复）：取址
     /// 在途返回 false 并给可见提示，不再静默
-    /// 吞点按；标记超过 20 秒视为上次取址挂死，
-    /// 自愈清掉放行本次，不永久锁死播放按钮
+    /// 吞点按；标记超过 60 秒视为上次取址挂死
+    /// （20 秒时慢取址还在途就自愈放行，会并发
+    /// 第二路 resolveMedia），自愈清掉放行本次，
+    /// 不永久锁死播放按钮
     private func resolvingGateAllowsPlay() -> Bool {
         guard let busy = resolvingIndex else { return true }
         if let since = resolvingSince,
-           Date().timeIntervalSince(since) > 20 {
+           Date().timeIntervalSince(since) > 60 {
             DiaryStore.shared.add(
                 "点播放：上次取址标记已卡 "
                     + "\(Int(Date().timeIntervalSince(since))) 秒"
@@ -1671,6 +1699,14 @@ struct DramaDetailView: View {
         startPosition: Double? = nil
     ) {
         Haptics.tap()
+        // 已有全屏呈现（播放页/网页播放未关）不
+        // 再叠第二路：继续播放连点/呈现未落定时
+        // 第二次点按只提示，不并发取址/呈现
+        guard detailLaunch == nil else {
+            showMessage("正在打开，请稍候")
+            DiaryStore.shared.add("点播放被拦：已有播放呈现")
+            return
+        }
         // 点按先留痕：之后无论被哪道守卫拦下，
         // 日记都能分清「没点到」还是「点了被拦」
         DiaryStore.shared.add(
@@ -1710,7 +1746,13 @@ struct DramaDetailView: View {
                     let plan = try await provider.resolveMedia(
                         drama: drama, chapter: chapter,
                         index: index, total: total)
-                    guard activeItem.id == itemId else { return }
+                    // 呈现前验 resolving token 仍是
+                    // 自己：自愈放行后第二路已接管时，
+                    // 本路迟到结果不许再呈现/写历史
+                    guard activeItem.id == itemId,
+                          resolvingToken == token,
+                          resolvingIndex == index,
+                          detailLaunch == nil else { return }
                     if plan.lockedInfo != nil {
                         showMessage("该集已锁定")
                         return
@@ -1816,6 +1858,11 @@ struct DramaDetailView: View {
         chapter: ChapterItem, index: Int,
         startPosition: Double? = nil
     ) {
+        // 第二道守门：网页取址回落/直达都查呈现位
+        guard detailLaunch == nil else {
+            showMessage("正在打开，请稍候")
+            return
+        }
         let playDrama = displayDrama
         errorText = nil
         // 续播点（对齐 Flutter _startAt）：显式传入优先；
@@ -1940,12 +1987,14 @@ struct DramaDetailView: View {
                 index: index,
                 total: total
             )
-            if activeItem.id == itemId {
+            if activeItem.id == itemId,
+               resolvingToken == token {
                 showMessage(
                     "已加入下载：第 \(chapter.episodeLabel) 集（在「下载」页看进度）")
             }
         } catch {
-            if activeItem.id == itemId {
+            if activeItem.id == itemId,
+               resolvingToken == token {
                 showMessage("下载入队失败：\(error.localizedDescription)")
             }
         }

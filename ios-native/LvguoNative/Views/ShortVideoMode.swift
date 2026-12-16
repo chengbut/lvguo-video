@@ -166,7 +166,10 @@ struct ShortVideoOverlay: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("作者主页")
-                    if !following {
+                    // busy 时保留按钮转圈、成功再消失：
+                    // 旧版乐观 following=true 立刻消失，
+                    // 转圈永远看不见、失败又闪回
+                    if !following || busy.contains("follow") {
                         Button {
                             toggleFollow()
                         } label: {
@@ -185,13 +188,17 @@ struct ShortVideoOverlay: View {
                             }
                             .frame(width: 20, height: 20)
                             .background(.red, in: Circle())
-                            // 视觉圆 20，热区扩到 44
-                            .frame(width: 44, height: 44)
+                            // 视觉圆 20 贴头像下沿，44
+                            // 热区向下扩（顶对齐）：只盖
+                            // 头像最下沿一条，不盖下半，
+                            // 头像点按不被关注钮吃掉
+                            .frame(width: 44, height: 44,
+                                   alignment: .top)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(busy.contains("follow"))
-                        .offset(y: -16)
+                        .offset(y: -12)
                         .accessibilityLabel("关注作者")
                     }
                 }
@@ -358,7 +365,8 @@ struct ShortVideoOverlay: View {
         // 复用到别的作者，落地时键不一致只写缓存、
         // 不写当前 following 状态，防串作者
         let capturedKey = followingCacheKey
-        following = true
+        // 不乐观置 following：按钮保留转圈，
+        // 成功校准后才消失（见上方呈现条件）
         Haptics.tap()
         Task {
             let data = await provider.followAuthor(
@@ -504,6 +512,8 @@ struct ShortCommentsSheet: View {
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
                                 .padding(.leading, 44)
+                                .disabled(repliesLoading
+                                    .contains(comment.id))
                             }
                         }
                     }
@@ -511,6 +521,18 @@ struct ShortCommentsSheet: View {
                         ProgressView()
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
+                    }
+                    // 常驻页脚续拉：尾条 onAppear 没
+                    // 触发（条数少/布局未滚）时也能
+                    // 手动加载更多，不停死
+                    if hasMore, !loading, !comments.isEmpty {
+                        Button("加载更多评论") {
+                            Task { await loadMore() }
+                        }
+                        .font(.footnote.weight(.medium))
+                        .frame(maxWidth: .infinity,
+                               minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     if pageFailed, !loading {
                         Button("加载失败，点击重试") {
@@ -665,6 +687,8 @@ struct ShortCommentsSheet: View {
                         }
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
+                        .disabled(repliesLoading
+                            .contains(comment.id))
                     }
                 }
                 .font(.caption)
@@ -915,6 +939,11 @@ struct AuthorProfileSheet: View {
     @State private var loading = true
     @State private var loadingMore = false
     @State private var followBusy = false
+    /// 用户已操作关注：资料 load 迟到落地不许
+    /// 覆盖用户刚点的 following
+    @State private var followTouched = false
+    /// 作品分页失败：页脚就地重试
+    @State private var loadMoreFailed = false
     /// 资料加载失败（空 secUid/回包空）：
     /// 不再永远「加载中」，给文案+重试
     @State private var loadFailed = false
@@ -1051,6 +1080,8 @@ struct AuthorProfileSheet: View {
                                 ? Color.secondary.opacity(0.18)
                                 : Color.red,
                             in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(followBusy)
@@ -1127,6 +1158,16 @@ struct AuthorProfileSheet: View {
                 }
                 if loadingMore {
                     ProgressView().padding(.vertical, 12)
+                } else if profile?.hasMore == true {
+                    // 常驻页脚续拉/重试：尾格 onAppear
+                    // 没触发时也能手动拉，不停死
+                    Button(loadMoreFailed
+                        ? "加载失败，点击重试" : "加载更多作品") {
+                        Task { await loadMore() }
+                    }
+                    .font(.footnote.weight(.medium))
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
             } else if loadFailed {
                 VStack(spacing: 10) {
@@ -1170,8 +1211,10 @@ struct AuthorProfileSheet: View {
             seen.insert($0.id).inserted
         }
         profile = deduped
-        // 空 profile（源没拿到）不覆盖关注状态
-        if !data.nickname.isEmpty || !data.works.isEmpty {
+        // 空 profile（源没拿到）不覆盖关注状态；
+        // 用户已操作/操作在途时迟到资料也不覆盖
+        if (!data.nickname.isEmpty || !data.works.isEmpty),
+           !followBusy, !followTouched {
             following = data.followingAuthor
             onFollowingChange(following)
         }
@@ -1185,9 +1228,11 @@ struct AuthorProfileSheet: View {
         guard let page = await provider.authorProfile(
             secUid: secUid, uid: uid, cursor: current.cursor
         ) else {
+            loadMoreFailed = true
             showNotice("作品加载失败，请稍后重试")
             return
         }
+        loadMoreFailed = false
         var merged = current
         var seen = Set(merged.works.map(\.id))
         merged.works += page.works.filter {
@@ -1215,6 +1260,7 @@ struct AuthorProfileSheet: View {
     private func toggleFollow() {
         guard !followBusy else { return }
         followBusy = true
+        followTouched = true
         let target = !following
         following = target
         Haptics.tap()

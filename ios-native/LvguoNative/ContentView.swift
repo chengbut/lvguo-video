@@ -376,8 +376,22 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
             } else if translation.x > 40 || velocity.x > 500 {
                 step = -1
             } else {
-                // 没滑够：弹性回位
-                applyScales(progress: 0, animated: true)
+                // 没滑够切换阈值：手势已 begin 并
+                // cancelsTouchesInView 取消了按钮
+                // 触摸，按松手位置 hit-test 页签
+                // 补发点按，不吞这一次点按
+                let location = gesture.location(
+                    in: gesture.view)
+                let buttons = tabButtons()
+                if buttons.count == visibleTags.count,
+                   let hit = buttons.firstIndex(where: {
+                       $0.frame.insetBy(dx: -4, dy: -8)
+                           .contains(location)
+                   }), visibleTags[hit] != selected {
+                    onSwitch?(visibleTags[hit])
+                } else {
+                    applyScales(progress: 0, animated: true)
+                }
                 return
             }
             guard let index = visibleTags.firstIndex(of: selected)

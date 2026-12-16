@@ -12,6 +12,8 @@ struct SearchView: View {
     @State private var loading = false
     @State private var loadingMore = false
     @State private var errorText: String?
+    /// 加载更多失败就地提示（页脚），不只顶部
+    @State private var loadMoreErrorText: String?
     @State private var recents: [String] = []
     /// 模块搜索联想（suggestions 能力）：输入防抖后
     /// 问当前模块要的建议词，点一条直接搜
@@ -131,7 +133,22 @@ struct SearchView: View {
                             }
                         }
                     }
-                    if hasMore {
+                    if hasMore, let loadMoreErrorText,
+                       !loadingMore {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(loadMoreErrorText)
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                            Button("重试") {
+                                Task { await loadMore() }
+                            }
+                            .font(.footnote.weight(.medium))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                    } else if hasMore {
                         Button {
                             Task { await loadMore() }
                         } label: {
@@ -349,6 +366,7 @@ struct SearchView: View {
         loading = false
         loadingMore = false
         errorText = nil
+        loadMoreErrorText = nil
         suggestions = []
     }
 
@@ -406,9 +424,11 @@ struct SearchView: View {
         }
         loading = true
         errorText = nil
+        loadMoreErrorText = nil
         defer { if generation == searchGeneration { loading = false } }
         do {
-            let result = try await provider.search(page: 1, query: queryText)
+            let result = try await provider.search(
+                page: 1, query: queryText, timeout: 20)
             guard generation == searchGeneration,
                   submittedQuery == queryText else { return }
             items = HomeView.deduped(result.items)
@@ -426,6 +446,18 @@ struct SearchView: View {
             if !result.warning.isEmpty {
                 errorText = result.warning
             }
+            // 首屏填满：第一页后串行续拉到 >=18
+            // 条或无更多（最多续 6 页防小页源无限
+            // 拉），失败即停、页脚留重试
+            var extraPages = 0
+            while hasMore, items.count < 18,
+                  extraPages < 6,
+                  generation == searchGeneration,
+                  submittedQuery == queryText {
+                extraPages += 1
+                let grew = await loadMore()
+                if !grew { break }
+            }
         } catch {
             guard generation == searchGeneration else { return }
             if items.isEmpty {
@@ -436,10 +468,12 @@ struct SearchView: View {
     }
 
     @MainActor
-    private func loadMore() async {
-        guard let provider = store.currentProvider(), hasMore, !loadingMore else { return }
+    @discardableResult
+    private func loadMore() async -> Bool {
+        guard let provider = store.currentProvider(), hasMore, !loadingMore else { return false }
         let queryText = submittedQuery
         let generation = searchGeneration
+        loadMoreErrorText = nil
         loadingMore = true
         defer {
             // 代次守门：换词/重搜后旧分页收尾不许清
@@ -450,9 +484,10 @@ struct SearchView: View {
         }
         do {
             let next = page + 1
-            let result = try await provider.search(page: next, query: queryText)
+            let result = try await provider.search(
+                page: next, query: queryText, timeout: 20)
             guard submittedQuery == queryText,
-                  generation == searchGeneration else { return }
+                  generation == searchGeneration else { return false }
             // 分页追加按 drama id 去重（与榜单 deduped
             // 同口径）：模块分页重叠时重复 id 进网格
             // 会让 ForEach 身份错乱、点错条目
@@ -465,11 +500,14 @@ struct SearchView: View {
             CoverImageCache.prefetch(
                 urls: result.items.compactMap { CoverURL.make($0.coverURL) }
             )
+            return true
         } catch {
             // 已清搜索/已换词时旧失败不许顶回错误条
             guard generation == searchGeneration,
-                  submittedQuery == queryText else { return }
-            errorText = error.localizedDescription
+                  submittedQuery == queryText else { return false }
+            // 页脚就地显错误+重试，不只顶部 errorText
+            loadMoreErrorText = error.localizedDescription
+            return false
         }
     }
 }

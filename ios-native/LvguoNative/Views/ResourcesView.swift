@@ -124,6 +124,16 @@ struct ResourcesView: View {
     /// 行的按钮都禁用——同时只装一个，防连点把同一
     /// 模块的安装链跑两遍互相覆盖
     @State private var installingCatalogId: String?
+    /// 登录关页后处理全程占用（pullSession+
+    /// 同步）：期间资源行动作统一禁用
+    @State private var postLoginCount = 0
+    private var postLoginBusy: Bool { postLoginCount > 0 }
+    /// 仓库清单拉取代次：关面板重开/连点重试时
+    /// 旧轮结果不许覆盖新轮
+    @State private var catalogGeneration = 0
+    /// 当前安装任务（手动 URL/仓库共用）：面板
+    /// 取消按钮 cancel 它，下载链响应取消
+    @State private var installTask: Task<Void, Never>?
 
     /// 仓库四态键：驱动面板内部 opacity 过渡
     private var catalogState: String {
@@ -295,9 +305,10 @@ struct ResourcesView: View {
         }
     }
 
-    /// 登录/同步任一在途
+    /// 登录/同步/关页后处理任一在途
     private var accountBusy: Bool {
         invokingLoginId != nil || syncingHistoryId != nil
+            || postLoginBusy
     }
 
     private var presentationBusy: Bool {
@@ -491,6 +502,9 @@ struct ResourcesView: View {
                 )
                 .labelsHidden()
                 .fixedSize()
+                // 账号/安装在途时不许启停：停用摘池
+                // 会打断正在跑的登录/同步/安装收尾
+                .disabled(accountBusy || installBusy)
             }
             CapsuleFlowLayout(spacing: 8, lineSpacing: 6) {
                 if !isCurrent, module.enabled {
@@ -506,7 +520,8 @@ struct ResourcesView: View {
                         capsuleLabel("设为当前", systemImage: "checkmark.circle")
                     }
                     .buttonStyle(.plain)
-                    .disabled(!module.isUsable)
+                    .disabled(!module.isUsable
+                        || accountBusy || installBusy)
                 }
                 // 模块登录入口（修复轮 20 条目 8）：仅当
                 // 模块在清单里声明了 loginEntry 才出现；
@@ -529,7 +544,7 @@ struct ResourcesView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(accountBusy)
+                    .disabled(accountBusy || installBusy)
                 }
                 // 同步历史只认 history 能力（用户定：只
                 // 有绿果/抖音带账号同步，其他源不显示
@@ -549,7 +564,7 @@ struct ResourcesView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(accountBusy)
+                    .disabled(accountBusy || installBusy)
                 }
                 Button(role: .destructive) {
                     pendingDelete = module
@@ -557,6 +572,7 @@ struct ResourcesView: View {
                     capsuleLabel("卸载", systemImage: "trash", destructive: true)
                 }
                 .buttonStyle(.plain)
+                .disabled(accountBusy || installBusy)
             }
             // 禁用/隐藏都给原因，不让用户猜
             if !isCurrent, module.enabled, !module.isUsable {
@@ -695,7 +711,8 @@ struct ResourcesView: View {
         presentMessage(await HistorySyncRunner.run(
             module: module,
             provider: store.provider(for: module.id),
-            historyStore: historyStore
+            historyStore: historyStore,
+            manual: true
         ))
     }
 
@@ -792,7 +809,12 @@ struct ResourcesView: View {
         }
         let module = store.modules.first { $0.id == moduleId }
         let moduleName = module?.name ?? moduleId
+        // 计数而非布尔：排队登录页链式打开时
+        // 两轮关页后处理可重叠，先完一轮不许
+        // 把后一轮的占用提前放掉
+        postLoginCount += 1
         Task {
+            defer { postLoginCount -= 1 }
             // 关页必给结果文案（与「我的」页统一口
             // 径）：pullSession 非 loggedIn 不再静默
             guard let provider = store.provider(for: moduleId)
@@ -873,22 +895,32 @@ struct ResourcesView: View {
                         .autocorrectionDisabled()
                         .font(.footnote)
                     Button {
-                        Task { await installFromURL() }
+                        if installing {
+                            installTask?.cancel()
+                        } else {
+                            installTask = Task {
+                                await installFromURL()
+                            }
+                        }
                     } label: {
                         if installing {
                             HStack(spacing: 6) {
                                 ProgressView()
                                     .controlSize(.small)
-                                Text("安装中…")
+                                Text("取消安装")
                             }
                         } else {
                             Text("下载并安装")
                         }
                     }
-                    // 仓库正在装时手动这条也锁住：两条路
-                    // 共用同一条安装链，并发装两个模块会
-                    // 互相抢当前源
-                    .disabled(installURL.trimmingCharacters(in: .whitespaces).isEmpty || installing || installingCatalogId != nil)
+                    // 仓库正在装时手动这条锁住；手动安
+                    // 装中按钮本身是取消入口不禁用
+                    .disabled(installingCatalogId != nil
+                        || (!installing
+                            && installURL
+                                .trimmingCharacters(
+                                    in: .whitespaces)
+                                .isEmpty))
                 }
             }
             .animation(GlassAnim.fade, value: catalogState)
@@ -900,10 +932,16 @@ struct ResourcesView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    // 安装中禁用取消（与禁止下滑关闭
-                    // 一致）：结果回来时面板还在
-                    Button("取消") { showAddModule = false }
-                        .disabled(installBusy)
+                    // 安装中按钮变取消安装：cancel 安
+                    // 装任务（下载链响应取消），不关
+                    // 面板丢结果；非安装时照常关面板
+                    Button(installBusy ? "取消安装" : "取消") {
+                        if installBusy {
+                            installTask?.cancel()
+                        } else {
+                            showAddModule = false
+                        }
+                    }
                 }
             }
         }
@@ -950,9 +988,15 @@ struct ResourcesView: View {
                 presentMessage(
                     "模块「\(manifest.name)」安装成功，已设为当前。")
             }
+        } catch is CancellationError {
+            presentInstallMessage("安装已取消。")
         } catch {
-            Haptics.error()
-            presentInstallMessage("\(error)")
+            if Task.isCancelled {
+                presentInstallMessage("安装已取消。")
+            } else {
+                Haptics.error()
+                presentInstallMessage("\(error)")
+            }
         }
     }
 
@@ -1091,10 +1135,16 @@ struct ResourcesView: View {
             }
             Spacer()
             Button {
-                Task { await installFromCatalog(module) }
+                if isInstallingThis {
+                    installTask?.cancel()
+                } else {
+                    installTask = Task {
+                        await installFromCatalog(module)
+                    }
+                }
             } label: {
                 if isInstallingThis {
-                    capsuleLabel("安装中…", busy: true, prominent: true)
+                    capsuleLabel("取消安装", busy: true, prominent: true)
                         .transition(.opacity)
                 } else {
                     capsuleLabel(
@@ -1110,12 +1160,15 @@ struct ResourcesView: View {
                 GlassAnim.fade,
                 value: installed == nil ? 0 : (hasUpdate ? 1 : 2)
             )
-            // 已是最新、正在装别的行、或手动 URL 正在
-            // 装时都禁用：同时只跑一条安装链
+            // 已是最新、正在装别的行、手动 URL 正在
+            // 装、或账号处理中时禁用；本行安装中按
+            // 钮是取消入口不禁用
             .disabled(
-                (installed != nil && !hasUpdate)
-                    || installingCatalogId != nil
-                    || installing
+                !isInstallingThis
+                    && ((installed != nil && !hasUpdate)
+                        || installingCatalogId != nil
+                        || installing
+                        || accountBusy)
             )
         }
     }
@@ -1124,24 +1177,31 @@ struct ResourcesView: View {
     /// ModuleCatalog.fetch 里，这里只管状态。关面板
     /// 触发的取消不算失败，不往界面上留假错误
     private func loadCatalog() async {
-        // 关面板快速重开时上一轮可能还没收尾
-        // （catalogLoading 仍 true）：等它收尾再重
-        // 拉，不能直接 return 把面板停在假空状态；
-        // 本任务被取消（又关了面板）就放弃
-        while catalogLoading {
-            if Task.isCancelled { return }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-        }
+        // generation 收口：关面板重开/连点重试时
+        // 新轮作废旧轮，旧轮结果（哪怕迟到成功）
+        // 不覆盖新轮状态；本任务被取消就放弃
         if Task.isCancelled { return }
+        catalogGeneration += 1
+        let generation = catalogGeneration
         catalogLoadAttempted = true
         catalogLoading = true
-        defer { catalogLoading = false }
+        defer {
+            if generation == catalogGeneration {
+                catalogLoading = false
+            }
+        }
         do {
-            catalogModules = try await ModuleCatalog.fetch()
+            let modules = try await ModuleCatalog.fetch()
+            guard generation == catalogGeneration,
+                  !Task.isCancelled else { return }
+            catalogModules = modules
             catalogError = nil
         } catch is CancellationError {
             return
         } catch {
+            guard generation == catalogGeneration else {
+                return
+            }
             // 有旧清单时失败不遮列表，只在无列表可显
             // 时才把错误摆出来（带重试按钮）
             if catalogModules.isEmpty {
@@ -1164,6 +1224,10 @@ struct ResourcesView: View {
         defer { installingCatalogId = nil }
         var lastError: Error?
         for url in ModuleCatalog.packageURLs(for: module) {
+            if Task.isCancelled {
+                presentInstallMessage("安装已取消。")
+                return
+            }
             do {
                 let manifest = try await store.installFromURL(
                     url, expectedSHA256: module.sha256
@@ -1178,7 +1242,14 @@ struct ResourcesView: View {
                         "模块「\(manifest.name)」安装成功，已设为当前。")
                 }
                 return
+            } catch is CancellationError {
+                presentInstallMessage("安装已取消。")
+                return
             } catch {
+                if Task.isCancelled {
+                    presentInstallMessage("安装已取消。")
+                    return
+                }
                 lastError = error
             }
         }
@@ -1297,18 +1368,26 @@ final class ModuleLoginSessionBox {
     /// userAgent
     var payload: [String: Any] {
         // 本平台过滤：cookieDomains 给了就只交域名
-        // 命中（等于或子域）的 cookie；没给保持全量
-        // （单账号源行为不变）
+        // 命中（等于或子域）的 cookie；单账号源没
+        // 给保持全量；多账号源（accountId 非空）
+        // domains 为空绝不全量交付——三家 cookie
+        // 混交一家会串会话，宁可不交让源报错明说
         let domains = cookieDomains.map {
             $0.lowercased().trimmingCharacters(
                 in: CharacterSet(charactersIn: "."))
         }.filter { !$0.isEmpty }
-        let scoped = domains.isEmpty ? cookies : cookies.filter {
-            let domain = ($0["domain"] as? String ?? "")
-                .lowercased().trimmingCharacters(
-                    in: CharacterSet(charactersIn: "."))
-            return domains.contains {
-                domain == $0 || domain.hasSuffix("." + $0)
+        let scoped: [[String: Any]]
+        if domains.isEmpty {
+            scoped = accountId.isEmpty ? cookies : []
+        } else {
+            scoped = cookies.filter { item in
+                let domain = (item["domain"] as? String ?? "")
+                    .lowercased().trimmingCharacters(
+                        in: CharacterSet(charactersIn: "."))
+                return domains.contains {
+                    domain == $0
+                        || domain.hasSuffix("." + $0)
+                }
             }
         }
         // cookie 不分叉：同名+同域+同路径只留最后
@@ -1897,6 +1976,13 @@ struct ModuleLoginWebView: UIViewRepresentable {
                 let domain = cookie.domain.lowercased()
                     .trimmingCharacters(
                         in: CharacterSet(charactersIn: "."))
+                // 多账号源没给 domains：不拿全库
+                // cookie 判本平台成功（串平台误判
+                // 自动关页）；手动关页路径不受影响
+                if domains.isEmpty,
+                   !session.accountId.isEmpty {
+                    continue
+                }
                 if !domains.isEmpty,
                    !domains.contains(where: {
                        domain == $0

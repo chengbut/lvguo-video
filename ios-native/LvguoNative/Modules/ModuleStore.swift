@@ -47,6 +47,10 @@ final class ModuleStore: ObservableObject {
     /// 进首页/切标签回来都触发，靠这里收口不打爆源
     private var lastWarmupAt: [String: Date] = [:]
     private var warmupInFlight: Set<String> = []
+    /// warmup 失败记账（模块+版本）：无导出/失败
+    /// 后本版本停试，不每次进首页都打；版本变
+    /// 化（finishInstall/reload）或卸载时清账重试
+    private var warmupFailedKeys: Set<String> = []
     /// 内存警告观察者（夜班精简）：警告时清封面内
     /// 存层 + 回收全部空闲 JS 实例 + 清 host.cache
     private var memoryWarningObserver: NSObjectProtocol?
@@ -95,6 +99,13 @@ final class ModuleStore: ObservableObject {
     // MARK: - 列表与状态
 
     func reload() {
+        let oldVersions = Dictionary(
+            modules.compactMap { module in
+                module.manifest.map {
+                    (module.id, $0.version)
+                }
+            },
+            uniquingKeysWith: { first, _ in first })
         var loaded: [InstalledModule] = []
         let entries = (try? FileManager.default.contentsOfDirectory(
             at: modulesDirectory, includingPropertiesForKeys: nil
@@ -140,6 +151,30 @@ final class ModuleStore: ObservableObject {
             loaded.append(module)
         }
         modules = loaded
+        // 版本变化失效 provider/池与账号/评论缓存：
+        // 磁盘上源已换新代码时不拿旧 provider 顶
+        // （finishInstall 已清的这里重复清无害）；
+        // 已消失模块的池一并摘除
+        let loadedIds = Set(loaded.map(\.id))
+        for id in Array(pools.keys)
+        where !loadedIds.contains(id) {
+            pools[id] = nil
+            providers[id] = nil
+        }
+        for module in loaded {
+            guard let old = oldVersions[module.id],
+                  let new = module.manifest?.version,
+                  !old.isEmpty, old != new else { continue }
+            pools[module.id] = nil
+            providers[module.id] = nil
+            warmupFailedKeys = warmupFailedKeys.filter {
+                !$0.hasPrefix(module.id + "|")
+            }
+            ModuleProvider.invalidateAccountProfileCache(
+                moduleId: module.id)
+            ModuleProvider.invalidateShortCommentCache(
+                moduleId: module.id)
+        }
         if currentModule == nil {
             currentSourceId = loaded.first(where: { $0.enabled && $0.isUsable })?.id ?? ""
             // 自愈结果落盘（优化轮 ⑨ 数据层）：旧版只
@@ -208,6 +243,15 @@ final class ModuleStore: ObservableObject {
             disabledIds.remove(id)
         } else {
             disabledIds.insert(id)
+            // 停用即摘池/provider 与账号/评论缓存：
+            // 停用源不留 JS 实例与旧登录态缓存，
+            // 重新启用按当前代码重建
+            pools[id] = nil
+            providers[id] = nil
+            ModuleProvider.invalidateAccountProfileCache(
+                moduleId: id)
+            ModuleProvider.invalidateShortCommentCache(
+                moduleId: id)
         }
         saveLibraryState()
         reload()
@@ -219,8 +263,31 @@ final class ModuleStore: ObservableObject {
         pools[id] = nil
         providers[id] = nil
         runtimeErrors[id] = nil
+        lastWarmupAt[id] = nil
+        warmupFailedKeys = warmupFailedKeys.filter {
+            !$0.hasPrefix(id + "|")
+        }
+        // 清 module-state（会话/身份落盘）与 WK
+        // cookie 库：卸载后不留登录态，重装是干
+        // 净新源，不把旧会话交回新代码
+        let stateFiles = (try? FileManager.default
+            .contentsOfDirectory(
+                at: stateDirectory,
+                includingPropertiesForKeys: nil)) ?? []
+        for file in stateFiles
+        where file.lastPathComponent
+            .hasPrefix("module-\(id)-") {
+            try? FileManager.default.removeItem(at: file)
+        }
+        ModuleWebDataStore.clear(moduleId: id)
+        ModuleProvider.invalidateAccountProfileCache(
+            moduleId: id)
+        ModuleProvider.invalidateShortCommentCache(
+            moduleId: id)
         PageDataCache.invalidate(moduleId: id)
         HomeCatalogCache.invalidate(moduleId: id)
+        // bump revision：首页/账号卡感知源已卸载
+        moduleRevision[id] = revision(for: id) + 1
         disabledIds.remove(id)
         saveLibraryState()
         reload()
@@ -271,6 +338,10 @@ final class ModuleStore: ObservableObject {
         // 程同步解压（main.js 上限 4MB）并写盘，安装
         // 时界面会卡一拍；重活在 detached 里做，收尾
         // （清池+reload）回主线程
+        // 下载后、落盘前响应取消（面板取消安装）：
+        // 取消在此之前不进安装链；进入暂存换名后
+        // 以一致性优先跑完收尾，不留半装状态
+        try Task.checkCancellation()
         let modulesDirectory = self.modulesDirectory
         let manifest = try await Task.detached(priority: .userInitiated) {
             try Self.preparePackage(
@@ -291,6 +362,15 @@ final class ModuleStore: ObservableObject {
         providers[manifest.id] = nil
         runtimeErrors[manifest.id] = nil
         lastWarmupAt[manifest.id] = nil
+        warmupFailedKeys = warmupFailedKeys.filter {
+            !$0.hasPrefix(manifest.id + "|")
+        }
+        // 源更新清账号资料与评论预取缓存：旧源
+        // 登录态/评论不顶新源
+        ModuleProvider.invalidateAccountProfileCache(
+            moduleId: manifest.id)
+        ModuleProvider.invalidateShortCommentCache(
+            moduleId: manifest.id)
         // 源更新后旧页面/首页缓存一并失效，新源分类
         // 与条目从头拉，不拿旧缓存顶上再慢慢纠正
         PageDataCache.invalidate(moduleId: manifest.id)
@@ -363,11 +443,48 @@ final class ModuleStore: ObservableObject {
         let manifest = try ModuleManifest.parse(manifestData)
         let codeData = try entryData("main.js", limit: entryLimit)
         let directory = modulesDirectory.appendingPathComponent(manifest.id)
-        try FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true
-        )
-        try manifestData.write(to: directory.appendingPathComponent("manifest.json"))
-        try codeData.write(to: directory.appendingPathComponent("main.js"))
+        // 拒降级：已装版本更新时不许旧包覆盖
+        // （旧代码可能不认新状态格式/防封口径回
+        // 退）；同版重装允许（修复损坏安装）
+        let existingManifestURL = directory
+            .appendingPathComponent("manifest.json")
+        if let existingData = try? Data(
+            contentsOf: existingManifestURL),
+           let existing = try? ModuleManifest.parse(
+            existingData),
+           isVersion(manifest.version,
+                     olderThan: existing.version) {
+            throw ModuleValidationError(
+                message: "已安装更新版本 v\(existing.version)，拒绝降级到 v\(manifest.version)")
+        }
+        // 暂存+原子改名：先在同目录隐藏暂存区写
+        // 全两文件，再整目录换名顶替旧版；中途
+        // 失败/进程被杀旧版原样可用，不留半装
+        let staging = modulesDirectory
+            .appendingPathComponent(
+                ".staging-\(manifest.id)-\(UUID().uuidString)")
+        do {
+            try FileManager.default.createDirectory(
+                at: staging, withIntermediateDirectories: true
+            )
+            try manifestData.write(
+                to: staging.appendingPathComponent("manifest.json"),
+                options: [.atomic])
+            try codeData.write(
+                to: staging.appendingPathComponent("main.js"),
+                options: [.atomic])
+            if FileManager.default.fileExists(
+                atPath: directory.path) {
+                _ = try FileManager.default.replaceItemAt(
+                    directory, withItemAt: staging)
+            } else {
+                try FileManager.default.moveItem(
+                    at: staging, to: directory)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            throw error
+        }
         return manifest
     }
 
@@ -418,6 +535,26 @@ final class ModuleStore: ObservableObject {
         provider.pool.prewarm()
     }
 
+    /// 版本号数值比较（拒降级用）：按点分段逐
+    /// 段比数字，非数字段按 0；段数不同补 0
+    nonisolated private static func isVersion(
+        _ version: String, olderThan other: String
+    ) -> Bool {
+        func parts(_ text: String) -> [Int] {
+            text.split(separator: ".").map {
+                Int($0.filter(\.isNumber)) ?? 0
+            }
+        }
+        let lhs = parts(version)
+        let rhs = parts(other)
+        for index in 0..<max(lhs.count, rhs.count) {
+            let left = index < lhs.count ? lhs[index] : 0
+            let right = index < rhs.count ? rhs[index] : 0
+            if left != right { return left < right }
+        }
+        return false
+    }
+
     /// 进首页后台调模块 warmup（抖音 1.0.8：身份+
     /// 推荐首屏缓存预热，首开直接命中）。不阻塞
     /// 首页加载、失败静默；同模块 5 分钟节流，
@@ -425,6 +562,14 @@ final class ModuleStore: ObservableObject {
     func warmupCurrentModuleInBackground(delay: TimeInterval = 0) {
         guard let provider = currentProvider() else { return }
         let id = provider.manifest.id
+        // 只认声明（抖音过渡除外，见 provider.
+        // warmup）；本版本已失败记账则停试
+        guard provider.manifest.capabilities
+                .contains("warmup") || id == "douyin"
+        else { return }
+        let failKey = id + "|" + provider.manifest.version
+        guard !warmupFailedKeys.contains(failKey)
+        else { return }
         guard !warmupInFlight.contains(id) else { return }
         if let last = lastWarmupAt[id],
            Date().timeIntervalSince(last) < 300 { return }
@@ -443,7 +588,14 @@ final class ModuleStore: ObservableObject {
                     return
                 }
             }
-            await provider.warmup()
+            let ok = await provider.warmup()
+            if !ok {
+                // 无导出/失败记账停试（本版本），
+                // 日记留痕；源更新清账后重试
+                self?.warmupFailedKeys.insert(failKey)
+                DiaryStore.shared.add(
+                    "模块 warmup 失败停试：\(id) v\(provider.manifest.version)（本版本不再重试）")
+            }
             self?.warmupInFlight.remove(id)
         }
     }
@@ -471,7 +623,7 @@ final class ModuleStore: ObservableObject {
             "disabled": Array(disabledIds),
         ]
         if let data = try? JSONSerialization.data(withJSONObject: dict) {
-            try? data.write(to: libraryFile)
+            try? data.write(to: libraryFile, options: [.atomic])
         }
     }
 }

@@ -73,9 +73,19 @@ struct WebPlaybackTarget: Identifiable {
     /// 注入、顶栏自动隐藏、横屏请求共用这一口径
     var effectiveHints: WebNativeHints? {
         guard var hints = nativeHints else { return nil }
-        if !hints.platform.isEmpty, !accountId.isEmpty,
+        // platform/accountId 任一非空就要求相等：
+        // 一边声明平台一边没账号槽位（或反之）都
+        // 是串平台风险，整段 hints 不认
+        if (!hints.platform.isEmpty || !accountId.isEmpty),
            hints.platform != accountId {
             return nil
+        }
+        // sessionWarm 账号对不上只关 warm，不误
+        // 伤其余 hints；warm 只注入已有 cookie
+        if hints.sessionWarmEnabled,
+           !hints.sessionWarmAccountId.isEmpty,
+           hints.sessionWarmAccountId != accountId {
+            hints.sessionWarmEnabled = false
         }
         if borderless || hints.borderless {
             hints.hideSelectors = []
@@ -110,10 +120,11 @@ enum WebNativeHintsScript {
         if let host = target.fallbackURL?.host {
             hosts.insert(host.lowercased())
         }
-        for domain in target.cookieDomains
-            + hints.sessionWarmCookieDomains {
-            hosts.insert(domain.lowercased())
-        }
+        // allowedHosts 只认 target/fallback 主机
+        // 及子域（JS 侧 endsWith 子域判定）：cookie
+        // 域名/sessionWarm 域名不再放行 hints 注
+        // 入，防选择器脚本跑到同平台其他子站；
+        // 导航放行不动，官方页子域资源不受影响
         let payload: [String: Any] = [
             "allowedHosts": Array(hosts).sorted(),
             "hideSelectors": hints.hideSelectors,

@@ -27,6 +27,9 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     var onNeedsDirectAsset: (() -> Void)?
     /// 已请求准备、等 possible 翻真后补启动（修复轮 16）
     private var pendingStart = false
+    /// 待启动的 manual 标记：补启时按原请求口径，
+    /// 不把自动启动误报成手动失败 toast
+    private var pendingStartManual = false
     /// 启动请求在途（应用内小窗）：离场启动小窗时
     /// isActive 还没翻真，托管/拆除守门须把在途也算
     /// 「小窗进行中」，否则页面拆除会把刚启动的窗拆掉
@@ -91,7 +94,8 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
             options: [.initial, .new]
         ) { [weak self] controller, _ in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, controller === self.controller
+                else { return }
                 let value = controller.isPictureInPicturePossible
                 guard value != self.isPossible else { return }
                 self.isPossible = value
@@ -256,7 +260,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         pendingStart = false
         pendingWatchdog?.cancel()
         pendingWatchdog = nil
-        start(manual: true)
+        start(manual: pendingStartManual)
     }
 
     /// 手动启动但当前不可用（修复轮 16）：资源代理的
@@ -280,6 +284,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         }
         lastStartManual = true
         pendingStart = true
+        pendingStartManual = true
         DiaryStore.shared.add("系统内核小窗：先换直连条目再启动")
         onNeedsDirectAsset()
         pendingWatchdog?.cancel()
@@ -352,6 +357,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     func pictureInPictureControllerWillStartPictureInPicture(
         _ controller: AVPictureInPictureController
     ) {
+        guard controller === self.controller else { return }
         // 无桥发出的在途请求 = 系统自动小窗自行启动：
         // 清上次手动残值（与软件桥同口径），播放页前
         // 台收窗守卫才不会把自动窗误认手动放行遮挡
@@ -364,6 +370,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     func pictureInPictureControllerDidStartPictureInPicture(
         _ controller: AVPictureInPictureController
     ) {
+        guard controller === self.controller else { return }
         startWatchdog?.cancel()
         // 场景挂起补启已达成或已无意义，一并作废（2.2.10）
         clearSceneDeferredStart()
@@ -380,6 +387,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
     func pictureInPictureControllerDidStopPictureInPicture(
         _ controller: AVPictureInPictureController
     ) {
+        guard controller === self.controller else { return }
         startWatchdog?.cancel()
         startRequestInFlight = false
         isActive = false
@@ -399,6 +407,10 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
             completionHandler: @escaping (Bool) -> Void
     ) {
+        guard controller === self.controller else {
+            completionHandler(false)
+            return
+        }
         restoreRequested = true
         DiaryStore.shared.add(
             "系统内核小窗请求恢复界面（点小窗窗口回 App）")
@@ -409,6 +421,7 @@ final class PiPBridge: NSObject, ObservableObject, AVPictureInPictureControllerD
         _ controller: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
     ) {
+        guard controller === self.controller else { return }
         startWatchdog?.cancel()
         let nsError = error as NSError
         DiaryStore.shared.add(
@@ -669,11 +682,24 @@ final class PlaybackKeepAlive {
     func adopt(_ engine: PlaybackEngine, bridge: PiPBridge) {
         handoverWatch?.cancel()
         homeRetireInFlight = false
+        // adopt 前收旧托管：旧桥/旧引擎不许与新托管并存
+        if let oldBridge = self.bridge, oldBridge !== bridge {
+            oldBridge.onStopped = nil
+            oldBridge.autoStartEnabled = false
+            if oldBridge.isActiveOrStarting { oldBridge.stop() }
+            if let oldEngine = self.engine, oldEngine !== engine {
+                oldEngine.pause()
+            }
+        }
         self.engine = engine
         self.bridge = bridge
         watchAdoptedStart(engine: engine, software: false)
         watchAdoptedResume(engine: engine, software: false)
         bridge.onStopped = { [weak self, weak engine, weak bridge] in
+            // 身份验真：旧托管的迟到 onStopped 不许清新托管
+            guard let self, self.engine === engine,
+                  self.bridge === bridge else { return }
+            self.homeRetireInFlight = false
             // 点窗回 App（2.3.0，症状 2）：restore 代理已
             // 记下标记——用户要点回 App 里继续看，不静默
             // 暂停。保持播放意图交前台接管（推荐流/播放
@@ -684,7 +710,7 @@ final class PlaybackKeepAlive {
                 DiaryStore.shared.add(
                     "小窗回 App：系统小窗已关闭，保持播放意图交前台接管（未暂停）"
                 )
-                self?.watchRestoreHandover(
+                self.watchRestoreHandover(
                     engine: engine, bridge: bridge,
                     software: false, elapsed: 0
                 )
@@ -692,8 +718,8 @@ final class PlaybackKeepAlive {
             }
             engine?.pause()
             bridge?.autoStartEnabled = false
-            self?.engine = nil
-            self?.bridge = nil
+            self.engine = nil
+            self.bridge = nil
         }
     }
 
@@ -704,11 +730,23 @@ final class PlaybackKeepAlive {
     func adoptSoftware(_ engine: PlaybackEngine, bridge: SoftwarePiPBridge) {
         handoverWatch?.cancel()
         homeRetireInFlight = false
+        if let oldBridge = softwareBridge, oldBridge !== bridge {
+            oldBridge.onStopped = nil
+            oldBridge.autoStartEnabled = false
+            if oldBridge.isActiveOrStarting { oldBridge.stop() }
+            oldBridge.runDeferredTeardown()
+            if let oldEngine = softwareEngine, oldEngine !== engine {
+                oldEngine.pause()
+            }
+        }
         softwareEngine = engine
         softwareBridge = bridge
         watchAdoptedStart(engine: engine, software: true)
         watchAdoptedResume(engine: engine, software: true)
         bridge.onStopped = { [weak self, weak engine, weak bridge] in
+            guard let self, self.softwareEngine === engine,
+                  self.softwareBridge === bridge else { return }
+            self.homeRetireInFlight = false
             // 点窗回 App（2.3.0，症状 2）：与系统桥同口
             // 径——保持播放意图交前台接管，延迟拆除随看
             // 守释放时再执行（不立即拆：拆了层就没声了）
@@ -717,7 +755,7 @@ final class PlaybackKeepAlive {
                 DiaryStore.shared.add(
                     "小窗回 App：软件小窗已关闭，保持播放意图交前台接管（未暂停）"
                 )
-                self?.watchRestoreHandover(
+                self.watchRestoreHandover(
                     engine: engine, bridge: bridge,
                     software: true, elapsed: 0
                 )
@@ -726,8 +764,8 @@ final class PlaybackKeepAlive {
             engine?.pause()
             bridge?.autoStartEnabled = false
             bridge?.runDeferredTeardown()
-            self?.softwareEngine = nil
-            self?.softwareBridge = nil
+            self.softwareEngine = nil
+            self.softwareBridge = nil
         }
     }
 
@@ -1392,6 +1430,10 @@ struct PlayerPage: View {
                 muted: engine.player.isMuted,
                 pipBridge: softwarePipBridge
             )
+            // 小窗回 App 无画面修复：表面重建代次变化即
+            // 强制 SwiftUI 拆除重建表面（新 coordinator
+            // 重新 attach），不复用已脱钩的旧表面
+            .id(engine.softwareSurfaceEpoch)
             // 表面尺寸钉死窗口（修复轮 20，条目 5 源头
             // 治理）：UIViewRepresentable 的 fitting 尺寸
             // 随视频维度走（1080 宽 → ≈540），不钉死时
@@ -2249,15 +2291,18 @@ struct PlayerPage: View {
         // 页面结构，不成环
         engine.onTerminalFailure = {
             [softwarePipBridge, pipBridge, activityManager] in
-            if softwarePipBridge.isActive || pipBridge.isActive {
+            if softwarePipBridge.isActiveOrStarting
+                || pipBridge.isActiveOrStarting {
                 DiaryStore.shared.add(
                     "终局失败关小窗：引擎侧失败即停桥"
                 )
             }
-            if softwarePipBridge.isActive {
+            // 两桥都 stop（含启动在途/待启动/自动重试），
+            // 不给死流留迟到成窗的机会
+            if softwarePipBridge.isActiveOrStarting {
                 softwarePipBridge.stop()
             }
-            if pipBridge.isActive {
+            if pipBridge.isActiveOrStarting {
                 pipBridge.stop()
             }
             activityManager.markPaused()
@@ -2448,20 +2493,39 @@ struct PlayerPage: View {
     private func resolveWithTimeout(
         _ resolve: @escaping () async -> PlaybackRequest?
     ) async -> ResolveOutcome {
-        await withTaskGroup(of: ResolveOutcome.self) { group in
-            group.addTask {
+        // continuation 竞速硬超时：task group 在取消后
+        // 仍等不响应取消的底层调用收尾，超时不硬；这里
+        // 先到者 resume、迟到者丢弃，页面到点即走
+        final class Once: @unchecked Sendable {
+            private let lock = NSLock()
+            private var resumed = false
+            func claim() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if resumed { return false }
+                resumed = true
+                return true
+            }
+        }
+        return await withCheckedContinuation { continuation in
+            let once = Once()
+            Task {
+                let outcome: ResolveOutcome
                 if let resolved = await resolve() {
-                    return .resolved(resolved)
+                    outcome = .resolved(resolved)
+                } else {
+                    outcome = .failed
                 }
-                return .failed
+                if once.claim() {
+                    continuation.resume(returning: outcome)
+                }
             }
-            group.addTask {
+            Task {
                 try? await Task.sleep(nanoseconds: 20_000_000_000)
-                return .timedOut
+                if once.claim() {
+                    continuation.resume(returning: .timedOut)
+                }
             }
-            let first = await group.next() ?? .failed
-            group.cancelAll()
-            return first
         }
     }
 
@@ -2472,6 +2536,8 @@ struct PlayerPage: View {
     /// 回前台本体、延迟复查、小窗落定事件三路共用，
     /// source 只用于日记区分来路
     private func resumeCheckIfNeeded(source: String) {
+        // 被盖页不抢播：不在屏的旧页不许续播出声
+        guard isOnScreen else { return }
         if engine.phase == .ready, !engine.isPaused,
            !engine.isPlaying {
             // 表面校验（2.2.16）：旧版续播判据只看引
@@ -2525,10 +2591,18 @@ struct PlayerPage: View {
     /// 挂 3 次（共 4 次、约 3.2 秒），仍不通过就放弃
     /// 并留行
     private func scheduleDeferredResumeCheck(attempt: Int = 0, guardRetry: Int = 0) {
+        // 非递归入口清进度锚点：新一轮复查不许拿上一
+        // 轮的锚点误判未推进（递归调用 attempt/guard
+        // Retry 至少一项非零，不清）
+        if attempt == 0, guardRetry == 0 {
+            foregroundAnchorPosition = nil
+        }
         deferredResumeCheck?.cancel()
         deferredResumeCheck = Task {
             try? await Task.sleep(nanoseconds: 800_000_000)
             guard !Task.isCancelled else { return }
+            // 被盖页不抢播：离屏即放弃本轮复查，不重试
+            guard isOnScreen else { return }
             guard scenePhase == .active,
                   !softwarePipBridge.isActive,
                   !pipBridge.isActive else {
@@ -2601,6 +2675,10 @@ struct PlayerPage: View {
                 currentRequest = fresh
                 reload = effectiveRequest(fresh)
             }
+            // await 后复核：取址期间页面被盖/用户暂停/
+            // 引擎已自行恢复就绪时，不许整段重装抢播
+            guard isOnScreen, !engine.isPaused,
+                  engine.phase != .ready else { return }
             if position > 5, position > reload.startPosition {
                 reload.startPosition = position
             }
@@ -2656,6 +2734,8 @@ struct PlayerPage: View {
     }
 
     private func recoverAfterBackground() {
+        // 被盖页不抢播：不在屏的旧页回前台不恢复播放
+        guard isOnScreen else { return }
         foregroundAnchorPosition = nil
         // 小窗进行中不碰引擎（2.2.1 线 B）：小窗/灵动
         // 岛回来时引擎正由小窗链路托管，前台恢复的

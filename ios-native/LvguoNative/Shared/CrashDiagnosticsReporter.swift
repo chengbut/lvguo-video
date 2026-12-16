@@ -133,15 +133,33 @@ final class CrashDiagnosticsReporter: NSObject, MXMetricManagerSubscriber {
         let stack = stacks.first(where: {
             ($0["threadAttributed"] as? Bool) == true
         }) ?? stacks[0]
-        var frames: [String] = []
+        // 先多收集再挑：优先保留 LvguoNative 自家帧
+        // （系统帧再多也定位不到本 App 代码），同时
+        // 保留栈顶 3 帧看崩溃点；按原序输出
+        var allFrames: [String] = []
         var currentLevel = stack["callStackRootFrames"] as? [[String: Any]]
         while let level = currentLevel, !level.isEmpty,
-              frames.count < maxFrames {
+              allFrames.count < 40 {
             guard let frame = level.first else { break }
-            frames.append(frameText(frame))
+            allFrames.append(frameText(frame))
             currentLevel = frame["subFrames"] as? [[String: Any]]
         }
-        guard !frames.isEmpty else { return "无" }
+        guard !allFrames.isEmpty else { return "无" }
+        var picked = Set<Int>()
+        for index in allFrames.indices
+        where index < 3 || allFrames[index].contains("LvguoNative") {
+            picked.insert(index)
+            if picked.count >= maxFrames { break }
+        }
+        if picked.count < maxFrames {
+            for index in allFrames.indices where !picked.contains(index) {
+                picked.insert(index)
+                if picked.count >= maxFrames { break }
+            }
+        }
+        let frames = allFrames.indices
+            .filter { picked.contains($0) }
+            .map { allFrames[$0] }
         return truncated(frames.joined(separator: " ← "), limit: maxLineLength)
     }
 

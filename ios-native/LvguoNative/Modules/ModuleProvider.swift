@@ -141,14 +141,31 @@ struct ModuleProvider {
 
     /// warmup() → 进首页后台预热（抖音 1.0.8：身份
     /// 注册 + 推荐首屏缓存刷新，首开 catalog 直接
-    /// 命中）。可选导出：模块没导出/失败一律静默
-    /// （不声明 warmup 能力的旧模块也试一次，抖音
-    /// 1.0.8 清单未声明该能力但已导出函数）；15 秒
-    /// 封顶，超时报废实例不拖首页
-    func warmup() async {
-        _ = try? await pool.call(
-            "warmup", arguments: [], timeout: 15
-        )
+    /// 命中）。只认声明：capabilities 含 warmup 才
+    /// 调；抖音旧清单未声明但已导出函数，过渡期
+    /// 对 douyin 保留一次尝试，失败由调用方按
+    /// 模块+版本记账停试（ModuleStore），不再每
+    /// 次进首页都打一个不存在的导出。返回是否成
+    /// 功（未声明且非抖音返回 true=不适用，不记
+    /// 失败账）；15 秒封顶，超时报废实例不拖首页
+    @discardableResult
+    func warmup() async -> Bool {
+        guard manifest.capabilities.contains("warmup")
+                || manifest.id == "douyin" else {
+            return true
+        }
+        do {
+            let raw = try await pool.call(
+                "warmup", arguments: [], timeout: 15
+            )
+            if let dict = raw as? [String: Any],
+               let ok = dict["ok"] as? Bool, !ok {
+                return false
+            }
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// seen 去空去重封顶（抖音 1.0.15 seen 上限同
@@ -443,9 +460,29 @@ struct ModuleProvider {
         return MediaPlan.parse(media)
     }
 
-    /// account(command, payload) → 账号命令（资源页暂未用到，保留接口）
-    func account(command: String, payload: Any?) async throws -> Any? {
-        try await pool.call("account", arguments: [command, payload ?? NSNull()])
+    /// account(command, payload) → 账号命令。timeout
+    /// 给双通道的 account 通道短超时用（登录/取回
+    /// 会话/权益刷新不许占满池 60 秒守门）；nil 走
+    /// 池全局口径（历史同步等长命令不变）
+    func account(
+        command: String, payload: Any?,
+        timeout: TimeInterval? = nil
+    ) async throws -> Any? {
+        try await pool.call(
+            "account",
+            arguments: [command, payload ?? NSNull()],
+            timeout: timeout)
+    }
+
+    /// 明确的未导出错误判定（双通道降级门控）：
+    /// invoker 对缺失导出抛固定文案，其余错误
+    /// （超时/风控/模块内部失败）绝不降级第二通
+    /// 道重打一遍——已登录不探活、失败不扇出
+    static func isMissingExport(
+        _ error: Error, function: String
+    ) -> Bool {
+        (error as? ModuleError)?.description
+            == "模块未导出函数 \(function)"
     }
 
     /// 模块登录入口（修复轮 20 条目 8）：把清单 loginEntry
@@ -462,14 +499,19 @@ struct ModuleProvider {
         }
         do {
             let raw = try await account(
-                command: manifest.loginEntry, payload: payload
+                command: manifest.loginEntry, payload: payload,
+                timeout: 20
             )
             return unwrapLoginResult(raw)
         } catch {
-            // 单入口模块没有 account 导出（修复轮 38）：
-            // 改走 accountEntry(命令名)
-            guard let raw = await accountEntry(
-                action: manifest.loginEntry, payload: payload)
+            // 只在明确未导出 account 时降级单入口
+            // （修复轮 38）；超时/模块报错原样抛，
+            // 不换通道把登录命令再打一遍
+            guard Self.isMissingExport(
+                error, function: "account"),
+                  let raw = await accountEntry(
+                    action: manifest.loginEntry,
+                    payload: payload, timeout: 20)
             else { throw error }
             return unwrapLoginResult(raw)
         }
@@ -535,12 +577,25 @@ struct ModuleProvider {
                 "登录会话取回：向模块 \(manifest.id) 交付登录页 cookie \(cookies.count) 条"
             )
         }
-        var raw: Any? = try? await account(
-            command: "pullSession", payload: payload
-        )
-        if raw == nil {
+        // 双通道只在明确未导出时降级：account 通道
+        // 超时/报错说明命令已送达模块，再走
+        // accountEntry 是把会话交付重打一遍
+        var raw: Any?
+        do {
+            raw = try await account(
+                command: "pullSession", payload: payload,
+                timeout: 20
+            )
+        } catch {
+            guard Self.isMissingExport(
+                error, function: "account") else {
+                DiaryStore.shared.add(
+                    "登录会话取回失败：模块 \(manifest.id)（\(error)）")
+                return nil
+            }
             raw = await accountEntry(
-                action: "pullSession", payload: payload
+                action: "pullSession", payload: payload,
+                timeout: 20
             )
         }
         guard let unwrapped = Self.unwrapAccountEnvelope(raw),
@@ -551,6 +606,10 @@ struct ModuleProvider {
         DiaryStore.shared.add(
             "登录会话取回：模块 \(manifest.id) \(loggedIn ? "已登录" : "未登录")（模块内历史 \(count) 条）"
         )
+        // 会话刚变更：账号资料缓存失效，下次读
+        // status 拿新登录态（调用方关页后 force）
+        Self.invalidateAccountProfileCache(
+            moduleId: manifest.id)
         return dict
     }
 
@@ -573,27 +632,43 @@ struct ModuleProvider {
         action: String, payload: [String: Any]? = nil,
         timeout: TimeInterval? = nil
     ) async -> Any? {
-        do {
-            return try await pool.call(
-                "accountEntry",
-                arguments: [action, payload ?? [String: Any]()],
-                timeout: timeout
-            )
-        } catch {
-            return nil
-        }
+        try? await accountEntryChecked(
+            action: action, payload: payload,
+            timeout: timeout)
+    }
+
+    /// accountEntry 抛错版：双通道降级要区分
+    /// 「未导出」与「调用失败」，吞错版分不清
+    func accountEntryChecked(
+        action: String, payload: [String: Any]? = nil,
+        timeout: TimeInterval? = nil
+    ) async throws -> Any? {
+        try await pool.call(
+            "accountEntry",
+            arguments: [action, payload ?? [String: Any]()],
+            timeout: timeout
+        )
     }
 
     /// 刷新账号权益（锁集「已解锁，刷新」次要动作）：
     /// accountEntry 双通道调模块 refreshAccountEntitlement，
     /// 模块不支持时静默无事，调用方随后重取流判结果
     func refreshAccountEntitlement() async {
-        if await accountEntry(
-            action: "refreshAccountEntitlement"
-        ) != nil { return }
-        _ = try? await account(
-            command: "refreshAccountEntitlement", payload: nil
-        )
+        do {
+            _ = try await accountEntryChecked(
+                action: "refreshAccountEntitlement",
+                timeout: 15)
+        } catch {
+            // 只在未导出 accountEntry 时降级 account
+            // 通道；已送达的刷新失败不重打
+            guard Self.isMissingExport(
+                error, function: "accountEntry")
+            else { return }
+            _ = try? await account(
+                command: "refreshAccountEntitlement",
+                payload: nil, timeout: 15
+            )
+        }
     }
 
     /// 历史同步（双通道版，修复轮 37）：优先清单声明
@@ -660,6 +735,9 @@ struct ModuleProvider {
         var anyAccepted = false
         var batchSize = 5
         var timeouts = 0
+        // 总 deadline 55 秒：一轮回推不许无限续命
+        // 占着 JS 池与账号通道，余下下次同步继续
+        let pushDeadline = Date().addingTimeInterval(55)
         var queue: [[[String: Any]]] = []
         var index = 0
         while index < items.count {
@@ -669,6 +747,12 @@ struct ModuleProvider {
             queue.append(batch)
         }
         while !queue.isEmpty {
+            let remaining = pushDeadline.timeIntervalSinceNow
+            if remaining < 2 {
+                DiaryStore.shared.add(
+                    "历史回推：本轮总时限到，停推（已接受 \(acceptedTotal) 条，余下下次同步继续）")
+                return anyAccepted ? acceptedTotal : nil
+            }
             var batch = queue.removeFirst()
             if batch.count > batchSize {
                 // 自适应缩批后，排队中的大批先切下尾部
@@ -683,10 +767,20 @@ struct ModuleProvider {
                 raw = try await pool.call(
                     "accountEntry",
                     arguments: ["pushHistory", ["items": batch]],
-                    timeout: 30
+                    timeout: min(30, remaining)
                 )
             } catch {
                 if Task.isCancelled {
+                    return anyAccepted ? acceptedTotal : nil
+                }
+                // 只有真超时才拆半：模块报错/未导出/
+                // 风控拒绝拆半重打只会扇出，停推记
+                // 日记，下次同步按增量重试
+                let isTimeout = (error as? ModuleError)?
+                    .description.contains("超时") == true
+                guard isTimeout else {
+                    DiaryStore.shared.add(
+                        "历史回推失败停推：模块 \(manifest.id)（\(error)），已接受 \(acceptedTotal) 条")
                     return anyAccepted ? acceptedTotal : nil
                 }
                 timeouts += 1
@@ -698,7 +792,7 @@ struct ModuleProvider {
                 if batch.count > 2 {
                     let half = batch.count / 2
                     DiaryStore.shared.add(
-                        "历史回推：\(batch.count) 条一批失败/超时，拆半重试")
+                        "历史回推：\(batch.count) 条一批超时，拆半重试")
                     batchSize = max(2, half)
                     queue.insert(Array(batch[half...]), at: 0)
                     queue.insert(Array(batch[..<half]), at: 0)
@@ -713,17 +807,36 @@ struct ModuleProvider {
                 batchSize = min(5, batchSize * 2)
             }
             guard let dict = raw as? [String: Any] else {
+                DiaryStore.shared.add(
+                    "历史回推停推：模块 \(manifest.id) 返回非字典，已接受 \(acceptedTotal) 条")
                 return anyAccepted ? acceptedTotal : nil
             }
             if let ok = dict["ok"] as? Bool, !ok {
+                DiaryStore.shared.add(
+                    "历史回推停推：模块 \(manifest.id) 返回失败（\(JSON.dictString(dict["error"])))，已接受 \(acceptedTotal) 条")
                 return anyAccepted ? acceptedTotal : nil
             }
             let data = (dict["data"] as? [String: Any]) ?? dict
             guard data["accepted"] != nil,
                   !(data["accepted"] is NSNull)
-            else { return anyAccepted ? acceptedTotal : nil }
-            acceptedTotal += Int(JSON.dictInt(data["accepted"]))
+            else {
+                DiaryStore.shared.add(
+                    "历史回推停推：模块 \(manifest.id) 未回 accepted（未实现），已接受 \(acceptedTotal) 条")
+                return anyAccepted ? acceptedTotal : nil
+            }
+            let accepted = JSON.dictInt(data["accepted"])
+            acceptedTotal += min(max(accepted, 0), batch.count)
             anyAccepted = true
+            // accepted 小于批大小：源已在限速/部分
+            // 拒绝，继续推只会把没接受的静默丢掉
+            // 还报全推完——停推记日记，余下条目仍
+            // 是本机更新态，下次同步增量自然重推
+            if accepted < batch.count {
+                let queued = queue.reduce(0) { $0 + $1.count }
+                DiaryStore.shared.add(
+                    "历史回推停推：本批 \(batch.count) 条只接受 \(accepted) 条，余下 \(batch.count - max(accepted, 0) + queued) 条下次同步继续")
+                return acceptedTotal
+            }
         }
         return anyAccepted ? acceptedTotal : nil
     }
@@ -944,6 +1057,83 @@ struct ModuleProvider {
             lastAttempt[key] = nil
         }
 
+        /// verify 冷却剩余秒（>0 即冷却中）：直拉
+        /// 入口据此回 stale/提示，绝不打官方
+        func verifyRemaining() -> TimeInterval {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let verifyUntil else { return 0 }
+            return max(0, verifyUntil.timeIntervalSinceNow)
+        }
+
+        // 直拉单飞：同 key+cursor+replyId 并发只
+        // 发一请求，后到者等同一结果
+        private var directTasks:
+            [String: Task<ShortCommentPage?, Never>] = [:]
+
+        func directTask(
+            _ key: String
+        ) -> Task<ShortCommentPage?, Never>? {
+            lock.lock()
+            defer { lock.unlock() }
+            return directTasks[key]
+        }
+
+        func registerDirect(
+            _ key: String,
+            _ task: Task<ShortCommentPage?, Never>
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            directTasks[key] = task
+        }
+
+        func finishDirect(_ key: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            directTasks[key] = nil
+        }
+
+        // 发表在途守卫：同条同文案连点只发一次
+        private var postInFlight: Set<String> = []
+
+        func beginPost(_ key: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return postInFlight.insert(key).inserted
+        }
+
+        func endPost(_ key: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            postInFlight.remove(key)
+        }
+
+        /// 源更新/卸载失效：按模块前缀清预取缓存
+        /// 与直拉单飞（取消在途），不留旧源评论
+        func invalidateModule(_ moduleId: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            let prefix = moduleId + "|"
+            pages = pages.filter {
+                !$0.key.hasPrefix(prefix)
+            }
+            lastAttempt = lastAttempt.filter {
+                !$0.key.hasPrefix(prefix)
+            }
+            inFlight = inFlight.filter {
+                !$0.hasPrefix(prefix)
+            }
+            for (key, task) in directTasks
+            where key.hasPrefix(prefix) {
+                task.cancel()
+                directTasks[key] = nil
+            }
+            postInFlight = postInFlight.filter {
+                !$0.hasPrefix(prefix)
+            }
+        }
+
         /// 发表成功后把正式 item 并入缓存首屏：重开
         /// 评论零等待仍看得到新评论；回复只涨总数
         func notePosted(
@@ -1096,8 +1286,65 @@ struct ModuleProvider {
     /// 时记冷却（停后台预取）、有宿主 stale 首屏
     /// 先上 stale 并带模块文案，不扇出不自动重试；
     /// 首屏成功顺手入宿主缓存，重开零等待
+    /// 源更新/卸载时清该模块评论预取缓存
+    /// （ModuleStore 调用）
+    static func invalidateShortCommentCache(
+        moduleId: String
+    ) {
+        ShortCommentPrefetchStore.shared
+            .invalidateModule(moduleId)
+    }
+
     func shortComments(
         item: DramaItem, cursor: Int, replyId: String = ""
+    ) async -> ShortCommentPage? {
+        let store = ShortCommentPrefetchStore.shared
+        // verify 冷却内直拉也拦：回 stale 首屏或
+        // 提示页，不打官方、不扇出（预取早已拦，
+        // 直拉旧版绕过冷却照打）
+        let cooling = store.verifyRemaining()
+        if cooling > 0 {
+            let retryMs = Int(cooling * 1000)
+            if replyId.isEmpty, cursor == 0,
+               var stale = store.peek(
+                shortCommentCacheKey(item), maxAge: 600) {
+                stale.needVerify = true
+                stale.ok = false
+                stale.hasMore = false
+                stale.message =
+                    "抖音要求验证，评论暂停加载，请稍后再试"
+                stale.retryAfterMs = retryMs
+                return stale
+            }
+            var page = ShortCommentPage()
+            page.ok = false
+            page.needVerify = true
+            page.hasMore = false
+            page.message =
+                "抖音要求验证，评论暂停加载，请稍后再试"
+            page.retryAfterMs = retryMs
+            return page
+        }
+        // 同 key+cursor+replyId 单飞
+        let directKey = shortCommentCacheKey(item)
+            + "|\(cursor)|" + replyId
+        if let task = store.directTask(directKey) {
+            return await task.value
+        }
+        let provider = self
+        let task = Task<ShortCommentPage?, Never> {
+            await provider.fetchShortComments(
+                item: item, cursor: cursor,
+                replyId: replyId)
+        }
+        store.registerDirect(directKey, task)
+        let page = await task.value
+        store.finishDirect(directKey)
+        return page
+    }
+
+    private func fetchShortComments(
+        item: DramaItem, cursor: Int, replyId: String
     ) async -> ShortCommentPage? {
         var payload: [String: Any] = [
             "awemeId": item.awemeId, "sourceId": item.sourceId,
@@ -1138,6 +1385,18 @@ struct ModuleProvider {
         item: DramaItem, text: String, replyId: String = "",
         replyToId: String = ""
     ) async -> ShortCommentPostResult? {
+        // 在途守卫防连点重复发表：同条同文案在途
+        // 时直接回 throttled 提示，不发第二请求
+        let postStore = ShortCommentPrefetchStore.shared
+        let postKey = shortCommentCacheKey(item)
+            + "|" + replyId + "|" + text
+        guard postStore.beginPost(postKey) else {
+            var busy = ShortCommentPostResult()
+            busy.throttled = true
+            busy.message = "评论正在发表，请稍候"
+            return busy
+        }
+        defer { postStore.endPost(postKey) }
         var payload: [String: Any] = [
             "awemeId": item.awemeId, "sourceId": item.sourceId,
             "text": text, "enterFrom": "recommend",
@@ -1272,21 +1531,14 @@ struct ModuleProvider {
     /// 只回「已登录（账号名）/ 未登录」一句给界面展示；
     /// 查不到返回 nil。账号名只进界面提示，不进日记
     func accountStatusSummary() async -> String? {
-        guard let raw = await accountEntry(action: "status", timeout: 10) else {
-            return nil
-        }
-        guard let dict = raw as? [String: Any] else { return nil }
-        if let ok = dict["ok"] as? Bool, !ok { return nil }
-        let data = (dict["data"] as? [String: Any]) ?? dict
-        let loggedIn = (data["loggedIn"] as? Bool) ?? false
-        guard loggedIn else { return "未登录" }
-        // 名字别名：name 缺失/为空时认 nickname
-        // （三平台 status 顶层与账号槽位都给 nickname）
-        var name = JSON.dictString(data["name"])
-        if name.isEmpty {
-            name = JSON.dictString(data["nickname"])
-        }
-        return name.isEmpty ? "已登录" : "已登录（\(name)）"
+        // 手动查询走 force 刷新并回填缓存，与
+        // accountProfile 同一单飞通道，不再另发
+        // 一轮 status
+        guard let profile = await accountProfile(force: true)
+        else { return nil }
+        guard profile.loggedIn else { return "未登录" }
+        return profile.name.isEmpty
+            ? "已登录" : "已登录（\(profile.name)）"
     }
 
     /// 模块账号资料（2.2.20）：经单入口查 status，
@@ -1295,7 +1547,148 @@ struct ModuleProvider {
     /// 式（{ok,data} 信封或直接字典），只认 `avatar`
     /// 字段。名字和头像地址绝不进日记，只记已登录与
     /// 否与有无头像两个布尔；查不到返回 nil
-    func accountProfile() async -> ModuleAccountProfile? {
+    /// accountProfile 缓存+单飞（provider 层）：
+    /// TTL 5 分钟内非 force 调用直接回缓存，不
+    /// 反复打 status（已登录不探活）；并发调用
+    /// 合并成一轮。force 绕过缓存（登录关页/
+    /// 退出/手动刷新传），且不加入 force 请求
+    /// 之前就已在途的旧轮次——那轮可能还是登
+    /// 录前状态。键带模块版本，源更新自然失效；
+    /// 安装/卸载/停用/退出/pullSession 另行显式
+    /// 失效（invalidateAccountProfileCache）
+    private final class AccountProfileCacheStore {
+        static let shared = AccountProfileCacheStore()
+        private let lock = NSLock()
+        private var entries:
+            [String: (profile: ModuleAccountProfile,
+                      at: Date)] = [:]
+        private var inFlight: [String: (
+            id: UUID, startedAt: Date,
+            task: Task<ModuleAccountProfile?, Never>?
+        )] = [:]
+        private var generations: [String: Int] = [:]
+
+        enum Claim {
+            case hit(ModuleAccountProfile)
+            case join(
+                Task<ModuleAccountProfile?, Never>, Date)
+            case owner(UUID, Int)
+            case wait
+        }
+
+        func claim(
+            _ key: String, force: Bool, bypassHit: Bool
+        ) -> Claim {
+            lock.lock()
+            defer { lock.unlock() }
+            if !force, !bypassHit,
+               let entry = entries[key],
+               Date().timeIntervalSince(entry.at) < 300 {
+                return .hit(entry.profile)
+            }
+            if let flight = inFlight[key] {
+                if let task = flight.task {
+                    return .join(task, flight.startedAt)
+                }
+                return .wait
+            }
+            let id = UUID()
+            inFlight[key] = (id, Date(), nil)
+            return .owner(id, generations[key] ?? 0)
+        }
+
+        func register(
+            _ key: String, _ id: UUID,
+            _ task: Task<ModuleAccountProfile?, Never>
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            if inFlight[key]?.id == id {
+                inFlight[key]?.task = task
+            }
+        }
+
+        func finish(
+            _ key: String, _ id: UUID, generation: Int,
+            profile: ModuleAccountProfile?
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            if inFlight[key]?.id == id {
+                inFlight[key] = nil
+            }
+            // 失效发生在途期间：旧结果不回填缓存
+            if let profile,
+               (generations[key] ?? 0) == generation {
+                entries[key] = (profile, Date())
+            }
+        }
+
+        func invalidate(moduleId: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            let prefix = moduleId + "|"
+            entries = entries.filter {
+                !$0.key.hasPrefix(prefix)
+            }
+            for key in inFlight.keys
+            where key.hasPrefix(prefix) {
+                generations[key] =
+                    (generations[key] ?? 0) + 1
+            }
+        }
+    }
+
+    static func invalidateAccountProfileCache(
+        moduleId: String
+    ) {
+        AccountProfileCacheStore.shared.invalidate(
+            moduleId: moduleId)
+    }
+
+    func accountProfile(
+        force: Bool = false
+    ) async -> ModuleAccountProfile? {
+        let store = AccountProfileCacheStore.shared
+        let key = manifest.id + "|" + manifest.version
+        let requestedAt = Date()
+        var bypassHit = false
+        while true {
+            switch store.claim(
+                key, force: force, bypassHit: bypassHit) {
+            case .hit(let profile):
+                return profile
+            case .wait:
+                try? await Task.sleep(
+                    nanoseconds: 50_000_000)
+                if Task.isCancelled { return nil }
+            case .join(let task, let startedAt):
+                let result = await task.value
+                if !force || startedAt >= requestedAt {
+                    return result
+                }
+                // 加入的是 force 前的旧轮次：绕过它
+                // 刚回填的缓存再真刷一轮
+                bypassHit = true
+            case .owner(let id, let generation):
+                let provider = self
+                let task = Task<
+                    ModuleAccountProfile?, Never> {
+                    await provider
+                        .accountProfileUncached()
+                }
+                store.register(key, id, task)
+                let result = await task.value
+                store.finish(
+                    key, id, generation: generation,
+                    profile: result)
+                return result
+            }
+        }
+    }
+
+    private func accountProfileUncached()
+        async -> ModuleAccountProfile? {
         guard let raw = await accountEntry(action: "status", timeout: 10) else {
             return nil
         }
@@ -1315,9 +1708,19 @@ struct ModuleProvider {
             data["accounts"] ?? data["platforms"])
         if !statusSlots.isEmpty || !manifest.accountSlots.isEmpty {
             var merged = statusSlots
-            for slot in manifest.accountSlots
-            where !merged.contains(where: { $0.id == slot.id }) {
-                merged.append(slot)
+            for slot in manifest.accountSlots {
+                if let index = merged.firstIndex(
+                    where: { $0.id == slot.id }) {
+                    // status 没给 cookieDomains 时用
+                    // manifest 声明补齐（槽位退出删
+                    // cookie 靠它，不借 login 探路）
+                    if merged[index].cookieDomains.isEmpty {
+                        merged[index].cookieDomains =
+                            slot.cookieDomains
+                    }
+                } else {
+                    merged.append(slot)
+                }
             }
             profile.accounts = merged
             if merged.contains(where: \.loggedIn) {
@@ -1449,55 +1852,129 @@ struct ModuleProvider {
                           "mplatform_followers_count"])
                 )
             }
-            var mine = await fetchMine(["force": true])
-            var counts = mine.map(mineCounts)
-                ?? (following: 0, follower: 0)
-            if counts.following == 0, counts.follower == 0 {
-                // force 仍双 0：源新鲜缓存里就是 0 快
-                // 照，manual 绕缓存真拉一次；10 分钟
-                // 内只拉一次，防每次进我的页都打官方
-                let throttleKey =
-                    "myProfileManualAt.\(manifest.id)"
-                let last = UserDefaults.standard
-                    .double(forKey: throttleKey)
-                if Date().timeIntervalSince1970 - last > 600 {
-                    UserDefaults.standard.set(
-                        Date().timeIntervalSince1970,
-                        forKey: throttleKey)
-                    if let manual = await fetchMine(
-                        ["force": true, "manual": true]) {
-                        mine = manual
-                        counts = mineCounts(manual)
-                    }
+            // force 与 manual 共用一条 10 分钟节流
+            // 键：一轮 myProfile（force 快照，仍双 0
+            // 时同轮 manual 真拉）只打一次，10 分钟
+            // 内不再打官方；真 0/失败也记账（轮次开
+            // 始即落账，不因结果清账）。节流窗内复用
+            // 上轮已确认计数；没有已确认计数时藏起
+            // 未确认的 0，不摆假 0
+            let defaults = UserDefaults.standard
+            let throttleKey =
+                "myProfileManualAt.\(manifest.id)"
+            let countsKey =
+                "myProfileCounts.\(manifest.id)"
+            let now = Date().timeIntervalSince1970
+            func hideUnconfirmedZeros() {
+                if profile.followingCount == 0 {
+                    profile.hasFollowingCount = false
+                }
+                if profile.followerCount == 0 {
+                    profile.hasFollowerCount = false
                 }
             }
-            if let mine {
-                profile.followingCount = max(
-                    profile.followingCount, counts.following)
-                profile.followerCount = max(
-                    profile.followerCount, counts.follower)
-                profile.hasFollowingCount = true
-                profile.hasFollowerCount = true
-                socialNote = "，关注/粉丝已取"
-                if profile.name.isEmpty {
-                    profile.name = JSON.dictString(
-                        mine["name"] ?? mine["nickname"])
+            if now - defaults.double(
+                forKey: throttleKey) <= 600 {
+                if let saved = defaults.array(
+                    forKey: countsKey) as? [Int],
+                   saved.count == 3,
+                   now - Double(saved[2]) <= 600 {
+                    profile.followingCount = saved[0]
+                    profile.followerCount = saved[1]
+                    profile.hasFollowingCount = true
+                    profile.hasFollowerCount = true
+                    socialNote = "，关注/粉丝用节流窗内上次结果"
+                } else {
+                    hideUnconfirmedZeros()
+                    socialNote = "，关注/粉丝节流中未确认"
                 }
-                if profile.avatarURL == nil {
-                    let text = JSON.nativeText(
-                        mine["avatar"] ?? mine["authorAvatar"])
-                    if let url = URL(string: text),
-                       url.scheme?.lowercased() == "https"
-                        || url.scheme?.lowercased() == "http" {
-                        profile.avatarURL = url
-                        avatarField = "myProfile.avatar"
+            } else {
+                defaults.set(now, forKey: throttleKey)
+                var mine = await fetchMine(
+                    ["force": true])
+                var counts = mine.map(mineCounts)
+                    ?? (following: 0, follower: 0)
+                var manualConfirmed = false
+                if mine != nil, counts.following == 0,
+                   counts.follower == 0 {
+                    // force 仍双 0：源新鲜缓存里就是
+                    // 0 快照，同轮 manual 绕缓存真拉
+                    // 一次确认是不是真 0
+                    if let manual = await fetchMine(
+                        ["force": true,
+                         "manual": true]) {
+                        mine = manual
+                        counts = mineCounts(manual)
+                        manualConfirmed = true
                     }
                 }
-            } else if profile.followingCount == 0,
-                      profile.followerCount == 0 {
-                profile.hasFollowingCount = false
-                profile.hasFollowerCount = false
-                socialNote = "，关注/粉丝未取到"
+                if let mine {
+                    if manualConfirmed {
+                        // manual 真拉结果为准直接覆盖
+                        // （含真 0），不用 max 拿旧快
+                        // 照顶掉真值
+                        profile.followingCount =
+                            counts.following
+                        profile.followerCount =
+                            counts.follower
+                        profile.hasFollowingCount = true
+                        profile.hasFollowerCount = true
+                        socialNote = "，关注/粉丝已真拉确认"
+                    } else if counts.following == 0,
+                              counts.follower == 0 {
+                        // force 双 0 且 manual 没拉成：
+                        // 0 未确认，藏数字不摆假 0；
+                        // status 已给的真值照常显示
+                        hideUnconfirmedZeros()
+                        socialNote = "，关注/粉丝未确认"
+                    } else {
+                        // force 快照仍 max：防源回 0 快
+                        // 照覆盖 status 真值；单边 0
+                        // 未确认则藏单边
+                        profile.followingCount = max(
+                            profile.followingCount,
+                            counts.following)
+                        profile.followerCount = max(
+                            profile.followerCount,
+                            counts.follower)
+                        profile.hasFollowingCount =
+                            profile.followingCount > 0
+                        profile.hasFollowerCount =
+                            profile.followerCount > 0
+                        socialNote = "，关注/粉丝已取"
+                    }
+                    if manualConfirmed
+                        || counts.following > 0
+                        || counts.follower > 0 {
+                        defaults.set(
+                            [profile.followingCount,
+                             profile.followerCount,
+                             Int(now)],
+                            forKey: countsKey)
+                    }
+                    if profile.name.isEmpty {
+                        profile.name = JSON.dictString(
+                            mine["name"]
+                                ?? mine["nickname"])
+                    }
+                    if profile.avatarURL == nil {
+                        let text = JSON.nativeText(
+                            mine["avatar"]
+                                ?? mine["authorAvatar"])
+                        if let url = URL(string: text),
+                           url.scheme?.lowercased()
+                            == "https"
+                            || url.scheme?.lowercased()
+                                == "http" {
+                            profile.avatarURL = url
+                            avatarField =
+                                "myProfile.avatar"
+                        }
+                    }
+                } else {
+                    hideUnconfirmedZeros()
+                    socialNote = "，关注/粉丝未取到"
+                }
             }
         }
         DiaryStore.shared.add(
@@ -1536,9 +2013,13 @@ struct ModuleProvider {
                 message.isEmpty ? "退出登录失败" : message
             )
         }
-        // status 复查：查不到资料按未确认处理（false），
-        // 调用方刷新账号状态展示，不假报已退出
-        guard let profile = await accountProfile() else {
+        // status 复查：退出后缓存失效 + force 重
+        // 查，查不到按未确认处理（false），调用
+        // 方刷新账号状态展示，不假报已退出
+        Self.invalidateAccountProfileCache(
+            moduleId: manifest.id)
+        guard let profile = await accountProfile(
+            force: true) else {
             return false
         }
         // 多账号只退一个：该槽位不再已登录即成功，

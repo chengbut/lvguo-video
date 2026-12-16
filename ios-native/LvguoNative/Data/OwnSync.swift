@@ -8,13 +8,14 @@ import Security
 /// 条目 + 收藏标记 + 删除墓碑），不依赖任何源的账号
 /// 体系，源没登录/没历史能力也能同步。
 ///
-/// 当前状态：后端未定，本文件只备齐宿主侧契约与合
-/// 并逻辑，默认关闭、无端点、无令牌时零行为（不联
-/// 网、不改历史、不出 UI）。后端定下后只需：①给
-/// OwnSyncState 配 endpoint 并置 enabled；②令牌经
-/// OwnSyncKeychain 写入；③在 App 装配处调
-/// OwnSyncCoordinator.shared.configure + 启动/回前台
-/// 调 syncNow()。三端对齐口径即本文件的快照 schema。
+/// 当前状态：后端已定版为记录式服务（/auth +
+/// /sync/push|pull，见 ~/workspace/lvguo-sync），
+/// 正式客户端在 OwnAccount.swift + OwnAccountView
+/// （我的页「绿果账号」）。本文件的快照式传输契约
+/// （/snapshot）与定版服务不兼容，不要接线
+/// OwnSyncCoordinator.syncNow；仍在用的只有
+/// OwnSyncKeychain（令牌存取）与 OwnSyncState 的
+/// 本机删除墓碑表（noteDeleted）。
 ///
 /// 安全口径：快照只含历史条目字段（StationHistoryEntry
 /// .toJSON），绝不含源 cookie、模块状态、设置、令牌；
@@ -53,8 +54,10 @@ struct OwnSyncTombstone: Equatable {
 /// revision/etag 已预留，后端支持增量时再演进）。
 struct OwnSyncSnapshot {
     static let schemaVersion = 1
-    static let maxEntries = 1000
-    static let maxTombstones = 1000
+    // 与 HistoryStore.limit 同口径 3000：快照
+    // 上限低于历史表会把多源条目同步截掉
+    static let maxEntries = 3000
+    static let maxTombstones = 3000
     /// 墓碑保留期：超过即丢弃（设备半年没上线时旧删
     /// 除可能复活，可接受；无限保留会让快照只涨不缩）
     static let tombstoneRetention: TimeInterval = 180 * 24 * 3600
@@ -302,16 +305,30 @@ struct OwnSyncState {
 
     /// 记一条删除墓碑（同 id 只留最新，封顶防膨胀）。
     mutating func recordTombstone(dramaId: String, at date: Date = Date()) {
-        guard !dramaId.isEmpty else { return }
-        tombstones.removeAll { $0.dramaId == dramaId }
-        tombstones.insert(
-            OwnSyncTombstone(dramaId: dramaId, deletedAt: date), at: 0
-        )
-        if tombstones.count > OwnSyncSnapshot.maxTombstones {
-            tombstones = Array(
-                tombstones.prefix(OwnSyncSnapshot.maxTombstones)
-            )
+        recordTombstones(dramaIds: [dramaId], at: date)
+    }
+
+    /// 批量记墓碑：字典合并一次完成（按源清空
+    /// 可一次删上千条，逐条 removeAll 是 O(n²)），
+    /// 调用方一次落盘
+    mutating func recordTombstones(
+        dramaIds: [String], at date: Date = Date()
+    ) {
+        let ids = Set(dramaIds.filter { !$0.isEmpty })
+        guard !ids.isEmpty else { return }
+        var byId = Dictionary(
+            tombstones.map { ($0.dramaId, $0) },
+            uniquingKeysWith: { first, _ in first })
+        for dramaId in ids {
+            if let old = byId[dramaId],
+               old.deletedAt >= date { continue }
+            byId[dramaId] = OwnSyncTombstone(
+                dramaId: dramaId, deletedAt: date)
         }
+        tombstones = byId.values
+            .sorted { $0.deletedAt > $1.deletedAt }
+            .prefix(OwnSyncSnapshot.maxTombstones)
+            .map { $0 }
     }
 }
 
@@ -348,11 +365,16 @@ enum OwnSyncKeychain {
 
     @discardableResult
     static func writeToken(_ token: String) -> Bool {
-        SecItemDelete(baseQuery as CFDictionary)
+        let deleteStatus = SecItemDelete(baseQuery as CFDictionary)
         let trimmed = token.trimmingCharacters(
             in: .whitespacesAndNewlines
         )
-        guard !trimmed.isEmpty else { return true }
+        // 清空必须确认真删掉（删失败还报成功，退出
+        // 登录后 reload 会把登录状态“复活”）
+        guard !trimmed.isEmpty else {
+            return deleteStatus == errSecSuccess
+                || deleteStatus == errSecItemNotFound
+        }
         guard let data = trimmed.data(using: .utf8) else { return false }
         var attributes = baseQuery
         attributes[kSecValueData as String] = data
@@ -512,6 +534,7 @@ final class OwnSyncCoordinator {
     enum Outcome: Equatable {
         case notConfigured
         case alreadyRunning
+        case backingOff(retryAfter: TimeInterval)
         case upToDate
         case synced(applied: Int, deleted: Int, pushed: Bool)
         case failed(String)
@@ -521,6 +544,11 @@ final class OwnSyncCoordinator {
     private var dataDirectory: URL = AppData.directory
     private var transport: OwnSyncTransport = OwnSyncHTTPTransport()
     private var running = false
+    /// 失败退避：连续失败指数退避（1 分钟起、
+    /// 封顶 30 分钟），非手动触发退避窗内不联
+    /// 网；手动 syncNow(manual: true) 可绕
+    private var lastFailureAt: Date?
+    private var consecutiveFailures = 0
 
     private init() {}
 
@@ -540,18 +568,34 @@ final class OwnSyncCoordinator {
     /// 调用点将来接这里；未启用同步时也记——启用那天
     /// 之前的删除才不会被其他设备复活。墓碑只落本机
     /// own-sync.json，不联网）。
-    func noteDeleted(dramaIds: [String]) {
+    func noteDeleted(
+        dramaIds: [String],
+        dataDirectory: URL? = nil
+    ) {
         guard !dramaIds.isEmpty else { return }
-        var state = OwnSyncState.load(dataDirectory: dataDirectory)
-        for dramaId in dramaIds {
-            state.recordTombstone(dramaId: dramaId)
-        }
-        state.save(dataDirectory: dataDirectory)
+        let directory = dataDirectory ?? self.dataDirectory
+        var state = OwnSyncState.load(
+            dataDirectory: directory)
+        // 批量合并 + 一次落盘
+        state.recordTombstones(dramaIds: dramaIds)
+        state.save(dataDirectory: directory)
     }
 
     @discardableResult
-    func syncNow() async -> Outcome {
+    func syncNow(manual: Bool = false) async -> Outcome {
         guard let historyStore else { return .notConfigured }
+        if !manual, let lastFailureAt {
+            let delay = min(
+                1800.0,
+                60.0 * pow(
+                    2.0, Double(consecutiveFailures - 1)))
+            let elapsed = Date()
+                .timeIntervalSince(lastFailureAt)
+            if elapsed < delay {
+                return .backingOff(
+                    retryAfter: delay - elapsed)
+            }
+        }
         var state = OwnSyncState.load(dataDirectory: dataDirectory)
         let token = OwnSyncKeychain.readToken()
         guard state.isConfigured, !token.isEmpty,
@@ -579,15 +623,26 @@ final class OwnSyncCoordinator {
                 // 中与本机不同的条目（mergeSynced 自带
                 // LWW 与空字段保护，重复应用幂等）
                 let mergedIds = Set(merged.entries.map { $0.dramaId })
-                for entry in historyStore.entries
-                where !mergedIds.contains(entry.dramaId) {
-                    historyStore.remove(dramaId: entry.dramaId)
-                }
+                // 批量删除一次落盘；不重记墓碑
+                // （远端墓碑时间不刷新，防误杀新编辑）
+                let removedIds = Set(
+                    historyStore.entries
+                        .filter {
+                            !mergedIds.contains($0.dramaId)
+                        }
+                        .map(\.dramaId))
+                historyStore.removeMany(
+                    dramaIds: removedIds,
+                    recordTombstone: false)
                 _ = historyStore.mergeSynced(merged.entries)
                 state.tombstones = merged.tombstones
             }
             state.serverRevision = pulled.revision
             state.etag = pulled.etag
+            // 推送前先落 state（合并后墓碑/修订/
+            // etag）：推送中途进程被杀，下次不会拿
+            // 旧修订重拉重合并出重复删除
+            state.save(dataDirectory: dataDirectory)
             // 推：合并后的本机全量，内容没变不推
             let snapshot = OwnSyncSnapshot(
                 deviceId: state.deviceId,
@@ -609,6 +664,8 @@ final class OwnSyncCoordinator {
             }
             state.lastSyncAt = Date()
             state.save(dataDirectory: dataDirectory)
+            lastFailureAt = nil
+            consecutiveFailures = 0
             if applied == 0, deleted == 0, !pushed {
                 return .upToDate
             }
@@ -621,9 +678,11 @@ final class OwnSyncCoordinator {
                 applied: applied, deleted: deleted, pushed: pushed
             )
         } catch {
-            // 失败只记日记不弹窗：同步是后台事，下次
-            // 启动/回前台再试；409 冲突同理（重拉合并
-            // 在下一轮自然发生）
+            // 失败记账退避（见 lastFailureAt）；只记
+            // 日记不弹窗，409 冲突同理（重拉合并在
+            // 下一轮自然发生）
+            lastFailureAt = Date()
+            consecutiveFailures += 1
             DiaryStore.shared.add(
                 "自有同步失败：\(error.localizedDescription)"
             )
