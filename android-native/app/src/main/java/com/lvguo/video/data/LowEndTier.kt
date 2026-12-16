@@ -2,6 +2,7 @@ package com.lvguo.video.data
 
 import android.app.ActivityManager
 import android.content.Context
+import com.lvguo.video.ui.isTvDevice
 
 /**
  * 低端设备分档（TV 版配齐）：按内存分档，不按 isTv 一刀切——
@@ -20,6 +21,16 @@ import android.content.Context
  * AppState 预取不在本线文件内，未接本分档。
  */
 object LowEndTier {
+    /**
+     * 受限档：低端机或 TV。电视 SoC/GPU 普遍弱于手机，
+     * 内存分档又常把 2GB 电视判正常档，引擎池/封面并发
+     * 按手机旗舰规格跑是真机整机卡主因；TV 一律受限档
+     * （只用于并发/缓存规格，不砍画质与缓冲）。
+     */
+    fun isConstrained(context: Context): Boolean =
+        isLowEnd(context) ||
+            context.isTvDevice()
+
     @Volatile
     private var cached: Boolean? = null
 

@@ -410,24 +410,39 @@ class MpvEngine private constructor(
         setOption("cache", "yes")
         // 低端档缓存减半（15s/16MiB，见 applyCacheProfile）；
         // 运行时 load/play 还会按预载/当前再设一遍。
-        if (lowEndCache) {
-            setOption("cache-secs", "15")
-            setOption("demuxer-max-bytes", "16MiB")
-            setOption("demuxer-max-back-bytes", "4MiB")
-            setOption("demuxer-readahead-secs", "5")
-        } else {
-            setOption("cache-secs", "30")
-            setOption("demuxer-max-bytes", "32MiB")
-            setOption("demuxer-max-back-bytes", "8MiB")
-            setOption("demuxer-readahead-secs", "10")
+        // 低端 12s/24MiB：旧 16MiB 把 15Mbps 垫子砍到
+        // 8.9s 是重缓冲主因，升字节、降时长、back 减半
+        // 对冲内存。TV 受限档 20s/48MiB（旧走正常档
+        // 30s/32MiB，时长虚高、字节先截断）。
+        // readahead 与 cache-secs 同值（cache 开时前者被
+        // 后者覆盖，旧小值是死配置易误调）。
+        when {
+            lowEndCache -> {
+                setOption("cache-secs", "12")
+                setOption("demuxer-max-bytes", "24MiB")
+                setOption("demuxer-max-back-bytes", "2MiB")
+                setOption("demuxer-readahead-secs", "12")
+            }
+            constrainedCache -> {
+                setOption("cache-secs", "20")
+                setOption("demuxer-max-bytes", "48MiB")
+                setOption("demuxer-max-back-bytes", "4MiB")
+                setOption("demuxer-readahead-secs", "20")
+            }
+            else -> {
+                setOption("cache-secs", "30")
+                setOption("demuxer-max-bytes", "32MiB")
+                setOption("demuxer-max-back-bytes", "8MiB")
+                setOption("demuxer-readahead-secs", "30")
+            }
         }
         // 起播不等缓存攒够：首帧尽快，卡顿时只等 1 秒
         setOption("cache-pause-initial", "no")
         // 375 cache-pause 后等 3 秒缓存再恢复：1 秒口径是
         // 放2秒卡2秒的放大器（攒1秒播、立刻欠载）；UI 转圈另有
         // 持续门槛防闪烁（PlayerScreen bufferingShown）
-        setOption("cache-pause-wait", "3")
-        setOption("stream-buffer-size", if (lowEndCache) "2MiB" else "4MiB")
+        setOption("cache-pause-wait", if (lowEndCache) "2.5" else "3")
+        setOption("stream-buffer-size", if (lowEndCache || constrainedCache) "2MiB" else "4MiB")
         setOption("network-timeout", "12") // 305 死链快失败换源，原20s
         setOption("hr-seek", "no")
         // 不让 mpv 自己抢音频焦点策略/音量键，UI 层管
@@ -1287,20 +1302,26 @@ class MpvEngine private constructor(
             preload -> {
                 setOption("cache-secs", "5")
                 setOption("demuxer-max-bytes", "8MiB")
-                setOption("demuxer-max-back-bytes", "4MiB")
+                setOption("demuxer-max-back-bytes", "2MiB")
                 setOption("demuxer-readahead-secs", "5")
             }
             lowEndCache -> {
-                setOption("cache-secs", "15")
-                setOption("demuxer-max-bytes", "16MiB")
+                setOption("cache-secs", "12")
+                setOption("demuxer-max-bytes", "24MiB")
+                setOption("demuxer-max-back-bytes", "2MiB")
+                setOption("demuxer-readahead-secs", "12")
+            }
+            constrainedCache -> {
+                setOption("cache-secs", "20")
+                setOption("demuxer-max-bytes", "48MiB")
                 setOption("demuxer-max-back-bytes", "4MiB")
-                setOption("demuxer-readahead-secs", "5")
+                setOption("demuxer-readahead-secs", "20")
             }
             else -> {
                 setOption("cache-secs", "30")
                 setOption("demuxer-max-bytes", "32MiB")
                 setOption("demuxer-max-back-bytes", "8MiB")
-                setOption("demuxer-readahead-secs", "10")
+                setOption("demuxer-readahead-secs", "30")
             }
         }
     }
@@ -1562,6 +1583,7 @@ class MpvEngine private constructor(
         // 低端档状态（create/prewarm 时按 LowEndTier 定，
         // 进程内不变）：预热/停放台数与缓存档共用一份。
         @Volatile private var lowEndCache = false
+        @Volatile private var constrainedCache = false
         @Volatile private var appContextRef: Context? = null
         @Volatile private var companionStateReady = false
 
@@ -1589,6 +1611,8 @@ class MpvEngine private constructor(
                 val app = context.applicationContext
                 appContextRef = app
                 lowEndCache = LowEndTier.isLowEnd(app)
+                constrainedCache = !lowEndCache &&
+                    LowEndTier.isConstrained(app)
                 lastGoodHwdecIndex = runCatching {
                     val prefs = app.getSharedPreferences(
                         "mpv_engine", Context.MODE_PRIVATE,

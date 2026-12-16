@@ -66,7 +66,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -82,12 +81,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lvguo.video.data.CatalogModuleItem
@@ -505,11 +506,11 @@ private fun PosterGridCell(
             Modifier.fillMaxWidth().aspectRatio(2f / 3f)
                 .then(
                     if (isTv) {
-                        // 细白框 2dp + 轻放大，无阴影发光；
+                        // 粗白框 + 光晕 + 明显放大；
                         // 文字仍在框外下方（整卡焦点感知）
                         Modifier.tvFocusHighlight(
                             RoundedCornerShape(16.dp),
-                            focusedScale = 1.04f,
+                            focusedScale = 1.09f,
                         )
                     } else {
                         Modifier
@@ -522,6 +523,9 @@ private fun PosterGridCell(
                 CoverImage(
                     coverUrl, title, Modifier.fillMaxSize(),
                     blur = blurCovers,
+                    // 历史/收藏小格海报 320 足够，
+                    // 512 解码/上传全浪费（同 TV 首页卡档）
+                    maxPixelSize = 320,
                 )
             } else {
                 Box(Modifier.fillMaxSize(), Alignment.Center) {
@@ -846,7 +850,7 @@ fun HistoryScreen(
                     groupItems,
                     key = { it.drama.id + "-" + it.chapterIndex },
                 ) { item ->
-                    val status = when {
+                    val baseStatus = when {
                         item.finished &&
                             (item.totalEpisodes <= 0 ||
                                 item.episodeNumber >= item.totalEpisodes) ->
@@ -857,6 +861,19 @@ fun HistoryScreen(
                         item.episodeNumber > 0 ->
                             "看到第${item.episodeNumber}集"
                         else -> item.chapterTitle
+                    }
+                    // 继续观看标来源：TV 无来源胶囊行（省高），
+                    // 来源并入状态行「看到第X集 · 网飞猫」；
+                    // 自有同步后历史跨端汇合，来源必须一眼
+                    // 分清。手机已有来源胶囊，不重复标
+                    val status = if (isTv &&
+                        item.sourceName.isNotBlank()
+                    ) {
+                        listOf(baseStatus, item.sourceName)
+                            .filter { it.isNotBlank() }
+                            .joinToString(" · ")
+                    } else {
+                        baseStatus
                     }
                     val cellKey = item.drama.id + "-" + item.chapterIndex
                     val firstKey = groups.first().second.first().let {
@@ -1018,7 +1035,11 @@ fun DownloadsScreen(
         }
         // 分段胶囊（iOS 截图同款：浅灰轨道、选中白胶囊滑动）
         BoxWithConstraints(
-            Modifier.fillMaxWidth()
+            // TV 分段条限宽居中：整宽半屏胶囊焦点放大
+            // 横向溢出与邻段重叠，真机显丑
+            Modifier.align(Alignment.CenterHorizontally)
+                .widthIn(max = if (isTv) 560.dp else 10000.dp)
+                .fillMaxWidth()
                 .padding(
                     horizontal = if (isTv) 32.dp else 16.dp,
                     vertical = if (isTv) 4.dp else 6.dp,
@@ -1037,8 +1058,12 @@ fun DownloadsScreen(
                 label = "downloadSegmentX",
             )
             Box(
-                Modifier.offset(x = indicatorX)
-                    .width(segWidth).height(if (isTv) 36.dp else 40.dp)
+                // 动画值在布局相位读（offset lambda），
+                // 指示胶囊滑动不逐帧重组整段分段栏
+                Modifier.offset {
+                    IntOffset(indicatorX.roundToPx(), 0)
+                }
+                    .width(segWidth).height(if (isTv) 44.dp else 40.dp)
                     .clip(RoundedCornerShape(50))
                     .background(
                         if (glassDark()) {
@@ -1059,7 +1084,7 @@ fun DownloadsScreen(
                     "下载中 $activeCount", "已下载 $doneCount",
                 ).forEachIndexed { index, label ->
                     Box(
-                        Modifier.weight(1f).height(if (isTv) 36.dp else 40.dp)
+                        Modifier.weight(1f).height(if (isTv) 44.dp else 40.dp)
                             .tvFocusHighlight(
                                 RoundedCornerShape(50),
                                 // 选中段白底，白框看不见，
@@ -1070,6 +1095,8 @@ fun DownloadsScreen(
                                     } else {
                                         Color.White.copy(alpha = 0.95f)
                                     },
+                                // 半条宽控件小放大防重叠邻段
+                                focusedScale = if (isTv) 1.03f else 1.09f,
                             )
                             .then(
                                 // 当前分段承接初始焦点与
@@ -1087,7 +1114,7 @@ fun DownloadsScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            label, fontSize = 15.sp,
+                            label, fontSize = if (isTv) 16.sp else 15.sp,
                             fontWeight = if (segment == index) {
                                 FontWeight.SemiBold
                             } else {
@@ -1244,6 +1271,8 @@ fun DownloadsScreen(
                                 height = if (isTv) 69.dp else 81.dp,
                             ).clip(RoundedCornerShape(10.dp)),
                             blur = blurCovers,
+                            // 下载行小封面 46-54dp 宽
+                            maxPixelSize = 160,
                         )
                         Spacer(Modifier.width(14.dp))
                         Column(
@@ -1387,11 +1416,25 @@ private fun MineDivider() {
 @Composable
 private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
                       onChange: (Boolean) -> Unit) {
+    val isTv = LocalIsTv.current
     Column {
         MineDivider()
         Row(
             Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                .tvFocusHighlight(RoundedCornerShape(12.dp))
+                // TV 整宽行只放大 1.02：1.09 横向溢出几十 dp
+                // 被滚动视口/邻行裁掉半边框（真机丑缺）；
+                // 外留白 14/7dp 容下光晕外扩完整显示
+                .then(
+                    if (isTv) {
+                        Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                    } else {
+                        Modifier
+                    },
+                )
+                .tvFocusHighlight(
+                    RoundedCornerShape(12.dp),
+                    focusedScale = if (isTv) 1.02f else 1.09f,
+                )
                 .clickable { onChange(!checked) }
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1431,17 +1474,28 @@ private fun ValueRow(
 ) {
     // 长文案当副标题排（备份/删除等说明），短值右对齐（当前选择）
     val longValue = value.length > 14
+    val isTv = LocalIsTv.current
     Column {
         MineDivider()
         Row(
             Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                .then(
+                    if (isTv && showChevron) {
+                        Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                    } else {
+                        Modifier
+                    },
+                )
                 .then(modifier)
                 .then(
                     // 纯展示行（无 chevron）不挂 clickable，
                     // 遥控不落死焦点站
                     if (showChevron) {
                         Modifier
-                            .tvFocusHighlight(RoundedCornerShape(12.dp))
+                            .tvFocusHighlight(
+                                RoundedCornerShape(12.dp),
+                                focusedScale = if (isTv) 1.02f else 1.09f,
+                            )
                             .clickable { onClick() }
                     } else {
                         Modifier
@@ -1559,6 +1613,7 @@ private fun ChoiceRow(
                             Modifier.fillMaxWidth()
                                 .tvFocusHighlight(
                                     RoundedCornerShape(16.dp),
+                                    focusedScale = if (isTv) 1.02f else 1.09f,
                                 )
                                 .then(
                                     if (label == initialLabel) {
@@ -1719,6 +1774,30 @@ private fun MineEntryIcon(kind: String) {
                     }
                     drawPath(path, tint)
                 }
+                "sync" -> { // 双弧循环箭头（自有同步）
+                    drawArc(
+                        tint, -40f, 230f, false,
+                        topLeft = Offset(x(0.14f), y(0.14f)),
+                        size = Size(x(0.72f), y(0.72f)), style = stroke,
+                    )
+                    drawArc(
+                        tint, 140f, 230f, false,
+                        topLeft = Offset(x(0.14f), y(0.14f)),
+                        size = Size(x(0.72f), y(0.72f)), style = stroke,
+                    )
+                    val head1 = Path().apply {
+                        moveTo(x(0.86f), y(0.08f))
+                        lineTo(x(0.88f), y(0.34f))
+                        lineTo(x(0.62f), y(0.30f)); close()
+                    }
+                    drawPath(head1, tint)
+                    val head2 = Path().apply {
+                        moveTo(x(0.14f), y(0.92f))
+                        lineTo(x(0.12f), y(0.66f))
+                        lineTo(x(0.38f), y(0.70f)); close()
+                    }
+                    drawPath(head2, tint)
+                }
                 "follow" -> { // 星
                     val path = Path()
                     for (i in 0 until 10) {
@@ -1771,10 +1850,21 @@ private fun MineEntryCard(
     Column(
         Modifier.fillMaxWidth()
             .padding(
-                horizontal = 16.dp,
-                vertical = if (isTv) 3.dp else 4.dp,
+                // TV 横 24/竖 7：焦点行放大+光晕外扩约
+                // 19/11dp，留白够才不被滚动视口和邻卡裁边
+                horizontal = if (isTv) 24.dp else 16.dp,
+                vertical = if (isTv) 7.dp else 4.dp,
             )
-            .clip(RoundedCornerShape(20.dp))
+            // TV 不 clip：clip 会把焦点放大行与光晕切成
+            // 平边缺角（真机反馈）；背景/描边自带圆角形，
+            // 不 clip 视觉不变。手机保持原样
+            .then(
+                if (isTv) {
+                    Modifier
+                } else {
+                    Modifier.clip(RoundedCornerShape(20.dp))
+                },
+            )
             .background(iosCardColor())
             .border(
                 1.dp,
@@ -1783,7 +1873,12 @@ private fun MineEntryCard(
             ),
     ) {
         Row(
-            Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(20.dp))
+            Modifier.fillMaxWidth().tvFocusHighlight(
+                RoundedCornerShape(20.dp),
+                // 整宽卡放大 1.09 横向溢出约 39dp 必被裁，
+                // TV 1.02 仍看得清放大且框/光晕完整
+                focusedScale = if (isTv) 1.02f else 1.09f,
+            )
                 .then(
                     if (initialFocus) {
                         Modifier.tvInitialFocus()
@@ -1823,7 +1918,11 @@ private fun MineEntryCard(
             LvIconView(
                 LvIcon.CHEVRON_RIGHT, size = 15.dp,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.rotate(chevronRotation),
+                // 动画值在绘制相位读（graphicsLayer），
+                // chevron 转动不逐帧重组整张入口卡
+                modifier = Modifier.graphicsLayer {
+                    rotationZ = chevronRotation
+                },
             )
         }
         // 263 二级菜单点进去换一个界面：展开即全屏二级页
@@ -2230,6 +2329,8 @@ fun MineScreen(
                                             },
                                         user.optString("nickname"),
                                         Modifier.fillMaxSize(),
+                                        // 42dp 关注/粉丝头像
+                                        maxPixelSize = 128,
                                     )
                                 }
                                 Column(Modifier.weight(1f)) {
@@ -2473,7 +2574,10 @@ fun MineScreen(
         // 当前源，第二行源名+同步历史+登录/退出。
         Column(
             Modifier.fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 2.dp)
+                .padding(
+                    horizontal = if (isTv) 24.dp else 16.dp,
+                    vertical = 2.dp,
+                )
                 .clip(RoundedCornerShape(28.dp))
                 .background(iosCardColor())
                 .border(
@@ -2485,7 +2589,40 @@ fun MineScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            // TV 账号卡头可聚焦：无登录能力的源（如网飞猫）
+            // 卡内没有按钮，整卡不可聚焦时遥控焦点从资源
+            // 往上直接跳过这张卡到导航栏，用户报「资源
+            // 上方网飞猫焦点不到」。卡头整行做焦点目标
+            // （放大+粗框+光晕），确认：未登录的账号源进
+            // 登录，其余进资源页切源/管理。手机不挂
+            // clickable/highlight，触摸表现不变。
+            Row(
+                Modifier.fillMaxWidth()
+                    .then(
+                        if (isTv) {
+                            Modifier.tvFocusHighlight(
+                                RoundedCornerShape(16.dp),
+                                // 整宽行放大 1.02 防横向溢出被裁
+                                focusedScale = 1.02f,
+                            ).clickable {
+                                val m = currentModule
+                                if (m != null && m.hasLogin &&
+                                    !m.hasMultiAccount &&
+                                    !m.accountLoggedIn
+                                ) {
+                                    onModuleLogin(m)
+                                } else {
+                                    onOpenResources()
+                                }
+                            }.padding(
+                                horizontal = 8.dp, vertical = 6.dp,
+                            )
+                        } else {
+                            Modifier
+                        },
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 if (currentModule != null &&
                     currentModule.accountAvatarUrl.isNotBlank()
                 ) {
@@ -2759,6 +2896,58 @@ fun MineScreen(
             onToggle = onOpenResources,
             initialFocus = true,
         ) {}
+        // 绿果自有同步（TV 先行骨架）：三端同账号同步
+        // 所有源历史/收藏/进度，不走各源官方登录。
+        // 契约由安卓线牵头，未定版前只摆入口与配对
+        // 方式，如实报准备中，不假配对/假同步
+        if (isTv) MineEntryCard(
+            kind = "sync", title = "绿果同步",
+            subtitle = "未配对 · 三端同步历史/收藏/进度",
+            expanded = expandedSection == "绿果同步",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "绿果同步") {
+                        null
+                    } else {
+                        "绿果同步"
+                    }
+            },
+        ) {
+            var syncNotice by remember {
+                mutableStateOf<String?>(null)
+            }
+            ValueRow(
+                "同步状态",
+                "未配对，历史/收藏/进度只保存在本机；" +
+                    "配对后安卓/iOS/电视同账号自动汇合",
+                showChevron = false,
+            ) {}
+            ValueRow(
+                "扫码配对（推荐）",
+                "电视出二维码，用手机绿果扫一扫确认",
+            ) {
+                syncNotice =
+                    com.lvguo.video.data
+                        .PendingLvguoSyncClient.PENDING_MESSAGE
+            }
+            ValueRow(
+                "输入配对码",
+                "手机绿果出 6 位配对码，在电视上输入",
+            ) {
+                syncNotice =
+                    com.lvguo.video.data
+                        .PendingLvguoSyncClient.PENDING_MESSAGE
+            }
+            ValueRow(
+                "按源隔离",
+                "每个源的历史/收藏分开记、分开显示，" +
+                    "卡片标来源，切源只看该源，不混",
+                showChevron = false,
+            ) {}
+            syncNotice?.let { notice ->
+                ValueRow("提示", notice, showChevron = false) {}
+            }
+        }
         // 378 我的设备：全部装机一览（端/机型/版本/
         // 最近在线/模块版本），展开时拉取
         // TV 不显示入口（用户要求），后台设备上报保留
@@ -2827,10 +3016,12 @@ fun MineScreen(
             }
             ValueRow("刷新设备列表", "") { onLoadDevices() }
         }
-        // TV 恒深色：外观/主题色入口藏起，选浅色会全页错位
-        if (!isTv) MineEntryCard(
+        // TV 恒深色，但外观入口保留（首页布局等在此调整）
+        MineEntryCard(
             kind = "appearance", title = "外观",
-            subtitle = settings.appearance + " · " + when (settings.themeColor) {
+            subtitle = if (isTv) {
+                "深色 · 首页" + if (settings.tvHomeGrid) "网格" else "行式"
+            } else settings.appearance + " · " + when (settings.themeColor) {
                 "white" -> "白色"; "rose" -> "玫红"; "amber" -> "琥珀"
                 "teal" -> "青绿"; "blue" -> "海蓝"; "violet" -> "蓝紫"
                 else -> "暖橙"
@@ -2844,14 +3035,14 @@ fun MineScreen(
                     if (expandedSection == "外观") null else "外观"
             },
         ) {
-            ChoiceRow(
+            if (!isTv) ChoiceRow(
                 "外观", settings.appearance,
                 listOf("跟随系统", "浅色", "深色").map { it to it },
             ) { onSettingsChange(settings.copy(appearance = it)) }
-            SwitchRow("纯黑背景", "深色下背景纯黑", settings.pureBlack) {
+            if (!isTv) SwitchRow("纯黑背景", "深色下背景纯黑", settings.pureBlack) {
                 onSettingsChange(settings.copy(pureBlack = it))
             }
-            ChoiceRow("主题色", when (settings.themeColor) {
+            if (!isTv) ChoiceRow("主题色", when (settings.themeColor) {
                 "white" -> "白色"; "rose" -> "玫红"; "amber" -> "琥珀"
                 "teal" -> "青绿"; "blue" -> "海蓝"; "violet" -> "蓝紫"
                 else -> "暖橙"
@@ -2860,7 +3051,7 @@ fun MineScreen(
                 "amber" to "琥珀", "teal" to "青绿", "blue" to "海蓝",
                 "violet" to "蓝紫",
             )) { onSettingsChange(settings.copy(themeColor = it)) }
-            SwitchRow("跟随系统取色", "Android 12+ 跟随壁纸取色", settings.followSystemColor) {
+            if (!isTv) SwitchRow("跟随系统取色", "Android 12+ 跟随壁纸取色", settings.followSystemColor) {
                 onSettingsChange(settings.copy(followSystemColor = it))
             }
             if (isTv) ChoiceRow(

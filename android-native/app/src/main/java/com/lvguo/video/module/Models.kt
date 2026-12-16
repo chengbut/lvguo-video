@@ -880,6 +880,97 @@ data class WebNativeHints(
     }
 }
 
+/**
+ * 三平台扫码登录提示（triple 1.0.5 loginPage.qrHints，
+ * loginQrHints 别名）：宿主按选择器点登录入口→切扫码→
+ * 提取二维码，失效点刷新，成功只观察文案/cookie 不探活。
+ * 全部清洗（上限同 WebNativeHints），源给什么都不原样
+ * 塞进 JS。
+ */
+data class QrLoginHints(
+    val platformName: String = "",
+    val scanApp: String = "",
+    val loginTriggerSelectors: List<String> = emptyList(),
+    val loginMethodSelectors: List<String> = emptyList(),
+    val loginMethodTexts: List<String> = emptyList(),
+    val qrSelectors: List<String> = emptyList(),
+    val refreshSelectors: List<String> = emptyList(),
+    val expiredTexts: List<String> = emptyList(),
+    val successTexts: List<String> = emptyList(),
+    val successCookieNames: List<String> = emptyList(),
+    val pollIntervalMs: Long = 1500L,
+) {
+    companion object {
+        fun parse(dict: JSONObject?): QrLoginHints? {
+            val obj = dict?.optJSONObject("qrHints")
+                ?: dict?.optJSONObject("loginQrHints")
+                ?: return null
+            fun clean(raw: String): String {
+                val v = raw.trim()
+                return if (v.length > 200 ||
+                    v.any { it.isISOControl() }
+                ) {
+                    ""
+                } else {
+                    v
+                }
+            }
+            fun list(src: JSONObject?, key: String): List<String> {
+                val out = ArrayList<String>()
+                when (val value = src?.opt(key)) {
+                    is String -> clean(value)
+                        .takeIf { it.isNotEmpty() }
+                        ?.let { out.add(it) }
+                    is JSONArray -> {
+                        val limit = minOf(value.length(), 256)
+                        for (i in 0 until limit) {
+                            val item = value.opt(i) as? String
+                                ?: continue
+                            clean(item).takeIf { it.isNotEmpty() }
+                                ?.let { out.add(it) }
+                        }
+                    }
+                }
+                return out.distinct().take(32)
+            }
+            val success = obj.optJSONObject("successHints")
+            val poll = obj.optJSONObject("pollHint")
+            val interval = poll?.optLong("intervalMs", 1500L)
+                ?: 1500L
+            val hints = QrLoginHints(
+                platformName = clean(
+                    ModuleJson.str(obj.opt("platformName")),
+                ),
+                scanApp = clean(
+                    ModuleJson.str(obj.opt("scanApp")),
+                ),
+                loginTriggerSelectors =
+                    list(obj, "loginTriggerSelectors"),
+                loginMethodSelectors =
+                    list(obj, "loginMethodSelectors"),
+                loginMethodTexts =
+                    list(obj, "loginMethodTexts"),
+                qrSelectors = list(obj, "qrSelectors"),
+                refreshSelectors =
+                    list(obj, "refreshSelectors"),
+                expiredTexts = list(obj, "expiredTexts"),
+                successTexts = list(success, "texts"),
+                successCookieNames =
+                    list(success, "cookieNames"),
+                pollIntervalMs = interval.coerceIn(800L, 5000L),
+            )
+            val any = listOf(
+                hints.loginTriggerSelectors,
+                hints.loginMethodSelectors,
+                hints.loginMethodTexts, hints.qrSelectors,
+                hints.refreshSelectors, hints.expiredTexts,
+                hints.successTexts, hints.successCookieNames,
+            ).any { it.isNotEmpty() }
+            return hints.takeIf { any }
+        }
+    }
+}
+
 /** 376 网页播放（三平台改口径：绿果内官方网页无感播放，
  *  不再拉起官方 App；external 只作兜底）。宿主内置
  *  WebView 打开官方播放页，共享登录 cookie、自动播放+

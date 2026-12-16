@@ -18,7 +18,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawOutline
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -35,11 +44,13 @@ import com.lvguo.video.BuildConfig
 
 
 /** TV 统一背景：深蓝灰到近黑静态渐变（液态玻璃氛围），不纯黑、不逐帧模糊。 */
-fun Modifier.tvGradientBackground(): Modifier = background(
+private val tvGradientBrush =
     androidx.compose.ui.graphics.Brush.verticalGradient(
         listOf(Color(0xFF1B2436), Color(0xFF111827), Color(0xFF0B0F16))
     )
-)
+
+fun Modifier.tvGradientBackground(): Modifier =
+    background(tvGradientBrush)
 
 /** TV 判定结果经 CompositionLocal 传给各屏（侧边栏/列数/overscan 共用一份）。 */
 val LocalIsTv = compositionLocalOf { false }
@@ -138,6 +149,68 @@ fun Modifier.tvBlockFocus(blocked: Boolean): Modifier =
     }
 
 /**
+ * 内容区上键回本页导航：内容区做成焦点组，上键搜索
+ * 要离开内容区时显式交当前选中 tab 的 requester，
+ * 不走空间搜索按几何最近猜——我的页内容行宽、焦点
+ * 靠左，上键曾落到导航栏中间的收藏而非本页的我的
+ * （真机反馈）。组内上键（下行回上行）不离开组，
+ * 不受影响；其余方向 Default 照常空间搜索。只在
+ * 顶栏可见时由调用方挂载，子页/播放/短视频全屏
+ * 不挂，上键语义不变。
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+fun Modifier.tvContentExitUpToTab(
+    tabFocusRequester: FocusRequester,
+): Modifier =
+    this.focusGroup().focusProperties {
+        exit = {
+            if (it == FocusDirection.Up) {
+                tabFocusRequester
+            } else {
+                FocusRequester.Default
+            }
+        }
+    }
+
+/**
+ * TV 焦点光晕：三层静态描边模拟发光 + 一圈对比色外环，
+ * 只在获焦项绘制（失焦不挂此 modifier），无阴影/模糊
+ * 离屏成本，动画只走 graphicsLayer 缩放不逐帧重绘光晕
+ * 几何。白框配黑外环、黑框配白外环，亮海报/白胶囊/
+ * 深蓝底上都一眼可见（三米外强可见，用户真机反馈）。
+ */
+private fun Modifier.tvFocusGlow(shape: Shape, color: Color): Modifier =
+    drawBehind {
+        val contrast = if (color.luminance() > 0.5f) {
+            Color.Black
+        } else {
+            Color.White
+        }
+        // (外扩 dp, 描边 dp, 颜色)：由外向内渐强
+        val rings = listOf(
+            Triple(7f, 7f, color.copy(alpha = 0.16f)),
+            Triple(4.5f, 5f, color.copy(alpha = 0.30f)),
+            Triple(2f, 3.5f, color.copy(alpha = 0.55f)),
+            Triple(0.5f, 2f, contrast.copy(alpha = 0.80f)),
+        )
+        for ((expandDp, strokeDp, ringColor) in rings) {
+            val expand = expandDp.dp.toPx()
+            val outline = shape.createOutline(
+                Size(size.width + expand * 2, size.height + expand * 2),
+                layoutDirection,
+                this,
+            )
+            translate(-expand, -expand) {
+                drawOutline(
+                    outline = outline,
+                    color = ringColor,
+                    style = Stroke(width = strokeDp.dp.toPx()),
+                )
+            }
+        }
+    }
+
+/**
  * 遥控焦点高亮（11.4）：获焦时主色边框 + 轻微放大，失焦还原。
  * 须放在 clickable 之前，靠 hasFocus 感知子级 clickable 的焦点；
  * 手机触摸不产生焦点，表现与原来一致。白色主题档 primary 为
@@ -148,9 +221,13 @@ fun Modifier.tvFocusHighlight(
     shape: Shape = RoundedCornerShape(12.dp),
     // 焦点框色可调：选中白胶囊上白框看不见，调用方按
     // 选中态传黑框，焦点与选中一眼分开（默认白框不变）
-    focusedBorderColor: Color = Color.White.copy(alpha = 0.95f),
-    focusedScale: Float = 1.06f,
+    focusedBorderColor: Color = Color.White,
+    focusedScale: Float = 1.09f,
+    // 焦点强可见：4.5dp 纯色粗框 + 光晕双环（见
+    // tvFocusGlow），3.5dp 细框真机三米外看不清
+    focusedBorderWidth: androidx.compose.ui.unit.Dp = 4.5.dp,
 ): Modifier = composed {
+    val isTv = LocalIsTv.current
     var focused by remember { mutableStateOf(false) }
     // TV 低端 GPU：焦点只做 graphicsLayer 缩放（动画值在
     // layer 块读，不逐帧重组/重排）+ 常驻 2dp 描边换色。
@@ -159,25 +236,39 @@ fun Modifier.tvFocusHighlight(
     // 手机触摸不产生焦点，表现与原来一致
     val scale = animateFloatAsState(
         targetValue = if (focused) focusedScale else 1f,
-        // 90ms 跟手：120ms 时连按方向键两张卡动画叠
-        // 滚动，低端 TV 肉眼掉帧；缩短动画占帧时长
-        animationSpec = tween(90),
+        // 130ms 明显放大动画（用户要求看得清放大过程）；
+        // 只走 graphicsLayer 不重组/重排，连按时新动画
+        // 直接接管当前值，不叠帧
+        animationSpec = tween(130),
         label = "tvFocusScale",
     )
+    // 只在获焦/动画中挂 graphicsLayer：一屏几十个常驻
+    // 离屏层是低端盒子合成硬成本，scale 回 1 即摘层
+    val layerActive = focused || scale.value != 1f
     this
         .onFocusChanged { focused = it.hasFocus }
-        // graphicsLayer 在 border 外层：框与内容同层
-        // 缩放一次合成；旧序 border 在 layer 外、内容
-        // 在 layer 内，逐帧两层分别重绘。translationZ
-        // 代替 zIndex 修饰符：zIndex 变化触发父级
-        // relayout，layer 属性只走绘制相位
-        .graphicsLayer {
-            scaleX = scale.value
-            scaleY = scale.value
-        }
+        .then(
+            if (layerActive) {
+                Modifier.graphicsLayer {
+                    scaleX = scale.value
+                    scaleY = scale.value
+                }
+            } else {
+                Modifier
+            },
+        )
+        // 光晕只挂获焦项：失焦零绘制成本
+        .then(
+            if (isTv && focused) {
+                Modifier.tvFocusGlow(shape, focusedBorderColor)
+            } else {
+                Modifier
+            },
+        )
         .border(
-            // TV 常驻 2dp 只换色不改布局；手机保持 0 不回归
-            width = if (LocalIsTv.current) 2.dp else 0.dp,
+            // TV 常驻粗框只换色不改布局（获焦 4.5dp 强
+            // 可见，失焦同宽透明）；手机保持 0 不回归
+            width = if (isTv) focusedBorderWidth else 0.dp,
             color = if (focused) {
                 focusedBorderColor
             } else {
@@ -206,25 +297,39 @@ fun Modifier.tvCoverFocus(
     val isTv = LocalIsTv.current
     val focused = focusedState.value
     val scale = animateFloatAsState(
-        targetValue = if (isTv && focused) 1.05f else 1f,
-        animationSpec = tween(90),
+        targetValue = if (isTv && focused) 1.10f else 1f,
+        animationSpec = tween(130),
         label = "tvCoverScale",
     )
     if (!isTv) {
         this
     } else {
+        // 删 10dp 焦点阴影；graphicsLayer 只在获焦/动画
+        // 中挂，网格 24 张卡不再常驻 24 个离屏层
+        val layerActive = focused || scale.value != 1f
         this
-        // 删 10dp 焦点阴影：阴影随缩放逐帧重绘整卡，
-        // 低端 GPU 最贵；浮起靠放大+白框+translationZ。
-        // graphicsLayer 外层包 border，框图同层缩放
-        .graphicsLayer {
-            scaleX = scale.value
-            scaleY = scale.value
-        }
+        .then(
+            if (layerActive) {
+                Modifier.graphicsLayer {
+                    scaleX = scale.value
+                    scaleY = scale.value
+                }
+            } else {
+                Modifier
+            },
+        )
+        .then(
+            if (focused) {
+                Modifier.tvFocusGlow(shape, Color.White)
+            } else {
+                Modifier
+            },
+        )
         .border(
-            width = 2.dp,
+            // 5dp 纯白粗框 + 光晕双环：三米外一眼定位
+            width = 5.dp,
             color = if (focused) {
-                Color.White.copy(alpha = 0.95f)
+                Color.White
             } else {
                 Color.Transparent
             },
@@ -243,27 +348,59 @@ fun Modifier.tvCoverFocus(
  * 延帧重试 3 次（共 4 次尝试），仍失败就停，不无限抢焦，
  * 用户按方向键仍可自行找回。
  */
+/**
+ * TV 顶栏获焦切页的抢焦闸：导航栏焦点移到哪个 tab 就
+ * 切到哪页（不用按确认），切过去的页面若按 tvInitialFocus
+ * 把焦点抢进内容区，用户就没法继续在导航栏左右移动。
+ * 顶栏获焦时 MainActivity 调 suppress() 续期，焦点离开
+ * 导航栏（按下键进内容/点确认/开子页）调 clear() 解除；
+ * 2.5s 自动过期兜底，防闸卡死后弹窗/子页初始焦点被误伤。
+ */
+object TvNavFocusGate {
+    @Volatile
+    private var suppressUntilMs: Long = 0L
+
+    fun suppress() {
+        suppressUntilMs = System.currentTimeMillis() + 2500L
+    }
+
+    fun clear() {
+        suppressUntilMs = 0L
+    }
+
+    fun isSuppressed(): Boolean =
+        System.currentTimeMillis() < suppressUntilMs
+}
+
 fun Modifier.tvInitialFocus(key: Any? = Unit): Modifier = composed {
     val isTv = LocalIsTv.current
     val requester = remember { FocusRequester() }
+    // 真获焦闩锁：requestFocus() 无返回值，不抛异常不
+    // 等于已获焦（目标未挂载/被封堵时静默落空，旧版
+    // isSuccess 假判成功就停重试，冷启动焦点无人补）。
+    // 以 onFocusChanged 实测为准，没真获焦就延帧重试
+    var granted by remember { mutableStateOf(false) }
     LaunchedEffect(isTv, key) {
-        if (isTv) {
+        // 顶栏获焦切页期间不抢焦：焦点留在导航栏，用户
+        // 才能继续左右移 tab；按下键进内容走焦点搜索，
+        // 不依赖这里的初始请求。重试中途闸关上也停，
+        // 防旧页初始焦点迟到抢走导航栏焦点
+        if (isTv && !TvNavFocusGate.isSuppressed()) {
+            granted = false
             var attempt = 0
-            while (attempt <= 3) {
-                // requestFocus() 无返回值（compose 1.7）：抛异常=失败，
-                // 不抛=已发出请求；靠重试覆盖未就绪，不读返回值
-                val focused = runCatching {
-                    requester.requestFocus()
-                }.isSuccess
-                if (focused) break
+            while (attempt <= 10 && !granted &&
+                !TvNavFocusGate.isSuppressed()
+            ) {
+                runCatching { requester.requestFocus() }
                 attempt++
-                if (attempt <= 3) {
-                    kotlinx.coroutines.delay(80)
+                if (!granted && attempt <= 10) {
+                    kotlinx.coroutines.delay(100)
                 }
             }
         }
     }
-    this.focusRequester(requester)
+    this.onFocusChanged { if (it.hasFocus) granted = true }
+        .focusRequester(requester)
 }
 
 /** 源切换焦点状态：记住切源前焦点是否在内容区，切源后据此恢复。 */

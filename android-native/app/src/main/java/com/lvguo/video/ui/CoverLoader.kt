@@ -19,6 +19,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
+import java.util.UUID
 
 /**
  * 封面加载器（对齐 iOS CoverLoader.swift 的 CoverImageCache）：
@@ -47,9 +48,15 @@ object CoverLoader {
     @Volatile private var diskLimitBytes = DISK_LIMIT_BYTES
     @Volatile private var prefetchLimit = 24
     @Volatile private var prefetchConcurrency = PREFETCH_CONCURRENCY
-    // 单图下载/落盘封顶：封面正常几百 KB，超限多半是
-    // 图床返回了原图/错误页，无界 readBytes 会 OOM。
-    private const val MAX_IMAGE_BYTES = 12 shl 20
+    // 单图下载/落盘封顶 6MB：封面正常几百 KB，TV 解码目标
+    // 最高 960px，6MB 已远超所需；超限多半是图床返回了
+    // 原图/错误页，无界 readBytes 会 OOM。
+    private const val MAX_IMAGE_BYTES = 6 shl 20
+    // 坏图负缓存 60s：同一 URL 加载失败后窗口内直接回退
+    // 已缓存图/返回空，不再打磁盘与网络，防滚动复用、界面
+    // 重组把一次坏图放大成反复重试。条目封顶防无界增长。
+    private const val NEGATIVE_CACHE_NANOS = 60_000_000_000L
+    private const val NEGATIVE_CACHE_LIMIT = 512
     // 全局下载并发封顶（可见加载+预取共用），防快滑时
     // 几十路连接同时打图床与解码线程池。
     private const val DOWNLOAD_CONCURRENCY = 8
@@ -68,6 +75,18 @@ object CoverLoader {
      */
     private val inFlight = ConcurrentHashMap<String, Deferred<Bitmap?>>()
 
+    /** 负缓存表：URL -> 失败冷却截止时刻（nanoTime 单调钟）。 */
+    private val negativeCache = ConcurrentHashMap<String, Long>()
+
+    /**
+     * 预取全局队列：已排队/执行中的 URL 集合，跨调用去重；
+     * 总量封顶 prefetchLimit*2，满了丢弃新预取（可见加载
+     * 不受影响），防快滑时预取协程无界堆积。准入检查与
+     * 入队在 prefetchLock 内原子完成，防并发调用超封顶。
+     */
+    private val prefetchQueued = ConcurrentHashMap.newKeySet<String>()
+    private val prefetchLock = Any()
+
     @Volatile
     private var diskDir: File? = null
 
@@ -77,15 +96,20 @@ object CoverLoader {
     // TV 聚焦连切 hero 时不再多路 1080 解码同时抢核卡界面
     @Volatile
     private var decodeSemaphore = Semaphore(3)
+    // 预取并发全局封顶（此前每调用新建信号量，多次调用
+    // 叠加后实际并发无上限）
+    @Volatile
+    private var prefetchSemaphore = Semaphore(PREFETCH_CONCURRENCY)
     private val storesSinceTrim = AtomicInteger(0)
 
     /** App 启动时调一次：定磁盘目录 + 后台清扫超限（对齐 iOS init）。 */
     fun init(context: Context) {
         if (diskDir != null) return
-        if (LowEndTier.isLowEnd(context)) {
+        if (LowEndTier.isConstrained(context)) {
             diskLimitBytes = 60L shl 20
             prefetchLimit = 12
             prefetchConcurrency = 3
+            prefetchSemaphore = Semaphore(prefetchConcurrency)
             downloadSemaphore = Semaphore(4)
             decodeSemaphore = Semaphore(2)
             val lowMemoryLimit = (Runtime.getRuntime()
@@ -126,6 +150,10 @@ object CoverLoader {
                 return it
             }
         }
+        if (isNegativelyCached(url)) {
+            // 冷却期内不重试：有已缓存图（哪怕小档）先用它
+            return memory.get(url) ?: memory.get("$url#big")
+        }
         val deferred = inFlight.computeIfAbsent(key) {
             scope.async { loadUncached(url, key, target) }
         }
@@ -134,6 +162,26 @@ object CoverLoader {
         } finally {
             inFlight.remove(key, deferred)
         }
+    }
+
+    private fun isNegativelyCached(url: String): Boolean {
+        val deadline = negativeCache[url] ?: return false
+        if (System.nanoTime() < deadline) return true
+        negativeCache.remove(url, deadline)
+        return false
+    }
+
+    private fun markLoadFailed(url: String) {
+        if (negativeCache.size >= NEGATIVE_CACHE_LIMIT) {
+            val now = System.nanoTime()
+            negativeCache.entries.removeIf { it.value <= now }
+            if (negativeCache.size >= NEGATIVE_CACHE_LIMIT) {
+                // 全是未过期条目时淘汰最早到期的一条
+                negativeCache.entries.minByOrNull { it.value }
+                    ?.let { negativeCache.remove(it.key, it.value) }
+            }
+        }
+        negativeCache[url] = System.nanoTime() + NEGATIVE_CACHE_NANOS
     }
 
     private suspend fun loadUncached(
@@ -177,7 +225,12 @@ object CoverLoader {
                 }
                 bytes = null
             }
-            val result = bitmap ?: return fallback
+            val result = bitmap
+            if (result == null) {
+                markLoadFailed(url)
+                return fallback
+            }
+            negativeCache.remove(url)
             // 降档成功的小图存小图键，不冒充大图键
             val resultKey = if (downgraded) {
                 url
@@ -189,25 +242,55 @@ object CoverLoader {
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
+            markLoadFailed(url)
             fallback
         }
     }
 
     /**
      * 预取：可见区外的封面先入缓存，快滑时不再白格等网络。
-     * 去重 + 只取未缓存的；并发封顶 12 路（对齐 iOS prefetch）。
+     * 全局去重 + 队列封顶（prefetchLimit*2，含执行中）；
+     * 已缓存、在途（含大图档）、负缓存冷却中的一律跳过；
+     * 并发全局封顶 6 路（低端 3）。
      */
     fun prefetch(urls: List<String>) {
-        val pending = urls.filter { it.isNotBlank() }
-            .distinct()
-            .filter { cached(it) == null }
-            .take(prefetchLimit)
-        if (pending.isEmpty()) return
-        scope.launch {
-            val semaphore = Semaphore(prefetchConcurrency)
-            pending.forEach { url ->
-                launch {
-                    semaphore.withPermit { load(url, 384) }
+        val admitted = synchronized(prefetchLock) {
+            val room = (prefetchLimit * 2 - prefetchQueued.size)
+                .coerceAtLeast(0)
+            if (room == 0) {
+                emptyList()
+            } else {
+                urls.asSequence()
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .filter { cached(it) == null }
+                    .filter {
+                        !inFlight.containsKey(it) &&
+                            !inFlight.containsKey("$it#big")
+                    }
+                    .filter { !isNegativelyCached(it) }
+                    .filter { it !in prefetchQueued }
+                    .take(minOf(prefetchLimit, room))
+                    .toList()
+                    .also { prefetchQueued.addAll(it) }
+            }
+        }
+        admitted.forEach { url ->
+            scope.launch {
+                try {
+                    prefetchSemaphore.withPermit {
+                        // 排队期间可能已被可见加载缓存/在途/判坏，
+                        // 执行前复查，不重复占下载与解码名额
+                        if (cached(url) == null &&
+                            !inFlight.containsKey(url) &&
+                            !inFlight.containsKey("$url#big") &&
+                            !isNegativelyCached(url)
+                        ) {
+                            load(url, 384)
+                        }
+                    }
+                } finally {
+                    prefetchQueued.remove(url)
                 }
             }
         }
@@ -216,6 +299,7 @@ object CoverLoader {
     /** 清空缓存（「清理缓存」调用）：内存 + 自建磁盘层一并清。 */
     fun clear() {
         memory.evictAll()
+        negativeCache.clear()
         val dir = diskDir ?: return
         scope.launch { runCatching { dir.deleteRecursively() } }
     }
@@ -236,7 +320,11 @@ object CoverLoader {
 
     private fun diskData(url: String): ByteArray? {
         val file = diskFile(url) ?: return null
-        if (!file.isFile || file.length() > MAX_IMAGE_BYTES) {
+        if (!file.isFile) return null
+        if (file.length() > MAX_IMAGE_BYTES) {
+            // 旧上限时代落盘的超限图：删掉释放空间，否则
+            // 每次负缓存过期都白走一遍磁盘+网络
+            runCatching { file.delete() }
             return null
         }
         // 命中刷新修改时间供淘汰排序，但只在距上次刷新超过一天时写
@@ -252,11 +340,20 @@ object CoverLoader {
         runCatching {
             val dir = file.parentFile ?: return
             if (!dir.exists()) dir.mkdirs()
-            val tmp = File(dir, file.name + ".tmp")
-            tmp.writeBytes(data)
-            if (!tmp.renameTo(file)) {
-                file.writeBytes(data)
-                tmp.delete()
+            // tmp 名带 UUID 唯一：大小档同 URL 并发落盘时共用
+            // 同一 tmp 会互相截断/抢改名，坏图进磁盘缓存
+            val tmp = File(dir, "${file.name}.${UUID.randomUUID()}.tmp")
+            try {
+                tmp.writeBytes(data)
+                if (!tmp.renameTo(file)) {
+                    // 目标已存在等原因改名失败：删目标再改名；
+                    // 仍失败放弃本次落盘（下次重下），绝不直接
+                    // writeBytes 截断并发读者正在读的文件
+                    file.delete()
+                    if (!tmp.renameTo(file)) tmp.delete()
+                }
+            } finally {
+                if (tmp.exists()) tmp.delete()
             }
         }
         // 此前只在 init 清扫，长时间刷封面磁盘层可远超
@@ -270,7 +367,20 @@ object CoverLoader {
     /** 磁盘层上限约 200MB：超出时按修改时间删最旧（启动后台跑）。 */
     private fun trimDiskCache() {
         val dir = diskDir ?: return
-        val files = dir.listFiles()?.filter { it.isFile } ?: return
+        val all = dir.listFiles()?.filter { it.isFile } ?: return
+        // 正在写的唯一 tmp 不计入上限也不删；超过 1 小时的
+        // 孤儿 tmp（进程被杀残留）顺手清掉
+        val now = System.currentTimeMillis()
+        val files = all.filter { file ->
+            if (file.name.endsWith(".tmp")) {
+                if (now - file.lastModified() > 3_600_000L) {
+                    runCatching { file.delete() }
+                }
+                false
+            } else {
+                true
+            }
+        }
         var total = files.sumOf { it.length() }
         if (total <= diskLimitBytes) return
         for (file in files.sortedBy { it.lastModified() }) {

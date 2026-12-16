@@ -41,6 +41,7 @@ object KernelPlayerFactory {
     private fun loadControl(
         context: Context,
         feed: Boolean = false,
+        shadow: Boolean = false,
     ): DefaultLoadControl {
         // 低端档（按内存分档，见 LowEndTier）：全屏缓冲
         // 20/60s -> 15/30s 并加字节上限，防高码率流 60s
@@ -48,6 +49,12 @@ object KernelPlayerFactory {
         // 不降（375 教训：2s 是放2秒卡2秒的放大器）。
         // feed/影子口径不变，只加字节上限兜底。
         val lowEnd = LowEndTier.isLowEnd(context)
+        // TV 受限档（2GB 主流电视，非真低端）：旧版走手机
+        // 正常档 20/60s 无字节上限，1080P 高码率囤上百 MB
+        // 压内存/GC，整机卡+转圈。给 TV 档 15/30s+64MiB
+        // 上限、重缓冲 5->4s（不低于 3.5s 防放-卡循环）。
+        val constrained = !lowEnd &&
+            LowEndTier.isConstrained(context)
         return DefaultLoadControl.Builder()
             // 260 feed 限缓存：当前+下一条两引擎封顶 30 秒，
             // 不与当前页抢带宽囤 60 秒（全屏播放页仍 60 秒）
@@ -66,17 +73,45 @@ object KernelPlayerFactory {
             // 回 Media3 默认重缓冲 5s，起播仍 1s 保首帧；
             // feed 影子抢带宽口径不变 1s/2s。
             .setBufferDurationsMs(
-                if (feed) 6_000 else if (lowEnd) 15_000 else 20_000,
-                if (feed) 12_000 else if (lowEnd) 30_000 else 60_000,
-                1_000, if (feed) 2_000 else 5_000,
+                when {
+                    shadow -> 12_000
+                    feed -> 6_000
+                    lowEnd -> 12_000
+                    constrained -> 15_000
+                    else -> 20_000
+                },
+                when {
+                    shadow -> 24_000
+                    feed -> 12_000
+                    lowEnd -> 24_000
+                    constrained -> 30_000
+                    else -> 60_000
+                },
+                1_000,
+                when {
+                    // 影子接管后沿用整集：旧 feed 口径
+                    // 6/12s+重缓冲2s 使第二集起放-卡-转圈，
+                    // 影子档提到 12/24s+3.5s
+                    shadow -> 3_500
+                    feed -> 2_000
+                    lowEnd -> 3_500
+                    constrained -> 4_000
+                    else -> 5_000
+                },
             )
             .apply {
-                if (lowEnd) {
+                val capMiB = when {
+                    shadow -> 32
+                    feed && lowEnd -> 16
+                    feed -> 0
+                    lowEnd -> 32
+                    constrained -> 64
+                    else -> 0
+                }
+                if (capMiB > 0) {
                     // 字节上限要生效须关 prioritizeTime，
                     // 否则时长口径优先、字节数不封顶。
-                    setTargetBufferBytes(
-                        if (feed) 16 shl 20 else 48 shl 20,
-                    )
+                    setTargetBufferBytes(capMiB shl 20)
                     setPrioritizeTimeOverSizeThresholds(false)
                 } else {
                     setPrioritizeTimeOverSizeThresholds(true)
@@ -176,6 +211,7 @@ object KernelPlayerFactory {
         context: Context,
         logFirstFrame: Boolean = true,
         feed: Boolean = false,
+        shadow: Boolean = false,
     ): ExoPlayer {
         val appContext = context.applicationContext
         val renderersFactory = DefaultRenderersFactory(appContext)
@@ -187,7 +223,7 @@ object KernelPlayerFactory {
         DiaryStore.add("播放器创建：系统内核")
         return ExoPlayer.Builder(appContext)
             .setRenderersFactory(renderersFactory)
-            .setLoadControl(loadControl(appContext, feed))
+            .setLoadControl(loadControl(appContext, feed, shadow))
             .apply {
                 trackSelector(appContext)?.let {
                     setTrackSelector(it)
@@ -228,10 +264,9 @@ object KernelPlayerFactory {
      * 整体接管。加密 MP4 不预开（mpv 无影子接管）。 */
     fun buildShadow(context: Context): ExoPlayer =
         // 影子无 surface 永不出首帧，不挂首帧日记免误读缺失。
-        // feed=true 限缓冲 6/12s：旧版影子按全屏口径
-        // 暂停囤满 60s，与当前集抢带宽拖其缓冲；接管后
-        // 沿用 12s 上限（同 feed 当前页口径，够用）
-        build(context, logFirstFrame = false, feed = true).apply {
+        // shadow 档 12/24s+32MiB：不囤满 60s 抢当前集
+        // 带宽，接管后沿用整集也不再是 feed 小缓冲
+        build(context, logFirstFrame = false, shadow = true).apply {
             volume = 0f
             playWhenReady = false
         }

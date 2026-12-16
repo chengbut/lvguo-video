@@ -70,11 +70,13 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.graphicsLayer
@@ -122,11 +124,15 @@ import com.lvguo.video.ui.ResourcesScreen
 import com.lvguo.video.ui.UiDrama
 import com.lvguo.video.ui.rememberDisplayMode
 import com.lvguo.video.ui.tvBlockFocus
+import com.lvguo.video.ui.tvContentExitUpToTab
 import com.lvguo.video.ui.tvGradientBackground
+import com.lvguo.video.ui.TvNavFocusGate
 import com.lvguo.video.ui.tvFocusHighlight
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 
 enum class Tab(val label: String, val icon: com.lvguo.video.ui.LvIcon) {
@@ -403,6 +409,24 @@ private fun seedColor(name: String): Color = when (name) {
     else -> Color(0xFFFF664F)
 }
 
+/** TV 无水波纹 Indication（LocalIndication 不接受 null）。 */
+private object TvNoIndication :
+    androidx.compose.foundation.Indication {
+    @Composable
+    override fun rememberUpdatedInstance(
+        interactionSource: androidx.compose.foundation
+            .interaction.InteractionSource,
+    ): androidx.compose.foundation.IndicationInstance =
+        remember {
+            object : androidx.compose.foundation.IndicationInstance {
+                override fun androidx.compose.ui.graphics.drawscope
+                    .ContentDrawScope.drawIndication() {
+                    drawContent()
+                }
+            }
+        }
+}
+
 /**
  * 285 界面切换统一液态玻璃弹簧转场（tab/详情/播放器共用一
  * 套口径，与 Glass 的 LvMotion.springSoft 同参：阻尼 .82/
@@ -426,17 +450,30 @@ private fun LvPageTransition(
     scaleFrom: Float = 0.97f,
     content: @Composable () -> Unit,
 ) {
-    // TV 低端盒子整页弹簧缩放/位移逐帧重绘全屏，界面卡顿
-    // 主因之一：TV 直接到位不跑转场动画（手机不变）
-    val reduced = LocalIsTv.current ||
-        lvMotionDuration(LvMotion.MEDIUM) == 0
+    // TV 界面切换要流畅动画，但低端盒子整页弹簧（时长不定、
+    // overshoot 回弹）逐帧重绘全屏易掉帧：TV 改短时定长
+    // tween（入场 190ms/退出 150ms，LvMotion 强调曲线），
+    // 只动 graphicsLayer 的 alpha/位移/微缩放，合成器变换
+    // 不重组、不重排、不重绘内容；位移封顶 14dp、缩放
+    // 不低于 .99，幅度小一档。系统关动画才直达（手机不变）
+    val isTv = LocalIsTv.current
+    val reduced = lvMotionDuration(LvMotion.MEDIUM) == 0
     // 按 key 记 Animatable：切页新页首帧即 0，不等 effect
     // snap 闪一帧全不透明；退出时 key 不变不重置
     val progress = remember(transitionKey) {
-        Animatable(if (reduced) 1f else 0.35f) // 289防白屏:新页不从全透明起
+        Animatable(
+            when {
+                reduced -> 1f
+                isTv -> 0.45f // TV 不从全透明起，淡入更跟手
+                else -> 0.35f // 289防白屏:新页不从全透明起
+            },
+        )
     }
-    val risePx = with(LocalDensity.current) { riseDp.dp.toPx() }
-    LaunchedEffect(transitionKey, exiting, reduced) {
+    val risePx = with(LocalDensity.current) {
+        (if (isTv) minOf(riseDp, 14f) else riseDp).dp.toPx()
+    }
+    val scaleStart = if (isTv) maxOf(scaleFrom, 0.99f) else scaleFrom
+    LaunchedEffect(transitionKey, exiting, reduced, isTv) {
         when {
             reduced -> {
                 progress.snapTo(1f)
@@ -445,26 +482,40 @@ private fun LvPageTransition(
             exiting -> {
                 // 301 退出弹簧卡住会白屏久等:500ms超时强制收尾
                 kotlinx.coroutines.withTimeoutOrNull(500L) {
-                    progress.animateTo(
-                        0f,
-                        spring(
-                            dampingRatio = 0.9f,
-                            stiffness = Spring.StiffnessMedium,
-                        ),
-                    )
+                    if (isTv) {
+                        progress.animateTo(
+                            0f,
+                            tween(150, easing = LvMotion.exit),
+                        )
+                    } else {
+                        progress.animateTo(
+                            0f,
+                            spring(
+                                dampingRatio = 0.9f,
+                                stiffness = Spring.StiffnessMedium,
+                            ),
+                        )
+                    }
                 }
                 onExitFinished()
             }
             else -> {
                 // 不 snap：新 key 首帧已 0；退出中途取消则
-                // 从当前值弹簧回 1，不跳变
-                progress.animateTo(
-                    1f,
-                    spring(
-                        dampingRatio = 0.82f,
-                        stiffness = Spring.StiffnessMediumLow,
-                    ),
-                )
+                // 从当前值动画回 1，不跳变
+                if (isTv) {
+                    progress.animateTo(
+                        1f,
+                        tween(190, easing = LvMotion.enter),
+                    )
+                } else {
+                    progress.animateTo(
+                        1f,
+                        spring(
+                            dampingRatio = 0.82f,
+                            stiffness = Spring.StiffnessMediumLow,
+                        ),
+                    )
+                }
             }
         }
     }
@@ -473,11 +524,28 @@ private fun LvPageTransition(
             val p = progress.value
             alpha = p.coerceIn(0f, 1f)
             translationY = (1f - p) * risePx
-            val scale = scaleFrom + (1f - scaleFrom) * p
+            val scale = scaleStart + (1f - scaleStart) * p
             scaleX = scale
             scaleY = scale
         },
     ) { content() }
+}
+
+/**
+ * TV 子页（资源/诊断/登录）入场动画：复用 LvPageTransition
+ * 的 TV 轻量 tween 口径；手机保持原样直达，不新增转场。
+ * 只做入场（退出仍即时关页，焦点归还时序不变）。
+ */
+@Composable
+private fun TvPageEnter(
+    transitionKey: Any?,
+    content: @Composable () -> Unit,
+) {
+    if (LocalIsTv.current) {
+        LvPageTransition(transitionKey = transitionKey) { content() }
+    } else {
+        content()
+    }
 }
 
 @Composable
@@ -525,12 +593,29 @@ fun LvguoApp(
     // 初始焦点竞态（子页还开着时顶栏不可见、不请求）
     val tvTabFocusRequester = remember { FocusRequester() }
     var tvTopFocusDone by remember { mutableStateOf(false) }
+    // 选中 tab 真获焦闩锁：requestFocus 不抛异常≠已
+    // 获焦（静默落空），冷启动请求以实测获焦为准重试
+    var tvTabGranted by remember { mutableStateOf(false) }
     var tvTabFocusNonce by remember { mutableStateOf(0) }
     // 已处理到的 nonce（初值 -1 让冷启动 nonce=0 也
     // 处理一次）；顶栏显隐翻转（短视频全屏进出）重跑
     // effect 时靠它挡住重复抢焦
     var tvTabFocusHandledNonce by remember { mutableStateOf(-1) }
     var tvSubPageWasOpen by remember { mutableStateOf(false) }
+    // TV 顶栏获焦即切页（用户要求：焦点移到哪切到哪，
+    // 不用按确认）：获焦后 100ms 防抖再切，连按左右快速
+    // 扫过中间 tab 时只切最后停住的那个，不逐页挂载重
+    // 页面卡帧；停住约一帧多即切，跟手不迟滞。holder 是
+    // 普通字段非 snapshot 状态，焦点移动不触发根重组。
+    // 切页同时关 TvNavFocusGate，防新页 tvInitialFocus 把
+    // 焦点抢进内容区、导航栏没法继续左右移
+    val tvNavScope = rememberCoroutineScope()
+    val tvNavFocusHolder = remember {
+        object {
+            var focusedTab: Tab? = null
+            var switchJob: Job? = null
+        }
+    }
     // 285 详情/播放器退出转场：记正退出的页 key，弹簧淡出
     // 下沉完才真关页（fade-through，底层随即淡入上浮）
     var exitingKey by remember { mutableStateOf<Any?>(null) }
@@ -756,7 +841,14 @@ fun LvguoApp(
         labelMedium = androidx.compose.ui.text.TextStyle(fontSize = 12.sp, lineHeight = 16.sp),
         labelSmall = androidx.compose.ui.text.TextStyle(fontSize = 11.sp, lineHeight = 13.sp),
     )) {
-      CompositionLocalProvider(LocalIsTv provides isTv, LocalIsPad provides isPad) {
+      CompositionLocalProvider(
+        LocalIsTv provides isTv, LocalIsPad provides isPad,
+        // TV 全局关水波纹：遥控确认键 90 余处 clickable
+        // 仍跑 ripple 动画抢帧，焦点框已够反馈
+        androidx.compose.foundation.LocalIndication provides
+            if (isTv) TvNoIndication
+            else androidx.compose.foundation.LocalIndication.current,
+      ) {
         fun clearSubPages() {
             showResources = false
             showDiagnostics = false
@@ -1117,19 +1209,18 @@ fun LvguoApp(
             if (tvTabFocusNonce == tvTabFocusHandledNonce) {
                 return@LaunchedEffect
             }
+            // 冷启动唯一落点：没真获焦就重试到实测
+            // 获焦（约 1.1s 上限），不以 isSuccess 假判
+            tvTabGranted = false
             var attempt = 0
-            while (attempt <= 3) {
-                // requestFocus() 无返回值：不抛异常即已发出
-                val focused = runCatching {
+            while (attempt <= 10 && !tvTabGranted) {
+                runCatching {
                     tvTabFocusRequester.requestFocus()
-                }.isSuccess
-                if (focused) {
-                    tvTopFocusDone = true
-                    break
                 }
                 attempt++
-                if (attempt <= 3) delay(80)
+                if (!tvTabGranted && attempt <= 10) delay(100)
             }
+            if (tvTabGranted) tvTopFocusDone = true
             // 成功或重试耗尽都记已处理：中途被顶栏隐藏
             // 取消则不记，顶栏回来续请；耗尽不无限抢，
             // 下次子页返回 nonce 递增再请
@@ -1208,18 +1299,30 @@ fun LvguoApp(
                     ) {
                         visibleTabs.forEach { t ->
                             val selected = tab == t
+                            // 选中白胶囊/字色 180ms 颜色过渡，
+                            // 切 tab 不硬跳（只重组顶栏小子树）
+                            val pillColor by animateColorAsState(
+                                if (selected) {
+                                    Color.White.copy(alpha = 0.92f)
+                                } else {
+                                    Color.Transparent
+                                },
+                                tween(180, easing = LvMotion.standard),
+                                label = "tvTabPill",
+                            )
+                            val tabContentColor by animateColorAsState(
+                                if (selected) Color.Black
+                                else Color.White,
+                                tween(180, easing = LvMotion.standard),
+                                label = "tvTabContent",
+                            )
                             Row(
                                 Modifier
                                     // 带形 background 代替 clip：
                                     // clip 在焦点缩放 layer 外会
                                     // 把放大后的胶囊裁回原框
                                     .background(
-                                        if (selected) {
-                                            Color.White
-                                                .copy(alpha = 0.92f)
-                                        } else {
-                                            Color.Transparent
-                                        },
+                                        pillColor,
                                         RoundedCornerShape(50),
                                     )
                                     // 焦点环必须在 background
@@ -1232,13 +1335,78 @@ fun LvguoApp(
                                         RoundedCornerShape(50),
                                         focusedBorderColor = if (selected) {
                                             Color.Black
-                                                .copy(alpha = 0.85f)
                                         } else {
                                             Color.White
-                                                .copy(alpha = 0.95f)
                                         },
-                                        focusedScale = 1.08f,
+                                        // 冷启动落点强可见：
+                                        // 4dp 粗框+放大 1.12，
+                                        // 与选中白胶囊一眼分开
+                                        focusedScale = 1.15f,
+                                        focusedBorderWidth = 5.dp,
                                     )
+                                    .onFocusChanged {
+                                        if (it.hasFocus) {
+                                            if (selected) {
+                                                tvTabGranted = true
+                                            }
+                                            // 获焦即切页：先关抢
+                                            // 焦闸（新页初始焦点
+                                            // 不许抢走导航栏焦
+                                            // 点），100ms 防抖后
+                                            // 焦点还停在这个 tab
+                                            // 且无子页才真切；
+                                            // 快速扫过只切最后
+                                            // 停住的，不逐页挂载
+                                            tvNavFocusHolder
+                                                .focusedTab = t
+                                            TvNavFocusGate
+                                                .suppress()
+                                            tvNavFocusHolder
+                                                .switchJob?.cancel()
+                                            if (t != tab) {
+                                                tvNavFocusHolder
+                                                    .switchJob =
+                                                    tvNavScope.launch {
+                                                        delay(100)
+                                                        if (tvNavFocusHolder
+                                                                .focusedTab == t &&
+                                                            tab != t &&
+                                                            detailDrama == null &&
+                                                            playRequest == null &&
+                                                            login == null &&
+                                                            !showResources &&
+                                                            !showDiagnostics &&
+                                                            appState
+                                                                .webPlayRequest == null
+                                                        ) {
+                                                            tab = t
+                                                            detailDrama = null
+                                                            showResources = false
+                                                            showDiagnostics = false
+                                                        }
+                                                    }
+                                            }
+                                        } else if (tvNavFocusHolder
+                                                .focusedTab == t
+                                        ) {
+                                            // 焦点离开导航栏
+                                            // （按下键进内容）：
+                                            // 取消未触发的防抖
+                                            // 切页（防脚下页面
+                                            // 被换掉丢焦），解除
+                                            // 抢焦闸，后续子页/
+                                            // 弹窗初始焦点照常。
+                                            // tab 间互移时旧 tab
+                                            // 失焦事件若后到，
+                                            // focusedTab 已是新
+                                            // tab，不误清
+                                            tvNavFocusHolder
+                                                .focusedTab = null
+                                            tvNavFocusHolder
+                                                .switchJob?.cancel()
+                                            TvNavFocusGate.clear()
+                                        }
+                                    }
                                     // 常驻 requester 只挂选中
                                     // tab：冷启动/子页返回/
                                     // 关迷你窗的归还请求都落
@@ -1254,6 +1422,15 @@ fun LvguoApp(
                                         },
                                     )
                                     .clickable {
+                                        // 按确认=明确进页：取消
+                                        // 防抖、解除抢焦闸，新页
+                                        // 初始焦点照常落内容区
+                                        // （获焦切页后已在该页时
+                                        // 按确认不重挂载，焦点留
+                                        // 导航栏，按下键进内容）
+                                        tvNavFocusHolder
+                                            .switchJob?.cancel()
+                                        TvNavFocusGate.clear()
                                         tab = t
                                         detailDrama = null
                                         showResources = false
@@ -1270,20 +1447,12 @@ fun LvguoApp(
                             ) {
                                 com.lvguo.video.ui.LvIconView(
                                     t.icon, size = 20.dp,
-                                    tint = if (selected) {
-                                        Color.Black
-                                    } else {
-                                        Color.White
-                                    },
+                                    tint = tabContentColor,
                                 )
                                 Text(
                                     t.label, fontSize = 16.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = if (selected) {
-                                        Color.Black
-                                    } else {
-                                        Color.White
-                                    },
+                                    color = tabContentColor,
                                 )
                             }
                         }
@@ -1293,6 +1462,20 @@ fun LvguoApp(
             }
             Box(
                 Modifier.weight(1f).fillMaxWidth()
+                    // TV 内容区上键回本页导航 tab：顶栏
+                    // 可见才挂（子页/播放/短视频全屏顶栏
+                    // 藏着不挂，上键语义不变）；requester
+                    // 只挂选中 tab，上键必落本页位置，
+                    // 不按几何最近落到别的 tab
+                    .then(
+                        if (tvTopBarVisible) {
+                            Modifier.tvContentExitUpToTab(
+                                tvTabFocusRequester,
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
                     // 301 播放进出转场底衬黑:淡出不再露近白底白屏
                     .then(
                         if (playRequest != null || exitingKey != null) {
@@ -1354,6 +1537,11 @@ fun LvguoApp(
                             if (isTv) Modifier.tvGradientBackground() else Modifier,
                         ),
                     ) {
+                        TvPageEnter(
+                            transitionKey = "login:" +
+                                login.moduleName + ":" +
+                                login.accountName,
+                        ) {
                         LoginWebViewScreen(
                         // 多账号槽位（三平台）标题/扫码卡显示
                         // 平台名，同核验文案口径
@@ -1362,6 +1550,7 @@ fun LvguoApp(
                         url = login.url,
                         userAgent = login.userAgent,
                         cookieHosts = login.cookieHosts,
+                        qrHints = login.qrHints,
                         onClose = { cookie, ua ->
                             appState.onLoginClosed(cookie, ua)
                         },
@@ -1373,6 +1562,7 @@ fun LvguoApp(
                             )
                         },
                         )
+                        }
                     }
                     appState.webPlayRequest != null -> Box(
                         Modifier.fillMaxSize().then(
@@ -1569,6 +1759,7 @@ fun LvguoApp(
                             if (isTv) Modifier.tvGradientBackground() else Modifier,
                         ),
                     ) {
+                        TvPageEnter(transitionKey = "diagnostics") {
                         DiagnosticsScreen(
                         text = appState.diagnosticsText,
                         onBack = { showDiagnostics = false },
@@ -1576,12 +1767,14 @@ fun LvguoApp(
                         onClearCache = { appState.clearCache() },
                         onBackup = { appState.exportBackup() },
                         )
+                        }
                     }
                     showResources -> Box(
                         Modifier.fillMaxSize().then(
                             if (isTv) Modifier.tvGradientBackground() else Modifier,
                         ),
                     ) {
+                        TvPageEnter(transitionKey = "resources") {
                         ResourcesScreen(
                         modules = appState.modules,
                         moduleHomeModes = appState.moduleHomeModes,
@@ -1615,6 +1808,7 @@ fun LvguoApp(
                             appState.setShortVideoMode(m.id, on)
                         },
                         )
+                        }
                     }
                     detail != null -> Box(
                         Modifier.fillMaxSize().then(
@@ -1943,37 +2137,52 @@ fun LvguoApp(
                                     )
                                 },
                             ),
+                            // TV 退回首页：150ms 定长淡出+小幅
+                            // 下沉+微缩（入场由内层转场负责，
+                            // 外层入场保持即时防双层淡入叠加）
                             exit = fadeOut(
-                                if (pageMotionReduced || isTv) {
-                                    tween<Float>(0)
-                                } else {
-                                    spring<Float>(
+                                when {
+                                    pageMotionReduced ->
+                                        tween<Float>(0)
+                                    isTv -> tween<Float>(
+                                        150, easing = LvMotion.exit,
+                                    )
+                                    else -> spring<Float>(
                                         dampingRatio = 0.9f,
                                         stiffness = Spring
                                             .StiffnessMedium,
                                     )
                                 },
                             ) + slideOutVertically(
-                                if (pageMotionReduced || isTv) {
-                                    tween<IntOffset>(0)
-                                } else {
-                                    spring<IntOffset>(
+                                when {
+                                    pageMotionReduced ->
+                                        tween<IntOffset>(0)
+                                    isTv -> tween<IntOffset>(
+                                        150, easing = LvMotion.exit,
+                                    )
+                                    else -> spring<IntOffset>(
                                         dampingRatio = 0.9f,
                                         stiffness = Spring
                                             .StiffnessMedium,
                                     )
                                 },
-                            ) { it / 24 } + scaleOut(
-                                if (pageMotionReduced || isTv) {
-                                    tween<Float>(0)
-                                } else {
-                                    spring<Float>(
+                            ) {
+                                if (isTv) it / 48 else it / 24
+                            } + scaleOut(
+                                when {
+                                    pageMotionReduced ->
+                                        tween<Float>(0)
+                                    isTv -> tween<Float>(
+                                        150, easing = LvMotion.exit,
+                                    )
+                                    else -> spring<Float>(
                                         dampingRatio = 0.9f,
                                         stiffness = Spring
                                             .StiffnessMedium,
                                     )
                                 },
-                                targetScale = 0.97f,
+                                targetScale =
+                                    if (isTv) 0.99f else 0.97f,
                             ),
                         ) {
                         Box(

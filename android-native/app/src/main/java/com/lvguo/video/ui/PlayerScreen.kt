@@ -60,6 +60,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -626,6 +627,18 @@ fun PlayerScreen(
                 if (gen != shadow.generation) return@launch
             }
             if (gen != shadow.generation) return@launch
+            // 等满 15s 领先仍 <5s 说明当前集带宽吃紧
+            // （高码率垫子攒不到 10s），跳过影子不抢
+            // 带宽，当前集不卡优先于下一集秒切
+            val leadMs = (mpvEngine?.bufferedMs()
+                ?: PlaybackHolder.peek()?.bufferedPosition ?: 0L) -
+                positionMs
+            if (waited >= 15_000L && leadMs < 5_000L) {
+                DiaryStore.add(
+                    "影子预开跳过：当前集缓冲领先 ${leadMs}ms 带宽吃紧",
+                )
+                return@launch
+            }
             val variants = runCatching { onPeekVariants(chapter) }
                 .getOrDefault(emptyList())
             // 窥探期间已切集/已释放/已有更新的预开：本轮作废
@@ -776,6 +789,10 @@ fun PlayerScreen(
         // 同步轮询位置：恢复链 keepPos 取 maxOf(curPos,
         // positionMs)，seek 后不更新会拿 seek 前旧位置续播
         positionMs = ms.coerceAtLeast(0L)
+        // seek 乐观置缓冲：不等引擎回调+800ms 门槛，
+        // TV 拖完立刻有转圈反馈；缓存内 seek 引擎
+        // READY/restart 回调与轮询会清掉
+        buffering = true
         val engine = mpvEngine
         if (engine != null) {
             engine.seekTo(ms)
@@ -784,6 +801,7 @@ fun PlayerScreen(
         }
     }
     fun doSeekBy(deltaMs: Long) {
+        buffering = true
         val engine = mpvEngine
         if (engine != null) {
             engine.seekBy(deltaMs)
@@ -1185,6 +1203,13 @@ fun PlayerScreen(
             releaseShadow()
             // 301 切集先暂停上集,下集装载完自动播
             doPause()
+            // 切集即重置首帧/缓冲/装载时钟：旧版残留
+            // firstFrameSeen=true，取址期无圈、TV 30s
+            // 准备看门狗不生效，旧集冻帧像卡死
+            firstFrameSeen = false
+            buffering = true
+            loadStartedAt = System.currentTimeMillis()
+            loadStartPosMs = startMs
         }
         resetRecoveryBudget()
         failureText = ""; errorText = ""
@@ -1470,6 +1495,34 @@ fun PlayerScreen(
                     break
                 }
                 val backoffs = listOf(800L, 1500L, 2500L, 4000L, 6000L, 6000L)
+                // 首帧前失败且已有异主机备线（网飞猫双
+                // 1080 线）：第一轮直接换线，跳过退避+
+                // force 重取址（旧版等 attempt>3，转圈
+                // 多拖 6-18s+重取+重 prepare）
+                val earlyAlternative = if (
+                    !firstFrameSeen &&
+                    request.variantsChapterIndex == chapterIndex
+                ) {
+                    request.variants.firstOrNull {
+                        it.url != variant?.url &&
+                            hostOf(it.url) != hostOf(variant?.url ?: "") &&
+                            it.url !in excludedUrls &&
+                            hostOf(it.url) !in deadHosts &&
+                            it.probeReachable != false &&
+                            it.isPlayable
+                    }
+                } else {
+                    null
+                }
+                if (earlyAlternative != null) {
+                    DiaryStore.add(
+                        "恢复链首轮换备线：${earlyAlternative.label}" +
+                            "（主机 ${hostOf(earlyAlternative.url)}）",
+                    )
+                    recoveryText = "正在切换备用线路"
+                    reloadWith(earlyAlternative, keepPos)
+                    break
+                }
                 if (current403) {
                     DiaryStore.add("恢复链：上轮为 403 明确拒绝，跳过退避立即重取址")
                 } else {
@@ -1854,18 +1907,25 @@ fun PlayerScreen(
             player.setPlaybackParameters(PlaybackParameters(speed))
             player.playWhenReady = true
         }
-        player.setMediaSource(
-            mediaSourceFor(
-                context, variant,
-                title = request.drama.title,
-                episodeLabel = request.chapters.getOrNull(chapterIndex)
-                    ?.let { it.episodeLabel.ifBlank { it.title } } ?: "",
-                coverUrl = request.drama.coverUrl,
-                sourceId = request.drama.source.ifEmpty { null },
-            )
+        // Exo 路径同 mpv 先置缓冲，消准备圈消失到
+        // STATE_BUFFERING 回调之间的黑屏空窗
+        buffering = true
+        val source = mediaSourceFor(
+            context, variant,
+            title = request.drama.title,
+            episodeLabel = request.chapters.getOrNull(chapterIndex)
+                ?.let { it.episodeLabel.ifBlank { it.title } } ?: "",
+            coverUrl = request.drama.coverUrl,
+            sourceId = request.drama.source.ifEmpty { null },
         )
+        // 带起始位置装载：旧 prepare 后再 seekTo 续播点
+        // 多一次 seek 缓冲（27 分钟续播转圈久即此）
+        if (start > 0) {
+            player.setMediaSource(source, start)
+        } else {
+            player.setMediaSource(source)
+        }
         player.prepare()
-        if (start > 0) player.seekTo(start)
         player.volume = if (muted) 0f else 1f
         player.playWhenReady = true
     }
@@ -1886,7 +1946,16 @@ fun PlayerScreen(
         }
     }
     LaunchedEffect(player) {
-        var ticks = 0
+        // 播放轮询分档（TV 优化）：采样值与状态写入解耦——
+        // 看门狗/AB/跳片尾/落盘一律用本轮采样原值判定，
+        // 精度不随降频打折；positionMs 等根状态只在变化
+        // 够大时才写，免隐藏 chrome 时整屏周期重组。
+        // 档位（见循环末 delay）：AB 100ms 保底、后台 2s、
+        // 暂停 1s、稳定播放且 chrome 隐藏 1s、其余前台
+        // 活跃期 TV 500ms / 手机 250ms（原口径）。
+        var lastProgressSavedAt = System.currentTimeMillis()
+        var lastProgressSavedChapter = chapterIndex
+        var lastProgressSavedPosMs = -1L
         var lastAdvancePos = 0L
         var lastAdvanceAt = System.currentTimeMillis()
         var lastBuffered = 0L
@@ -1899,20 +1968,65 @@ fun PlayerScreen(
         var exoDiaryForLoad = 0L
         var lastExoDiaryAt = 0L
         while (true) {
+            // 本轮采样原值（scrub 中沿用状态值，不拿引擎
+            // 旧位置覆盖预览）；下方判定全用采样值
+            var sampledPosMs = positionMs
+            var sampledDurationMs = durationMs
             if (!scrubbing) {
-                positionMs = curPosMs()
-                if (positionMs > highWaterPosMs) {
-                    highWaterPosMs = positionMs
-                }
+                sampledPosMs = curPosMs()
                 val engine = mpvEngine
-                durationMs = if (engine != null) {
+                sampledDurationMs = if (engine != null) {
                     engine.durationMs()
                 } else {
                     player.duration.takeIf { it != C.TIME_UNSET }
                         ?.coerceAtLeast(0) ?: 0L
                 }
-                // mpv 播放态轮询兜底（pause 属性回调为主）
-                if (engine != null) playing = engine.isPlaying
+                // 位置小变化不写状态：UI 在看（chrome/面板/
+                // 控件焦点）门槛 250ms 保进度条顺滑，隐藏时
+                // 1000ms；归零/贴片尾强制同步，免末帧位置
+                // 被门槛吞掉。seek/切集/AB 回跳均已直写状态，
+                // 不经此门槛。highWater 随位置写一并更新，
+                // 恢复 keepPos 另有 curPosMs() 兜底不丢精度
+                val uiNeedsPosition = chromeVisible ||
+                    tvControlsFocus || showSettings ||
+                    showEpisodes || showQualityPanel ||
+                    showSpeedPanel || showCast
+                val posWriteThresholdMs =
+                    if (uiNeedsPosition) 250L else 1_000L
+                if (abs(sampledPosMs - positionMs) >=
+                    posWriteThresholdMs ||
+                    (sampledPosMs == 0L && positionMs != 0L) ||
+                    (sampledDurationMs > 0L &&
+                        sampledPosMs >= sampledDurationMs - 1_000L &&
+                        sampledPosMs != positionMs)
+                ) {
+                    positionMs = sampledPosMs
+                    if (sampledPosMs > highWaterPosMs) {
+                        highWaterPosMs = sampledPosMs
+                    }
+                }
+                if (sampledDurationMs != durationMs) {
+                    durationMs = sampledDurationMs
+                }
+                // mpv 播放态轮询兜底（pause 属性回调为主）；
+                // 无变化不写状态
+                if (engine != null && playing != engine.isPlaying) {
+                    playing = engine.isPlaying
+                }
+                // seek 乐观置的 buffering 兜底清：缓存内
+                // seek 不发 BUFFERING 状态变化，轮询确认
+                // 已 READY 在播（Exo）/非等缓存在播（mpv）
+                // 即清，防转圈卡死盖画面
+                if (buffering && firstFrameSeen) {
+                    val settled = if (engine != null) {
+                        engine.isPlaying && !engine.isBuffering
+                    } else {
+                        player.isPlaying &&
+                            player.playbackState ==
+                            Player.STATE_READY
+                    }
+                    if (settled) buffering = false
+                }
                 // 379 首帧轮询判定收紧：mpv 须真实视频帧
                 // 信号（vo 出画/hwdec 实际启用+尺寸），位置
                 // 推进 alone 不撤遮挡——纯音频位置照样推进，
@@ -1925,7 +2039,7 @@ fun PlayerScreen(
                     } else {
                         player.isPlaying &&
                             player.videoSize.width > 0 &&
-                            positionMs > loadStartPosMs + 250L
+                            sampledPosMs > loadStartPosMs + 250L
                     }
                     if (pictureOut) {
                         firstFrameSeen = true
@@ -1955,23 +2069,32 @@ fun PlayerScreen(
                 watchdogForLoad = loadStartedAt
                 watchdogExtensions = 0
                 lastBuffered = curBufferedMs()
-                lastAdvancePos = positionMs
+                lastAdvancePos = sampledPosMs
                 lastAdvanceAt = now
             }
             // 375 成功清零门槛抬高：越过起始点 30s 或缓冲
             // 领先 10s 才清。旧 1s 口径下每代播 4 秒即清零，
             // 恢复永远 attempt=1 同主机同位置重演（日记#358）
             if (firstFrameSeen && !successCleared &&
-                (positionMs > loadStartPosMs + 30_000L ||
-                    curBufferedMs() - positionMs >= 10_000L)
+                (sampledPosMs > loadStartPosMs + 30_000L ||
+                    curBufferedMs() - sampledPosMs >= 10_000L)
             ) {
                 successCleared = true
                 attempts = 0; refreshes = 0; chainStartedAt = 0L
                 recovering = false; recoveryText = ""
 
             }
-            if (positionMs - lastAdvancePos > 250L) {
-                lastAdvancePos = positionMs
+            // 停滞看门狗推进判定用采样原值：暂停时间不计
+            // 入停滞（降频后恢复播放首轮位置未及推进也不
+            // 误判）；位移取绝对值，回退 seek / AB 回跳
+            // 同样算活动，免长 AB 片段被误判停滞进恢复链
+            val intentPlaying =
+                mpvEngine?.isPlaying ?: player.playWhenReady
+            if (!intentPlaying) {
+                lastAdvancePos = sampledPosMs
+                lastAdvanceAt = now
+            } else if (abs(sampledPosMs - lastAdvancePos) > 250L) {
+                lastAdvancePos = sampledPosMs
                 lastAdvanceAt = now
             }
             // 首帧看门狗 6s 起判（日记正常首帧 300-900ms）：
@@ -2008,8 +2131,8 @@ fun PlayerScreen(
                     (mpvEngine == null && player.playWhenReady &&
                         player.playbackState == Player.STATE_READY)) &&
                 firstFrameSeen && !recovering && failureText.isBlank() &&
-                now - lastAdvanceAt > 10_000L && durationMs > 0 &&
-                positionMs < durationMs - 1000L
+                now - lastAdvanceAt > 10_000L && sampledDurationMs > 0 &&
+                sampledPosMs < sampledDurationMs - 1000L
             ) {
                 lastAdvanceAt = now
                 startRecovery("position_stalled_20s", "画面长时间没有进度", null)
@@ -2017,20 +2140,44 @@ fun PlayerScreen(
             // A-B 循环（优先于跳片尾判定）
             val abA = abAMs
             val abB = abBMs
-            if (abA != null && abB != null && abB > abA && positionMs >= abB) {
+            if (abA != null && abB != null && abB > abA && sampledPosMs >= abB) {
                 doSeek(abA)
                 positionMs = abA
+                sampledPosMs = abA
             } else if (autoAdvance && skipOutroSec > 0 &&
-                durationMs > skipOutroSec * 1000L &&
-                positionMs >= durationMs - skipOutroSec * 1000L &&
+                sampledDurationMs > skipOutroSec * 1000L &&
+                sampledPosMs >=
+                sampledDurationMs - skipOutroSec * 1000L &&
                 chapterIndex < request.chapters.lastIndex &&
                 outroSkippedChapter != chapterIndex
             ) {
                 outroSkippedChapter = chapterIndex
                 switchChapter(chapterIndex + 1)
+                // 切集已直写新集位置/时长，采样值同步过来，
+                // 免下方落盘把旧集位置记到新集头上
+                sampledPosMs = positionMs
+                sampledDurationMs = durationMs
             }
-            if (++ticks % 20 == 0 && positionMs > 0 && recordHistory) {
-                onProgress(chapterIndex, positionMs, durationMs)
+            // 进度落盘 10s 一次（墙钟计时，分档后 tick
+            // 间隔不一不能再按 tick 数）：全表
+            // publishHistory+回推源是播放周期掉帧源，
+            // 10s 兼顾断电续播精度。切集/退页另有即时
+            // 落盘（switchChapter/onDispose）；同集同位置
+            // （暂停/后台静止）不重复写，只顺延计时
+            if (chapterIndex != lastProgressSavedChapter) {
+                lastProgressSavedChapter = chapterIndex
+                lastProgressSavedPosMs = -1L
+                lastProgressSavedAt = now
+            } else if (now - lastProgressSavedAt >= 10_000L) {
+                lastProgressSavedAt = now
+                if (sampledPosMs > 0 && recordHistory &&
+                    sampledPosMs != lastProgressSavedPosMs
+                ) {
+                    lastProgressSavedPosMs = sampledPosMs
+                    onProgress(
+                        chapterIndex, sampledPosMs, sampledDurationMs,
+                    )
+                }
             }
             // 375 Exo 周期状态日记（对齐 mpv 5s 状态行）：
             // 只在缓冲领先 <5s 或缓冲中记，正常播放不刷屏；
@@ -2042,23 +2189,53 @@ fun PlayerScreen(
                 exoDiaryCount = 0
             }
             if (mpvEngine == null && firstFrameSeen &&
-                positionMs > 0 && exoDiaryCount < 40 &&
+                sampledPosMs > 0 && exoDiaryCount < 40 &&
                 now - lastExoDiaryAt >= 5_000L &&
-                (buffering || curBufferedMs() - positionMs < 5_000L)
+                (buffering || curBufferedMs() - sampledPosMs < 5_000L)
             ) {
                 exoDiaryCount++
                 lastExoDiaryAt = now
                 DiaryStore.add(
-                    "Exo状态#$exoDiaryCount：位置=${positionMs}ms " +
+                    "Exo状态#$exoDiaryCount：位置=${sampledPosMs}ms " +
                         "缓冲末端=${curBufferedMs()}ms " +
-                        "领先=${curBufferedMs() - positionMs}ms " +
+                        "领先=${curBufferedMs() - sampledPosMs}ms " +
                         "缓冲中=$buffering " +
                         "主机=${hostOf(variantState.value?.url ?: "")}",
                 )
             }
-            // 267 轮询 500->250ms：进度/首帧判定/看门狗
-            // 响应翻倍，仍远低于逐帧开销
-            delay(if (abAMs != null && abBMs != null) 100L else 250L)
+            // 轮询分档（判定全用采样原值，降频只推迟
+            // 下一轮采样，不改看门狗/AB 阈值口径）：
+            // AB 循环 100ms 保底（B 点回跳精度优先于
+            // 暂停/后台降频）；后台 2s（PiP 算前台，
+            // 音频后台续播的停滞/跳片尾判定至多晚 2s）；
+            // 暂停 1s（首帧未出/缓冲/恢复中不降，保首帧
+            // 看门狗 6s 判定节奏；失败页静止可降）；
+            // 稳定播放且 chrome/面板全隐藏 1s（临近跳
+            // 片尾点 10s 内回活跃档，免切集晚 1s）；
+            // 其余前台活跃期 TV 500ms / 手机 250ms
+            // （267/ TV 原口径，chrome 在看保进度顺滑）
+            val nearOutroSkip = autoAdvance && skipOutroSec > 0 &&
+                sampledDurationMs > skipOutroSec * 1000L &&
+                sampledPosMs >= sampledDurationMs -
+                skipOutroSec * 1000L - 10_000L
+            val stableHidden = playing && firstFrameSeen &&
+                !buffering && !scrubbing && !recovering &&
+                failureText.isBlank() && !chromeVisible &&
+                !tvControlsFocus && !showSettings &&
+                !showEpisodes && !showQualityPanel &&
+                !showSpeedPanel && !showCast && !nearOutroSkip
+            delay(
+                when {
+                    abAMs != null && abBMs != null -> 100L
+                    !appForeground -> 2_000L
+                    !intentPlaying && !buffering && !recovering &&
+                        (firstFrameSeen ||
+                            failureText.isNotBlank()) -> 1_000L
+                    stableHidden -> 1_000L
+                    isTv -> 500L
+                    else -> 250L
+                },
+            )
         }
     }
     LaunchedEffect(mpvEngine, appForeground) {
@@ -2341,7 +2518,19 @@ fun PlayerScreen(
                         // 305 字幕显示已删：内置字幕视图恒藏
                         it.subtitleView?.visibility = View.GONE
                     },
-                    modifier = Modifier.fillMaxSize(),
+                    // 固定比例档真生效：原始/4:3/16:9 按容器比例居中，
+                    // 旧版三档同为 FIT 点了没变化
+                    modifier = if (aspectIndex >= 5) {
+                        Modifier.aspectRatio(
+                            if (aspectIndex == 5 && videoAspect > 0f) {
+                                videoAspect
+                            } else {
+                                aspect.ratio
+                            },
+                        )
+                    } else {
+                        Modifier.fillMaxSize()
+                    },
                 )
             }
         }
@@ -2724,7 +2913,17 @@ fun PlayerScreen(
                         // 305 字幕显示已删：内置字幕视图恒藏
                         it.subtitleView?.visibility = View.GONE
                     },
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = if (aspectIndex >= 5) {
+                        Modifier.aspectRatio(
+                            if (aspectIndex == 5 && videoAspect > 0f) {
+                                videoAspect
+                            } else {
+                                aspect.ratio
+                            },
+                        )
+                    } else {
+                        Modifier.fillMaxSize()
+                    },
                 )
             }
             // 弹幕层（不拦截触摸，位于手势层之下）
@@ -3228,7 +3427,7 @@ fun PlayerScreen(
             val preparing = recovering ||
                 recoveryText.isNotBlank() || variant == null
             if (bufferingShown && failureText.isBlank() && !preparing &&
-                !(firstFrameSeen && (playing || isTv))
+                !(firstFrameSeen && !buffering)
             ) {
                 CircularProgressIndicator(color = Color.White)
             }
@@ -3414,7 +3613,7 @@ fun PlayerScreen(
             } else if (preparing &&
                 // 266 画面已出/正在播就不许准备提示盖画面
                 // TV 出首帧即撤, 暂停态也不盖画面
-                !(firstFrameSeen && (playing || isTv))
+                !(firstFrameSeen && !buffering)
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -4072,8 +4271,12 @@ fun PlayerScreen(
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
                                     .clickable {
                                         pokeChrome()
-                                        tvPanelReturnTarget = "quality"
-                                        showQualityPanel = true
+                                        if (variant == null) {
+                                            gestureText = "画质加载中"
+                                        } else {
+                                            tvPanelReturnTarget = "quality"
+                                            showQualityPanel = true
+                                        }
                                     } // 305 只弹画质
                                     .padding(horizontal = 4.dp),
                                 contentAlignment = Alignment.Center,
@@ -4147,8 +4350,12 @@ fun PlayerScreen(
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
                                     .clickable {
                                         pokeChrome()
-                                        tvPanelReturnTarget = "quality"
-                                        showQualityPanel = true
+                                        if (variant == null) {
+                                            gestureText = "画质加载中"
+                                        } else {
+                                            tvPanelReturnTarget = "quality"
+                                            showQualityPanel = true
+                                        }
                                     } // 305 只弹画质
                                     .padding(horizontal = 4.dp),
                                 contentAlignment = Alignment.Center,
@@ -4550,6 +4757,7 @@ fun PlayerScreen(
                 ASPECT_OPTIONS.forEachIndexed { i, option ->
                     PlayerSettingsChip(option.label, selected = i == aspectIndex) {
                         aspectIndex = i
+                        gestureText = "画面比例 ${option.label}"
                     }
                 }
             }
@@ -4607,6 +4815,16 @@ fun PlayerScreen(
                 }
             }
         }
+        if (eqBrightness != 0 || eqContrast != 0 || eqSaturation != 0) {
+            FlowRow(
+                Modifier.padding(horizontal = 14.dp, vertical = 2.dp),
+            ) {
+                PlayerSettingsChip("画面调节重置", selected = false) {
+                    eqBrightness = 0; eqContrast = 0; eqSaturation = 0
+                    gestureText = "画面调节已重置"
+                }
+            }
+        }
         // A-B 循环
         Text(
             "A-B 循环", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
@@ -4625,24 +4843,32 @@ fun PlayerScreen(
             ) {
                 abAMs = curPosMs()
                 if (abBMs != null && abBMs!! <= abAMs!!) abBMs = null
+                gestureText = "A 点 ${formatTime(abAMs!!)}"
             }
             PlayerSettingsChip(
                 abBMs?.let { "B ${formatTime(it)}" } ?: "设 B 点",
                 selected = abBMs != null,
             ) {
                 val a = abAMs
-                if (a != null && curPosMs() > a) {
-                    abBMs = curPosMs()
+                when {
+                    a == null -> gestureText = "先设 A 点"
+                    curPosMs() <= a -> gestureText = "B 点须在 A 点之后"
+                    else -> {
+                        abBMs = curPosMs()
+                        gestureText = "A-B 循环 ${formatTime(a)} - ${formatTime(abBMs!!)}"
+                    }
                 }
             }
             if (abAMs != null || abBMs != null) {
                 PlayerSettingsChip("清除", selected = false) {
                     abAMs = null; abBMs = null
+                    gestureText = "A-B 循环已清除"
                 }
             }
         }
         // 截图（PixelCopy 纯视频帧，PNG 存应用文件 screenshots/，对齐 iOS）
-        FlowRow(
+        // TV 存应用私有目录用户拿不到，隐藏不摆无效控件
+        if (!isTv) FlowRow(
             Modifier.padding(horizontal = 14.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {

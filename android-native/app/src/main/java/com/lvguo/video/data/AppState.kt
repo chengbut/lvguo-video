@@ -74,6 +74,8 @@ data class LoginRequest(
     /** 369 多账号槽位 id（三平台平台名），空=单账号源。 */
     val accountId: String = "",
     val accountName: String = "",
+    /** 三平台扫码提示（loginPage.qrHints），TV 按此点选提取。 */
+    val qrHints: com.lvguo.video.module.QrLoginHints? = null,
 )
 
 /** 312 原生短信登录请求：只针对当前源一个模块，不堆叠多源登录。 */
@@ -212,7 +214,9 @@ class AppState(context: Context) {
         private set
     var homeItems by mutableStateOf<List<UiDrama>>(emptyList())
         private set
-    var homeLoading by mutableStateOf(false)
+    // 初值 true：冷启动首帧先骨架，不闪空态；无源/失败/
+    // 冷却等终局路径都必须清（见 refreshHome/loadFirstPage）
+    var homeLoading by mutableStateOf(true)
         private set
     var homeHasMore by mutableStateOf(false)
         private set
@@ -414,6 +418,21 @@ class AppState(context: Context) {
             manifestFor(moduleStore.currentSourceId)?.capabilities?.let {
                 it.contains("shortVideo") || it.contains("shortVideoMode")
             } == true
+    /**
+     * TV 非短视频界面恒网格/行式浏览（HomeScreen TV 不进
+     * pager），数据层冷启动与首页调度一律按 GRID 口径：
+     * 不武装 FEED 独占门、不开 8 路竞速、不洗牌/不走流池。
+     * 只改有效口径，不覆写 homeMode 状态与持久化值（手机
+     * 偏好/切回手机口径不受影响）；短视频模式保留 FEED。
+     */
+    private val tvGridCaliber: Boolean
+        get() = tvDevice && !shortVideoMode
+    private val homeFeedCaliber: Boolean
+        get() = shortVideoMode ||
+            (homeMode == HomeMode.FEED && !tvGridCaliber)
+    private val homeGridCaliber: Boolean
+        get() = !homeFeedCaliber
+
     /** 358 短视频模式固定向源要 shortVideo 类别，永不拿短剧推荐类。 */
     private fun effectiveHomeCategoryId(): String =
         if (shortVideoMode) "shortVideo" else selectedCategoryId
@@ -494,17 +513,97 @@ class AppState(context: Context) {
         get() = modules.firstOrNull { it.isCurrent }?.id ?: ""
 
     // MARK: - 内部缓存（原始模型，resolveMedia 需要 ChapterItem.raw 原样回传）
-    // 260：取流/detail 在多条 IO 线程并发读写，HashMap 会丢更新/
-    // 死循环，统一换 ConcurrentHashMap（in-flight 表同理）
-    private val dramaRaw = ConcurrentHashMap<String, DramaItem>()
-    private val chaptersRaw = ConcurrentHashMap<String, List<ChapterItem>>()
+    // 主要缓存封顶 LRU：长会话/TV 常驻不无限涨。访问序
+    // LinkedHashMap + 同步封装（取流/detail 多 IO 线程并发
+    // 读写，260 口径）；超限摘最久未用，被摘条目下次现拉，
+    // 只影响缓存命中不影响正确性。keys/values/entries 给
+    // 快照（内部无迭代消费方）。切源 clearHomeCaches 全清。
+    private class BoundedLruCache<K, V>(
+        private val maxEntries: Int,
+    ) : MutableMap<K, V> {
+        private val map = LinkedHashMap<K, V>(16, 0.75f, true)
+
+        private fun trimLocked() {
+            while (map.size > maxEntries) {
+                val eldest = map.keys.firstOrNull() ?: break
+                map.remove(eldest)
+            }
+        }
+
+        override val size: Int
+            get() = synchronized(map) { map.size }
+        override fun isEmpty(): Boolean =
+            synchronized(map) { map.isEmpty() }
+        override fun containsKey(key: K): Boolean =
+            synchronized(map) { map.containsKey(key) }
+        override fun containsValue(value: V): Boolean =
+            synchronized(map) { map.containsValue(value) }
+        override fun get(key: K): V? =
+            synchronized(map) { map[key] }
+        override fun put(key: K, value: V): V? =
+            synchronized(map) {
+                val prev = map.put(key, value)
+                trimLocked()
+                prev
+            }
+        override fun remove(key: K): V? =
+            synchronized(map) { map.remove(key) }
+        override fun putAll(from: Map<out K, V>) {
+            synchronized(map) {
+                for ((k, v) in from) map[k] = v
+                trimLocked()
+            }
+        }
+        override fun clear() {
+            synchronized(map) { map.clear() }
+        }
+        override val keys: MutableSet<K>
+            get() = synchronized(map) { LinkedHashSet(map.keys) }
+        override val values: MutableCollection<V>
+            get() = synchronized(map) { ArrayList(map.values) }
+        override val entries: MutableSet<MutableMap.MutableEntry<K, V>>
+            get() = synchronized(map) {
+                LinkedHashSet<MutableMap.MutableEntry<K, V>>().apply {
+                    for ((k, v) in map) {
+                        add(object : MutableMap.MutableEntry<K, V> {
+                            override val key: K = k
+                            override var value: V = v
+                            override fun setValue(newValue: V): V {
+                                val old = value
+                                value = newValue
+                                return old
+                            }
+                            override fun equals(other: Any?): Boolean =
+                                other is Map.Entry<*, *> &&
+                                    key == other.key &&
+                                    value == other.value
+                            override fun hashCode(): Int =
+                                (key?.hashCode() ?: 0) xor
+                                    (value?.hashCode() ?: 0)
+                            override fun toString(): String =
+                                "$key=$value"
+                        })
+                    }
+                }
+            }
+        override fun equals(other: Any?): Boolean =
+            synchronized(map) { map == other }
+        override fun hashCode(): Int =
+            synchronized(map) { map.hashCode() }
+        override fun toString(): String =
+            synchronized(map) { map.toString() }
+    }
+
+    private val dramaRaw = BoundedLruCache<String, DramaItem>(600)
+    private val chaptersRaw =
+        BoundedLruCache<String, List<ChapterItem>>(120)
     // 333 详情新鲜度：5 分钟内进详情免重拉（模块侧同口径缓存）
-    private val detailFetchedAt = ConcurrentHashMap<String, Long>()
+    private val detailFetchedAt = BoundedLruCache<String, Long>(120)
     // 279 落盘第1集种子（跳过detail）
-    private val feedSeeds = ConcurrentHashMap<String, ChapterItem>()
-    // "dramaId#chapter" -> (变体, 取址时刻)；新鲜度 300 秒（对齐 iOS episodeCache）
+    private val feedSeeds = BoundedLruCache<String, ChapterItem>(120)
+    // "dramaId#chapter" -> (变体, 取址时刻)；新鲜度 600 秒（对齐 iOS episodeCache）
     private val variantCache =
-        ConcurrentHashMap<String, Pair<List<UiVariant>, Long>>()
+        BoundedLruCache<String, Pair<List<UiVariant>, Long>>(240)
     private val inFlight =
         ConcurrentHashMap<String, Deferred<List<UiVariant>>>()
     // 285 峰时暴增调度（用户口径：首开最大并行竞速、快滑/
@@ -536,7 +635,9 @@ class AppState(context: Context) {
     private val resolveGateQueue = ArrayList<ResolveGateWaiter>()
     private val resolveGateWaiterByKey =
         HashMap<String, ResolveGateWaiter>()
-    private val RESOLVE_GATE_LIMIT = 8 // 299激进:闸8对齐池峰值扩容,正常窗口3链不变
+    // TV 池只有 2 实例，闸开 8 只会让 6 条链排队占
+    // 协程/内存与首帧抢核；TV 闸 3，手机不变
+    private val RESOLVE_GATE_LIMIT = if (tvDevice) 3 else 8
     /** inFlight 等待者计数：过期取消只取消独占等待的链，
      *  播放/下载同 key 在等时不误伤。 */
     private val inFlightWaiters =
@@ -595,9 +696,11 @@ class AppState(context: Context) {
     // 271 流地址缓存 TTL 300->600s：日记 resolve 无缓存
     // 反复取流 14-19s；地址过期由播放恢复链 force 重取
     private val VARIANT_TTL_MS = 600_000L
-    // 271 seasons 结果会话缓存：进详情不再每次打模块
+    // 271 seasons 结果会话缓存：进详情不再每次打模块（LRU 封顶）
     private val seasonsCache =
-        ConcurrentHashMap<String, List<UiSeasonEntry>>()
+        BoundedLruCache<String, List<UiSeasonEntry>>(120)
+    // seasons 空结果负缓存时刻（10 分钟，防恒空源反复抢池）
+    private val seasonsEmptyAt = BoundedLruCache<String, Long>(120)
     // 311 抖音锁集静默顶同集：换源UI归抖音源，宿主零弹窗；
     // 详情/开播时后台预找其他已装源同剧映射（严匹配宁缺
     // 毋错），锁集直接用映射源同集变体顶播，无感播放；
@@ -843,22 +946,38 @@ class AppState(context: Context) {
         ) {
             validateDiaryConnection()
         }
+        // 每模块展示/短视频开关先读：下方冷启动口径
+        // （TV 非短视频 GRID / 短视频 FEED）判定要用，
+        // 旧版在武装独占门之后才读，短视频判定恒假
+        moduleHomeModes = settingsStore.moduleHomeModes
+        shortVideoModes = runCatching {
+            val obj = JSONObject(
+                settingsStore.getString("shortVideoModes", "{}"),
+            )
+            obj.keys().asSequence().associateWith { obj.optBoolean(it) }
+        }.getOrDefault(emptyMap())
         // 网飞猫默认网格：冷启动当前源是 ncat 且用户没
         // 手动选过展示方式时直接网格，不被全局 homeMode
         // 的旧 feed 值带回推荐流；显式选过 feed 照旧。
+        // 只定内存初值，绝不回写持久化 homeMode：TV 非短
+        // 视频靠 homeFeedCaliber 按 GRID 口径跑，持久化偏好
+        // 原样保留；短视频保留 FEED（内存口径同理不落盘）
         homeMode = if (moduleStore.currentSourceId == "ncat" ||
             manifestFor(moduleStore.currentSourceId)?.forcedGrid == true
         ) {
             // 375 强制网格源冷启动直接网格，显式旧 feed 不算
             HomeMode.GRID
+        } else if (shortVideoMode) {
+            HomeMode.FEED
         } else if (settingsStore.getString("homeMode", "feed") == "grid") {
             HomeMode.GRID
         } else {
             HomeMode.FEED
         }
         // 275 feed 冷启动先武装独占门（缓存是否存在还不知道，
-        // 无缓存时 refreshHome 立即释放）；网格模式不武装
-        if (homeMode == HomeMode.FEED) armColdGate()
+        // 无缓存时 refreshHome 立即释放）；网格口径不武装——
+        // TV 非短视频即使持久化 feed 也不武装，短视频照武装
+        if (homeFeedCaliber) armColdGate()
         searchHistory = readSearchHistory()
         publishHistory()
         applyProxySettings(settings)
@@ -891,13 +1010,6 @@ class AppState(context: Context) {
             scope.launch { downloads = items }
         }
         downloads = downloadStore.items()
-        moduleHomeModes = settingsStore.moduleHomeModes
-        shortVideoModes = runCatching {
-            val obj = JSONObject(
-                settingsStore.getString("shortVideoModes", "{}"),
-            )
-            obj.keys().asSequence().associateWith { obj.optBoolean(it) }
-        }.getOrDefault(emptyMap())
         scope.launch {
             // 287 不再内置模块：已装模块原样保留（老用户
             // 内置装的 ai2048/taiav 不删、不动用户数据）；
@@ -923,7 +1035,15 @@ class AppState(context: Context) {
             // 285 首开最多线程：feed 冷启动预热满池 4 实例，
             // 竞速 4 候选不付实例冷加载；网格仍 2 个不抢
             // 首屏。预热是一次性峰值，实例回池后零常驻开销
-            repeat(if (homeMode == HomeMode.FEED) 6 else 2) { // 299首开预热6实例
+            // TV 预热降到 2 个实例（GRID 口径同数）：6 路
+            // 预热正撞 TV 首屏网格渲染与封面解码
+            repeat(
+                when {
+                    tvDevice -> 2
+                    homeMode == HomeMode.FEED -> 6
+                    else -> 2
+                },
+            ) {
                 scope.launch(Dispatchers.IO) {
                     runCatching { moduleStore.currentEngine()?.probeLoad() }
                 }
@@ -948,6 +1068,22 @@ class AppState(context: Context) {
             val storage = withContext(Dispatchers.IO) { storageSummary() }
             settings = settings.copy(storageText = storage)
             refreshStorage()
+        }.invokeOnCompletion { cause ->
+            // 启动链抛错（如模块表读失败）不钉死骨架：
+            // 清加载态，空态给文案，用户可去资源页处理
+            if (cause != null &&
+                cause !is CancellationException
+            ) {
+                homeLoading = false
+                if (homeItems.isEmpty() &&
+                    homeWarning.isEmpty()
+                ) {
+                    homeWarning = cause.message ?: "启动加载失败"
+                }
+                DiaryStore.add(
+                    "冷启动链失败，已清加载态：${cause.message}",
+                )
+            }
         }
     }
 
@@ -969,7 +1105,10 @@ class AppState(context: Context) {
      */
     private fun hasAccountCapability(
         manifest: ModuleManifest?,
-    ): Boolean = manifest != null &&
+    ): Boolean = manifest != null && manifest.id != "ncat" &&
+        // 网飞猫免登录（用户定不做官方登录）：即使模块
+        // 将来声明账号能力也不显示登录入口、不查账号；
+        // 历史/收藏/进度走绿果本地历史与继续观看。
         (manifest.hasLoginEntry ||
             manifest.hasHistorySyncEntry ||
             manifest.capabilities.any {
@@ -994,7 +1133,9 @@ class AppState(context: Context) {
      */
     private fun hasHistoryCapability(
         manifest: ModuleManifest?,
-    ): Boolean = manifest != null &&
+    ): Boolean = manifest != null && manifest.id != "ncat" &&
+        // 网飞猫条目不推任何源账号（异源 id 写进红果
+        // 官方历史会污染账号），只进绿果本地历史。
         (manifest.hasHistorySyncEntry ||
             manifest.capabilities.any {
                 it == "history" || it == "historySync" ||
@@ -1005,7 +1146,7 @@ class AppState(context: Context) {
      *  模块不问会话（未导出 accountEntry 会抛错刷日记）。 */
     private fun hasLoginCapability(
         manifest: ModuleManifest?,
-    ): Boolean = manifest != null &&
+    ): Boolean = manifest != null && manifest.id != "ncat" &&
         (manifest.hasLoginEntry ||
             manifest.capabilities.any {
                 it == "login" || it == "account" ||
@@ -1052,7 +1193,7 @@ class AppState(context: Context) {
      *  （同页重触发不计快滑暴增，当前条已有流直接跳过）。 */
     private fun resumeFeedPreloadAfterLogin() {
         if (isLoginInProgress()) return
-        if (homeMode != HomeMode.FEED || homeItems.isEmpty()) return
+        if (!homeFeedCaliber || homeItems.isEmpty()) return
         onFeedPageChanged(
             feedPageIndex.coerceIn(0, homeItems.lastIndex),
         )
@@ -1285,6 +1426,11 @@ class AppState(context: Context) {
             if (remaining > 0) {
                 homeWarning = cooldownWarningText(remaining)
                 message = homeWarning
+                // 早退终局：没有在跑的目录任务就清加载态，
+                // 不让初值 true/旧 loading 钉死骨架
+                if (homeCatalogJob?.isActive != true) {
+                    homeLoading = false
+                }
                 return
             }
         }
@@ -1316,7 +1462,7 @@ class AppState(context: Context) {
                 // 275 feed 冷启动优先流池：洗牌上屏、首条带流
                 // 直接起播；池分类与目录缓存选中不一致时不用池
                 // （用户上次切了分类，池是旧分类的）
-                if (pool != null && homeMode == HomeMode.FEED &&
+                if (pool != null && homeFeedCaliber &&
                     (cached == null || pool.categoryId.isEmpty() ||
                         pool.categoryId == cached.selectedCategory)
                 ) {
@@ -1342,7 +1488,9 @@ class AppState(context: Context) {
                 return@launch
             }
             if (restoredFromCache && selectedCategoryId.isNotEmpty()) {
-                homeLoading = false
+                // 缓存有内容才清加载态；缓存为空仍走骨架，
+                // 等第一页回来 finally 清，不闪空态
+                homeLoading = homeItems.isEmpty()
                 // 275 独占门：后台刷新+分类等当前首帧/超时，
                 // 当前条 resolve/缓冲独占实例池与带宽；门开后
                 // 新池洗牌合并到尾部，不打断正在播的当前条
@@ -1361,7 +1509,7 @@ class AppState(context: Context) {
                     // 洗牌合并；普通后台刷新维持原合并口径
                     mergeTail = !selectionChanged &&
                         restoredFromCache &&
-                        homeMode == HomeMode.FEED &&
+                        homeFeedCaliber &&
                         !(userRefresh && officialOrder(moduleId)),
                     officialRefresh = userRefresh,
                     seen = seenSnapshot,
@@ -1378,7 +1526,7 @@ class AppState(context: Context) {
                 homeLoading = false
                 return@launch
             }
-            homeLoading = !restoredFromCache
+            homeLoading = !restoredFromCache || homeItems.isEmpty()
             try {
                 val cats = runInterruptible(Dispatchers.IO) { engine.categories() }
                 if (generation != homeGeneration) return@launch
@@ -1435,6 +1583,27 @@ class AppState(context: Context) {
             } finally {
                 if (generation == homeGeneration) homeLoading = false
             }
+        }.also { job ->
+            // 缓存读/上屏等未预料失败也不能把骨架钉死：
+            // 本代次终局清 loading，空态给失败文案可重试
+            job.invokeOnCompletion { cause ->
+                if (cause != null &&
+                    cause !is CancellationException &&
+                    generation == homeGeneration
+                ) {
+                    homeLoading = false
+                    if (homeItems.isEmpty() &&
+                        homeWarning.isEmpty()
+                    ) {
+                        homeWarning =
+                            cause.message ?: "首页加载失败"
+                    }
+                    DiaryStore.add(
+                        "首页刷新未预料失败，已清加载态：" +
+                            "${cause.message}",
+                    )
+                }
+            }
         }
     }
 
@@ -1466,14 +1635,14 @@ class AppState(context: Context) {
         // 278 缓存上屏也随机（旧版固定顺序，用户报不随机）；
         // 362 抖音官方推荐缓存按存的官方顺序上屏不洗牌
         val mapped = deduped(cached.items.map { cacheAndMap(it) })
-        homeItems = if (homeMode == HomeMode.FEED &&
+        homeItems = if (homeFeedCaliber &&
             !officialOrder(moduleId, selectedCategoryId)
         ) {
             avoidRecentHead(mapped.shuffled())
         } else {
             mapped
         }
-        if (homeMode == HomeMode.FEED) {
+        if (homeFeedCaliber) {
             noteRecentHead(homeItems.firstOrNull()?.id ?: "")
         }
         feedPageIndex = 0
@@ -1627,7 +1796,7 @@ class AppState(context: Context) {
             delay(1_000L)
             // 280 防抖竞态/网格冲池：切源切模式后作废
             if (moduleId != moduleStore.currentSourceId ||
-                itemsModuleId != moduleId || homeMode != HomeMode.FEED
+                itemsModuleId != moduleId || !homeFeedCaliber
             ) return@launch
             // 278 带流条目优先入池（首条随机池更大），其余洗牌补满；
             // 362 抖音官方推荐按当前官方顺序原样入池，下次冷启动
@@ -1845,7 +2014,7 @@ class AppState(context: Context) {
         ]?.takeIf { shortOnly(it.items).isNotEmpty() }
         if (cachedPage != null) {
             // 362 抖音官方推荐切回缓存保序，其余源维持随机
-            homeItems = if (homeMode == HomeMode.FEED &&
+            homeItems = if (homeFeedCaliber &&
                 !officialOrder(moduleId, effectiveHomeCategoryId())
             ) {
                 avoidRecentHead(shortOnly(cachedPage.items).shuffled())
@@ -1857,7 +2026,7 @@ class AppState(context: Context) {
             homeHasMore = cachedPage.hasMore
             feedPageIndex = 0
             feedPageItemId = homeItems.firstOrNull()?.id ?: ""
-            if (homeMode == HomeMode.FEED) {
+            if (homeFeedCaliber) {
                 noteRecentHead(feedPageItemId)
             }
             prefetchHomeCovers()
@@ -1880,7 +2049,7 @@ class AppState(context: Context) {
                 // feed 有缓存秒显：新池尾部合并，不打断
                 // 用户已滑到的当前条；网格整页替换保序
                 mergeTail = cachedPage != null &&
-                    homeMode == HomeMode.FEED,
+                    homeFeedCaliber,
             )
         }
     }
@@ -1900,7 +2069,18 @@ class AppState(context: Context) {
         officialRefresh: Boolean = false,
         seen: JSONArray? = null,
     ) {
-        val engine = moduleStore.currentEngine() ?: return
+        val engine = moduleStore.currentEngine()
+        if (engine == null) {
+            // 无可用源终局清加载态（调用方已置 true）
+            if (generation == homeGeneration) {
+                homeLoading = false
+                if (homeItems.isEmpty() && homeWarning.isEmpty()) {
+                    homeWarning =
+                        "还没有可用源模块，去「我的 → 资源」安装"
+                }
+            }
+            return
+        }
         val moduleId = moduleStore.currentSourceId
         val categoryId = effectiveHomeCategoryId()
         val official = officialOrder(moduleId, categoryId)
@@ -1999,7 +2179,7 @@ class AppState(context: Context) {
                 // 网格切回多页缓存：后台刷新只换第一页，
                 // 已加载的后续页保留接尾，不缩回一页重拉
                 val keptExtra = if (keepItemsOnFailure &&
-                    homeMode == HomeMode.GRID &&
+                    homeGridCaliber &&
                     homeItems.size > fresh.size
                 ) {
                     val freshIds = fresh.mapTo(HashSet()) { it.id }
@@ -2009,12 +2189,12 @@ class AppState(context: Context) {
                 }
                 // 278 第一页 feed 恒洗牌随机，pager 回第一条；
                 // 362 抖音官方推荐按官方顺序，首条就是官方首条
-                homeItems = if (homeMode == HomeMode.FEED && !official) {
+                homeItems = if (homeFeedCaliber && !official) {
                     avoidRecentHead(fresh.shuffled())
                 } else {
                     fresh + keptExtra
                 }
-                if (homeMode == HomeMode.FEED) {
+                if (homeFeedCaliber) {
                     feedSessionKey++
                     feedPageIndex = 0
                     feedPageItemId = homeItems.firstOrNull()?.id ?: ""
@@ -2028,7 +2208,7 @@ class AppState(context: Context) {
             // 多页缓存保留时页码不回退到 1（homeItems
             // 已含后续页），hasMore 以缓存口径为准
             val keptMultiPage = keepItemsOnFailure &&
-                homeMode == HomeMode.GRID &&
+                homeGridCaliber &&
                 homeItems.size > fresh.size
             if (!keptMultiPage) {
                 homePage = if (page.cursorOffset > 0) {
@@ -2052,7 +2232,7 @@ class AppState(context: Context) {
             scheduleFeedPoolSave()
             // 285 无缓存首开：目录现拉回来瞬间起竞速（冷
             // 分段未记完才算首开，手动刷新/切分类不暴增）
-            if (!mergeTail && homeMode == HomeMode.FEED &&
+            if (!mergeTail && homeFeedCaliber &&
                 !coldSegmentDiaryDone && coldStartAt > 0L &&
                 System.currentTimeMillis() - coldStartAt < 20_000L
             ) {
@@ -2279,7 +2459,7 @@ class AppState(context: Context) {
         val fresh = deduped(newItems)
             .filter { it.id !in existingIds }
         // 362 抖音官方推荐续页按官方顺序接尾不洗牌
-        homeItems = homeItems + if (homeMode == HomeMode.FEED &&
+        homeItems = homeItems + if (homeFeedCaliber &&
             !officialOrder()
         ) {
             fresh.shuffled()
@@ -2334,7 +2514,10 @@ class AppState(context: Context) {
         // 已封顶 3 路，不抢首播），滚到即命中
         val count = when {
             coldGateArmed && !coldGateReleased -> 1
-            tvDevice && homeMode == HomeMode.GRID -> 24
+            // TV GRID 口径首屏 8 列×3 行，预取 24 张滚到
+            // 即命中（解码并发已封顶，不抢首屏）；短视频
+            // FEED 口径不走这支，维持独占门/4 张
+            tvGridCaliber -> 24
             else -> 4
         }
         CoverLoader.prefetch(items.take(count).map { it.coverUrl })
@@ -2473,6 +2656,7 @@ class AppState(context: Context) {
             homePage = 0
             feedPageIndex = 0
             feedPageItemId = ""
+            homeLoading = true
             if (enabled &&
                 manifestFor(moduleId)?.forcedGrid != true
             ) {
@@ -3142,14 +3326,14 @@ class AppState(context: Context) {
      *  跳过预取等于点开才现拉详情+取流串行等，首播
      *  卡住；TV 照跑（4 路错峰，见下）。手机不变。 */
     private fun prefetchGridDetails(items: List<UiDrama>) {
-        if (homeMode != HomeMode.GRID && !tvDevice) return
+        if (!homeGridCaliber) return
         // 364 源冷却期停网格详情预取（自动请求）
         if (sourceCooldownRemainingMs() > 0) return
         // 340 句柄表先摘已完成，防长会话无限涨
         gridDetailPrefetchJobs.removeAll { it.isCompleted }
         // TV 每页 9 路详情预取占模块池，分页请求排队等
         // 池位显慢：TV 降到 4 路、错峰拉长，分页优先
-        items.take(if (tvDevice) 4 else 9)
+        items.take(if (tvDevice) 2 else 9)
             .forEachIndexed { index, drama ->
             if (chaptersRaw[drama.id]?.isNotEmpty() == true) {
                 return@forEachIndexed
@@ -3157,7 +3341,7 @@ class AppState(context: Context) {
             // 340 错峰 wrapper 与内层预取 job 都存句柄，
             // 切类别整批取消（见 cancelGridDetailPrefetch）
             gridDetailPrefetchJobs += scope.launch {
-                delay(index * if (tvDevice) 400L else 120L)
+                delay(index * if (tvDevice) 600L else 120L)
                 prefetchDetail(drama)?.let {
                     gridDetailPrefetchJobs += it
                 }
@@ -3249,14 +3433,24 @@ class AppState(context: Context) {
     /** 跨条目合季查找（3.6）：引擎在此私有层，状态机在 DetailSeasons。 */
     suspend fun lookupSeasons(drama: UiDrama): List<UiSeasonEntry> {
         seasonsCache[drama.id]?.let { return it }
+        seasonsEmptyAt[drama.id]?.let {
+            if (System.currentTimeMillis() - it < 600_000L) {
+                return emptyList()
+            }
+        }
         val found = withContext(Dispatchers.IO) {
             val engine = engineFor(drama) ?: return@withContext emptyList()
             val active = drama.copy(sourceId = sourceIdOf(drama)).toDramaItem()
             DetailSeasons.lookup(engine, active).map { it.toUi() }
         }
-        // 294：空结果不缓存，seasons() 瞬时 0 项/标题
-        // 搜索瞬时失败后下次进详情还能重试出选季行
-        if (found.isNotEmpty()) seasonsCache[drama.id] = found
+        if (found.isNotEmpty()) {
+            seasonsCache[drama.id] = found
+        } else {
+            // 空结果负缓存 10 分钟：ncat 等 seasons 恒空
+            // 的源每次进详情重跑标题搜索抢 TV 双实例池，
+            // 与首播取流串行排队；10 分钟后仍可重试
+            seasonsEmptyAt[drama.id] = System.currentTimeMillis()
+        }
         return found
     }
 
@@ -4455,7 +4649,10 @@ class AppState(context: Context) {
                 val plainHls = chosen != null &&
                     chosen.decryptionKeyHex.isBlank() &&
                     chosen.url.substringBefore('?')
-                        .lowercase().endsWith(".m3u8")
+                        .lowercase().let {
+                            it.endsWith(".m3u8") ||
+                                ".m3u8" in it || "/m3u8/" in it
+                        }
                 if (plainHls) {
                     list
                 } else {
@@ -4790,6 +4987,9 @@ class AppState(context: Context) {
     private var feedCurrentId: String = ""
 
     fun onFeedPageChanged(index: Int) {
+        // TV 非短视频网格浏览不进 feed 预载（8 路竞速/
+        // 暴增窗口全免）；短视频 FEED 口径照常
+        if (tvGridCaliber) return
         val items = homeItems
         if (index !in items.indices) return
         // 记停留位置：切 tab/进详情返回后恢复到这一条，不回第一条
@@ -4954,7 +5154,7 @@ class AppState(context: Context) {
     private fun startColdRaceIfNeeded() {
         // 登录中不开竞速外圈（首条当前链照常）
         if (isLoginInProgress()) return
-        if (homeMode != HomeMode.FEED || coldRaceActive) return
+        if (!homeFeedCaliber || coldRaceActive) return
         if (coldSegmentDiaryDone && coldGateReleased) return
         if (feedPageIndex != 0) return
         val head = homeItems.firstOrNull() ?: return
@@ -7104,6 +7304,9 @@ class AppState(context: Context) {
                     return@launch
                 }
                 val rawUrl = ModuleJson.str(dict?.opt("url"))
+                    .ifEmpty {
+                        ModuleJson.str(dict?.opt("fallbackUrl"))
+                    }
                 val text = ModuleJson.str(dict?.opt("message"))
                 when {
                     rawUrl.startsWith("http://") ||
@@ -7142,6 +7345,8 @@ class AppState(context: Context) {
                             target.id, target.name, url,
                             accountId = accountId,
                             accountName = accountName,
+                            qrHints = com.lvguo.video.module
+                                .QrLoginHints.parse(dict),
                             userAgent = loginUa,
                             cookieHosts = if (wantCookieExport) {
                                 ModuleJson.stringArray(
@@ -8870,7 +9075,9 @@ class AppState(context: Context) {
         if (historyLatched(moduleId)) return
         historyPushJobs[moduleId]?.cancel()
         historyPushJobs[moduleId] = scope.launch {
-            delay(5_000)
+            // TV 防抖拉长：旧 5s 与播放进度周期相等等于
+            // 播放中每 5s 向源 pushHistory 占池；TV 60s
+            delay(if (tvDevice) 60_000 else 5_000)
             withContext(Dispatchers.IO) {
                 pushHistoryBlocking(moduleId)
             }
@@ -9747,8 +9954,18 @@ class AppState(context: Context) {
         rankingHasMore = false
         rankingError = ""
         rankingPage = 0
+        // 切源主要缓存全清（旧源条目不串新源、不占内存）：
+        // drama/chapters/variant/seasons + 详情新鲜度/种子
         variantCache.clear()
         chaptersRaw.clear()
+        dramaRaw.clear()
+        seasonsCache.clear()
+        seasonsEmptyAt.clear()
+        detailFetchedAt.clear()
+        feedSeeds.clear()
+        // 清空到新源第一页回来之间走骨架，不闪空态；
+        // refreshHome 各终局路径负责清（无源/失败/冷却）
+        homeLoading = true
     }
 
     // MARK: - 映射

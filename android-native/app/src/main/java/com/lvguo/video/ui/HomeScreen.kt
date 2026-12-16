@@ -88,6 +88,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -295,12 +296,21 @@ fun CoverImage(
     /** 图到位后回报真实宽高比（1.12 瀑布流钳制用）；null = 不需要。 */
     onBitmapRatio: ((Float) -> Unit)? = null,
     placeholderIcon: LvIcon = LvIcon.PLAY,
-    /** TV 关淡入：焦点快速移动时每格一层 alpha 动画+离屏合成
-     * 是卡顿大头，电视上直接显图。 */
-    fade: Boolean = true,
+    /** TV 默认关淡入：焦点快速移动时每格一层 alpha 动画+离屏合成
+     * 是卡顿大头，电视上直接显图（显式传 true 也被下方收口）。 */
+    fade: Boolean = !LocalIsTv.current,
     /** 裁切对齐：hero 竖海报横裁时上部对齐少裁头。 */
     alignment: Alignment = Alignment.Center,
 ) {
+    // TV 收口，一处覆盖所有调用点（短视频全屏衬底/封面模糊
+    // 设置）：永不淡入；模糊不走 RenderEffect（逐帧 GPU 滤镜
+    // 是 TV 卡顿源），改降采样小图放大，模糊语义不落空
+    val isTvCover = LocalIsTv.current
+    val effectiveFade = fade && !isTvCover
+    // 手机 API 31+ 才用 RenderEffect；TV 与低 API 走降采样
+    val renderEffectBlur = blur && !isTvCover &&
+        android.os.Build.VERSION.SDK_INT >= 31
+    val downsampleBlur = blur && !renderEffectBlur
     var bitmap by remember(url) { mutableStateOf(CoverLoader.cached(url)) }
     var fadedIn by remember(url) {
         mutableStateOf(CoverLoader.cached(url) != null)
@@ -324,7 +334,7 @@ fun CoverImage(
         // 保留小图不回灰；无图退避重试 3 次。
         var loaded = CoverLoader.load(url, maxPixelSize)
         var attempt = 0
-        while (loaded == null && attempt < 3) {
+        while (loaded == null && attempt < if (isTvCover) 1 else 3) {
             delay(if (attempt == 0) 2000 else 5000)
             loaded = CoverLoader.load(url, maxPixelSize)
             attempt++
@@ -340,24 +350,29 @@ fun CoverImage(
             onBitmapRatio?.invoke(bmp.width.toFloat() / bmp.height)
         }
     }
-    val alphaState = animateFloatAsState(
-        targetValue = if (!fade || fadedIn) 1f else 0f,
-        animationSpec = tween(150, easing = LvMotion.standard), // 262 淡入缩短，滑动中少占帧
-        label = "coverFade",
-    )
+    // TV/关淡入不建动画状态：网格每格一个 Animatable 纯浪费，
+    // 恒 1 直显（effectiveFade 只随设备形态定，不中途翻转）
+    val alphaState: State<Float> = if (effectiveFade) {
+        animateFloatAsState(
+            targetValue = if (fadedIn) 1f else 0f,
+            animationSpec = tween(150, easing = LvMotion.standard), // 262 淡入缩短，滑动中少占帧
+            label = "coverFade",
+        )
+    } else {
+        remember { mutableFloatStateOf(1f) }
+    }
     // 285 淡入完成只翻转一次（derivedStateOf 不逐帧重组）：
     // 完成后撤 graphicsLayer，全屏海报不再常驻一层离屏合成，
     // pager 滑动时三页海报直接绘制少一层 GPU 合成
     val fadeDone by remember {
         derivedStateOf { alphaState.value >= 0.999f }
     }
-    // API 31 以下无 RenderEffect：先缩成小图再放大显示，
-    // 线性插值即毛玻璃效果，模糊判定不落空
-    val shown = remember(bitmap, blur) {
+    // TV 与 API 31 以下不用 RenderEffect：先缩成 1/16 小图
+    // 再放大显示，线性插值即毛玻璃效果，模糊判定不落空；
+    // 一次性缩放不逐帧滤镜，TV 焦点连切不掉帧
+    val shown = remember(bitmap, downsampleBlur) {
         val bmp = bitmap
-        if (bmp != null && blur &&
-            android.os.Build.VERSION.SDK_INT < 31
-        ) {
+        if (bmp != null && downsampleBlur) {
             Bitmap.createScaledBitmap(
                 bmp,
                 (bmp.width / 16).coerceAtLeast(1),
@@ -369,8 +384,8 @@ fun CoverImage(
         }
     }
     val imageBitmap = remember(shown) { shown?.asImageBitmap() }
-    val blurEffect = remember(blur) {
-        if (blur && android.os.Build.VERSION.SDK_INT >= 31) {
+    val blurEffect = remember(renderEffectBlur) {
+        if (renderEffectBlur) {
             android.graphics.RenderEffect.createBlurEffect(
                 // 262: 全屏海报模糊半径 24->16，pager 滑动逐帧
                 // RenderEffect 成本降，毛玻璃观感仍在
@@ -539,18 +554,22 @@ private fun Modifier.tvInitialFocusOnce(
 ): Modifier = composed {
     val isTv = LocalIsTv.current
     val requester = remember { FocusRequester() }
+    // 真获焦闩锁同 tvInitialFocus：requestFocus 不抛
+    // 异常≠已获焦，静默落空必须重试到实测获焦为止
+    var granted by remember { mutableStateOf(false) }
     LaunchedEffect(isTv) {
         if (isTv && !guard.consumed) {
             guard.consumed = true
-            // 同 tvInitialFocus：首帧目标可能还没进组合，
-            // 立即请求失败隔一帧重试一次，不无限抢焦
-            if (runCatching { requester.requestFocus() }.isFailure) {
-                delay(80)
+            var attempt = 0
+            while (attempt <= 10 && !granted) {
                 runCatching { requester.requestFocus() }
+                attempt++
+                if (!granted && attempt <= 10) delay(100)
             }
         }
     }
-    this.focusRequester(requester)
+    this.onFocusChanged { if (it.hasFocus) granted = true }
+        .focusRequester(requester)
 }
 
 @Composable
@@ -675,24 +694,34 @@ private fun EyeGlassButton(
 /** 首页加载骨架（对齐 iOS HomeSkeletonGrid）：无缓存冷启动时格子占位+呼吸透明度。 */
 @Composable
 private fun HomeSkeletonGrid(columns: Int, topPadding: androidx.compose.ui.unit.Dp = 8.dp) {
-    val transition = rememberInfiniteTransition(label = "skeleton")
-    val alpha by transition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.55f,
-        animationSpec = infiniteRepeatable(
-            // EaseInOut 在 animation-core 1.7.2 还不存在（BOM
-            // 2024.09.02），用等价的 CSS ease-in-out 贝塞尔代替
-            animation = tween(
-                900, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f),
-            ),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "skeletonAlpha",
-    )
     val isTv = LocalIsTv.current
+    // TV 骨架静态 alpha 且不建无限过渡：呼吸动画整网格逐帧
+    // 合成是 TV 冷启动卡顿源，静态 0.8 一次绘制完事
+    // （isTv 只随设备形态定，不中途翻转）
+    val alphaState: State<Float> = if (isTv) {
+        remember { mutableFloatStateOf(0.8f) }
+    } else {
+        val transition = rememberInfiniteTransition(label = "skeleton")
+        transition.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.55f,
+            animationSpec = infiniteRepeatable(
+                // EaseInOut 在 animation-core 1.7.2 还不存在（BOM
+                // 2024.09.02），用等价的 CSS ease-in-out 贝塞尔代替
+                animation = tween(
+                    900, easing = CubicBezierEasing(0.42f, 0f, 0.58f, 1f),
+                ),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "skeletonAlpha",
+        )
+    }
     LazyVerticalGrid(
         GridCells.Fixed(columns),
-        Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha },
+        // alpha 在绘制相位读，呼吸不逐帧重组整网格
+        Modifier.fillMaxSize().graphicsLayer {
+            this.alpha = alphaState.value
+        },
         contentPadding = PaddingValues(
             start = if (isTv) 8.dp else 16.dp,
             end = if (isTv) 8.dp else 16.dp,
@@ -943,7 +972,12 @@ fun HomeScreen(
     // 无模块空态）按进入搜索会话另设一只。
     val homeInitialFocusGuard = remember {
         TvInitialFocusGuard().apply {
-            consumed = restoreFocusId.isNotEmpty()
+            // 冷启动唯一落点是顶栏选中 tab（MainActivity
+            // 请求+强框）：首卡/空态钮首挂载不再抢焦，
+            // 双路竞态曾让焦点落点飘忽、用户一开始根本
+            // 看不到焦点在哪。刷新/重试动作显式重开守卫
+            // 时首卡才接焦；详情返回恢复走独立守卫
+            consumed = true
         }
     }
     val restoreFocusGuard = remember(restoreFocusId) {
@@ -2000,6 +2034,26 @@ fun HomeScreen(
             Modifier.weight(1f).fillMaxWidth()
                 .then(homeGestureModifier),
         ) {
+        // 分页触发单收集器：旧版每格一个 LaunchedEffect，
+        // loading/items.size 翻转几十格 effect 全重跑，且
+        // 首屏页小于提前量时自链式连拉多页抢首屏。
+        // snapshotFlow 只看末位可见 index，TV 提前 2 行，
+        // 条数不超过提前量不触发（防冷启动连拉）
+        LaunchedEffect(items.size, hasMore, loading, warning, isTv, columns) {
+            val prefetchAhead = if (isTv) columns * 2 else 6
+            snapshotFlow {
+                homeGridState.layoutInfo.visibleItemsInfo
+                    .lastOrNull()?.index ?: -1
+            }.collect { lastVisible ->
+                if (hasMore && !loading &&
+                    !warning.startsWith("加载更多失败") &&
+                    items.size > prefetchAhead &&
+                    lastVisible >= items.size - prefetchAhead
+                ) {
+                    onLoadMore()
+                }
+            }
+        }
         if (tvShortOpen) {
             // TV 短视频全屏上下切条：复用手机 feed 的 FeedPage
             // （取流/预取/影子预载/单 loading 全同口径），竖视频
@@ -2710,23 +2764,10 @@ fun HomeScreen(
                     if (isTv) 12.dp else 14.dp,
                 ),
             ) {
-                itemsIndexed(items, key = { _, it -> it.id }) { index, drama ->
-                    // 分页提前量（对齐 iOS）：滚到距尾部约两行就预拉下一页
-                    // 340 加载更多失败后停自动触发（失败前缀
-                    // 判定），只留底部手动重试按钮，防失败
-                    // 后 loading 翻转反复自动重试
-                    LaunchedEffect(index, items.size, hasMore, loading, warning) {
-                        // TV 8 列：距尾 6 条不足一行才触发必等
-                        // 转圈，提前 4 行（32 条）预拉下一页
-                        val prefetchAhead =
-                            if (isTv) columns * 4 else 6
-                        if (hasMore && !loading &&
-                            !warning.startsWith("加载更多失败") &&
-                            index >= items.size - prefetchAhead
-                        ) {
-                            onLoadMore()
-                        }
-                    }
+                itemsIndexed(
+                    items, key = { _, it -> it.id },
+                    contentType = { _, _ -> "drama" },
+                ) { index, drama ->
                     DramaCard(
                         drama, blurCover = blurCovers,
                         modifier = when {
@@ -3846,6 +3887,8 @@ private fun ShortVideoOverlay(
                     CoverImage(
                         drama.authorAvatar.ifEmpty { drama.coverUrl },
                         drama.author, Modifier.fillMaxSize(),
+                        // 44-52dp 头像按 512 解码纯浪费
+                        maxPixelSize = 160,
                     )
                 }
                 if (drama.author.isNotBlank()) {
@@ -4354,6 +4397,8 @@ private fun ShortCommentRow(
                         .ifEmpty { c.optString("authorAvatar") },
                     c.optString("nickname"),
                     Modifier.fillMaxSize(),
+                    // 36dp 评论头像
+                    maxPixelSize = 128,
                 )
             }
             Column(Modifier.weight(1f)) {
@@ -4382,6 +4427,8 @@ private fun ShortCommentRow(
                     ) {
                         CoverImage(
                             stickerUrl, "贴纸", Modifier.fillMaxSize(),
+                            // 72dp 贴纸小图
+                            maxPixelSize = 160,
                         )
                     }
                 }
@@ -4404,6 +4451,8 @@ private fun ShortCommentRow(
                                     CoverImage(
                                         url, "评论图片",
                                         Modifier.fillMaxSize(),
+                                        // 72dp 评论小图
+                                        maxPixelSize = 160,
                                     )
                                 }
                             }
@@ -4546,7 +4595,11 @@ private fun ShortProfileSheet(
                 Modifier.fillMaxWidth().height(110.dp)
                     .clip(RoundedCornerShape(14.dp)),
             ) {
-                CoverImage(cover, drama.author, Modifier.fillMaxSize())
+                // 主页背景全宽图，512 档不降
+                CoverImage(
+                    cover, drama.author, Modifier.fillMaxSize(),
+                    maxPixelSize = 512,
+                )
             }
             Spacer(Modifier.height(10.dp))
         }
@@ -4559,6 +4612,8 @@ private fun ShortProfileSheet(
                     p?.optString("avatar")?.ifEmpty { drama.authorAvatar }
                         ?: drama.authorAvatar,
                     drama.author, Modifier.fillMaxSize(),
+                    // 64dp 主页头像
+                    maxPixelSize = 160,
                 )
             }
             Column(Modifier.weight(1f)) {
@@ -4609,6 +4664,8 @@ private fun ShortProfileSheet(
                 ) {
                     CoverImage(
                         work.coverUrl, work.title, Modifier.fillMaxSize(),
+                        // 主页作品小格海报，同历史/收藏档
+                        maxPixelSize = 320,
                     )
                 }
             }

@@ -13,6 +13,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.lvguo.video.data.LowEndTier
+import com.lvguo.video.ui.isTvDevice
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mozilla.javascript.Context
@@ -170,9 +171,17 @@ class ModuleEngine(
     // 语义在闸内、池内队首优先），不冷建第 3/4 个 WebView
     // 抢内存；暖池门槛用 instanceLimit 派生，随档同步。
     private val lowEnd = LowEndTier.isLowEnd(appContext)
-    private val instanceLimit = if (lowEnd) 2 else INSTANCE_LIMIT
-    private val burstInstanceLimit =
-        if (lowEnd) 4 else BURST_INSTANCE_LIMIT
+    // TV 每实例一份 WebView 抢主线程建/求值/销毁，池
+    // 常态/峰值都压到 2 禁扩容；排队靠优先级，不冷建
+    // 第 3 个 WebView 与首屏/播放抢 CPU 内存
+    private val tvDevice = appContext.isTvDevice()
+    private val instanceLimit =
+        if (lowEnd || tvDevice) 2 else INSTANCE_LIMIT
+    private val burstInstanceLimit = when {
+        tvDevice -> 2
+        lowEnd -> 4
+        else -> BURST_INSTANCE_LIMIT
+    }
 
 
     // MARK: - 模块导出函数（对齐 iOS ModuleProvider）
