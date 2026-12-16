@@ -1,6 +1,8 @@
 package com.lvguo.video.ui
 
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.composed
+import androidx.compose.ui.zIndex
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -107,6 +109,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -287,6 +290,11 @@ fun CoverImage(
     /** 图到位后回报真实宽高比（1.12 瀑布流钳制用）；null = 不需要。 */
     onBitmapRatio: ((Float) -> Unit)? = null,
     placeholderIcon: LvIcon = LvIcon.PLAY,
+    /** TV 关淡入：焦点快速移动时每格一层 alpha 动画+离屏合成
+     * 是卡顿大头，电视上直接显图。 */
+    fade: Boolean = true,
+    /** 裁切对齐：hero 竖海报横裁时上部对齐少裁头。 */
+    alignment: Alignment = Alignment.Center,
 ) {
     var bitmap by remember(url) { mutableStateOf(CoverLoader.cached(url)) }
     var fadedIn by remember(url) {
@@ -319,7 +327,7 @@ fun CoverImage(
         }
     }
     val alphaState = animateFloatAsState(
-        targetValue = if (fadedIn) 1f else 0f,
+        targetValue = if (!fade || fadedIn) 1f else 0f,
         animationSpec = tween(150, easing = LvMotion.standard), // 262 淡入缩短，滑动中少占帧
         label = "coverFade",
     )
@@ -385,6 +393,7 @@ fun CoverImage(
                 ),
                 contentScale = if (fit) ContentScale.Fit
                 else ContentScale.Crop,
+                alignment = alignment,
             )
         } else {
             // iOS CoverFrameContent 占位：quaternary 底 + secondary 图标
@@ -394,6 +403,40 @@ fun CoverImage(
             )
         }
     }
+}
+
+/**
+ * TV 海报卡焦点（轻量版，替代 tvFocusHighlight 用在滚动面）：
+ * 原版 scale/elevation 用 by 委托在组合相位读，180ms 动画每帧
+ * 重组整卡 + 阴影逐帧重绘，盒子 GPU 弱必卡。这里 scale 只在
+ * graphicsLayer 块里读（绘制相位），阴影获焦静态 10dp 不动画，
+ * 描边保留，tvOS 浮起观感不变。
+ */
+private fun Modifier.tvCardFocus(shape: Shape): Modifier = composed {
+    var focused by remember { mutableStateOf(false) }
+    val scaleState = animateFloatAsState(
+        targetValue = if (focused) 1.07f else 1f,
+        animationSpec = tween(140),
+        label = "tvCardScale",
+    )
+    this
+        .onFocusChanged { focused = it.hasFocus }
+        .zIndex(if (focused) 1f else 0f)
+        .shadow(if (focused) 10.dp else 0.dp, shape, clip = false)
+        .border(
+            width = if (focused) 2.dp else 0.dp,
+            color = if (focused) {
+                Color.White.copy(alpha = 0.9f)
+            } else {
+                Color.Transparent
+            },
+            shape = shape,
+        )
+        .graphicsLayer {
+            val sc = scaleState.value
+            scaleX = sc
+            scaleY = sc
+        }
 }
 
 @Composable
@@ -419,8 +462,13 @@ fun DramaCard(
     // TV 三米外看标题放大到 15、副标题 12
     val coverRadius = if (effectiveVariableRatio) 10.dp else 14.dp
     Column(
-        modifier.tvFocusHighlight(RoundedCornerShape(14.dp))
-            .clickable { onClick() },
+        modifier.then(
+            if (isTv) {
+                Modifier.tvCardFocus(RoundedCornerShape(14.dp))
+            } else {
+                Modifier.tvFocusHighlight(RoundedCornerShape(14.dp))
+            },
+        ).clickable { onClick() },
     ) {
         Box {
             val ratioCallback = remember(effectiveVariableRatio) {
@@ -439,6 +487,10 @@ fun DramaCard(
                     )
                     .clip(RoundedCornerShape(coverRadius)),
                 blur = blurCover,
+                // TV 卡宽约 124dp，512 解码是
+                // 显示尺寸 2-3 倍，解码/上传/采样全浪费；320 足够
+                maxPixelSize = if (isTv) 320 else 512,
+                fade = !isTv,
                 onBitmapRatio = ratioCallback)
             if (progress > 0f) Box(Modifier.align(Alignment.BottomStart)
                 .clip(RoundedCornerShape(
@@ -448,9 +500,15 @@ fun DramaCard(
                 .background(MaterialTheme.colorScheme.primary))
         }
         Spacer(Modifier.height(6.dp))
-        Text(drama.title.ifBlank { "短剧" }, maxLines = 2, minLines = 2,
-            fontSize = if (isTv) 15.sp else 13.sp,
-            lineHeight = if (isTv) 20.sp else 18.sp,
+        // TV 深底：片名显式白色（跟主题会黑字不可见）、
+        // 1 行省略保行高齐；手机保持原 2 行主题色
+        Text(drama.title.ifBlank { "短剧" },
+            maxLines = if (isTv) 1 else 2,
+            minLines = if (isTv) 1 else 2,
+            fontSize = if (isTv) 14.sp else 13.sp,
+            lineHeight = if (isTv) 19.sp else 18.sp,
+            color = if (isTv) Color.White
+            else MaterialTheme.colorScheme.onSurface,
             overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
         val sub = remember(drama.totalEpisodes, drama.score, drama.year) {
             listOf(
@@ -462,7 +520,8 @@ fun DramaCard(
             sub, fontSize = if (isTv) 12.sp else 11.sp,
             lineHeight = if (isTv) 16.sp else 14.sp,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+            color = if (isTv) Color.White.copy(alpha = 0.65f)
+            else MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -780,7 +839,9 @@ fun HomeScreen(
     }
     var query by remember { mutableStateOf("") }
     val isTv = LocalIsTv.current
-    val columns = gridColumns() // span lambda 非 Composable，先捕获列数
+    // TV 一排 8 张（卡宽约 118-128dp）：gridColumns 给 TV 6 列
+    // 卡太大、首屏只露一行半；手机/平板保持原列数
+    val columns = if (isTv) 8 else gridColumns()
     // TV 短视频全屏：网格选片点开进全屏上下切条（用户拍板，
     // 不藏开关）；null = 网格态。切源/关短视频模式自动退出
     var tvShortIndex by remember { mutableStateOf<Int?>(null) }
@@ -863,6 +924,16 @@ fun HomeScreen(
     var tvBrowseGrid by remember(sourceId) { mutableStateOf(false) }
     var tvHeroDrama by remember(sourceId) {
         mutableStateOf<UiDrama?>(null)
+    }
+    // hero 跟随防抖：焦点快速横移时不逐格换全幅大图，
+    // 停稳 280ms 才切，横移过程零 hero 重组/解码
+    var tvHeroPending by remember(sourceId) {
+        mutableStateOf<UiDrama?>(null)
+    }
+    LaunchedEffect(tvHeroPending) {
+        val target = tvHeroPending ?: return@LaunchedEffect
+        kotlinx.coroutines.delay(280)
+        tvHeroDrama = target
     }
     val tvRowsState = remember { HomeGridStateCache.rows() }
     // 独立搜索页（2.1）：推入式全屏，返回键先退搜索页不退首页
@@ -1240,8 +1311,11 @@ fun HomeScreen(
             // 搜索回行首的 effect 在 HomeScreen 顶部。
             LazyRow(
                 state = categoryListState,
+                // TV 末尾留边距：最后一颗胶囊不贴边截断；
+                // LazyRow 本身可横滚，焦点移动自动滚入
                 contentPadding = PaddingValues(
-                    horizontal = if (isTv) 8.dp else 16.dp,
+                    start = if (isTv) 8.dp else 16.dp,
+                    end = if (isTv) 32.dp else 16.dp,
                 ),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -1295,8 +1369,13 @@ fun HomeScreen(
                 // TV 页头与分类并一行：源名 + 分类胶囊 + 搜索钮，
                 // 省一整行高给网格（1080p 多露一行海报）
                 Row(
+                    // 分类胶囊在 weight 区内横滚，行式/网格与
+                    // 搜索钮在区外固定可见；右侧留 16dp 不贴边
                     Modifier.fillMaxWidth()
-                        .padding(start = 16.dp, top = 4.dp, bottom = 2.dp),
+                        .padding(
+                            start = 16.dp, end = 16.dp,
+                            top = 4.dp, bottom = 2.dp,
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -1306,9 +1385,9 @@ fun HomeScreen(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Box(Modifier.weight(1f)) {
-                        // 行式墙时分类行在 hero 下方，页头只留
-                        // 网格浏览时的分类胶囊
-                        if (!shortVideoMode && tvBrowseGrid) HomeChips()
+                        // 分类胶囊并入页头一行，行式墙首屏
+                        // 不再被 hero 下的分类行吃掉一整行高
+                        if (!shortVideoMode) HomeChips()
                     }
                     GlassChip(
                         if (tvBrowseGrid) "行式" else "网格",
@@ -1993,26 +2072,32 @@ fun HomeScreen(
             // + 横向行式海报墙。继续观看/收藏只在非短视频模式
             // 出现（短剧/短视频严格区分不串行）；行数据全是
             // 现有列表，不新增源请求、不合成分类
-            val hero = tvHeroDrama?.takeIf { h ->
-                items.any { it.id == h.id } ||
-                    historyDramas.any { it.id == h.id } ||
-                    favoriteDramas.any { it.id == h.id }
-            } ?: items.first()
+            val hero = remember(
+                tvHeroDrama, items, historyDramas, favoriteDramas,
+            ) {
+                tvHeroDrama?.takeIf { h ->
+                    items.any { it.id == h.id } ||
+                        historyDramas.any { it.id == h.id } ||
+                        favoriteDramas.any { it.id == h.id }
+                } ?: items.first()
+            }
             LazyColumn(
                 state = tvRowsState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 32.dp),
-                verticalArrangement = Arrangement.spacedBy(22.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 item(key = "tv-hero") {
                     Box(
-                        Modifier.fillMaxWidth().height(300.dp)
+                        Modifier.fillMaxWidth().height(210.dp)
                             .clip(RoundedCornerShape(20.dp)),
                     ) {
                         CoverImage(
                             hero.coverUrl, hero.title,
                             Modifier.fillMaxSize(),
-                            blur = blurCovers, maxPixelSize = 1080,
+                            blur = blurCovers, maxPixelSize = 720,
+                            fade = false,
+                            alignment = Alignment.TopCenter,
                         )
                         Box(
                             Modifier.fillMaxSize().drawWithCache {
@@ -2030,13 +2115,13 @@ fun HomeScreen(
                         Column(
                             Modifier.align(Alignment.BottomStart)
                                 .fillMaxWidth(0.72f)
-                                .padding(start = 32.dp, bottom = 26.dp),
+                                .padding(start = 32.dp, bottom = 18.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
                                 hero.title.ifBlank { "短剧" },
-                                color = Color.White, fontSize = 36.sp,
-                                lineHeight = 42.sp,
+                                color = Color.White, fontSize = 30.sp,
+                                lineHeight = 36.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
@@ -2067,8 +2152,8 @@ fun HomeScreen(
                                 Text(
                                     heroDesc, color = Color.White
                                         .copy(alpha = 0.88f),
-                                    fontSize = 15.sp, lineHeight = 21.sp,
-                                    maxLines = 2,
+                                    fontSize = 14.sp, lineHeight = 19.sp,
+                                    maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
@@ -2127,10 +2212,7 @@ fun HomeScreen(
                         }
                     }
                 }
-                if (!shortVideoMode) {
-                    item(key = "tv-chips") { HomeChips() }
-                }
-                // 行式墙：一行一个 LazyRow，卡宽 152dp，
+                // 行式墙：一行一个 LazyRow，卡宽 124dp，
                 // 聚焦放大浮起并把 hero 切到聚焦条
                 fun rowItems(
                     title: String,
@@ -2144,10 +2226,11 @@ fun HomeScreen(
                             title to {
                                 Column(
                                     verticalArrangement =
-                                        Arrangement.spacedBy(10.dp),
+                                        Arrangement.spacedBy(6.dp),
                                 ) {
                                     Text(
-                                        title, fontSize = 20.sp,
+                                        title, fontSize = 18.sp,
+                                        color = Color.White,
                                         fontWeight = FontWeight.Bold,
                                         modifier = Modifier
                                             .padding(start = 8.dp),
@@ -2155,7 +2238,7 @@ fun HomeScreen(
                                     LazyRow(
                                         contentPadding = PaddingValues(
                                             horizontal = 8.dp,
-                                            vertical = 10.dp,
+                                            vertical = 6.dp,
                                         ),
                                         horizontalArrangement =
                                             Arrangement.spacedBy(16.dp),
@@ -2168,10 +2251,10 @@ fun HomeScreen(
                                                 drama,
                                                 blurCover = blurCovers,
                                                 modifier = Modifier
-                                                    .width(152.dp)
+                                                    .width(124.dp)
                                                     .onFocusChanged {
                                                         if (it.hasFocus) {
-                                                            tvHeroDrama =
+                                                            tvHeroPending =
                                                                 drama
                                                         }
                                                     }
@@ -4395,7 +4478,7 @@ private fun ShortProfileSheet(
             fontSize = 15.sp, fontWeight = FontWeight.Bold,
         )
         LazyVerticalGrid(
-            GridCells.Fixed(if (LocalIsTv.current) 6 else 3),
+            GridCells.Fixed(if (LocalIsTv.current) 8 else 3),
             Modifier.weight(1f),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),

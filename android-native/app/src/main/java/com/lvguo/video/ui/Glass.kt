@@ -121,7 +121,10 @@ object LvMotion {
 /** 入场动画：淡入+上浮+微缩放，graphicsLayer 读值不逐帧重组。 */
 @Composable
 fun Modifier.lvEntrance(): Modifier {
-    val reduced = lvMotionDuration(LvMotion.MEDIUM) == 0
+    // TV：入场动画整批卡片同时跑 spring，低端 GPU 掉帧，
+    // 直接静态呈现（手机不变）
+    val reduced = LocalIsTv.current ||
+        lvMotionDuration(LvMotion.MEDIUM) == 0
     val progress = remember { Animatable(if (reduced) 1f else 0.3f) } // 289防白闪
     LaunchedEffect(reduced) {
         if (!reduced) progress.animateTo(1f, LvMotion.springSoft)
@@ -324,11 +327,14 @@ fun Modifier.glassSurface(
     dense: Boolean = false,
 ): Modifier {
     val dark = glassDark()
+    val isTv = LocalIsTv.current
     val shadowColor = Color.Black.copy(alpha = if (dark) 0.22f else 0.14f) // 307 实体感交阴影
     val gradient = remember(dark) { glassGradientColorsFor(dark) }
     var m = this
+        // TV：无阴影（每胶囊/浮层一层软阴影，滚动时整屏
+        // 重绘）；实体半透明面+描边定边，手机阴影不变
         .shadow(
-            elevation, shape, clip = false,
+            if (isTv) 0.dp else elevation, shape, clip = false,
             ambientColor = shadowColor, spotColor = shadowColor,
         )
         .clip(shape)
@@ -352,18 +358,26 @@ fun Modifier.glassSurface(
                 drawRect(
                     if (dark) Color(0xFF232328)
                     else Color(0xFFF2F2F4),
+                    // TV 实体化：无 backdrop 模糊时半透面压在
+                    // 滚动海报上既透字又逼 GPU 逐帧混合，抬高
+                    // 不透明度近实体
                     alpha = when {
+                        isTv && solid -> 0.96f
+                        isTv && dense -> 0.92f
+                        isTv -> 0.88f
                         solid -> 0.68f
                         dense -> 0.52f
                         else -> 0.44f
                     },
                 )
-                drawRect(faceBrush)
+                // TV 跳过顶部柔光渐变层（少一层混合）
+                if (!isTv) drawRect(faceBrush)
                 // 描边同理走有限终点（旧 border 渐变 endY=∞）
                 drawGlassBorder(shape, dark, borderBrush)
             }
         }
-    if (specular) m = m.specularOverlay(shape, dark)
+    // TV 不叠 specular（4 层渐变绘制/面）
+    if (specular && !isTv) m = m.specularOverlay(shape, dark)
     return m
 }
 
@@ -392,7 +406,9 @@ fun GlassChip(
 ) {
     val shape = RoundedCornerShape(50)
     val dark = glassDark()
-    val morphMs = lvMotionDuration(LvMotion.MEDIUM)
+    // TV 选中态硬切：颜色动画逐帧重组胶囊，遥控连移时叠加掉帧
+    val morphMs = if (LocalIsTv.current) 0
+    else lvMotionDuration(LvMotion.MEDIUM)
     val face by animateColorAsState(
         targetValue = if (selected) {
             if (dark) Color.White.copy(alpha = if (dense) 0.28f else 0.22f)
@@ -539,12 +555,15 @@ fun GlassBottomBar(
     )
     val dark = glassDark()
     val bg = MaterialTheme.colorScheme.background
-    val realBlur = Build.VERSION.SDK_INT >= 31
+    val isTv = LocalIsTv.current
+    // TV 禁 Haze backdrop 模糊：18dp 模糊压在滚动网格上
+    // 每帧全屏采样，低端盒子卡顿主因；走实体玻璃面
+    val realBlur = !isTv && Build.VERSION.SDK_INT >= 31
     var m = Modifier
         .navigationBarsPadding()
         .padding(start = 20.dp, end = 20.dp, bottom = 10.dp) // 301 微信式悬浮胶囊边距
         .shadow(
-            8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
+            if (isTv) 0.dp else 8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
             ambientColor = Color.Black.copy(alpha = if (dark) 0.25f else 0.12f),
             spotColor = Color.Black.copy(alpha = if (dark) 0.25f else 0.12f),
         )
@@ -570,12 +589,12 @@ fun GlassBottomBar(
             noiseFactor = 0.02f,
         )
     }
-    m = if (hazeState != null) {
+    m = if (hazeState != null && !isTv) {
         m.hazeEffect(state = hazeState, style = hazeStyle)
     } else {
         m.glassSurface(shape, elevation = 0.dp, specular = true, dense = true) // 307 首页底栏假玻璃半透灰白，同微信胶囊，不再 .94 全白
     }
-    if (hazeState != null) {
+    if (hazeState != null && !isTv) {
         // 有限终点描边（旧 border 渐变 endY=∞，同 glassSurface）；
         // 非 Haze 路径 glassSurface 内已画，不重复
         m = m.drawWithContent {
@@ -585,7 +604,7 @@ fun GlassBottomBar(
     }
     // Haze 路径没走 glassSurface，specular 层（含色散边+入场光扫）
     // 在此补上；非 Haze 路径已在 glassSurface 内叠过，不重复
-    if (hazeState != null) m = m.specularOverlay(shape, dark)
+    if (hazeState != null && !isTv) m = m.specularOverlay(shape, dark)
     BoxWithConstraints(m) {
         if (tabCount > 0) {
             val segment = maxWidth / tabCount
@@ -602,8 +621,9 @@ fun GlassBottomBar(
                 },
                 // 277 导航切换：弹簧滑动（微回弹不抖），
                 // 减动效时 lvMotionDuration 归零走 tween
-                animationSpec = if (dragXPx >= 0f) {
-                    tween(0)
+                animationSpec = if (dragXPx >= 0f || isTv) {
+                    // TV 药丸直达不弹簧（逐帧 offset 重绘）
+                    tween(if (isTv) 120 else 0)
                 } else if (lvMotionDuration(LvMotion.INDICATOR) == 0) {
                     tween(0)
                 } else {
@@ -692,7 +712,11 @@ fun GlassBottomBar(
         val densityForScale = LocalDensity.current
         val settledPos by animateFloatAsState(
             targetValue = selectedIndex.coerceAtLeast(0).toFloat(),
-            animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
+            animationSpec = if (isTv ||
+                lvMotionDuration(LvMotion.SHORT) == 0
+            ) {
+                // TV 按钮不做距离缩放动画（settledPos 逐帧
+                // 重组整栏）；scaleFor 静态按选中格算
                 tween(0)
             } else {
                 spring(

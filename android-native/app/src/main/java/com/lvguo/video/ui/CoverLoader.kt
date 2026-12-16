@@ -72,6 +72,10 @@ object CoverLoader {
 
     @Volatile
     private var downloadSemaphore = Semaphore(DOWNLOAD_CONCURRENCY)
+    // 解码是 CPU 活：与下载分开封顶 3 路（低端 2），
+    // TV 聚焦连切 hero 时不再多路 1080 解码同时抢核卡界面
+    @Volatile
+    private var decodeSemaphore = Semaphore(3)
     private val storesSinceTrim = AtomicInteger(0)
 
     /** App 启动时调一次：定磁盘目录 + 后台清扫超限（对齐 iOS init）。 */
@@ -82,6 +86,7 @@ object CoverLoader {
             prefetchLimit = 12
             prefetchConcurrency = 3
             downloadSemaphore = Semaphore(4)
+            decodeSemaphore = Semaphore(2)
             val lowMemoryLimit = (Runtime.getRuntime()
                 .maxMemory() / 8)
                 .coerceIn(8L shl 20, 48L shl 20).toInt()
@@ -94,8 +99,12 @@ object CoverLoader {
     }
 
     /** 内存命中同步取（命中时调用方不淡入，避免滚动复用反复闪烁）。 */
+    private fun cacheKey(url: String, maxPixelSize: Int): String =
+        if (maxPixelSize > 512) "$url#big" else url
+
     fun cached(url: String): Bitmap? =
-        if (url.isBlank()) null else memory.get(url)
+        if (url.isBlank()) null
+        else memory.get("$url#big") ?: memory.get(url)
 
     /**
      * 取图：内存 → 自建磁盘层 → 网络（回填两层）。
@@ -105,22 +114,30 @@ object CoverLoader {
         if (url.isBlank()) return null
         // 261: 命中小图不满足目标长边时继续走磁盘重解码
         // 升级（旧版网格 512 入缓存后 feed 720 恒糊）
-        memory.get(url)?.let {
-            if (maxOf(it.width, it.height) >= maxPixelSize) return it
+        // TV hero 上限 960：1080p 屏海报占半屏足够，
+        // 再大只多解码/GPU 上传成本（聚焦连切卡顿源）
+        val target = maxPixelSize.coerceAtMost(960)
+        val key = cacheKey(url, target)
+        memory.get(key)?.let {
+            // 大图键只由大图请求写入，命中即已是该档最好结果
+            // （源图本身小于目标时不反复重解码）
+            if (key != url || maxOf(it.width, it.height) >= target) {
+                return it
+            }
         }
-        val deferred = inFlight.computeIfAbsent(url) {
-            scope.async { loadUncached(url, maxPixelSize) }
+        val deferred = inFlight.computeIfAbsent(key) {
+            scope.async { loadUncached(url, key, target) }
         }
         return try {
             deferred.await()
         } finally {
-            // 只有创建者清得掉自己的登记；等待者 remove 比对失败无害
-            inFlight.remove(url, deferred)
+            inFlight.remove(key, deferred)
         }
     }
 
     private suspend fun loadUncached(
         url: String,
+        key: String,
         maxPixelSize: Int,
     ): Bitmap? {
         return try {
@@ -128,10 +145,10 @@ object CoverLoader {
                 ?: downloadSemaphore.withPermit { download(url) }
                     ?.also { storeDiskData(url, it) }
                 ?: return null
-            val bitmap = downsampled(bytes, maxPixelSize)
-                ?: return null
-            // 回填内存缓存在任务内完成：等待者醒来前缓存已就绪
-            memory.put(url, bitmap)
+            val bitmap = decodeSemaphore.withPermit {
+                downsampled(bytes, maxPixelSize)
+            } ?: return null
+            memory.put(key, bitmap)
             bitmap
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -147,14 +164,14 @@ object CoverLoader {
     fun prefetch(urls: List<String>) {
         val pending = urls.filter { it.isNotBlank() }
             .distinct()
-            .filter { memory.get(it) == null }
+            .filter { cached(it) == null }
             .take(prefetchLimit)
         if (pending.isEmpty()) return
         scope.launch {
             val semaphore = Semaphore(prefetchConcurrency)
             pending.forEach { url ->
                 launch {
-                    semaphore.withPermit { load(url, 512) }
+                    semaphore.withPermit { load(url, 384) }
                 }
             }
         }
@@ -281,11 +298,16 @@ object CoverLoader {
             height /= 2
             sample *= 2
         }
-        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            if (maxPixelSize <= 512) {
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+        }
         val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size, options)
             ?: return null
         val longest = maxOf(bitmap.width, bitmap.height)
-        if (longest <= maxPixelSize) return bitmap
+        if (longest <= maxPixelSize * 13 / 10) return bitmap
         val scale = maxPixelSize.toFloat() / longest
         val scaled = Bitmap.createScaledBitmap(
             bitmap,

@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -172,22 +173,30 @@ fun LoginWebViewScreen(
             // 343 MainActivity 登录页已排除 IME，这里单次
             // imePadding 收缩，键盘不盖验证码行/登录按钮
             .imePadding()
-            .lvEntrance(),
+            .then(if (isTv) Modifier else Modifier.lvEntrance()),
     ) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            Modifier.fillMaxWidth().padding(
+                horizontal = if (isTv) 32.dp else 16.dp,
+                vertical = if (isTv) 6.dp else 8.dp,
+            ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 Modifier.tvInitialFocus()
                     .tvFocusHighlight(RoundedCornerShape(50))
-                    .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                    .glassSurface(RoundedCornerShape(50), elevation = if (isTv) 0.dp else 2.dp)
                     .clickable { closeWithCookies() }
                     .padding(horizontal = 14.dp, vertical = 11.dp)
             ) { Text("完成", fontSize = 15.sp, fontWeight = FontWeight.Medium) }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text("$moduleName 登录", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                Text(
+                    "$moduleName 登录", fontWeight = FontWeight.SemiBold,
+                    fontSize = 17.sp,
+                    color = if (isTv) Color.White
+                    else MaterialTheme.colorScheme.onSurface,
+                )
                 Text(
                     loadError.ifEmpty {
                         if (isTv) {
@@ -1219,7 +1228,7 @@ private fun TvSmsLoginBody(
                 Box(
                     Modifier.weight(1f).height(56.dp)
                         .tvFocusHighlight(RoundedCornerShape(12.dp))
-                        .glassSurface(RoundedCornerShape(12.dp), elevation = 2.dp)
+                        .glassSurface(RoundedCornerShape(12.dp), elevation = 0.dp)
                         .clickable(enabled = !busy) { onSelectField(isCode) }
                         .padding(horizontal = 12.dp),
                     contentAlignment = Alignment.CenterStart,
@@ -1296,6 +1305,7 @@ fun DiagnosticsScreen(
     onBackup: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val isTv = LocalIsTv.current
     var crashText by remember { mutableStateOf("") }
     // 自动更新共享流程（同启动/「我的」）：手动查、查到即下
     val updateFlow = rememberUpdateFlow()
@@ -1304,9 +1314,15 @@ fun DiagnosticsScreen(
             CrashReporter.pendingText(context)
         }
     }
-    Column(Modifier.fillMaxSize().lvEntrance()) {
+    Column(
+        Modifier.fillMaxSize()
+            .then(if (isTv) Modifier else Modifier.lvEntrance()),
+    ) {
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            Modifier.fillMaxWidth().padding(
+                horizontal = if (isTv) 32.dp else 16.dp,
+                vertical = 8.dp,
+            ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // TV 焦点死角修补：返回钮初始焦点+焦点环，
@@ -1315,15 +1331,21 @@ fun DiagnosticsScreen(
                 Modifier.size(44.dp)
                     .tvInitialFocus()
                     .tvFocusHighlight(RoundedCornerShape(50))
-                    .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                    .glassSurface(RoundedCornerShape(50), elevation = if (isTv) 0.dp else 2.dp)
                     .clickable { onBack() },
                 contentAlignment = Alignment.Center,
             ) { LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface) }
             Spacer(Modifier.width(10.dp))
-            Text("诊断", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            Text(
+                "诊断", fontSize = 19.sp, fontWeight = FontWeight.Bold,
+                color = if (isTv) Color.White
+                else MaterialTheme.colorScheme.onSurface,
+            )
         }
         Column(
             Modifier.fillMaxSize()
+                // TV 诊断卡限宽居中，不拉满全屏
+                .padding(horizontal = if (isTv) 120.dp else 0.dp)
                 .verticalScroll(rememberScrollState()),
         ) {
             GlassCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
@@ -1430,7 +1452,7 @@ fun DiagnosticsScreen(
                     }
                 }
             }
-            Spacer(Modifier.height(96.dp))
+            Spacer(Modifier.height(if (isTv) 32.dp else 96.dp))
         }
     }
 }
@@ -1564,7 +1586,10 @@ fun WebPlaybackScreen(
     ) {
         if (showTopBar) Row(
             Modifier.fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .padding(
+                    horizontal = if (isTv) 24.dp else 8.dp,
+                    vertical = 4.dp,
+                ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TextButton(

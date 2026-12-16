@@ -4,7 +4,6 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.border
@@ -18,8 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -137,33 +135,33 @@ fun Modifier.tvBlockFocus(blocked: Boolean): Modifier =
 // 用 composed 而非 @Composable：调用点含 forEach 等非组合 lambda，@Composable 扩展在那里未解析。
 fun Modifier.tvFocusHighlight(shape: Shape = RoundedCornerShape(12.dp)): Modifier = composed {
     var focused by remember { mutableStateOf(false) }
-    // tvOS 式焦点：放大 1.09 + 阴影浮起 + 细描边，全部
-    // 180ms 平滑动画不硬切；获焦抬 zIndex 压住邻卡。
+    // TV 低端 GPU：焦点只做 graphicsLayer 缩放（动画值在
+    // layer 块读，不逐帧重组/重排）+ 常驻 2dp 描边换色。
+    // 删 18dp 动画阴影——阴影逐帧重绘是网格焦点移动卡顿
+    // 主因；浮起感靠放大+zIndex+亮描边。120ms 跟手。
     // 手机触摸不产生焦点，表现与原来一致
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.09f else 1f,
-        animationSpec = tween(180),
+    val scale = animateFloatAsState(
+        targetValue = if (focused) 1.06f else 1f,
+        animationSpec = tween(120),
         label = "tvFocusScale",
-    )
-    val elevation by animateDpAsState(
-        targetValue = if (focused) 18.dp else 0.dp,
-        animationSpec = tween(180),
-        label = "tvFocusShadow",
     )
     this
         .onFocusChanged { focused = it.hasFocus }
         .zIndex(if (focused) 1f else 0f)
-        .shadow(elevation, shape, clip = false)
         .border(
-            width = if (focused) 2.dp else 0.dp,
+            // TV 常驻 2dp 只换色不改布局；手机保持 0 不回归
+            width = if (LocalIsTv.current) 2.dp else 0.dp,
             color = if (focused) {
-                Color.White.copy(alpha = 0.9f)
+                Color.White.copy(alpha = 0.95f)
             } else {
                 Color.Transparent
             },
             shape = shape,
         )
-        .scale(scale)
+        .graphicsLayer {
+            scaleX = scale.value
+            scaleY = scale.value
+        }
 }
 
 /**

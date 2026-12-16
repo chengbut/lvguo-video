@@ -73,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.input.pointer.pointerInput
@@ -422,7 +423,10 @@ private fun LvPageTransition(
     scaleFrom: Float = 0.97f,
     content: @Composable () -> Unit,
 ) {
-    val reduced = lvMotionDuration(LvMotion.MEDIUM) == 0
+    // TV 低端盒子整页弹簧缩放/位移逐帧重绘全屏，界面卡顿
+    // 主因之一：TV 直接到位不跑转场动画（手机不变）
+    val reduced = LocalIsTv.current ||
+        lvMotionDuration(LvMotion.MEDIUM) == 0
     // 按 key 记 Animatable：切页新页首帧即 0，不等 effect
     // snap 闪一帧全不透明；退出时 key 不变不重置
     val progress = remember(transitionKey) {
@@ -622,13 +626,16 @@ fun LvguoApp(
         else -> LocalConfiguration.current.uiMode and
             Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
     }
-    val seed = seedColor(settings.themeColor)
-    val isWhiteTheme = settings.themeColor == "white"
+    // TV 恒深色且忽略全部外观设置（外观档/主题色/动态
+    // 取色/纯黑）：选过浅色也不乱，配色固定深色中性
+    val seed = if (isTv) Color.White
+        else seedColor(settings.themeColor)
+    val isWhiteTheme = isTv || settings.themeColor == "white"
     // 系统取色（9.3）：Android 12+ 且 followSystemColor 开时 primary
     // 一族取系统动态色；背景/面仍守 iOS 系统色（下方 copy 覆盖），
     // 预设色板在开关关时照常生效。iOS 无此 API（开关禁用），
     // Android 独有能力，默认关不改变现有外观
-    val dynamicScheme = if (appearanceKeys.second &&
+    val dynamicScheme = if (!isTv && appearanceKeys.second &&
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     ) {
         if (dark) dynamicDarkColorScheme(context)
@@ -647,7 +654,10 @@ fun LvguoApp(
         else -> seed
     }
     // 对照 iOS 系统色：浅色分组底 #F2F2F7/白面，深色黑底/#1C1C1E 面
-    val scheme = baseScheme.copy(
+    val scheme = remember(
+        baseScheme, primary, dynamicScheme, isWhiteTheme, dark,
+        seed, settings.pureBlack, isTv,
+    ) { baseScheme.copy(
         primary = primary,
         onPrimary = when {
             dynamicScheme != null -> dynamicScheme.onPrimary
@@ -666,7 +676,7 @@ fun LvguoApp(
             else -> seed
         },
         background = when {
-            dark && settings.pureBlack -> Color.Black
+            dark && settings.pureBlack && !isTv -> Color.Black
             dark -> Color(0xFF0B0B0F) // 261: 纯黑开关旧版两分支同色无效
             else -> Color(0xFFF2F2F7)
         },
@@ -674,7 +684,7 @@ fun LvguoApp(
         onSurface = if (dark) Color.White else Color.Black,
         onSurfaceVariant = if (dark) Color(0xFF98989F) else Color(0xFF6C6C70),
         surfaceVariant = if (dark) Color(0xFF2C2C2E) else Color(0xFFE5E5EA),
-    )
+    ) }
     // 298 界面方向：非播放界面按自定义锁定横/竖/自动；
     // 进播放页后交给 PlayerScreen 自管（横版默认竖屏可切
     // 横屏、竖版锁竖屏），这里不抢。退播放页 playRequest
@@ -697,8 +707,10 @@ fun LvguoApp(
             else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
-    val visibleTabs = Tab.entries.filter {
-        it != Tab.HISTORY || settings.historyTab
+    val visibleTabs = remember(settings.historyTab) {
+        Tab.entries.filter {
+            it != Tab.HISTORY || settings.historyTab
+        }
     }
     LaunchedEffect(settings.historyTab) {
         if (!settings.historyTab && tab == Tab.HISTORY) tab = Tab.HOME
@@ -1062,12 +1074,13 @@ fun LvguoApp(
           ) {
             // TV tvOS 式顶部导航：居中横排胶囊，焦点放大浮起，
             // 替代左侧 NavigationRail；冷启动初始焦点落选中项。
-            // 详情页是 tvOS 子页：藏顶部导航，焦点只在详情内
-            // （播放钮初始焦点），BACK 走既有 BackHandler 退
-            // 详情、落回原卡，不与导航串焦；资源/诊断等其他
-            // 子页保持现状（导航仍在，返回钮有初始焦点）
+            // 子页（详情/资源/诊断/网页播放）是 tvOS 子页：
+            // 藏顶部导航，焦点只在子页内（返回/播放钮初始
+            // 焦点），BACK 走既有 BackHandler 退子页，不与
+            // 导航串焦、顶栏不压子页内容
             if (isTv && playRequest == null && login == null &&
-                !tvShortFullscreen && detailDrama == null
+                !tvShortFullscreen && noSubPage &&
+                appState.webPlayRequest == null
             ) {
                 Row(
                     Modifier.fillMaxWidth().padding(bottom = 10.dp),
@@ -1174,14 +1187,25 @@ fun LvguoApp(
                         }
                     )
                     // 279 feed沉浸时不录hazeSource：整页离屏录制含Pager滑动必掉帧，底栏此时假玻璃
-                    .then(if (immersive) Modifier else Modifier.hazeSource(hazeState))
+                    .then(
+                        // TV 无悬浮底栏用 haze，整页离屏录制
+                        // 纯浪费且每帧重录：TV 关（手机不变）
+                        if (immersive || isTv) Modifier
+                        else Modifier.hazeSource(hazeState),
+                    )
             ) {
                 val req = playRequest
                 val detail = detailDrama
                 when {
                     // 已登录守卫命中时不开页（见上
                     // loginSlotLoggedIn），落回下层页面
-                    login != null && !loginSlotLoggedIn ->
+                    login != null && !loginSlotLoggedIn -> Box(
+                        Modifier.fillMaxSize().then(
+                            if (isTv) Modifier.background(
+                                Color(0xFF0B0B0F),
+                            ) else Modifier,
+                        ),
+                    ) {
                         LoginWebViewScreen(
                         moduleName = login.moduleName,
                         url = login.url,
@@ -1190,8 +1214,15 @@ fun LvguoApp(
                         onClose = { cookie, ua ->
                             appState.onLoginClosed(cookie, ua)
                         },
-                    )
-                    appState.webPlayRequest != null -> {
+                        )
+                    }
+                    appState.webPlayRequest != null -> Box(
+                        Modifier.fillMaxSize().then(
+                            if (isTv) Modifier.background(
+                                Color(0xFF0B0B0F),
+                            ) else Modifier,
+                        ),
+                    ) {
                         val web = appState.webPlayRequest!!
                         WebPlaybackScreen(
                             title = appState.webPlayTitle,
@@ -1373,14 +1404,29 @@ fun LvguoApp(
                         )
                         }
                     }
-                    showDiagnostics -> DiagnosticsScreen(
+                    showDiagnostics -> Box(
+                        Modifier.fillMaxSize().then(
+                            if (isTv) Modifier.background(
+                                Color(0xFF0B0B0F),
+                            ) else Modifier,
+                        ),
+                    ) {
+                        DiagnosticsScreen(
                         text = appState.diagnosticsText,
                         onBack = { showDiagnostics = false },
                         onRefresh = { appState.refreshDiagnostics() },
                         onClearCache = { appState.clearCache() },
                         onBackup = { appState.exportBackup() },
-                    )
-                    showResources -> ResourcesScreen(
+                        )
+                    }
+                    showResources -> Box(
+                        Modifier.fillMaxSize().then(
+                            if (isTv) Modifier.background(
+                                Color(0xFF0B0B0F),
+                            ) else Modifier,
+                        ),
+                    ) {
+                        ResourcesScreen(
                         modules = appState.modules,
                         moduleHomeModes = appState.moduleHomeModes,
                         onBack = { showResources = false },
@@ -1412,8 +1458,15 @@ fun LvguoApp(
                         onSetShortVideoMode = { m, on ->
                             appState.setShortVideoMode(m.id, on)
                         },
-                    )
-                    detail != null -> {
+                        )
+                    }
+                    detail != null -> Box(
+                        Modifier.fillMaxSize().then(
+                            if (isTv) Modifier.background(
+                                Color(0xFF0B0B0F),
+                            ) else Modifier,
+                        ),
+                    ) {
                         val last = appState.historyItems
                             .firstOrNull { it.drama.id == detail.id }
                         // 286 小窗正播本剧时详情同步以小窗
@@ -1555,6 +1608,20 @@ fun LvguoApp(
                                 // 指针屏障只挡触摸，D-pad 仍能
                                 // 聚焦看不见的卡片误触发
                                 .tvBlockFocus(isTv && tab != Tab.HOME)
+                                // TV 非首页时保活首页不绘制
+                                // （组合/状态保留，draw 阶段读
+                                // tab 只失效绘制不重组）
+                                .then(
+                                    if (isTv) {
+                                        Modifier.drawWithContent {
+                                            if (tab == Tab.HOME) {
+                                                drawContent()
+                                            }
+                                        }
+                                    } else {
+                                        Modifier
+                                    },
+                                )
                                 .then(
                                     if (tab == Tab.HOME) Modifier
                                     else Modifier.clearAndSetSemantics { },
@@ -1572,11 +1639,21 @@ fun LvguoApp(
                             initialMode = appState.homeMode,
                             shortVideoMode = appState.shortVideoMode,
                             // TV tvOS 行式墙：继续观看/收藏行
-                            historyDramas = appState.historyItems
-                                .map { it.drama }.distinctBy { it.id },
-                            favoriteDramas = appState.historyItems
-                                .filter { it.favorite }
-                                .map { it.drama }.distinctBy { it.id },
+                            historyDramas = remember(
+                                appState.historyItems,
+                            ) {
+                                appState.historyItems
+                                    .map { it.drama }
+                                    .distinctBy { it.id }
+                            },
+                            favoriteDramas = remember(
+                                appState.historyItems,
+                            ) {
+                                appState.historyItems
+                                    .filter { it.favorite }
+                                    .map { it.drama }
+                                    .distinctBy { it.id }
+                            },
                             onShortVideoAction = { drama, action, extra, cb ->
                                 appState.shortVideoActionJson(
                                     drama, action, extra, cb,
@@ -1689,7 +1766,7 @@ fun LvguoApp(
                             modifier = Modifier.fillMaxSize()
                                 .zIndex(1f),
                             enter = fadeIn(
-                                if (pageMotionReduced) {
+                                if (pageMotionReduced || isTv) {
                                     tween<Float>(0)
                                 } else {
                                     spring<Float>(
@@ -1700,7 +1777,7 @@ fun LvguoApp(
                                 },
                             ),
                             exit = fadeOut(
-                                if (pageMotionReduced) {
+                                if (pageMotionReduced || isTv) {
                                     tween<Float>(0)
                                 } else {
                                     spring<Float>(
@@ -1710,7 +1787,7 @@ fun LvguoApp(
                                     )
                                 },
                             ) + slideOutVertically(
-                                if (pageMotionReduced) {
+                                if (pageMotionReduced || isTv) {
                                     tween<IntOffset>(0)
                                 } else {
                                     spring<IntOffset>(
@@ -1720,7 +1797,7 @@ fun LvguoApp(
                                     )
                                 },
                             ) { it / 24 } + scaleOut(
-                                if (pageMotionReduced) {
+                                if (pageMotionReduced || isTv) {
                                     tween<Float>(0)
                                 } else {
                                     spring<Float>(
@@ -1804,9 +1881,29 @@ fun LvguoApp(
                             },
                         )
                         Tab.MINE -> MineScreen(
-                            settings = settings,
+                            // TV 外观恒深色：传深色副本让设置页
+                            // 显示/直读都按深色，回写时还原原
+                            // 外观字段，不把强制值落盘
+                            settings = if (isTv) {
+                                settings.copy(appearance = "深色")
+                            } else {
+                                settings
+                            },
                             modules = appState.modules,
-                            onSettingsChange = { appState.updateSettings(it) },
+                            onSettingsChange = {
+                                appState.updateSettings(
+                                    if (isTv) {
+                                        it.copy(
+                                            appearance =
+                                                settings.appearance,
+                                            themeColor =
+                                                settings.themeColor,
+                                        )
+                                    } else {
+                                        it
+                                    },
+                                )
+                            },
                             onOpenResources = { showResources = true },
                             onModuleLogin = { appState.moduleAccountAction(it) },
                             onModuleAccountLogin = { m, accountId, name ->
@@ -1889,10 +1986,6 @@ fun LvguoApp(
                                     m.id, action, extra, cb,
                                 )
                             },
-                            devices = appState.devices,
-                            devicesLoading = appState.devicesLoading,
-                            devicesError = appState.devicesError,
-                            onLoadDevices = { appState.loadDevices() },
                         )
                         }
                         }
@@ -2063,8 +2156,8 @@ fun LvguoApp(
               animationSpec = tween(700),
               label = "shortNavAlpha",
           )
-          AnimatedVisibility(
-              visible = !isTv && playRequest == null && login == null && noSubPage && !shortSheetOpen, // 256: 进详情等子页藏底栏，免盖详情底部播放胶囊（iOS push 藏 tab bar）
+          if (!isTv) AnimatedVisibility(
+              visible = playRequest == null && login == null && noSubPage && !shortSheetOpen, // 256: 进详情等子页藏底栏，免盖详情底部播放胶囊（iOS push 藏 tab bar）
               modifier = Modifier.align(Alignment.BottomCenter)
                   .graphicsLayer { alpha = navAlpha },
               // 262: 底栏显隐 350/300->250/150ms，玻璃+阴影

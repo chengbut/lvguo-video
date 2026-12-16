@@ -220,19 +220,32 @@ private fun iosCardColor(): Color =
         alpha = if (glassDark()) 0.10f else 0.055f,
     )
 
+/** TV 恒深底：标题/分组/卡片字显式浅色，不跟浅色主题走黑字。 */
+@Composable
+private fun tvTitleColor(): Color =
+    if (LocalIsTv.current) Color.White
+    else MaterialTheme.colorScheme.onSurface
+
+@Composable
+private fun tvSubColor(): Color =
+    if (LocalIsTv.current) Color.White.copy(alpha = 0.65f)
+    else MaterialTheme.colorScheme.onSurfaceVariant
+
 /**
  * 居中导航标题（对齐 iOS 截图：17 半粗居中，非大标题）；
  * 右侧动作（清空等）绝对定位，不挤偏标题。
  */
 @Composable
 private fun PageHeader(title: String, action: String? = null, onAction: () -> Unit = {}) {
+    val isTv = LocalIsTv.current
     Box(
-        Modifier.fillMaxWidth().height(54.dp)
-            .padding(horizontal = 16.dp),
+        Modifier.fillMaxWidth().height(if (isTv) 46.dp else 54.dp)
+            .padding(horizontal = if (isTv) 32.dp else 16.dp),
     ) {
         Text(
-            title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+            title, fontSize = if (isTv) 19.sp else 17.sp, fontWeight = FontWeight.SemiBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
+            color = tvTitleColor(),
             modifier = Modifier.align(Alignment.Center),
         )
         if (action != null) {
@@ -244,7 +257,7 @@ private fun PageHeader(title: String, action: String? = null, onAction: () -> Un
             ) {
                 Text(
                     action, fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = tvSubColor(),
                 )
             }
         }
@@ -441,6 +454,8 @@ private fun PosterGridCell(
                 }
             }
             .clip(RoundedCornerShape(16.dp))
+            // 焦点框内留边，标题/状态不贴框底被切
+            .padding(horizontal = 4.dp, vertical = 4.dp)
             .then(
                 if (isTv) {
                     Modifier.combinedClickable(
@@ -451,7 +466,7 @@ private fun PosterGridCell(
                     Modifier.clickable { onOpen() }
                 },
             ),
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+        verticalArrangement = Arrangement.spacedBy(if (isTv) 3.dp else 5.dp),
     ) {
         Box(
             Modifier.fillMaxWidth().aspectRatio(2f / 3f)
@@ -511,17 +526,21 @@ private fun PosterGridCell(
             }
         }
         Text(
-            title, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+            title, fontSize = if (isTv) 13.sp else 14.sp,
+            lineHeight = if (isTv) 16.sp else 17.sp,
+            fontWeight = FontWeight.Medium, color = tvTitleColor(),
             maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
         if (status.isNotBlank()) {
             Text(
-                status, fontSize = 12.sp, maxLines = 1,
+                status, fontSize = if (isTv) 11.sp else 12.sp, maxLines = 1,
+                lineHeight = if (isTv) 14.sp else 15.sp,
                 overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = tvSubColor(),
             )
         }
-        SourceCapsule(source.ifBlank { "绿果视频" })
+        // TV 省来源胶囊一行，格子更矮、一屏多露一行
+        if (!isTv) SourceCapsule(source.ifBlank { "绿果视频" })
     }
 }
 
@@ -566,7 +585,7 @@ fun HistoryScreen(
                 if (sourceName.isNotBlank()) {
                     Text(
                         "当前源：$sourceName", fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = tvSubColor(),
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
@@ -579,7 +598,10 @@ fun HistoryScreen(
                         modifier = Modifier
                             .tvFocusHighlight(RoundedCornerShape(50)),
                     ) {
-                        Text("同步历史", fontSize = 13.sp)
+                        Text(
+                            "同步历史", fontSize = 13.sp,
+                            color = tvTitleColor(),
+                        )
                     }
                 }
             }
@@ -609,14 +631,23 @@ fun HistoryScreen(
             "更早" to shown.filter { it.updatedAt < todayStart },
         ).filter { it.second.isNotEmpty() }
         LazyVerticalGrid(
-            columns = GridCells.Fixed(gridColumns()),
+            // TV 在通用分档上再加密 2 列（8~10 列），
+            // 海报不再过大、一屏多露
+            columns = GridCells.Fixed(
+                if (isTv) (gridColumns() + 2).coerceAtMost(10)
+                else gridColumns(),
+            ),
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp, top = 8.dp,
-                bottom = if (isTv) 24.dp else 96.dp,
+                start = if (isTv) 32.dp else 16.dp,
+                end = if (isTv) 32.dp else 16.dp,
+                top = if (isTv) 4.dp else 8.dp,
+                bottom = if (isTv) 32.dp else 96.dp,
             ),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+            horizontalArrangement =
+                Arrangement.spacedBy(if (isTv) 10.dp else 12.dp),
+            verticalArrangement =
+                Arrangement.spacedBy(if (isTv) 12.dp else 18.dp),
         ) {
             groups.forEach { (groupTitle, groupItems) ->
                 item(
@@ -624,8 +655,9 @@ fun HistoryScreen(
                     span = { GridItemSpan(maxLineSpan) },
                 ) {
                     Text(
-                        groupTitle, fontSize = 20.sp,
+                        groupTitle, fontSize = if (isTv) 16.sp else 20.sp,
                         fontWeight = FontWeight.Bold,
+                        color = tvTitleColor(),
                         modifier = Modifier.padding(top = 6.dp),
                     )
                 }
@@ -758,7 +790,10 @@ fun DownloadsScreen(
         // 分段胶囊（iOS 截图同款：浅灰轨道、选中白胶囊滑动）
         BoxWithConstraints(
             Modifier.fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp)
+                .padding(
+                    horizontal = if (isTv) 32.dp else 16.dp,
+                    vertical = if (isTv) 4.dp else 6.dp,
+                )
                 .clip(RoundedCornerShape(50))
                 .background(iosCardColor())
                 .padding(4.dp),
@@ -774,7 +809,7 @@ fun DownloadsScreen(
             )
             Box(
                 Modifier.offset(x = indicatorX)
-                    .width(segWidth).height(40.dp)
+                    .width(segWidth).height(if (isTv) 36.dp else 40.dp)
                     .clip(RoundedCornerShape(50))
                     .background(
                         if (glassDark()) {
@@ -795,7 +830,7 @@ fun DownloadsScreen(
                     "下载中 $activeCount", "已下载 $doneCount",
                 ).forEachIndexed { index, label ->
                     Box(
-                        Modifier.weight(1f).height(40.dp)
+                        Modifier.weight(1f).height(if (isTv) 36.dp else 40.dp)
                             .tvFocusHighlight(RoundedCornerShape(50))
                             .then(
                                 if (index == 0) {
@@ -895,13 +930,19 @@ fun DownloadsScreen(
             }
             return@Column
         }
-        LazyColumn(
-            Modifier.fillMaxSize(),
+        // TV 双列紧凑卡，不再单行拉满全屏宽
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(if (isTv) 2 else 1),
+            modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp, top = 8.dp,
-                bottom = if (isTv) 24.dp else 96.dp,
+                start = if (isTv) 32.dp else 16.dp,
+                end = if (isTv) 32.dp else 16.dp,
+                top = if (isTv) 4.dp else 8.dp,
+                bottom = if (isTv) 32.dp else 96.dp,
             ),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement =
+                Arrangement.spacedBy(if (isTv) 10.dp else 12.dp),
         ) {
             items(shown, key = { it.id }) { item ->
                 Box(
@@ -930,13 +971,18 @@ fun DownloadsScreen(
                         ),
                 ) {
                     Row(
-                        Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                        Modifier.padding(
+                            horizontal = if (isTv) 12.dp else 16.dp,
+                            vertical = if (isTv) 10.dp else 14.dp,
+                        ),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         CoverImage(
                             item.drama.coverUrl, item.drama.title,
-                            Modifier.size(width = 54.dp, height = 81.dp)
-                                .clip(RoundedCornerShape(14.dp)),
+                            Modifier.size(
+                                width = if (isTv) 46.dp else 54.dp,
+                                height = if (isTv) 69.dp else 81.dp,
+                            ).clip(RoundedCornerShape(10.dp)),
                             blur = blurCovers,
                         )
                         Spacer(Modifier.width(14.dp))
@@ -1183,6 +1229,7 @@ private fun ChoiceRow(
     onPick: (String) -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
+    val isTv = LocalIsTv.current
     ValueRow(title, value) { open = true }
     if (open) {
         androidx.compose.ui.window.Dialog(
@@ -1196,12 +1243,15 @@ private fun ChoiceRow(
                     // 遮罩只收触摸关闭，不抢遥控焦点
                     .focusProperties { canFocus = false }
                     .clickable { open = false },
-                contentAlignment = Alignment.BottomCenter,
+                contentAlignment = if (isTv) Alignment.Center else Alignment.BottomCenter,
             ) {
                 Column(
                     Modifier.fillMaxWidth()
-                        .widthIn(max = 560.dp)
-                        .padding(horizontal = 16.dp, vertical = 24.dp)
+                        .widthIn(max = if (isTv) 640.dp else 560.dp)
+                        .padding(
+                            horizontal = if (isTv) 32.dp else 16.dp,
+                            vertical = if (isTv) 32.dp else 24.dp,
+                        )
                         .focusProperties { canFocus = false }
                         .clickable(
                             interactionSource = remember {
@@ -1210,15 +1260,18 @@ private fun ChoiceRow(
                             },
                             indication = null,
                         ) {}
-                        .glassSurface(
-                            RoundedCornerShape(28.dp),
-                            elevation = 10.dp, specular = true,
+                        .then(
+                            // TV 实体底零阴影零高光，弹窗不卡
+                            if (isTv) Modifier else Modifier.glassSurface(
+                                RoundedCornerShape(28.dp),
+                                elevation = 10.dp, specular = true,
+                            ),
                         )
                         .background(
                             // 315 选项弹窗同登录弹窗加深实体，
                             // 不再半透透出下层文字
                             MaterialTheme.colorScheme.surface
-                                .copy(alpha = 0.94f),
+                                .copy(alpha = if (isTv) 1f else 0.94f),
                             RoundedCornerShape(28.dp),
                         )
                         .padding(16.dp),
@@ -1265,7 +1318,8 @@ private fun ChoiceRow(
                                     open = false
                                 }
                                 .padding(
-                                    horizontal = 14.dp, vertical = 13.dp,
+                                    horizontal = 14.dp,
+                                    vertical = if (isTv) 10.dp else 13.dp,
                                 ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -1442,6 +1496,7 @@ private fun MineEntryCard(
     initialFocus: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    val isTv = LocalIsTv.current
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
         animationSpec = tween(
@@ -1503,10 +1558,16 @@ private fun MineEntryCard(
                 ),
             ) {
                 Column(
-                    Modifier.fillMaxSize().hapticTouch().lvEntrance()
+                    Modifier.fillMaxSize().hapticTouch()
+                        // TV 关入场动画、内容限宽居中不拉满
+                        .then(if (isTv) Modifier else Modifier.lvEntrance())
                         .background(MaterialTheme.colorScheme.background)
                         .verticalScroll(rememberScrollState())
-                        .padding(bottom = 32.dp),
+                        .padding(
+                            start = if (isTv) 120.dp else 0.dp,
+                            end = if (isTv) 120.dp else 0.dp,
+                            bottom = 32.dp,
+                        ),
                 ) {
                     Row(
                         Modifier.fillMaxWidth()
@@ -1620,11 +1681,6 @@ fun MineScreen(
     onRelationAction: (
         UiModuleItem, String, String, (String) -> Unit,
     ) -> Unit = { _, _, _, cb -> cb("") },
-    // 378 我的设备（三端同口径）
-    devices: List<com.lvguo.video.data.DeviceInfo> = emptyList(),
-    devicesLoading: Boolean = false,
-    devicesError: String = "",
-    onLoadDevices: () -> Unit = {},
 ) {
     val isTv = LocalIsTv.current
     // 真 TV 设备判定（不受界面模式手动档影响）：界面模式
@@ -1997,7 +2053,11 @@ fun MineScreen(
         mutableStateOf(UpdateChecker.checkEnabled(mineContext))
     }
     UpdateFlowDialog(updateFlow)
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+    Column(
+        Modifier.fillMaxSize()
+            .padding(horizontal = if (isTv) 120.dp else 0.dp)
+            .verticalScroll(rememberScrollState()),
+    ) {
         // 360 顶部紧凑：不再留54dp标题行，账号卡直接顶上
         Spacer(Modifier.height(4.dp))
         // 312 账号卡只显示当前源一个：切换源就用该源登录，
@@ -2056,13 +2116,6 @@ fun MineScreen(
                     Text(
                         when {
                             currentModule == null -> "绿果视频"
-                            // 378 多账号源：标题只摆源名，
-                            // 各平台状态在下方单行里看，
-                            // 不再顶部先喊一遍未登录
-                            currentModule.hasMultiAccount &&
-                                currentModule.accounts
-                                    .isNotEmpty() ->
-                                currentModule.name
                             currentModule.accountName.isNotBlank() ->
                                 currentModule.accountName
                             currentModule.accountLoggedIn -> "已登录"
@@ -2082,12 +2135,6 @@ fun MineScreen(
                                 .startsWith("状态查询失败") ->
                                 "当前源 · ${currentModule.name} · " +
                                     currentModule.loginStateText
-                            currentModule.hasMultiAccount &&
-                                currentModule.accounts
-                                    .isNotEmpty() ->
-                                "当前源 · 已登录 " +
-                                    "${currentModule.accounts.count { it.loggedIn }}" +
-                                    "/${currentModule.accounts.size} 个平台"
                             currentModule.loginStateText.isBlank() ->
                                 "当前源 · ${currentModule.name} · 检测中…"
                             else ->
@@ -2219,64 +2266,69 @@ fun MineScreen(
                     }
                 }
             }
-            // 378 多账号紧凑单行：平台名+状态同行、
-            // 右侧小胶囊登录/退出，三家一行一个，
-            // 与顶部卡合并，整块高度压到原来一半左右。
-            // TV 同口径（共用此页，胶囊带焦点高亮）。
-            if (currentModule != null &&
-                currentModule.hasMultiAccount &&
-                currentModule.accounts.isNotEmpty()
-            ) {
-                currentModule.accounts.forEach { slot ->
-                    Row(
-                        verticalAlignment =
-                            Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                            .padding(vertical = 1.dp),
-                    ) {
-                        Text(
-                            slot.name, fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            when {
-                                slot.loggedIn &&
-                                    slot.accountName
-                                        .isNotBlank() ->
-                                    "已登录（${slot.accountName}）"
-                                slot.loggedIn -> "已登录"
-                                else -> "未登录"
-                            },
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        AccountCapsule(
-                            if (slot.loggedIn) {
-                                "退出"
-                            } else {
-                                "登录"
-                            },
-                            dark = !slot.loggedIn,
-                            danger = slot.loggedIn,
+        }
+        // 369 多账号行：三平台各平台单独登录/退出，
+        // 三个账号可同时保持登录（源提供功能、宿主呈现）
+        val multiModule = modules.firstOrNull { it.isCurrent }
+            ?.takeIf { it.hasMultiAccount && it.accounts.isNotEmpty() }
+        if (multiModule != null) {
+            GlassCard(Modifier.fillMaxWidth()) {
+                Column(
+                    Modifier.padding(
+                        horizontal = 14.dp, vertical = 10.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "${multiModule.name}账号",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    multiModule.accounts.forEach { slot ->
+                        Row(
+                            verticalAlignment =
+                                Alignment.CenterVertically,
                         ) {
-                            onModuleAccountLogin(
-                                currentModule, slot.id,
-                                slot.name,
-                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    slot.name, fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    when {
+                                        slot.loggedIn &&
+                                            slot.accountName
+                                                .isNotBlank() ->
+                                            "已登录（${slot.accountName}）"
+                                        slot.loggedIn -> "已登录"
+                                        else -> "未登录"
+                                    },
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            AccountCapsule(
+                                if (slot.loggedIn) {
+                                    "退出登录"
+                                } else {
+                                    "登录"
+                                },
+                                dark = !slot.loggedIn,
+                                danger = slot.loggedIn,
+                            ) {
+                                onModuleAccountLogin(
+                                    multiModule, slot.id, slot.name,
+                                )
+                            }
                         }
                     }
                 }
             }
         }
-        // 378 多账号行并入上方账号卡（见卡内紧凑单行），
-        // 不再单独摆一张卡占半屏
         // 325 资源删中间层：点卡直接进资源页（已安装 +
         // 模块仓库一页到底），不再先展开「站源模块与商店」
         // 一行再点进去。
@@ -2287,74 +2339,8 @@ fun MineScreen(
             onToggle = onOpenResources,
             initialFocus = true,
         ) {}
-        // 378 我的设备：全部装机一览（端/机型/版本/
-        // 最近在线/模块版本），展开时拉取
-        MineEntryCard(
-            kind = "devices", title = "我的设备",
-            subtitle = if (devices.isEmpty()) {
-                "查看所有装了绿果的设备"
-            } else {
-                "共 ${devices.size} 台设备"
-            },
-            expanded = expandedSection == "我的设备",
-            onToggle = {
-                if (expandedSection == "我的设备") {
-                    expandedSection = null
-                } else {
-                    expandedSection = "我的设备"
-                    onLoadDevices()
-                }
-            },
-        ) {
-            when {
-                devicesLoading -> ValueRow(
-                    "正在拉取设备列表…", "",
-                    showChevron = false,
-                ) {}
-                devicesError.isNotEmpty() -> ValueRow(
-                    "拉取失败", devicesError,
-                ) { onLoadDevices() }
-                devices.isEmpty() -> ValueRow(
-                    "还没有设备记录",
-                    "各端更新到带设备页的版本后会自动上报；" +
-                        "需先在诊断里开启日记上报并填令牌",
-                    showChevron = false,
-                ) {}
-                else -> devices.forEach { device ->
-                    val formLabel = when (device.form) {
-                        "tv" -> "电视"
-                        "pad" -> "平板"
-                        "ios" -> "iPhone/iPad"
-                        else -> "手机"
-                    }
-                    val agoMin = (System.currentTimeMillis() -
-                        device.lastSeen) / 60_000
-                    val agoText = when {
-                        device.lastSeen <= 0 -> ""
-                        agoMin < 2 -> "刚刚在线"
-                        agoMin < 60 -> "${agoMin} 分钟前"
-                        agoMin < 60 * 24 ->
-                            "${agoMin / 60} 小时前"
-                        else -> "${agoMin / (60 * 24)} 天前"
-                    }
-                    ValueRow(
-                        (device.alias.ifBlank { device.model }) +
-                            if (device.isSelf) "（本机）" else "",
-                        "$formLabel · ${device.os} · " +
-                            "绿果 ${device.versionName}" +
-                            "(${device.versionCode}) · $agoText" +
-                            if (device.modules.isNotBlank()) {
-                                "\n" + device.modules
-                            } else {
-                                ""
-                            },
-                        showChevron = false,
-                    ) {}
-                }
-            }
-            ValueRow("刷新设备列表", "") { onLoadDevices() }
-        }
-        MineEntryCard(
+        // TV 恒深色：外观/主题色入口藏起，选浅色会全页错位
+        if (!isTv) MineEntryCard(
             kind = "appearance", title = "外观",
             subtitle = settings.appearance + " · " + when (settings.themeColor) {
                 "white" -> "白色"; "rose" -> "玫红"; "amber" -> "琥珀"
@@ -3383,7 +3369,7 @@ private fun defaultModuleHomeMode(
 private fun ModuleGroupTitle(text: String) {
     Text(
         text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        color = tvSubColor(),
         modifier = Modifier.padding(start = 4.dp, top = 4.dp),
     )
 }
@@ -3762,7 +3748,7 @@ fun ResourcesScreen(
     if (showStore) {
         // 354 仓库界面：模块仓库非18+/18+分组，随后选择
         // 本地文件大胶囊、输入下载地址+下载并安装
-        Column(Modifier.fillMaxSize().lvEntrance()) {
+        Column(Modifier.fillMaxSize().then(if (isTv) Modifier else Modifier.lvEntrance())) {
             Box(
                 Modifier.fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp),
@@ -3776,21 +3762,25 @@ fun ResourcesScreen(
                 Text(
                     "添加模块",
                     fontSize = 19.sp, fontWeight = FontWeight.Bold,
+                    color = tvTitleColor(),
                     modifier = Modifier.align(Alignment.Center),
                 )
                 Box(Modifier.align(Alignment.CenterEnd)) {
                     GlassChip("完成") { onBack() }
                 }
             }
-            LazyColumn(
-                Modifier.fillMaxSize(),
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(if (isTv) 2 else 1),
+                modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    start = 16.dp, end = 16.dp,
-                    top = 8.dp, bottom = if (isTv) 24.dp else 96.dp,
+                    start = if (isTv) 32.dp else 16.dp,
+                    end = if (isTv) 32.dp else 16.dp,
+                    top = 8.dp, bottom = if (isTv) 32.dp else 96.dp,
                 ),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     Row(
                         Modifier.padding(start = 4.dp, top = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -3798,15 +3788,14 @@ fun ResourcesScreen(
                         Text(
                             "模块仓库", fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
+                            color = tvSubColor(),
                             modifier = Modifier.weight(1f),
                         )
                         GlassChip("刷新") { onRefreshCatalog() }
                     }
                 }
                 if (catalogLoading && catalogItems.isEmpty()) {
-                    item {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
                         Row(
                             Modifier.padding(4.dp),
                             verticalAlignment =
@@ -3827,7 +3816,7 @@ fun ResourcesScreen(
                 } else if (catalogError.isNotEmpty() &&
                     catalogItems.isEmpty()
                 ) {
-                    item {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
                         GlassCard(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(16.dp)) {
                                 Text(
@@ -3857,7 +3846,7 @@ fun ResourcesScreen(
                         }
                     }
                 } else if (catalogItems.isEmpty()) {
-                    item {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
                         Text(
                             "商店暂无模块。", fontSize = 14.sp,
                             color = MaterialTheme.colorScheme
@@ -3869,7 +3858,7 @@ fun ResourcesScreen(
                 if (catalogError.isNotEmpty() &&
                     catalogItems.isNotEmpty()
                 ) {
-                    item {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
                         Text(
                             "索引刷新失败，显示上次列表：$catalogError",
                             fontSize = 12.sp,
@@ -3885,7 +3874,7 @@ fun ResourcesScreen(
                 val adultCatalog = catalogItems
                     .filter { it.module.adult }
                 if (normalCatalog.isNotEmpty()) {
-                    item { ModuleGroupTitle("非18+") }
+                    item(span = { GridItemSpan(maxLineSpan) }) { ModuleGroupTitle("非18+") }
                     items(
                         normalCatalog,
                         key = { "s-" + it.module.id },
@@ -3901,7 +3890,7 @@ fun ResourcesScreen(
                     }
                 }
                 if (adultCatalog.isNotEmpty()) {
-                    item { ModuleGroupTitle("18+") }
+                    item(span = { GridItemSpan(maxLineSpan) }) { ModuleGroupTitle("18+") }
                     items(
                         adultCatalog,
                         key = { "s-" + it.module.id },
@@ -3917,14 +3906,14 @@ fun ResourcesScreen(
                     }
                 }
                 if (!isTv) {
-                    item {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
                         BigCapsuleRow("选择本地文件") {
                             onInstallFromFile()
                         }
                     }
-                    item { ModuleGroupTitle("输入下载地址") }
+                    item(span = { GridItemSpan(maxLineSpan) }) { ModuleGroupTitle("输入下载地址") }
                 }
-                if (!isTv) item {
+                if (!isTv) item(span = { GridItemSpan(maxLineSpan) }) {
                     // 352 URL 框独占一行，不再被按钮挤成窄高框
                     Column(
                         verticalArrangement =
@@ -3948,7 +3937,7 @@ fun ResourcesScreen(
                         }
                     }
                 }
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     Text(
                         "模块来自 GitHub 仓库，更新后这里会出现「更新」。",
                         fontSize = 12.sp,
@@ -3962,7 +3951,7 @@ fun ResourcesScreen(
         return
     }
 
-    Column(Modifier.fillMaxSize().lvEntrance()) {
+    Column(Modifier.fillMaxSize().then(if (isTv) Modifier else Modifier.lvEntrance())) {
         // 319 对齐 iOS 截图：标题居中，右上「完成」胶囊
         Box(
             Modifier.fillMaxWidth()
@@ -3971,21 +3960,25 @@ fun ResourcesScreen(
             Text(
                 "资源",
                 fontSize = 19.sp, fontWeight = FontWeight.Bold,
+                color = tvTitleColor(),
                 modifier = Modifier.align(Alignment.Center),
             )
             Box(Modifier.align(Alignment.CenterEnd)) {
                 GlassChip("完成") { onBack() }
             }
         }
-        LazyColumn(
-            Modifier.fillMaxSize(),
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(if (isTv) 2 else 1),
+            modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp, top = 8.dp,
-                bottom = if (isTv) 24.dp else 96.dp,
+                start = if (isTv) 32.dp else 16.dp,
+                end = if (isTv) 32.dp else 16.dp,
+                top = 8.dp, bottom = if (isTv) 32.dp else 96.dp,
             ),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item {
+            item(span = { GridItemSpan(maxLineSpan) }) {
                 // 354 顶部「添加模块」大胶囊行，点它才打开
                 // 仓库界面（进页顺带刷新一次索引）
                 BigCapsuleRow(
@@ -3997,7 +3990,7 @@ fun ResourcesScreen(
                 }
             }
             if (modules.isEmpty()) {
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     Text(
                         if (isTv) {
                             "还没有安装站源模块。点「添加模块」从模块仓库安装。"
@@ -4016,7 +4009,7 @@ fun ResourcesScreen(
             val adultModules = modules
                 .filter { isAdultModule(it) }
             if (normalModules.isNotEmpty()) {
-                item { ModuleGroupTitle("非18+") }
+                item(span = { GridItemSpan(maxLineSpan) }) { ModuleGroupTitle("非18+") }
                 items(normalModules, key = { "m-" + it.id }) { m ->
                     InstalledModuleCard(
                         module = m,
@@ -4045,7 +4038,7 @@ fun ResourcesScreen(
                 }
             }
             if (adultModules.isNotEmpty()) {
-                item { ModuleGroupTitle("18+") }
+                item(span = { GridItemSpan(maxLineSpan) }) { ModuleGroupTitle("18+") }
                 items(adultModules, key = { "m-" + it.id }) { m ->
                     InstalledModuleCard(
                         module = m,

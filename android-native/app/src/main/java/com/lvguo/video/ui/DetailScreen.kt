@@ -135,6 +135,8 @@ fun DetailScreen(
     var queuedIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var localNotice by remember { mutableStateOf<String?>(null) }
     var errorExpanded by remember(errorText) { mutableStateOf(false) }
+    // TV 错误卡「知道了」本地收起；新错误（errorText 变化）重新出现
+    var errorDismissed by remember(errorText) { mutableStateOf(false) }
     // 跨条目合季（3.6）：选季列表与查找标记不随切季重置，只查一次；
     // 离开详情页后组合销毁，下次进入重新查（同 iOS seasonLookupDone）
     var crossSeasons by remember { mutableStateOf<List<UiSeasonEntry>>(emptyList()) }
@@ -255,6 +257,20 @@ fun DetailScreen(
         else -> null
     }
 
+    val fullPlayTitle = when {
+        !sourceInstalled -> "源不可用"
+        loading && chapters.isEmpty() -> "加载中…"
+        chapters.isEmpty() -> "加载失败，点重试"
+        resumeIndex in chapters.indices -> DetailText.mainPlayTitle(
+            episodeLabel = chapters[resumeIndex].episodeLabel
+                .ifBlank { "${resumeIndex + 1}" },
+            hasHistory = hasHistory,
+            finished = finished,
+            positionMs = lastPositionMs,
+            durationMs = lastDurationMs,
+        )
+        else -> "播放"
+    }
     Box(Modifier.fillMaxSize()) {
       BoxWithConstraints(Modifier.fillMaxSize()) {
         // iOS LazyVGrid adaptive(minimum: 76) spacing 10：列数按
@@ -263,7 +279,7 @@ fun DetailScreen(
         // item 内，滚动到选集区即全量 measure/draw）
         // iOS 截图：手机 4 列；按设备宽自适应（窄屏 3、平板 6、宽屏/TV 8）
         val episodeColumns = when {
-            isTv -> if (maxWidth >= 1000.dp) 8 else 6
+            isTv -> if (maxWidth >= 1000.dp) 12 else 10
             maxWidth >= 840.dp -> 8
             maxWidth >= 600.dp -> 6
             maxWidth >= 340.dp -> 4
@@ -308,15 +324,21 @@ fun DetailScreen(
                 if (isTv) {
                     // 电视详情（11.5）：大图背景头图 + 大号遥控钮，
                     // 选季/错误卡/选集与手机共用下方逻辑（格子放大）
-                    Box(Modifier.padding(horizontal = pagePad, vertical = 8.dp)) {
+                    Box(Modifier.padding(horizontal = pagePad, vertical = 12.dp)) {
                         TvDetailHeader(
                             drama = drama,
                             isFavorite = isFavorite,
                             isFollowing = isFollowing,
                             blurCover = blurCover,
-                            // 头图按屏高比例收：540dp 屏约 227dp，
-                            // 选集标题行+首行格能露头，不再占六成
-                            headerHeight = 260.dp,
+                            playTitle = fullPlayTitle,
+                            onPlay = {
+                                when {
+                                    !sourceInstalled -> playAt(resumeIndex)
+                                    resumeIndex in chapters.indices ->
+                                        playAt(resumeIndex)
+                                    !loading -> onRetryDetail()
+                                }
+                            },
                             onBack = onBack,
                             onToggleFavorite = onToggleFavorite,
                             onToggleFollow = onToggleFollow,
@@ -534,11 +556,109 @@ fun DetailScreen(
                 }
                 // 错误卡（3.9）：摘要折叠 + 分类提示 + 展开全文 + 重试，
                 // 原文一字不删（iOS errorNotice）
-                if (!errorText.isNullOrBlank()) {
+                if (!errorText.isNullOrBlank() && !(isTv && errorDismissed)) {
                     val summary = DetailText.errorSummary(errorText)
                     val collapsible = summary != errorText
                     val hint = DetailText.classifyHint(errorText)
-                    Column(
+                    if (isTv) {
+                        // TV 错误态紧凑卡：限宽 640 不再整屏粉卡，
+                        // 实体深色底（恒深色，不跟浅色主题走），
+                        // 红字标题小一号；重试白胶囊带焦点环且
+                        // 出错时初始焦点落重试，「知道了」并排收起
+                        Box(
+                            Modifier.fillMaxWidth().padding(horizontal = pagePad),
+                        ) {
+                            Column(
+                                Modifier.widthIn(max = 640.dp).fillMaxWidth()
+                                    .background(
+                                        Color(0xFF2B2126),
+                                        RoundedCornerShape(14.dp),
+                                    )
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                            ) {
+                                Text(
+                                    if (errorExpanded || !collapsible) {
+                                        errorText
+                                    } else {
+                                        summary
+                                    },
+                                    fontSize = 13.sp, lineHeight = 17.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFFFF8A80),
+                                )
+                                if (hint != null) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        hint, fontSize = 12.sp, lineHeight = 16.sp,
+                                        color = Color.White.copy(alpha = 0.65f),
+                                    )
+                                }
+                                Row(
+                                    Modifier.padding(top = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        "重试",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.Black,
+                                        modifier = Modifier
+                                            .tvInitialFocus(errorText)
+                                            .tvFocusHighlight(RoundedCornerShape(50))
+                                            .background(Color.White, RoundedCornerShape(50))
+                                            .semantics {
+                                                role = Role.Button
+                                                contentDescription = "重试加载详情"
+                                            }
+                                            .clickable { onRetryDetail() }
+                                            .padding(horizontal = 22.dp, vertical = 9.dp),
+                                    )
+                                    Text(
+                                        "知道了",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = Color.White,
+                                        modifier = Modifier
+                                            .tvFocusHighlight(RoundedCornerShape(50))
+                                            .background(
+                                                Color.White.copy(alpha = 0.14f),
+                                                RoundedCornerShape(50),
+                                            )
+                                            .semantics {
+                                                role = Role.Button
+                                                contentDescription = "知道了，收起错误提示"
+                                            }
+                                            .clickable { errorDismissed = true }
+                                            .padding(horizontal = 22.dp, vertical = 9.dp),
+                                    )
+                                    if (collapsible) {
+                                        Text(
+                                            if (errorExpanded) "收起" else "展开全文",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = Color(0xFFFF8A80).copy(alpha = 0.85f),
+                                            modifier = Modifier
+                                                .tvFocusHighlight(RoundedCornerShape(50))
+                                                .semantics {
+                                                    role = Role.Button
+                                                    contentDescription =
+                                                        if (errorExpanded) {
+                                                            "收起错误全文"
+                                                        } else {
+                                                            "展开错误全文"
+                                                        }
+                                                }
+                                                .clickable {
+                                                    errorExpanded = !errorExpanded
+                                                }
+                                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else Column(
                         Modifier.fillMaxWidth().padding(horizontal = pagePad)
                             .glassSurface(RoundedCornerShape(16.dp), elevation = 2.dp)
                             .background(
@@ -774,7 +894,7 @@ fun DetailScreen(
                         Modifier.fillMaxWidth()
                             .padding(
                                 start = pagePad, end = pagePad,
-                                top = if (rowIndex == 0) 0.dp else 8.dp,
+                                top = if (rowIndex == 0) 0.dp else if (isTv) 6.dp else 8.dp,
                             ),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -785,14 +905,22 @@ fun DetailScreen(
                                 Modifier.weight(1f)
                                     // 触控高 44（iOS 格高约 38，安卓
                                     // 按 44 下限，格宽/间距不变）
-                                    .height(if (isTv) 60.dp else 48.dp)
-                                    .tvFocusHighlight(RoundedCornerShape(16.dp))
+                                    .height(if (isTv) 44.dp else 48.dp)
+                                    .tvFocusHighlight(RoundedCornerShape(if (isTv) 10.dp else 16.dp))
                                     .then(
                                         if (isLast) {
                                             Modifier.clip(RoundedCornerShape(16.dp))
                                                 .background(
                                                     MaterialTheme.colorScheme.onSurface
                                                         .copy(alpha = 0.12f)
+                                                )
+                                        } else if (isTv) {
+                                            // TV 小格不用玻璃/阴影，
+                                            // 平底色保帧率
+                                            Modifier.clip(RoundedCornerShape(10.dp))
+                                                .background(
+                                                    MaterialTheme.colorScheme.onSurface
+                                                        .copy(alpha = 0.08f)
                                                 )
                                         } else {
                                             Modifier.glassSurface(
@@ -836,7 +964,7 @@ fun DetailScreen(
                                     }
                                     Text(
                                         chapter.episodeLabel.ifBlank { "${index + 1}" },
-                                        fontSize = if (isTv) 17.sp else 15.sp,
+                                        fontSize = if (isTv) 15.sp else 15.sp,
                                         maxLines = 1,
                                         fontWeight = if (isLast) FontWeight.SemiBold
                                             else FontWeight.Normal,
@@ -860,7 +988,7 @@ fun DetailScreen(
                 // 266 底部避让按设备算：双胶囊高约 52 + 上下
                 // 间距 16 + 导航栏 inset，末行选集不被遮挡，
                 // 也不再写死 112 在手势条设备上空一大截
-                Spacer(Modifier.height(76.dp + navBottom))
+                Spacer(Modifier.height(if (isTv) 24.dp else 76.dp + navBottom))
             }
         }
       }
@@ -868,21 +996,8 @@ fun DetailScreen(
         // 下载入口已挪选集标题行。完整标题（集号/进度/状态）
         // 进 semantics，无障碍读全；点击逻辑不变（源不可用/
         // 续播集/失败重试三路照旧）
-        val fullPlayTitle = when {
-            !sourceInstalled -> "源不可用"
-            loading && chapters.isEmpty() -> "加载中…"
-            chapters.isEmpty() -> "加载失败，点重试"
-            resumeIndex in chapters.indices -> DetailText.mainPlayTitle(
-                episodeLabel = chapters[resumeIndex].episodeLabel
-                    .ifBlank { "${resumeIndex + 1}" },
-                hasHistory = hasHistory,
-                finished = finished,
-                positionMs = lastPositionMs,
-                durationMs = lastDurationMs,
-            )
-            else -> "播放"
-        }
-        Row(
+        // TV 播放钮在信息区，不再悬浮压选集（真机反馈）
+        if (!isTv) Row(
             // 266 宽屏与内容同宽居中，不拉满整屏
             Modifier.align(Alignment.BottomCenter).lvEntrance()
                 .widthIn(max = if (isTv) 1100.dp else 760.dp).fillMaxWidth()
