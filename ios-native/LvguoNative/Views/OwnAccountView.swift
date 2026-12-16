@@ -1,13 +1,17 @@
 import SwiftUI
 
-/// 绿果账号页（我的页预备）：自有账号登录/注册/
-/// 手机号绑定/手动同步/服务地址配置。同步服务
-/// 未部署前无默认地址，用户在页内填 https 地址
-/// 并探活；所有按钮点了都有反馈（校验/转圈/
-/// 结果文案），不摆死控件。
+/// 绿果账号页：自有账号登录/注册/手机号绑定/
+/// 手动同步。服务地址内置不展示（用户定），
+/// 页内不摆地址输入。所有按钮点了都有反馈
+/// （校验/转圈/结果文案），不摆死控件。
 struct OwnAccountView: View {
     @EnvironmentObject private var historyStore: HistoryStore
     @ObservedObject private var account = OwnAccountStore.shared
+
+    /// 我的页「注册」按钮直达注册档
+    init(initialMode: String = "login") {
+        _mode = State(initialValue: initialMode)
+    }
 
     @State private var mode = "login"
     @State private var username = ""
@@ -15,16 +19,14 @@ struct OwnAccountView: View {
     @State private var inviteCode = ""
     @State private var phone = ""
     @State private var bindPhoneText = ""
-    @State private var endpointText = ""
     @State private var showPassword = false
-    @State private var endpointBusy = false
     @State private var notice: String?
     @State private var noticeIsError = false
     @State private var confirmLogout = false
     @State private var confirmUnbind = false
 
     private var busy: Bool {
-        account.busyAction != nil || endpointBusy
+        account.busyAction != nil
     }
 
     var body: some View {
@@ -42,7 +44,6 @@ struct OwnAccountView: View {
             } else {
                 authCard
             }
-            endpointCard
             SettingsNote(
                 text: "绿果账号同步所有源的观看历史、收藏和进度，"
                     + "按源隔离（同剧不同源互不合并），安卓/iOS/TV "
@@ -52,7 +53,6 @@ struct OwnAccountView: View {
         }
         .onAppear {
             account.reload()
-            endpointText = account.state.endpoint
             if username.isEmpty {
                 username = account.state.username
             }
@@ -116,9 +116,6 @@ struct OwnAccountView: View {
     }
 
     private var statusSubtitle: String {
-        if !account.hasEndpoint {
-            return "同步服务还没配置，先在下方填服务地址"
-        }
         if account.isLoggedIn {
             var parts = ["已登录"]
             if !account.state.phone.isEmpty {
@@ -332,53 +329,6 @@ struct OwnAccountView: View {
             .buttonStyle(.plain)
             .disabled(busy)
             .opacity(busy ? 0.5 : 1)
-        }
-    }
-
-    // MARK: 服务地址
-
-    private var endpointCard: some View {
-        GlassSettingsCard {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("同步服务地址")
-                    .font(.body.weight(.semibold))
-                Text(account.hasEndpoint
-                    ? "已配置。改地址后重新保存并检测。"
-                    : "服务部署后把 https 地址填进来，保存时会自动检测连通。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                field(
-                    "https://…", text: $endpointText,
-                    contentType: nil, keyboard: .URL)
-                primaryButton(
-                    "保存并检测", busyTitle: "检测中…",
-                    isBusy: endpointBusy
-                ) {
-                    Task { await saveEndpoint() }
-                }
-            }
-            .padding(16)
-        }
-    }
-
-    private func saveEndpoint() async {
-        notice = nil
-        endpointBusy = true
-        defer { endpointBusy = false }
-        do {
-            let didLogout = try await account.saveEndpoint(endpointText)
-            endpointText = account.state.endpoint
-            Haptics.success()
-            showNotice(didLogout
-                ? "服务连通；地址已变更，已退出旧登录，请重新登录"
-                : "服务连通，可以登录了", isError: false)
-        } catch {
-            // 探活先行：失败不落盘、原地址保留，
-            // 文案说清没存上
-            endpointText = account.state.endpoint
-            showNotice(
-                "没保存（原地址保留）：\(error.localizedDescription)",
-                isError: true)
         }
     }
 

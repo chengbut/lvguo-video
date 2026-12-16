@@ -639,7 +639,8 @@ final class ModuleHostBridge {
                bodyText: payload["bodyText"] as? String,
                timeout: remainingBudget(), limit: limit,
                strictBudget: timeoutMs > 0
-           ) {
+           ),
+           !pageLostLogin(web, headers: headerDict) {
             return webEnvelope(
                 web, host: host, anyStatus: anyStatus,
                 acceptStatus: acceptStatus
@@ -671,7 +672,7 @@ final class ModuleHostBridge {
                ), !Self.isVerifyRisk(
                    status: web.status, headers: web.headers,
                    body: web.body
-               ) {
+               ), !pageLostLogin(web, headers: headerDict) {
                 appendLog("抖音搜索直连失败，页面内 fetch 成功")
                 return webEnvelope(
                     web, host: host, anyStatus: anyStatus,
@@ -720,8 +721,31 @@ final class ModuleHostBridge {
                ), !Self.isVerifyRisk(
                    status: web.status, headers: web.headers,
                    body: web.body
-               ) {
+               ), !pageLostLogin(web, headers: headerDict) {
                 appendLog("抖音搜索直连风控，页面内 fetch 成功")
+                return webEnvelope(
+                    web, host: host, anyStatus: anyStatus,
+                    acceptStatus: acceptStatus
+                )
+            }
+            // 直连回未登录但请求带登录会话：直连身份
+            // 被拒不等于真未登录，页面内 fetch 再试一
+            // 次；页面也回未登录才交回模块报未登录
+            if isDouyinSearch(url: url, method: request.httpMethod ?? "GET"),
+               !binary, remainingBudget() > 1,
+               Self.hasSessionCookie(headerDict),
+               Self.isNeedLoginBody(data),
+               let web = tryWebFetch(
+                   url: url, method: request.httpMethod ?? "GET",
+                   headers: headerDict,
+                   bodyText: payload["bodyText"] as? String,
+                   timeout: remainingBudget(), limit: limit,
+                   strictBudget: timeoutMs > 0
+               ), !Self.isVerifyRisk(
+                   status: web.status, headers: web.headers,
+                   body: web.body
+               ), !Self.isNeedLoginBody(web.body) {
+                appendLog("抖音搜索直连回未登录但带登录会话，页面内 fetch 成功")
                 return webEnvelope(
                     web, host: host, anyStatus: anyStatus,
                     acceptStatus: acceptStatus
@@ -774,6 +798,69 @@ final class ModuleHostBridge {
             return true
         }
         return text.contains("verify_check")
+    }
+
+    /// 请求头 Cookie 里带非空登录会话（sessionid/
+    /// sessionid_ss）：模块自认已登录的证据，只看
+    /// 名字不读值、不进日记
+    private static func hasSessionCookie(
+        _ headers: [String: String]
+    ) -> Bool {
+        guard let cookie = headers.first(where: {
+            $0.key.lowercased() == "cookie"
+        })?.value else { return false }
+        for pair in cookie.split(separator: ";") {
+            let parts = pair.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let name = parts[0].trimmingCharacters(
+                in: .whitespaces
+            ).lowercased()
+            let value = parts[1].trimmingCharacters(
+                in: .whitespaces
+            )
+            if (name == "sessionid" || name == "sessionid_ss"),
+               !value.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 抖音搜索未登录信号：status_code 2483 或
+    /// search_nil_info.search_nil_type=need_login
+    private static func isNeedLoginBody(_ body: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(
+            with: Data(body.prefix(64 * 1024))
+        ), let dict = object as? [String: Any] else {
+            return false
+        }
+        if let code = dict["status_code"] as? NSNumber,
+           code.intValue == 2483 {
+            return true
+        }
+        if let nilInfo = dict["search_nil_info"]
+            as? [String: Any],
+           (nilInfo["search_nil_type"] as? String)
+               == "need_login" {
+            return true
+        }
+        return false
+    }
+
+    /// 页面 fetch 回未登录、但模块请求明明带登录
+    /// 会话：页面身份丢了（cookie 种入/覆盖问题），
+    /// 不能把 2483 当真未登录交回模块误报；判桥
+    /// 不可用，模块回落直连带完整 Cookie 头重试，
+    /// 会话真过期时直连同样 2483 再报未登录
+    private func pageLostLogin(
+        _ web: WebFetchResult, headers: [String: String]
+    ) -> Bool {
+        guard Self.hasSessionCookie(headers),
+              Self.isNeedLoginBody(web.body) else {
+            return false
+        }
+        appendLog("抖音搜索页面 fetch 回未登录但请求带登录会话，判页面身份丢失，回落直连")
+        return true
     }
 
     private func tryWebFetch(
@@ -862,6 +949,11 @@ final class ModuleHostBridge {
             timeout: timeout, limit: limit,
             waitLimit: timeout + 0.5
         ) else { return unavailable() }
+        // 已登录却回 2483：页面身份丢失，回不可用让
+        // 模块回落直连，不误报未登录
+        if pageLostLogin(web, headers: headerDict) {
+            return unavailable()
+        }
         return envelope([
             "status": web.status,
             "headers": web.headers,

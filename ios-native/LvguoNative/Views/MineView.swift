@@ -97,15 +97,11 @@ struct MineView: View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    // 绿果账号放最上面（自有账号优先级
-                    // 最高，同步所有源；源官方登录在下面）
-                    entry(
-                        icon: "person.crop.circle.fill",
-                        title: "绿果账号",
-                        subtitle: ownAccountSubtitle
-                    ) {
-                        OwnAccountView()
-                    }
+                    // 账号区布局（用户定）：绿果账号
+                    // 主账号置顶大卡（登录/注册直达），
+                    // 当前源官方账号在其下分区，两边
+                    // 互不干扰；设置入口再往下
+                    ownAccountCard
                     moduleLoginSection
                     // 资源入口（2.2.21，用户定）：底栏资源
                     // 页签已改成收藏，资源页搬进「我的」、
@@ -322,14 +318,80 @@ struct MineView: View {
             || postLoginBusy
     }
 
-    /// 绿果账号入口副标题：未配置/未登录/已登录
-    /// 三态明说，不摆假状态
+    /// 绿果账号置顶卡：未登录整卡可点进登录，
+    /// 卡内另给「注册」直达注册档；已登录显示
+    /// 账号名与同步状态，点进账号页同步/绑手机。
+    /// 服务地址内置不展示
+    private var ownAccountCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("绿果账号 · 主账号")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            NavigationLink {
+                OwnAccountView()
+            } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "person.crop.circle.fill")
+                    .font(.system(size: 40))
+                    .foregroundStyle(
+                        ownAccount.isLoggedIn
+                            ? Color.green : Color.secondary)
+                    .frame(width: 40, height: 40)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ownAccount.isLoggedIn
+                        ? ownAccount.state.username
+                        : "未登录")
+                        .font(.body.weight(.semibold))
+                        .lineLimit(1)
+                    Text(ownAccountSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if !ownAccount.isLoggedIn {
+                HStack(spacing: 8) {
+                    Spacer(minLength: 8)
+                    NavigationLink {
+                        OwnAccountView(initialMode: "register")
+                    } label: {
+                        capsuleLabel("注册", busy: false)
+                    }
+                    .buttonStyle(.plain)
+                    NavigationLink {
+                        OwnAccountView(initialMode: "login")
+                    } label: {
+                        capsuleLabel(
+                            "登录", busy: false, prominent: true)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            Color.primary.opacity(0.05),
+            in: RoundedRectangle(cornerRadius: 20)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20)
+                .stroke(Color.primary.opacity(0.06), lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 20))
+    }
+
+    /// 绿果账号入口副标题：未登录/已登录两态
+    /// 明说，不摆假状态（地址内置，无未配置态）
     private var ownAccountSubtitle: String {
         if ownAccount.busyAction == "同步" {
             return "同步中…"
-        }
-        if !ownAccount.hasEndpoint {
-            return "同步服务未配置，点开设置"
         }
         if ownAccount.isLoggedIn {
             if let last = ownAccount.state.lastSyncAt {
@@ -490,6 +552,9 @@ struct MineView: View {
             // 按钮行只留按钮（模块名已在「当前源」
             // 里，不再重复摆一行）
             VStack(alignment: .leading, spacing: 10) {
+                Text("源账号")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
                 HStack(spacing: 12) {
                     if let avatarURL = loggedInProfile?.avatarURL {
                         // 已登录且模块给了头像（2.2.20）：圆

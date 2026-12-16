@@ -1,9 +1,10 @@
 import Foundation
 
-/// 绿果自有账号（我的页预备）：与各源官方账号完全
+/// 绿果自有账号（我的页）：与各源官方账号完全
 /// 独立的宿主账号，登录后同步所有源的历史/收藏/
-/// 进度到自有同步服务（~/workspace/lvguo-sync 原型，
-/// Altare 未部署前无默认端点）。源官方登录保持原样，
+/// 进度到自有同步服务（Altare 已部署，地址内置
+/// 不展示、不用用户填；换地址改 builtinEndpoint
+/// 发新版即可）。源官方登录保持原样，
 /// 两边互不干扰；自有账号冲突优先级最高（合并按
 /// updatedAt 新者胜，见 syncNow）。
 ///
@@ -22,7 +23,12 @@ import Foundation
 // MARK: - 本机状态（own-account.json，不含令牌/密码）
 
 struct OwnAccountState {
-    var endpoint: String = ""
+    /// 同步服务地址内置（用户定：底层配置不展示、
+    /// 不用填）。2026-12-16 Altare 部署实查
+    /// /health ok
+    static let builtinEndpoint =
+        "https://lvguo-sync.go.altare.global"
+    var endpoint: String = OwnAccountState.builtinEndpoint
     var username: String = ""
     var phone: String = ""
     /// token 签发时刻（服务端不回过期时间，本地记
@@ -46,7 +52,11 @@ struct OwnAccountState {
             return OwnAccountState()
         }
         var state = OwnAccountState()
-        state.endpoint = JSON.dictString(dict["endpoint"])
+        // 旧版没填过地址存的是空串：回落内置地址；
+        // 存过自定义地址的尊重存量（联调用）
+        let savedEndpoint = JSON.dictString(dict["endpoint"])
+        state.endpoint = savedEndpoint.isEmpty
+            ? OwnAccountState.builtinEndpoint : savedEndpoint
         state.username = JSON.dictString(dict["username"])
         state.phone = JSON.dictString(dict["phone"])
         state.tokenIssuedAt = AppData.parseISODate(dict["tokenIssuedAt"])

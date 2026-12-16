@@ -1873,10 +1873,19 @@ struct ModuleProvider {
                     profile.hasFollowerCount = false
                 }
             }
+            // 旧版把 manual 回的双 0 当真 0 存了
+            // 节流缓存（源 manual 拉取失败会回旧
+            // 快照 0、ok 仍 true，真机显假 0/0）：
+            // 存的双 0 不认，绕过节流立刻重拉一轮
+            let savedCounts = defaults.array(
+                forKey: countsKey) as? [Int]
+            let savedIsStaleZero = savedCounts?.count == 3
+                && savedCounts?[0] == 0
+                && savedCounts?[1] == 0
             if now - defaults.double(
-                forKey: throttleKey) <= 600 {
-                if let saved = defaults.array(
-                    forKey: countsKey) as? [Int],
+                forKey: throttleKey) <= 600,
+               !savedIsStaleZero {
+                if let saved = savedCounts,
                    saved.count == 3,
                    now - Double(saved[2]) <= 600 {
                     profile.followingCount = saved[0]
@@ -1943,8 +1952,7 @@ struct ModuleProvider {
                             profile.followerCount > 0
                         socialNote = "，关注/粉丝已取"
                     }
-                    if manualConfirmed
-                        || counts.following > 0
+                    if counts.following > 0
                         || counts.follower > 0 {
                         defaults.set(
                             [profile.followingCount,
@@ -1974,6 +1982,68 @@ struct ModuleProvider {
                 } else {
                     hideUnconfirmedZeros()
                     socialNote = "，关注/粉丝未取到"
+                }
+                // 列表总数兜底（真机 0/0 根因）：
+                // 源 myProfile 在 manual 真拉失败时
+                // 回旧资料快照（计数 0、ok 仍 true），
+                // 宿主无从分辨真假 0。任一计数仍为
+                // 0 就用关注/粉丝列表的 total 兜底
+                // （count=1 最小请求，同轮节流内只
+                // 打这一次）：total 大于本页条数或
+                // 无下一页才认，防源没给 total 时拿
+                // 本页条数冒充总数。列表也确认 0
+                // 才摆真 0，拉不到藏数字不摆假 0
+                if profile.followingCount == 0
+                    || profile.followerCount == 0 {
+                    var usedListTotal = false
+                    var followingConfirmed =
+                        profile.followingCount > 0
+                    var followerConfirmed =
+                        profile.followerCount > 0
+                    if profile.followingCount == 0,
+                       let page = await followingList(
+                           cursor: SocialListCursor(),
+                           count: 1),
+                       page.ok,
+                       page.total > page.items.count
+                           || !page.hasMore {
+                        profile.followingCount = page.total
+                        profile.hasFollowingCount = true
+                        followingConfirmed = true
+                        usedListTotal = true
+                    }
+                    if profile.followerCount == 0,
+                       let page = await followerList(
+                           cursor: SocialListCursor(),
+                           count: 1),
+                       page.ok,
+                       page.total > page.items.count
+                           || !page.hasMore {
+                        profile.followerCount = page.total
+                        profile.hasFollowerCount = true
+                        followerConfirmed = true
+                        usedListTotal = true
+                    }
+                    // 单边没确认的 0 藏掉，不摆假 0
+                    if !followingConfirmed {
+                        profile.hasFollowingCount = false
+                    }
+                    if !followerConfirmed {
+                        profile.hasFollowerCount = false
+                    }
+                    if usedListTotal {
+                        socialNote += "，关注/粉丝列表总数兜底"
+                        if profile.hasFollowingCount,
+                           profile.hasFollowerCount {
+                            defaults.set(
+                                [profile.followingCount,
+                                 profile.followerCount,
+                                 Int(now)],
+                                forKey: countsKey)
+                        }
+                    } else {
+                        hideUnconfirmedZeros()
+                    }
                 }
             }
         }

@@ -151,15 +151,42 @@ final class WebFetchBridge: NSObject, WKNavigationDelegate {
     /// cookie 以模块为准，页面 fetch 才能与模块签名
     /// 用同一套身份）；只种目标域名下的 cookie
     private func seedCookies(
-        _ header: String, host: String, into webView: WKWebView
+        _ header: String, host: String, into webView: WKWebView,
+        moduleId: String, clearExisting: Bool = true
     ) async {
         let store = webView.configuration.websiteDataStore
             .httpCookieStore
+        // 先解析出本次要种的名字：重种（clearExisting
+        // 为假）只覆盖同名 cookie，保留页面自有身份
+        // cookie（__ac_signature 等），不清页面指纹
+        var headerNames: Set<String> = []
+        for pair in header.split(separator: ";") {
+            let parts = pair.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let name = parts[0].trimmingCharacters(
+                in: .whitespaces
+            )
+            if !name.isEmpty { headerNames.insert(name) }
+        }
         // cookie 不分叉：先清桥内旧 cookie 再种模块
         // 本次的，页面身份只认模块一套，不留旧会话
-        for old in await store.allCookies() {
+        for old in await store.allCookies()
+        where clearExisting || headerNames.contains(old.name) {
             await store.deleteCookie(old)
         }
+        // 登录 cookie 原生域是父域（如 .douyin.com），
+        // 种到 .www.douyin.com 会与页面/接口的域口径
+        // 不一致、部分 cookie 被 WebKit 按域丢弃，页面
+        // fetch 变成匿名回 2483 误报未登录。www 主机
+        // 种父域，其余主机种自身域
+        let seedDomain: String
+        if host.lowercased().hasPrefix("www.") {
+            seedDomain = "." + host.dropFirst(4)
+        } else {
+            seedDomain = ".\(host)"
+        }
+        var seeded = 0
+        var dropped: [String] = []
         for pair in header.split(separator: ";") {
             let parts = pair.split(
                 separator: "=", maxSplits: 1
@@ -171,15 +198,44 @@ final class WebFetchBridge: NSObject, WKNavigationDelegate {
             let value = parts[1].trimmingCharacters(
                 in: .whitespaces
             )
-            guard !name.isEmpty,
+            guard !name.isEmpty, !value.isEmpty,
                   let cookie = HTTPCookie(properties: [
                       .name: name,
                       .value: value,
-                      .domain: ".\(host)",
+                      .domain: seedDomain,
                       .path: "/",
                       .secure: "TRUE",
-                  ]) else { continue }
+                      // 无 expires 的 session cookie 在
+                      // 非持久化 store 里可能被回收，给
+                      // 明确过期（每次种入前都会清旧，
+                      // 不会跨会话残留）
+                      .expires: Date(
+                          timeIntervalSinceNow: 30 * 86400
+                      ),
+                  ]) else {
+                // HTTPCookie 拒绝特殊字符值时静默丢弃
+                // 是排障盲区：记名字（不记值）进日记
+                if !name.isEmpty { dropped.append(name) }
+                continue
+            }
             await store.setCookie(cookie)
+            seeded += 1
+        }
+        // 回读核对：请求带 sessionid 却没种进去时
+        // 记日记，下次误报能定点是哪一步丢的
+        let wantsSession = headerNames.contains("sessionid")
+            || headerNames.contains("sessionid_ss")
+        if wantsSession || !dropped.isEmpty {
+            let present = await store.allCookies().contains {
+                ($0.name == "sessionid"
+                    || $0.name == "sessionid_ss")
+                    && !$0.value.isEmpty
+            }
+            if (wantsSession && !present) || !dropped.isEmpty {
+                DiaryStore.shared.add(
+                    "[模块 \(moduleId)] 页面 cookie 种入：请求 \(headerNames.count) 个，种入 \(seeded) 个，丢弃 \(dropped.prefix(8).joined(separator: ","))，session 在位：\(present ? "是" : "否")"
+                )
+            }
         }
     }
 
@@ -247,12 +303,28 @@ final class WebFetchBridge: NSObject, WKNavigationDelegate {
         if let cookie = headers.first(where: {
             $0.key.lowercased() == "cookie"
         })?.value, !cookie.isEmpty {
-            await seedCookies(cookie, host: host, into: webView)
+            await seedCookies(
+                cookie, host: host, into: webView,
+                moduleId: moduleId
+            )
         }
         guard await ensurePage(
             moduleId: moduleId, origin: origin,
             userAgent: userAgent, webView: webView
         ) else { return nil }
+        // 页面加载响应/脚本可能下发匿名 cookie 覆盖
+        // 种入的登录态（sessionid 被清后搜索回 2483
+        // 误报未登录）：fetch 前按模块请求头重种一
+        // 次（只覆盖同名，保留页面自有身份 cookie），
+        // 页面身份最终只认模块一套
+        if let cookie = headers.first(where: {
+            $0.key.lowercased() == "cookie"
+        })?.value, !cookie.isEmpty {
+            await seedCookies(
+                cookie, host: host, into: webView,
+                moduleId: moduleId, clearExisting: false
+            )
+        }
 
         // 浏览器禁止脚本设置的头一律滤掉（Cookie/UA/
         // Referer/Origin 由页面上下文自然产生，正是
