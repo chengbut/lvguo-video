@@ -304,6 +304,11 @@ fun PlayerScreen(
     var tvControlsFocus by remember { mutableStateOf(false) }
     // TV 长按方向键 scrub 目标（松手一次提交绝对 seek）
     var tvKeyScrubTargetMs by remember { mutableStateOf<Long?>(null) }
+    // 正在长按的键码/起始/上次步进时刻：防左右双键互扰、
+    // repeat 事件过密步长失控、KeyUp 丢失后状态卡死
+    var tvKeyScrubCode by remember { mutableStateOf<Int?>(null) }
+    var tvKeyScrubStartedAt by remember { mutableLongStateOf(0L) }
+    var tvKeyScrubLastStepAt by remember { mutableLongStateOf(0L) }
     // TV 进度条焦点 scrub 进行中（返回键先取消 scrub 再退控件态）
     var tvSliderScrubbing by remember { mutableStateOf(false) }
     var hasVideoTrack by remember { mutableStateOf(true) }
@@ -686,6 +691,31 @@ fun PlayerScreen(
             player.seekTo((player.currentPosition + deltaMs).coerceAtLeast(0))
         }
     }
+    // TV scrub 松手提交：目标钳在片尾前 2s（seek 到 duration
+    // 会触发播完/自动下一集），提交前先清 scrub 态防轮询
+    // 拿旧位置覆盖预览，播放中 seek 后确保恢复播放
+    fun tvCommitSeek(targetMs: Long) {
+        val clamped = if (durationMs > 4_000L) {
+            targetMs.coerceIn(0L, durationMs - 2_000L)
+        } else {
+            targetMs.coerceAtLeast(0L)
+        }
+        val wasPlaying = playing
+        tvKeyScrubTargetMs = null
+        tvKeyScrubCode = null
+        tvSliderScrubbing = false
+        scrubbing = false
+        doSeek(clamped)
+        if (wasPlaying) doPlay()
+        gestureText = formatTime(clamped)
+        pokeChrome()
+    }
+    fun tvClearScrub() {
+        tvKeyScrubTargetMs = null
+        tvKeyScrubCode = null
+        tvSliderScrubbing = false
+        scrubbing = false
+    }
     fun applyMuted(value: Boolean) {
         mpvEngine?.setMuted(value)
         player.volume = if (value) 0f else 1f
@@ -1029,6 +1059,8 @@ fun PlayerScreen(
 
     fun switchChapter(target: Int, startMs: Long = 0L) {
         if (target !in request.chapters.indices || target == chapterIndex) return
+        // 切集作废未提交 scrub，防旧集目标落到新集/预览卡死
+        tvClearScrub()
         if (recordHistory) {
             onProgress(chapterIndex, curPosMs(), durationMs)
         }
@@ -1098,6 +1130,7 @@ fun PlayerScreen(
 
     fun terminalFailure(reason: String, raw: String, is403: Boolean = false) {
         recovering = false; recoveryText = ""; recoveryInFlight = false
+        buffering = false // 终局失败停转圈，只留失败提示+重试/返回
         releaseShadow() // 终局失败不再投机预开下一集
         val symptom = when (reason) {
             "position_stalled_20s" -> "画面长时间没有进度"
@@ -1550,6 +1583,31 @@ fun PlayerScreen(
         }
     }
 
+    // TV 准备态看门狗：首播取址最长 41.5s、恢复链最长 75s+，
+    // 模块超时只弹 toast 时播放页会长时间转圈无入口。TV 准备
+    // （取址/恢复/无变体）持续 30s 仍无首帧即停圈落失败页，
+    // 给重试（重新取流）/返回，焦点落重试。手机口径不变。
+    val tvPreparing = recovering ||
+        recoveryText.isNotBlank() || variant == null
+    LaunchedEffect(
+        isTv, chapterIndex, tvPreparing,
+        firstFrameSeen, failureText.isBlank(),
+    ) {
+        if (!isTv || !tvPreparing || firstFrameSeen ||
+            failureText.isNotBlank() || isLocalSource
+        ) {
+            return@LaunchedEffect
+        }
+        delay(30_000L)
+        if (!firstFrameSeen && failureText.isBlank()) {
+            DiaryStore.add("TV 准备超时 30 秒，停转圈落失败页供重试")
+            // 作废在跑的恢复协程，防它迟到 reloadWith 盖掉失败页
+            recoveryGeneration++
+            buffering = false
+            terminalFailure("open_exception", "模块响应超时，请重试")
+        }
+    }
+
     // mpv 事件处理（每帧刷新闭包）：首帧续预取/影子链，
     // 播完走与系统内核相同的 endedTrigger，报错进恢复链
     mpvEventTrigger.onFirstFrame = {
@@ -1881,6 +1939,14 @@ fun PlayerScreen(
             gestureText = ""
         }
     }
+    // TV 长按 scrub 看门狗：KeyUp 丢失（焦点转移/遥控断连）
+    // 时 scrubbing 会永久 true，进度冻结、chrome 不隐藏。
+    // 目标 4s 无更新即按当前目标提交，不回退到起始位置
+    LaunchedEffect(tvKeyScrubTargetMs) {
+        val target = tvKeyScrubTargetMs ?: return@LaunchedEffect
+        delay(4_000L)
+        if (tvKeyScrubTargetMs == target) tvCommitSeek(target)
+    }
     // 路由/换核提示停留久一点，够用户看清换了什么
     LaunchedEffect(noticeText) {
         if (noticeText.isNotEmpty()) {
@@ -2058,18 +2124,30 @@ fun PlayerScreen(
                                 return@onPreviewKeyEvent false
                             }
                             if (event.type == KeyEventType.KeyUp) {
-                                val target = tvKeyScrubTargetMs
-                                if (target != null &&
-                                    (code == KeyEvent.KEYCODE_DPAD_LEFT ||
+                                // 松手提交：播放态长按目标与进度条
+                                // 焦点预览都在根层兜底提交。旧版
+                                // 进度条预览只认确认键，松手不提交、
+                                // 焦点一移预览取消回到起始位置
+                                val isScrubKey =
+                                    code == KeyEvent.KEYCODE_DPAD_LEFT ||
                                         code == KeyEvent.KEYCODE_DPAD_RIGHT ||
                                         code == KeyEvent.KEYCODE_MEDIA_REWIND ||
-                                        code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD)
+                                        code ==
+                                        KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+                                val target = tvKeyScrubTargetMs
+                                if (isScrubKey && target != null &&
+                                    (tvKeyScrubCode == null ||
+                                        code == tvKeyScrubCode)
                                 ) {
-                                    tvKeyScrubTargetMs = null
-                                    scrubbing = false
-                                    doSeek(target)
-                                    gestureText = formatTime(target)
-                                    pokeChrome()
+                                    tvCommitSeek(target)
+                                    return@onPreviewKeyEvent true
+                                }
+                                if (isScrubKey && tvSliderScrubbing &&
+                                    durationMs > 0
+                                ) {
+                                    tvCommitSeek(
+                                        (scrubValue * durationMs).toLong(),
+                                    )
                                     return@onPreviewKeyEvent true
                                 }
                                 return@onPreviewKeyEvent false
@@ -2217,22 +2295,56 @@ fun PlayerScreen(
                                     ) -1L else 1L
                                     // 短按 ∓10s、长按步长递增累加目标，
                                     // 均在 KeyUp 一次提交绝对 seek，
-                                    // 避免相对 seek 逐条排队/rebuffer
+                                    // 避免相对 seek 逐条排队/rebuffer。
+                                    // 旧版按 repeat 计数步进：repeat
+                                    // 约 20 次/秒 × 60s 步长 = 1200s/秒
+                                    // 必然冲过头。改按时间节流 180ms
+                                    // 一步、步长随按住时长递增
+                                    val nowMs = System.currentTimeMillis()
+                                    if (repeat == 0) {
+                                        // 新按下：旧目标是丢 KeyUp 的
+                                        // 残留，作废从当前位置重算
+                                        tvKeyScrubCode = code
+                                        tvKeyScrubStartedAt = nowMs
+                                        tvKeyScrubLastStepAt = nowMs
+                                    } else {
+                                        // 无起始的 repeat（状态已切换）
+                                        // 或反方向键同时按下：忽略，
+                                        // 防目标被另一键带偏/松手跳错
+                                        if (tvKeyScrubTargetMs == null ||
+                                            code != tvKeyScrubCode
+                                        ) {
+                                            return@onPreviewKeyEvent true
+                                        }
+                                        if (nowMs -
+                                            tvKeyScrubLastStepAt < 180L
+                                        ) {
+                                            return@onPreviewKeyEvent true
+                                        }
+                                        tvKeyScrubLastStepAt = nowMs
+                                    }
+                                    val heldMs = nowMs -
+                                        tvKeyScrubStartedAt
                                     val step = when {
                                         repeat == 0 -> 10_000L
-                                        repeat < 6 -> 10_000L
-                                        repeat < 16 -> 30_000L
-                                        else -> 60_000L
+                                        heldMs < 2_500L -> 10_000L
+                                        heldMs < 6_000L -> 20_000L
+                                        else -> 30_000L
                                     }
-                                    val base = tvKeyScrubTargetMs
-                                        ?: curPosMs()
-                                    var target = base + dir * step
-                                    if (durationMs > 0) {
-                                        target = target.coerceIn(
-                                            0L, durationMs,
-                                        )
+                                    val base = if (repeat == 0) {
+                                        curPosMs()
                                     } else {
-                                        target = target.coerceAtLeast(0L)
+                                        tvKeyScrubTargetMs ?: curPosMs()
+                                    }
+                                    var target = base + dir * step
+                                    target = if (durationMs > 4_000L) {
+                                        target.coerceIn(
+                                            0L, durationMs - 2_000L,
+                                        )
+                                    } else if (durationMs > 0) {
+                                        target.coerceIn(0L, durationMs)
+                                    } else {
+                                        target.coerceAtLeast(0L)
                                     }
                                     tvKeyScrubTargetMs = target
                                     if (durationMs > 0) {
@@ -2374,7 +2486,7 @@ fun PlayerScreen(
             }
             // 音频模式封面层（4.28）：纯音频源没有画面，封面+标题
             // 居中呈现（控件仍在下方玻璃条，进度/倍速照常）
-            if (audioOnly) {
+            if (audioOnly && (!isTv || audioModeOverride == true)) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.align(Alignment.Center).padding(16.dp),
@@ -2865,7 +2977,7 @@ fun PlayerScreen(
             val preparing = recovering ||
                 recoveryText.isNotBlank() || variant == null
             if (bufferingShown && failureText.isBlank() && !preparing &&
-                !(firstFrameSeen && playing)
+                !(firstFrameSeen && (playing || isTv))
             ) {
                 CircularProgressIndicator(color = Color.White)
             }
@@ -2930,7 +3042,18 @@ fun PlayerScreen(
             if (failureText.isNotBlank()) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(20.dp),
+                    modifier = if (isTv) {
+                        // TV 紧凑实体错误卡：限宽不占满屏，
+                        // 重试初始焦点、方向键可达返回
+                        Modifier.widthIn(max = 640.dp)
+                            .background(
+                                Color(0xFF2B2126),
+                                RoundedCornerShape(14.dp),
+                            )
+                            .padding(horizontal = 24.dp, vertical = 18.dp)
+                    } else {
+                        Modifier.padding(20.dp)
+                    },
                 ) {
                     Text(
                         "暂时无法播放", color = Color.White, fontSize = 16.sp,
@@ -2954,10 +3077,17 @@ fun PlayerScreen(
                             val keepPos = curPosMs()
                             resetRecoveryBudget()
                             failureText = ""
+                            // 重试即回准备态：有转圈反馈，
+                            // TV 看门狗重新计时防再次无限转
+                            recoveryText = "正在准备播放"
+                            buffering = true
                             pendingStartMs = keepPos
                             if (isLocalSource) {
                                 loadTick++
                             } else {
+                                // TV 重试先通知父级重新取变体，
+                                // 再走恢复取址重新取流播放
+                                if (isTv) onNeedVariants(chapterIndex)
                                 scope.launch {
                                     val resolved = withTimeoutOrNull(20_000L) {
                                         runCatching {
@@ -2978,7 +3108,11 @@ fun PlayerScreen(
                             }
                         }) { Text("重试") }
                         if (curPosMs() > 0) {
-                            OutlinedButton(onClick = {
+                            OutlinedButton(
+                                modifier = Modifier.tvFocusHighlight(
+                                    RoundedCornerShape(50),
+                                ),
+                                onClick = {
                                 resetRecoveryBudget()
                                 failureText = ""
                                 pendingStartMs = 0L
@@ -3006,15 +3140,22 @@ fun PlayerScreen(
                                 }
                             }) { Text("从头播放") }
                         }
-                        OutlinedButton(onClick = {
-                            releaseMpv(); PlaybackHolder.release(context)
-                            onBack()
-                        }) { Text("返回") }
+                        OutlinedButton(
+                            modifier = Modifier.tvFocusHighlight(
+                                RoundedCornerShape(50),
+                            ),
+                            onClick = {
+                                releaseMpv()
+                                PlaybackHolder.release(context)
+                                onBack()
+                            },
+                        ) { Text("返回") }
                     }
                 }
             } else if (preparing &&
                 // 266 画面已出/正在播就不许准备提示盖画面
-                !(firstFrameSeen && playing)
+                // TV 出首帧即撤, 暂停态也不盖画面
+                !(firstFrameSeen && (playing || isTv))
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -3097,7 +3238,7 @@ fun PlayerScreen(
                 // 顶/底渐变（iOS 原值：顶黑 .45→透，底透→黑 .78）
                 Box(
                     Modifier.align(Alignment.TopCenter).fillMaxWidth()
-                        .height(if (isLandscape) 110.dp else 130.dp)
+                        .height(if (isTv) 72.dp else if (isLandscape) 110.dp else 130.dp)
                         // 260 有限 endY（默认 ∞ 魅族 GPU 错乱）
                         .drawWithCache {
                             val brush = Brush.verticalGradient(
@@ -3113,7 +3254,7 @@ fun PlayerScreen(
                 )
                 Box(
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                        .height(if (isLandscape) 150.dp else 220.dp)
+                        .height(if (isTv) 96.dp else if (isLandscape) 150.dp else 220.dp)
                         .drawWithCache {
                             val brush = Brush.verticalGradient(
                                 listOf(
@@ -3132,11 +3273,13 @@ fun PlayerScreen(
                 Row(
                     Modifier.align(Alignment.TopCenter).fillMaxWidth()
                         .padding(
-                            start = 12.dp + sideStart, end = 12.dp + sideEnd,
-                            top = topPad,
+                            start = (if (isTv) 28.dp else 12.dp) + sideStart,
+                            end = (if (isTv) 28.dp else 12.dp) + sideEnd,
+                            top = if (isTv) topPad + 10.dp else topPad,
                         )
                         .height(
                             when {
+                                isTv -> 42.dp
                                 isLandscape -> 48.dp
                                 configuration.screenWidthDp < 360 -> 44.dp
                                 else -> 48.dp
@@ -3182,8 +3325,8 @@ fun PlayerScreen(
                         contentAlignment = Alignment.Center,
                     ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
                 }
-                // 锁定钮：左中，安全区 +10
-                Box(
+                // 锁定钮：左中，安全区 +10（TV 无触摸误触，隐藏）
+                if (!isTv) Box(
                     Modifier.align(Alignment.CenterStart)
                         .padding(start = sideStart + 8.dp)
                         .size(if (configuration.screenWidthDp < 360) 48.dp else 54.dp)
@@ -3202,13 +3345,15 @@ fun PlayerScreen(
                 Column(
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                         .padding(
-                            start = 12.dp + sideStart, end = 12.dp + sideEnd,
-                            bottom = safeBottom, // 301 下方条降低
+                            start = (if (isTv) 28.dp else 12.dp) + sideStart,
+                            end = (if (isTv) 28.dp else 12.dp) + sideEnd,
+                            // TV overscan 安全边距, 控件不被切
+                            bottom = safeBottom + if (isTv) 18.dp else 0.dp,
                         )
                         .onSizeChanged { chromeHeight = with(density) { it.height.toDp() } }
                         .glassSurface(RoundedCornerShape(28.dp), elevation = 2.dp, specular = true)
                         .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(28.dp))
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                        .padding(horizontal = 16.dp, vertical = if (isTv) 3.dp else 6.dp),
                 ) {
                     val toolbarHeight = 44.dp
                     val playIcon = if (isLandscape) 30.dp else 28.dp
@@ -3299,7 +3444,7 @@ fun PlayerScreen(
                         val thumbH = if (isLandscape) 10.dp else 14.dp
                         Box(
                             Modifier.fillMaxWidth()
-                                .height(if (isLandscape) 30.dp else 36.dp)
+                                .height(if (isTv) 24.dp else if (isLandscape) 30.dp else 36.dp)
                                 .then(
                                     if (isTv) {
                                         Modifier.tvFocusHighlight(
@@ -3387,26 +3532,68 @@ fun PlayerScreen(
                                     // 确认提交、返回取消（根层处理）；
                                     // 上下放行移焦（失焦取消未提交）
                                     .onFocusChanged { state ->
+                                        // 失焦提交预览而非取消：旧版
+                                        // 取消使长按拉到的位置回退
+                                        // 到起始处（真机 bug 本体）
                                         if (!state.isFocused &&
-                                            tvSliderScrubbing
+                                            tvSliderScrubbing &&
+                                            durationMs > 0
                                         ) {
-                                            tvSliderScrubbing = false
-                                            scrubbing = false
+                                            tvCommitSeek(
+                                                (scrubValue * durationMs)
+                                                    .toLong(),
+                                            )
                                         }
                                     }
                                     .onPreviewKeyEvent { event ->
-                                        if (!isTv ||
-                                            event.type != KeyEventType.KeyDown ||
-                                            durationMs <= 0
+                                        if (!isTv || durationMs <= 0) {
+                                            return@onPreviewKeyEvent false
+                                        }
+                                        // 松手提交（根层已兜底，此处
+                                        // 防根层未收到 KeyUp 时漏提交）
+                                        if (event.type ==
+                                            KeyEventType.KeyUp
+                                        ) {
+                                            val upCode = event.nativeKeyEvent
+                                                .keyCode
+                                            if (tvSliderScrubbing &&
+                                                (upCode ==
+                                                    KeyEvent.KEYCODE_DPAD_LEFT ||
+                                                    upCode ==
+                                                    KeyEvent.KEYCODE_DPAD_RIGHT)
+                                            ) {
+                                                tvCommitSeek(
+                                                    (scrubValue * durationMs)
+                                                        .toLong(),
+                                                )
+                                                return@onPreviewKeyEvent true
+                                            }
+                                            return@onPreviewKeyEvent false
+                                        }
+                                        if (event.type !=
+                                            KeyEventType.KeyDown
                                         ) {
                                             return@onPreviewKeyEvent false
                                         }
+                                        // 长按节流：repeat 约 20 次/秒，
+                                        // 每 4 次步进一次防冲过头
+                                        val repeatCount = event
+                                            .nativeKeyEvent.repeatCount
                                         val stepMs = maxOf(
-                                            10_000L, durationMs / 100,
+                                            10_000L,
+                                            minOf(
+                                                30_000L, durationMs / 200,
+                                            ),
                                         )
                                         when (event.nativeKeyEvent.keyCode) {
                                             KeyEvent.KEYCODE_DPAD_LEFT,
                                             KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                                if (repeatCount > 0 &&
+                                                    repeatCount % 4 != 0
+                                                ) {
+                                                    return@onPreviewKeyEvent
+                                                        true
+                                                }
                                                 val dir = if (
                                                     event.nativeKeyEvent
                                                         .keyCode ==
@@ -3418,9 +3605,15 @@ fun PlayerScreen(
                                                 } else {
                                                     curPosMs()
                                                 }
+                                                val maxTarget =
+                                                    if (durationMs > 4_000L) {
+                                                        durationMs - 2_000L
+                                                    } else {
+                                                        durationMs
+                                                    }
                                                 val target = (base +
                                                     dir * stepMs).coerceIn(
-                                                    0L, durationMs,
+                                                    0L, maxTarget,
                                                 )
                                                 scrubbing = true
                                                 tvSliderScrubbing = true
@@ -3434,18 +3627,18 @@ fun PlayerScreen(
                                             }
                                             KeyEvent.KEYCODE_DPAD_CENTER,
                                             KeyEvent.KEYCODE_ENTER -> {
-                                                if (tvSliderScrubbing) {
-                                                    doSeek(
+                                                // 长按确认不重复提交
+                                                if (tvSliderScrubbing &&
+                                                    repeatCount == 0
+                                                ) {
+                                                    tvCommitSeek(
                                                         (scrubValue *
                                                             durationMs)
                                                             .toLong(),
                                                     )
-                                                    tvSliderScrubbing = false
-                                                    scrubbing = false
-                                                    pokeChrome()
                                                     true
                                                 } else {
-                                                    false
+                                                    tvSliderScrubbing
                                                 }
                                             }
                                             else -> false
@@ -3465,7 +3658,8 @@ fun PlayerScreen(
                     if (isLandscape) {
                         SliderRow()
                         Row(
-                            Modifier.fillMaxWidth().height(48.dp),
+                            Modifier.fillMaxWidth()
+                                .height(if (isTv) 42.dp else 48.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             PlayTimeControls()
@@ -4258,7 +4452,7 @@ fun PlayerScreen(
                 }) { Text("小窗") }
             }
             }
-            OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { locked = true; showSettings = false }) { Text("锁定") }
+            if (!isTv) OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { locked = true; showSettings = false }) { Text("锁定") }
             OutlinedButton(
                 modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { showCast = !showCast },
