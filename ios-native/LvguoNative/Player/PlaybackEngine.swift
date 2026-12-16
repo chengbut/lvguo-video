@@ -8255,6 +8255,18 @@ final class PlaybackEngine: ObservableObject {
         scheduleRecovery(reason: reason, raw: raw, attempt: attempt)
     }
 
+    private final class TimeoutOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        func claim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if resumed { return false }
+            resumed = true
+            return true
+        }
+    }
+
     /// 带硬超时的异步执行（优化轮 ⑮）：超时返回 nil，
     /// 原任务随任务组取消
     private func withTimeout<T>(
@@ -8263,19 +8275,8 @@ final class PlaybackEngine: ObservableObject {
         // continuation 竞速硬超时：task group 取消后仍
         // 等不响应取消的取址收尾，超时不硬；先到者
         // resume、迟到结果丢弃
-        final class Once: @unchecked Sendable {
-            private let lock = NSLock()
-            private var resumed = false
-            func claim() -> Bool {
-                lock.lock()
-                defer { lock.unlock() }
-                if resumed { return false }
-                resumed = true
-                return true
-            }
-        }
         return await withCheckedContinuation { continuation in
-            let once = Once()
+            let once = TimeoutOnce()
             Task {
                 let value = await operation()
                 if once.claim() {
