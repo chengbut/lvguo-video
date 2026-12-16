@@ -309,11 +309,43 @@ private enum DiaryUploadError: Error {
 /// - 抗挂起：防抖等待与上传全程持后台执行时间
 ///
 /// 纪律：网络走 URLSession 异步、只在冷路径，绝不
-/// 在播放热路径同步执行；上报内容只有日记原文与版
-/// 本号，不附账号/设备标识；令牌只进 Keychain，绝
-/// 不进日记与上报内容。自记的日记行都带「日记自动
-/// 上报」字样、且 DiaryStore 侧显式排除该字样行，
-/// 不会自触发递归
+/// 在播放热路径同步执行；日记上报内容只有日记原文
+/// 与版本号。例外是下方「我的设备」注册表（153，
+/// 与安卓 378/381 同口径）：开启日记上报后本机设备
+/// 信息节流登记到同一仓库，字段如实披露见
+/// deviceReportDisclosure，设置页文案须与之对齐，
+/// 不得再写「不带账号与设备信息」。令牌绝不进日记
+/// 与上报内容。自记的日记行都带「日记自动上报」字
+/// 样、且 DiaryStore 侧显式排除该字样行，不会自触
+/// 发递归
+
+/// 我的设备一行（153，三端同字段，对齐安卓
+/// Diary.kt DeviceInfo）：account 为上报时本机绿果
+/// 账号名，空 = 未登录/未绑定（旧记录无此字段同样
+/// 为空）
+struct DeviceInfo: Identifiable {
+    var id: String
+    var alias: String = ""
+    var form: String = ""
+    var model: String = ""
+    var os: String = ""
+    var versionName: String = ""
+    var versionCode: Int = 0
+    var modules: String = ""
+    var account: String = ""
+    var firstSeen: Int64 = 0
+    var lastSeen: Int64 = 0
+    var isSelf: Bool = false
+}
+
+/// 设备列表拉取失败的用户文案（内部
+/// DiaryUploadError 不外露，页面直接显示这里的
+/// message）
+struct DeviceListError: Error, LocalizedError {
+    var message: String
+    var errorDescription: String? { message }
+}
+
 @MainActor
 final class DiaryUploader {
     static let shared = DiaryUploader()
@@ -360,6 +392,49 @@ final class DiaryUploader {
     /// 截断说明与续篇前缀的余量，余量拆评论续发
     private static let chunkLimit = 60_000
 
+    // 我的设备（153，与安卓同键名/同标题/同标记）：
+    // 复用日记令牌+私有仓，注册表 issue 一条，每台
+    // 设备节流上报一条评论（机器标记+人读行），列表
+    // 按设备编号去重取最近一次。不取串号/IMEI/位置，
+    // 编号本机随机生成；不心跳，版本变、隔 6 小时或
+    // 绿果账号变化才报。设备登记蹭日记上报开关
+    // （sendBlockers 含开关检查），与安卓同口径，未
+    // 擅自拆独立开关
+    private static let deviceIdKey = "deviceRegistryIdV1"
+    private static let deviceFirstKey = "deviceRegistryFirstV1"
+    private static let deviceReportAtKey =
+        "deviceRegistryReportAtV1"
+    private static let deviceReportVerKey =
+        "deviceRegistryReportVerV1"
+    private static let deviceReportAccountKey =
+        "deviceRegistryReportAccountV1"
+    /// V2 存「owner/repo#号」绑仓库；V1 裸号不读
+    private static let deviceIssueKey = "deviceRegistryIssueV2"
+    private static let deviceIssueTitle = "[设备注册表] 绿果各端设备"
+    private static let deviceIssueMarker = "设备注册表"
+    /// 设备上报如实披露（设置页与注册表 issue 正文共
+    /// 用同一份文案，防两处口径漂移；与安卓
+    /// DEVICE_REPORT_DISCLOSURE 同义，仅令牌存法按
+    /// iOS 写）
+    static let deviceReportDisclosure =
+        "开启日记自动上报后，本机还会把设备信息节流上报到"
+        + "同一仓库的「设备注册表」（版本变化或间隔 6 小时"
+        + "才报一条）：本机随机生成的设备编号、设备别名/机型、"
+        + "端（手机/平板/电视）、系统版本、绿果版本、"
+        + "已装模块与版本、首次/最近在线时间、"
+        + "本机绿果账号名（设备与账号挂钩，未登录为空）；"
+        + "不取串号、IMEI 与位置。"
+        + "令牌只存本机钥匙串；留空则不发送。"
+    /// 本机上报/注册表查找单飞（MainActor 内布尔即
+    /// 足够）：并发触发只跑一轮，防节流时间未落盘前
+    /// 重复评论、防建出两条注册表致列表分裂
+    private var deviceReportRunning = false
+    private var deviceIssueTask: Task<Int, Error>?
+    private var deviceIssueGeneration = 0
+    /// 已装模块文案提供者（App 装配时注入，读
+    /// ModuleStore 现值）：设备上报与账号变化重报共用
+    private var deviceModulesProvider: @MainActor () -> String = { "" }
+
     private init() {}
 
     /// 触发来源：写进 issue 标题（titleLabel）与正文
@@ -392,15 +467,24 @@ final class DiaryUploader {
     }
 
     /// App 启动装配（LvguoNativeApp.init 调用）：装日记钩
-    /// 子 + 启动检查（延迟 5 秒，避开启动高峰）
-    static func bootstrap(settings: SettingsStore) {
+    /// 子 + 启动检查（延迟 5 秒，避开启动高峰）。
+    /// modulesText 供「我的设备」登记已装模块与版本
+    static func bootstrap(
+        settings: SettingsStore,
+        modulesText: @escaping @MainActor () -> String = { "" }
+    ) {
         Task { @MainActor in
-            shared.install(settings: settings)
+            shared.install(
+                settings: settings, modulesText: modulesText)
         }
     }
 
-    private func install(settings: SettingsStore) {
+    private func install(
+        settings: SettingsStore,
+        modulesText: @escaping @MainActor () -> String
+    ) {
         self.settings = settings
+        deviceModulesProvider = modulesText
         DiaryStore.failurePageHook = {
             Task { @MainActor in
                 DiaryUploader.shared.noteFailurePage()
@@ -416,6 +500,12 @@ final class DiaryUploader {
     /// 发时，若日记内容较上次成功上报有变化且可发送，
     /// 自动全量传一次（无变化不传、不留痕）
     private func launchCheck() async {
+        // 我的设备：启动节流上报本机（版本变/隔 6 小
+        // 时/账号变化才真发，见 reportDevice）。模块
+        // 文案为空（首装模块还没下好）本次不报、不写
+        // 节流，下次启动或账号变化再报，防空模块行被
+        // 6 小时节流锁死（对齐安卓 379）
+        reportDeviceBinding()
         if hasPending {
             if sendBlockers().isEmpty {
                 DiaryStore.shared.add("日记自动上报：启动补发待发日记")
@@ -943,6 +1033,410 @@ final class DiaryUploader {
         }
     }
 
+    // MARK: - 我的设备（153，与安卓 378/381 同口径）
+
+    /// 本机设备编号：首次随机生成后固定，不轮换——
+    /// 轮换会让注册表把同一台设备认成新设备
+    var selfDeviceId: String {
+        let defaults = UserDefaults.standard
+        var id = defaults.string(forKey: Self.deviceIdKey) ?? ""
+        if id.isEmpty {
+            id = UUID().uuidString
+            defaults.set(id, forKey: Self.deviceIdKey)
+            defaults.set(
+                Int64(Date().timeIntervalSince1970 * 1000),
+                forKey: Self.deviceFirstKey)
+        }
+        return id
+    }
+
+    /// 端形态：iPad 报 pad，iPhone 报 ios（安卓列表
+    /// 已预留 ios→iPhone/iPad 标签；tv/phone/pad 与
+    /// 安卓同义）
+    private var deviceForm: String {
+        UIDevice.current.userInterfaceIdiom == .pad
+            ? "pad" : "ios"
+    }
+
+    /// 机型标识（如 iPhone17,1）：utsname machine，
+    /// 不取设备名（用户自命名含个人信息）、不取串号
+    private var deviceModel: String {
+        var systemInfo = utsname()
+        uname(&systemInfo)
+        let machine = withUnsafePointer(to: &systemInfo.machine) {
+            $0.withMemoryRebound(
+                to: CChar.self,
+                capacity: MemoryLayout.size(ofValue: $0.pointee)
+            ) { String(cString: $0) }
+        }
+        return machine.isEmpty
+            ? UIDevice.current.model : machine
+    }
+
+    private var appVersionName: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"]
+            as? String ?? ""
+    }
+
+    private var appVersionCode: Int {
+        Int(Bundle.main.infoDictionary?["CFBundleVersion"]
+            as? String ?? "") ?? 0
+    }
+
+    /// 带当前绿果账号上报本机（未登录为空=解绑）：
+    /// 启动、登录/注册/退出/过期、打开设备页时调；
+    /// 模块文案为空不报（不写节流，见 launchCheck）
+    func reportDeviceBinding() {
+        let modulesText = deviceModulesProvider()
+        guard !modulesText.isEmpty else { return }
+        let account = OwnAccountStore.shared.isLoggedIn
+            ? OwnAccountStore.shared.state.username : ""
+        Task { @MainActor in
+            await self.reportDevice(
+                modulesText: modulesText, account: account)
+        }
+    }
+
+    /// 节流上报本机（失败只记日记，不打扰用户）：
+    /// 版本变或隔 6 小时才报；绿果账号变化（登录/
+    /// 退出/换号）绕过节流立即重报，列表归属不滞后
+    func reportDevice(modulesText: String, account: String) async {
+        guard sendBlockers().isEmpty else { return }
+        let defaults = UserDefaults.standard
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let lastAt = (defaults.object(
+            forKey: Self.deviceReportAtKey) as? NSNumber)?
+            .int64Value ?? 0
+        let lastVer = defaults.integer(
+            forKey: Self.deviceReportVerKey)
+        let accountChanged = defaults.string(
+            forKey: Self.deviceReportAccountKey) != account
+        if !accountChanged, lastVer == appVersionCode,
+           now - lastAt < 6 * 60 * 60 * 1000 {
+            return
+        }
+        // 单飞：已有上报在跑直接跳过（失败不推进节
+        // 流，下次触发会再报，不丢登记）
+        guard !deviceReportRunning else { return }
+        deviceReportRunning = true
+        defer { deviceReportRunning = false }
+        guard let parts = repoParts else { return }
+        let token = DiaryUploadToken.effectiveToken()
+        guard !token.isEmpty else { return }
+        let first = (defaults.object(
+            forKey: Self.deviceFirstKey) as? NSNumber)?
+            .int64Value
+            .flatMap { $0 > 0 ? $0 : nil } ?? now
+        let info: [String: Any] = [
+            "id": selfDeviceId,
+            "alias": UIDevice.current.model,
+            "form": deviceForm,
+            "model": deviceModel,
+            "os": "\(UIDevice.current.systemName) "
+                + UIDevice.current.systemVersion,
+            "versionName": appVersionName,
+            "versionCode": appVersionCode,
+            "modules": modulesText,
+            "account": account,
+            "firstSeen": first,
+            "lastSeen": now,
+        ]
+        guard let jsonData = try? JSONSerialization.data(
+                withJSONObject: info),
+              var jsonText = String(
+                data: jsonData, encoding: .utf8) else {
+            return
+        }
+        // 标记以 --> 收尾：字段值（如账号名）含 > 时
+        // 转义成 \u003e，JSON 解析照常还原，防标记被
+        // 提前截断（安卓端同标记同解析）
+        jsonText = jsonText.replacingOccurrences(
+            of: ">", with: "\\u003e")
+        let human = "\(deviceModel) · \(deviceForm) · "
+            + "绿果 \(appVersionName)(\(appVersionCode))"
+            + (account.isEmpty
+                ? " · 未绑定绿果账号"
+                : " · 绿果账号 \(account)")
+        do {
+            try await withDeviceIssue(parts: parts, token: token) {
+                number in
+                try await self.addComment(
+                    parts: parts, token: token, number: number,
+                    body: "<!--lvguo-device:\(jsonText)-->\n"
+                        + human)
+            }
+            defaults.set(now, forKey: Self.deviceReportAtKey)
+            defaults.set(
+                appVersionCode, forKey: Self.deviceReportVerKey)
+            defaults.set(
+                account, forKey: Self.deviceReportAccountKey)
+            DiaryStore.shared.add(
+                "我的设备：本机已上报"
+                + "（\(appVersionName)/\(appVersionCode)）")
+        } catch {
+            DiaryStore.shared.add(
+                "我的设备：上报失败"
+                + "（\(Self.failureReason(for: error))）")
+        }
+    }
+
+    /// 拉全部设备（按编号去重、最近在线在前）
+    func loadDevices() async throws -> [DeviceInfo] {
+        guard let parts = repoParts else {
+            throw DeviceListError(message: "仓库格式不对")
+        }
+        let token = DiaryUploadToken.effectiveToken()
+        guard !token.isEmpty else {
+            throw DeviceListError(
+                message: "令牌为空，先在诊断里开启日记上报并填令牌")
+        }
+        do {
+            return try await withDeviceIssue(
+                parts: parts, token: token
+            ) { number in
+                var byId: [String: DeviceInfo] = [:]
+                // 接口 per_page 上限 100，只能翻页：最新
+                // 在前翻 20 页共 2000 条（与安卓同口径，
+                // 评论涨满后久未上线的旧设备不被挤出）
+                var page = 1
+                while page <= 20 {
+                    let url = URL(string:
+                        "https://api.github.com/repos/"
+                        + "\(parts.owner)/\(parts.repo)"
+                        + "/issues/\(number)/comments"
+                        + "?per_page=100&page=\(page)"
+                        + "&sort=created&direction=desc")!
+                    let object = try await self.getJSON(
+                        url: url, token: token)
+                    guard let comments = object as? [[String: Any]]
+                    else {
+                        throw DiaryUploadError.badResponse
+                    }
+                    for comment in comments {
+                        let body = JSON.dictString(comment["body"])
+                        guard let info = self.parseDeviceMarker(body)
+                        else { continue }
+                        // 最新在前：同 lastSeen 先到的是后
+                        // 登记的，不被更旧的同刻记录覆盖
+                        if let old = byId[info.id],
+                           old.lastSeen >= info.lastSeen {
+                            continue
+                        }
+                        byId[info.id] = info
+                    }
+                    if comments.count < 100 { break }
+                    page += 1
+                }
+                return byId.values.sorted {
+                    $0.lastSeen > $1.lastSeen
+                }
+            }
+        } catch let error as DeviceListError {
+            throw error
+        } catch {
+            throw DeviceListError(
+                message: Self.failureReason(for: error))
+        }
+    }
+
+    private func parseDeviceMarker(_ body: String) -> DeviceInfo? {
+        let prefix = "<!--lvguo-device:"
+        guard let start = body.range(of: prefix),
+              let end = body.range(
+                of: "-->", range: start.upperBound..<body.endIndex),
+              let data = body[start.upperBound..<end.lowerBound]
+                .data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(
+                with: data),
+              let dict = object as? [String: Any] else {
+            return nil
+        }
+        let id = JSON.dictString(dict["id"])
+        guard !id.isEmpty else { return nil }
+        return DeviceInfo(
+            id: id,
+            alias: JSON.dictString(dict["alias"]),
+            form: JSON.dictString(dict["form"]),
+            model: JSON.dictString(dict["model"]),
+            os: JSON.dictString(dict["os"]),
+            versionName: JSON.dictString(dict["versionName"]),
+            versionCode: JSON.dictInt(dict["versionCode"]),
+            modules: JSON.dictString(dict["modules"]),
+            account: JSON.dictString(dict["account"]),
+            firstSeen: JSON.dictInt64(dict["firstSeen"]),
+            lastSeen: JSON.dictInt64(dict["lastSeen"]),
+            isSelf: id == selfDeviceId)
+    }
+
+    /// 在注册表 issue 上执行 block；缓存的 issue 号
+    /// 已失效（被删/仓库换了导致 404）时清缓存、重
+    /// 新查找或重建后只重试一次，防旧缓存永久卡死
+    /// 登记与列表。重找仍是同一号（多半是无权访问
+    /// 而非失效）则不重试、原样抛错，免得重复发评论
+    private func withDeviceIssue<T>(
+        parts: (owner: String, repo: String), token: String,
+        block: (Int) async throws -> T
+    ) async throws -> T {
+        let number = try await ensureDeviceIssue(
+            parts: parts, token: token)
+        do {
+            return try await block(number)
+        } catch DiaryUploadError.http(let status, _)
+            where status == 404 {
+            clearDeviceIssueCache(parts: parts)
+            let retry = try await ensureDeviceIssue(
+                parts: parts, token: token)
+            guard retry != number else {
+                throw DiaryUploadError.http(
+                    status: status, retryAfter: nil)
+            }
+            return try await block(retry)
+        }
+    }
+
+    /// 缓存绑仓库存「owner/repo#号」：换上报仓库后
+    /// 旧号绝不误用到新仓
+    private func cachedDeviceIssue(
+        parts: (owner: String, repo: String)
+    ) -> Int {
+        guard let raw = UserDefaults.standard.string(
+                forKey: Self.deviceIssueKey) else { return 0 }
+        let prefix = "\(parts.owner)/\(parts.repo)#"
+        guard raw.hasPrefix(prefix) else { return 0 }
+        let number = Int(raw.dropFirst(prefix.count)) ?? 0
+        return number > 0 ? number : 0
+    }
+
+    private func cacheDeviceIssue(
+        parts: (owner: String, repo: String), number: Int
+    ) {
+        UserDefaults.standard.set(
+            "\(parts.owner)/\(parts.repo)#\(number)",
+            forKey: Self.deviceIssueKey)
+    }
+
+    private func clearDeviceIssueCache(
+        parts: (owner: String, repo: String)
+    ) {
+        guard let raw = UserDefaults.standard.string(
+                forKey: Self.deviceIssueKey),
+              raw.hasPrefix("\(parts.owner)/\(parts.repo)#")
+        else { return }
+        UserDefaults.standard.removeObject(
+            forKey: Self.deviceIssueKey)
+    }
+
+    /// 注册表查找/创建单飞：上报与拉列表并发时共用
+    /// 同一轮查找，防建出两条致列表分裂（跨设备同
+    /// 时首建仍可能重复，靠查找时取最小编号收敛）
+    private func ensureDeviceIssue(
+        parts: (owner: String, repo: String), token: String
+    ) async throws -> Int {
+        if let deviceIssueTask {
+            return try await deviceIssueTask.value
+        }
+        let task = Task { @MainActor in
+            try await self.findOrCreateDeviceIssue(
+                parts: parts, token: token)
+        }
+        deviceIssueTask = task
+        deviceIssueGeneration += 1
+        let generation = deviceIssueGeneration
+        defer {
+            // 只清自己这一轮，防并发等待者把新一轮
+            // 查找的单飞引用误清
+            if deviceIssueGeneration == generation {
+                deviceIssueTask = nil
+            }
+        }
+        return try await task.value
+    }
+
+    private func findOrCreateDeviceIssue(
+        parts: (owner: String, repo: String), token: String
+    ) async throws -> Int {
+        let cached = cachedDeviceIssue(parts: parts)
+        if cached > 0 { return cached }
+        if let found = try await findDeviceIssue(
+            parts: parts, token: token) {
+            cacheDeviceIssue(parts: parts, number: found)
+            return found
+        }
+        let number = try await createIssue(
+            parts: parts, token: token,
+            title: Self.deviceIssueTitle,
+            body: "绿果各端设备注册表：每台装机节流上报一条，"
+                + "app 内「我的设备」按编号去重展示。\n\n"
+                + Self.deviceReportDisclosure)
+        cacheDeviceIssue(parts: parts, number: number)
+        return number
+    }
+
+    /// 找已有注册表：先标题搜索（日记 issue 再多也
+    /// 不怕被挤出第一页），搜索无果/失败再按创建时
+    /// 间正序翻列表兜底（搜索索引对新建 issue 有延
+    /// 迟，列表接口即时；注册表通常建得早，正序先
+    /// 撞见）。多条重复注册表时取最小编号，各设备
+    /// 收敛到同一条。都找不到返回 nil，由调用方创建
+    private func findDeviceIssue(
+        parts: (owner: String, repo: String), token: String
+    ) async throws -> Int? {
+        let query = "repo:\(parts.owner)/\(parts.repo) "
+            + "in:title \"\(Self.deviceIssueMarker)\""
+        var searchComponents = URLComponents(
+            string: "https://api.github.com/search/issues")!
+        searchComponents.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "per_page", value: "100"),
+        ]
+        if let searchURL = searchComponents.url,
+           let object = try? await getJSON(
+               url: searchURL, token: token),
+           let dict = object as? [String: Any],
+           let items = dict["items"] as? [[String: Any]] {
+            var best = 0
+            for item in items {
+                if item["pull_request"] != nil { continue }
+                guard JSON.dictString(item["title"])
+                    .hasPrefix(Self.deviceIssueTitle) else {
+                    continue
+                }
+                let number = JSON.dictInt(item["number"])
+                if number > 0, best == 0 || number < best {
+                    best = number
+                }
+            }
+            if best > 0 { return best }
+        }
+        // 兜底翻页：per_page 上限 100，翻 10 页共
+        // 1000 条；搜索已覆盖更深的情况，这里只补索
+        // 引延迟窗口
+        var page = 1
+        while page <= 10 {
+            let url = URL(string:
+                "https://api.github.com/repos/"
+                + "\(parts.owner)/\(parts.repo)"
+                + "/issues?state=all&per_page=100&page=\(page)"
+                + "&sort=created&direction=asc")!
+            let object = try await getJSON(url: url, token: token)
+            guard let issues = object as? [[String: Any]] else {
+                throw DiaryUploadError.badResponse
+            }
+            for issue in issues {
+                if issue["pull_request"] != nil { continue }
+                guard JSON.dictString(issue["title"])
+                    .hasPrefix(Self.deviceIssueTitle) else {
+                    continue
+                }
+                let number = JSON.dictInt(issue["number"])
+                if number > 0 { return number }
+            }
+            if issues.count < 100 { break }
+            page += 1
+        }
+        return nil
+    }
+
     // MARK: - GitHub API
 
     private nonisolated func createIssue(
@@ -1040,5 +1534,43 @@ final class DiaryUploader {
             throw DiaryUploadError.badResponse
         }
         return http.statusCode
+    }
+
+    /// GET 并解析 JSON（设备注册表搜索/列表/评论
+    /// 共用）：非 2xx 带状态码抛错，404 自愈靠它
+    private nonisolated func getJSON(
+        url: URL, token: String
+    ) async throws -> Any {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        request.httpMethod = "GET"
+        request.setValue(
+            "Bearer \(token)", forHTTPHeaderField: "Authorization"
+        )
+        request.setValue(
+            "application/vnd.github+json", forHTTPHeaderField: "Accept"
+        )
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(
+                for: request)
+        } catch let error as URLError {
+            if error.code == .cancelled { throw error }
+            throw DiaryUploadError.transport(
+                reason: Self.networkReason(for: error))
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw DiaryUploadError.badResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw DiaryUploadError.http(
+                status: http.statusCode, retryAfter: nil)
+        }
+        guard let object = try? JSONSerialization.jsonObject(
+            with: data) else {
+            throw DiaryUploadError.badResponse
+        }
+        return object
     }
 }

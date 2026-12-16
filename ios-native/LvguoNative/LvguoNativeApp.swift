@@ -100,8 +100,19 @@ struct LvguoNativeApp: App {
         )
         // 日记自动上报装配（2.2.6 线 3）：装 DiaryStore
         // 落失败页钩子 + 启动补发未发送日记；开关/令牌
-        // 不满足时全程静默
-        DiaryUploader.bootstrap(settings: _settingsStore.wrappedValue)
+        // 不满足时全程静默。modulesText 供「我的设备」
+        // 登记已装模块与版本（153，与安卓同格式
+        // 「名 版本、名 版本」；读现值不缓存快照）
+        DiaryUploader.bootstrap(
+            settings: _settingsStore.wrappedValue,
+            modulesText: { [weak modules] in
+                modules?.modules
+                    .filter { $0.manifest != nil }
+                    .map {
+                        "\($0.name) \($0.manifest?.version ?? "")"
+                    }
+                    .joined(separator: "、") ?? ""
+            })
     }
 
     var body: some Scene {

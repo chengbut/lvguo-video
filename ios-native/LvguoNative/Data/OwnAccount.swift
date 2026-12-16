@@ -369,6 +369,9 @@ final class OwnAccountStore: ObservableObject {
             try self.acceptAuth(dict)
         }
         DiaryStore.shared.add("绿果账号：登录成功")
+        // 设备与绿果账号挂钩（153）：账号变化绕过
+        // 6 小时节流立即重报设备登记
+        DiaryUploader.shared.reportDeviceBinding()
     }
 
     func register(
@@ -410,6 +413,7 @@ final class OwnAccountStore: ObservableObject {
             try self.acceptAuth(dict)
         }
         DiaryStore.shared.add("绿果账号：注册成功")
+        DiaryUploader.shared.reportDeviceBinding()
     }
 
     /// 退出只清本机 token（服务端无吊销接口，旧
@@ -427,6 +431,8 @@ final class OwnAccountStore: ObservableObject {
         DiaryStore.shared.add(hasToken
             ? "绿果账号：退出时钥匙串令牌删除失败"
             : "绿果账号：已退出登录（本机）")
+        // 退出即解绑设备归属（account 置空重报）
+        DiaryUploader.shared.reportDeviceBinding()
     }
 
     private func acceptAuth(_ dict: [String: Any]) throws {
@@ -852,6 +858,7 @@ final class OwnAccountStore: ObservableObject {
             state.tokenIssuedAt = nil
             persist()
             DiaryStore.shared.add("绿果账号：登录已过期，已清本机令牌")
+            DiaryUploader.shared.reportDeviceBinding()
             throw OwnAccountError.unauthorized
         }
     }

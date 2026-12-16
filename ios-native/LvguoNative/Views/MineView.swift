@@ -119,6 +119,18 @@ struct MineView: View {
                     // 回来撞上全屏资源页会被丢弃
                     .disabled(accountBusy)
                     .opacity(accountBusy ? 0.5 : 1)
+                    // 我的设备（153，与安卓同位：资源下
+                    // 方）：全部装机一览，设备与绿果账
+                    // 号挂钩，副标题明说本机归属
+                    entry(
+                        icon: "iphone.and.arrow.forward",
+                        title: "我的设备",
+                        subtitle: ownAccount.isLoggedIn
+                            ? "已绑定绿果账号 \(ownAccount.state.username)"
+                            : "查看所有装了绿果的设备"
+                    ) {
+                        MyDevicesView()
+                    }
                     entry(
                         icon: "paintpalette",
                         title: "外观",
@@ -1512,8 +1524,11 @@ struct PlaybackSettingsView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled(true)
                     }
-                    // 本组只在未内置令牌时显示（内置整组隐藏）
-                    Text("令牌只存本机钥匙串，只发日记原文，不带账号与设备信息；留空则不发送。")
+                    // 本组只在未内置令牌时显示（内置整组隐藏）。
+                    // 披露与设备注册表共用同一份文案（153：
+                    // 开启上报后设备登记随之开启，不得再写
+                    // 「不带账号与设备信息」）
+                    Text(DiaryUploader.deviceReportDisclosure)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if diaryTokenSaveFailed {
