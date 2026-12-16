@@ -420,6 +420,223 @@ struct MediaVariant {
     var isPlayable: Bool { !url.isEmpty || !playlistText.isEmpty }
 }
 
+/// 网页播放原生化提示（三平台 1.0.3 webNativeHints）：
+/// 源按平台给选择器，宿主在内嵌官方页注入 CSS/JS
+/// （藏导航/推荐/评论/下载横幅、自动播放、最高清、
+/// 全屏，只剩视频画面）+ preloadUrls 预连接 +
+/// sessionWarm 只注入已有 cookie 不探活。选择器是
+/// 模块给的不可信输入：解析时限条数/长度并剔除能
+/// 破坏 CSS 规则的字符，注入时整包 JSON 编码传参、
+/// 绝不拼进 JS 字符串；选不到元素逐个容错不报错。
+/// 旧源不给 hints 时为 nil，宿主行为与此前一致
+struct WebNativeHints: Equatable {
+    var version: Int = 0
+    var platform: String = ""
+    var hideSelectors: [String] = []
+    var playSelectors: [String] = []
+    var qualitySelectors: [String] = []
+    var qualityItemSelectors: [String] = []
+    /// 最高档在前，宿主按序找第一个可选文案点击
+    var qualityLabels: [String] = []
+    var fullscreenSelectors: [String] = []
+    var playerSelectors: [String] = []
+    var videoSelectors: [String] = []
+    var closeSelectors: [String] = []
+    var autoPlay: Bool = false
+    var fullscreen: Bool = false
+    var hideChrome: Bool = false
+    var lockScroll: Bool = false
+    /// 预连接 origin（仅 https）：只做 DNS/TLS 预热，
+    /// 不带 cookie、不打业务接口
+    var preloadUrls: [String] = []
+    /// sessionWarm：只注入已有 cookie 保会话，
+    /// probe/backgroundProbe 任一为真即整段不认
+    /// （保护账号第一，宿主绝不后台探活）
+    var sessionWarmEnabled: Bool = false
+    var sessionWarmAccountId: String = ""
+    var sessionWarmCookieDomains: [String] = []
+
+    var isEmpty: Bool {
+        hideSelectors.isEmpty && playSelectors.isEmpty
+            && qualitySelectors.isEmpty
+            && qualityLabels.isEmpty
+            && fullscreenSelectors.isEmpty
+            && playerSelectors.isEmpty
+            && videoSelectors.isEmpty
+            && closeSelectors.isEmpty
+            && preloadUrls.isEmpty
+    }
+
+    private static func selectors(
+        _ value: Any?, limit: Int = 32
+    ) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in JSON.dictStringArray(value).prefix(limit) {
+            let text = raw.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            // 剔除能跳出 CSS 规则/脚本的字符；属性
+            // 选择器的引号括号照常保留
+            let lower = text.lowercased()
+            guard !text.isEmpty, text.count <= 200,
+                  !text.contains("{"),
+                  !text.contains("}"),
+                  !text.contains("<"),
+                  !text.contains(";"),
+                  !text.contains("\\"),
+                  !text.contains("@"),
+                  !text.contains("\n"),
+                  !lower.contains(":has("),
+                  !lower.contains("url("),
+                  !lower.contains("/*"),
+                  seen.insert(text).inserted
+            else { continue }
+            out.append(text)
+        }
+        return out
+    }
+
+    private static func labels(_ value: Any?) -> [String] {
+        JSON.dictStringArray(value).prefix(16).compactMap {
+            let text = $0.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            return text.isEmpty || text.count > 32
+                ? nil : text
+        }
+    }
+
+    private static func httpsUrls(_ value: Any?) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in JSON.dictStringArray(value).prefix(16) {
+            let text = raw.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard let url = URL(string: text),
+                  url.scheme?.lowercased() == "https",
+                  let host = url.host, !host.isEmpty,
+                  seen.insert(host.lowercased()).inserted
+            else { continue }
+            out.append(text)
+            if out.count >= 8 { break }
+        }
+        return out
+    }
+
+    private static func domains(_ value: Any?) -> [String] {
+        JSON.dictStringArray(value).prefix(32).compactMap {
+            let text = $0.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+                .lowercased()
+                .trimmingCharacters(
+                    in: CharacterSet(charactersIn: "."))
+            return text.isEmpty || text.contains(" ")
+                || text.contains("/") ? nil : text
+        }
+    }
+
+    /// 从候选字典序里找 nativeHints（webPlayback
+    /// 对象内优先、顶层别名兜底）；preloadUrls/
+    /// sessionWarm 在 hints 内与 webPlayback/顶层
+    /// 各给一份，取第一份非空补齐
+    static func parse(
+        dicts: [[String: Any]]
+    ) -> WebNativeHints? {
+        // 逐份候选试解析：web 内空壳 hints 不遮蔽
+        // 顶层完整别名，第一份解析出非空才认
+        for source in dicts {
+            guard let dict = source["nativeHints"]
+                as? [String: Any], !dict.isEmpty,
+                let parsed = parseOne(
+                    dict: dict, dicts: dicts)
+            else { continue }
+            return parsed
+        }
+        return nil
+    }
+
+    private static func parseOne(
+        dict: [String: Any],
+        dicts: [[String: Any]]
+    ) -> WebNativeHints? {
+        // 版本语义未知不猜：只认 version=1，
+        // 其余整份忽略回落旧行为
+        guard JSON.dictInt(dict["version"]) == 1
+        else { return nil }
+        var hints = WebNativeHints()
+        hints.version = 1
+        hints.platform = JSON.dictString(dict["platform"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        hints.hideSelectors = selectors(
+            dict["hideSelectors"], limit: 64)
+        hints.playSelectors = selectors(dict["playSelectors"])
+        hints.qualitySelectors =
+            selectors(dict["qualitySelectors"])
+        hints.qualityItemSelectors =
+            selectors(dict["qualityItemSelectors"])
+        hints.qualityLabels = labels(dict["qualityLabels"])
+        hints.fullscreenSelectors =
+            selectors(dict["fullscreenSelectors"])
+        hints.playerSelectors =
+            selectors(dict["playerSelectors"])
+        hints.videoSelectors =
+            selectors(dict["videoSelectors"])
+        if hints.videoSelectors.isEmpty {
+            hints.videoSelectors =
+                selectors([dict["videoSelector"] ?? "video"])
+        }
+        hints.closeSelectors =
+            selectors(dict["closeSelectors"])
+        // 布尔缺失按开处理（源给了 hints 即要原生化），
+        // 显式 false 才关
+        func flag(_ key: String) -> Bool {
+            (dict[key] as? Bool) ?? true
+        }
+        hints.autoPlay = flag("autoPlay")
+        hints.fullscreen = flag("fullscreen")
+        hints.hideChrome = flag("hideChrome")
+        hints.lockScroll = flag("lockScroll")
+        hints.preloadUrls = httpsUrls(dict["preloadUrls"])
+        if hints.preloadUrls.isEmpty {
+            hints.preloadUrls =
+                httpsUrls(dict["preconnectOrigins"])
+        }
+        var warm = dict["sessionWarm"] as? [String: Any]
+        for source in dicts where hints.preloadUrls.isEmpty
+            || warm == nil {
+            if hints.preloadUrls.isEmpty {
+                hints.preloadUrls =
+                    httpsUrls(source["preloadUrls"])
+                if hints.preloadUrls.isEmpty {
+                    hints.preloadUrls = httpsUrls(
+                        source["preconnectOrigins"])
+                }
+            }
+            if warm == nil {
+                warm = source["sessionWarm"]
+                    as? [String: Any]
+            }
+        }
+        if let warm,
+           JSON.dictBool(warm["enabled"]),
+           !JSON.dictBool(warm["probe"]),
+           !JSON.dictBool(warm["backgroundProbe"]) {
+            let mode = JSON.dictString(warm["mode"])
+                .lowercased()
+            if mode.isEmpty
+                || mode == "inject-cookie-only" {
+                hints.sessionWarmEnabled = true
+                hints.sessionWarmAccountId =
+                    JSON.dictString(warm["accountId"])
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                hints.sessionWarmCookieDomains =
+                    domains(warm["cookieDomains"])
+            }
+        }
+        return hints.isEmpty ? nil : hints
+    }
+}
+
 /// resolveMedia 的结果 → 播放计划（对应 Dart 侧 PlaybackPlan）。
 /// 全部变体都保留：播放页的清晰度切换与恢复时的「备用线路」
 /// 直接用变体重开，不必再问模块。
@@ -450,6 +667,9 @@ struct ExternalPlayback: Equatable {
     /// 录页同一 UA，cookie 指纹不分叉；源没给时宿
     /// 主用默认 UA
     var userAgent: String = ""
+    /// 原生化提示（三平台 1.0.3 nativeHints）：
+    /// 内嵌页藏边框/自动播放/最高清/全屏，旧源 nil
+    var nativeHints: WebNativeHints? = nil
 
     static func parse(_ media: [String: Any]) -> ExternalPlayback? {
         // 三平台源形状：顶层 type/playbackType="external"
@@ -585,6 +805,7 @@ struct ExternalPlayback: Equatable {
             || isExternalKind(media["type"])
                 && JSON.dictString(media["type"])
                     .lowercased().contains("web")
+        ext.nativeHints = WebNativeHints.parse(dicts: dicts)
         guard ext.appURL != nil || ext.webURL != nil
         else { return nil }
         return ext

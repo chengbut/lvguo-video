@@ -86,6 +86,14 @@ struct ModuleManifest: Equatable {
         capabilities.contains("webPlayback")
             || !webPlaybackEntry.isEmpty
     }
+    /// 网页原生化提示（三平台 1.0.3 webNativeHints）：
+    /// resolveMedia 的 webPlayback.nativeHints 宿主
+    /// 已消费（藏边框/最高清/全屏/预连接/只注入
+    /// cookie 不探活）；未声明的源回 hints 也照常
+    /// 消费，能力登记主要防未知能力日记刷屏
+    var hasWebNativeHints: Bool {
+        capabilities.contains("webNativeHints")
+    }
     /// 点集走取址判 external/web 的源（不进宿主
     /// 播放器、无流可预热、不可下载）
     var hasOffHostPlayback: Bool {
@@ -161,7 +169,7 @@ struct ModuleManifest: Equatable {
         // 供模块回落直连
         "pageFetch", "follow", "favorites",
         "shortVideo", "shortVideoMode",
-        "externalPlayback", "multiAccount", "webPlayback",
+        "externalPlayback", "multiAccount", "webPlayback", "webNativeHints",
         "noPrefetch",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验

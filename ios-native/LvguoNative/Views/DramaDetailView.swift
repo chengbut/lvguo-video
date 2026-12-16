@@ -1420,6 +1420,25 @@ struct DramaDetailView: View {
                     if let web = ext.webURL,
                        let scheme = web.scheme?.lowercased(),
                        scheme == "https" || scheme == "http" {
+                        // nativeHints 三重门控：能力已
+                        // 声明 + hints 在 + 网页 http(s)
+                        // （此处已判 scheme）；未声明能力
+                        // 的源 payload 带 hints 也不注入。
+                        // preload 只认清单声明域名
+                        var gatedHints: WebNativeHints?
+                        if provider.manifest
+                            .hasWebNativeHints,
+                           var hints = ext.nativeHints {
+                            hints.preloadUrls =
+                                hints.preloadUrls.filter {
+                                    URL(string: $0)?.host
+                                        .map {
+                                            provider.manifest
+                                                .allowsHost($0)
+                                        } ?? false
+                                }
+                            gatedHints = hints
+                        }
                         let target = WebPlaybackTarget(
                             url: web,
                             title: "\(displayDrama.title)"
@@ -1430,7 +1449,8 @@ struct DramaDetailView: View {
                             accountId: ext.accountId,
                             cookieDomains: ext.cookieDomains,
                             needsRelogin: ext.needsRelogin,
-                            userAgent: ext.userAgent)
+                            userAgent: ext.userAgent,
+                            nativeHints: gatedHints)
                         lastWebTarget = target
                         webLaunch = target
                     } else if let app = ext.appURL {
