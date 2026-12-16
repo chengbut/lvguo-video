@@ -4059,6 +4059,13 @@ final class PlaybackEngine: ObservableObject {
     private static let variantVerdictCacheLock = NSLock()
     private static let variantVerdictCacheTTL: TimeInterval = 300
     private static let variantVerdictCacheLimit = 64
+    /// 门控预热在途合并：同 URL 探针在飞时重复预热
+    /// 直接跳过，不重复发多步 Range 抢连接
+    private static var variantProbeInFlight: Set<String> = []
+    /// 主机明文计数节流：一集多个同主机变体/重复探
+    /// 针不许一次 load 就凑满 ≥3 阈值，每主机 60 秒
+    /// 最多计一次，阈值代表跨集多次明文证据
+    private static var hostPlaintextCountedAt: [String: Date] = [:]
     /// 主机明文记忆：同一 CDN 主机累计 ≥3 次明文
     /// 且从未见加密，后续集数门控不等探针先行打开
     /// （探针转后台回写）。抖音每集新签名 URL，
@@ -4066,8 +4073,18 @@ final class PlaybackEngine: ObservableObject {
     /// 针多步 Range 往返才打开；主机口径才跨集
     /// 生效。见过加密的主机永久不走此路，加密源
     /// 行为不变
-    private static var hostPlaintextCount: [String: Int] = [:]
-    private static var hostEncryptedSeen: Set<String> = []
+    // 主机记忆落盘：纯内存时每次冷启动清零、首条必
+    // 实等一轮结构探针；落盘后历史明文主机冷开直接
+    // 免等（探针后台回写，判加密则永久退出免等）
+    private static var hostPlaintextCount: [String: Int] =
+        UserDefaults.standard.dictionary(
+            forKey: "hostPlaintextCount"
+        ) as? [String: Int] ?? [:]
+    private static var hostEncryptedSeen: Set<String> = Set(
+        UserDefaults.standard.stringArray(
+            forKey: "hostEncryptedSeen"
+        ) ?? []
+    )
 
     private static func hostGateBypass(for url: URL?) -> Bool {
         guard let host = url?.host else { return false }
@@ -4083,6 +4100,13 @@ final class PlaybackEngine: ObservableObject {
     ) -> VariantVerdict? {
         variantVerdictCacheLock.lock()
         defer { variantVerdictCacheLock.unlock() }
+        return cachedVariantVerdictLocked(for: urlString)
+    }
+
+    /// 同上，调用方已持 variantVerdictCacheLock 时用
+    private static func cachedVariantVerdictLocked(
+        for urlString: String
+    ) -> VariantVerdict? {
         guard let entry = variantVerdictCache[urlString] else {
             return nil
         }
@@ -4104,13 +4128,33 @@ final class PlaybackEngine: ObservableObject {
         if let host = URL(string: urlString)?.host {
             switch verdict {
             case .plaintext:
-                hostPlaintextCount[host, default: 0] += 1
+                let now = Date()
+                if let last = hostPlaintextCountedAt[host],
+                   now.timeIntervalSince(last) < 60 {
+                    // 同轮变体/重复探针不重复计数
+                } else {
+                    hostPlaintextCountedAt[host] = now
+                    hostPlaintextCount[host, default: 0] += 1
+                }
             case .encrypted:
                 hostEncryptedSeen.insert(host)
                 hostPlaintextCount[host] = 0
             case .unknown:
                 break
             }
+            if hostPlaintextCount.count > 128 {
+                hostPlaintextCount = hostPlaintextCount.filter {
+                    $0.value >= 3
+                        || hostEncryptedSeen.contains($0.key)
+                }
+            }
+            UserDefaults.standard.set(
+                hostPlaintextCount, forKey: "hostPlaintextCount"
+            )
+            UserDefaults.standard.set(
+                Array(hostEncryptedSeen),
+                forKey: "hostEncryptedSeen"
+            )
         }
         defer { variantVerdictCacheLock.unlock() }
         if variantVerdictCache[urlString] == nil,
@@ -4150,8 +4194,11 @@ final class PlaybackEngine: ObservableObject {
         }
         let total = firstByURL.count
         guard total > 0 else { return }
+        // 查 + 占位同一临界区，防并发预热双探同 URL
+        variantVerdictCacheLock.lock()
         let pending = firstByURL.filter {
-            cachedVariantVerdict(for: $0.key) == nil
+            cachedVariantVerdictLocked(for: $0.key) == nil
+                && !variantProbeInFlight.contains($0.key)
         }
         // 预热探针限 2 个（首条无感播放）：所选变体
         // 优先、其余按序号，剩下的切集 load 时门控
@@ -4169,6 +4216,8 @@ final class PlaybackEngine: ObservableObject {
                     target: target, url: url
                 )
             }
+        for job in jobs { variantProbeInFlight.insert(job.key) }
+        variantVerdictCacheLock.unlock()
         guard !jobs.isEmpty else {
             DiaryStore.shared.add(
                 "变体门控预热完成：\(request.title)（探 \(total) 个变体，0 个新探）"
@@ -4182,6 +4231,9 @@ final class PlaybackEngine: ObservableObject {
                 url: job.url, headers: job.target.headers,
                 sourceId: request.sourceId
             ) { findings in
+                variantVerdictCacheLock.lock()
+                variantProbeInFlight.remove(job.key)
+                variantVerdictCacheLock.unlock()
                 if findings.httpStatus == 403 {
                     Host403MemoryStore.record(host: job.url.host)
                 }

@@ -1291,6 +1291,14 @@ final class LocalFileServer {
 
     /// 启动（已启动则直接返回基址）。root 是 downloads 目录，
     /// 播放地址形如 <base>/<jobId>/playlist.m3u8。
+    /// 冷启动预热回环监听：后台起好，软件内核首开
+    /// 不在主线程同步等 ready（上限 1.5 秒冻 UI）
+    func prewarm() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            _ = self?.ensureStarted()
+        }
+    }
+
     func start(root: URL) -> String? {
         self.root = root
         return ensureStarted()

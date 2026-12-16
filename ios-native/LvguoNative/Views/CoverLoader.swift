@@ -6,7 +6,27 @@ import UIKit
 /// 等非法字符或协议相对写法，URL(string:) 直接
 /// 返回 nil 封面就整片消失；这里先规整再编码兜底
 enum CoverURL {
+    /// 规整结果备忘：网格每格每次重算都调 make
+    /// （去空格+URL 解析+编码兜底），同封面地址
+    /// 反复付；NSCache 线程安全、上限 512 条
+    private static let memo: NSCache<NSString, NSURL> = {
+        let cache = NSCache<NSString, NSURL>()
+        cache.countLimit = 512
+        return cache
+    }()
+
     static func make(_ text: String) -> URL? {
+        if let hit = memo.object(forKey: text as NSString) {
+            return hit as URL
+        }
+        let made = makeUncached(text)
+        if let made {
+            memo.setObject(made as NSURL, forKey: text as NSString)
+        }
+        return made
+    }
+
+    private static func makeUncached(_ text: String) -> URL? {
         var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return nil }
         if value.hasPrefix("//") { value = "https:" + value }
@@ -319,28 +339,63 @@ final class CoverImageCache {
         return data
     }
 
+    /// 预取代次：新一轮预取取代旧轮未开始的排队
+    /// ——旧版每翻页/切类都新起一轮，旧轮几十张
+    /// 低优先排队不散，与新网格封面抢闸门名额
+    private static let prefetchLock = NSLock()
+    private static var prefetchGeneration = 0
+
+    private static func nextPrefetchGeneration() -> Int {
+        prefetchLock.lock()
+        defer { prefetchLock.unlock() }
+        prefetchGeneration += 1
+        return prefetchGeneration
+    }
+
+    private static func isCurrentPrefetch(_ generation: Int) -> Bool {
+        prefetchLock.lock()
+        defer { prefetchLock.unlock() }
+        return generation == prefetchGeneration
+    }
+
     /// 预取（修复轮 15，F4）：可见区外的封面先入缓存，
     /// 快滑时不再白格等网络
     static func prefetch(urls: [URL]) {
-        // 去重 + 只取未缓存的；并发封顶 6 路分批推进
-        // （夜班精简：旧版 12 路，预取与正在看的封
-        // 面/播放抢带宽和解码，6 路对齐安卓预取并发
-        // 口径已足够填满管线）。降采样 384 与网格格
-        // 子实际像素对齐（见 CoverFrame），预取进的
-        // 图与格子要的同尺寸、命中即用不二次解码
+        // 去重 + 只取未缓存的。滑动窗口 6 路：旧版
+        // 4 张一批整批等最慢一张才推进下一批，慢图
+        // 堵住整条管线；改任一完成即补下一张，管线
+        // 恒满。降采样 384 与网格格子实际像素对齐
+        // （见 CoverFrame），命中即用不二次解码
         var seen = Set<URL>()
         let pending = urls.filter {
             seen.insert($0).inserted && shared.image(for: $0) == nil
         }
         guard !pending.isEmpty else { return }
+        let generation = nextPrefetchGeneration()
         Task.detached(priority: .background) {
-            var index = 0
-            while index < pending.count {
-                let batch = Array(
-                    pending[index..<min(index + 4, pending.count)]
-                )
-                await withTaskGroup(of: Void.self) { group in
-                    for url in batch {
+            await withTaskGroup(of: Void.self) { group in
+                var nextIndex = 0
+                let width = min(6, pending.count)
+                while nextIndex < width {
+                    let url = pending[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        _ = await shared.load(
+                            url: url, maxPixelSize: 384,
+                            priority: .background
+                        )
+                    }
+                }
+                while await group.next() != nil {
+                    // 已被新一轮预取取代：不再补新图，
+                    // 在途的等其自然完成（下载已合并）
+                    guard isCurrentPrefetch(generation) else {
+                        group.cancelAll()
+                        break
+                    }
+                    if nextIndex < pending.count {
+                        let url = pending[nextIndex]
+                        nextIndex += 1
                         group.addTask {
                             _ = await shared.load(
                                 url: url, maxPixelSize: 384,
@@ -349,7 +404,6 @@ final class CoverImageCache {
                         }
                     }
                 }
-                index += batch.count
             }
         }
     }

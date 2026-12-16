@@ -1042,14 +1042,23 @@ enum HistorySyncRunner {
                 parsed.map { ($0.dramaId, $0.updatedAt) },
                 uniquingKeysWith: { first, _ in first }
             )
-            let pushItems = historyStore.entries
+            // 日记325：本机独有884条一次全推，模块限速
+            // 逐条写回必超时报废。每次只推最近30条，
+            // 已推的下次进云端名单自然轮到更旧的
+            let pushCandidates = historyStore.entries
                 .filter { $0.source == module.id }
                 .filter { entry in
                     guard let cloudAt = cloudById[entry.dramaId]
                     else { return true }
                     return entry.updatedAt > cloudAt
                 }
+                .sorted { $0.updatedAt > $1.updatedAt }
+            let pushItems = pushCandidates.prefix(30)
                 .map { $0.toSyncJSON() }
+            if pushCandidates.count > pushItems.count {
+                DiaryStore.shared.add(
+                    "历史回推：待推 \(pushCandidates.count) 条，本次只推最近 \(pushItems.count) 条，余下下次同步继续")
+            }
             var pushed: Int? = nil
             var pushFailed = false
             if !pushItems.isEmpty {

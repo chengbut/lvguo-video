@@ -645,10 +645,15 @@ final class FeedResolveCache {
         var request: PlaybackRequest
         var index: Int
         var createdAt: Date
+        var warmFullRequested: Bool = false
     }
 
     private var storage: [String: Entry] = [:]
     private var inFlight: [String: Task<PlaybackRequest?, Never>] = [:]
+    /// 在途预解析的整集预下资格：+2 先以 warmFull=false
+    /// 预解析、滑一格变 +1 后升级为 true，落地时按升级后
+    /// 的资格预下（旧版命中在途直接返回，资格永远丢）
+    private var inFlightWarmFull: [String: Bool] = [:]
 
     /// 冷启动首帧闸（首条无感播放）：首条撤盖前预
     /// 解析只缓存地址、不发门控探针与整集预下——
@@ -698,6 +703,11 @@ final class FeedResolveCache {
         deferredWarmTask?.cancel()
         deferredWarmTask = nil
         pendingWarm = []
+        // 积压被清，整集预下资格标记一并复位，切回
+        // 本源时 prefetch 能重新补发，不被标记吞掉
+        for id in Array(storage.keys) {
+            storage[id]?.warmFullRequested = false
+        }
         deferWarmUntilFirstFrame = true
     }
 
@@ -748,7 +758,43 @@ final class FeedResolveCache {
         warmFull: Bool = true
     ) {
         let id = item.id
-        guard storage[id] == nil, inFlight[id] == nil else { return }
+        // 已缓存：过期条目删掉重解析（旧版只看存在与否，
+        // 过期后 prefetch 永远早退、影子每轮 cache miss）；
+        // 新鲜条目若本次要求整集预下而上次没要求（+2 变
+        // +1），补发预下升级资格，不重复取址
+        if let existing = storage[id] {
+            if Date().timeIntervalSince(existing.createdAt)
+                >= Self.freshness {
+                storage[id] = nil
+            } else {
+                if warmFull, !existing.warmFullRequested {
+                    storage[id]?.warmFullRequested = true
+                    if deferWarmUntilFirstFrame {
+                        let key = existing.request.url?.absoluteString
+                        if let i = pendingWarm.firstIndex(where: {
+                            key != nil
+                                && $0.request.url?.absoluteString == key
+                        }) {
+                            pendingWarm[i].warmFull = true
+                        } else {
+                            pendingWarm.append(
+                                (request: existing.request,
+                                 warmFull: true)
+                            )
+                        }
+                    } else {
+                        LocalFileServer.shared.warmProxyFull(
+                            for: existing.request
+                        )
+                    }
+                }
+                return
+            }
+        }
+        if inFlight[id] != nil {
+            if warmFull { inFlightWarmFull[id] = true }
+            return
+        }
         guard prefetchAllowed(moduleId: provider.manifest.id)
         else { return }
         // 过期条目顺手清掉：旧版只进不出，滑过的预
@@ -773,11 +819,15 @@ final class FeedResolveCache {
                 success: resolved != nil
             )
             self.inFlight[id] = nil
+            let effectiveWarmFull = warmFull
+                || (self.inFlightWarmFull.removeValue(forKey: id)
+                    ?? false)
             if let resolved {
                 self.storage[id] = Entry(
                     request: resolved.request,
                     index: resolved.index,
-                    createdAt: Date()
+                    createdAt: Date(),
+                    warmFullRequested: effectiveWarmFull
                 )
                 DiaryStore.shared.add(
                     "推荐流预解析完成：《\(item.title)》"
@@ -794,18 +844,20 @@ final class FeedResolveCache {
                     let key = resolved.request.url?.absoluteString
                     if let existing = self.pendingWarm.firstIndex(
                         where: {
-                            $0.request.url?.absoluteString == key
+                            key != nil
+                                && $0.request.url?.absoluteString
+                                    == key
                         }
                     ) {
                         // 同条先以 +2 身份积压、后变 +1：
                         // 整集预下资格升级不丢
-                        if warmFull {
+                        if effectiveWarmFull {
                             self.pendingWarm[existing].warmFull = true
                         }
                     } else {
                         self.pendingWarm.append(
                             (request: resolved.request,
-                             warmFull: warmFull)
+                             warmFull: effectiveWarmFull)
                         )
                     }
                 } else {
@@ -815,7 +867,7 @@ final class FeedResolveCache {
                     // 取流，+2 再整集下载第三路同抢当
                     // 前条带宽；滑到 +2 变 +1 时地址已
                     // 热、再预下不迟
-                    if warmFull {
+                    if effectiveWarmFull {
                         LocalFileServer.shared.warmProxyFull(
                             for: resolved.request
                         )
@@ -1752,6 +1804,8 @@ final class FeedShadowBox: ObservableObject {
     /// 最后关停引擎——终局拆除只发生在这里（退出
     /// 保留窗 / 切源换池），视图消失永远走不到这一步
     func dispose(shadowReason: String) {
+        isActiveItem = false
+        activationGeneration += 1
         preheatTask?.cancel()
         preheatTask = nil
         preheating = false
@@ -3177,8 +3231,20 @@ private struct FeedCellView: View {
         // 激活，不再有重复劳动。2.2.15 起预热在盒子
         // 里（父级调度），等待对象换成盒子的任务句柄
         if let preheatTask = box.preheatTask {
+            // isActive 是视图结构体副本、滑走后不更新，
+            // 复检必须查盒子活状态 + 激活代次
+            let generationBeforeWait = box.activationGeneration
             await preheatTask.value
             box.preheatTask = nil
+            // 快滑竞态：等预热期间已被滑走的条目不许
+            // 落地 play() 抢声音/取流（激活复检）
+            guard box.isActiveItem,
+                  box.activationGeneration == generationBeforeWait
+            else { return }
+            if gate.suspended {
+                engine.pause()
+                return
+            }
         }
         if started {
             // 已有激活在途：它会把流程走完，不叠第二份

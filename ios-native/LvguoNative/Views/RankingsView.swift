@@ -206,7 +206,7 @@ struct RankingsView: View {
                     .buttonStyle(.plain)
                     .onAppear {
                         if hasMore, !loadingMore,
-                           index >= items.count - 6 {
+                           index >= items.count - 12 {
                             Task { await loadNextPage() }
                         }
                     }

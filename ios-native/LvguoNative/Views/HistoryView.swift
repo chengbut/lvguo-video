@@ -163,12 +163,19 @@ struct HistoryView: View {
             // 历史封面预取（修复轮 15，F4；批次 B 收窄）：
             // 只预取当前源（锁定模式再只取收藏）的封面，
             // 不再把其他源的封面也全量拉一遍
+            // 只预取首屏窗口 42 张：旧版全量条目
+            // （可达上千）低优先排队长驻闸门，后续
+            // 网格封面预取全排在它后面
             CoverImageCache.prefetch(
-                urls: historyStore.entries.lazy.filter {
-                    (moduleStore.currentSourceId.isEmpty
-                        || $0.source == moduleStore.currentSourceId)
-                        && (!lockedFavoritesOnly || $0.favorite)
-                }.compactMap { CoverURL.make($0.coverURL) }
+                urls: Array(
+                    historyStore.entries.lazy.filter {
+                        (moduleStore.currentSourceId.isEmpty
+                            || $0.source
+                                == moduleStore.currentSourceId)
+                            && (!lockedFavoritesOnly || $0.favorite)
+                    }.compactMap { CoverURL.make($0.coverURL) }
+                        .prefix(42)
+                )
             )
         }
     }

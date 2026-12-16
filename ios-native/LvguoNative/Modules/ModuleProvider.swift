@@ -503,7 +503,8 @@ struct ModuleProvider {
         // 失败才 nil），调用方下次同步按增量重试
         var acceptedTotal = 0
         var anyAccepted = false
-        var batchSize = 10
+        var batchSize = 5
+        var timeouts = 0
         var queue: [[[String: Any]]] = []
         var index = 0
         while index < items.count {
@@ -527,10 +528,16 @@ struct ModuleProvider {
                 raw = try await pool.call(
                     "accountEntry",
                     arguments: ["pushHistory", ["items": batch]],
-                    timeout: 45
+                    timeout: 30
                 )
             } catch {
                 if Task.isCancelled {
+                    return anyAccepted ? acceptedTotal : nil
+                }
+                timeouts += 1
+                if timeouts >= 2 {
+                    DiaryStore.shared.add(
+                        "历史回推：连续超时止损，本次停推，下次同步继续")
                     return anyAccepted ? acceptedTotal : nil
                 }
                 if batch.count > 2 {
@@ -547,8 +554,8 @@ struct ModuleProvider {
             let elapsed = Date().timeIntervalSince(startedAt)
             if elapsed > 20 {
                 batchSize = max(2, batchSize / 2)
-            } else if elapsed < 5, batchSize < 10 {
-                batchSize = min(10, batchSize * 2)
+            } else if elapsed < 5, batchSize < 5 {
+                batchSize = min(5, batchSize * 2)
             }
             guard let dict = raw as? [String: Any] else {
                 return anyAccepted ? acceptedTotal : nil

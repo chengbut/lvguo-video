@@ -84,10 +84,7 @@ struct SearchView: View {
                         columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
                         spacing: 14
                     ) {
-                        ForEach(
-                            Array(items.enumerated()),
-                            id: \.element.id
-                        ) { index, item in
+                        ForEach(items) { item in
                             NavigationLink {
                                 DramaDetailView(provider: provider, item: item)
                             } label: {
@@ -99,8 +96,12 @@ struct SearchView: View {
                             // 预拉下一页：滚近尾部即拉，
                             // 不等点「加载更多」
                             .onAppear {
+                                // 尾部 12 条内即预拉（旧 6 条
+                                // 提前量太小，滚到底还要等）
                                 if hasMore, !loadingMore,
-                                   index >= items.count - 6 {
+                                   items.suffix(12).contains(
+                                       where: { $0.id == item.id }
+                                   ) {
                                     Task { await loadMore() }
                                 }
                             }

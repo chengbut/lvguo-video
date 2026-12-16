@@ -449,6 +449,12 @@ struct HomeView: View {
         }
     }
 
+    /// 网格尾部触发集：最后 12 条 id，滚到即预拉
+    /// 下一页（与旧下标判定同提前量）
+    private var gridTailIds: Set<String> {
+        Set(items.suffix(12).map(\.id))
+    }
+
     @ViewBuilder
     private func stationContent(provider: ModuleProvider?) -> some View {
         if store.currentModule == nil {
@@ -530,12 +536,11 @@ struct HomeView: View {
                     columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
                     spacing: 14
                 ) {
-                    // 带下标枚举：分页提前量判定直接用下标，
-                    // 旧版每格出现都 firstIndex 全表扫描，
-                    // 多页条目下是 O(n²)
-                    ForEach(
-                        Array(items.enumerated()), id: \.element.id
-                    ) { index, item in
+                    // 不带下标枚举：旧版每帧 Array(enumerated())
+                    // 全表拷贝 + 每格 onAppear 写 lastVisibleIndex
+                    // 状态触发整页重算，滚动越深越卡。分页判定
+                    // 改认尾部 12 条 id 集合，非尾格出现零状态写
+                    ForEach(items) { item in
                         NavigationLink {
                             DramaDetailView(provider: provider, item: item)
                         } label: {
@@ -548,12 +553,16 @@ struct HomeView: View {
                         // 距尾部约两行时就预拉下一页，不等
                         // 滚到底再点「加载更多」
                         .onAppear {
-                            lastVisibleIndex = max(
-                                lastVisibleIndex, index
-                            )
-                            if hasMore, !loadingMore,
-                               index >= max(0, items.count - 12) {
-                                Task { await loadNextPage() }
+                            if gridTailIds.contains(item.id) {
+                                let tailStart = max(
+                                    0, items.count - 12
+                                )
+                                if tailStart > lastVisibleIndex {
+                                    lastVisibleIndex = tailStart
+                                }
+                                if hasMore, !loadingMore {
+                                    Task { await loadNextPage() }
+                                }
                             }
                         }
                     }
@@ -919,6 +928,13 @@ struct HomeView: View {
                 prefetchedNextPage = next
                 prefetchedNextItems = Self.deduped(result.items)
                 prefetchedNextHasMore = result.hasMore
+                // 下一页条目已预拉，封面顺带低优先预取
+                // 前 24 张：拼上网格时封面已在缓存，不再
+                // 整页灰格等下载（可见格高优先排其前）
+                CoverImageCache.prefetch(
+                    urls: prefetchedNextItems.prefix(24)
+                        .compactMap { CoverURL.make($0.coverURL) }
+                )
             }
         }
     }
