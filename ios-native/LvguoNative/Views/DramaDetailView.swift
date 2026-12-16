@@ -49,6 +49,9 @@ struct DramaDetailView: View {
     /// 入，封面按 item 呈现；延迟首播取址（修复轮
     /// 26）装在启动值里，取址由播放页在页内执行
     @State private var playerLaunch: PlayerLaunch?
+    /// 内嵌网页播放（三平台 webPlayback）：单值
+    /// 驱动 fullScreenCover，点集直进官方播放页
+    @State private var webLaunch: WebPlaybackTarget?
     /// 入口预热去重（2.2.3）：已预热的首集键（条目
     /// id|集下标），同键只热一次；切季换条目后键变
     /// 化，会对新首集再热一次
@@ -298,6 +301,9 @@ struct DramaDetailView: View {
                 request: launch.request, session: launch.session,
                 initialResolve: launch.initialResolve
             )
+        }
+        .fullScreenCover(item: $webLaunch) { target in
+            WebPlaybackView(target: target)
         }
     }
 
@@ -1108,7 +1114,7 @@ struct DramaDetailView: View {
     /// 重）；切季换条目后键变化，对新首集再热一次
     private func warmStartEpisode() {
         // 外部播放源无流可预热，跳过省一次取址
-        guard !provider.manifest.hasExternalPlayback,
+        guard !provider.manifest.hasOffHostPlayback,
               let index = resumeIndex,
               chapters.indices.contains(index) else { return }
         let key = "\(activeItem.id)|\(index)"
@@ -1340,11 +1346,13 @@ struct DramaDetailView: View {
             message = "该集已锁定"
             return
         }
-        // 外部播放源（三平台官方 App 路线）：先取址
-        // 判 external，命中就跳官方 App（深链失败回
-        // 落网页），不进宿主播放器；源回流地址时
-        // 照常走下面的播放页
-        if provider.manifest.hasExternalPlayback {
+        // 外部/内嵌网页播放源（三平台）：先取址判
+        // external/web，命中带官方播放页地址就全屏
+        // 内嵌无感播放（与登录共用 cookie 库、已登
+        // 录会员画质，官方 App 深链只作页内兜底按
+        // 钮）；只有深链没网页才跳官方 App；源回流
+        // 地址时照常走下面的宿主播放页
+        if provider.manifest.hasOffHostPlayback {
             resolvingIndex = index
             Task { @MainActor in
                 defer { resolvingIndex = nil }
@@ -1364,17 +1372,22 @@ struct DramaDetailView: View {
                     historyStore.record(makeEntry(
                         index: index, position: 0, duration: 0))
                     DiaryStore.shared.add(
-                        "外部播放：《\(displayDrama.title)》"
+                        "内嵌网页播放：《\(displayDrama.title)》"
                             + "第 \(chapter.episodeLabel) 集"
                             + (ext.platform.isEmpty
                                ? "" : "（\(ext.platform)）")
                             + (ext.qualityLabel.isEmpty
                                ? "" : " \(ext.qualityLabel)"))
-                    if let app = ext.appURL,
-                       UIApplication.shared.canOpenURL(app) {
-                        _ = await UIApplication.shared.open(app)
-                    } else if let web = ext.webURL {
-                        _ = await UIApplication.shared.open(web)
+                    if let web = ext.webURL,
+                       let scheme = web.scheme?.lowercased(),
+                       scheme == "https" || scheme == "http" {
+                        webLaunch = WebPlaybackTarget(
+                            url: web,
+                            title: "\(displayDrama.title)"
+                                + " · \(chapter.episodeLabel)",
+                            platform: ext.platform,
+                            moduleId: provider.manifest.id,
+                            appURL: ext.appURL)
                     } else if let app = ext.appURL {
                         _ = await UIApplication.shared.open(app)
                     } else {
@@ -1487,8 +1500,8 @@ struct DramaDetailView: View {
 
 
     private func enqueueDownload(chapter: ChapterItem, index: Int) async {
-        if provider.manifest.hasExternalPlayback {
-            message = "该源在官方 App 播放，不支持下载"
+        if provider.manifest.hasOffHostPlayback {
+            message = "该源在官方页面播放，不支持下载"
             return
         }
         // VIP 集与「默认包含 VIP 集」偏好（原版批量选集同语义）：

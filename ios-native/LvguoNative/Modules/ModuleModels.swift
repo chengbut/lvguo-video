@@ -432,6 +432,10 @@ struct ExternalPlayback: Equatable {
     var platform: String = ""
     var qualityLabel: String = ""
     var message: String = ""
+    /// 源显式声明内嵌网页播放（webPlayback 对象/
+    /// type="web"）；未声明但给了 webURL 的外部源
+    /// 宿主同样内嵌（无感优先，深链只作兜底按钮）
+    var embedded: Bool = false
 
     static func parse(_ media: [String: Any]) -> ExternalPlayback? {
         // 三平台源形状：顶层 type/playbackType="external"
@@ -441,19 +445,22 @@ struct ExternalPlayback: Equatable {
         // 是常态，不能因空串遮蔽顶层真值）；对象不在
         // 时认顶层 type 标记（含 externalPlayback:true
         // 布尔标记形）。对齐安卓 ExternalPlayback.parse
-        let nested = media["externalPlayback"] as? [String: Any]
+        let nested = (media["webPlayback"] as? [String: Any])
+            ?? (media["externalPlayback"] as? [String: Any])
         func isExternalKind(_ value: Any?) -> Bool {
             let kind = JSON.dictString(value)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
             return kind == "external" || kind == "externalplayback"
+                || kind == "web" || kind == "webplayback"
         }
         let dict: [String: Any]
         if let nested {
             dict = nested
         } else if isExternalKind(media["playbackType"])
                     || isExternalKind(media["type"])
-                    || JSON.dictBool(media["externalPlayback"]) {
+                    || JSON.dictBool(media["externalPlayback"])
+                    || JSON.dictBool(media["webPlayback"]) {
             dict = media
         } else {
             return nil
@@ -521,6 +528,13 @@ struct ExternalPlayback: Equatable {
         ext.qualityLabel = firstText(
             ["qualityLabel", "qualityText"])
         ext.message = firstText(["message", "hint"])
+        ext.embedded = media["webPlayback"] != nil
+            || isExternalKind(media["playbackType"])
+                && JSON.dictString(media["playbackType"])
+                    .lowercased().contains("web")
+            || isExternalKind(media["type"])
+                && JSON.dictString(media["type"])
+                    .lowercased().contains("web")
         guard ext.appURL != nil || ext.webURL != nil
         else { return nil }
         return ext

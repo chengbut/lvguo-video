@@ -967,9 +967,8 @@ final class ModuleLoginSessionBox {
     /// 透传，模块可据此对齐自己声明的 UA
     var userAgent = ModuleHostBridge.defaultUserAgent
     private(set) var cookies: [[String: Any]] = []
-    /// 登录页的非持久化数据存储（makeUIView 注入）：
-    /// 关页交付 payload 后与退出登录时显式清 cookie，
-    /// 不只靠 store 随 WebView 析构回收
+    /// 登录页的数据存储（makeUIView 注入，按模块
+    /// 隔离的持久化库，与内嵌网页播放共用）
     var dataStore: WKWebsiteDataStore?
     /// 已清理标记：清理后迟到的 harvest 回调不再把
     /// 旧 cookie 写回快照
@@ -980,26 +979,18 @@ final class ModuleLoginSessionBox {
         Self.register(self)
     }
 
-    /// 清空快照 + 登录页 cookie 库（全类型数据）：
-    /// 关页 payload 交付后调用一次，退出登录成功后
-    /// 再按模块调用（幂等）。防下次 pullSession 交
-    /// 回旧会话。只清本模块这一次登录的独立非持久
-    /// 化 store，不影响其他源
-    func discard() {
+    /// 清空快照（防下次 pullSession 交回旧会话）。
+    /// cookie 库是按模块隔离的持久化 store（与内
+    /// 嵌网页播放共用，登录一次播放免登），关页交
+    /// 付后不清库；只有退出登录 wipeStore=true 才
+    /// 整库清空
+    func discard(wipeStore: Bool = false) {
         discarded = true
         cookies = []
-        guard let dataStore else { return }
-        self.dataStore = nil
-        let cookieStore = dataStore.httpCookieStore
-        cookieStore.getAllCookies { all in
-            for cookie in all {
-                cookieStore.delete(cookie)
-            }
+        dataStore = nil
+        if wipeStore {
+            ModuleWebDataStore.clear(moduleId: moduleId)
         }
-        dataStore.removeData(
-            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
-            modifiedSince: .distantPast
-        ) {}
     }
 
     // MARK: - 按模块登记（退出登录清理入口）
@@ -1023,11 +1014,14 @@ final class ModuleLoginSessionBox {
     /// 留会话盒就 discard 并摘登记，返回是否清到
     @discardableResult
     static func clearForLogout(moduleId: String) -> Bool {
-        guard let box = liveBoxes.removeValue(
-            forKey: moduleId
-        )?.box else { return false }
-        box.discard()
-        return true
+        let box = liveBoxes.removeValue(forKey: moduleId)?.box
+        box?.discard(wipeStore: true)
+        if box == nil {
+            // 无残留会话盒也要清持久化库：内嵌网页
+            // 播放的登录态不能在退出后还留着
+            ModuleWebDataStore.clear(moduleId: moduleId)
+        }
+        return box != nil
     }
 
     func update(_ all: [HTTPCookie]) {
@@ -1174,10 +1168,11 @@ struct ModuleLoginPopupView: View {
 }
 
 /// 模块登录页（修复轮 20 条目 8；登录 cookie 全量
-/// 导出轮改造）：独立非持久化数据存储（与其它网页
-/// 隔离，导出即本页全部 cookie，不串站），UA 与模
-/// 块取流对齐；不注入脚本、不挂消息通道，页面输入
-/// 宿主仍接触不到，只在关页时把 cookie 全量交模块
+/// 导出轮改造）：按模块隔离的持久化数据存储（与内
+/// 嵌网页播放共用同一库，登录一次播放免登；各模
+/// 块互不串站，退出登录整库清空），UA 与模块取流
+/// 对齐；不注入脚本、不挂消息通道，页面输入宿主
+/// 仍接触不到，只在关页时把 cookie 全量交模块
 struct ModuleLoginWebView: UIViewRepresentable {
     let url: URL
     let session: ModuleLoginSessionBox
@@ -1188,7 +1183,8 @@ struct ModuleLoginWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
+        configuration.websiteDataStore =
+            ModuleWebDataStore.store(for: session.moduleId)
         session.dataStore = configuration.websiteDataStore
         let webView = WKWebView(
             frame: .zero, configuration: configuration

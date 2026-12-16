@@ -69,10 +69,23 @@ struct ModuleManifest: Equatable {
     /// [{id|platform,name|label}]}，也可只声明能力名，
     /// 账号槽位再由 status.accounts 给出
     var externalPlaybackEntry: String = ""
+    /// webPlayback：resolveMedia 回官方播放页地址，
+    /// 宿主内嵌网页无感播放（与登录共用模块持久化
+    /// cookie 库），不跳官方 App/浏览器
+    var webPlaybackEntry: String = ""
     var accountSlots: [ModuleAccountSlot] = []
     var hasExternalPlayback: Bool {
         capabilities.contains("externalPlayback")
             || !externalPlaybackEntry.isEmpty
+    }
+    var hasWebPlayback: Bool {
+        capabilities.contains("webPlayback")
+            || !webPlaybackEntry.isEmpty
+    }
+    /// 点集走取址判 external/web 的源（不进宿主
+    /// 播放器、无流可预热、不可下载）
+    var hasOffHostPlayback: Bool {
+        hasExternalPlayback || hasWebPlayback
     }
     var hasMultiAccount: Bool {
         capabilities.contains("multiAccount")
@@ -144,7 +157,7 @@ struct ModuleManifest: Equatable {
         // 供模块回落直连
         "pageFetch", "follow", "favorites",
         "shortVideo", "shortVideoMode",
-        "externalPlayback", "multiAccount",
+        "externalPlayback", "multiAccount", "webPlayback",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
@@ -224,6 +237,10 @@ struct ModuleManifest: Equatable {
         if let ext = dict["externalPlayback"] as? [String: Any] {
             manifest.externalPlaybackEntry =
                 JSON.dictString(ext["entry"])
+        }
+        if let web = dict["webPlayback"] as? [String: Any] {
+            manifest.webPlaybackEntry =
+                JSON.dictString(web["entry"])
         }
         let multi = dict["multiAccount"] as? [String: Any]
         manifest.accountSlots = ModuleAccountSlot.parseList(
