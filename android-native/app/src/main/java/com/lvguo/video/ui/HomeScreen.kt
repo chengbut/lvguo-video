@@ -246,6 +246,8 @@ data class UiVariant(
     val webPlatform: String = "",
     val webAccountId: String = "",
     val webCookieDomains: List<String> = emptyList(),
+    /** 网页播放原生化提示（源下发选择器/画质文案/预连接，透传播放屏）。 */
+    val webNativeHints: com.lvguo.video.module.WebNativeHints? = null,
 ) {
     val isExternal: Boolean
         get() = externalAppUrl.isNotEmpty() ||

@@ -4272,6 +4272,7 @@ class AppState(context: Context) {
                         .ifEmpty { web.platform },
                     webAccountId = web.accountId,
                     webCookieDomains = web.cookieDomains,
+                    webNativeHints = web.nativeHints,
                     // 兜底拉起信息一并带上（网页失败改官方App）
                     externalAppUrl = plan.external?.appUrl ?: "",
                     externalWebUrl = plan.external?.webUrl ?: "",

@@ -248,3 +248,8 @@ fun Modifier.tvInitialFocus(key: Any? = Unit): Modifier = composed {
     }
     this.focusRequester(requester)
 }
+
+/** 源切换焦点状态：记住切源前焦点是否在内容区，切源后据此恢复。 */
+@Composable
+fun rememberTvSourceFocusState(): androidx.compose.runtime.MutableState<Boolean> =
+    remember { mutableStateOf(false) }

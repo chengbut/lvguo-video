@@ -479,6 +479,386 @@ data class ExternalPlayback(
     }
 }
 
+/**
+ * 会话预热（源 1.0.3 sessionWarm）：只解析透传。防封红线：
+ * 宿主只提前注入已有 cookie，绝不按 probe/backgroundProbe
+ * 后台探活/校验登录态。
+ */
+data class WebSessionWarm(
+    val enabled: Boolean = false,
+    val mode: String = "",
+    val probe: Boolean = false,
+    val backgroundProbe: Boolean = false,
+    val accountId: String = "",
+    val cookieDomains: List<String> = emptyList(),
+    val deviceId: String = "",
+)
+
+/**
+ * 网页播放原生化提示（源 1.0.3 nativeHints，宿主消费）：
+ * 隐藏页面 chrome、点播放/画质/全屏/关闭的选择器、播放器/
+ * video 容器、画质文案（最高档在前，保序）、预连接 origin
+ * 与会话预热。全部经清洗（去空白去重、每类上限 32 条、单条
+ * 上限 200 字符、含控制字符丢弃；preload/preconnect 只留
+ * https origin 不打业务接口），源给什么宿主都不会原样塞进
+ * JS/网络层。
+ */
+data class WebNativeHints(
+    val hideSelectors: List<String> = emptyList(),
+    val playSelectors: List<String> = emptyList(),
+    val qualitySelectors: List<String> = emptyList(),
+    val qualityItemSelectors: List<String> = emptyList(),
+    val qualityLabels: List<String> = emptyList(),
+    val fullscreenSelectors: List<String> = emptyList(),
+    val playerSelectors: List<String> = emptyList(),
+    val videoSelectors: List<String> = emptyList(),
+    val closeSelectors: List<String> = emptyList(),
+    // 三态：源没给=null（宿主默认开通用藏 chrome/锁滚动），
+    // 源明确给 true/false 才按源的来；部分 hints 不能把
+    // 通用原生化默认关掉
+    val hideChrome: Boolean? = null,
+    val lockScroll: Boolean? = null,
+    val preloadUrls: List<String> = emptyList(),
+    val preconnectOrigins: List<String> = emptyList(),
+    val sessionWarm: WebSessionWarm? = null,
+) {
+    /** videoSelector 单串口径：候选首个，无则空。 */
+    val videoSelector: String
+        get() = videoSelectors.firstOrNull() ?: ""
+    /** 旧名兼容（原 qualityOptionSelectors）。 */
+    val qualityOptionSelectors: List<String>
+        get() = qualityItemSelectors
+    /** 旧名兼容（原 qualityTexts）。 */
+    val qualityTexts: List<String>
+        get() = qualityLabels
+
+    companion object {
+        private const val MAX_PER_KIND = 32
+        private const val MAX_LENGTH = 200
+        private const val MAX_SCAN = 256
+
+        /**
+         * 从 inner（webPlayback 对象）/media 的 nativeHints
+         * 对象解析，inner 优先；键名容忍 hints/native。
+         * preloadUrls/preconnectOrigins/sessionWarm 可能在
+         * nativeHints 内、webPlayback 层、顶层三处，合并
+         * 去重（preload 与 preconnect 同为 origin 预连接，
+         * 并集后两字段同值，任一口径消费都不漏）。
+         * 全部字段清洗后为空时回 null（等于没给提示）。
+         */
+        fun parseFrom(
+            media: JSONObject,
+            inner: JSONObject?,
+        ): WebNativeHints? {
+            val obj = listOf(inner, media)
+                .firstNotNullOfOrNull { src ->
+                    listOf("nativeHints", "hints", "native")
+                        .firstNotNullOfOrNull { key ->
+                            src?.optJSONObject(key)
+                        }
+                }
+            fun selectors(keys: List<String>): List<String> =
+                obj?.let { strings(it, keys) } ?: emptyList()
+            fun origins(keys: List<String>): List<String> {
+                val raw = ArrayList<String>()
+                for (src in listOf(obj, inner, media)) {
+                    if (src != null) raw.addAll(collect(src, keys))
+                }
+                return raw.mapNotNull { preconnectOrigin(it) }
+                    .distinct().take(MAX_PER_KIND)
+            }
+            // 三处（nativeHints 内/webPlayback 层/顶层）都没给
+            // 或给的都是 null 时回 null，表示源未表态，宿主
+            // 按默认开处理；任一处明确给值即以首个为准
+            fun boolField(key: String): Boolean? {
+                for (src in listOf(obj, inner, media)) {
+                    if (src == null || !src.has(key)) continue
+                    val value = src.opt(key)
+                    if (value == null ||
+                        value === JSONObject.NULL
+                    ) continue
+                    return ModuleJson.bool(value)
+                }
+                return null
+            }
+            val preload = origins(
+                listOf(
+                    "preloadUrls", "preload", "preloadOrigins",
+                ),
+            )
+            val preconnect = origins(
+                listOf(
+                    "preconnectOrigins", "preconnect",
+                    "preconnectDomains",
+                ),
+            )
+            val combinedOrigins = (preload + preconnect)
+                .distinct().take(MAX_PER_KIND)
+            val hints = WebNativeHints(
+                hideSelectors = selectors(
+                    listOf(
+                        "hideSelectors", "hide",
+                        "hiddenSelectors", "chromeSelectors",
+                    ),
+                ),
+                playSelectors = selectors(
+                    listOf(
+                        "playSelectors", "play",
+                        "playButtonSelectors",
+                    ),
+                ),
+                qualitySelectors = selectors(
+                    listOf(
+                        "qualitySelectors", "quality",
+                        "qualityButtonSelectors",
+                    ),
+                ),
+                qualityItemSelectors = selectors(
+                    listOf(
+                        "qualityItemSelectors", "qualityItems",
+                        "qualityOptionSelectors",
+                        "qualityOptions",
+                    ),
+                ),
+                // 最高档在前：保源序，distinct 只去重不重排
+                qualityLabels = selectors(
+                    listOf(
+                        "qualityLabels", "qualityTexts",
+                        "qualityLabel",
+                    ),
+                ),
+                fullscreenSelectors = selectors(
+                    listOf(
+                        "fullscreenSelectors", "fullscreen",
+                        "fullscreenButtonSelectors",
+                    ),
+                ),
+                playerSelectors = selectors(
+                    listOf(
+                        "playerSelectors", "player",
+                        "playerContainerSelectors",
+                    ),
+                ),
+                // videoSelector 单串优先作首候选
+                videoSelectors = selectors(
+                    listOf(
+                        "videoSelector", "videoSelectors",
+                        "video",
+                    ),
+                ),
+                closeSelectors = selectors(
+                    listOf(
+                        "closeSelectors", "close",
+                        "closeButtonSelectors",
+                        "dismissSelectors",
+                    ),
+                ),
+                hideChrome = boolField("hideChrome"),
+                lockScroll = boolField("lockScroll"),
+                preloadUrls = combinedOrigins,
+                preconnectOrigins = combinedOrigins,
+                sessionWarm = parseSessionWarm(obj, inner, media),
+            )
+            val any = listOf(
+                hints.hideSelectors, hints.playSelectors,
+                hints.qualitySelectors,
+                hints.qualityItemSelectors, hints.qualityLabels,
+                hints.fullscreenSelectors, hints.playerSelectors,
+                hints.videoSelectors, hints.closeSelectors,
+                hints.preloadUrls, hints.preconnectOrigins,
+            // 明确给 false 也是有效表态（关通用原生化），
+            // 不能因其余字段为空把整份 hints 判空丢掉
+            ).any { it.isNotEmpty() } ||
+                hints.hideChrome != null ||
+                hints.lockScroll != null ||
+                hints.sessionWarm != null
+            return hints.takeIf { any }
+        }
+
+        /**
+         * sessionWarm 三处（nativeHints 内/webPlayback 层/
+         * 顶层）取首个出现的；容忍布尔简写。只解析透传，
+         * 宿主不探活（见 WebSessionWarm 红线）。
+         */
+        private fun parseSessionWarm(
+            obj: JSONObject?,
+            inner: JSONObject?,
+            media: JSONObject,
+        ): WebSessionWarm? {
+            fun single(value: Any?): String {
+                val text = ModuleJson.str(value).trim()
+                return if (text.length > MAX_LENGTH ||
+                    text.any { it.isISOControl() }
+                ) {
+                    ""
+                } else {
+                    text
+                }
+            }
+            for (src in listOf(obj, inner, media)) {
+                if (src == null) continue
+                for (key in listOf("sessionWarm", "warmSession")) {
+                    val value = src.opt(key) ?: continue
+                    if (value === JSONObject.NULL) continue
+                    when (value) {
+                        is Boolean -> return WebSessionWarm(
+                            enabled = value,
+                            mode = if (value) {
+                                "inject-cookie-only"
+                            } else {
+                                ""
+                            },
+                        )
+                        is JSONObject -> return WebSessionWarm(
+                            enabled = ModuleJson.bool(
+                                value.opt("enabled"),
+                            ),
+                            mode = single(value.opt("mode")),
+                            probe = ModuleJson.bool(
+                                value.opt("probe"),
+                            ),
+                            backgroundProbe = ModuleJson.bool(
+                                value.opt("backgroundProbe"),
+                            ),
+                            accountId = single(
+                                value.opt("accountId"),
+                            ),
+                            cookieDomains = strings(
+                                value,
+                                listOf(
+                                    "cookieDomains",
+                                    "cookieDomain", "domains",
+                                ),
+                            ),
+                            deviceId = single(
+                                value.opt("deviceId"),
+                            ),
+                        )
+                    }
+                }
+            }
+            return null
+        }
+
+        /** 别名键合并收集：值容忍字符串或数组（数字转字符串）。 */
+        private fun collect(
+            obj: JSONObject,
+            keys: List<String>,
+        ): List<String> {
+            val out = ArrayList<String>()
+            fun add(raw: String) {
+                val value = raw.trim()
+                if (value.isEmpty() ||
+                    value.length > MAX_LENGTH ||
+                    value.any { it.isISOControl() }
+                ) return
+                out.add(value)
+            }
+            for (key in keys) {
+                when (val value = obj.opt(key)) {
+                    is String -> add(value)
+                    is Number -> add(ModuleJson.str(value))
+                    is JSONArray -> {
+                        val limit = minOf(value.length(), MAX_SCAN)
+                        for (i in 0 until limit) {
+                            when (val item = value.opt(i)) {
+                                is String -> add(item)
+                                is Number ->
+                                    add(ModuleJson.str(item))
+                            }
+                        }
+                    }
+                }
+            }
+            return out
+        }
+
+        private fun strings(
+            obj: JSONObject,
+            keys: List<String>,
+        ): List<String> =
+            collect(obj, keys).distinct().take(MAX_PER_KIND)
+
+        /**
+         * 预连接只留 https://host[:port]：裸域名补 https://，
+         * 协议相对 //host 同补，带路径/query 只取 origin，
+         * 显式非 https scheme、userinfo、非法 host/端口丢弃。
+         */
+        private fun preconnectOrigin(raw: String): String? {
+            val authority = when {
+                raw.startsWith("https://", ignoreCase = true) ->
+                    raw.substring("https://".length)
+                raw.startsWith("//") -> raw.substring(2)
+                "://" in raw -> return null
+                else -> raw
+            }
+            val hostPort = authority.substringBefore('/')
+                .substringBefore('?').substringBefore('#')
+            if (hostPort.isEmpty() || '@' in hostPort) return null
+            val host: String
+            val port: Int?
+            if (hostPort.startsWith("[")) {
+                val end = hostPort.indexOf(']')
+                if (end < 0) return null
+                val inside = hostPort.substring(1, end)
+                if (':' !in inside || !inside.all {
+                        it in '0'..'9' || it in 'a'..'f' ||
+                            it in 'A'..'F' || it == ':' ||
+                            it == '.'
+                    }
+                ) return null
+                host = "[" + inside.lowercase() + "]"
+                val rest = hostPort.substring(end + 1)
+                port = when {
+                    rest.isEmpty() -> null
+                    rest.startsWith(":") ->
+                        rest.substring(1).toIntOrNull()
+                            ?: return null
+                    else -> return null
+                }
+            } else {
+                if (hostPort.count { it == ':' } > 1) return null
+                host = hostPort.substringBefore(':')
+                    .lowercase().removeSuffix(".")
+                port = if (':' in hostPort) {
+                    hostPort.substringAfter(':').toIntOrNull()
+                        ?: return null
+                } else {
+                    null
+                }
+                if (host.isEmpty() || host.length > 253) {
+                    return null
+                }
+                val labels = host.split('.')
+                if (labels.any { label ->
+                        label.isEmpty() || label.length > 63 ||
+                            label.first() == '-' ||
+                            label.last() == '-' ||
+                            !label.all {
+                                (it.isLetterOrDigit() &&
+                                    it.code < 128) || it == '-'
+                            }
+                    }
+                ) return null
+                if (labels.all { label ->
+                        label.all { it.isDigit() }
+                    }
+                ) {
+                    // 全数字只认合法 IPv4，防 12345/999.1 混入
+                    if (labels.size != 4 ||
+                        labels.any {
+                            (it.toIntOrNull() ?: 256) > 255
+                        }
+                    ) return null
+                }
+            }
+            if (port != null && port !in 1..65535) return null
+            return "https://" + host +
+                if (port != null && port != 443) ":$port" else ""
+        }
+    }
+}
+
 /** 376 网页播放（三平台改口径：绿果内官方网页无感播放，
  *  不再拉起官方 App；external 只作兜底）。宿主内置
  *  WebView 打开官方播放页，共享登录 cookie、自动播放+
@@ -491,6 +871,8 @@ data class WebPlayback(
     val cookieDomains: List<String> = emptyList(),
     val qualityLabel: String = "",
     val message: String = "",
+    /** 网页播放原生化提示（源下发，清洗后透传播放屏）。 */
+    val nativeHints: WebNativeHints? = null,
 ) {
     companion object {
         fun parse(media: JSONObject): WebPlayback? {
@@ -550,6 +932,7 @@ data class WebPlayback(
                     listOf("qualityLabel", "qualityText"),
                 ),
                 message = first(listOf("message", "hint")),
+                nativeHints = WebNativeHints.parseFrom(media, inner),
             )
         }
     }

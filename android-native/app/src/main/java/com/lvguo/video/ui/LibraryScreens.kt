@@ -2761,7 +2761,8 @@ fun MineScreen(
         ) {}
         // 378 我的设备：全部装机一览（端/机型/版本/
         // 最近在线/模块版本），展开时拉取
-        MineEntryCard(
+        // TV 不显示入口（用户要求），后台设备上报保留
+        if (!isTv) MineEntryCard(
             kind = "devices", title = "我的设备",
             subtitle = if (devices.isEmpty()) {
                 "查看所有装了绿果的设备"

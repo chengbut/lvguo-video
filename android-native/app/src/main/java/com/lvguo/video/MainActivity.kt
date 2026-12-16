@@ -1363,12 +1363,22 @@ fun LvguoApp(
                         ),
                     ) {
                         LoginWebViewScreen(
-                        moduleName = login.moduleName,
+                        // 多账号槽位（三平台）标题/扫码卡显示
+                        // 平台名，同核验文案口径
+                        moduleName = login.accountName
+                            .ifEmpty { login.moduleName },
                         url = login.url,
                         userAgent = login.userAgent,
                         cookieHosts = login.cookieHosts,
                         onClose = { cookie, ua ->
                             appState.onLoginClosed(cookie, ua)
+                        },
+                        // TV 取消：直接关请求不核验、不标记
+                        // 登录（成功只认 onLoginClosed 核验）
+                        onCancel = {
+                            appState.dismissLoginRequest(
+                                "已取消「${login.accountName.ifEmpty { login.moduleName }}」登录",
+                            )
                         },
                         )
                     }
@@ -1383,6 +1393,7 @@ fun LvguoApp(
                             platform = web.webPlatform
                                 .ifEmpty { "官方" },
                             url = web.webPlayUrl,
+                            hints = web.webNativeHints,
                             onClose = {
                                 appState.webPlayRequest = null
                             },
