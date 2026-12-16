@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 370 // 2.7.0 三平台配套 externalPlayback官方App跳转+multiAccount三账号独立登录（369已含AppState半截，本版补齐其余文件防编译断）
+        versionCode = 371 // 2.7.0 三平台核验补：外部缓存拦截/恢复下载短路/feed放冷门/cookie按平台清/槽位登录判定/官方包queries
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

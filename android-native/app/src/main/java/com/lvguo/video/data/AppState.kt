@@ -757,7 +757,16 @@ class AppState(context: Context) {
         ) {
             validateDiaryConnection()
         }
-        homeMode = if (settingsStore.getString("homeMode", "feed") == "grid") {
+        // 网飞猫默认网格：冷启动当前源是 ncat 且用户没
+        // 手动选过展示方式时直接网格，不被全局 homeMode
+        // 的旧 feed 值带回推荐流；显式选过 feed 照旧。
+        homeMode = if (moduleStore.currentSourceId == "ncat") {
+            if (settingsStore.moduleHomeMode("ncat") == "grid") {
+                HomeMode.GRID
+            } else {
+                HomeMode.FEED
+            }
+        } else if (settingsStore.getString("homeMode", "feed") == "grid") {
             HomeMode.GRID
         } else {
             HomeMode.FEED
@@ -820,6 +829,10 @@ class AppState(context: Context) {
                 }
                 !hasUsable &&
                     !settingsStore.getBoolean("moduleCatalogBootstrapped")
+            }
+            // 冷启动自动选源落到网飞猫时默认网格
+            if (moduleStore.currentSourceId == "ncat") {
+                applyCurrentModuleHomeMode()
             }
             publishModules()
             // 278 模块实例并行预热：JS 加载提前与缓存上屏
@@ -994,7 +1007,8 @@ class AppState(context: Context) {
                 accounts = accountProfiles[m.id]?.accounts
                     ?.takeIf { it.isNotEmpty() }
                     ?: m.manifest?.accountSlots ?: emptyList(),
-                hasMultiAccount = m.manifest?.hasMultiAccount == true,
+                hasMultiAccount = m.manifest?.hasMultiAccount == true ||
+                    (accountProfiles[m.id]?.accounts?.size ?: 0) > 1,
             )
         }
         publishModuleCatalog()
@@ -2213,7 +2227,26 @@ class AppState(context: Context) {
     }
 
     fun moduleHomeMode(moduleId: String): String =
-        if (moduleHomeModes[moduleId] == "grid") "grid" else "feed"
+        when (moduleHomeModes[moduleId]) {
+            "grid" -> "grid"
+            "feed" -> "feed"
+            // 网飞猫默认网格（用户定）：没手动选过就网格
+            else -> if (moduleId == "ncat") "grid" else "feed"
+        }
+
+    /** 自动选源/安装成当前源后同步首页模式（网飞猫
+     *  默认网格在这两条不经 setCurrentModule 的路上
+     *  也生效；显式设置优先）。 */
+    private fun applyCurrentModuleHomeMode() {
+        val id = moduleStore.currentSourceId
+        // 只收口网飞猫默认网格，不动其他源既有口径
+        if (id != "ncat") return
+        homeMode = if (moduleHomeMode(id) == "grid") {
+            HomeMode.GRID
+        } else {
+            HomeMode.FEED
+        }
+    }
 
     fun setShortVideoMode(moduleId: String, enabled: Boolean) {
         val next = shortVideoModes + (moduleId to enabled)
@@ -4160,9 +4193,17 @@ class AppState(context: Context) {
         val cached = variantCache["${drama.id}#$chapterIndex"]
             ?.takeIf { System.currentTimeMillis() - it.second < VARIANT_TTL_MS }?.first
         if (cached != null) {
-            playVariants = cached
-            playVariantsChapter = chapterIndex
-            burstPrefetchAfterSwitch(drama, chapterIndex)
+            val external = cached.firstOrNull { it.isExternal }
+            if (external != null) {
+                externalPlayTitle = drama.title
+                externalPlayRequest = external
+                playVariants = emptyList()
+                playVariantsChapter = -1
+            } else {
+                playVariants = cached
+                playVariantsChapter = chapterIndex
+                burstPrefetchAfterSwitch(drama, chapterIndex)
+            }
             return
         }
         val key = "${drama.id}#$chapterIndex"
@@ -4325,6 +4366,16 @@ class AppState(context: Context) {
         val variants = resolveVariants(
             drama, chapterIndex, force = true, priority = 0,
         )
+        val external = variants.firstOrNull { it.isExternal }
+        if (external != null) {
+            if (playDramaId == drama.id) {
+                externalPlayTitle = drama.title
+                externalPlayRequest = external
+                playVariants = emptyList()
+                playVariantsChapter = -1
+            }
+            return emptyList()
+        }
         if (playDramaId == drama.id) {
             playVariants = variants
             playVariantsChapter = chapterIndex
@@ -4766,6 +4817,9 @@ class AppState(context: Context) {
                 // 369 外部播放源不在 feed 内播：不发布变体、
                 // 不落流池，提示点开详情走官方 App
                 if (variants.any { it.isExternal }) {
+                    // 外部条不拖冷启动门/竞速窗口
+                    releaseColdGate("外部播放条")
+                    if (!revalidate) endColdRace("外部播放条")
                     if (drama.id in feedWantedIds || force) {
                         feedErrors = feedErrors +
                             (drama.id to "官方播放：点开详情选集")
@@ -5145,19 +5199,20 @@ class AppState(context: Context) {
     private fun pickDownloadVariant(
         variants: List<UiVariant>,
     ): UiVariant? {
-        if (variants.isEmpty()) return null
+        val playable = variants.filter { !it.isExternal }
+        if (playable.isEmpty()) return null
         val quality = settings.downloadQuality
         if (quality == 0) {
-            return variants.firstOrNull { it.isDefault }
-                ?: variants.firstOrNull()
+            return playable.firstOrNull { it.isDefault }
+                ?: playable.firstOrNull()
         }
-        return variants.firstOrNull { it.quality == quality }
-            ?: variants.filter { it.quality in 1..quality }
+        return playable.firstOrNull { it.quality == quality }
+            ?: playable.filter { it.quality in 1..quality }
                 .maxByOrNull { it.quality }
-            ?: variants.filter { it.quality > 0 }
+            ?: playable.filter { it.quality > 0 }
                 .minByOrNull { it.quality }
-            ?: variants.firstOrNull { it.isDefault }
-            ?: variants.firstOrNull()
+            ?: playable.firstOrNull { it.isDefault }
+            ?: playable.firstOrNull()
     }
 
     private fun episodeSaveBase(
@@ -5744,6 +5799,7 @@ class AppState(context: Context) {
                 moduleStore.setEnabled(module.id, enabled)
                 ensureCurrentModule()
             }
+            if (wasCurrent && !enabled) applyCurrentModuleHomeMode()
             publishModules()
             if (enabled) refreshAccountStatus(module.id)
             if (wasCurrent && !enabled) {
@@ -5762,6 +5818,7 @@ class AppState(context: Context) {
                 CatalogCache.clear(appContext, module.id)
                 ensureCurrentModule()
             }
+            if (wasCurrent) applyCurrentModuleHomeMode()
             publishModules()
             message = "已删除模块「${module.name}」"
             if (wasCurrent) {
@@ -5815,6 +5872,7 @@ class AppState(context: Context) {
             if (!hadCurrent) moduleStore.setCurrent(moduleId)
             !hadCurrent
         }
+        if (becameCurrent) applyCurrentModuleHomeMode()
         publishModules()
         refreshAccountStatus(moduleId)
         // 安装后探活：把模块代码真正加载一遍，加载不了当场报原因
@@ -6302,6 +6360,10 @@ class AppState(context: Context) {
         scope.launch {
             try {
                 val variants = resolveVariants(drama, chapterIndex)
+                if (variants.any { it.isExternal }) {
+                    message = "官方播放不支持下载"
+                    return@launch
+                }
                 val variant = pickDownloadVariant(variants)
                     ?: throw ModuleException("模块没有返回可下载地址")
                 if (variant.decryptionKeyHex.isNotEmpty()) {
@@ -6523,7 +6585,10 @@ class AppState(context: Context) {
             message = "正在打开「${target.name}」登录…"
             return
         }
-        if (manifest == null || !manifest.hasLoginEntry) {
+        val loginCommand = manifest?.loginEntry?.ifEmpty {
+            if (accountId.isNotEmpty()) "loginPage" else ""
+        } ?: ""
+        if (manifest == null || loginCommand.isEmpty()) {
             accountActionRunning.remove(target.id)
             syncHistory(target)
             return
@@ -6549,14 +6614,14 @@ class AppState(context: Context) {
                         null
                     }
                     val raw = try {
-                        engine.account(manifest.loginEntry, loginPayload)
+                        engine.account(loginCommand, loginPayload)
                     } catch (e: Exception) {
                         // 超时换通道重试只会把等待翻倍，直接报
                         if (e.message?.contains("超时") == true) {
                             throw e
                         }
                         engine.accountEntry(
-                            manifest.loginEntry,
+                            loginCommand,
                             loginPayload ?: JSONObject(),
                         )
                     }
@@ -6627,7 +6692,17 @@ class AppState(context: Context) {
                             accountName = accountName,
                             userAgent = loginUa,
                             cookieHosts = if (wantCookieExport) {
-                                manifest.hosts
+                                ModuleJson.stringArray(
+                                    dict?.opt("cookieDomains")
+                                        ?: dict?.opt("cookieHosts"),
+                                ).takeIf { it.isNotEmpty() }
+                                    ?: manifest.accountSlots
+                                        .firstOrNull {
+                                            it.id == accountId
+                                        }?.hosts?.takeIf {
+                                            it.isNotEmpty()
+                                        }
+                                    ?: manifest.hosts
                             } else {
                                 emptyList()
                             },
@@ -6972,10 +7047,27 @@ class AppState(context: Context) {
                     "模块退出登录：模块 ${module.id}" +
                         if (stillLoggedIn) "（复查仍为已登录）" else "（已退出）",
                 )
+                val who = accountName.ifEmpty { module.name }
                 message = if (stillLoggedIn) {
                     "退出登录未生效，模块仍显示已登录"
                 } else {
-                    "已退出「${module.name}」登录"
+                    "已退出「$who」登录"
+                }
+                if (!stillLoggedIn && accountId.isNotEmpty()) {
+                    accountProfiles[module.id]?.let { profile ->
+                        accountProfiles[module.id] = profile.copy(
+                            accounts = profile.accounts.map { slot ->
+                                if (slot.id == accountId) {
+                                    slot.copy(
+                                        loggedIn = false,
+                                        accountName = "",
+                                    )
+                                } else {
+                                    slot
+                                }
+                            },
+                        )
+                    }
                 }
                 if (!stillLoggedIn) {
                     // 309 退出清 cookie：cookieExport 模块
@@ -6987,8 +7079,21 @@ class AppState(context: Context) {
                     if (manifest != null &&
                         "cookieExport" in manifest.capabilities
                     ) {
+                        val slotHosts = manifest.accountSlots
+                            .firstOrNull { it.id == accountId }
+                            ?.hosts?.takeIf { it.isNotEmpty() }
                         val cleared = clearWebViewCookies(
-                            manifest.hosts,
+                            slotHosts ?: if (accountId.isEmpty()) {
+                                manifest.hosts
+                            } else {
+                                // 无槽位域声明时按平台关键词
+                                // 过滤，绝不全清另两家
+                                manifest.hosts.filter { host ->
+                                    accountId in host ||
+                                        (accountId == "tencent" &&
+                                            "qq.com" in host)
+                                }
+                            },
                         )
                         DiaryStore.add(
                             "退出清 WebView cookie：模块 " +
@@ -7163,7 +7268,11 @@ class AppState(context: Context) {
                         // 清 WebView 副本，防两份会话分叉互踢
                         manifestFor(request.moduleId)?.let { mf ->
                             if ("cookieExport" in mf.capabilities) {
-                                clearWebViewCookies(mf.hosts)
+                                clearWebViewCookies(
+                                    request.cookieHosts
+                                        .takeIf { it.isNotEmpty() }
+                                        ?: mf.hosts,
+                                )
                             }
                         }
                         if (hasHistoryCapability(
@@ -7290,7 +7399,10 @@ class AppState(context: Context) {
         }
         val dict = data as? JSONObject
         val loggedIn = dict?.optBoolean("loggedIn") == true ||
-            ModuleJson.str(dict?.opt("userId")).isNotEmpty()
+            ModuleJson.str(dict?.opt("userId")).isNotEmpty() ||
+            ModuleAccountSlot.parseList(
+                dict?.opt("accounts") ?: dict?.opt("platforms"),
+            ).any { it.loggedIn }
         return PullSessionOutcome(
             loggedIn,
             error = if (loggedIn) "" else {
@@ -7366,7 +7478,17 @@ class AppState(context: Context) {
             } as? JSONObject
                 ?: return PullSessionOutcome(false, "模块未返回登录会话结果")
         }
-        var loggedIn = ModuleJson.bool(data.opt("loggedIn"))
+        var loggedIn = ModuleJson.bool(data.opt("loggedIn")) ||
+            ModuleAccountSlot.parseList(
+                data.opt("accounts") ?: data.opt("platforms"),
+            ).let { slots ->
+                if (accountId.isNotEmpty()) {
+                    slots.firstOrNull { it.id == accountId }
+                        ?.loggedIn == true
+                } else {
+                    slots.any { it.loggedIn }
+                }
+            }
         val count = ModuleJson.int(data.opt("historyCount"))
         val reason = ModuleJson.str(data.opt("reason"))
         // 365 日记#335：no-ticket 只说明没有待完成的网页

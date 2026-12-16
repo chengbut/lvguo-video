@@ -189,6 +189,9 @@ data class ModuleAccountSlot(
     val name: String = "",
     val loggedIn: Boolean = false,
     val accountName: String = "",
+    /** 该平台 cookie 域（manifest accounts[].hosts/
+     *  cookieDomains，退出/登录只清本平台域）。 */
+    val hosts: List<String> = emptyList(),
 ) {
     companion object {
         fun parseList(value: Any?): List<ModuleAccountSlot> {
@@ -230,6 +233,10 @@ data class ModuleAccountSlot(
                                     ModuleJson.str(entry.opt(key))
                                         .takeIf { it.isNotBlank() }
                                 } ?: "",
+                                hosts = ModuleJson.stringArray(
+                                    entry.opt("hosts")
+                                        ?: entry.opt("cookieDomains"),
+                                ).take(64),
                             )
                         }
                     }

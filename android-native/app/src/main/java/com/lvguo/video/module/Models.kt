@@ -375,6 +375,7 @@ data class ExternalPlayback(
     companion object {
         fun parse(media: JSONObject): ExternalPlayback? {
             var dict = media.optJSONObject("externalPlayback")
+                ?.takeIf { it.length() > 0 }
             if (dict == null) {
                 val kind = ModuleJson.str(
                     media.opt("playbackType").takeIf {

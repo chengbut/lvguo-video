@@ -1905,7 +1905,7 @@ fun MineScreen(
                         // 账号块单钮：已登录只显示浅红
                         // 「退出登录」，未登录只显示黑色
                         // 「登录」，两者不同时出现。
-                        if (currentModule.accounts.isEmpty() &&
+                        if (!currentModule.hasMultiAccount &&
                             currentModule.accountLoggedIn
                         ) {
                             AccountCapsule(
@@ -1916,7 +1916,7 @@ fun MineScreen(
                             }
                             Spacer(Modifier.width(8.dp))
                         }
-                        if (currentModule.accounts.isEmpty() &&
+                        if (!currentModule.hasMultiAccount &&
                             !currentModule.accountLoggedIn
                         ) {
                             AccountCapsule("登录", dark = true) {
@@ -1930,7 +1930,7 @@ fun MineScreen(
         // 369 多账号行：三平台各平台单独登录/退出，
         // 三个账号可同时保持登录（源提供功能、宿主呈现）
         val multiModule = modules.firstOrNull { it.isCurrent }
-            ?.takeIf { it.accounts.isNotEmpty() }
+            ?.takeIf { it.hasMultiAccount && it.accounts.isNotEmpty() }
         if (multiModule != null) {
             GlassCard(Modifier.fillMaxWidth()) {
                 Column(
@@ -2947,6 +2947,17 @@ private fun StoreModuleCard(
 
 /** 354 分组标题（非18+ / 18+，资源页与模块仓库共用）。 */
 @Composable
+/** 已安装卡首页展示初值：显式设置优先，网飞猫
+ *  ncat 没选过默认网格，其余默认推荐流。 */
+private fun defaultModuleHomeMode(
+    modes: Map<String, String>,
+    moduleId: String,
+): String = when (modes[moduleId]) {
+    "grid" -> "grid"
+    "feed" -> "feed"
+    else -> if (moduleId == "ncat") "grid" else "feed"
+}
+
 private fun ModuleGroupTitle(text: String) {
     Text(
         text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
@@ -3117,7 +3128,7 @@ private fun InstalledModuleCard(
                 }
                 // 328/354 只有账号源（红果/抖音）显示
                 // 模块登录+同步历史，其他源隐藏。
-                if (m.hasLogin && m.accounts.isNotEmpty()) {
+                if (m.hasLogin && m.hasMultiAccount && m.accounts.isNotEmpty()) {
                     // 369 多账号：每平台一个登录胶囊
                     m.accounts.forEach { slot ->
                         ModuleCapsuleButton(
@@ -3547,13 +3558,9 @@ fun ResourcesScreen(
                     InstalledModuleCard(
                         module = m,
                         adult = false,
-                        homeMode = if (moduleHomeModes[m.id] ==
-                            "grid"
-                        ) {
-                            "grid"
-                        } else {
-                            "feed"
-                        },
+                        homeMode = defaultModuleHomeMode(
+                            moduleHomeModes, m.id,
+                        ),
                         storeUpdate = catalogItems
                             .firstOrNull { it.module.id == m.id }
                             ?.takeIf {
@@ -3580,13 +3587,9 @@ fun ResourcesScreen(
                     InstalledModuleCard(
                         module = m,
                         adult = true,
-                        homeMode = if (moduleHomeModes[m.id] ==
-                            "grid"
-                        ) {
-                            "grid"
-                        } else {
-                            "feed"
-                        },
+                        homeMode = defaultModuleHomeMode(
+                            moduleHomeModes, m.id,
+                        ),
                         storeUpdate = catalogItems
                             .firstOrNull { it.module.id == m.id }
                             ?.takeIf {
