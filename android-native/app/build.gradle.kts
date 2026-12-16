@@ -22,6 +22,14 @@ android {
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
+    // TV banner 320x180 PNG 以 base64 文本随仓（ci/tv_banner.png.b64），
+    // 配置期还原到 drawable-nodpi（国产启动器不渲染矢量 banner）。
+    val bannerB64 = rootProject.file("../ci/tv_banner.png.b64")
+    if (bannerB64.exists()) {
+        val bannerPng = layout.projectDirectory.file("src/tv/res/drawable-nodpi/tv_banner.png").asFile
+        bannerPng.parentFile.mkdirs()
+        bannerPng.writeBytes(Base64.getMimeDecoder().decode(bannerB64.readText()))
+    }
     flavorDimensions += "formFactor"
     productFlavors {
         create("phone") {

@@ -116,6 +116,24 @@ upload_if_new_version() {
   UPLOAD_ACTION="已上传"
 }
 
+# 包内容核验（防 phone/tv 拷反）：tv 必须含 leanback 入口
+# 与双 ABI，phone 不得含 leanback。aapt2 找不到即红，
+# 不许跳过核验盲发。
+AAPT2=$(ls "${ANDROID_HOME:-$HOME/Android/Sdk}"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)
+if [ -z "$AAPT2" ]; then
+  echo "::error::找不到 aapt2，拒绝跳过包内容核验发布"
+  exit 1
+fi
+TV_BADGING=$("$AAPT2" dump badging "$TV")
+PHONE_BADGING=$("$AAPT2" dump badging "$PHONE")
+echo "$TV_BADGING" | grep -q "leanback-launchable-activity" || { echo "::error::TV 包缺 leanback 入口"; exit 1; }
+echo "$TV_BADGING" | grep -q "native-code:.*arm64-v8a.*armeabi-v7a\|native-code:.*armeabi-v7a.*arm64-v8a" || { echo "::error::TV 包缺双 ABI"; exit 1; }
+if echo "$PHONE_BADGING" | grep -q "leanback-launchable-activity"; then
+  echo "::error::手机包含 leanback 入口，疑似拷反"
+  exit 1
+fi
+echo "包内容核验通过：TV leanback+双 ABI，手机无 leanback"
+
 ensure_release "$TAG" "绿果 $VERSION" \
   "安卓手机 $VERSION ($CODE) 自动构建。TV 版独立发布见 $TV_TAG。"
 # 手机每次覆盖上传（同 versionName 升 versionCode 是日常迭代）。
