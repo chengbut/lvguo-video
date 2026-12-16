@@ -746,7 +746,15 @@ object UpdateChecker {
 
     private const val UNIVERSAL_ABI_RANK = 100
 
-    /** 资产名是否含 tag 核心版本（数字/点边界匹配，容 v 前缀与 +build）。 */
+    /**
+     * 资产名是否含 tag 核心版本（数字/点边界匹配，容 v
+     * 前缀与 +build）。尾界只挡数字或「.数字」（版本延续，
+     * 如 1.0.10 / 1.0.1.2），不挡裸点：TV 资产
+     * lvguo-tv-1.0.1.apk 版本后紧跟 .apk，旧尾界
+     * (?![0-9.]) 把扩展名点误判为版本延续，TV 包被
+     * 误杀、更新弹窗报「没有适合本设备的安装包」
+     * （手机包版本后是 -android-phone 故未中招）。
+     */
     private fun nameContainsVersion(
         name: String,
         version: String,
@@ -754,7 +762,8 @@ object UpdateChecker {
         val core = version.substringBefore('+')
         if (parseVersion(core) == null) return false
         return Regex(
-            "(?<![0-9.])" + Regex.escape(core) + "(?![0-9.])",
+            "(?<![0-9.])" + Regex.escape(core) +
+                "(?![0-9]|\\.[0-9])",
         ).containsMatchIn(name)
     }
 
