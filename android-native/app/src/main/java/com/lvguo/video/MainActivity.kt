@@ -1101,8 +1101,6 @@ fun LvguoApp(
                             },
                             onOpenOfficialApp = {
                                 appState.webPlayRequest = null
-                                appState.externalPlayTitle =
-                                    appState.webPlayTitle
                                 appState.externalPlayRequest = web
                             },
                         )

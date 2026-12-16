@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 376 // 2.7.0 三平台拦截：webPlayback绿果内官方网页无感播放，详情点播不开内置播放器，external多包兜底
+        versionCode = 377 // 2.7.0 修376编译红 externalPlayTitle private set误赋值
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
