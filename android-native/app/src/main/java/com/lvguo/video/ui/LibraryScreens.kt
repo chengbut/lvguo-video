@@ -1620,6 +1620,11 @@ fun MineScreen(
     onRelationAction: (
         UiModuleItem, String, String, (String) -> Unit,
     ) -> Unit = { _, _, _, cb -> cb("") },
+    // 378 我的设备（三端同口径）
+    devices: List<com.lvguo.video.data.DeviceInfo> = emptyList(),
+    devicesLoading: Boolean = false,
+    devicesError: String = "",
+    onLoadDevices: () -> Unit = {},
 ) {
     val isTv = LocalIsTv.current
     // 真 TV 设备判定（不受界面模式手动档影响）：界面模式
@@ -2051,6 +2056,13 @@ fun MineScreen(
                     Text(
                         when {
                             currentModule == null -> "绿果视频"
+                            // 378 多账号源：标题只摆源名，
+                            // 各平台状态在下方单行里看，
+                            // 不再顶部先喊一遍未登录
+                            currentModule.hasMultiAccount &&
+                                currentModule.accounts
+                                    .isNotEmpty() ->
+                                currentModule.name
                             currentModule.accountName.isNotBlank() ->
                                 currentModule.accountName
                             currentModule.accountLoggedIn -> "已登录"
@@ -2070,6 +2082,12 @@ fun MineScreen(
                                 .startsWith("状态查询失败") ->
                                 "当前源 · ${currentModule.name} · " +
                                     currentModule.loginStateText
+                            currentModule.hasMultiAccount &&
+                                currentModule.accounts
+                                    .isNotEmpty() ->
+                                "当前源 · 已登录 " +
+                                    "${currentModule.accounts.count { it.loggedIn }}" +
+                                    "/${currentModule.accounts.size} 个平台"
                             currentModule.loginStateText.isBlank() ->
                                 "当前源 · ${currentModule.name} · 检测中…"
                             else ->
@@ -2201,69 +2219,64 @@ fun MineScreen(
                     }
                 }
             }
-        }
-        // 369 多账号行：三平台各平台单独登录/退出，
-        // 三个账号可同时保持登录（源提供功能、宿主呈现）
-        val multiModule = modules.firstOrNull { it.isCurrent }
-            ?.takeIf { it.hasMultiAccount && it.accounts.isNotEmpty() }
-        if (multiModule != null) {
-            GlassCard(Modifier.fillMaxWidth()) {
-                Column(
-                    Modifier.padding(
-                        horizontal = 14.dp, vertical = 10.dp,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        "${multiModule.name}账号",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    multiModule.accounts.forEach { slot ->
-                        Row(
-                            verticalAlignment =
-                                Alignment.CenterVertically,
+            // 378 多账号紧凑单行：平台名+状态同行、
+            // 右侧小胶囊登录/退出，三家一行一个，
+            // 与顶部卡合并，整块高度压到原来一半左右。
+            // TV 同口径（共用此页，胶囊带焦点高亮）。
+            if (currentModule != null &&
+                currentModule.hasMultiAccount &&
+                currentModule.accounts.isNotEmpty()
+            ) {
+                currentModule.accounts.forEach { slot ->
+                    Row(
+                        verticalAlignment =
+                            Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(vertical = 1.dp),
+                    ) {
+                        Text(
+                            slot.name, fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            when {
+                                slot.loggedIn &&
+                                    slot.accountName
+                                        .isNotBlank() ->
+                                    "已登录（${slot.accountName}）"
+                                slot.loggedIn -> "已登录"
+                                else -> "未登录"
+                            },
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        AccountCapsule(
+                            if (slot.loggedIn) {
+                                "退出"
+                            } else {
+                                "登录"
+                            },
+                            dark = !slot.loggedIn,
+                            danger = slot.loggedIn,
                         ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    slot.name, fontSize = 14.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    when {
-                                        slot.loggedIn &&
-                                            slot.accountName
-                                                .isNotBlank() ->
-                                            "已登录（${slot.accountName}）"
-                                        slot.loggedIn -> "已登录"
-                                        else -> "未登录"
-                                    },
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            AccountCapsule(
-                                if (slot.loggedIn) {
-                                    "退出登录"
-                                } else {
-                                    "登录"
-                                },
-                                dark = !slot.loggedIn,
-                                danger = slot.loggedIn,
-                            ) {
-                                onModuleAccountLogin(
-                                    multiModule, slot.id, slot.name,
-                                )
-                            }
+                            onModuleAccountLogin(
+                                currentModule, slot.id,
+                                slot.name,
+                            )
                         }
                     }
                 }
             }
         }
+        // 378 多账号行并入上方账号卡（见卡内紧凑单行），
+        // 不再单独摆一张卡占半屏
         // 325 资源删中间层：点卡直接进资源页（已安装 +
         // 模块仓库一页到底），不再先展开「站源模块与商店」
         // 一行再点进去。
@@ -2274,6 +2287,73 @@ fun MineScreen(
             onToggle = onOpenResources,
             initialFocus = true,
         ) {}
+        // 378 我的设备：全部装机一览（端/机型/版本/
+        // 最近在线/模块版本），展开时拉取
+        MineEntryCard(
+            kind = "devices", title = "我的设备",
+            subtitle = if (devices.isEmpty()) {
+                "查看所有装了绿果的设备"
+            } else {
+                "共 ${devices.size} 台设备"
+            },
+            expanded = expandedSection == "我的设备",
+            onToggle = {
+                if (expandedSection == "我的设备") {
+                    expandedSection = null
+                } else {
+                    expandedSection = "我的设备"
+                    onLoadDevices()
+                }
+            },
+        ) {
+            when {
+                devicesLoading -> ValueRow(
+                    "正在拉取设备列表…", "",
+                    showChevron = false,
+                ) {}
+                devicesError.isNotEmpty() -> ValueRow(
+                    "拉取失败", devicesError,
+                ) { onLoadDevices() }
+                devices.isEmpty() -> ValueRow(
+                    "还没有设备记录",
+                    "各端更新到带设备页的版本后会自动上报；" +
+                        "需先在诊断里开启日记上报并填令牌",
+                    showChevron = false,
+                ) {}
+                else -> devices.forEach { device ->
+                    val formLabel = when (device.form) {
+                        "tv" -> "电视"
+                        "pad" -> "平板"
+                        "ios" -> "iPhone/iPad"
+                        else -> "手机"
+                    }
+                    val agoMin = (System.currentTimeMillis() -
+                        device.lastSeen) / 60_000
+                    val agoText = when {
+                        device.lastSeen <= 0 -> ""
+                        agoMin < 2 -> "刚刚在线"
+                        agoMin < 60 -> "${agoMin} 分钟前"
+                        agoMin < 60 * 24 ->
+                            "${agoMin / 60} 小时前"
+                        else -> "${agoMin / (60 * 24)} 天前"
+                    }
+                    ValueRow(
+                        (device.alias.ifBlank { device.model }) +
+                            if (device.isSelf) "（本机）" else "",
+                        "$formLabel · ${device.os} · " +
+                            "绿果 ${device.versionName}" +
+                            "(${device.versionCode}) · $agoText" +
+                            if (device.modules.isNotBlank()) {
+                                "\n" + device.modules
+                            } else {
+                                ""
+                            },
+                        showChevron = false,
+                    ) {}
+                }
+            }
+            ValueRow("刷新设备列表", "") { onLoadDevices() }
+        }
         MineEntryCard(
             kind = "appearance", title = "外观",
             subtitle = settings.appearance + " · " + when (settings.themeColor) {

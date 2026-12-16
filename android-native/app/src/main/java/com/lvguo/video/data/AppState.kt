@@ -459,6 +459,13 @@ class AppState(context: Context) {
         private set
     var diaryBusy by mutableStateOf(false)
         private set
+    // 378 我的设备（三端同口径，复用日记仓注册表）
+    var devices by mutableStateOf<List<DeviceInfo>>(emptyList())
+        private set
+    var devicesLoading by mutableStateOf(false)
+        private set
+    var devicesError by mutableStateOf("")
+        private set
 
     private val diaryUploader = DiaryUploader(
         context = appContext,
@@ -794,6 +801,14 @@ class AppState(context: Context) {
             "应用启动：绿果视频 $APP_VERSION(${BuildConfig.VERSION_CODE})（Android）",
         )
         diaryUploader.bootstrap()
+        // 378 我的设备：启动后延迟上报本机（节流在
+        // DiaryUploader 内，版本变或隔 6 小时才真发）
+        scope.launch {
+            delay(8_000)
+            val modulesText = modules
+                .joinToString("、") { "${it.name} ${it.version}" }
+            diaryUploader.reportDevice(modulesText)
+        }
         if (settings.diaryUploadEnabled &&
             diaryTokenDraft.isNotEmpty() &&
             diaryUploader.lastConnectionCheck() == null
@@ -6803,7 +6818,8 @@ class AppState(context: Context) {
                 )
                 // 355 防互踢：源回 alreadyLoggedIn 不开页
                 if (ModuleJson.bool(dict?.opt("alreadyLoggedIn")) || ModuleJson.bool(dict?.opt("skipLoginPage"))) {
-                    message = "「${target.name}」已登录"
+                    message = "「${accountName.ifEmpty { target.name }}」" +
+                        "已登录（已核验）"
                     refreshAccountStatus(target.id)
                     return@launch
                 }
@@ -7291,7 +7307,11 @@ class AppState(context: Context) {
         // 退避重试不与预载争抢（日记 #223）
         loginSessionConfirming = true
         pauseFeedPreloadForLogin()
-        message = "正在确认登录状态…"
+        // 378 登录核验：关页不直接报成功，先回源查
+        // 该平台状态，查到才报成功
+        val verifyName = request.accountName
+            .ifEmpty { request.moduleName }
+        message = "正在核验「$verifyName」登录状态…"
         scope.launch {
             try {
                 // 总截止 60s：单次 pullSession 宿主超时
@@ -7410,7 +7430,7 @@ class AppState(context: Context) {
                             "（${retryDelayMs}ms 后，reason=" +
                             "${outcome.reason.ifEmpty { "无" }}）",
                     )
-                    message = "正在确认登录状态…（会话可能" +
+                    message = "正在核验「$verifyName」登录…（会话可能" +
                         "还在路上，自动重试 ${index + 2}/" +
                         "${retryDelaysMs.size + 1}）"
                     delay(retryDelayMs)
@@ -7440,24 +7460,36 @@ class AppState(context: Context) {
                                 manifestFor(request.moduleId),
                             )
                         ) {
-                            message = "登录成功，正在同步历史…"
+                            message = "「$verifyName」登录成功" +
+                                "（已核验），正在同步历史…"
                             modules.firstOrNull {
                                 it.id == request.moduleId
                             }?.let { syncHistory(it) }
                         } else {
-                            message = "登录成功"
+                            message = "「$verifyName」登录成功（已核验）"
                         }
+                        DiaryStore.add(
+                            "登录核验通过：模块 ${request.moduleId}" +
+                                if (request.accountId.isNotEmpty()) {
+                                    " 平台 ${request.accountId}"
+                                } else {
+                                    ""
+                                },
+                        )
                     }
                     outcome.reason == "no-account-capability" ->
                         message = "「${request.moduleName}」" +
                             "不支持账号登录"
                     outcome.reason == "no-session" ->
-                        message = "未完成验证：模块还没收到登录会话。" +
-                            "若已在页面里登录成功，稍后点「同步历史」" +
-                            "即可接回；也可以重新打开登录页再试"
+                        message = "未核验到「$verifyName」登录：" +
+                            "模块还没收到登录会话。若已在页面里" +
+                            "登录成功，稍后点「同步历史」即可" +
+                            "接回；也可以重新打开登录页再试"
                     outcome.error.isNotEmpty() ->
-                        message = "未完成登录：${outcome.error}"
-                    else -> message = "未完成登录，模块仍显示未登录"
+                        message = "未核验到「$verifyName」登录：" +
+                            outcome.error
+                    else -> message = "未核验到「$verifyName」" +
+                        "登录，模块仍显示未登录"
                 }
             } finally {
                 loginSessionConfirming = false
@@ -7559,11 +7591,21 @@ class AppState(context: Context) {
             null
         }
         val dict = data as? JSONObject
-        val loggedIn = dict?.optBoolean("loggedIn") == true ||
-            ModuleJson.str(dict?.opt("userId")).isNotEmpty() ||
-            ModuleAccountSlot.parseList(
-                dict?.opt("accounts") ?: dict?.opt("platforms"),
-            ).any { it.loggedIn }
+        // 378 登录核验：多账号只认目标平台槽位，别家
+        // 已登录不能冒充这一家核验通过
+        val slots = ModuleAccountSlot.parseList(
+            dict?.opt("accounts") ?: dict?.opt("platforms"),
+        )
+        val loggedIn = if (accountId.isNotEmpty() &&
+            slots.isNotEmpty()
+        ) {
+            slots.firstOrNull { it.id == accountId }
+                ?.loggedIn == true
+        } else {
+            dict?.optBoolean("loggedIn") == true ||
+                ModuleJson.str(dict?.opt("userId")).isNotEmpty() ||
+                slots.any { it.loggedIn }
+        }
         return PullSessionOutcome(
             loggedIn,
             error = if (loggedIn) "" else {
@@ -7639,17 +7681,21 @@ class AppState(context: Context) {
             } as? JSONObject
                 ?: return PullSessionOutcome(false, "模块未返回登录会话结果")
         }
-        var loggedIn = ModuleJson.bool(data.opt("loggedIn")) ||
-            ModuleAccountSlot.parseList(
-                data.opt("accounts") ?: data.opt("platforms"),
-            ).let { slots ->
-                if (accountId.isNotEmpty()) {
-                    slots.firstOrNull { it.id == accountId }
-                        ?.loggedIn == true
-                } else {
-                    slots.any { it.loggedIn }
-                }
-            }
+        // 378 登录核验：给了 accountId 且模块回了槽位
+        // 列表时，只认该平台槽位（顶层 loggedIn 可能是
+        // 别家已登录）；没槽位列表才认顶层
+        val pullSlots = ModuleAccountSlot.parseList(
+            data.opt("accounts") ?: data.opt("platforms"),
+        )
+        var loggedIn = if (accountId.isNotEmpty() &&
+            pullSlots.isNotEmpty()
+        ) {
+            pullSlots.firstOrNull { it.id == accountId }
+                ?.loggedIn == true
+        } else {
+            ModuleJson.bool(data.opt("loggedIn")) ||
+                pullSlots.any { it.loggedIn }
+        }
         val count = ModuleJson.int(data.opt("historyCount"))
         val reason = ModuleJson.str(data.opt("reason"))
         // 365 日记#335：no-ticket 只说明没有待完成的网页
@@ -7663,8 +7709,20 @@ class AppState(context: Context) {
                 val statusRaw = engine.accountEntry("status")
                 val statusData = unwrapAccountEnvelope(statusRaw)
                     as? JSONObject
-                statusData != null &&
-                    ModuleJson.bool(statusData.opt("loggedIn"))
+                // 378 核验：多账号只认目标槽位
+                val statusSlots = ModuleAccountSlot.parseList(
+                    statusData?.opt("accounts")
+                        ?: statusData?.opt("platforms"),
+                )
+                if (accountId.isNotEmpty() &&
+                    statusSlots.isNotEmpty()
+                ) {
+                    statusSlots.firstOrNull { it.id == accountId }
+                        ?.loggedIn == true
+                } else {
+                    statusData != null &&
+                        ModuleJson.bool(statusData.opt("loggedIn"))
+                }
             }.getOrDefault(false)
             if (statusLoggedIn) {
                 loggedIn = true
@@ -8949,6 +9007,21 @@ class AppState(context: Context) {
             diaryUploader.validateConnection()
             refreshDiaryConnDisplay()
             diaryBusy = false
+        }
+    }
+
+    /** 378 我的设备：拉全部装机（去重后最近在线在前）。 */
+    fun loadDevices() {
+        if (devicesLoading) return
+        devicesLoading = true
+        devicesError = ""
+        scope.launch {
+            runCatching { diaryUploader.loadDevices() }
+                .onSuccess { devices = it }
+                .onFailure { e ->
+                    devicesError = e.message ?: "拉取失败"
+                }
+            devicesLoading = false
         }
     }
 
