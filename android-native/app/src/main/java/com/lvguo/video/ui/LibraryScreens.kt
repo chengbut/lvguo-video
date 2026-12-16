@@ -1811,9 +1811,17 @@ fun MineScreen(
                     currentModule.id,
                     currentModule.accountLoggedIn,
                 ) {
-                    onRelationAction(
-                        currentModule, "myProfile", "{}",
-                    ) {}
+                    // 363 同步 iOS133：已登录且任一数
+                    // 缺失/为 0 才补拉（force/manual 在
+                    // 数据层），已有真值不频繁打官方防互踢
+                    if (currentModule.accountLoggedIn &&
+                        (currentModule.followingCount <= 0 ||
+                            currentModule.followerCount <= 0)
+                    ) {
+                        onRelationAction(
+                            currentModule, "myProfile", "{}",
+                        ) {}
+                    }
                 }
                 fun fmtCount(n: Long): String = when {
                     n < 0 -> "—"

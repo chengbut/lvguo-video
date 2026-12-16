@@ -143,6 +143,8 @@ class AppState(context: Context) {
     private val settingsStore = SettingsStore(appContext)
     private val downloadStore = DownloadStore(appContext)
     private val accountProfiles = java.util.concurrent.ConcurrentHashMap<String, AccountProfile>()
+    /** 363 myProfile manual 真刷新节流（模块 id -> 上次时刻，10 分钟一次防打官方）。 */
+    private val myProfileManualAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
     /** 账号状态查询代次：并发刷新时旧结果不许覆盖新结果
      *  （退出登录后迟到的 status 把界面打回已登录）。 */
     private val accountStatusGeneration = java.util.concurrent.ConcurrentHashMap<String, Int>()
@@ -2043,49 +2045,140 @@ class AppState(context: Context) {
         val extra = runCatching { JSONObject(extraJson) }
             .getOrDefault(JSONObject())
         scope.launch {
-            val result = runCatching {
-                withContext(Dispatchers.IO) {
-                    unwrapAccountEnvelope(
-                        engine.accountEntry(action, extra),
-                    ) as? JSONObject
+            suspend fun fetch(payload: JSONObject): JSONObject? =
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        unwrapAccountEnvelope(
+                            engine.accountEntry(action, payload),
+                        ) as? JSONObject
+                    }
+                }.getOrElse {
+                    // 360 myProfile 是进页静默探活，未登录/失败不弹提示
+                    if (action != "myProfile") {
+                        message = it.message ?: "操作失败"
+                    }
+                    null
                 }
-            }.getOrElse {
-                // 360 myProfile 是进页静默探活，未登录/失败不弹提示
-                if (action != "myProfile") {
-                    message = it.message ?: "操作失败"
-                }
-                null
+            // 363 同步 iOS133 关注/粉丝根因修复：myProfile
+            // 传空 payload 时源见旧资料直接回快照不刷新，
+            // 拿回的还是 0 占位（数字不显示）。带 force 让
+            // 源刷新过期资料（源内 6 小时新鲜缓存仍生效，
+            // 不频繁打 profile/self 防互踢）；force 后仍
+            // 双 0/缺失再带 manual 真刷新一次，宿主侧
+            // 10 分钟节流。直调 accountEntry 不走短视频
+            // 动作名单门控，旧版模块没声明 myProfile 也
+            // 能调到源（未知动作源回 ok=false 无害）。
+            var result = if (action == "myProfile" &&
+                !extra.has("force")
+            ) {
+                fetch(JSONObject(extra.toString()).put("force", true))
+            } else {
+                fetch(extra)
             }
-            val msg = result?.optString("message") ?: ""
+            if (action == "myProfile") {
+                fun countsOf(r: JSONObject?): Pair<Long, Long> {
+                    if (r == null) return 0L to 0L
+                    val nests = listOfNotNull(
+                        r,
+                        r.optJSONObject("profile"),
+                        r.optJSONObject("raw"),
+                        r.optJSONObject("user"),
+                    )
+                    fun pick(keys: List<String>): Long =
+                        nests.maxOfOrNull { nest ->
+                            keys.maxOfOrNull { key ->
+                                if (nest.has(key) &&
+                                    nest.opt(key) !== JSONObject.NULL
+                                ) {
+                                    nest.optLong(key, 0L)
+                                        .coerceAtLeast(0L)
+                                } else {
+                                    0L
+                                }
+                            } ?: 0L
+                        } ?: 0L
+                    return pick(
+                        listOf(
+                            "followingCount", "following_count",
+                            "followCount",
+                        ),
+                    ) to pick(
+                        listOf(
+                            "followerCount", "follower_count",
+                            "fansCount", "fans_count",
+                            "mplatform_followers_count",
+                        ),
+                    )
+                }
+                val (following, follower) = countsOf(result)
+                if (following == 0L && follower == 0L) {
+                    val now = System.currentTimeMillis()
+                    val last = myProfileManualAt[moduleId] ?: 0L
+                    if (now - last > 600_000L) {
+                        myProfileManualAt[moduleId] = now
+                        val manual = fetch(
+                            JSONObject(extra.toString())
+                                .put("force", true)
+                                .put("manual", true),
+                        )
+                        // manual 仍双 0 时不覆盖 force 结果
+                        // （昵称/头像别被空资料丢掉）
+                        if (manual != null &&
+                            (result == null ||
+                                countsOf(manual).let {
+                                    it.first > 0L || it.second > 0L
+                                })
+                        ) {
+                            result = manual
+                        }
+                    }
+                }
+            }
+            val finalResult = result
+            val msg = finalResult?.optString("message") ?: ""
             if (action != "myProfile" && msg.isNotBlank() &&
-                result?.optBoolean("ok", true) == false
+                finalResult?.optBoolean("ok", true) == false
             ) {
                 message = msg
             }
             // myProfile 顺手回填关注/粉丝数到我的页顶部。
             // 360 资料还没建（old=null）也建，不丢数量；
             // 字段认驼峰/下划线别名与 profile/user 嵌套。
-            if (action == "myProfile" && result != null) {
+            // 363 ok 才认数（含真 0）；ok=false/拿不到且
+            // 双数无真值时保持 -1 显示「—」，不摆假 0
+            if (action == "myProfile" && finalResult != null &&
+                finalResult.optBoolean("ok", true)
+            ) {
                 val old = accountProfiles[moduleId]
                     ?: AccountProfile()
                 val nests = listOfNotNull(
-                    result,
-                    result.optJSONObject("profile"),
-                    result.optJSONObject("user"),
+                    finalResult,
+                    finalResult.optJSONObject("profile"),
+                    finalResult.optJSONObject("raw"),
+                    finalResult.optJSONObject("user"),
                 )
-                fun countOf(keys: List<String>): Long? =
-                    nests.firstNotNullOfOrNull { nest ->
-                        keys.firstNotNullOfOrNull { key ->
+                // 363 计数取各嵌套/别名最大值：一边真值
+                // 一边 0 占位时不许先到先得拿 0（iOS133）
+                fun countOf(keys: List<String>): Long? {
+                    var best: Long? = null
+                    for (nest in nests) {
+                        for (key in keys) {
                             if (nest.has(key) &&
                                 nest.opt(key) !== JSONObject.NULL
                             ) {
-                                nest.optLong(key, -1)
-                                    .takeIf { it >= 0 }
-                            } else {
-                                null
+                                val v = nest.optLong(key, -1)
+                                val currentBest = best
+                                if (v >= 0 &&
+                                    (currentBest == null ||
+                                        v > currentBest)
+                                ) {
+                                    best = v
+                                }
                             }
                         }
                     }
+                    return best
+                }
                 fun textOf(keys: List<String>): String =
                     nests.firstNotNullOfOrNull { nest ->
                         keys.firstNotNullOfOrNull { key ->
@@ -2095,19 +2188,24 @@ class AppState(context: Context) {
                     } ?: ""
                 accountProfiles[moduleId] = old.copy(
                     loggedIn = old.loggedIn ||
-                        result.optBoolean("loggedIn", false),
-                    followingCount = countOf(
-                        listOf(
-                            "followingCount", "following_count",
-                            "followCount",
-                        ),
-                    ) ?: old.followingCount,
+                        finalResult.optBoolean("loggedIn", false),
+                    followingCount = maxOf(
+                        countOf(
+                            listOf(
+                                "followingCount", "following_count",
+                                "followCount",
+                            ),
+                        ) ?: -1L,
+                        old.followingCount,
+                    ),
                     followerCount = countOf(
                         listOf(
                             "followerCount", "follower_count",
                             "fansCount", "fans_count",
+                            "mplatform_followers_count",
                         ),
-                    ) ?: old.followerCount,
+                    )?.let { maxOf(it, old.followerCount) }
+                        ?: old.followerCount,
                     name = textOf(listOf("nickname", "name"))
                         .ifEmpty { old.name },
                     avatarUrl = textOf(
@@ -2115,8 +2213,15 @@ class AppState(context: Context) {
                     ).ifEmpty { old.avatarUrl },
                 )
                 publishModules()
+                DiaryStore.add(
+                    "关注/粉丝已取：模块 $moduleId " +
+                        "关注${accountProfiles[moduleId]?.followingCount} " +
+                        "粉丝${accountProfiles[moduleId]?.followerCount}",
+                )
+            } else if (action == "myProfile") {
+                DiaryStore.add("关注/粉丝未取到：模块 $moduleId")
             }
-            onResult(result?.toString() ?: "")
+            onResult(finalResult?.toString() ?: "")
         }
     }
 
@@ -8091,6 +8196,9 @@ class AppState(context: Context) {
                 ).forEach { dir ->
                     dir.listFiles()?.forEach { it.deleteRecursively() }
                 }
+                // 363 历史异步落盘排队中的快照先撤，
+                // 防 clear 后后台又把 history 写回
+                historyStore.cancelPendingSaves()
                 appContext.getSharedPreferences(
                     "lvguo_data", Context.MODE_PRIVATE,
                 ).edit().clear().apply()

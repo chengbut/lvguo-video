@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 362 // 2.7.0 适配抖音源1.0.15：首页官方推荐不洗牌下拉refresh+seen换批(短剧catalogPage options/短视频recommendations)、评论分页+预取+发表上屏+total回填+needVerify/needLogin提示
+        versionCode = 363 // 2.7.0 同步iOS133：短剧首页点画面直进播放器(短视频点按暂停不变)、关注粉丝myProfile force/manual补拉计数取最大值、历史落盘后台串行防首页卡顿
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

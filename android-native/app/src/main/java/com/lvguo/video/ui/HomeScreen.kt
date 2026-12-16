@@ -2466,6 +2466,45 @@ private fun FeedPage(
         }
     }
 
+    // 363 同步 iOS133 首页播放器模式：短剧条目点画面/
+    // 信息胶囊整面直进全屏播放页（进度/seek/倍速/选集
+    // 都在播放器里），不再只在流内暂停/播放；取流未
+    // 就绪也直进，播放页内继续取流不吞这次点按；失败
+    // 态点按先重试。短视频模式保持抖音式点按暂停/
+    // 播放，不串短剧播放器（集数/选集不进短视频）。
+    // 363 失败重试完整动作（与重试按钮共用）：只调
+    // onRetry 清不掉 playError，新变体回来也建不了
+    // 播放器（showPlayer 要求 playError 空），点多少
+    // 次都死循环；必须 evict 影子池+清错误+归零变体
+    fun retryFromError() {
+        variant?.let {
+            FeedShadowRegistry.evict(drama.id, it.url)
+        }
+        playError = ""
+        variantIndex = 0
+        retryTick++
+        onRetry()
+    }
+
+    fun handleSurfaceTap() {
+        if (!isCurrent) return
+        if (errorText.isNotEmpty()) {
+            retryFromError()
+            return
+        }
+        if (shortVideoMode) {
+            userPaused = !userPaused
+            return
+        }
+        val pos = when {
+            player != null -> player.currentPosition
+            mpvEngine != null -> mpvEngine.positionMs()
+            else -> positionMs.longValue
+        }
+        com.lvguo.video.data.LvHaptics.tick()
+        onPlayFeed(drama, pos.coerceAtLeast(0L))
+    }
+
     Box(
         Modifier.fillMaxWidth().height(pageHeight)
             .background(Color.Black)
@@ -2490,7 +2529,7 @@ private fun FeedPage(
                     aspectMode = if (isLandscapeVideo) "fit"
                     else "fill",
                     modifier = Modifier.fillMaxSize().clickable {
-                        if (isCurrent) userPaused = !userPaused
+                        handleSurfaceTap()
                     },
                 )
             } else if (player != null) {
@@ -2529,7 +2568,7 @@ private fun FeedPage(
                     )
                 },
                 modifier = Modifier.fillMaxSize().clickable {
-                    if (isCurrent) userPaused = !userPaused
+                    handleSurfaceTap()
                 },
             )
             }
@@ -2539,7 +2578,7 @@ private fun FeedPage(
                 // 不是黑屏卡死
                 Box(
                     Modifier.fillMaxSize().clickable {
-                        userPaused = !userPaused
+                        handleSurfaceTap()
                     },
                 ) {
                     // 301 切集不要封面,黑底+转圈
@@ -2578,7 +2617,13 @@ private fun FeedPage(
             (!isCurrent && !firstFrameSeen)
         ) {
             // 301 下一页不要封面,直接露首帧/黑底
-            Box(Modifier.fillMaxSize().background(Color.Black))
+            // 363 当前页取流未就绪时点按也直进播放器
+            Box(
+                Modifier.fillMaxSize().background(Color.Black)
+                    .clickable(enabled = isCurrent) {
+                        handleSurfaceTap()
+                    },
+            )
         }
         // 错误/取流态叠在海报（及覆盖层）之上，任何分支都看得见：
         // 旧版只在「无播放器」分支显示，借到播放器后失败即黑屏
@@ -2598,17 +2643,8 @@ private fun FeedPage(
                     modifier = Modifier.tvFocusHighlight(
                         RoundedCornerShape(50),
                     ),
-                    onClick = {
-                    // 重试不许复用失败的池中播放器（出错时已
-                    // evict，这里再兜一层同 key 残留）
-                    variant?.let {
-                        FeedShadowRegistry.evict(drama.id, it.url)
-                    }
-                    playError = ""
-                    variantIndex = 0
-                    retryTick++
-                    onRetry()
-                }) { Text("重试") }
+                    onClick = { retryFromError() },
+                ) { Text("重试") }
             }
             isCurrent && player == null && mpvEngine == null &&
                 (resolving || variant == null) ->
@@ -2666,9 +2702,9 @@ private fun FeedPage(
                         RoundedCornerShape(50),
                     )
                     .clickable {
-                        // iOS handleInfoTap：失败态点按先重试激活
-                        if (errorText.isNotEmpty()) onRetry()
-                        else onPlayFeed(drama, positionMs.longValue)
+                        // 363 胶囊与画面同路：失败重试完整
+                        // 动作、进度取实时值（iOS handleInfoTap）
+                        handleSurfaceTap()
                     }
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,

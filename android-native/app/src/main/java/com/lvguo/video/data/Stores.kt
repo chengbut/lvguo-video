@@ -9,6 +9,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 站源观看历史一条：字段语义对齐 iOS StationHistoryEntry / Flutter WatchEntry
@@ -262,10 +264,67 @@ class HistoryStore(context: Context) {
         return capped(out.distinctBy { it.dramaId })
     }
 
+    // 363 同步 iOS133 首页卡顿修复：历史落盘走后台串行
+    // 线程。旧版 save() 在调用线程同步全量序列化（上限
+    // 1000 条）再 apply，播放进度回调落在主线程时每记
+    // 一次卡一帧。快照（不可变列表引用）后投后台写，
+    // 多次 save 只写最新一份（合并），顺序不乱、至多
+    // 晚毫秒级落盘；墓碑同路。
+    private val saveExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "history-save").apply { isDaemon = true }
+    }
+    @Volatile private var pendingEntries: List<HistoryEntry>? = null
+    @Volatile private var pendingTombstones: Map<String, Long>? = null
+    private val saveScheduled = AtomicBoolean(false)
+
+    private fun scheduleSave() {
+        if (!saveScheduled.compareAndSet(false, true)) return
+        saveExecutor.execute {
+            try {
+                while (true) {
+                    val snapshot = pendingEntries
+                    pendingEntries = null
+                    val tombs = pendingTombstones
+                    pendingTombstones = null
+                    if (snapshot == null && tombs == null) break
+                    if (snapshot != null) {
+                        val array = JSONArray()
+                        for (entry in snapshot) array.put(entry.toJSON())
+                        prefs.edit()
+                            .putString(KEY_HISTORY, array.toString())
+                            .apply()
+                    }
+                    if (tombs != null) {
+                        val dict = JSONObject()
+                        // 墓碑只留最近 500 条，防无限膨胀。
+                        tombs.entries.sortedByDescending { it.value }
+                            .take(500)
+                            .forEach { dict.put(it.key, it.value) }
+                        prefs.edit()
+                            .putString(KEY_TOMBSTONES, dict.toString())
+                            .apply()
+                    }
+                }
+            } finally {
+                saveScheduled.set(false)
+                if (pendingEntries != null ||
+                    pendingTombstones != null
+                ) {
+                    scheduleSave()
+                }
+            }
+        }
+    }
+
     private fun save() {
-        val array = JSONArray()
-        for (entry in entries) array.put(entry.toJSON())
-        prefs.edit().putString(KEY_HISTORY, array.toString()).apply()
+        pendingEntries = entries
+        scheduleSave()
+    }
+
+    /** 363 删全部数据前撤掉排队中的落盘快照，防写回。 */
+    fun cancelPendingSaves() {
+        pendingEntries = null
+        pendingTombstones = null
     }
 
     private fun loadTombstones(): Map<String, Long> {
@@ -285,12 +344,8 @@ class HistoryStore(context: Context) {
     }
 
     private fun saveTombstones() {
-        val dict = JSONObject()
-        // 墓碑只留最近 500 条，防无限膨胀。
-        tombstones.entries.sortedByDescending { it.value }
-            .take(500).forEach { dict.put(it.key, it.value) }
-        prefs.edit().putString(KEY_TOMBSTONES, dict.toString())
-            .apply()
+        pendingTombstones = tombstones
+        scheduleSave()
     }
 
     companion object {
