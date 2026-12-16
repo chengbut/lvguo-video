@@ -1394,6 +1394,9 @@ fun LvguoApp(
                                 .ifEmpty { "官方" },
                             url = web.webPlayUrl,
                             hints = web.webNativeHints,
+                            fallbackUrl = web.webFallbackUrl,
+                            route = web.webRoute,
+                            borderless = web.webBorderless,
                             onClose = {
                                 appState.webPlayRequest = null
                             },

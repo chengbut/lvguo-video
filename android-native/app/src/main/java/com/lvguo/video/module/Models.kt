@@ -521,6 +521,9 @@ data class WebNativeHints(
     val preloadUrls: List<String> = emptyList(),
     val preconnectOrigins: List<String> = emptyList(),
     val sessionWarm: WebSessionWarm? = null,
+    /** 1.0.4 无边框路线：embed/lite/page，空=源未表态。 */
+    val route: String = "",
+    val borderless: Boolean = false,
 ) {
     /** videoSelector 单串口径：候选首个，无则空。 */
     val videoSelector: String
@@ -658,6 +661,8 @@ data class WebNativeHints(
                 preloadUrls = combinedOrigins,
                 preconnectOrigins = combinedOrigins,
                 sessionWarm = parseSessionWarm(obj, inner, media),
+                route = routeField(obj, inner, media),
+                borderless = boolField("borderless") ?: false,
             )
             val any = listOf(
                 hints.hideSelectors, hints.playSelectors,
@@ -671,8 +676,24 @@ data class WebNativeHints(
             ).any { it.isNotEmpty() } ||
                 hints.hideChrome != null ||
                 hints.lockScroll != null ||
-                hints.sessionWarm != null
+                hints.sessionWarm != null ||
+                hints.route.isNotEmpty() || hints.borderless
             return hints.takeIf { any }
+        }
+
+        /** route 三处取首个合法值（embed/lite/page）。 */
+        private fun routeField(
+            obj: JSONObject?,
+            inner: JSONObject?,
+            media: JSONObject,
+        ): String {
+            for (src in listOf(obj, inner, media)) {
+                if (src == null) continue
+                val v = ModuleJson.str(src.opt("route"))
+                    .trim().lowercase()
+                if (v in setOf("embed", "lite", "page")) return v
+            }
+            return ""
         }
 
         /**
@@ -873,6 +894,10 @@ data class WebPlayback(
     val message: String = "",
     /** 网页播放原生化提示（源下发，清洗后透传播放屏）。 */
     val nativeHints: WebNativeHints? = null,
+    /** 1.0.4 原官方播放页：主路线失败/超时回退。 */
+    val fallbackUrl: String = "",
+    val route: String = "",
+    val borderless: Boolean = false,
 ) {
     companion object {
         fun parse(media: JSONObject): WebPlayback? {
@@ -905,9 +930,9 @@ data class WebPlayback(
                     ModuleJson.str(d.opt(key)).trim()
                         .takeIf { it.isNotEmpty() }
                 } ?: ""
-            val url = first(
-                listOf("pageUrl", "webUrl", "fallbackWebUrl", "url"),
-            )
+            // 主 url 优先 url/pageUrl/webUrl（1.0.4 embed/lite
+            // 主路线），fallback 绝不作主 url 抢先
+            val url = first(listOf("url", "pageUrl", "webUrl"))
             if (!url.startsWith("http://") &&
                 !url.startsWith("https://")
             ) return null
@@ -933,6 +958,20 @@ data class WebPlayback(
                 ),
                 message = first(listOf("message", "hint")),
                 nativeHints = WebNativeHints.parseFrom(media, inner),
+                fallbackUrl = first(
+                    listOf(
+                        "fallbackUrl", "originalPageUrl",
+                        "fallbackWebUrl",
+                    ),
+                ).takeIf {
+                    (it.startsWith("http://") ||
+                        it.startsWith("https://")) && it != url
+                } ?: "",
+                route = first(listOf("route")).lowercase()
+                    .takeIf {
+                        it in setOf("embed", "lite", "page")
+                    } ?: "",
+                borderless = ModuleJson.bool(d.opt("borderless")),
             )
         }
     }

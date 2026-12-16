@@ -1159,7 +1159,10 @@ class AppState(context: Context) {
      */
     private fun noteSourceCooldown(
         e: Throwable,
-        moduleId: String = moduleStore.currentSourceId,
+        // 无默认值：调用方必须传失败链真实所属源。旧版默认
+        // 记当前源，切源后旧源迟到失败误记新源（lvguo）
+        // 冷却，静默挡播新源首播
+        moduleId: String,
     ): Boolean {
         val me = e as? ModuleException
         val msg = e.message ?: ""
@@ -1749,7 +1752,7 @@ class AppState(context: Context) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            noteSourceCooldown(e)
+            noteSourceCooldown(e, engine.manifest.id)
             DiaryStore.add(
                 "首页分类刷新失败，保留缓存分类：${e.message}"
             )
@@ -2132,6 +2135,8 @@ class AppState(context: Context) {
         }
         homeLoadMoreLastAtMs = System.currentTimeMillis()
         val generation = homeGeneration
+        // 冷却记账认发起时的源，不认迟到失败时的当前源
+        val loadModuleId = moduleStore.currentSourceId
         val categoryId = effectiveHomeCategoryId()
         homeLoading = true
         homeLoadMoreJob = scope.launch {
@@ -2229,7 +2234,7 @@ class AppState(context: Context) {
                 throw e
             } catch (e: Exception) {
                 if (generation == homeGeneration &&
-                    noteSourceCooldown(e)
+                    noteSourceCooldown(e, loadModuleId)
                 ) {
                     // 364 冷却：退避直接拉到冷却到期，
                     // warning 倒计时，不报「加载更多失败」
@@ -3132,9 +3137,12 @@ class AppState(context: Context) {
 
     /** 333 网格首屏详情预取：前 9 条错峰预拉选集，
      *  点进详情直接展示不等网络。只网格模式，feed
-     *  模式带宽留给首帧；in-flight 合并防重复打。 */
+     *  模式带宽留给首帧；in-flight 合并防重复打。
+     *  TV 例外：lvguo 等 FEED 源在 TV 上也是网格呈现，
+     *  跳过预取等于点开才现拉详情+取流串行等，首播
+     *  卡住；TV 照跑（4 路错峰，见下）。手机不变。 */
     private fun prefetchGridDetails(items: List<UiDrama>) {
-        if (homeMode != HomeMode.GRID) return
+        if (homeMode != HomeMode.GRID && !tvDevice) return
         // 364 源冷却期停网格详情预取（自动请求）
         if (sourceCooldownRemainingMs() > 0) return
         // 340 句柄表先摘已完成，防长会话无限涨
@@ -4075,7 +4083,21 @@ class AppState(context: Context) {
         val attempts = if (retryOnce) 2 else 1
         for (attempt in 0 until attempts) {
             val fresh = force || attempt > 0
-            if (fresh) inFlight.remove(key)
+            if (fresh) {
+                val stale = inFlight.remove(key)
+                // TV：摘表另起前真取消旧链。旧版只摘表不
+                // 取消，超时/被取代的僵尸链继续占闸占池，
+                // 新链排队等它自堵（切源首播卡住根源之一）。
+                // 独占等待（<=1）才取消，多等待者不误伤；
+                // 已进模块阻塞调用的等其收尾，但闸名额与
+                // 后续段提前回收。手机口径不变
+                if (tvDevice && stale != null && stale.isActive &&
+                    (inFlightWaiters[key]?.get() ?: 0) <= 1
+                ) {
+                    stale.cancel()
+                    DiaryStore.add("TV 取流旧链取消回收：$key")
+                }
+            }
             val deferred = inFlight.computeIfAbsent(key) {
                 scope.async {
                     // 285 先过准入闸再进实例池：超额链在闸内
@@ -4273,6 +4295,9 @@ class AppState(context: Context) {
                     webAccountId = web.accountId,
                     webCookieDomains = web.cookieDomains,
                     webNativeHints = web.nativeHints,
+                    webFallbackUrl = web.fallbackUrl,
+                    webRoute = web.route,
+                    webBorderless = web.borderless,
                     // 兜底拉起信息一并带上（网页失败改官方App）
                     externalAppUrl = plan.external?.appUrl ?: "",
                     externalWebUrl = plan.external?.webUrl ?: "",
@@ -4603,6 +4628,11 @@ class AppState(context: Context) {
         drama: UiDrama,
         chapterIndex: Int,
     ) {
+        // TV 首帧前不预取后集：首播链与后 2 集预取同抢
+        // 冷池/闸，首帧被拖住。延到首帧后——PlayerScreen
+        // 首帧回调 onPrefetchNeighbors 照常预取下一集起，
+        // 不丢预取。手机口径不变
+        if (tvDevice) return
         // 289激进:正常也预取后续,暴增扩窗
         val total = maxOf(
             chaptersRaw[drama.id]?.size ?: 0,
@@ -4649,6 +4679,47 @@ class AppState(context: Context) {
      * 成功后发布到播放页状态。失败抛异常给恢复链消耗 attempt。
      */
     suspend fun resolveForRecovery(drama: UiDrama, chapterIndex: Int): List<UiVariant> {
+        // TV 首播单链：PlayerScreen 首播同时回调
+        // onNeedVariants（resolveForPlayer 非 force 链）与
+        // 本函数（force 链），旧版双路并发、force 摘表另
+        // 起、旧链不取消占闸占池，超时僵尸链自堵。TV 先
+        // 等 needVariants 链结果：成功直接用其发布变体，
+        // 失败立即 force，超时先取消旧链再 force，任一
+        // 时刻只有一条取流链。手机口径不变
+        if (tvDevice) {
+            val key = "${drama.id}#$chapterIndex"
+            val pending = playerResolveJob?.takeIf { it.isActive }
+            if (pending != null && playerResolveKey != key) {
+                // 旧集/旧剧链还占着：force 前先回收
+                cancelInFlightIfSoleWaiter(playerResolveKey)
+                pending.cancel()
+            } else if (pending != null) {
+                // 等待封顶 15s（调用侧 20s 包裹内留 force
+                // 起步余量）；链失败快返回则不等满
+                withTimeoutOrNull(15_000L) { pending.join() }
+                if (playDramaId == drama.id &&
+                    playVariantsChapter == chapterIndex &&
+                    playVariants.isNotEmpty()
+                ) {
+                    return playVariants
+                }
+                if (webPlayRequest != null ||
+                    externalPlayRequest != null
+                ) {
+                    // 已发布网页/外部播放，不再 force 重取
+                    return emptyList()
+                }
+                if (pending.isActive) {
+                    // 超时未出结果：取消旧链再 force，不双跑
+                    DiaryStore.add(
+                        "TV 首播单链：needVariants 链 15s 未出" +
+                            "结果，取消旧链改 force 取流",
+                    )
+                    cancelInFlightIfSoleWaiter(key)
+                    pending.cancel()
+                }
+            }
+        }
         val variants = resolveVariants(
             drama, chapterIndex, force = true, priority = 0,
         )
@@ -5143,8 +5214,14 @@ class AppState(context: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // 364 取流命中风控文案立闸，停后续自动取流
-                noteSourceCooldown(e)
+                // 364 取流命中风控文案立闸，停后续自动取流；
+                // 记账认该剧所属源，旧源迟到失败不误记新源
+                noteSourceCooldown(
+                    e,
+                    drama.source.ifEmpty {
+                        moduleStore.currentSourceId
+                    },
+                )
                 if (!revalidate &&
                     (drama.id in feedWantedIds || force)
                 ) {
@@ -6084,9 +6161,48 @@ class AppState(context: Context) {
         } else {
             HomeMode.FEED
         }
+        if (tvDevice) {
+            // TV 切源先停旧播放会话：旧版不停会话、不取消
+            // playerResolveJob，旧源小窗继续播、旧取流链
+            // 继续占闸占池，与新源 categories/详情预取抢
+            // 冷池，首播卡住。清 mini/play/nowPlaying 状态，
+            // 释放持有播放器，取消旧 resolve 链。手机不变
+            if (playerResolveKey.isNotEmpty()) {
+                cancelInFlightIfSoleWaiter(playerResolveKey)
+            }
+            playerResolveJob?.cancel()
+            playerResolveJob = null
+            playerResolveKey = ""
+            dismissMiniPlayer()
+            clearNowPlaying()
+            playDramaId = ""
+            playVariants = emptyList()
+            playVariantsChapter = -1
+            webPlayRequest = null
+            externalPlayRequest = null
+            runCatching {
+                com.lvguo.video.playback.PlaybackHolder
+                    .release(appContext)
+            }
+            DiaryStore.add("TV 切源：已停旧播放会话并取消旧取流链")
+        }
         scope.launch {
             withContext(Dispatchers.IO) { moduleStore.setCurrent(module.id) }
             publishModules()
+            if (tvDevice) {
+                // TV 预热新源引擎实例池（同冷启动口径）：
+                // JS 加载与 categories 并行，首播 resolve
+                // 不再付冷池加载；预热只 probeLoad 不打源
+                // 业务接口
+                repeat(4) {
+                    scope.launch(Dispatchers.IO) {
+                        runCatching {
+                            moduleStore.engineFor(module.id)
+                                ?.probeLoad()
+                        }
+                    }
+                }
+            }
             clearHomeCaches()
             refreshHome()
             refreshRankingBoards()

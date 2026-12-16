@@ -36,7 +36,7 @@ import com.lvguo.video.BuildConfig
 
 /** TV 统一背景：深蓝灰到近黑静态渐变（液态玻璃氛围），不纯黑、不逐帧模糊。 */
 fun Modifier.tvGradientBackground(): Modifier = background(
-    Brush.verticalGradient(
+    androidx.compose.ui.graphics.Brush.verticalGradient(
         listOf(Color(0xFF1B2436), Color(0xFF111827), Color(0xFF0B0F16))
     )
 )

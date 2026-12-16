@@ -248,6 +248,9 @@ data class UiVariant(
     val webCookieDomains: List<String> = emptyList(),
     /** 网页播放原生化提示（源下发选择器/画质文案/预连接，透传播放屏）。 */
     val webNativeHints: com.lvguo.video.module.WebNativeHints? = null,
+    val webFallbackUrl: String = "",
+    val webRoute: String = "",
+    val webBorderless: Boolean = false,
 ) {
     val isExternal: Boolean
         get() = externalAppUrl.isNotEmpty() ||
@@ -3643,7 +3646,7 @@ private fun FeedPage(
                 .drawWithCache {
                     // 有限 endY + 按尺寸缓存 Brush（260 玻璃/
                     // 渐变口径：绝不无穷坐标、不逐帧分配）
-                    val brush = Brush.verticalGradient(
+                    val brush = androidx.compose.ui.graphics.Brush.verticalGradient(
                         listOf(
                             Color.Transparent,
                             Color.Black.copy(alpha = 0.65f),

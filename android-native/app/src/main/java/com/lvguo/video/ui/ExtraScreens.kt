@@ -2098,6 +2098,9 @@ fun WebPlaybackScreen(
     platform: String,
     url: String,
     hints: com.lvguo.video.module.WebNativeHints? = null,
+    fallbackUrl: String = "",
+    route: String = "",
+    borderless: Boolean = false,
     onClose: () -> Unit,
     onOpenOfficialApp: () -> Unit,
 ) {
@@ -2119,6 +2122,12 @@ fun WebPlaybackScreen(
     var stallNonce by remember { mutableIntStateOf(0) }
     var autoReinjected by remember { mutableStateOf(false) }
     var lastStartedUrl by remember { mutableStateOf("") }
+    // 1.0.4 无边框主路线（embed/lite）失败/超时回退原页一次
+    var currentUrl by remember(url) { mutableStateOf(url) }
+    var fellBack by remember(url) { mutableStateOf(false) }
+    val effectiveBorderless = borderless ||
+        hints?.borderless == true || route == "embed" ||
+        hints?.route == "embed"
     var customView by remember {
         mutableStateOf<android.view.View?>(null)
     }
@@ -2127,7 +2136,18 @@ fun WebPlaybackScreen(
     }
     // hints 经 org.json 编码嵌入 JS（防选择器注入）；重注入脚本
     // 优先调已装 JS 的 kick(true) 复位重试，不整页重载
-    val injectJs = remember(hints) { buildWebNativeInjectJs(hints) }
+    val injectJs = remember(hints, effectiveBorderless) {
+        buildWebNativeInjectJs(
+            if (effectiveBorderless && hints != null) {
+                hints.copy(
+                    hideSelectors = emptyList(),
+                    hideChrome = false,
+                )
+            } else {
+                hints
+            },
+        )
+    }
     val reinjectJs = remember(injectJs) {
         "if(window.__lvguoKick){window.__lvguoKick(true);}" +
             "else{" + injectJs + "}"
@@ -2170,8 +2190,33 @@ fun WebPlaybackScreen(
             webViewRef = null
             webViewEpoch++
         } else {
-            webViewRef?.loadUrl(url)
+            webViewRef?.loadUrl(currentUrl)
         }
+    }
+    /** 主路线切原页：只切一次，成功返回 true。 */
+    fun switchToFallback(reason: String): Boolean {
+        if (fellBack || fallbackUrl.isEmpty() ||
+            fallbackUrl == currentUrl
+        ) {
+            return false
+        }
+        fellBack = true
+        currentUrl = fallbackUrl
+        resetForLoad()
+        stallNonce++
+        DiaryStore.add(
+            "网页播放主路线" + reason + "，回退原播放页" +
+                " route=" + route.ifEmpty { hints?.route ?: "" },
+        )
+        if (renderGone) {
+            renderGone = false
+            runCatching { webViewRef?.destroy() }
+            webViewRef = null
+            webViewEpoch++
+        } else {
+            webViewRef?.loadUrl(fallbackUrl)
+        }
+        return true
     }
     fun reinject() {
         stalled = false
@@ -2206,6 +2251,8 @@ fun WebPlaybackScreen(
     LaunchedEffect(stallNonce, webViewEpoch) {
         kotlinx.coroutines.delay(25_000L)
         if (!playing && !renderGone) {
+            // 主路线超时未播放：先切原页，再不行才出小条
+            if (switchToFallback("超时")) return@LaunchedEffect
             stalled = true
             if (!autoReinjected) {
                 autoReinjected = true
@@ -2622,7 +2669,7 @@ fun WebPlaybackScreen(
                                                             ).host
                                                                 ?: Uri
                                                                     .parse(
-                                                                        url,
+                                                                        currentUrl,
                                                                     ).host
                                                         }.getOrNull()
                                                     if ((scheme ==
@@ -2772,10 +2819,15 @@ fun WebPlaybackScreen(
                                                 ?.isForMainFrame ==
                                             true
                                         ) {
-                                            loading = false
-                                            loadError =
-                                                "官方网页没打开，可点" +
-                                                "重新加载或改用官方App"
+                                            if (!switchToFallback(
+                                                    "加载失败",
+                                                )
+                                            ) {
+                                                loading = false
+                                                loadError =
+                                                    "官方网页没打开，可点" +
+                                                    "重新加载或改用官方App"
+                                            }
                                         }
                                     }
 
@@ -2790,6 +2842,12 @@ fun WebPlaybackScreen(
                                                 ?.isForMainFrame ==
                                             true
                                         ) {
+                                            if (switchToFallback(
+                                                    "HTTP错误",
+                                                )
+                                            ) {
+                                                return
+                                            }
                                             loading = false
                                             val code = errorResponse
                                                 ?.statusCode ?: 0
@@ -2829,7 +2887,7 @@ fun WebPlaybackScreen(
                                         return true
                                     }
                                 }
-                            loadUrl(url)
+                            loadUrl(currentUrl)
                         }
                     },
                     modifier = Modifier.fillMaxSize(),
