@@ -203,6 +203,20 @@ class AppState(context: Context) {
         private set
     var homeWarning by mutableStateOf("")
         private set
+    /** 364 源验证冷却截止时刻（epoch ms）+ 所属源：
+     *  冷却期内宿主停首页刷新/加载更多/自动取流/评论预取，
+     *  首页 warning 倒计时，到期只自动探活一次。
+     *  日记#333：登录成功后源 global 冷却不清，宿主反复
+     *  重试取流/刷新/加载更多（3秒4次）且无倒计时。 */
+    var sourceCooldownUntilMs by mutableStateOf(0L)
+        private set
+    private var sourceCooldownModuleId = ""
+    // 364 按源登记（切源不覆盖旧源闸门），job 同样按源
+    private val cooldownUntilByModule = mutableMapOf<String, Long>()
+    private val cooldownJobsByModule = mutableMapOf<String, Job>()
+    /** 364 评论 verify 独立冷却（只停评论预取，不挡首页，
+     *  同 iOS verifyUntil 口径）。 */
+    private var commentCooldownUntilMs = 0L
     var homeMode by mutableStateOf(HomeMode.FEED)
         private set
     var searchResults by mutableStateOf<List<UiDrama>>(emptyList())
@@ -1001,6 +1015,139 @@ class AppState(context: Context) {
 
     // MARK: - 首页 / 分类 / 分页
 
+    /** 364 当前源冷却剩余毫秒（切源后旧源冷却不挡新源）。 */
+    private fun sourceCooldownRemainingMs(
+        moduleId: String = moduleStore.currentSourceId,
+    ): Long {
+        if (moduleId.isEmpty()) return 0L
+        val until = cooldownUntilByModule[moduleId] ?: 0L
+        return (until - System.currentTimeMillis())
+            .coerceAtLeast(0L)
+    }
+
+    private fun cooldownWarningText(remainingMs: Long): String {
+        val sec = (remainingMs + 999) / 1000
+        val label = if (sec >= 60) {
+            "约${sec / 60}分${sec % 60}秒"
+        } else {
+            "约${sec}秒"
+        }
+        return "源验证冷却中，$label 后自动重试" +
+            "（期间不再反复请求）"
+    }
+
+    /**
+     * 364 识别源冷却并立闸：优先结构化 code/retryAfterMs
+     * （364 引擎带出），旧源/WebView 通道只剩文案时按
+     * 冷却文案兜底，时长解析「约X分钟/X秒」，无则默认
+     * global 冷却 5 分钟。命中返回 true。立闸后每秒更新
+     * 首页倒计时，到期清闸并只探活刷新一次；冷却期内
+     * 重复命中不续期（源侧同口径，防越刷越久）。
+     */
+    private fun noteSourceCooldown(
+        e: Throwable,
+        moduleId: String = moduleStore.currentSourceId,
+    ): Boolean {
+        val me = e as? ModuleException
+        val msg = e.message ?: ""
+        val structured = me != null && (me.retryAfterMs > 0 ||
+            me.code in setOf("cooldown", "verify", "need_login"))
+        val textual = listOf(
+            "已暂停请求", "已冷却中", "要求完成验证",
+            "被抖音风控拦截", "触发了验证", "已暂停约",
+        ).any { msg.contains(it) }
+        if (!structured && !textual) return false
+        // 364 搜索作用域冷却（文案带「搜索」）只挡搜索，
+        // 不立首页全局闸，免搜一次验证首页陪停5分钟
+        if (msg.contains("搜索")) return false
+        if (moduleId.isEmpty()) return true
+        val parsedMs = Regex("约(\\d+)分钟").find(msg)
+            ?.groupValues?.get(1)?.toLongOrNull()?.times(60_000)
+            ?: Regex("(\\d+)秒后").find(msg)
+                ?.groupValues?.get(1)?.toLongOrNull()?.times(1000)
+        // 364 时长钳制 5s..10min：防极大值溢出/钉死、
+        // 极小值到期探活紧循环
+        val durationMs = when {
+            me != null && me.retryAfterMs > 0 -> me.retryAfterMs
+            parsedMs != null && parsedMs > 0 -> parsedMs
+            else -> 300_000L
+        }.coerceIn(5_000L, 600_000L)
+        val now = System.currentTimeMillis()
+        val until = now + durationMs
+        val existingUntil = cooldownUntilByModule[moduleId] ?: 0L
+        if (existingUntil > now) {
+            // 已在冷却：结构化剩余只许校准缩短，
+            // 重复命中绝不往后推（真不续期）
+            if (me != null && me.retryAfterMs > 0) {
+                val calibrated = minOf(existingUntil, until)
+                cooldownUntilByModule[moduleId] = calibrated
+                if (moduleStore.currentSourceId == moduleId) {
+                    sourceCooldownModuleId = moduleId
+                    sourceCooldownUntilMs = calibrated
+                }
+            }
+            return true
+        }
+        cooldownUntilByModule[moduleId] = until
+        if (moduleStore.currentSourceId == moduleId) {
+            sourceCooldownModuleId = moduleId
+            sourceCooldownUntilMs = until
+        }
+        DiaryStore.add(
+            "364 源冷却立闸：模块 $moduleId " +
+                "${durationMs / 1000}s，停自动重试：$msg",
+        )
+        cooldownJobsByModule[moduleId]?.cancel()
+        cooldownJobsByModule[moduleId] = scope.launch {
+            while (true) {
+                val remaining = sourceCooldownRemainingMs(moduleId)
+                if (remaining <= 0) break
+                if (moduleStore.currentSourceId == moduleId &&
+                    (homeWarning.isEmpty() ||
+                        homeWarning.startsWith("源验证冷却中"))
+                ) {
+                    homeWarning = cooldownWarningText(remaining)
+                }
+                delay(minOf(1000L, remaining))
+            }
+            cooldownUntilByModule.remove(moduleId)
+            cooldownJobsByModule.remove(moduleId)
+            if (sourceCooldownModuleId == moduleId) {
+                sourceCooldownUntilMs = 0L
+                sourceCooldownModuleId = ""
+            }
+            if (homeWarning.startsWith("源验证冷却中")) {
+                homeWarning = ""
+            }
+            DiaryStore.add("364 源冷却到期，自动探活刷新一次")
+            if (moduleStore.currentSourceId == moduleId) {
+                // 当前条取流曾被冷却挡/失败：到期先补取，
+                // 再探活刷新首页（只刷首页当前条仍是错误态）
+                homeItems.firstOrNull { it.id == feedCurrentId }
+                    ?.takeIf { feedErrors.containsKey(it.id) }
+                    ?.let { retryFeed(it) }
+                // 被闸掉的预载窗口重开（当前+下两条补取）
+                resumeFeedPreloadAfterLogin()
+                refreshHome()
+            }
+        }
+        return true
+    }
+
+    /** 364 登录/验证成功清该源冷却闸（别挡已登录用户）。 */
+    private fun clearSourceCooldown(moduleId: String) {
+        if (cooldownUntilByModule.remove(moduleId) == null) return
+        cooldownJobsByModule.remove(moduleId)?.cancel()
+        if (sourceCooldownModuleId == moduleId) {
+            sourceCooldownUntilMs = 0L
+            sourceCooldownModuleId = ""
+        }
+        if (homeWarning.startsWith("源验证冷却中")) {
+            homeWarning = ""
+        }
+        DiaryStore.add("364 登录成功清源冷却闸：$moduleId")
+    }
+
     /**
      * 首页刷新（对齐 iOS HomeView.reloadFromModule）：先读落盘缓存秒显
      * （分类 + 选中 + 第一页），再后台刷新替换；无缓存才走骨架加载态。
@@ -1015,6 +1162,16 @@ class AppState(context: Context) {
         // 等普通进入不传，走缓存秒开。非抖音源忽略此标记。
         userRefresh: Boolean = false,
     ) {
+        // 364 冷却期内手动刷新不真打源：提示倒计时，
+        // 到期闸门自动探活一次（防3秒刷4次空转）
+        if (userRefresh) {
+            val remaining = sourceCooldownRemainingMs()
+            if (remaining > 0) {
+                homeWarning = cooldownWarningText(remaining)
+                message = homeWarning
+                return
+            }
+        }
         // 非冷启动的刷新（手动/切源）是用户意图，不许被独占门堵
         if (!coldStart) releaseColdGate("手动刷新")
         // seen 在缓存上屏改 homeItems 前快照：去重的是用户
@@ -1097,6 +1254,14 @@ class AppState(context: Context) {
             }
             // 无缓存/无选中分类：后台拉取本身就是内容通路，放门
             releaseColdGate("无缓存")
+            // 364 冷却期不拉类别：缓存已上屏则保留，
+            // 倒计时到期自动探活
+            val cooldownLeft = sourceCooldownRemainingMs(moduleId)
+            if (cooldownLeft > 0) {
+                homeWarning = cooldownWarningText(cooldownLeft)
+                homeLoading = false
+                return@launch
+            }
             homeLoading = !restoredFromCache
             try {
                 val cats = runInterruptible(Dispatchers.IO) { engine.categories() }
@@ -1140,7 +1305,11 @@ class AppState(context: Context) {
                 throw e
             } catch (e: Exception) {
                 if (generation != homeGeneration) return@launch
-                if (!restoredFromCache) {
+                if (noteSourceCooldown(e, moduleId)) {
+                    homeWarning = cooldownWarningText(
+                        sourceCooldownRemainingMs(moduleId),
+                    )
+                } else if (!restoredFromCache) {
                     homeWarning = e.message ?: "首页加载失败"
                 } else {
                     DiaryStore.add(
@@ -1393,7 +1562,8 @@ class AppState(context: Context) {
     private fun scheduleCategoryRetry() {
         if (categoryRetryJob?.isActive == true) return
         categoryRetryJob = scope.launch {
-            delay(20_000L)
+            // 364 冷却期类别重拉等到期后再探，不20秒一打
+            delay(maxOf(20_000L, sourceCooldownRemainingMs() + 500L))
             val generation = homeGeneration
             val selectionChanged = refreshCategories(generation)
             if (selectionChanged && generation == homeGeneration) {
@@ -1408,6 +1578,8 @@ class AppState(context: Context) {
     private suspend fun refreshCategories(
         generation: Int,
     ): Boolean {
+        // 364 冷却期不刷类别表
+        if (sourceCooldownRemainingMs() > 0) return false
         val engine = moduleStore.currentEngine() ?: return false
         return try {
             // 332 残缺分类表(有推荐组、无短剧类型题材组)
@@ -1464,6 +1636,7 @@ class AppState(context: Context) {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            noteSourceCooldown(e)
             DiaryStore.add(
                 "首页分类刷新失败，保留缓存分类：${e.message}"
             )
@@ -1614,6 +1787,16 @@ class AppState(context: Context) {
         val categoryId = effectiveHomeCategoryId()
         val official = officialOrder(moduleId, categoryId)
         val doOfficialRefresh = official && officialRefresh
+        // 364 冷却期第一页不打源（切类别/自动刷新同口径），
+        // 已上屏缓存保留，倒计时到期自动探活
+        val cooldownLeft = sourceCooldownRemainingMs(moduleId)
+        if (cooldownLeft > 0) {
+            if (generation == homeGeneration) {
+                homeWarning = cooldownWarningText(cooldownLeft)
+                homeLoading = false
+            }
+            return
+        }
         homeLoading = true
         try {
             val page = runInterruptible(Dispatchers.IO) {
@@ -1772,7 +1955,15 @@ class AppState(context: Context) {
             throw e
         } catch (e: Exception) {
             if (generation != homeGeneration) return
-            if (keepItemsOnFailure && homeItems.isNotEmpty()) {
+            if (noteSourceCooldown(e, moduleId)) {
+                // 364 冷却：保留已上屏内容+倒计时，不清空
+                homeWarning = cooldownWarningText(
+                    sourceCooldownRemainingMs(moduleId),
+                )
+                if (!keepItemsOnFailure && homeItems.isEmpty()) {
+                    homeHasMore = false
+                }
+            } else if (keepItemsOnFailure && homeItems.isNotEmpty()) {
                 DiaryStore.add(
                     "首页第一页刷新失败，保留缓存内容：${e.message}"
                 )
@@ -1788,6 +1979,8 @@ class AppState(context: Context) {
 
     fun loadMoreHome() {
         if (homeLoading || !homeHasMore) return
+        // 364 冷却期加载更多静默停（自动触发不反复打源）
+        if (sourceCooldownRemainingMs() > 0) return
         // 340 失败退避：退避窗内不重触发（自动触发的
         // LaunchedEffect/feed 近尾调用与手动按钮同口径，
         // 窗口最长 30s，手动重试至多等窗口结束），防
@@ -1854,7 +2047,17 @@ class AppState(context: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (generation == homeGeneration) {
+                if (generation == homeGeneration &&
+                    noteSourceCooldown(e)
+                ) {
+                    // 364 冷却：退避直接拉到冷却到期，
+                    // warning 倒计时，不报「加载更多失败」
+                    homeLoadMoreRetryAtMs = sourceCooldownUntilMs
+                    homeWarning = cooldownWarningText(
+                        sourceCooldownRemainingMs(),
+                    )
+                    DiaryStore.add("364 加载更多遇源冷却，停到到期")
+                } else if (generation == homeGeneration) {
                     // 340 连续失败退避翻倍封顶 30s；失败
                     // 前缀供 HomeScreen 停网格自动触发、
                     // 只留手动「重试加载更多」按钮
@@ -2278,6 +2481,17 @@ class AppState(context: Context) {
                     ?.ifEmpty { result.optString("url") } ?: ""
                 if (url.isNotBlank()) message = url
             }
+            // 364 评论 needVerify 立评论冷却，只停预取
+            // （手动打开评论不拦，同 iOS verifyUntil）
+            if (result?.optBoolean("needVerify") == true) {
+                val retryMs = result.optLong("retryAfterMs")
+                commentCooldownUntilMs = System.currentTimeMillis() +
+                    if (retryMs > 0) {
+                        retryMs.coerceIn(5_000L, 300_000L)
+                    } else {
+                        300_000L
+                    }
+            }
             val msg = result?.optString("message") ?: ""
             if (!commentAction && msg.isNotBlank() &&
                 result?.optBoolean("ok", true) == false
@@ -2319,6 +2533,10 @@ class AppState(context: Context) {
 
     private fun prefetchShortCommentsFor(drama: UiDrama) {
         if (!shortVideoMode) return
+        // 364 评论/源冷却期不预取评论
+        if (System.currentTimeMillis() < commentCooldownUntilMs ||
+            sourceCooldownRemainingMs() > 0
+        ) return
         val source = drama.source.ifEmpty { moduleStore.currentSourceId }
         if (manifestFor(source)?.capabilities
                 ?.contains("comments") != true
@@ -2661,6 +2879,8 @@ class AppState(context: Context) {
      *  模式带宽留给首帧；in-flight 合并防重复打。 */
     private fun prefetchGridDetails(items: List<UiDrama>) {
         if (homeMode != HomeMode.GRID) return
+        // 364 源冷却期停网格详情预取（自动请求）
+        if (sourceCooldownRemainingMs() > 0) return
         // 340 句柄表先摘已完成，防长会话无限涨
         gridDetailPrefetchJobs.removeAll { it.isCompleted }
         items.take(9).forEachIndexed { index, drama ->
@@ -4424,6 +4644,12 @@ class AppState(context: Context) {
         if (isLoginInProgress() && !highPriority && !force) {
             return null
         }
+        // 364 源冷却期自动取流停（预载/重验/竞速/当前条
+        // 自动重试真打官方接口，可能加深风控）；用户手动
+        // 重试 force 照常。到期探活刷新后窗口自然补取。
+        if (!force && sourceCooldownRemainingMs() > 0) {
+            return null
+        }
         if (!force && !revalidate &&
             feedVariants.containsKey(drama.id)
         ) return null
@@ -4494,6 +4720,8 @@ class AppState(context: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // 364 取流命中风控文案立闸，停后续自动取流
+                noteSourceCooldown(e)
                 if (!revalidate &&
                     (drama.id in feedWantedIds || force)
                 ) {
@@ -6463,6 +6691,7 @@ class AppState(context: Context) {
                 )
                 smsLoginRequest = null
                 smsLoginNotice = ""
+                clearSourceCooldown(target.id)
                 message = "「${target.name}」登录成功"
                 refreshAccountStatus(target.id)
                 if (hasHistoryCapability(manifestFor(target.id))) {
@@ -6794,6 +7023,7 @@ class AppState(context: Context) {
                 refreshAccountStatus(request.moduleId)
                 when {
                     outcome.loggedIn -> {
+                        clearSourceCooldown(request.moduleId)
                         // 355 cookie 只留模块一份：导入确认后
                         // 清 WebView 副本，防两份会话分叉互踢
                         manifestFor(request.moduleId)?.let { mf ->

@@ -3,7 +3,14 @@ package com.lvguo.video.module
 import org.json.JSONObject
 
 /** 模块校验/运行错误，message 直接可展示给用户（对齐 iOS ModuleValidationError 文案）。 */
-class ModuleException(message: String) : Exception(message)
+class ModuleException(
+    message: String,
+    // 364 源冷却结构化字段：retryAfterMs>0 或 code 为
+    // cooldown/verify/need_login 时宿主停自动重试并倒计时，
+    // 不再只靠文案猜（旧源不带字段时宿主文案兜底）
+    val retryAfterMs: Long = 0L,
+    val code: String = "",
+) : Exception(message)
 
 /**
  * 模块清单：与 iOS ModuleManifest.swift / Go 核心 ModuleManifest 同构。

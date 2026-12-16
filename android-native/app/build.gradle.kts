@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 363 // 2.7.0 同步iOS133：短剧首页点画面直进播放器(短视频点按暂停不变)、关注粉丝myProfile force/manual补拉计数取最大值、历史落盘后台串行防首页卡顿
+        versionCode = 364 // 2.7.0 源验证冷却闸门：停自动重试取流/刷新/加载更多+首页倒计时+到期探活（日记#333，双端同步）
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

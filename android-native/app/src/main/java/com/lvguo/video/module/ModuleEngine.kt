@@ -15,6 +15,7 @@ import android.webkit.WebViewClient
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mozilla.javascript.Context
+import org.mozilla.javascript.JavaScriptException
 import org.mozilla.javascript.ContextFactory
 import org.mozilla.javascript.RhinoException
 import org.mozilla.javascript.ScriptableObject
@@ -772,7 +773,7 @@ class ModuleEngine(
                     cx, sc, sc, arrayOf(function, arguments.toString())
                 )
             } catch (e: RhinoException) {
-                throw ModuleException(jsErrorMessage(e))
+                throw jsModuleException(e)
             } catch (e: ModuleTimeoutError) {
                 throw ModuleException("模块响应超时，请重试")
             } finally {
@@ -1023,7 +1024,9 @@ class ModuleEngine(
                     });
                   } catch (e) {
                     return JSON.stringify({
-                      ok: 0, error: String((e && e.message) || e)
+                      ok: 0, error: String((e && e.message) || e),
+                      code: String((e && (e.code || e.dyCode)) || ''),
+                      retryAfterMs: Number(e && e.retryAfterMs) || 0
                     });
                   }
                 };
@@ -1075,8 +1078,11 @@ class ModuleEngine(
         val envelope = runCatching { JSONObject(raw) }.getOrNull()
             ?: throw ModuleException("模块调用结果无效")
         if (envelope.optInt("ok") != 1) {
+            // 364 WebView 通道同样带出冷却结构化字段
             throw ModuleException(
-                envelope.optString("error").ifEmpty { "模块调用失败" }
+                envelope.optString("error").ifEmpty { "模块调用失败" },
+                envelope.optLong("retryAfterMs").coerceAtLeast(0L),
+                envelope.optString("code"),
             )
         }
         return envelope.optString("text").ifEmpty { "null" }
@@ -1110,6 +1116,28 @@ class ModuleEngine(
         return runCatching {
             JSONArray("[$encoded]").optString(0)
         }.getOrNull()
+    }
+
+    /** 364 源抛的 Error 上挂的 code/retryAfterMs 带出来：
+     *  冷却期内宿主据此停自动重试+倒计时，不再反复打源。 */
+    private fun jsModuleException(e: RhinoException): ModuleException {
+        var code = ""
+        var retryAfterMs = 0L
+        val value = (e as? JavaScriptException)?.value
+        if (value is ScriptableObject) {
+            fun prop(name: String): Any? = runCatching {
+                ScriptableObject.getProperty(value, name)
+            }.getOrNull()?.takeIf {
+                it != ScriptableObject.NOT_FOUND
+            }
+            code = (prop("code") ?: prop("dyCode"))
+                ?.toString()?.takeIf { it != "undefined" } ?: ""
+            retryAfterMs = (prop("retryAfterMs") as? Number)
+                ?.toLong()?.coerceAtLeast(0L) ?: 0L
+        }
+        return ModuleException(
+            jsErrorMessage(e), retryAfterMs, code,
+        )
     }
 
     private fun jsErrorMessage(e: RhinoException): String {
