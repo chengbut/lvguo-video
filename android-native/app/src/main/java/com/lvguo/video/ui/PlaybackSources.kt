@@ -311,14 +311,43 @@ private fun containerOf(variant: UiVariant): String {
     }
     val path = variant.url.substringBefore('?').substringBefore('#')
         .lowercase()
-    return when {
-        path.endsWith(".m3u8") || path.endsWith(".m3u") -> "HLS"
-        path.endsWith(".mpd") -> "DASH"
+    when {
+        path.endsWith(".m3u8") || path.endsWith(".m3u") -> return "HLS"
+        path.endsWith(".mpd") -> return "DASH"
         path.endsWith(".mp4") || path.endsWith(".m4v") ||
-            path.endsWith(".mov") -> "MP4"
-        path.endsWith(".ts") -> "TS"
-        else -> "UNKNOWN"
+            path.endsWith(".mov") -> return "MP4"
+        path.endsWith(".ts") -> return "TS"
     }
+    // 368 日记#340 ai2048 容器不支持循环：代理线地址形如
+    // /api/v1/m3u8/proxy?path=<编码后的 .m3u8 路径> 与
+    // /m3u8/decode/by/path?path=...，路径无扩展名判 UNKNOWN、
+    // 不设 MIME，Exo 按 progressive 嗅探 HLS 列表文本必报
+    // ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED，全线路同形态
+    // 逐条烧完再同题重试。路径含 /m3u8/ 段或 query 参数值
+    // 解码后以媒体扩展名收尾（后跟 &/?/# 或串尾）即认容器，
+    // 设对 MIME 走 HLS 源；探针结论仍优先于本兜底。
+    // 带密钥变体不走本兜底：无扩展名 keyed MP4 若 query
+    // 恰含 .m3u8 字样被误判 HLS，会绕开 libmpv 进
+    // ClearKey 必挂；带密钥保持 UNKNOWN 走 mpv 口径不变，
+    // 真 keyed HLS 靠探针/扩展名判定。
+    if (variant.decryptionKeyHex.isNotBlank()) return "UNKNOWN"
+    if ("/m3u8/" in path) return "HLS"
+    val query = variant.url.substringAfter('?', "")
+        .substringBefore('#')
+    if (query.isNotBlank()) {
+        val decoded = runCatching {
+            java.net.URLDecoder.decode(query, "UTF-8")
+        }.getOrDefault(query).lowercase()
+        when {
+            Regex("""\.m3u8($|[&?#])""").containsMatchIn(decoded) ->
+                return "HLS"
+            Regex("""\.mpd($|[&?#])""").containsMatchIn(decoded) ->
+                return "DASH"
+            Regex("""\.(mp4|m4v|mov)($|[&?#])""")
+                .containsMatchIn(decoded) -> return "MP4"
+        }
+    }
+    return "UNKNOWN"
 }
 
 /**

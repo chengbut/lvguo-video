@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 367 // 2.7.0 网飞猫配套补：同址变体去重防线路名错位+fetch shim透传tlsInsecure+线路名拼画质
+        versionCode = 368 // 2.7.0 日记#340 ai2048代理线/m3u8/容器识别设HLS MIME+容器不支持列格式类停同题重试
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

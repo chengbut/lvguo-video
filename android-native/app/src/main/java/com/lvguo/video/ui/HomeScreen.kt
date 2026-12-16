@@ -218,7 +218,19 @@ data class UiVariant(
     val playlistText: String = "",
     /** 366 IP 直连 HTTPS 证书容忍（网飞猫超清2）：走 libmpv 关 tls-verify。 */
     val tlsInsecure: Boolean = false,
-)
+    /** 369 外部播放变体（三平台官方 App）：externalAppUrl/
+     *  externalWebUrl 非空即外部跳转，不进宿主播放器。 */
+    val externalAppUrl: String = "",
+    val externalWebUrl: String = "",
+    val externalPackage: String = "",
+    val externalPlatform: String = "",
+    val externalQualityLabel: String = "",
+) {
+    val isExternal: Boolean
+        get() = externalAppUrl.isNotEmpty() ||
+            externalWebUrl.isNotEmpty() ||
+            externalPackage.isNotEmpty()
+}
 
 data class PlayRequest(
     val drama: UiDrama, val chapters: List<UiChapter> = emptyList(),
@@ -2185,10 +2197,16 @@ private fun FeedPage(
                     )
                     // 当前页立即换源；预载页先暂存，变当前
                     // 立即换源（260，不吞错误等看门狗）
+                    // 368 日记#340：带上 errorCodeName，
+                    // error.message 不含 parsing_container，
+                    // advanceOrFail 的同主机跳过判定此前
+                    // 永远命中不了，容器类错误逐条烧同形态线
+                    val msg = error.errorCodeName + " " +
+                        (error.message ?: "系统内核错误")
                     if (isCurrent) {
-                        advanceOrFail(error.message ?: "系统内核错误")
+                        advanceOrFail(msg)
                     } else {
-                        preloadError = error.message ?: "系统内核错误"
+                        preloadError = msg
                     }
                 }
                 override fun onRenderedFirstFrame() {

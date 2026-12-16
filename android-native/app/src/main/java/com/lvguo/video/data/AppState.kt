@@ -13,6 +13,7 @@ import com.lvguo.video.module.DramaItem
 import com.lvguo.video.module.ModuleEngine
 import com.lvguo.video.module.ModuleException
 import com.lvguo.video.module.ModuleJson
+import com.lvguo.video.module.ModuleAccountSlot
 import com.lvguo.video.module.ModuleManifest
 import com.lvguo.video.module.ModuleStore
 import com.lvguo.video.module.PushHistoryResult
@@ -68,6 +69,9 @@ data class LoginRequest(
     // cookieExport 能力或 loginPage 回 cookieExport:true）
     val userAgent: String = "",
     val cookieHosts: List<String> = emptyList(),
+    /** 369 多账号槽位 id（三平台平台名），空=单账号源。 */
+    val accountId: String = "",
+    val accountName: String = "",
 )
 
 /** 312 原生短信登录请求：只针对当前源一个模块，不堆叠多源登录。 */
@@ -88,6 +92,8 @@ data class AccountProfile(
     /** 357 我的页顶部关注/粉丝数（源 status/myProfile 给，-1 没给）。 */
     val followingCount: Long = -1,
     val followerCount: Long = -1,
+    /** 369 多账号槽位登录态（status.accounts 合并 manifest）。 */
+    val accounts: List<ModuleAccountSlot> = emptyList(),
 ) {
     /** 界面一行摘要（对齐 iOS accountStatusSummary 文案）。 */
     val summaryText: String
@@ -311,6 +317,10 @@ class AppState(context: Context) {
     var playVariants by mutableStateOf<List<UiVariant>>(emptyList())
         private set
     var playVariantsChapter by mutableStateOf(-1)
+    /** 369 外部播放请求（三平台官方 App）：MainActivity
+     *  消费后拉起官方 App/网页并关播放页。 */
+    var externalPlayRequest by mutableStateOf<UiVariant?>(null)
+    var externalPlayTitle by mutableStateOf("")
         private set
     /** 推荐流已 resolve 的变体（dramaId -> 第 1 集变体），失败记 feedErrors。 */
     var feedVariants by mutableStateOf<Map<String, List<UiVariant>>>(emptyMap())
@@ -868,7 +878,8 @@ class AppState(context: Context) {
             manifest.hasHistorySyncEntry ||
             manifest.capabilities.any {
                 it == "history" || it == "login" || it == "account" ||
-                    it == "loginPage" || it == "sendCode"
+                    it == "loginPage" || it == "sendCode" ||
+                    it == "multiAccount"
             })
 
     private fun historyLatched(moduleId: String): Boolean {
@@ -903,7 +914,7 @@ class AppState(context: Context) {
             manifest.capabilities.any {
                 it == "login" || it == "account" ||
                     it == "loginPage" || it == "sendCode" ||
-                    it == "cookieExport"
+                    it == "cookieExport" || it == "multiAccount"
             })
 
     /** 登录进行中：唤起登录页/登录页打开/pullSession 确认中。 */
@@ -980,6 +991,10 @@ class AppState(context: Context) {
                         it.contains("shortVideoMode")
                 } == true,
                 shortVideoMode = shortVideoModes[m.id] == true,
+                accounts = accountProfiles[m.id]?.accounts
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: m.manifest?.accountSlots ?: emptyList(),
+                hasMultiAccount = m.manifest?.hasMultiAccount == true,
             )
         }
         publishModuleCatalog()
@@ -3970,6 +3985,29 @@ class AppState(context: Context) {
             totalEpisodes = drama.totalEpisodes,
         )
         val plan = engine.resolveMedia(raw, chapter, chapterIndex, totalOverride.takeIf { it > 0 } ?: chapters.size)
+        // 369 外部播放优先：三平台源不给流、给官方 App
+        // 深链+网页兜底，宿主跳转（画质权益官方决定）
+        plan.external?.let { ext ->
+            DiaryStore.add(
+                "外部播放：《${drama.title}》第${chapterIndex + 1}集" +
+                    " 平台=${ext.platform.ifEmpty { "未声明" }}" +
+                    " app链=${ext.appUrl.isNotEmpty()}" +
+                    " 网页=${ext.webUrl.isNotEmpty()}" +
+                    " 包名=${ext.packageName.isNotEmpty()}",
+            )
+            return listOf(
+                UiVariant(
+                    id = "external",
+                    label = ext.qualityLabel.ifEmpty { "官方播放" },
+                    isDefault = true,
+                    externalAppUrl = ext.appUrl,
+                    externalWebUrl = ext.webUrl,
+                    externalPackage = ext.packageName,
+                    externalPlatform = ext.platform,
+                    externalQualityLabel = ext.qualityLabel,
+                ),
+            )
+        }
         val playable = plan.variants.filter { it.url.isNotEmpty() }
         if (playable.isEmpty()) {
             // 只有内嵌 playlistText、无 URL 的变体仍无通道
@@ -4046,7 +4084,14 @@ class AppState(context: Context) {
                             u.endsWith(".m3u8") || u.endsWith(".mpd") ||
                                 u.endsWith(".mp4") || u.endsWith(".ts") ||
                                 u.endsWith(".mkv") -> 0
-                            ".m3u8" in u || ".mp4" in u -> 1
+                            // 368 日记#340：ai2048 代理线
+                            // /m3u8/proxy?path=...m3u8 路径无
+                            // 扩展名，旧判全 UNKNOWN；与
+                            // PlaybackSources.containerOf 同口径
+                            // 认 /m3u8/ 段与 query 藏的 .m3u8
+                            "/m3u8/" in u -> 0
+                            ".m3u8" in v.url.lowercase() ||
+                                ".mp4" in u -> 1
                             else -> 2
                         }
                     }
@@ -4086,7 +4131,13 @@ class AppState(context: Context) {
         noteEpisodeSwitch(drama, chapterIndex)
         val cached = variantCache["${drama.id}#$chapterIndex"]
             ?.takeIf { System.currentTimeMillis() - it.second < VARIANT_TTL_MS }?.first
-        if (cached != null) {
+        val cachedExternal = cached?.firstOrNull { it.isExternal }
+        if (cachedExternal != null) {
+            externalPlayTitle = drama.title
+            externalPlayRequest = cachedExternal
+            playVariants = emptyList()
+            playVariantsChapter = -1
+        } else if (cached != null) {
             playVariants = cached
             playVariantsChapter = chapterIndex
             burstPrefetchAfterSwitch(drama, chapterIndex)
@@ -4143,8 +4194,17 @@ class AppState(context: Context) {
                 if (playDramaId == drama.id &&
                     playerResolveKey == key
                 ) {
-                    playVariants = variants
-                    playVariantsChapter = chapterIndex
+                    val external =
+                        variants.firstOrNull { it.isExternal }
+                    if (external != null) {
+                        externalPlayTitle = drama.title
+                        externalPlayRequest = external
+                        playVariants = emptyList()
+                        playVariantsChapter = -1
+                    } else {
+                        playVariants = variants
+                        playVariantsChapter = chapterIndex
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -4703,6 +4763,15 @@ class AppState(context: Context) {
                     retryOnce = highPriority && !revalidate,
                     priority = priority,
                 )
+                // 369 外部播放源不在 feed 内播：不发布变体、
+                // 不落流池，提示点开详情走官方 App
+                if (variants.any { it.isExternal }) {
+                    if (drama.id in feedWantedIds || force) {
+                        feedErrors = feedErrors +
+                            (drama.id to "官方播放：点开详情选集")
+                    }
+                    return@launch
+                }
                 streamSavedAt[drama.id] = System.currentTimeMillis()
                 if (highPriority && !revalidate &&
                     drama.id == coldHeadId
@@ -6385,6 +6454,8 @@ class AppState(context: Context) {
      */
     fun moduleAccountAction(
         module: UiModuleItem?,
+        accountId: String = "",
+        accountName: String = "",
         forceWebPage: Boolean = false,
         // 332 账号块同 iOS：已登录时「退出登录」与「登录」
         // 双钮并存，点「登录」是重新登录/换账号，不许
@@ -6408,9 +6479,15 @@ class AppState(context: Context) {
             message = "「${target.name}」不支持账号登录/历史同步"
             return
         }
-        if (accountProfiles[target.id]?.loggedIn == true) {
+        val slotLoggedIn = if (accountId.isNotEmpty()) {
+            accountProfiles[target.id]?.accounts
+                ?.firstOrNull { it.id == accountId }?.loggedIn == true
+        } else {
+            accountProfiles[target.id]?.loggedIn == true
+        }
+        if (slotLoggedIn) {
             if (!forceLogin) {
-                logoutModuleAccount(target)
+                logoutModuleAccount(target, accountId, accountName)
             } else {
                 // 355 防互踢：已登录不再开登录页/短信弹窗
                 // 建新会话挤官方；换号先退出再登录
@@ -6427,7 +6504,8 @@ class AppState(context: Context) {
         // （抖音 1.0.2 起声明，模块内本就有 passport 发码/
         // 验码备路）；红果旧清单无 sendCode 声明，以
         // loginService 兼容认。无发码能力的源不进弹窗。
-        if (!forceWebPage && manifest != null &&
+        if (!forceWebPage && accountId.isEmpty() &&
+            manifest != null &&
             "login" in manifest.capabilities &&
             ("sendCode" in manifest.capabilities ||
                 manifest.loginServiceBase.isNotEmpty())
@@ -6463,14 +6541,24 @@ class AppState(context: Context) {
                 val result = withContext(Dispatchers.IO) {
                     val engine = moduleStore.engineFor(target.id)
                         ?: throw ModuleException("模块不可用")
+                    val loginPayload = if (accountId.isNotEmpty()) {
+                        JSONObject()
+                            .put("accountId", accountId)
+                            .put("platform", accountId)
+                    } else {
+                        null
+                    }
                     val raw = try {
-                        engine.account(manifest.loginEntry, null)
+                        engine.account(manifest.loginEntry, loginPayload)
                     } catch (e: Exception) {
                         // 超时换通道重试只会把等待翻倍，直接报
                         if (e.message?.contains("超时") == true) {
                             throw e
                         }
-                        engine.accountEntry(manifest.loginEntry)
+                        engine.accountEntry(
+                            manifest.loginEntry,
+                            loginPayload ?: JSONObject(),
+                        )
                     }
                     unwrapAccountEnvelope(raw)
                 }
@@ -6535,6 +6623,8 @@ class AppState(context: Context) {
                                 "cookieExport" in manifest.capabilities
                         loginRequest = LoginRequest(
                             target.id, target.name, url,
+                            accountId = accountId,
+                            accountName = accountName,
                             userAgent = loginUa,
                             cookieHosts = if (wantCookieExport) {
                                 manifest.hosts
@@ -6836,7 +6926,11 @@ class AppState(context: Context) {
     }
 
     /** 退出登录：调模块 logout 后以 status 复查为准，不假报成功。 */
-    private fun logoutModuleAccount(module: UiModuleItem) {
+    private fun logoutModuleAccount(
+        module: UiModuleItem,
+        accountId: String = "",
+        accountName: String = "",
+    ) {
         // 无账号能力不调 logout/status（残留资料直接清）
         if (!hasAccountCapability(manifestFor(module.id))) {
             accountProfiles.remove(module.id)
@@ -6851,11 +6945,28 @@ class AppState(context: Context) {
                 val stillLoggedIn = withContext(Dispatchers.IO) {
                     val engine = moduleStore.engineFor(module.id)
                         ?: throw ModuleException("模块不可用")
-                    unwrapAccountEnvelope(engine.accountEntry("logout"))
+                    val payload = if (accountId.isNotEmpty()) {
+                        JSONObject()
+                            .put("accountId", accountId)
+                            .put("platform", accountId)
+                    } else {
+                        JSONObject()
+                    }
+                    unwrapAccountEnvelope(
+                        engine.accountEntry("logout", payload),
+                    )
                     val status = unwrapAccountEnvelope(
                         engine.accountEntry("status"),
                     ) as? JSONObject
-                    ModuleJson.bool(status?.opt("loggedIn"))
+                    if (accountId.isNotEmpty()) {
+                        ModuleAccountSlot.parseList(
+                            status?.opt("accounts")
+                                ?: status?.opt("platforms"),
+                        ).firstOrNull { it.id == accountId }
+                            ?.loggedIn == true
+                    } else {
+                        ModuleJson.bool(status?.opt("loggedIn"))
+                    }
                 }
                 DiaryStore.add(
                     "模块退出登录：模块 ${module.id}" +
@@ -6887,8 +6998,10 @@ class AppState(context: Context) {
                     // 界面立刻落到未登录，不等 status 刷新回来
                     // 才变（期间按钮文案/头像残留会误导）；保活
                     // 计时清零，下次登录后重新探测
-                    accountProfiles[module.id] = AccountProfile()
-                    accountKeepAliveAt.remove(module.id)
+                    if (accountId.isEmpty()) {
+                        accountProfiles[module.id] = AccountProfile()
+                        accountKeepAliveAt.remove(module.id)
+                    }
                     publishModules()
                 }
                 refreshAccountStatus(module.id)
@@ -6957,7 +7070,7 @@ class AppState(context: Context) {
                         // （日记 #260 导出 29 条导入=false）
                         pullSessionBlocking(
                             request.moduleId, cookieHeader,
-                            cookieUserAgent,
+                            cookieUserAgent, request.accountId,
                         )
                     }
                     return withTimeoutOrNull(remainingMs) {
@@ -6981,7 +7094,7 @@ class AppState(context: Context) {
                     outcome = withContext(Dispatchers.IO) {
                         importCookieBlocking(
                             request.moduleId, cookieHeader,
-                            cookieUserAgent,
+                            cookieUserAgent, request.accountId,
                         )
                     }
                     DiaryStore.add(
@@ -7146,12 +7259,17 @@ class AppState(context: Context) {
         moduleId: String,
         cookieHeader: String,
         userAgent: String,
+        accountId: String = "",
     ): PullSessionOutcome {
         val engine = moduleStore.engineFor(moduleId)
             ?: return PullSessionOutcome(false, "模块不可用")
         val payload = JSONObject()
             .put("cookie", cookieHeader)
             .put("userAgent", userAgent)
+        if (accountId.isNotEmpty()) {
+            payload.put("accountId", accountId)
+                .put("platform", accountId)
+        }
         val raw = try {
             try {
                 engine.account("importCookie", payload)
@@ -7187,6 +7305,7 @@ class AppState(context: Context) {
         moduleId: String,
         cookieHeader: String = "",
         cookieUserAgent: String = "",
+        accountId: String = "",
     ): PullSessionOutcome {
         // 无登录能力模块不调 account/accountEntry
         // pullSession、不刷失败日记（日记 #216/#223）
@@ -7197,10 +7316,18 @@ class AppState(context: Context) {
         }
         val engine = moduleStore.engineFor(moduleId)
             ?: return PullSessionOutcome(false, "模块不可用")
-        val payload = if (cookieHeader.isNotBlank()) {
+        val payload = if (cookieHeader.isNotBlank() ||
+            accountId.isNotEmpty()
+        ) {
             JSONObject()
                 .put("cookie", cookieHeader)
                 .put("userAgent", cookieUserAgent)
+                .apply {
+                    if (accountId.isNotEmpty()) {
+                        put("accountId", accountId)
+                        put("platform", accountId)
+                    }
+                }
         } else {
             null
         }
@@ -7358,6 +7485,7 @@ class AppState(context: Context) {
     private fun profileIncomplete(profile: AccountProfile?): Boolean {
         if (profile == null) return true
         if (!profile.loggedIn) return false
+        if (profile.accounts.isNotEmpty()) return false
         return profile.profilePending ||
             profile.name.isBlank() ||
             avatarUrlSuspicious(profile.avatarUrl)
@@ -7401,8 +7529,16 @@ class AppState(context: Context) {
             }
             return null
         }
-        val loggedIn = firstBool("loggedIn")
-            ?: fallback?.loggedIn ?: false
+        // 369 多账号：status.accounts/platforms 给各平台
+        // 登录态，任一已登录即整体已登录（对齐 iOS）
+        val statusAccounts = candidates.firstNotNullOfOrNull {
+            ModuleAccountSlot.parseList(
+                it.opt("accounts") ?: it.opt("platforms"),
+            ).takeIf { slots -> slots.isNotEmpty() }
+        } ?: fallback?.accounts ?: emptyList()
+        val loggedIn = (firstBool("loggedIn")
+            ?: fallback?.loggedIn ?: false) ||
+            statusAccounts.any { it.loggedIn }
         val name = firstText(
             listOf(
                 "name", "nickname", "nickName", "userName",
@@ -7512,6 +7648,7 @@ class AppState(context: Context) {
             } else {
                 -1
             },
+            accounts = statusAccounts,
         )
     }
 
@@ -7555,6 +7692,18 @@ class AppState(context: Context) {
                     val data = unwrapAccountEnvelope(raw) as? JSONObject
                         ?: throw ModuleException("模块未返回账号状态")
                     var profile = parseAccountProfile(data)
+                    // 369 manifest 槽位补齐 status 没给的平台行
+                    val manifestSlots = manifest?.accountSlots
+                        ?: emptyList()
+                    if (manifestSlots.isNotEmpty()) {
+                        val merged = profile.accounts.toMutableList()
+                        for (slot in manifestSlots) {
+                            if (merged.none { it.id == slot.id }) {
+                                merged.add(slot)
+                            }
+                        }
+                        profile = profile.copy(accounts = merged)
+                    }
                     // 326 登录时资料没拉到（profilePending/
                     // 无昵称头像）主动补拉 profile，不让我的
                     // 页长期无名无头像；补拉失败保留 status。

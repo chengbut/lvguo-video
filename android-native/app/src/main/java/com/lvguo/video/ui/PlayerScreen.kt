@@ -1161,10 +1161,16 @@ fun PlayerScreen(
                 it is androidx.media3.datasource.HttpDataSource
                     .InvalidResponseCodeException && it.responseCode == 403
             }
+        // 368 日记#340：CONTAINER_UNSUPPORTED/MANIFEST_
+        // UNSUPPORTED 同为确定性格式失败，旧名单漏了它，
+        // 恢复链当瞬时错误同计划刷新 3 轮同题空转才换线。
+        // 列入格式类：最多重取址确认 1 次，同址直接终止。
         val isFormat = error != null && error.errorCode in setOf(
             PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
         )
         // 失败不再换核：两核按流分工不可互换（加密 MP4
         // 只有 mpv 能解、其余只有系统内核的 ClearKey/硬解
