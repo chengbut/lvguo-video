@@ -68,13 +68,25 @@ struct RankingsView: View {
         }
         .navigationTitle("榜单")
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            // 首次进来默认选第一个榜并拉第一页；返回
-            // 本页时已有选中与条目，不重复拉
-            guard selectedRankingId.isEmpty,
-                  let first = rankings.first else { return }
-            selectedRankingId = first.id
-            await loadFirstPage()
+        // 榜单表变化（模块更新后榜单才到货/换榜）
+        // 时重跑补选：选中不在表里就选第一个拉
+        // 第一页；返回本页选中仍在表里不重复拉
+        .task(id: rankings.map(\.id).joined(separator: ",")) {
+            if !rankings.contains(
+                where: { $0.id == selectedRankingId }
+            ) {
+                guard let first = rankings.first else { return }
+                selectedRankingId = first.id
+                await loadFirstPage()
+                return
+            }
+            // 选中仍在表里但第一页被 .task 取消打断
+            // （切走再回来 id 未变、task 重启）：空条目
+            // + 无错误 + 没在加载 = 上次没拉完/没拉上，
+            // 不重拉就永久卡死在空态，这里补拉第一页
+            if items.isEmpty, errorText == nil, !loading {
+                await loadFirstPage()
+            }
         }
     }
 
@@ -86,14 +98,24 @@ struct RankingsView: View {
             LazyHStack(spacing: 8) {
                 ForEach(rankings) { ranking in
                     Button {
+                        // 重点击当前榜单：震动 + 重拉第一
+                        // 页，不再静默；加载中只震动
                         guard selectedRankingId != ranking.id
-                        else { return }
+                        else {
+                            Haptics.selection()
+                            if !loading {
+                                Task { await loadFirstPage() }
+                            }
+                            return
+                        }
                         Haptics.selection()
                         withAnimation(GlassAnim.select) {
                             selectedRankingId = ranking.id
                         }
                         Task { await loadFirstPage() }
                     } label: {
+                        // 视觉胶囊高 36 不变，命中框扩到
+                        // 44（玻璃收进 label 内）
                         Text(ranking.title.isEmpty
                             ? ranking.id : ranking.title)
                             .font(.subheadline.weight(
@@ -102,16 +124,17 @@ struct RankingsView: View {
                             ))
                             .lineLimit(1)
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
                             .frame(minHeight: 36)
+                            .glassEffect(
+                                selectedRankingId == ranking.id
+                                    ? .regular.tint(.white.opacity(0.35))
+                                    : .regular,
+                                in: Capsule()
+                            )
+                            .frame(minHeight: 44)
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .glassEffect(
-                        selectedRankingId == ranking.id
-                            ? .regular.tint(.white.opacity(0.35))
-                            : .regular,
-                        in: Capsule()
-                    )
                 }
             }
             .padding(.vertical, 2)
@@ -152,16 +175,21 @@ struct RankingsView: View {
                     Button {
                         Task { await loadNextPage() }
                     } label: {
-                        if loadingMore {
-                            ProgressView()
-                        } else {
-                            Text("加载更多")
-                                .font(.subheadline)
+                        // 整颗胶囊可点、高 ≥44（对齐搜索页）
+                        Group {
+                            if loadingMore {
+                                ProgressView()
+                            } else {
+                                Text("加载更多")
+                                    .font(.subheadline)
+                            }
                         }
+                        .padding(.horizontal, 20)
+                        .frame(minHeight: 44)
+                        .contentShape(Capsule())
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
                     .glassEffect(.regular, in: Capsule())
+                    .contentShape(Capsule())
                     .disabled(loadingMore)
                 }
             }
@@ -178,7 +206,16 @@ struct RankingsView: View {
                         .lineLimit(2)
                     Spacer()
                     Button("重试") {
-                        Task { await loadNextPage() }
+                        // hasMore 已假（warning 态）时
+                        // loadNextPage 会被 guard 吞掉，
+                        // 改重拉第一页
+                        Task {
+                            if hasMore {
+                                await loadNextPage()
+                            } else {
+                                await loadFirstPage()
+                            }
+                        }
                     }
                     .font(.footnote.weight(.medium))
                     .frame(minWidth: 44, minHeight: 44)
@@ -216,16 +253,22 @@ struct RankingsView: View {
                 Button {
                     Task { await loadNextPage() }
                 } label: {
-                    if loadingMore {
-                        ProgressView()
-                    } else {
-                        Text("加载更多")
-                            .font(.subheadline)
+                    // 整颗胶囊可点、高 ≥44（对齐搜索页）：
+                    // frame/contentShape 进 label，不再
+                    // 只有文字那一小块吃点按
+                    Group {
+                        if loadingMore {
+                            ProgressView()
+                        } else {
+                            Text("加载更多")
+                                .font(.subheadline)
+                        }
                     }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Capsule())
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
                 .glassEffect(.regular, in: Capsule())
+                .contentShape(Capsule())
                 .disabled(loadingMore)
             }
         }

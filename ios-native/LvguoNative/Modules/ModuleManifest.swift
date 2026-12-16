@@ -94,6 +94,17 @@ struct ModuleManifest: Equatable {
     var hasWebNativeHints: Bool {
         capabilities.contains("webNativeHints")
     }
+    /// 无边框播放路线（三平台 1.0.4
+    /// borderlessPlayback）：resolveMedia 主 url 切
+    /// 官方 embed/lite，route/borderless 标明路线，
+    /// fallbackUrl/originalPageUrl 留原官方播放页
+    /// 供宿主失败回退；未声明的源 payload 带
+    /// route/fallback 不认回退（防串路线），主 url
+    /// 照常打开；hints 内 borderless 仍作安全
+    /// 信号清藏边框，防 embed 控件被误藏
+    var hasBorderlessPlayback: Bool {
+        capabilities.contains("borderlessPlayback")
+    }
     /// 点集走取址判 external/web 的源（不进宿主
     /// 播放器、无流可预热、不可下载）
     var hasOffHostPlayback: Bool {
@@ -170,6 +181,7 @@ struct ModuleManifest: Equatable {
         "pageFetch", "follow", "favorites",
         "shortVideo", "shortVideoMode",
         "externalPlayback", "multiAccount", "webPlayback", "webNativeHints",
+        "borderlessPlayback",
         "noPrefetch",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验

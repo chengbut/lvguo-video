@@ -63,6 +63,26 @@ struct MineView: View {
     /// 嵌套进「我的」的栈（内栈会吞掉返回按钮）——
     /// 改走 fullScreenCover，关页按钮见 ResourcesView
     @State private var showResources = false
+    /// 账号状态是否已确认（刷新拿到过 status）：
+    /// 未确认前账号卡只显「状态确认中」占位，不摆
+    /// 登录/退出二选一误导；查不到保留上次已知态
+    @State private var profileKnown = false
+    @State private var profileRefreshFailed = false
+    /// 槽位是上次已知态、最近一轮刷新失败：
+    /// 行内标注「状态待确认」，不拿旧态冒充当前
+    @State private var accountSlotsStale = false
+    /// 呈现冲突排队：sheet/全屏/确认框开着时到达
+    /// 的结果文案先排队，呈现空闲后补弹，不丢弃
+    @State private var queuedLoginNotices: [String] = []
+    /// dialog/alert 关闭后的呈现冷却：冷却期内
+    /// 到达的文案也排队，防关闭动画未完立即
+    /// 呈现被系统丢弃；序号防旧计时提前解冻
+    @State private var presentationCoolingDown = false
+    @State private var presentationCooldownSeq = 0
+    /// 登录页开着时又唤起的登录目标排队，关页后
+    /// 链式打开，不覆盖正在呈现的登录页
+    @State private var pendingLoginTarget:
+        (target: ModuleLoginWebTarget, moduleId: String)?
 
     var body: some View {
         NavigationStack {
@@ -75,10 +95,16 @@ struct MineView: View {
                     buttonEntry(
                         icon: "square.stack.3d.up.fill",
                         title: "资源",
-                        subtitle: "站源模块管理"
+                        subtitle: accountBusy
+                            ? "账号处理中，稍候再打开"
+                            : "站源模块管理"
                     ) {
                         showResources = true
                     }
+                    // 账号动作在途时禁用资源入口：结果
+                    // 回来撞上全屏资源页会被丢弃
+                    .disabled(accountBusy)
+                    .opacity(accountBusy ? 0.5 : 1)
                     entry(
                         icon: "paintpalette",
                         title: "外观",
@@ -170,7 +196,10 @@ struct MineView: View {
             }
             // 资源页全屏呈现（2.2.21）：见 showResources
             // 的注释——不用 NavigationLink 嵌套进栈
-            .fullScreenCover(isPresented: $showResources) {
+            .fullScreenCover(
+                isPresented: $showResources,
+                onDismiss: { flushQueuedLoginNotice() }
+            ) {
                 ResourcesView(onDismiss: { showResources = false })
             }
             .alert(
@@ -219,13 +248,85 @@ struct MineView: View {
                 Task { await refreshLoginProfile() }
             }
             .onChange(of: moduleStore.currentSourceId) { _, _ in
+                // 切源整卡重置：旧源资料/槽位/登录态
+                // 一律清掉，新源状态确认前只显占位
                 loggedInProfile = nil
                 socialProvider = nil
                 followingCountDelta = 0
                 followingCountBaseline = nil
                 loggedInModuleIds = []
+                accountSlots = []
+                accountSlotsStale = false
+                profileKnown = false
+                profileRefreshFailed = false
                 Task { await refreshLoginProfile() }
             }
+            .onChange(of: pendingLogoutModule?.id) { _, newValue in
+                // dialog 关闭动画未完就弹 alert 会被
+                // 系统丢弃：延时约 0.4s 再 flush
+                if newValue == nil {
+                    flushQueuedLoginNoticeDelayed()
+                }
+            }
+            .onChange(of: loginNotice?.id) { _, newValue in
+                // alert 本身也算呈现占用（见
+                // presentationBusy）：关掉后才补弹
+                // 队列里的下一条
+                if newValue == nil {
+                    flushQueuedLoginNoticeDelayed()
+                }
+            }
+        }
+    }
+
+    /// 账号相关动作任一在途（登录/同步/退出/槽位/
+    /// 状态查询）：期间禁用资源入口等其它呈现入口，
+    /// 防结果回来时撞上别的 sheet 被丢弃
+    private var accountBusy: Bool {
+        invokingModuleId != nil || syncingModuleId != nil
+            || statusModuleId != nil
+            || loggingOutModuleId != nil
+            || busyAccountId != nil
+    }
+
+    private var presentationBusy: Bool {
+        loginWebTarget != nil || showResources
+            || pendingLogoutModule != nil
+            || loginNotice != nil
+            || presentationCoolingDown
+    }
+
+    /// 结果文案统一入口：有呈现占用（含 alert
+    /// 本身）时排队，空闲后 flush 补弹；队列
+    /// 用数组，后到不覆盖先到
+    private func presentLoginNotice(_ text: String) {
+        if presentationBusy {
+            queuedLoginNotices.append(text)
+        } else {
+            loginNotice = LoginNotice(text: text)
+        }
+    }
+
+    private func flushQueuedLoginNotice() {
+        guard !presentationBusy,
+              !queuedLoginNotices.isEmpty else { return }
+        loginNotice = LoginNotice(
+            text: queuedLoginNotices.removeFirst())
+    }
+
+    /// dialog/alert 关闭后延时约 0.4s 再 flush：
+    /// 关闭动画未完立即呈现会被系统丢弃；延时
+    /// 期间又有呈现占用时 flush 自行守门，队列
+    /// 留待那次呈现关闭时再补弹
+    private func flushQueuedLoginNoticeDelayed() {
+        presentationCooldownSeq += 1
+        let seq = presentationCooldownSeq
+        presentationCoolingDown = true
+        Task {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard seq == presentationCooldownSeq else { return }
+            presentationCoolingDown = false
+            flushQueuedLoginNotice()
         }
     }
 
@@ -359,7 +460,12 @@ struct MineView: View {
                         Text(loggedInProfile?.displayName ?? "模块登录")
                             .font(.body.weight(.semibold))
                             .lineLimit(1)
-                        Text("当前源 · \(modules[0].name)")
+                        Text("当前源 · \(modules[0].name)"
+                            + (profileKnown
+                                ? ""
+                                : (refreshingProfile
+                                    ? " · 状态确认中"
+                                    : " · 状态未确认")))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -388,7 +494,8 @@ struct MineView: View {
                 }
                 ForEach(modules) { module in
                     moduleLoginRow(module)
-                    if module.manifest?.hasMultiAccount == true,
+                    if profileKnown,
+                       module.manifest?.hasMultiAccount == true,
                        !accountSlots.isEmpty {
                         ForEach(accountSlots) { slot in
                             accountSlotRow(module, slot)
@@ -452,6 +559,8 @@ struct MineView: View {
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
+        // 热区≥44（视觉不变，数字块居中）
+        .frame(minWidth: 44, minHeight: 44)
         .contentShape(Rectangle())
     }
 
@@ -472,18 +581,20 @@ struct MineView: View {
     /// 文字还换行/截断（真机截图）
     private func capsuleLabel(
         _ title: String, busy: Bool,
+        busyTitle: String? = nil,
         prominent: Bool = false, destructive: Bool = false
     ) -> some View {
-        Group {
+        // busy 保留文案（登录中…/同步中…），
+        // 不只剩转圈让用户猜在干什么
+        HStack(spacing: 5) {
             if busy {
                 ProgressView()
                     .controlSize(.small)
                     .tint(prominent ? Color(.systemBackground) : nil)
-            } else {
-                Text(title)
-                    .font(.footnote.weight(.semibold))
-                    .lineLimit(1)
             }
+            Text(busy ? (busyTitle ?? "\(title)中…") : title)
+                .font(.footnote.weight(.semibold))
+                .lineLimit(1)
         }
         .fixedSize(horizontal: true, vertical: false)
         .padding(.horizontal, 14)
@@ -498,10 +609,39 @@ struct MineView: View {
                 : Color.primary.opacity(0.08),
             in: Capsule()
         )
-        .contentShape(Capsule())
+        // 热区≥44：胶囊视觉仍 32 高，上下留白可点
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
     }
 
+    @ViewBuilder
     private func moduleLoginRow(_ module: InstalledModule) -> some View {
+        if !profileKnown {
+            // 状态未确认：不摆登录/退出二选一，
+            // 刷新中显占位、刷新失败给重试
+            HStack(spacing: 8) {
+                if refreshingProfile {
+                    ProgressView().controlSize(.small)
+                    Text("状态确认中…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text(profileRefreshFailed
+                        ? "账号状态未确认" : "状态确认中…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                if !refreshingProfile, profileRefreshFailed {
+                    Button {
+                        Task { await refreshLoginProfile() }
+                    } label: {
+                        capsuleLabel("重试", busy: false)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        } else {
         HStack(spacing: 8) {
             // 模块名已在顶部「当前源」显示，这里只
             // 留按钮靠右（顶部紧凑）
@@ -514,11 +654,12 @@ struct MineView: View {
                     Task { await invokeSyncHistory(module) }
                 } label: {
                     capsuleLabel(
-                        "同步历史", busy: syncingModuleId == module.id
+                        "同步历史", busy: syncingModuleId == module.id,
+                        busyTitle: "同步中…"
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(syncingModuleId != nil)
+                .disabled(accountBusy)
             }
             // 退出登录：仅已登录且模块有账号体系时出
             // 现（没声明登录的模块不显示）；先确认再退
@@ -531,11 +672,12 @@ struct MineView: View {
                     capsuleLabel(
                         "退出登录",
                         busy: loggingOutModuleId == module.id,
+                        busyTitle: "退出中…",
                         destructive: true
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(loggingOutModuleId != nil)
+                .disabled(accountBusy)
             }
             // 登录与退出登录只显其一：已登录只出退出
             if !loggedInModuleIds.contains(module.id),
@@ -547,21 +689,23 @@ struct MineView: View {
                     capsuleLabel(
                         "登录",
                         busy: invokingModuleId == module.id,
+                        busyTitle: "登录中…",
                         prominent: true
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(invokingModuleId != nil)
+                .disabled(accountBusy)
             } else if !loggedInModuleIds.contains(module.id),
                       module.manifest?.capabilities.contains("login") == true {
                 Button {
                     Task { await invokeAccountStatus(module) }
                 } label: {
-                    capsuleLabel("账号状态", busy: statusModuleId == module.id)
+                    capsuleLabel("账号状态", busy: statusModuleId == module.id, busyTitle: "查询中…")
                 }
                 .buttonStyle(.plain)
-                .disabled(statusModuleId != nil)
+                .disabled(accountBusy)
             }
+        }
         }
     }
 
@@ -573,36 +717,42 @@ struct MineView: View {
         HStack(spacing: 8) {
             Text(slot.name)
                 .font(.subheadline.weight(.medium))
-            Text(slot.sessionExpired
+            Text((accountSlotsStale ? "状态待确认 · " : "")
+                 + (slot.sessionExpired
                  ? "登录已失效"
                  : (slot.sessionStale
                     ? "登录可能已失效"
                     : (slot.loggedIn
                        ? (slot.accountName.isEmpty
                           ? "已登录" : slot.accountName)
-                       : "未登录")))
+                       : "未登录"))))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer(minLength: 8)
-            if slot.needsRelogin {
-                Button {
-                    Task { await invokeSlotLogin(module, slot) }
-                } label: {
-                    capsuleLabel(
-                        "重新登录",
-                        busy: busyAccountId == slot.id,
-                        prominent: true)
-                }
-                .buttonStyle(.plain)
-                .disabled(busyAccountId != nil)
-            }
+            // needsRelogin 只出一个「重新登录」：
+            // 已登录时与「退出」并排，未登录时它
+            // 就是登录按钮本身，不再双份
             if slot.loggedIn {
+                if slot.needsRelogin {
+                    Button {
+                        Task { await invokeSlotLogin(module, slot) }
+                    } label: {
+                        capsuleLabel(
+                            "重新登录",
+                            busy: busyAccountId == slot.id,
+                            busyTitle: "登录中…",
+                            prominent: true)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(busyAccountId != nil)
+                }
                 Button {
                     Task { await invokeSlotLogout(module, slot) }
                 } label: {
                     capsuleLabel(
                         "退出", busy: busyAccountId == slot.id,
+                        busyTitle: "退出中…",
                         destructive: true)
                 }
                 .buttonStyle(.plain)
@@ -614,6 +764,7 @@ struct MineView: View {
                     capsuleLabel(
                         slot.needsRelogin ? "重新登录" : "登录",
                         busy: busyAccountId == slot.id,
+                        busyTitle: "登录中…",
                         prominent: true)
                 }
                 .buttonStyle(.plain)
@@ -626,7 +777,11 @@ struct MineView: View {
         _ module: InstalledModule, _ slot: ModuleAccountSlot
     ) async {
         guard let provider = moduleStore.provider(for: module.id)
-        else { return }
+        else {
+            presentLoginNotice(
+                "模块「\(module.name)」当前不可用，无法打开\(slot.name)登录。")
+            return
+        }
         busyAccountId = slot.id
         defer { busyAccountId = nil }
         do {
@@ -634,8 +789,7 @@ struct MineView: View {
             handleLoginResult(
                 result, module: module, accountId: slot.id)
         } catch {
-            loginNotice = LoginNotice(
-                text: "\(slot.name)登录唤起失败：\(error)")
+            presentLoginNotice("\(slot.name)登录唤起失败：\(error)")
         }
     }
 
@@ -643,7 +797,11 @@ struct MineView: View {
         _ module: InstalledModule, _ slot: ModuleAccountSlot
     ) async {
         guard let provider = moduleStore.provider(for: module.id)
-        else { return }
+        else {
+            presentLoginNotice(
+                "模块「\(module.name)」当前不可用，无法退出\(slot.name)。")
+            return
+        }
         busyAccountId = slot.id
         defer { busyAccountId = nil }
         do {
@@ -681,8 +839,7 @@ struct MineView: View {
             }
             await refreshLoginProfile()
         } catch {
-            loginNotice = LoginNotice(
-                text: "\(slot.name)退出失败：\(error)")
+            presentLoginNotice("\(slot.name)退出失败：\(error)")
         }
     }
 
@@ -690,8 +847,7 @@ struct MineView: View {
     /// 日记只记模块 id 与命令名，不记返回内容
     private func invokeLogin(_ module: InstalledModule) async {
         guard let provider = moduleStore.provider(for: module.id) else {
-            loginNotice = LoginNotice(
-                text: "模块「\(module.name)」当前不可用，无法打开登录。"
+            presentLoginNotice("模块「\(module.name)」当前不可用，无法打开登录。"
             )
             return
         }
@@ -705,8 +861,7 @@ struct MineView: View {
             handleLoginResult(result, module: module)
         } catch {
             Haptics.error()
-            loginNotice = LoginNotice(
-                text: "模块「\(module.name)」登录唤起失败：\(error)"
+            presentLoginNotice("模块「\(module.name)」登录唤起失败：\(error)"
             )
         }
     }
@@ -725,8 +880,7 @@ struct MineView: View {
                 || (dict["skipLoginPage"] as? Bool) == true
                 || (dict["doNotOpen"] as? Bool) == true {
                 Haptics.success()
-                loginNotice = LoginNotice(
-                    text: "模块「\(module.name)」已登录，无需重复登录。"
+                presentLoginNotice("模块「\(module.name)」已登录，无需重复登录。"
                 )
                 Task { await refreshLoginProfile() }
                 return
@@ -738,7 +892,6 @@ struct MineView: View {
                 // 登录关页必调 pullSession（去 history
                 // 门控）：无历史能力的模块也要把登录会
                 // 话与 cookie 交回去
-                syncAfterLoginId = module.id
                 // 多账号：accountId 以槽位传入为准，
                 // 登录返回自带 accountId/platform 兜底；
                 // 关页 pullSession 必须带回（三平台缺
@@ -755,22 +908,28 @@ struct MineView: View {
                     cookieDomains: JSON.dictStringArray(
                         dict["cookieDomains"])
                 )
-                lastLoginSession = target.session
-                loginWebTarget = target
+                if loginWebTarget != nil {
+                    // 已有登录页在呈现：排队等关页后
+                    // 链式打开，不覆盖丢弃
+                    pendingLoginTarget = (target, module.id)
+                } else {
+                    syncAfterLoginId = module.id
+                    lastLoginSession = target.session
+                    loginWebTarget = target
+                }
                 return
             }
             let text = JSON.dictString(dict["message"])
             if !text.isEmpty {
-                loginNotice = LoginNotice(text: text)
+                presentLoginNotice(text)
                 return
             }
         }
         if let text = result as? String, !text.isEmpty {
-            loginNotice = LoginNotice(text: text)
+            presentLoginNotice(text)
             return
         }
-        loginNotice = LoginNotice(
-            text: "模块「\(module.name)」的登录流程已唤起。"
+        presentLoginNotice("模块「\(module.name)」的登录流程已唤起。"
         )
     }
 
@@ -782,30 +941,46 @@ struct MineView: View {
             profileRefreshPending = true
             return
         }
-        refreshingProfile = true
-        defer { refreshingProfile = false }
-        await refreshLoginProfileOnce()
-        while profileRefreshPending {
+        // 收尾窗口内新请求只记了 pending 时靠
+        // 循环末尾复查补跑，不把 pending 留成
+        // 死标记等下一次触发
+        while true {
+            refreshingProfile = true
             profileRefreshPending = false
             await refreshLoginProfileOnce()
+            refreshingProfile = false
+            if !profileRefreshPending { break }
         }
     }
 
     private func refreshLoginProfileOnce() async {
+        // 捕获本轮源：切源后旧刷新在途结果不许
+        // 写回新源账号卡（await 后校验，见下）
+        let sourceId = moduleStore.currentSourceId
+        let modules = loginModules
+        if modules.isEmpty {
+            loggedInProfile = nil
+            socialProvider = nil
+            loggedInModuleIds = []
+            accountSlots = []
+            accountSlotsStale = false
+            profileKnown = false
+            profileRefreshFailed = false
+            return
+        }
         // 逐个查完（不再首个已登录就返回）：顶部资料
         // 取第一个已登录的，同时收集全部已登录模块
         // id 给退出登录入口门控
         var firstProfile: ModuleAccountProfile?
         var firstSocialProvider: ModuleProvider?
         var loggedInIds: Set<String> = []
-        for module in loginModules {
+        var obtainedProfile: ModuleAccountProfile?
+        for module in modules {
             guard let provider = moduleStore.provider(for: module.id)
             else { continue }
             guard let profile = await provider.accountProfile()
             else { continue }
-            if !profile.accounts.isEmpty {
-                accountSlots = profile.accounts
-            }
+            obtainedProfile = profile
             if profile.loggedIn {
                 loggedInIds.insert(module.id)
                 if firstProfile == nil {
@@ -818,6 +993,29 @@ struct MineView: View {
                 }
             }
         }
+        // await 期间已切源：本轮是旧源结果，整轮
+        // 丢弃不写状态；切源触发的刷新已记
+        // pending，refreshLoginProfile 会补跑一轮
+        guard moduleStore.currentSourceId == sourceId
+        else { return }
+        guard let obtainedProfile else {
+            // 查不到（provider 不可用/status 无返回）：
+            // 保留上次已知态不冲掉；从未查到则保持
+            // 未知占位，槽位标「状态待确认」
+            profileRefreshFailed = true
+            if profileKnown, !accountSlots.isEmpty {
+                accountSlotsStale = true
+            }
+            return
+        }
+        profileKnown = true
+        profileRefreshFailed = false
+        accountSlotsStale = false
+        // 槽位以本轮 status 为准：多账号源本轮没给
+        // accounts 就清掉旧槽位，不留过期行；
+        // 非多账号源恒清
+        accountSlots = modules[0].manifest?.hasMultiAccount == true
+            ? obtainedProfile.accounts : []
         // 本地关注增量跨刷新保留（见
         // followingCountDelta 注释）
         if var profile = firstProfile,
@@ -836,10 +1034,6 @@ struct MineView: View {
             followingCountDelta = 0
             followingCountBaseline = nil
         }
-        if loginModules.isEmpty
-            || loginModules[0].manifest?.hasMultiAccount != true {
-            accountSlots = []
-        }
         loggedInProfile = firstProfile
         socialProvider = firstSocialProvider
         loggedInModuleIds = loggedInIds
@@ -852,8 +1046,7 @@ struct MineView: View {
     @MainActor
     private func invokeLogout(_ module: InstalledModule) async {
         guard let provider = moduleStore.provider(for: module.id) else {
-            loginNotice = LoginNotice(
-                text: "模块「\(module.name)」当前不可用，无法退出登录。"
+            presentLoginNotice("模块「\(module.name)」当前不可用，无法退出登录。"
             )
             return
         }
@@ -878,8 +1071,7 @@ struct MineView: View {
                 "退出登录清登录页 cookie：模块 \(module.id)（\(cleared ? "残留会话盒已清" : "无残留会话盒")）"
             )
             await refreshLoginProfile()
-            loginNotice = LoginNotice(
-                text: loggedOut
+            presentLoginNotice(loggedOut
                     ? "已退出模块「\(module.name)」的账号。"
                     : "模块「\(module.name)」退出后状态未确认，请刷新查看账号状态。"
             )
@@ -887,8 +1079,7 @@ struct MineView: View {
             DiaryStore.shared.add(
                 "退出登录失败：模块 \(module.id)（\(error)）"
             )
-            loginNotice = LoginNotice(
-                text: "退出登录失败：\(error)"
+            presentLoginNotice("退出登录失败：\(error)"
             )
         }
     }
@@ -897,36 +1088,78 @@ struct MineView: View {
     /// 取回登录会话（pullSession），再自动同步一次
     /// 历史到本机
     private func handleLoginSheetDismiss() {
-        guard let moduleId = syncAfterLoginId else { return }
+        let moduleId = syncAfterLoginId
         syncAfterLoginId = nil
         let payload = lastLoginSession?.payload
         // payload 已取出（值拷贝），清登录页 cookie
         // 库与快照，不留旧会话给下次 pullSession
         lastLoginSession?.discard()
         lastLoginSession = nil
-        guard let module = loginModules.first(where: { $0.id == moduleId })
-        else { return }
-        Task {
-            if let provider = moduleStore.provider(for: module.id) {
-                _ = await provider.pullSession(payload: payload)
+        // 排队的下一个登录页链式打开
+        if let pending = pendingLoginTarget {
+            pendingLoginTarget = nil
+            syncAfterLoginId = pending.moduleId
+            lastLoginSession = pending.target.session
+            loginWebTarget = pending.target
+        }
+        guard let moduleId,
+              let module = moduleStore.modules
+                .first(where: { $0.id == moduleId })
+        else {
+            if moduleId != nil {
+                presentLoginNotice(
+                    "登录页已关闭，但未能确认登录结果，请查看账号状态。")
             }
+            flushQueuedLoginNotice()
+            return
+        }
+        Task {
+            // 关页必给结果文案（与资源页统一口径）：
+            // pullSession 非 loggedIn 不再静默
+            guard let provider = moduleStore.provider(
+                for: module.id) else {
+                presentLoginNotice(
+                    "登录页已关闭，但模块「\(module.name)」当前不可用，未能确认登录结果，请稍后查看账号状态。")
+                flushQueuedLoginNotice()
+                return
+            }
+            let session = await provider.pullSession(
+                payload: payload)
+            var loggedIn = (session?["loggedIn"] as? Bool) == true
             // 关页后刷新顶部资料（2.2.20）：刚登上的
             // 账号头像 + 名字立即显示出来
             await refreshLoginProfile()
-            if loggedInModuleIds.contains(module.id) {
+            if loggedInModuleIds.contains(module.id)
+                || (module.id == moduleStore.currentSourceId
+                    && accountSlots.contains(where: \.loggedIn)) {
+                loggedIn = true
+            }
+            if loggedIn {
                 Haptics.success()
+                // 登录后自动同步一次（只认 history 能力，
+                // 无账号同步的源不触发）；同步结果前
+                // 缀登录成功，一条文案说清两件事
+                if module.manifest?.hasHistoryCapability == true {
+                    await invokeSyncHistory(
+                        module,
+                        noticePrefix: "模块「\(module.name)」登录成功。")
+                } else {
+                    presentLoginNotice(
+                        "模块「\(module.name)」登录成功。")
+                }
+            } else {
+                presentLoginNotice(
+                    "未确认模块「\(module.name)」登录成功：如已在登录页完成登录，请稍后查看账号状态；未完成可重新登录。")
             }
-            // 登录后自动同步一次（只认 history 能力，
-            // 无账号同步的源不触发）
-            if module.manifest?.hasHistoryCapability == true {
-                await invokeSyncHistory(module)
-            }
+            flushQueuedLoginNotice()
         }
     }
 
     /// 同步历史：共享入口 HistorySyncRunner（与资源
     /// 页、安卓 syncHistory 同一条逻辑）
-    private func invokeSyncHistory(_ module: InstalledModule) async {
+    private func invokeSyncHistory(
+        _ module: InstalledModule, noticePrefix: String = ""
+    ) async {
         syncingModuleId = module.id
         defer { syncingModuleId = nil }
         let text = await HistorySyncRunner.run(
@@ -934,7 +1167,7 @@ struct MineView: View {
             provider: moduleStore.provider(for: module.id),
             historyStore: historyStore
         )
-        loginNotice = LoginNotice(text: text)
+        presentLoginNotice(noticePrefix + text)
     }
 
     /// 账号状态（修复轮 37）：单入口模块没有自有登录
@@ -943,8 +1176,7 @@ struct MineView: View {
     /// 记只记登录与否，不记账号名
     private func invokeAccountStatus(_ module: InstalledModule) async {
         guard let provider = moduleStore.provider(for: module.id) else {
-            loginNotice = LoginNotice(
-                text: "模块「\(module.name)」当前不可用，无法查询状态。"
+            presentLoginNotice("模块「\(module.name)」当前不可用，无法查询状态。"
             )
             return
         }
@@ -954,15 +1186,13 @@ struct MineView: View {
             DiaryStore.shared.add(
                 "账号状态查询：模块 \(module.id)（\(summary.hasPrefix("已登录") ? "已登录" : "未登录")）"
             )
-            loginNotice = LoginNotice(
-                text: "模块「\(module.name)」账号状态：\(summary)。"
+            presentLoginNotice("模块「\(module.name)」账号状态：\(summary)。"
                     + (summary == "未登录"
                         ? "登录请在模块自己的登录页完成。"
                         : "")
             )
         } else {
-            loginNotice = LoginNotice(
-                text: "模块「\(module.name)」没有返回账号状态。"
+            presentLoginNotice("模块「\(module.name)」没有返回账号状态。"
             )
         }
     }
@@ -1138,12 +1368,12 @@ struct PlaybackSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                     HStack {
-                        Button("检测连接") { runDiaryValidation() }
+                        Button(diaryConnChecking ? "检测中…" : "检测连接") { runDiaryValidation() }
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                             .disabled(diaryConnChecking)
                         Spacer()
-                        Button("立即上报全部日记") { runDiaryManualUpload() }
+                        Button(diaryUploadBusy ? "上报中…" : "立即上报全部日记") { runDiaryManualUpload() }
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                             .disabled(diaryUploadBusy)

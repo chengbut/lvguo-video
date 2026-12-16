@@ -3351,9 +3351,11 @@ final class PlaybackEngine: ObservableObject {
         timeControlObservation = player.observe(\AVPlayer.timeControlStatus, options: [.new]) { [weak self] player, _ in
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.isPlaying = player.timeControlStatus == .playing
-                self.isStalled = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                let playingNow = player.timeControlStatus == .playing
+                if self.isPlaying != playingNow { self.isPlaying = playingNow }
+                let stalledNow = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
                     && self.intentToPlay
+                if self.isStalled != stalledNow { self.isStalled = stalledNow }
                 if player.timeControlStatus == .paused,
                    self.intentToPlay,
                    player.currentItem?.status == .readyToPlay,
@@ -6433,11 +6435,18 @@ final class PlaybackEngine: ObservableObject {
         time: Double, duration: Double, buffered: Double, playing: Bool
     ) {
         guard activeKernel == .software else { return }
-        if duration.isFinite, duration > 0 {
+        // 掉帧修复：软件内核进度约 10Hz 回调，@Published
+        // 无等值去重、同值重写也失效整页。时长/缓冲/播放态
+        // 只在真变化时发布，位置量化到 0.25 秒（10Hz→4Hz，
+        // 弹幕本地插值、进度条拖动量化本就是 0.25 秒）
+        if duration.isFinite, duration > 0,
+           abs(self.duration - duration) > 0.01 {
             self.duration = duration
         }
-        bufferedPosition = buffered
-        isPlaying = playing
+        if abs(bufferedPosition - buffered) >= 0.5 {
+            bufferedPosition = buffered
+        }
+        if isPlaying != playing { isPlaying = playing }
         // seek 在飞时远离目标的进度是 seek 前的旧
         // 位置（日记 311：seek 35.867 后位置跳
         // 103）：不采纳、不写历史、不触发片尾/A-B，
@@ -6445,10 +6454,14 @@ final class PlaybackEngine: ObservableObject {
         // 入目标 2 秒内解除，6 秒超时兜底回原位）
         if softwareSeekInFlight,
            abs(time - softwareSeekIssuedTarget) > 2 {
-            currentTime = softwareSeekLatestTarget
+            if abs(currentTime - softwareSeekLatestTarget) > 0.01 {
+                currentTime = softwareSeekLatestTarget
+            }
             return
         }
-        currentTime = time
+        if abs(currentTime - time) >= 0.25 || time < currentTime {
+            currentTime = time
+        }
         // seek 落地探测（优化轮 ㉔）：内核 seek 完成
         // 回调没来时，位置进入目标 2 秒内也算落地
         if softwareSeekInFlight,
@@ -7712,15 +7725,33 @@ final class PlaybackEngine: ObservableObject {
     }
 
     func togglePlayPause() {
-        if activeKernel == .software {
-            if isPlaying { pause() } else { play() }
+        // 统一按播放意图分流，与图标口径一致
+        // （isPaused = !intentToPlay）：旧版软件内核
+        // 按 isPlaying、系统内核按 timeControlStatus，
+        // 加载/缓冲中意图在播但实际未播时图标显暂停
+        // 键、点按却走 play() 空转，假活点不动。现
+        // 意图在播点按即 pause()（意图落假、图标翻
+        // 播放键），意图暂停点按即 play()，双内核同路
+        // 终局态特判（核验修复）：播完/失败时意图多半
+        // 还在播，旧路第一下只 pause() 翻意图、画面毫
+        // 无动作，第二下 play() 又落在片尾/死会话上空
+        // 转。失败态直接走手动重试（先立意图，retry
+        // 的 load 才带 autoplay；play() 对死会话本就
+        // 空转，见 play 的 .failed 守卫）；播完态回片
+        // 头重播（seek 清 playbackEnded，onEnded 已在
+        // 播完当刻触发过、连播路径不受影响）。缓冲中
+        // 不进特判，仍是意图在播点按即暂停
+        if phase == .failed {
+            intentToPlay = true
+            retryFromUI(fromStart: false)
             return
         }
-        if player.timeControlStatus == .playing || intentToPlay && isStalled {
-            pause()
-        } else {
+        if playbackEnded {
+            seek(to: 0)
             play()
+            return
         }
+        if intentToPlay { pause() } else { play() }
     }
 
     var isPaused: Bool { !intentToPlay }
@@ -9128,6 +9159,9 @@ final class PlaybackEngine: ObservableObject {
 
     /// 手动重试：清恢复预算，重新走取址（没有取址器时重开当前请求）
     func retryFromUI(fromStart: Bool) {
+        // 手动重试即播放意图（failNow 已清意图，
+        // 不立则重试装载成暂停态还要再点播放）
+        intentToPlay = true
         recoveryAttempts = 0
         recoveryRefreshes = 0
         recovering = false
@@ -9176,23 +9210,33 @@ final class PlaybackEngine: ObservableObject {
         // 不触发片尾/A-B/停滞判定，位置钉在目标位
         if let seekTarget = avSeekTarget,
            abs(position - seekTarget) > 2 {
-            currentTime = seekTarget
+            if abs(currentTime - seekTarget) > 0.01 {
+                currentTime = seekTarget
+            }
             if let item = player.currentItem {
                 let itemDuration = item.duration.seconds
-                if itemDuration.isFinite {
+                if itemDuration.isFinite,
+                   abs(duration - itemDuration) > 0.01 {
                     duration = itemDuration
                 }
             }
             return
         }
-        currentTime = position
+        if abs(currentTime - position) >= 0.25
+            || position < currentTime {
+            currentTime = position
+        }
         if let item = player.currentItem {
             let itemDuration = item.duration.seconds
-            if itemDuration.isFinite {
+            if itemDuration.isFinite,
+               abs(duration - itemDuration) > 0.01 {
                 duration = itemDuration
             }
             if let range = item.loadedTimeRanges.last?.timeRangeValue {
-                bufferedPosition = (range.start + range.duration).seconds
+                let buffered = (range.start + range.duration).seconds
+                if abs(bufferedPosition - buffered) >= 0.5 {
+                    bufferedPosition = buffered
+                }
             }
         }
         progressTick += 1
@@ -9234,20 +9278,23 @@ final class PlaybackEngine: ObservableObject {
     }
 
     private func updateNetworkSpeed() {
-        guard let event = player.currentItem?.accessLog()?.events.last else {
-            networkSpeedText = ""
-            return
+        var text = ""
+        if let event = player.currentItem?.accessLog()?.events.last {
+            let bytesPerSecond = event.observedBitrate / 8
+            if bytesPerSecond >= 1024 * 1024 {
+                text = String(
+                    format: "%.1f MB/s",
+                    bytesPerSecond / 1024 / 1024
+                )
+            } else if bytesPerSecond > 0 {
+                text = String(
+                    format: "%.0f KB/s", bytesPerSecond / 1024
+                )
+            }
         }
-        let bytesPerSecond = event.observedBitrate / 8
-        guard bytesPerSecond > 0 else {
-            networkSpeedText = ""
-            return
-        }
-        if bytesPerSecond >= 1024 * 1024 {
-            networkSpeedText = String(format: "%.1f MB/s", bytesPerSecond / 1024 / 1024)
-        } else {
-            networkSpeedText = String(format: "%.0f KB/s", bytesPerSecond / 1024)
-        }
+        // 同值不发布：网速文本挂在引擎对象上，每秒同值
+        // 重写会失效整个播放页/推荐流格子
+        if networkSpeedText != text { networkSpeedText = text }
     }
 
     // MARK: 音轨 / 字幕

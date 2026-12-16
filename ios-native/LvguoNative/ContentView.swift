@@ -228,11 +228,17 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
             if let panGesture {
                 installedOn?.removeGestureRecognizer(panGesture)
             }
-            let gesture = UIPanGestureRecognizer(
+            let gesture = TabBarPanGestureRecognizer(
                 target: self, action: #selector(handlePan(_:))
             )
             gesture.delegate = self
             gesture.cancelsTouchesInView = true
+            // 点按优先：begin 前不延迟按钮按下反馈；
+            // 横向位移 15pt 内子类不喂 touchesMoved、
+            // pan 停在 .possible 不取消按钮触摸，点按
+            // 不被吃；满 15pt 且横向占优才 begin 横滑
+            gesture.delaysTouchesBegan = false
+            gesture.delaysTouchesEnded = true
             tabBar.addGestureRecognizer(gesture)
             panGesture = gesture
             installedOn = tabBar
@@ -345,16 +351,24 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
         @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
             let translation = gesture.translation(in: gesture.view)
             // 滑动中：相邻按钮随进度动态缩放，外框不动
-            if gesture.state == .changed {
+            if gesture.state == .began
+                || gesture.state == .changed {
                 applyScales(
                     progress: max(-1, min(1, translation.x / 80)),
                     animated: false
                 )
                 return
             }
-            guard gesture.state == .ended
-                || gesture.state == .cancelled
-                || gesture.state == .failed else { return }
+            // 只有 .ended（手指正常松开）才切页签；
+            // .cancelled/.failed 是系统打断/判定失败，
+            // 只弹性回位，不许拿打断当松手误切页签
+            guard gesture.state == .ended else {
+                if gesture.state == .cancelled
+                    || gesture.state == .failed {
+                    applyScales(progress: 0, animated: true)
+                }
+                return
+            }
             let velocity = gesture.velocity(in: gesture.view)
             let step: Int
             if translation.x < -40 || velocity.x < -500 {
@@ -382,6 +396,15 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
         ) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer
             else { return true }
+            // 子类已保证横向位移满 15pt 才 begin，这里
+            // 按位移方向复核，不再只看瞬时速度（被扣住
+            // 的 touchesMoved 补喂后速度估算可能失真、
+            // 误杀真横滑）；位移不够时回落速度判定
+            let translation = pan.translation(in: pan.view)
+            if abs(translation.x) >= 15 {
+                return abs(translation.x)
+                    > abs(translation.y) * 1.2
+            }
             let velocity = pan.velocity(in: pan.view)
             return abs(velocity.x) > abs(velocity.y) * 1.5
         }
@@ -392,5 +415,59 @@ private struct TabBarSwipeInstaller: UIViewControllerRepresentable {
         ) -> Bool {
             false
         }
+    }
+}
+
+/// 底栏横滑专用 pan：横向位移满 15pt 且横向占优
+/// 前不把 touchesMoved 喂给 pan 本体，手势停在
+/// .possible、cancelsTouchesInView 不触发——手指
+/// 点按时轻微漂移（旧版 pan 约 10pt 即 begin 并
+/// 取消按钮触摸，位移 <40 又不切页签，点按被
+/// 吞）不再吃掉页签点按；滑够门槛才 begin 横滑
+/// 切页签，功能不变
+private final class TabBarPanGestureRecognizer:
+    UIPanGestureRecognizer {
+    private var startLocation: CGPoint?
+
+    override func touchesBegan(
+        _ touches: Set<UITouch>, with event: UIEvent
+    ) {
+        startLocation = touches.first?.location(in: view)
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesMoved(
+        _ touches: Set<UITouch>, with event: UIEvent
+    ) {
+        if state == .possible,
+           let startLocation,
+           let touch = touches.first {
+            let location = touch.location(in: view)
+            let dx = location.x - startLocation.x
+            let dy = location.y - startLocation.y
+            // 没滑够/纵向占优：不喂 pan，点按不取消
+            guard abs(dx) >= 15,
+                  abs(dx) > abs(dy) * 1.5 else { return }
+        }
+        super.touchesMoved(touches, with: event)
+    }
+
+    override func touchesEnded(
+        _ touches: Set<UITouch>, with event: UIEvent
+    ) {
+        startLocation = nil
+        super.touchesEnded(touches, with: event)
+    }
+
+    override func touchesCancelled(
+        _ touches: Set<UITouch>, with event: UIEvent
+    ) {
+        startLocation = nil
+        super.touchesCancelled(touches, with: event)
+    }
+
+    override func reset() {
+        startLocation = nil
+        super.reset()
     }
 }

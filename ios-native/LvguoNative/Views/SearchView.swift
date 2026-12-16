@@ -50,15 +50,30 @@ struct SearchView: View {
                         Text(errorText)
                             .font(.footnote)
                             .foregroundStyle(.red)
+                        Button("重试") {
+                            Task { await loadFirst() }
+                        }
+                        .font(.footnote.weight(.medium))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else if items.isEmpty {
-                    // 空状态统一（修复轮 15，UI-2）
-                    ContentUnavailableView(
-                        "没有找到相关内容",
-                        systemImage: "magnifyingglass",
-                        description: Text("换个关键词试试。")
-                    )
+                    // 空状态统一（修复轮 15，UI-2）；
+                    // 带重试（源偶发空响应时不用重打词）
+                    VStack(spacing: 4) {
+                        ContentUnavailableView(
+                            "没有找到相关内容",
+                            systemImage: "magnifyingglass",
+                            description: Text("换个关键词试试。")
+                        )
+                        Button("重试") {
+                            Task { await loadFirst() }
+                        }
+                        .font(.footnote.weight(.medium))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
                 } else if let provider = store.currentProvider() {
@@ -73,7 +88,16 @@ struct SearchView: View {
                                 .lineLimit(2)
                             Spacer()
                             Button("重试") {
-                                Task { await loadMore() }
+                                // hasMore 已假（warning 态）
+                                // 时 loadMore 会被 guard
+                                // 吞掉，改重拉第一页
+                                Task {
+                                    if hasMore {
+                                        await loadMore()
+                                    } else {
+                                        await loadFirst()
+                                    }
+                                }
                             }
                             .font(.footnote.weight(.medium))
                             .frame(minWidth: 44, minHeight: 44)
@@ -125,6 +149,24 @@ struct SearchView: View {
                         .contentShape(Capsule())
                         .disabled(loadingMore)
                     }
+                } else {
+                    // 有结果但站源已不可用（模块被卸/
+                    // 换源）：给文案 + 重试，不留空白页
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("当前站源不可用")
+                            .font(.headline)
+                        Text(store.providerError()
+                            ?? "站源模块暂时不可用，换个站源或稍后重试。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Button("重试") {
+                            Task { await loadFirst() }
+                        }
+                        .font(.footnote.weight(.medium))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding()
@@ -139,6 +181,15 @@ struct SearchView: View {
         )
         .onSubmit(of: .search) {
             Task { await submit() }
+        }
+        // 清除 ×（query 变空）连结果一起清：回到
+        // 最近搜索，不留旧词结果顶在空搜索框下
+        .onChange(of: query) { _, newQuery in
+            if newQuery.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            ).isEmpty, !submittedQuery.isEmpty {
+                resetSearchResults()
+            }
         }
         // 输入变化即重跑联想任务：.task(id:) 自动取消
         // 上一轮（防抖睡眠中直接作废），快速输入不堆
@@ -286,10 +337,34 @@ struct SearchView: View {
         }
     }
 
+    /// 清空已提交搜索：结果/错误/分页全复位，
+    /// 在途请求靠代次作废（旧响应回来不许把已
+    /// 清掉的结果顶回来）
+    private func resetSearchResults() {
+        searchGeneration += 1
+        submittedQuery = ""
+        items = []
+        page = 1
+        hasMore = false
+        loading = false
+        loadingMore = false
+        errorText = nil
+        suggestions = []
+    }
+
     @MainActor
     private func submit() async {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, store.currentProvider() != nil else { return }
+        guard !text.isEmpty else { return }
+        // 站源不可用也要给文案，不静默吞掉这次提交
+        guard store.currentProvider() != nil else {
+            submittedQuery = text
+            items = []
+            hasMore = false
+            errorText = store.providerError()
+                ?? "当前站源不可用，换个站源或稍后重试。"
+            return
+        }
         // 提交即收联想并作废在途请求，结果区接管
         suggestionsGeneration += 1
         suggestions = []
@@ -304,9 +379,16 @@ struct SearchView: View {
 
     @MainActor
     private func loadFirst() async {
-        guard let provider = store.currentProvider() else { return }
+        guard let provider = store.currentProvider() else {
+            errorText = store.providerError()
+                ?? "当前站源不可用，换个站源或稍后重试。"
+            return
+        }
         searchGeneration += 1
         let generation = searchGeneration
+        // 新一轮第一页作废在途分页：先清 loadingMore，
+        // 旧 loadMore 的 defer 带代次守门不会误清新轮
+        loadingMore = false
         let queryText = submittedQuery
         let cacheKey = PageDataCache.searchKey(
             moduleId: provider.manifest.id, query: queryText
@@ -357,12 +439,20 @@ struct SearchView: View {
     private func loadMore() async {
         guard let provider = store.currentProvider(), hasMore, !loadingMore else { return }
         let queryText = submittedQuery
+        let generation = searchGeneration
         loadingMore = true
-        defer { loadingMore = false }
+        defer {
+            // 代次守门：换词/重搜后旧分页收尾不许清
+            // 新一轮 loadMore 的加载态
+            if generation == searchGeneration {
+                loadingMore = false
+            }
+        }
         do {
             let next = page + 1
             let result = try await provider.search(page: next, query: queryText)
-            guard submittedQuery == queryText else { return }
+            guard submittedQuery == queryText,
+                  generation == searchGeneration else { return }
             // 分页追加按 drama id 去重（与榜单 deduped
             // 同口径）：模块分页重叠时重复 id 进网格
             // 会让 ForEach 身份错乱、点错条目
@@ -376,6 +466,9 @@ struct SearchView: View {
                 urls: result.items.compactMap { CoverURL.make($0.coverURL) }
             )
         } catch {
+            // 已清搜索/已换词时旧失败不许顶回错误条
+            guard generation == searchGeneration,
+                  submittedQuery == queryText else { return }
             errorText = error.localizedDescription
         }
     }

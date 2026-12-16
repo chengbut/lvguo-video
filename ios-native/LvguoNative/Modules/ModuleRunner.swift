@@ -2755,6 +2755,7 @@ final class ModuleRuntimePool {
     /// pendingError，注册时立即兑现
     private final class Waiter {
         let id = UUID()
+        var priority = false
         var continuation: CheckedContinuation<Void, Error>?
         var claimed = false
         var pendingError: Error?
@@ -2777,7 +2778,21 @@ final class ModuleRuntimePool {
         timeout: TimeInterval? = nil
     ) async throws -> Any? {
         let effectiveTimeout = timeout ?? Self.callTimeout
-        let runtime = try await acquire()
+        // 首播优先：detail/resolveMedia 排队时优先
+        // 于 warmup/账号/首页刷新等后台调用唤醒，
+        // 切源扇出占满 4 槽时取址不排最后
+        let priority = function == "detail"
+            || function == "resolveMedia"
+        let acquireStart = Date()
+        let runtime = try await acquire(priority: priority)
+        let queueMs = Int(
+            Date().timeIntervalSince(acquireStart) * 1000
+        )
+        if priority, queueMs > 500 {
+            DiaryStore.shared.add(
+                "模块调用排队：\(function) 等槽 \(queueMs)ms"
+            )
+        }
         do {
             let result = try await raceCallTimeout(seconds: effectiveTimeout) {
                 try await runtime.call(function, arguments: arguments)
@@ -2937,10 +2952,17 @@ final class ModuleRuntimePool {
     }
 
     private func acquire(
-        isPrewarm: Bool = false
+        isPrewarm: Bool = false, priority: Bool = false
     ) async throws -> ModuleRuntime {
         while true {
             lock.lock()
+            // 有优先等待者时非优先调用不插队抢空闲
+            if !priority,
+               waiters.contains(where: { $0.priority && !$0.claimed }) {
+                lock.unlock()
+                try await waitForSlot(priority: priority)
+                continue
+            }
             if let entry = idle.popLast() {
                 lock.unlock()
                 return entry.runtime
@@ -2982,15 +3004,16 @@ final class ModuleRuntimePool {
                 }
             }
             lock.unlock()
-            try await waitForSlot()
+            try await waitForSlot(priority: priority)
         }
     }
 
     /// 等一个「名额有变」的信号：被 release/retire 唤醒
     /// 后回 acquire 循环重判；60 秒无人释放则超时抛错；
     /// Task 取消即从等待队列摘除（修复轮 15，N1）
-    private func waitForSlot() async throws {
+    private func waitForSlot(priority: Bool = false) async throws {
         let waiter = Waiter()
+        waiter.priority = priority
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 waiter.continuation = continuation
@@ -3004,7 +3027,11 @@ final class ModuleRuntimePool {
                     return
                 }
                 // 注册前先重判一次：信号可能在注册间隙已到
-                if !idle.isEmpty || created < limit {
+                // （非优先且有优先等待者时不抢，防空转）
+                if (!idle.isEmpty || created < limit),
+                   priority || !waiters.contains(
+                       where: { $0.priority && !$0.claimed }
+                   ) {
                     waiter.claimed = true
                     waiter.continuation = nil
                     lock.unlock()
@@ -3050,7 +3077,9 @@ final class ModuleRuntimePool {
 
     private func signalWaiter() {
         lock.lock()
-        guard let waiter = waiters.first(where: { !$0.claimed }),
+        guard let waiter = waiters.first(
+                  where: { !$0.claimed && $0.priority }
+              ) ?? waiters.first(where: { !$0.claimed }),
               let continuation = waiter.continuation else {
             lock.unlock()
             return

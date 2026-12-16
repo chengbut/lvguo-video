@@ -432,6 +432,12 @@ struct MediaVariant {
 struct WebNativeHints: Equatable {
     var version: Int = 0
     var platform: String = ""
+    /// 无边框路线（1.0.4）：embed=官方无边框播放器
+    /// （勿藏元素，只自动播放/最高清/全屏）、
+    /// lite=边框少的 lite 页（照常藏边框）、
+    /// page=原官方播放页；未知值归空按旧行为
+    var route: String = ""
+    var borderless: Bool = false
     var hideSelectors: [String] = []
     var playSelectors: [String] = []
     var qualitySelectors: [String] = []
@@ -566,6 +572,13 @@ struct WebNativeHints: Equatable {
         hints.version = 1
         hints.platform = JSON.dictString(dict["platform"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let route = JSON.dictString(dict["route"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        hints.route = ["embed", "lite", "page"]
+            .contains(route) ? route : ""
+        hints.borderless = JSON.dictBool(dict["borderless"])
+            || hints.route == "embed"
         hints.hideSelectors = selectors(
             dict["hideSelectors"], limit: 64)
         hints.playSelectors = selectors(dict["playSelectors"])
@@ -670,6 +683,14 @@ struct ExternalPlayback: Equatable {
     /// 原生化提示（三平台 1.0.3 nativeHints）：
     /// 内嵌页藏边框/自动播放/最高清/全屏，旧源 nil
     var nativeHints: WebNativeHints? = nil
+    /// 无边框路线（1.0.4 borderlessPlayback）：
+    /// webURL 是主路线地址（embed/lite/page），
+    /// fallbackURL 是原官方播放页，主路线加载
+    /// 失败/被拦（导航失败/HTTP>=400）宿主回退
+    /// 打开它，再不行官方 App 兜底不变
+    var route: String = ""
+    var borderless: Bool = false
+    var fallbackURL: URL? = nil
 
     static func parse(_ media: [String: Any]) -> ExternalPlayback? {
         // 三平台源形状：顶层 type/playbackType="external"
@@ -722,13 +743,15 @@ struct ExternalPlayback: Equatable {
             return ""
         }
         func url(_ keys: [String],
-                 topKeys: [String]? = nil) -> URL? {
-            for (index, source) in dicts.enumerated() {
+                 topKeys: [String]? = nil,
+                 sources: [[String: Any]]? = nil) -> URL? {
+            let pool = sources ?? dicts
+            for (index, source) in pool.enumerated() {
                 // 顶层兜底只认明确的网页字段：顶层 url
                 // 可能是流地址/伪协议，不当网页打开；
                 // 中间的 external 对象不是顶层，照常认
                 let isTop = nested != nil
-                    && index == dicts.count - 1
+                    && index == pool.count - 1
                 let useKeys = isTop ? (topKeys ?? keys) : keys
                 for key in useKeys {
                     let text = JSON.nativeText(source[key])
@@ -763,11 +786,36 @@ struct ExternalPlayback: Equatable {
                 if ext.appURL != nil { break }
             }
         }
+        // 主路线地址与原页回退分开认：1.0.4 主 url
+        // 在 url/pageUrl/webUrl（embed/lite），原页
+        // 在 fallbackUrl/originalPageUrl/fallbackWebUrl，
+        // 回退键绝不当主地址（web 对象里只有回退键
+        // 时旧顺序会先命中回退、把无边框路线吞掉）。
+        // 顶层 url 可能是流地址仍不认；只有回退键
+        // 的旧形状最后拿回退当主地址照常打开
+        // web 对象在时主地址只认 web+顶层：external
+        // 对象给的是原页兜底，web 缺主 url 时不能
+        // 让它先于顶层主 url 命中、吞掉无边框路线
         ext.webURL = url(
-            ["webUrl", "webURL", "fallbackWebUrl",
-             "pageUrl", "url", "link"],
-            topKeys: ["webUrl", "webURL", "fallbackWebUrl",
-                      "pageUrl"])
+            ["webUrl", "webURL", "pageUrl", "url", "link"],
+            topKeys: ["webUrl", "webURL", "pageUrl"],
+            sources: webNested != nil
+                ? [webNested!, media] : nil)
+        ext.fallbackURL = url(
+            ["fallbackUrl", "originalPageUrl",
+             "fallbackWebUrl"],
+            topKeys: ["fallbackUrl", "originalPageUrl",
+                      "fallbackWebUrl"])
+        if let fallback = ext.fallbackURL,
+           !["http", "https"].contains(
+               fallback.scheme?.lowercased() ?? "")
+               || fallback == ext.webURL {
+            ext.fallbackURL = nil
+        }
+        if ext.webURL == nil {
+            ext.webURL = ext.fallbackURL
+            ext.fallbackURL = nil
+        }
         ext.platform = firstText(
             ["platformName", "platform", "accountId"])
         ext.qualityLabel = firstText(
@@ -806,6 +854,18 @@ struct ExternalPlayback: Equatable {
                 && JSON.dictString(media["type"])
                     .lowercased().contains("web")
         ext.nativeHints = WebNativeHints.parse(dicts: dicts)
+        let route = firstText(["route"]).lowercased()
+        ext.route = ["embed", "lite", "page"]
+            .contains(route) ? route
+            : (ext.nativeHints?.route ?? "")
+        ext.borderless = dicts.contains {
+            JSON.dictBool($0["borderless"])
+        } || ext.route == "embed"
+            || (ext.nativeHints?.borderless ?? false)
+        // 路线与回退对不上不硬凑：page 路线主地址
+        // 本就是原页，回退与主地址相同已在上面剔除；
+        // embed/lite 没给回退就只播主路线、失败摆
+        // 错误页重试，不猜原页地址
         guard ext.appURL != nil || ext.webURL != nil
         else { return nil }
         return ext

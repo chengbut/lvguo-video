@@ -169,6 +169,12 @@ final class ModuleStore: ObservableObject {
         if wasDisabled { reload() }
         scheduleNonCurrentPoolRelease()
         prewarmCurrentRuntime()
+        // 切源当刻就排模块 warmup（延后 2.5 秒让
+        // 首页首载先跑）：旧版只在进首页 onAppear
+        // 触发，与分类/第一页/详情取址同刻挤 4
+        // 实例池，首播排队；排队标记先占，进首页
+        // 的重复触发被节流挡下不双发
+        warmupCurrentModuleInBackground(delay: 2.5)
     }
 
     /// 非当前模块池延迟释放（夜班精简）：旧版切走
@@ -416,7 +422,7 @@ final class ModuleStore: ObservableObject {
     /// 推荐首屏缓存预热，首开直接命中）。不阻塞
     /// 首页加载、失败静默；同模块 5 分钟节流，
     /// 切源后新当前模块首次进首页照常预热
-    func warmupCurrentModuleInBackground() {
+    func warmupCurrentModuleInBackground(delay: TimeInterval = 0) {
         guard let provider = currentProvider() else { return }
         let id = provider.manifest.id
         guard !warmupInFlight.contains(id) else { return }
@@ -425,6 +431,18 @@ final class ModuleStore: ObservableObject {
         warmupInFlight.insert(id)
         lastWarmupAt[id] = Date()
         Task { [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(delay * 1_000_000_000)
+                )
+                // 延后期间又切走：旧源 warmup 不跑，
+                // 不与新源抢网络；节流账一并退回
+                if self?.currentSourceId != id {
+                    self?.lastWarmupAt[id] = nil
+                    self?.warmupInFlight.remove(id)
+                    return
+                }
+            }
             await provider.warmup()
             self?.warmupInFlight.remove(id)
         }

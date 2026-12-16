@@ -198,14 +198,24 @@ final class CoverImageCache {
                 await Self.downloadGate.acquire(
                     highPriority: priority == .userInitiated
                 )
-                let downloaded = await Self.downloadDecoded(
-                    url, maxPixelSize: maxPixelSize
-                )
-                Self.downloadGate.release()
-                if let downloaded {
-                    image = downloaded.image
-                    // 只落盘能解出图的数据，错误页不进缓存
-                    Self.storeDiskData(downloaded.data, for: url)
+                // 排队期间被取消（快滑/切类预取作废）：
+                // 拿到名额也不再下载，把闸门让给可见格
+                if Task.isCancelled {
+                    Self.downloadGate.release()
+                } else {
+                    let downloaded = await Self.downloadDecoded(
+                        url, maxPixelSize: maxPixelSize
+                    )
+                    Self.downloadGate.release()
+                    if let downloaded {
+                        image = downloaded.image
+                        // 只落盘能解出图的数据，错误页不进
+                        // 缓存；落盘丢后台，不阻塞上屏淡入
+                        let data = downloaded.data
+                        Task.detached(priority: .background) {
+                            Self.storeDiskData(data, for: url)
+                        }
+                    }
                 }
             }
             // 回填内存缓存在任务内完成：等待者醒来前
@@ -561,6 +571,23 @@ struct CoverImageView: View {
 
     @State private var image: UIImage?
     @State private var fadedIn = false
+
+    init(
+        url: URL?, maxPixelSize: CGFloat = 384,
+        priority: TaskPriority = .userInitiated
+    ) {
+        self.url = url
+        self.maxPixelSize = maxPixelSize
+        self.priority = priority
+        // 命中内存缓存同步上屏：旧版初始 nil、等 .task
+        // 调度才赋值，滚动中每格先闪占位图标再换图，
+        // 多一轮 body+布局；同步初值零闪烁零等待
+        let cached = url.flatMap {
+            CoverImageCache.shared.image(for: $0)
+        }
+        _image = State(initialValue: cached)
+        _fadedIn = State(initialValue: cached != nil)
+    }
 
     var body: some View {
         ZStack {

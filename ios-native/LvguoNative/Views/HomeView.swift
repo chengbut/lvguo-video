@@ -6,6 +6,8 @@ struct HomeView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var appearance: AppearanceStore
     @EnvironmentObject private var blurState: CoverBlurState
+    @EnvironmentObject private var tabSelection: TabSelectionStore
+    @Environment(\.scenePhase) private var scenePhase
     /// 首页页头呈现的当前模块名字
     private var currentSourceName: String {
         store.currentModule?.name ?? "站源"
@@ -43,6 +45,25 @@ struct HomeView: View {
     @State private var prefetchedNextItems: [DramaItem] = []
     @State private var prefetchedNextHasMore = false
     @State private var prefetchingNext = false
+    /// 在途预拉的分类/页码与任务句柄：滚到尾部时
+    /// loadNextPage 等它到货直接消费，不再另发一
+    /// 条同页请求与预拉抢 JS 池（旧版预拉睡醒见
+    /// loadingMore 直接作废、直拉再等一整轮）
+    @State private var prefetchingCategory = ""
+    @State private var prefetchingPage = 0
+    @State private var prefetchNextTask: Task<Void, Never>?
+    /// 首屏填满进行中守卫（防 onAppear/点按重入）；
+    /// 代次/分类变了允许新填满接管，旧循环凭令牌
+    /// 自行退出，不堵新分类首屏
+    @State private var fillingGrid = false
+    @State private var fillingToken = 0
+    @State private var fillingGeneration = -1
+    @State private var fillingCategory = ""
+    /// 加载更多令牌：切分类/刷新换批时作废旧请求
+    /// 的 loadingMore 占用，旧请求回来凭代次丢弃、
+    /// 不许清掉新请求的加载态（旧版旧请求最长堵
+    /// 新分类尾格触发 20 秒）
+    @State private var loadingMoreToken = 0
     /// 左右滑切类别防连发：一次滑动只切一格
     @State private var lastCategorySwipe = Date.distantPast
     /// 第一页请求代次：连点分类/切源时旧请求后到不
@@ -57,6 +78,13 @@ struct HomeView: View {
     /// （搜索）时置位、流暂停；回到首页（根视图重新
     /// 出现）时复位恢复。只传给推荐流，网格不播不受影响
     @State private var navSuspended = false
+    /// 首页根视图是否可见（navSuspended 兜底自愈
+    /// 判定用）：推入子页/切标签时 onDisappear 置
+    /// 假，回到根视图 onAppear 置真
+    @State private var homeRootVisible = false
+    /// navSuspended 自愈任务代次：新一轮挂起作废
+    /// 上一轮的延迟复查
+    @State private var navSuspendGeneration = 0
     /// 冷启动首帧闸（首条无感播放）：推荐流首条撤
     /// 盖前，分类/第一页并行刷新与全量封面预取推
     /// 迟（封面只预取前 6 条），带宽与 JS 池只供
@@ -90,6 +118,7 @@ struct HomeView: View {
             )
             _items = State(initialValue: Self.deduped(cached.items))
             _itemsModuleId = State(initialValue: seedModuleId)
+            _page = State(initialValue: max(1, cached.page))
             _hasMore = State(initialValue: cached.hasMore)
             _loading = State(initialValue: false)
         } else {
@@ -102,6 +131,16 @@ struct HomeView: View {
     /// 首页的 categories + 第一页 catalogPage 两路——
     /// 冷启动慢模块不再让首页长时间转圈
     private static let homeCallTimeout: TimeInterval = 20
+
+    /// 网格首屏填满目标条数：源一页常只有 6 条
+    /// （绿果推荐实测截图），一屏 3 列约 9 格，首
+    /// 页上屏尾部触发立刻拉下一页、大胶囊转圈顶
+    /// 在首屏正中。第一页到货后串行续拉到 24 条
+    /// （约两屏半）再停，首屏一次显示齐全、滚动
+    /// 有缓冲；串行单路不扇出打源，最多续 6 页
+    /// 防小页源无限拉，失败即停不重试轰炸
+    private static let gridFillTarget = 24
+    private static let gridFillMaxExtraPages = 6
 
     /// 老版本宿主合成「推荐」的固定 id：分类交给源，
     /// 宿主不再合成；仅作一次性迁移——老缓存里摘除
@@ -172,6 +211,8 @@ struct HomeView: View {
                             }
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                             Spacer()
                         }
                     }
@@ -201,11 +242,33 @@ struct HomeView: View {
                 }
             }
             .onAppear {
+                homeRootVisible = true
                 navSuspended = false
                 // 进首页后台 warmup（抖音 1.0.8 预热
                 // 身份+推荐首屏缓存）：不阻塞加载，
                 // 同模块 5 分钟节流在 store 内收口
                 store.warmupCurrentModuleInBackground()
+            }
+            .onDisappear {
+                homeRootVisible = false
+            }
+            // navSuspended 兜底自愈：置位后延迟复查，
+            // 根视图仍可见说明导航没真推入（点按被
+            // simultaneous 手势吃掉、链接没触发），
+            // 复位防推荐流一直暂停；切回首页标签/
+            // 回前台时同样复查一轮
+            .onChange(of: navSuspended) { _, suspended in
+                if suspended { scheduleNavSuspendSelfHeal() }
+            }
+            .onChange(of: tabSelection.selected) { _, tab in
+                if tab == TabSelectionStore.home, navSuspended {
+                    scheduleNavSuspendSelfHeal()
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, navSuspended {
+                    scheduleNavSuspendSelfHeal()
+                }
             }
             // 紧凑自定义头（修复轮 15，UI-1）：系统大标题栏
             // 约 120pt、内容自屏幕约 21% 处才开始；隐藏
@@ -249,6 +312,8 @@ struct HomeView: View {
                 applyStationMode()
                 feedFirstFrameLifted = false
                 if itemsModuleId != newId {
+                    loadingMoreToken += 1
+                    loadingMore = false
                     items = []
                     itemsModuleId = newId
                     categories = []
@@ -257,6 +322,23 @@ struct HomeView: View {
                     hasMore = false
                 }
             }
+        }
+    }
+
+    /// navSuspended 兜底自愈：延迟复查仍挂起 +
+    /// 根视图可见 + 在首页标签 + App 前台才复位；
+    /// 真推入子页时根视图已消失（homeRootVisible
+    /// 为假），不误恢复子页背后的推荐流出声
+    private func scheduleNavSuspendSelfHeal() {
+        navSuspendGeneration += 1
+        let generation = navSuspendGeneration
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard generation == navSuspendGeneration,
+                  navSuspended, homeRootVisible,
+                  tabSelection.selected == TabSelectionStore.home,
+                  scenePhase == .active else { return }
+            navSuspended = false
         }
     }
 
@@ -327,7 +409,9 @@ struct HomeView: View {
     /// 模式导航透明：名字与按钮去玻璃底、白字投影
     /// 直接压画面（见 stationHeaderActions 同口径）
     private func floatingHeader(provider: ModuleProvider?) -> some View {
-        HStack(spacing: 8) {
+        // 间距 4：右侧圆钮命中框已扩到 44（视觉圆
+        // 36 居中），4+4 与旧版视觉间距 8 对齐
+        HStack(spacing: 4) {
             if shortVideoOn {
                 Text(currentSourceName)
                     .font(.subheadline.weight(.semibold))
@@ -337,13 +421,14 @@ struct HomeView: View {
                     .padding(.horizontal, 4)
                     .frame(height: 36)
             } else {
-                // 当前模块名字胶囊：与右侧按钮同高（36）
+                // 当前模块名字胶囊：与右侧按钮同高（36）。
+                // 纯展示不带 .interactive()，不冒充可点
                 Text(currentSourceName)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                     .padding(.horizontal, 12)
                     .frame(height: 36)
-                    .glassEffect(.clear.interactive(), in: Capsule())
+                    .glassEffect(.clear, in: Capsule())
             }
             Spacer()
             stationHeaderActions(floating: true, provider: provider)
@@ -361,34 +446,43 @@ struct HomeView: View {
     private func stationHeaderActions(
         floating: Bool, provider: ModuleProvider?
     ) -> some View {
-        HStack(spacing: 8) {
+        // 间距 0：各圆钮命中框 44、视觉圆 36/38
+        // 居中，圆间视觉间隙与旧版 spacing 8 对齐
+        HStack(spacing: 0) {
             // 封面模糊眼睛按钮（外观设置开启「封面模糊
             // 按钮」才出现）：切换会话模糊模式 全部 ↔ 关闭
             if appearance.blurCoversButton {
                 Button {
                     blurState.toggle()
                 } label: {
+                    // 视觉圆 36/38 不变，命中框统一扩到
+                    // 44×44（外层 frame + contentShape）
                     if floating, shortVideoOn {
                         Image(systemName: blurState.mode == "off"
                             ? "eye.slash" : "eye")
                             .foregroundStyle(.white)
                             .shadow(radius: 4)
                             .frame(width: 36, height: 36)
+                            .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     } else if floating {
                         Image(systemName: blurState.mode == "off"
                             ? "eye.slash" : "eye")
                             .frame(width: 36, height: 36)
                             .glassEffect(.clear.interactive(), in: Circle())
+                            .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     } else {
                         Image(systemName: blurState.mode == "off"
                             ? "eye.slash" : "eye")
                             .frame(width: 38, height: 38)
                             .glassEffect(.regular.interactive(), in: Circle())
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
                     }
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("封面模糊")
             }
             // 榜单入口（模块全适配）：走数据层双门控
             // rankingBoards（声明 rankings 能力且清单
@@ -406,16 +500,20 @@ struct HomeView: View {
                             .foregroundStyle(.white)
                             .shadow(radius: 4)
                             .frame(width: 36, height: 36)
+                            .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     } else if floating {
                         Image(systemName: "chart.bar")
                             .frame(width: 36, height: 36)
                             .glassEffect(.clear.interactive(), in: Circle())
+                            .frame(width: 44, height: 44)
                             .contentShape(Circle())
                     } else {
                         Image(systemName: "chart.bar")
                             .frame(width: 38, height: 38)
                             .glassEffect(.regular.interactive(), in: Circle())
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
                     }
                 }
                 .buttonStyle(.plain)
@@ -434,19 +532,24 @@ struct HomeView: View {
                         .foregroundStyle(.white)
                         .shadow(radius: 4)
                         .frame(width: 36, height: 36)
+                        .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 } else if floating {
                     Image(systemName: "magnifyingglass")
                         .frame(width: 36, height: 36)
                         .glassEffect(.clear.interactive(), in: Circle())
+                        .frame(width: 44, height: 44)
                         .contentShape(Circle())
                 } else {
                     Image(systemName: "magnifyingglass")
                         .frame(width: 38, height: 38)
                         .glassEffect(.regular.interactive(), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("搜索")
             // 推入搜索页 = 离开推荐流（修复轮 18）：
             // 点按同时置导航挂起，流暂停；返回时
             // HomeView.onAppear 复位恢复
@@ -463,7 +566,9 @@ struct HomeView: View {
     /// 与悬浮页头同口径——底部 Tab 已标「首页」，页
     /// 头标题纯占高，删后其余控件整体上移
     private func headerRow(provider: ModuleProvider?) -> some View {
-        HStack(spacing: 8) {
+        // 间距 5：右侧圆钮命中框 44（视觉圆 38
+        // 居中），与旧版视觉间距对齐
+        HStack(spacing: 5) {
             // 当前模块名字；搜索按钮保留原位（右侧不动）
             Text(currentSourceName)
                 .font(.headline)
@@ -500,20 +605,26 @@ struct HomeView: View {
                             Button {
                                 selectCategory(category.id)
                             } label: {
+                                // 视觉胶囊高 34 不变，命中框
+                                // 扩到 44（玻璃收进 label 内，
+                                // 外层 frame + contentShape
+                                // 才是按钮的真实命中区）
                                 Text(category.name)
                                     .font(.subheadline.weight(
                                         selectedCategory == category.id ? .semibold : .regular
                                     ))
                                     .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
+                                    .frame(minHeight: 34)
+                                    .glassEffect(
+                                        selectedCategory == category.id
+                                            ? .regular.tint(.white.opacity(0.35))
+                                            : .regular,
+                                        in: Capsule()
+                                    )
+                                    .frame(minHeight: 44)
+                                    .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
-                            .glassEffect(
-                                selectedCategory == category.id
-                                    ? .regular.tint(.white.opacity(0.35))
-                                    : .regular,
-                                in: Capsule()
-                            )
                             .id(category.id)
                         }
                     }
@@ -536,7 +647,9 @@ struct HomeView: View {
                     Button("重试") {
                         Task { await refreshHomeManually() }
                     }
-                        .font(.footnote)
+                    .font(.footnote)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12)
@@ -586,8 +699,13 @@ struct HomeView: View {
                                 if tailStart > lastVisibleIndex {
                                     lastVisibleIndex = tailStart
                                 }
-                                if hasMore, !loadingMore {
-                                    Task { await loadNextPage() }
+                                // 第一页刷新在途不抢拉下
+                                // 一页（拉了也会被第一页
+                                // 落地重置、白等一轮）；
+                                // 刷新落地自带首屏填满
+                                if hasMore, !loadingMore,
+                                   !loading {
+                                    Task { await loadMoreGrid() }
                                 }
                             }
                         }
@@ -603,19 +721,37 @@ struct HomeView: View {
                         }
                 )
                 if hasMore {
-                    Button {
-                        Task { await loadNextPage() }
-                    } label: {
-                        if loadingMore {
-                            ProgressView()
-                        } else {
+                    if loadingMore {
+                        // 加载中只显一排骨架格续上网格，
+                        // 不再大胶囊转圈顶在首屏（用户
+                        // 原话：不能第一时间显示齐全、
+                        // 老是转圈）
+                        LazyVGrid(
+                            columns: [GridItem(
+                                .adaptive(minimum: 104), spacing: 12
+                            )],
+                            spacing: 14
+                        ) {
+                            ForEach(0..<3, id: \.self) { _ in
+                                HomeSkeletonCell()
+                            }
+                        }
+                        .opacity(0.6)
+                    } else {
+                        Button {
+                            Task { await loadMoreGrid() }
+                        } label: {
+                            // 整颗胶囊可点（对齐搜索页写法）：
+                            // frame/contentShape 进 label，
+                            // 不再只有文字那一小块吃点按
                             Text("加载更多")
                                 .font(.subheadline)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .contentShape(Capsule())
                         }
+                        .glassEffect(.regular, in: Capsule())
+                        .contentShape(Capsule())
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .glassEffect(.regular, in: Capsule())
                 }
             }
         }
@@ -663,7 +799,7 @@ struct HomeView: View {
                     provider.manifest.shortVideoHomeFeed
                 items = []
             }
-            page = 1
+            page = max(1, cached.page)
             hasMore = cached.hasMore
             restoredFromCache = true
             PageDataCache.storeList(
@@ -671,7 +807,7 @@ struct HomeView: View {
                     moduleId: provider.manifest.id,
                     category: selectedCategory
                 ),
-                items: items, hasMore: hasMore
+                items: items, hasMore: hasMore, page: page
             )
             prefetchCovers()
             schedulePrefetchNextPage()
@@ -846,6 +982,8 @@ struct HomeView: View {
         guard let provider = store.currentProvider(), !selectedCategory.isEmpty else { return }
         firstPageGeneration += 1
         let generation = firstPageGeneration
+        loadingMoreToken += 1
+        loadingMore = false
         let category = selectedCategory
         // seen 只在手动刷新时组装：调用方给了（推荐
         // 流池内+已看）用调用方的，否则用当前网格条
@@ -880,6 +1018,7 @@ struct HomeView: View {
                 DiaryStore.shared.add(
                     "首页手动刷新换批为空（seen 去重后无新条目），保留当前内容"
                 )
+                await fillGridFirstScreen()
                 return
             }
             items = Self.deduped(result.items)
@@ -891,14 +1030,21 @@ struct HomeView: View {
             itemsModuleId = provider.manifest.id
             page = 1
             hasMore = result.hasMore
+            prefetchCovers()
+            // 网格首屏填满：源一页不够一屏时串行续
+            // 拉到目标条数，首屏一次显示齐全（期间
+            // 页脚骨架行、不转圈）；填满后再落盘，
+            // 下次冷启动缓存即满屏。相邻分类预拉排
+            // 填满之后，不与首屏续拉抢 JS 池
+            await fillGridFirstScreen()
+            guard generation == firstPageGeneration else { return }
             PageDataCache.storeList(
                 key: PageDataCache.catalogKey(
                     moduleId: provider.manifest.id,
                     category: category
                 ),
-                items: items, hasMore: hasMore
+                items: items, hasMore: hasMore, page: page
             )
-            prefetchCovers()
             prefetchNeighborCategory()
             schedulePrefetchNextPage()
             // 首页载荷落盘（修复轮 17）：下次冷启动秒显
@@ -907,8 +1053,9 @@ struct HomeView: View {
                 payload: HomeCatalogCache.Payload(
                     categories: categories,
                     selectedCategory: selectedCategory,
-                    items: result.items,
-                    hasMore: result.hasMore
+                    items: items,
+                    hasMore: hasMore,
+                    page: page
                 )
             )
             if !result.warning.isEmpty {
@@ -927,6 +1074,10 @@ struct HomeView: View {
                 DiaryStore.shared.add(
                     "首页第一页刷新失败，保留缓存内容：\(error.localizedDescription)"
                 )
+                // 缓存条目不满屏时试续拉填满（失败即
+                // 停，页脚留「加载更多」手动重试，
+                // 不因刷新失败就整屏只有几格+转圈）
+                await fillGridFirstScreen()
             } else {
                 errorText = error.localizedDescription
                 items = []
@@ -935,11 +1086,69 @@ struct HomeView: View {
         }
     }
 
+    /// 网格加载更多统一入口（尾格触发/页脚点按）：
+    /// 条目不满首屏目标走填满串行续拉，已满只拉
+    /// 一页（后续页靠预拉缓存消费）
     @MainActor
-    private func loadNextPage() async {
-        guard let provider = store.currentProvider(), hasMore, !loadingMore else { return }
+    private func loadMoreGrid() async {
+        if items.count < Self.gridFillTarget {
+            await fillGridFirstScreen()
+        } else {
+            await loadNextPage()
+        }
+    }
+
+    /// 网格首屏填满：第一页条数不够一屏时串行续
+    /// 拉下一页直到目标条数/无更多/失败即停。只
+    /// 网格模式；切分类/切源/切展示模式即停（代
+    /// 次+分类+模块三重守门在 loadNextPage 内）。
+    /// 串行单路、不扇出，源保护口径不变
+    @MainActor
+    private func fillGridFirstScreen() async {
+        guard stationMode == .grid,
+              hasMore, items.count < Self.gridFillTarget,
+              !items.isEmpty else { return }
+        // 同批同分类已在填：不重入；换批/切分类后
+        // 新填满接管，旧循环下一轮凭令牌退出
+        if fillingGrid,
+           fillingGeneration == firstPageGeneration,
+           fillingCategory == selectedCategory { return }
+        fillingToken += 1
+        let token = fillingToken
+        fillingGrid = true
+        fillingGeneration = firstPageGeneration
+        fillingCategory = selectedCategory
+        defer {
+            if token == fillingToken { fillingGrid = false }
+        }
+        let startCount = items.count
+        var extraPages = 0
+        while hasMore, items.count < Self.gridFillTarget,
+              extraPages < Self.gridFillMaxExtraPages,
+              stationMode == .grid, token == fillingToken {
+            let before = items.count
+            let grew = await loadNextPage()
+            extraPages += 1
+            // 失败/空页/全重复不再续拉：页脚留
+            // 「加载更多」手动重试，不轰炸源
+            if !grew || items.count == before { break }
+        }
+        if items.count > startCount {
+            DiaryStore.shared.add(
+                "网格首屏填满：\(startCount)→\(items.count) 条（续拉 \(extraPages) 页）"
+            )
+        }
+    }
+
+    /// 拉下一页并拼上。返回是否成功拼入（填满循环
+    /// 据此决定是否续拉）
+    @MainActor
+    @discardableResult
+    private func loadNextPage() async -> Bool {
+        guard let provider = store.currentProvider(), hasMore, !loadingMore else { return false }
         let category = selectedCategory
         let next = page + 1
+        let generation = firstPageGeneration
         // 预拉命中：直接拼上，不转圈、不等网络
         if prefetchedNextCategory == category,
            prefetchedNextPage == next,
@@ -951,23 +1160,60 @@ struct HomeView: View {
             prefetchedNextPage = 0
             prefetchCovers()
             schedulePrefetchNextPage()
-            return
+            return true
         }
+        loadingMoreToken += 1
+        let token = loadingMoreToken
         loadingMore = true
-        defer { loadingMore = false }
+        defer {
+            if token == loadingMoreToken {
+                loadingMore = false
+            }
+        }
+        // 同页预拉在途：等它到货消费，不另发同页
+        // 请求抢 JS 池（旧版两路同页、预拉睡醒见
+        // loadingMore 作废，直拉白等一整轮）
+        if prefetchingNext, prefetchingCategory == category,
+           prefetchingPage == next,
+           let task = prefetchNextTask {
+            await task.value
+            guard generation == firstPageGeneration,
+                  selectedCategory == category,
+                  itemsModuleId == provider.manifest.id
+            else { return false }
+            if prefetchedNextCategory == category,
+               prefetchedNextPage == next,
+               !prefetchedNextItems.isEmpty {
+                items = Self.deduped(items + prefetchedNextItems)
+                page = next
+                hasMore = prefetchedNextHasMore
+                prefetchedNextItems = []
+                prefetchedNextPage = 0
+                prefetchCovers()
+                loadingMore = false
+                schedulePrefetchNextPage()
+                return true
+            }
+            // 预拉失败/空页：落到下面直拉一次
+        }
         do {
             let result = try await provider.catalogPage(
                 page: next, category: category,
                 timeout: Self.homeCallTimeout
             )
-            // 加载更多期间切了分类：旧页不许拼进新分类
-            guard selectedCategory == category,
-                  itemsModuleId == provider.manifest.id else { return }
+            // 加载更多期间切了分类/刷新换批：旧页不
+            // 许拼进新分类/新批（代次守门补齐，与预
+            // 拉同口径）
+            guard generation == firstPageGeneration,
+                  selectedCategory == category,
+                  itemsModuleId == provider.manifest.id else { return false }
             items = Self.deduped(items + result.items)
             page = next
             hasMore = result.hasMore
             prefetchCovers()
+            loadingMore = false
             schedulePrefetchNextPage()
+            return true
         } catch {
             // 已有内容时分页失败不顶错误横幅，只记日记，
             // 用户再滚/点加载更多可重试
@@ -978,6 +1224,7 @@ struct HomeView: View {
                     "首页加载更多失败，保留现有内容：\(error.localizedDescription)"
                 )
             }
+            return false
         }
     }
 
@@ -986,7 +1233,11 @@ struct HomeView: View {
     /// 直接消费缓存。切类别/切源后旧预拉作废
     @MainActor
     private func schedulePrefetchNextPage() {
+        // 首屏未满时不预拉：填满循环串行直拉驱动，
+        // 预拉的 0.4 秒延迟只会拖慢填满；满屏后才
+        // 预拉下一页供滚动消费
         guard stationMode == .grid, hasMore, !prefetchingNext, !loadingMore,
+              items.count >= Self.gridFillTarget,
               let provider = store.currentProvider(),
               !provider.manifest.noPrefetch else { return }
         let category = selectedCategory
@@ -999,18 +1250,30 @@ struct HomeView: View {
         // 回来不许回填下一页缓存（新旧批拼接）
         let generation = firstPageGeneration
         prefetchingNext = true
-        Task { @MainActor in
-            defer { prefetchingNext = false }
+        prefetchingCategory = category
+        prefetchingPage = next
+        prefetchNextTask = Task { @MainActor in
+            defer {
+                prefetchingNext = false
+                prefetchingCategory = ""
+                prefetchingPage = 0
+                prefetchNextTask = nil
+            }
             try? await Task.sleep(nanoseconds: 400_000_000)
+            // 不再因 loadingMore 作废：尾格触发的
+            // loadNextPage 正等本任务到货消费，作废
+            // 只会逼它另发同页请求再等一轮。页码已
+            // 被直拉推进时 page+1 守门自然丢弃
             guard store.currentSourceId == moduleId,
                   selectedCategory == category,
                   generation == firstPageGeneration,
-                  page + 1 == next, hasMore, !loadingMore else { return }
+                  page + 1 == next, hasMore else { return }
             if let result = try? await provider.catalogPage(
                 page: next, category: category,
                 timeout: Self.homeCallTimeout
             ), selectedCategory == category,
                generation == firstPageGeneration,
+               page + 1 == next,
                store.currentSourceId == moduleId {
                 prefetchedNextCategory = category
                 prefetchedNextPage = next
@@ -1037,19 +1300,44 @@ struct HomeView: View {
         if shortVideoOn,
            categoryId != store.currentModule?.manifest?
             .shortVideoHomeFeed {
+            Haptics.selection()
             return
         }
-        guard selectedCategory != categoryId else { return }
+        // 重点击当前分类：震动 + 重拉第一页（不传
+        // refresh 换批，内容不跳批），不再静默吞掉；
+        // 已在加载中只震动、不叠发请求
+        guard selectedCategory != categoryId else {
+            Haptics.selection()
+            if !loading {
+                Task {
+                    await loadFirstPage(keepItemsOnFailure: true)
+                }
+            }
+            return
+        }
         Haptics.selection()
         withAnimation(GlassAnim.select) {
             selectedCategory = categoryId
         }
         prefetchedNextItems = []
         prefetchedNextPage = 0
+        loadingMoreToken += 1
+        loadingMore = false
         if applyCachedCategory(categoryId) {
-            prefetchNeighborCategory()
-            schedulePrefetchNextPage()
+            if items.count < Self.gridFillTarget, hasMore {
+                Task { @MainActor in
+                    await fillGridFirstScreen()
+                    prefetchNeighborCategory()
+                    schedulePrefetchNextPage()
+                }
+            } else {
+                prefetchNeighborCategory()
+                schedulePrefetchNextPage()
+            }
         } else {
+            // 先落 loading 挡尾格抢拉旧缓存下一页，
+            // 第一页落地自带填满
+            loading = true
             Task { await loadFirstPage(keepItemsOnFailure: true) }
         }
     }
@@ -1090,6 +1378,8 @@ struct HomeView: View {
     private func applyCachedCategory(_ categoryId: String) -> Bool {
         page = 1
         errorText = nil
+        // 缓存条目可能是填满后的多页：页码随缓存恢复，
+        // 下一页不重拉已显示页（见 PageDataCache.page）
         if let cached = PageDataCache.list(
             key: PageDataCache.catalogKey(
                 moduleId: store.currentSourceId,
@@ -1098,6 +1388,7 @@ struct HomeView: View {
         ), !cached.items.isEmpty {
             items = cached.items
             itemsModuleId = store.currentSourceId
+            page = max(1, cached.page)
             hasMore = cached.hasMore
             prefetchCovers()
             return Date().timeIntervalSince(cached.savedAt) < 90
@@ -1216,6 +1507,23 @@ private struct DramaCell: View, Equatable {
 /// 首页加载骨架（修复轮 17）：与真实网格同列宽的占位
 /// 格子（封面块 + 标题条），轻微呼吸透明度；只在无
 /// 缓存冷启动的加载期出现，有缓存时直接秒显内容
+/// 单个骨架格（首屏骨架与网格页脚加载行共用）
+struct HomeSkeletonCell: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            RoundedRectangle(cornerRadius: 14)
+                .fill(.quaternary)
+                .aspectRatio(2.0 / 3.0, contentMode: .fit)
+            RoundedRectangle(cornerRadius: 4)
+                .fill(.quaternary)
+                .frame(height: 10)
+            RoundedRectangle(cornerRadius: 4)
+                .fill(.quaternary)
+                .frame(width: 56, height: 10)
+        }
+    }
+}
+
 struct HomeSkeletonGrid: View {
     @State private var pulsing = false
 
@@ -1225,17 +1533,7 @@ struct HomeSkeletonGrid: View {
             spacing: 14
         ) {
             ForEach(0..<9, id: \.self) { _ in
-                VStack(alignment: .leading, spacing: 6) {
-                    RoundedRectangle(cornerRadius: 14)
-                        .fill(.quaternary)
-                        .aspectRatio(2.0 / 3.0, contentMode: .fit)
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(.quaternary)
-                        .frame(height: 10)
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(.quaternary)
-                        .frame(width: 56, height: 10)
-                }
+                HomeSkeletonCell()
             }
         }
         .opacity(pulsing ? 0.55 : 1)
@@ -1297,6 +1595,9 @@ enum PageDataCache {
         var items: [DramaItem]
         var hasMore: Bool
         var savedAt: Date
+        /// 条目已拉到的页码（网格填满多页缓存恢复用；
+        /// 搜索/榜单只存第一页，默认 1 不受影响）
+        var page: Int = 1
     }
     struct DetailEntry {
         var drama: DramaItem
@@ -1364,9 +1665,15 @@ enum PageDataCache {
         else { return nil }
         return entry
     }
-    static func storeList(key: String, items: [DramaItem], hasMore: Bool) {
+    static func storeList(
+        key: String, items: [DramaItem], hasMore: Bool,
+        page: Int = 1
+    ) {
         guard !items.isEmpty else { return }
-        lists[key] = ListEntry(items: items, hasMore: hasMore, savedAt: Date())
+        lists[key] = ListEntry(
+            items: items, hasMore: hasMore,
+            savedAt: Date(), page: max(1, page)
+        )
         if lists.count > 80 {
             for old in lists.sorted(by: { $0.value.savedAt < $1.value.savedAt }).prefix(20) {
                 lists.removeValue(forKey: old.key)

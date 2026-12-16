@@ -58,6 +58,34 @@ struct WebPlaybackTarget: Identifiable {
     /// 原生化提示（三平台 1.0.3 nativeHints）：
     /// 有则注入藏边框/最高清/全屏脚本，无则旧行为
     var nativeHints: WebNativeHints? = nil
+    /// 无边框路线（1.0.4）：url 是主路线（embed/
+    /// lite/page），fallbackURL 是原官方播放页，
+    /// 主路线加载失败/被拦回退打开它（只回退
+    /// 一次，不循环）；borderless 时不藏元素、
+    /// 不关弹窗、不重排播放器，只自动播放/
+    /// 最高清/全屏
+    var fallbackURL: URL? = nil
+    var route: String = ""
+    var borderless: Bool = false
+
+    /// 生效 hints：平台与账号槽位对不上时整段不认
+    /// （防串平台选择器），对得上/未声明平台才注入。
+    /// 注入、顶栏自动隐藏、横屏请求共用这一口径
+    var effectiveHints: WebNativeHints? {
+        guard var hints = nativeHints else { return nil }
+        if !hints.platform.isEmpty, !accountId.isEmpty,
+           hints.platform != accountId {
+            return nil
+        }
+        if borderless || hints.borderless {
+            hints.hideSelectors = []
+            hints.hideChrome = false
+            hints.closeSelectors = []
+            hints.borderless = true
+            if hints.route.isEmpty { hints.route = route }
+        }
+        return hints
+    }
 }
 
 
@@ -74,6 +102,12 @@ enum WebNativeHintsScript {
     ) -> String? {
         var hosts = Set<String>()
         if let host = target.url.host {
+            hosts.insert(host.lowercased())
+        }
+        // 回退原页域名也要放行：embed 失败切原页
+        // 后 hints 脚本在新导航继续最高清/全屏/
+        // 播放器铺满（藏边框选择器源已置空）
+        if let host = target.fallbackURL?.host {
             hosts.insert(host.lowercased())
         }
         for domain in target.cookieDomains
@@ -104,6 +138,12 @@ enum WebNativeHintsScript {
             "lockScroll": hints.lockScroll
                 && !target.needsRelogin,
             "needsRelogin": target.needsRelogin,
+            "route": hints.route.isEmpty
+                ? target.route : hints.route,
+            "borderless": hints.borderless
+                || target.borderless,
+            "fallbackHost": target.fallbackURL?.host ?? "",
+            "fallbackPath": target.fallbackURL?.path ?? "",
         ]
         guard let data = try? JSONSerialization.data(
             withJSONObject: payload),
@@ -124,6 +164,13 @@ enum WebNativeHintsScript {
           return host===d||host.endsWith('.'+d);});
         if(!allowed)return;
         window.__lvguoNativeHints=1;
+        // 回退到原官方页后不再按无边框处理：原页
+        // 播放器 fixed 铺满盖住边框（源 embed 路线
+        // hideSelectors 已置空，藏边框无从做起，
+        // 靠播放器铺满达到只剩画面）
+        var B=!!H.borderless&&!(H.fallbackHost
+          &&host===H.fallbackHost
+          &&location.pathname===H.fallbackPath);
         function report(ev,detail){try{
           window.webkit.messageHandlers.lvguoNativeHints
             .postMessage({event:ev,
@@ -157,12 +204,13 @@ enum WebNativeHintsScript {
             if(document.body){
               var bs=document.body.style;
               bs.setProperty('background','#000','important');
-              bs.setProperty('margin','0','important');
-              bs.setProperty('padding','0','important');
+              if(!B){
+                bs.setProperty('margin','0','important');
+                bs.setProperty('padding','0','important');}
               if(H.lockScroll)bs.setProperty(
                 'overflow','hidden','important');}
           }catch(e){}
-          if(H.hideChrome)
+          if(H.hideChrome&&!B)
           q(H.hideSelectors).forEach(function(el){
             try{
               if(el.tagName==='VIDEO'
@@ -173,7 +221,10 @@ enum WebNativeHintsScript {
               el.style.setProperty(
                 'display','none','important');
             }catch(e){}});
-          if(H.hideChrome||H.fullscreen)
+          // embed 官方播放器本身铺满：不 fixed
+          // 重排容器（控件绝对定位会被打乱），
+          // 只给 video 本体 100%（见下）
+          if(!B&&(H.hideChrome||H.fullscreen))
           q(H.playerSelectors).forEach(function(el){
             try{
               var st=el.style;
@@ -186,7 +237,7 @@ enum WebNativeHintsScript {
               st.setProperty('z-index','2147483000','important');
               st.setProperty('background','#000','important');
             }catch(e){}});
-          q(H.videoSelectors).forEach(function(el){
+          if(!B)q(H.videoSelectors).forEach(function(el){
             try{
               if(el.tagName!=='VIDEO')return;
               el.style.setProperty(
@@ -218,7 +269,7 @@ enum WebNativeHintsScript {
           return document.querySelector('video');
         }
         function closePopups(){
-          if(H.needsRelogin||tick>30)return;
+          if(B||H.needsRelogin||tick>30)return;
           var players=q(H.playerSelectors);
           q(H.closeSelectors).forEach(function(el){
             if(el.dataset&&el.dataset.lvguoClosed)return;
@@ -447,9 +498,34 @@ struct WebPlaybackView: View {
     /// 画面），点顶部唤出；无 hints/需重登常显
     @State private var showChrome = true
     @State private var chromeToken = 0
+    @State private var toast: String?
+    @State private var toastToken = 0
 
     private var autoHideChrome: Bool {
-        target.nativeHints != nil && !target.needsRelogin
+        (target.effectiveHints != nil || target.borderless)
+            && !target.needsRelogin
+    }
+    private var wantsLandscape: Bool {
+        autoHideChrome
+            && (target.borderless
+                || target.effectiveHints?.fullscreen == true)
+    }
+
+    private func showToast(_ text: String) {
+        toastToken += 1
+        let token = toastToken
+        withAnimation(.easeInOut(duration: 0.2)) {
+            toast = text
+        }
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 2_200_000_000)
+            if token == toastToken {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    toast = nil
+                }
+            }
+        }
     }
 
     private func scheduleChromeHide() {
@@ -486,83 +562,28 @@ struct WebPlaybackView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-          if showChrome {
-            HStack(spacing: 12) {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(
-                            Color.white.opacity(0.12),
-                            in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭")
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(target.title)
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    if target.needsRelogin {
-                        Text("登录已失效，可在页内重新登录")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .lineLimit(1)
-                    } else if !target.platform.isEmpty {
-                        Text(target.platform)
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.55))
-                            .lineLimit(1)
-                    }
-                }
-                Spacer()
-                Button {
-                    errorText = nil
-                    loading = true
-                    reloadToken += 1
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(
-                            Color.white.opacity(0.12),
-                            in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("刷新")
-                if let app = target.appURL {
-                    Button("官方App") {
-                        Task { @MainActor in
-                            _ = await UIApplication.shared.open(app)
-                        }
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.accentColor, in: Capsule())
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 12)
-          }
+        // 顶栏悬浮 overlay，不挤压网页画面；
+        // 网页始终全屏，栏显隐不引起页面重排
+        ZStack(alignment: .top) {
             ZStack {
                 WebPlaybackWebView(
                     target: target,
                     reloadToken: reloadToken,
                     onLoading: { loading = $0 },
-                    onError: { errorText = $0 })
+                    onError: { errorText = $0 },
+                    onBlockedScheme: {
+                        showToast(
+                            "已留在页内播放，未跳转外部 App")
+                    },
+                    onFallback: {
+                        showToast(
+                            "无边框播放失败，已切原播放页")
+                    })
                 if loading, errorText == nil {
                     ProgressView()
                         .controlSize(.large)
                         .tint(.white)
+                        .allowsHitTesting(false)
                 }
                 if let errorText {
                     VStack(spacing: 12) {
@@ -588,34 +609,138 @@ struct WebPlaybackView: View {
                     .padding(24)
                 }
             }
+          if showChrome {
+            HStack(spacing: 12) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .background(
+                            Color.white.opacity(0.12),
+                            in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(target.title)
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if target.needsRelogin {
+                        Text("登录已失效，可在页内重新登录")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                    } else if !target.platform.isEmpty {
+                        Text(target.platform)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.55))
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                Button {
+                    errorText = nil
+                    loading = true
+                    reloadToken += 1
+                    scheduleChromeHide()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .background(
+                            Color.white.opacity(0.12),
+                            in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("刷新")
+                if let app = target.appURL {
+                    Button("官方App") {
+                        scheduleChromeHide()
+                        Task { @MainActor in
+                            let opened = await UIApplication
+                                .shared.open(app)
+                            if !opened {
+                                showToast(
+                                    "未检测到官方 App，继续页内播放")
+                            }
+                        }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.accentColor, in: Capsule())
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 12)
+            .background(
+                LinearGradient(
+                    colors: [.black.opacity(0.72),
+                             .black.opacity(0)],
+                    startPoint: .top, endPoint: .bottom))
+            // 栏内任何点按续期自动隐藏计时
+            .simultaneousGesture(
+                TapGesture().onEnded {
+                    scheduleChromeHide()
+                })
+          } else {
+            // 常驻小把手唤出顶栏：只占顶部中央一小
+            // 块，不再整条透明区盖住网页顶部控件
+            Button {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    showChrome = true
+                }
+                scheduleChromeHide()
+            } label: {
+                Capsule()
+                    .fill(Color.white.opacity(0.35))
+                    .frame(width: 44, height: 5)
+                    .frame(width: 180, height: 48)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("显示工具栏")
+          }
         }
         .background(Color.black)
-        .overlay(alignment: .top) {
-            if !showChrome {
-                Color.clear
-                    .frame(height: 44)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        withAnimation(
-                            .easeInOut(duration: 0.25)) {
-                            showChrome = true
-                        }
-                        scheduleChromeHide()
-                    }
+        .overlay(alignment: .bottom) {
+            if let toast {
+                Text(toast)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(
+                        .black.opacity(0.65), in: Capsule())
+                    .padding(.bottom, 36)
+                    .allowsHitTesting(false)
             }
         }
+        // 左边缘右滑关闭（与网页手势配合见
+        // EdgeSwipeBack：不吞点按、跟随反馈）
+        .coverSwipeBack()
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             scheduleChromeHide()
-            if autoHideChrome,
-               target.nativeHints?.fullscreen == true {
+            if wantsLandscape {
                 requestOrientation(.landscape)
             }
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
-            if autoHideChrome,
-               target.nativeHints?.fullscreen == true {
+            if wantsLandscape {
                 requestOrientation(.portrait)
             }
         }
@@ -627,23 +752,22 @@ private struct WebPlaybackWebView: UIViewRepresentable {
     let reloadToken: Int
     let onLoading: (Bool) -> Void
     let onError: (String?) -> Void
+    var onBlockedScheme: () -> Void = {}
+    var onFallback: () -> Void = {}
 
-    /// 生效 hints：平台与账号槽位对不上时整段不认
-    /// （防串平台选择器），对得上/未声明平台才注入
     var effectiveHints: WebNativeHints? {
-        guard let hints = target.nativeHints else {
-            return nil
-        }
-        if !hints.platform.isEmpty,
-           !target.accountId.isEmpty,
-           hints.platform != target.accountId {
-            return nil
-        }
-        return hints
+        target.effectiveHints
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onLoading: onLoading, onError: onError)
+        let coordinator = Coordinator(
+            onLoading: onLoading, onError: onError)
+        coordinator.onBlockedScheme = onBlockedScheme
+        coordinator.onFallback = onFallback
+        coordinator.fallbackURL = target.fallbackURL
+        coordinator.route = target.route
+        coordinator.needsRelogin = target.needsRelogin
+        return coordinator
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -688,7 +812,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                     + "，预连接\(hints.preloadUrls.count)"
                     + (hints.sessionWarmEnabled
                        ? "，sessionWarm只注入cookie不探活"
-                       : ""))
+                       : "")
+                    + (target.route.isEmpty
+                       ? "" : "，路线\(target.route)")
+                    + (target.fallbackURL == nil
+                       ? "" : "，原页回退已备"))
         }
         let webView = WKWebView(
             frame: .zero, configuration: configuration)
@@ -715,11 +843,20 @@ private struct WebPlaybackWebView: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.onLoading = onLoading
         context.coordinator.onError = onError
+        context.coordinator.onBlockedScheme = onBlockedScheme
+        context.coordinator.onFallback = onFallback
         if context.coordinator.loadedToken != reloadToken {
             context.coordinator.loadedToken = reloadToken
-            // 刷新后自动播放兜底要能重新注入
-            context.coordinator.autoplayInjected = false
-            uiView.load(URLRequest(url: target.url))
+            // 刷新后自动播放兜底要能重新注入，
+            // 旧空白看守作废（防刷新中误判回退）
+            context.coordinator.noteManualReload()
+            // 刷新当前页（页内已选集/跳转不回原始
+            // URL）；还没加载出 URL 才载目标地址
+            if uiView.url != nil {
+                uiView.reload()
+            } else {
+                uiView.load(URLRequest(url: target.url))
+            }
         }
     }
 
@@ -741,6 +878,19 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         WKUIDelegate, WKScriptMessageHandler {
         var onLoading: (Bool) -> Void
         var onError: (String?) -> Void
+        var onBlockedScheme: () -> Void = {}
+        var onFallback: () -> Void = {}
+        /// 无边框主路线回退（1.0.4）：只回退一次，
+        /// 回退页再失败摆错误页重试，不来回跳
+        var fallbackURL: URL?
+        var route: String = ""
+        var needsRelogin = false
+        private var fallbackTried = false
+        /// 主路线已首次加载完成：之后的页内导航
+        /// （登录/选集/付费墙）失败不再 yank 回
+        /// 原页，只有空白看守还能触发回退
+        private var mainRouteFinished = false
+        private var watchdogToken = 0
         weak var webView: WKWebView?
         var loadedToken = 0
         var autoplayInjected = false
@@ -776,6 +926,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                     + (detail.isEmpty ? "" : " \(detail)"))
         }
 
+        func noteManualReload() {
+            autoplayInjected = false
+            watchdogToken += 1
+        }
+
         init(onLoading: @escaping (Bool) -> Void,
              onError: @escaping (String?) -> Void) {
             self.onLoading = onLoading
@@ -804,8 +959,63 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 DiaryStore.shared.add(
                     "内嵌网页播放：拦下页面拉起外部 App"
                         + "（scheme=\(scheme)），留在页内播放")
+                // 只轻提示一次，不反复打扰播放
+                onBlockedScheme()
             }
             decisionHandler(.cancel)
+        }
+
+        /// 主路线失败回退原官方播放页：导航失败、
+        /// 主框架 HTTP>=400、或 embed/lite 加载完
+        /// 15 秒仍无 video 元素（被拦/空白播放器）
+        /// 时触发；只一次，回退页失败不再跳
+        @discardableResult
+        private func tryFallback(
+            _ webView: WKWebView, reason: String,
+            fromWatchdog: Bool = false
+        ) -> Bool {
+            guard let fallback = fallbackURL,
+                  !fallbackTried,
+                  fromWatchdog || !mainRouteFinished,
+                  webView.url != fallback
+            else { return false }
+            fallbackTried = true
+            watchdogToken += 1
+            autoplayInjected = false
+            DiaryStore.shared.add(
+                "内嵌网页播放：\(route.isEmpty ? "主" : route)"
+                    + "路线\(reason)，回退原官方播放页 "
+                    + "\(fallback.host ?? "?")"
+                    + "\(fallback.path)")
+            onError(nil)
+            onLoading(true)
+            onFallback()
+            webView.load(URLRequest(url: fallback))
+            return true
+        }
+
+        /// 主框架 HTTP 错误（embed 404/403 被拦）：
+        /// WKNavigation 不算失败、会摆官方错误页，
+        /// 这里拦下改走原页回退；子资源不看
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+        ) {
+            if navigationResponse.isForMainFrame,
+               let http = navigationResponse.response
+                   as? HTTPURLResponse,
+               http.statusCode >= 400,
+               fallbackURL != nil, !fallbackTried,
+               http.url != fallbackURL,
+               webView.url != fallbackURL {
+                decisionHandler(.cancel)
+                tryFallback(
+                    webView,
+                    reason: "HTTP \(http.statusCode)")
+                return
+            }
+            decisionHandler(.allow)
         }
 
         /// target=_blank 新窗在当前页打开，不丢页
@@ -845,6 +1055,43 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // 抢播起来
             // 有 nativeHints 时播放由 hints 脚本管
             // （含用户暂停守卫），旧兜底不再叠加抢播
+            // embed/lite 空白被拦看守：加载完 15 秒
+            // 仍无 video 元素判主路线被拦，回退原页。
+            // 需重登时不看守（用户可能正在页内登录，
+            // 不能中途切页）；慢网 video 元素通常先于
+            // 出画挂载，误判概率低，日记留痕可查
+            if fallbackURL != nil, !fallbackTried,
+               !mainRouteFinished, !needsRelogin,
+               route == "embed" || route == "lite" {
+                watchdogToken += 1
+                let token = watchdogToken
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 15) { [weak self, weak webView] in
+                    guard let self, let webView,
+                          token == self.watchdogToken,
+                          !self.fallbackTried
+                    else { return }
+                    // video 在嵌套 iframe 里也算有
+                    // 播放器；密码框在场是登录页，
+                    // 用户可能正在输入，绝不切走
+                    webView.evaluateJavaScript(
+                        "!!document.querySelector("
+                            + "'video,iframe,"
+                            + "input[type=\"password\"]')"
+                    ) { result, _ in
+                        guard token == self.watchdogToken,
+                              (result as? Bool) == false
+                        else { return }
+                        self.tryFallback(
+                            webView,
+                            reason: "加载后无视频元素",
+                            fromWatchdog: true)
+                    }
+                }
+            }
+            if !fallbackTried {
+                mainRouteFinished = true
+            }
             guard !hasNativeHints,
                   !autoplayInjected else { return }
             autoplayInjected = true
@@ -872,6 +1119,9 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             didFail navigation: WKNavigation!,
             withError error: Error
         ) {
+            if tryFallback(webView, reason: "加载失败") {
+                return
+            }
             onLoading(false)
             onError(error.localizedDescription)
             DiaryStore.shared.add(
@@ -889,6 +1139,9 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain,
                nsError.code == NSURLErrorCancelled {
+                return
+            }
+            if tryFallback(webView, reason: "初始加载失败") {
                 return
             }
             onLoading(false)

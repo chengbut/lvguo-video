@@ -73,12 +73,23 @@ struct ShortVideoOverlay: View {
     }
 
     @State private var following: Bool
+    /// 当前作者键的活值：Task 闭包捕获的是旧 struct
+    /// 副本、item 不随格子复用更新，落地对号必须读
+    /// 这个 @State（onChange 时更新），不能读闭包里
+    /// 的 followingCacheKey（永远等于发起时的键）
+    @State private var liveFollowingCacheKey: String
+    /// 关注请求在飞期间格子复用到新作者时延后的
+    /// 同步值，落地时补写，防新作者顶着旧乐观态
+    @State private var deferredFollowing: Bool?
     /// 评论总数回填：条目 commentCount 缺失为 0 时，
     /// 评论抽屉拉到 total 后回填右侧栏，不再显假 0
     @State private var commentTotal: Int?
     @State private var showComments = false
     @State private var showAuthor = false
     @State private var notice: String?
+    /// 提示代次：新提示顶旧提示时旧收起任务不许
+    /// 提前清掉新提示
+    @State private var noticeGeneration = 0
     @State private var busy: Set<String> = []
 
     init(item: DramaItem, provider: ModuleProvider,
@@ -95,6 +106,7 @@ struct ShortVideoOverlay: View {
         _following = State(
             initialValue: Self.followingCache[cacheKey]
                 ?? item.followingAuthor)
+        _liveFollowingCacheKey = State(initialValue: cacheKey)
     }
 
     var body: some View {
@@ -142,7 +154,13 @@ struct ShortVideoOverlay: View {
                 VStack(spacing: 2) {
                     Button {
                         Haptics.tap()
-                        showAuthor = true
+                        // secUid 空作者页拉不到资料，
+                        // 不假开永远加载中的页面
+                        if item.authorSecUid.isEmpty {
+                            showNotice("作者主页暂不可用")
+                        } else {
+                            showAuthor = true
+                        }
                     } label: {
                         ShortAvatarView(url: item.authorAvatar)
                     }
@@ -152,15 +170,28 @@ struct ShortVideoOverlay: View {
                         Button {
                             toggleFollow()
                         } label: {
-                            Image(systemName: "plus")
-                                .font(.system(
-                                    size: 13, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 20, height: 20)
-                                .background(.red, in: Circle())
+                            Group {
+                                if busy.contains("follow") {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .tint(.white)
+                                } else {
+                                    Image(systemName: "plus")
+                                        .font(.system(
+                                            size: 13,
+                                            weight: .bold))
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                            .frame(width: 20, height: 20)
+                            .background(.red, in: Circle())
+                            // 视觉圆 20，热区扩到 44
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .offset(y: -10)
+                        .disabled(busy.contains("follow"))
+                        .offset(y: -16)
                         .accessibilityLabel("关注作者")
                     }
                 }
@@ -187,6 +218,7 @@ struct ShortVideoOverlay: View {
                     .frame(maxWidth: .infinity)
                     .padding(.bottom, bottomInset + 110)
                     .transition(.opacity)
+                    .allowsHitTesting(false)
             }
         }
         // 当前条稳定 1 秒后后台预取首屏评论：首帧/
@@ -207,6 +239,27 @@ struct ShortVideoOverlay: View {
         }
         .onChange(of: following) { _, value in
             Self.followingCache[followingCacheKey] = value
+        }
+        // 格子复用到新条目/同作者状态变化时同步，
+        // 关注请求在飞（乐观翻转）不覆盖本地状态
+        .onChange(of: followingCacheKey) { _, key in
+            liveFollowingCacheKey = key
+            if busy.contains("follow") {
+                // 在飞不覆盖乐观态，先记延后同步值，
+                // toggleFollow 落地时补写
+                deferredFollowing = Self.followingCache[key]
+                    ?? item.followingAuthor
+                return
+            }
+            deferredFollowing = nil
+            following = Self.followingCache[key]
+                ?? item.followingAuthor
+        }
+        .onChange(of: item.followingAuthor) { _, value in
+            guard !busy.contains("follow"),
+                  Self.followingCache[followingCacheKey]
+                    == nil else { return }
+            following = value
         }
         .onChange(of: showAuthor) { _, open in
             onAuthorSheetChange(open)
@@ -256,9 +309,14 @@ struct ShortVideoOverlay: View {
     }
 
     private func showNotice(_ text: String) {
+        noticeGeneration += 1
+        let generation = noticeGeneration
         withAnimation(GlassAnim.fade) { notice = text }
         Task {
             try? await Task.sleep(nanoseconds: 2_200_000_000)
+            // 代次不对 = 已有新提示顶上，旧收起不许
+            // 提前清掉新提示
+            guard generation == noticeGeneration else { return }
             withAnimation(GlassAnim.fade) { notice = nil }
         }
     }
@@ -290,7 +348,16 @@ struct ShortVideoOverlay: View {
 
     private func toggleFollow() {
         guard !busy.contains("follow") else { return }
+        guard !item.authorSecUid.isEmpty
+                || !item.authorUid.isEmpty else {
+            showNotice("作者信息不完整，无法关注")
+            return
+        }
         busy.insert("follow")
+        // 捕获发起时的作者键：请求在飞期间格子可能
+        // 复用到别的作者，落地时键不一致只写缓存、
+        // 不写当前 following 状态，防串作者
+        let capturedKey = followingCacheKey
         following = true
         Haptics.tap()
         Task {
@@ -298,14 +365,47 @@ struct ShortVideoOverlay: View {
                 secUid: item.authorSecUid, uid: item.authorUid,
                 follow: true)
             busy.remove("follow")
-            applyResult(data, rollback: {
-                following = false
-            }, confirm: { data in
-                if data["followingAuthor"] != nil {
-                    following = JSON.dictBool(
-                        data["followingAuthor"])
+            // 落地校准：键一致才写 following 状态（经
+            // onChange 同步进缓存）；键不一致只把结果
+            // 写进发起作者的缓存，当前条目状态不动，
+            // 失败提示也不串到新作者条目上
+            let stillSameAuthor =
+                capturedKey == liveFollowingCacheKey
+            if let data, JSON.dictBool(data["ok"]) {
+                let confirmed = data["followingAuthor"] != nil
+                    ? JSON.dictBool(data["followingAuthor"])
+                    : true
+                Self.followingCache[capturedKey] = confirmed
+                if stillSameAuthor {
+                    deferredFollowing = nil
+                    following = confirmed
+                    Haptics.success()
+                } else if let deferredFollowing {
+                    // 结果只进发起作者缓存；当前 following
+                    // 补写复用时延后的新作者同步值
+                    self.deferredFollowing = nil
+                    following = deferredFollowing
                 }
-            })
+            } else if stillSameAuthor {
+                deferredFollowing = nil
+                applyResult(data, rollback: {
+                    following = false
+                }, confirm: { data in
+                    if data["followingAuthor"] != nil {
+                        following = JSON.dictBool(
+                            data["followingAuthor"])
+                    }
+                })
+            } else {
+                // 已复用到别的作者：发起作者回滚只进
+                // 缓存，不提示；当前 following 补写延后
+                // 的新作者同步值
+                Self.followingCache[capturedKey] = false
+                if let deferredFollowing {
+                    self.deferredFollowing = nil
+                    following = deferredFollowing
+                }
+            }
         }
     }
 }
@@ -333,6 +433,14 @@ struct ShortCommentsSheet: View {
     @State private var repliesLoading: Set<String> = []
     @State private var repliesCursor: [String: Int] = [:]
     @State private var repliesHasMore: Set<String> = []
+    /// 楼中楼展开失败就地提示（按顶层评论 id），
+    /// 不再只在输入框上方闪一条远处文案
+    @State private var repliesError: [String: String] = [:]
+    /// 分页加载失败：列表底部就地重试钮
+    @State private var pageFailed = false
+    /// 评论作者主页目标（头像/昵称点按）
+    @State private var profileTarget: ShortCommentItem?
+    @FocusState private var inputFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -359,6 +467,23 @@ struct ShortCommentsSheet: View {
                                     Task { await loadMore() }
                                 }
                             }
+                        if let error = repliesError[comment.id] {
+                            HStack(spacing: 8) {
+                                Text(error)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                                Button("重试") {
+                                    Task {
+                                        await loadReplies(comment)
+                                    }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .frame(minWidth: 44,
+                                       minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .padding(.leading, 44)
+                        }
                         if let rows = replies[comment.id] {
                             ForEach(rows) { reply in
                                 commentRow(
@@ -376,6 +501,8 @@ struct ShortCommentsSheet: View {
                                 }
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                                 .padding(.leading, 44)
                             }
                         }
@@ -384,6 +511,17 @@ struct ShortCommentsSheet: View {
                         ProgressView()
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
+                    }
+                    if pageFailed, !loading {
+                        Button("加载失败，点击重试") {
+                            pageFailed = false
+                            hasMore = true
+                            Task { await loadMore() }
+                        }
+                        .font(.footnote.weight(.medium))
+                        .frame(maxWidth: .infinity,
+                               minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                 }
                 .padding(16)
@@ -411,6 +549,8 @@ struct ShortCommentsSheet: View {
                         self.replyParentId = ""
                     }
                         .font(.caption)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -419,9 +559,24 @@ struct ShortCommentsSheet: View {
                 TextField("说点什么…", text: $input)
                     .textFieldStyle(.roundedBorder)
                     .submitLabel(.send)
+                    .focused($inputFocused)
                     .onSubmit { post() }
-                Button("发送") { post() }
+                Button {
+                    post()
+                } label: {
+                    if posting {
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("发送中")
+                        }
+                    } else {
+                        Text("发送")
+                    }
+                }
                     .font(.subheadline.weight(.semibold))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                     .disabled(posting || input
                         .trimmingCharacters(
                             in: .whitespacesAndNewlines)
@@ -430,6 +585,25 @@ struct ShortCommentsSheet: View {
             .padding(12)
         }
         .task { await loadMore() }
+        .fullScreenCover(item: $profileTarget) { target in
+            AuthorProfileSheet(
+                provider: provider,
+                secUid: target.authorSecUid,
+                uid: target.authorUid,
+                seedName: target.nickname,
+                seedAvatar: target.avatar,
+                seedFollowing: false)
+        }
+    }
+
+    private func openProfile(_ comment: ShortCommentItem) {
+        // secUid 空拉不到作者资料，给提示不假开
+        guard !comment.authorSecUid.isEmpty else {
+            message = "该用户主页暂不可用"
+            return
+        }
+        Haptics.tap()
+        profileTarget = comment
     }
 
     private func commentRow(
@@ -437,13 +611,30 @@ struct ShortCommentsSheet: View {
         parentId: String
     ) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            ShortAvatarView(
-                url: comment.avatar, size: isReply ? 28 : 36)
+            Button {
+                openProfile(comment)
+            } label: {
+                ShortAvatarView(
+                    url: comment.avatar,
+                    size: isReply ? 28 : 36)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("查看作者主页")
             VStack(alignment: .leading, spacing: 3) {
-                Text(comment.nickname.isEmpty
-                    ? "抖音用户" : comment.nickname)
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.secondary)
+                Button {
+                    openProfile(comment)
+                } label: {
+                    Text(comment.nickname.isEmpty
+                        ? "抖音用户" : comment.nickname)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(minHeight: 44,
+                               alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
                 if !comment.replyToName.isEmpty {
                     Text("回复 @\(comment.replyToName)")
                         .font(.caption)
@@ -461,7 +652,10 @@ struct ShortCommentsSheet: View {
                     Button("回复") {
                         replyTarget = comment
                         replyParentId = parentId
+                        inputFocused = true
                     }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                     if !isReply, comment.replyCount > 0,
                        replies[comment.id] == nil {
                         Button(repliesLoading.contains(comment.id)
@@ -469,6 +663,8 @@ struct ShortCommentsSheet: View {
                             : "展开 \(comment.replyCount) 条回复") {
                             Task { await loadReplies(comment) }
                         }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                 }
                 .font(.caption)
@@ -523,6 +719,7 @@ struct ShortCommentsSheet: View {
         ) else {
             message = "评论加载失败，请稍后重试"
             hasMore = false
+            pageFailed = true
             return
         }
         applyPage(page)
@@ -546,6 +743,7 @@ struct ShortCommentsSheet: View {
             // 不自动重试（重开评论由用户手动触发，
             // 源冷却期内零请求回 stale/提示）
             hasMore = false
+            pageFailed = true
             message = page.message.isEmpty
                 ? "抖音要求验证，评论暂停加载，请稍后再试"
                 : page.message
@@ -553,6 +751,7 @@ struct ShortCommentsSheet: View {
         }
         if !page.ok {
             hasMore = false
+            pageFailed = true
             if !page.message.isEmpty {
                 message = page.message
             } else if comments.isEmpty {
@@ -564,6 +763,7 @@ struct ShortCommentsSheet: View {
         }
         hasMore = page.hasMore && page.cursor != cursor
         cursor = page.cursor
+        pageFailed = false
         if comments.isEmpty {
             message = page.message.isEmpty
                 ? "暂无评论，来抢沙发吧" : page.message
@@ -575,23 +775,23 @@ struct ShortCommentsSheet: View {
     private func loadReplies(_ comment: ShortCommentItem) async {
         guard !repliesLoading.contains(comment.id) else { return }
         repliesLoading.insert(comment.id)
+        repliesError[comment.id] = nil
         defer { repliesLoading.remove(comment.id) }
         let cursor = repliesCursor[comment.id] ?? 0
         guard let page = await provider.shortComments(
             item: item, cursor: cursor, replyId: comment.id
         ) else {
-            if replies[comment.id] == nil {
-                replies[comment.id] = []
-            }
+            // 失败就地提示+重试，不造空列表遮住展开钮
             repliesHasMore.remove(comment.id)
-            message = "回复加载失败，请稍后重试"
+            repliesError[comment.id] =
+                "回复加载失败，请稍后重试"
             return
         }
         if page.needVerify || !page.ok {
             // needVerify 只提示不自动重试；未展开过
             // 的保留展开钮，用户手动再点才再请求
             repliesHasMore.remove(comment.id)
-            message = page.message.isEmpty
+            repliesError[comment.id] = page.message.isEmpty
                 ? (page.needVerify
                     ? "抖音要求验证，评论暂停加载，请稍后再试"
                     : "回复加载失败，请稍后重试")
@@ -715,6 +915,13 @@ struct AuthorProfileSheet: View {
     @State private var loading = true
     @State private var loadingMore = false
     @State private var followBusy = false
+    /// 资料加载失败（空 secUid/回包空）：
+    /// 不再永远「加载中」，给文案+重试
+    @State private var loadFailed = false
+    @State private var notice: String?
+    /// 提示代次：同 ShortVideoOverlay，防旧收起
+    /// 任务提前清新提示
+    @State private var noticeGeneration = 0
     /// 点作品的全屏详情目标（短视频详情，不走
     /// 短剧选集页的 push）
     @State private var selectedWork: DramaItem?
@@ -752,10 +959,25 @@ struct AuthorProfileSheet: View {
                     .foregroundStyle(.white)
                     .frame(width: 34, height: 34)
                     .background(.black.opacity(0.35), in: Circle())
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .padding(.leading, 16)
+            .padding(.leading, 11)
             .accessibilityLabel("关闭作者主页")
+        }
+        .overlay(alignment: .bottom) {
+            if let notice {
+                Text(notice)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(
+                        .black.opacity(0.65), in: Capsule())
+                    .padding(.bottom, 36)
+                    .allowsHitTesting(false)
+            }
         }
         .toolbar(.hidden, for: .navigationBar)
         .toolbarBackground(.hidden, for: .navigationBar)
@@ -812,7 +1034,13 @@ struct AuthorProfileSheet: View {
                 Button {
                     toggleFollow()
                 } label: {
-                    Text(following ? "已关注" : "关注")
+                    HStack(spacing: 6) {
+                        if followBusy {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                        Text(following ? "已关注" : "关注")
+                    }
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(
                             following ? Color.primary : Color.white)
@@ -887,6 +1115,7 @@ struct AuthorProfileSheet: View {
                                         maxPixelSize: 384)
                                 }
                                 .clipped()
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .onAppear {
@@ -899,6 +1128,19 @@ struct AuthorProfileSheet: View {
                 if loadingMore {
                     ProgressView().padding(.vertical, 12)
                 }
+            } else if loadFailed {
+                VStack(spacing: 10) {
+                    Text("作者资料加载失败，请稍后重试")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("重试") {
+                        Task { await load() }
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .padding(.vertical, 32)
             } else {
                 Text(profile == nil ? "作者资料加载中…" : "暂无作品")
                     .font(.footnote)
@@ -910,11 +1152,18 @@ struct AuthorProfileSheet: View {
 
     private func load() async {
         loading = true
+        loadFailed = false
         defer { loading = false }
-        guard !secUid.isEmpty,
-              let data = await provider.authorProfile(
+        guard !secUid.isEmpty else {
+            loadFailed = true
+            return
+        }
+        guard let data = await provider.authorProfile(
                 secUid: secUid, uid: uid
-              ) else { return }
+              ) else {
+            loadFailed = true
+            return
+        }
         var deduped = data
         var seen = Set<String>()
         deduped.works = data.works.filter {
@@ -935,7 +1184,10 @@ struct AuthorProfileSheet: View {
         defer { loadingMore = false }
         guard let page = await provider.authorProfile(
             secUid: secUid, uid: uid, cursor: current.cursor
-        ) else { return }
+        ) else {
+            showNotice("作品加载失败，请稍后重试")
+            return
+        }
         var merged = current
         var seen = Set(merged.works.map(\.id))
         merged.works += page.works.filter {
@@ -945,6 +1197,19 @@ struct AuthorProfileSheet: View {
             && page.cursor != current.cursor
         merged.cursor = page.cursor
         profile = merged
+    }
+
+    private func showNotice(_ text: String) {
+        noticeGeneration += 1
+        let generation = noticeGeneration
+        withAnimation(GlassAnim.fade) { notice = text }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            // 代次不对 = 已有新提示顶上，旧收起不许
+            // 提前清掉新提示
+            guard generation == noticeGeneration else { return }
+            withAnimation(GlassAnim.fade) { notice = nil }
+        }
     }
 
     private func toggleFollow() {
@@ -966,6 +1231,11 @@ struct AuthorProfileSheet: View {
                 Haptics.success()
             } else {
                 following = !target
+                let message = data.map {
+                    JSON.dictString($0["message"])
+                } ?? ""
+                showNotice(message.isEmpty
+                    ? "操作未生效，请稍后重试" : message)
                 Haptics.error()
             }
         }

@@ -29,6 +29,10 @@ enum HomeCatalogCache {
         var selectedCategory: String
         var items: [DramaItem]
         var hasMore: Bool
+        /// 条目已拉到的页码（网格首屏填满后落盘多页，
+        /// 冷启动恢复页码，下一页不重拉已显示的页；
+        /// 老缓存无此键按第 1 页）
+        var page: Int = 1
     }
 
     private nonisolated static func fileURL(moduleId: String) -> URL {
@@ -114,7 +118,8 @@ enum HomeCatalogCache {
             categories: categories,
             selectedCategory: JSON.dictString(dict["selectedCategory"]),
             items: items,
-            hasMore: JSON.dictBool(dict["hasMore"])
+            hasMore: JSON.dictBool(dict["hasMore"]),
+            page: max(1, JSON.dictInt(dict["page"]))
         )
         memo[moduleId] = payload
         return payload
@@ -176,6 +181,7 @@ enum HomeCatalogCache {
                 return dict
             },
             "hasMore": payload.hasMore,
+            "page": payload.page,
             "savedAt": AppData.isoString(Date()),
         ]
         AppData.writeJSON(dict, to: fileURL(moduleId: moduleId))
@@ -1965,18 +1971,25 @@ struct StationFeedView: View {
         // 各做一遍 firstIndex 全表扫描，body 重算即
         // O(n²)，池子扩到上百条时滑动跟手性直接受累
         let currentIndex = activeIndex
+        // 下一条/下下条 id 只算一次：旧版每 body 全表
+        // Array(enumerated()) 拷贝，引擎进度发布牵动
+        // 重算时与滑动同帧分配整表数组
+        let nextId = currentIndex.flatMap {
+            items.indices.contains($0 + 1) ? items[$0 + 1].id : nil
+        }
+        let nextNextId = currentIndex.flatMap {
+            items.indices.contains($0 + 2) ? items[$0 + 2].id : nil
+        }
         return GeometryReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 0) {
-                    ForEach(
-                        Array(items.enumerated()), id: \.element.id
-                    ) { index, item in
+                    ForEach(items) { item in
                         FeedCellView(
                             item: item,
                             provider: provider,
                             isActive: item.id == activeId,
-                            isNext: currentIndex.map { index == $0 + 1 } ?? false,
-                            isNextNext: currentIndex.map { index == $0 + 2 } ?? false,
+                            isNext: item.id == nextId,
+                            isNextNext: item.id == nextNextId,
                             box: shadowRegistry.box(
                                 for: item, context: shadowContext
                             ),
@@ -2515,10 +2528,18 @@ private struct FeedCellView: View {
         nonmutating set { box.failed = newValue }
     }
     @State private var openingFull = false
+    /// 直进播放器等待代次：每次发起 openPlayerDirectly
+    /// 等待、滑走都自增，轮询每拍与收尾核对——旧轮询
+    /// 迟到不许误杀滑回后新发起的等待、不误报失败
+    @State private var openingGeneration = 0
     @State private var shortSheetWasPlaying = false
     /// 画面区点按暂停/播放的中央闪现图标（修复轮 28）
     @State private var flashSymbol: String?
     @State private var flashGeneration = 0
+    /// 直进播放器失败提示胶囊（等待超时/激活
+    /// 失败时闪现，不再收圈静默）
+    @State private var openHint: String?
+    @State private var openHintGeneration = 0
     @State private var showPlayer = false
     @State private var fullRequest: PlaybackRequest?
     /// 全屏延迟取址（修复轮 26）：openFullScreen 存、
@@ -2753,8 +2774,8 @@ private struct FeedCellView: View {
             // 整段删掉；剧名+集数+状态+箭头合并成一个
             // 玻璃胶囊控件，点它与点画面一样直进播放
             // 器模式。剧名过长在控件内横向滚动
-            // （跑马灯）。命中只落在胶囊本身（content
-            // Shape 钉死），所见即所触、不留隐形热区。
+            // （跑马灯）。命中落在胶囊横向范围、高扩
+            // 到 44（contentShape 钉死），不抢画面区。
             // 短视频模式严格区分：整颗短剧胶囊（剧名/
             // 集数/进全屏）不出现，只留作者文案+关注
             // 评论；失败时只留一颗重试胶囊（无集数）
@@ -2769,6 +2790,8 @@ private struct FeedCellView: View {
                             .padding(.vertical, 8)
                             .background(
                                 .black.opacity(0.45), in: Capsule())
+                            // 视觉胶囊不变，命中高扩到 44
+                            .frame(minHeight: 44)
                             .contentShape(Capsule())
                             .onTapGesture { handleInfoTap() }
                     }
@@ -2814,6 +2837,8 @@ private struct FeedCellView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(.white.opacity(0.22), in: Capsule())
+                // 视觉胶囊不变，命中高扩到 44
+                .frame(minHeight: 44)
                 .contentShape(Capsule())
                 .onTapGesture { handleInfoTap() }
             }
@@ -2859,11 +2884,22 @@ private struct FeedCellView: View {
             if openingFull {
                 // 单圈统一（用户定）：只出一只圈，不再
                 // 圈外套圆底——与播放页加载圈同形，转场
-                // 期间两页叠加也不成双圈
+                // 期间两页叠加也不成双圈。不吃点按，
+                // 等待期间画面点按照常落到条目手势
                 ProgressView()
                     .controlSize(.large)
                     .tint(.white)
                     .shadow(color: .black.opacity(0.45), radius: 6)
+                    .allowsHitTesting(false)
+            }
+            if let openHint {
+                Text(openHint)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.black.opacity(0.55), in: Capsule())
+                    .allowsHitTesting(false)
             }
         }
         .contentShape(Rectangle())
@@ -2894,7 +2930,10 @@ private struct FeedCellView: View {
                 box.activationGeneration += 1
                 activating = false
                 resolving = false
-                // 直进播放器的等待随滑走取消，不迟到弹页
+                // 直进播放器的等待随滑走取消，不迟到弹页；
+                // 代次自增作废在途轮询，滑回重开新等待后
+                // 旧轮询不误杀新等待/不误报失败
+                openingGeneration += 1
                 openingFull = false
                 // 末帧交接（用户定：切视频不许黑屏/
                 // 封面）：滑走当刻采末帧存闸门，新条
@@ -3023,12 +3062,18 @@ private struct FeedCellView: View {
             Task { await activateIfNeeded() }
             return
         }
-        guard !openingFull, !showPlayer else { return }
+        guard !openingFull, !showPlayer else {
+            // 已在等待打开：给震动反馈，不静默吞点按
+            if openingFull { Haptics.tap() }
+            return
+        }
         Haptics.tap()
         if session != nil {
             openFullScreen()
             return
         }
+        openingGeneration += 1
+        let generation = openingGeneration
         openingFull = true
         if !started {
             Task { await activateIfNeeded() }
@@ -3036,6 +3081,11 @@ private struct FeedCellView: View {
         Task {
             for _ in 0..<150 {
                 try? await Task.sleep(nanoseconds: 100_000_000)
+                // 代次不对 = 本轮等待已被滑走/新等待
+                // 取代：静默收手，不碰新等待的 openingFull
+                guard generation == openingGeneration else {
+                    return
+                }
                 guard openingFull, isActive, !showPlayer else {
                     openingFull = false
                     return
@@ -3047,7 +3097,50 @@ private struct FeedCellView: View {
                     return
                 }
             }
+            // 收尾同样核对代次：旧轮询等满/见失败时
+            // 新等待可能已在途，不许清它的圈/误报失败
+            guard generation == openingGeneration else { return }
             openingFull = false
+            // 等满 15 秒仍没备好/激活失败：给失败
+            // 提示 + 震动，不再收圈静默（滑走取消
+            // 走上面 guard 提前返回，不误报）
+            if isActive, !showPlayer {
+                Haptics.error()
+                showOpenHint("打开失败，点按重试")
+            }
+        }
+    }
+
+    /// 闪现失败提示胶囊，1.6 秒后自动收起；
+    /// 代次守门防旧提示的收起误关新提示
+    private func showOpenHint(_ text: String) {
+        openHintGeneration += 1
+        let generation = openHintGeneration
+        withAnimation(.easeOut(duration: 0.15)) {
+            openHint = text
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            guard generation == openHintGeneration else { return }
+            withAnimation(.easeIn(duration: 0.25)) {
+                openHint = nil
+            }
+        }
+    }
+
+    /// 中央闪现图标（暂停/播放/等待共用）
+    private func flash(_ symbol: String) {
+        flashGeneration += 1
+        let generation = flashGeneration
+        withAnimation(.easeOut(duration: 0.15)) {
+            flashSymbol = symbol
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            guard generation == flashGeneration else { return }
+            withAnimation(.easeIn(duration: 0.25)) {
+                flashSymbol = nil
+            }
         }
     }
 
@@ -3066,22 +3159,25 @@ private struct FeedCellView: View {
             Task { await activateIfNeeded() }
             return
         }
-        guard started, session != nil else { return }
-        let wasPlaying = engine.isPlaying
+        // 还没起播/会话没备好：震动 + 等待闪现，
+        // 没激活的顺手触发激活（pending 执行），
+        // 不再静默吞掉这次点按
+        guard started, session != nil else {
+            Haptics.tap()
+            flash("hourglass")
+            if !started {
+                Task { await activateIfNeeded() }
+            }
+            return
+        }
         Haptics.tap()
         engine.togglePlayPause()
-        flashGeneration += 1
-        let generation = flashGeneration
-        withAnimation(.easeOut(duration: 0.15)) {
-            flashSymbol = wasPlaying ? "pause.fill" : "play.fill"
-        }
-        Task {
-            try? await Task.sleep(nanoseconds: 550_000_000)
-            guard generation == flashGeneration else { return }
-            withAnimation(.easeIn(duration: 0.25)) {
-                flashSymbol = nil
-            }
-        }
+        // 按意图闪，与 PlaybackEngine.togglePlayPause
+        // 新口径一致（按 intentToPlay 分流、isPaused =
+        // !intentToPlay）：缓冲中 isPlaying 为假但意图
+        // 在播，点按是暂停意图，须闪暂停图标；旧版按
+        // isPlaying 判会闪成播放图标、与实际动作反着
+        flash(engine.isPaused ? "pause.fill" : "play.fill")
     }
 
     /// 首帧上屏证据（修复轮 37）：软件内核查渲染视

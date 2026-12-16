@@ -332,7 +332,11 @@ GeometryReader { proxy in
 let key = laneKey(size: proxy.size)
 Group {
 if preferences.enabled, !controller.items.isEmpty {
-TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+// 暂停时停帧：旧版暂停也 30fps 全量重建
+// 最多 80 条带阴影 Text，纯耗主线程/GPU
+TimelineView(.animation(
+minimumInterval: 1.0 / 30.0, paused: !basePlaying
+)) { context in
 ZStack(alignment:.topLeading) {
 ForEach(
 visibleItems(
@@ -451,9 +455,22 @@ private func laneKey(size: CGSize) -> String {
 /// ASCII 约 0.6em、其余（汉字/emoji）约 1.05em，
 /// 再留描边/加粗余量，宁可估宽不估窄——估窄
 /// 是同轨道追尾重叠的来源之一
+/// 弹幕宽度缓存：visibleItems 每帧对窗口内每条
+/// 逐 scalar 重算宽度，文本不变宽度不变，缓存后
+/// 每帧只查表。键带字号倍率，容量封顶防长集膨胀
+nonisolated private static let widthCacheLock = NSLock()
+nonisolated private static var widthCache: [String: Double] = [:]
+
 nonisolated private static func textWidth(
     _ text: String, scale: Double
 ) -> Double {
+    let cacheKey = "\(scale)|\(text)"
+    widthCacheLock.lock()
+    if let cached = widthCache[cacheKey] {
+        widthCacheLock.unlock()
+        return cached
+    }
+    widthCacheLock.unlock()
     var em = 0.0
     for scalar in text.unicodeScalars {
         if scalar == " " {
@@ -464,7 +481,12 @@ nonisolated private static func textWidth(
             em += 1.05
         }
     }
-    return em * 16 * scale + 16
+    let width = em * 16 * scale + 16
+    widthCacheLock.lock()
+    if widthCache.count > 4096 { widthCache.removeAll() }
+    widthCache[cacheKey] = width
+    widthCacheLock.unlock()
+    return width
 }
 
 /// 轨道占用状态：上一条的出生时刻与宽度。
@@ -697,7 +719,14 @@ Slider(value: value, in: range, step: step)
 }
 
 private var colorChips: some View {
-HStack(spacing: 8) {
+// 流式换行（核验修复）：5 颗 chip 自然宽合计约
+// 400pt，单行 HStack 在表单宽内溢出、末颗被挤出
+// 屏外点不到。改自适应网格：放得下几颗排几颗、
+// 其余换行，5 颗全可见可点；44pt 热区不变
+LazyVGrid(
+columns: [GridItem(.adaptive(minimum: 68), spacing: 6)],
+alignment: .leading, spacing: 6
+) {
 ForEach(
 Array(DanmakuPreferencesStore.colors.enumerated()),
 id: \.offset
@@ -716,9 +745,14 @@ truncatingIfNeeded: value
 .overlay(Circle().stroke(.secondary.opacity(0.4)))
 Text(DanmakuPreferencesStore.colorLabels[index])
 .font(.callout)
+.lineLimit(1)
 }
-.padding(.horizontal, 10)
-.padding(.vertical, 6)
+// 命中域扩到 44pt 高（旧版内边距撑出约 32pt，
+// 低于 HIG 最小命中、相邻 chips 易误点）；宽撑满
+// 网格格（≥68pt），玻璃底与热区同宽不溢出格外
+.frame(maxWidth: .infinity, minHeight: 44)
+.padding(.horizontal, 6)
+.contentShape(Rectangle())
 }
 .buttonStyle(.glass)
 .overlay(
@@ -737,8 +771,14 @@ options: [(String, String)], selection: Binding<String>
 ) -> some View {
 HStack(spacing: 8) {
 ForEach(options, id: \.0) { option in
-Button(option.1) {
+Button {
 selection.wrappedValue = option.0
+} label: {
+// 命中域扩到 44x44（旧版玻璃胶囊约 32-36pt 高）
+Text(option.1)
+.frame(minWidth: 44, minHeight: 44)
+.padding(.horizontal, 6)
+.contentShape(Rectangle())
 }
 .buttonStyle(.glass)
 .overlay(

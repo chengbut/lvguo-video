@@ -10,6 +10,8 @@ struct HistoryView: View {
     @EnvironmentObject private var historyStore: HistoryStore
     @EnvironmentObject private var settings: SettingsStore
     @State private var notice: String?
+    /// toast 序号：同文案连点重新呈现/计时
+    @State private var noticeSeq = 0
     @State private var playRequest: PlaybackRequest?
     @State private var playSession: PlaybackSession?
     /// 续播的延迟取址（修复轮 26）：resumeStation
@@ -29,15 +31,34 @@ struct HistoryView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
+            stationContent
+            // notice 改底部 toast 不挡触摸、定时
+            // 清除：旧版顶部红字常驻不消失
+            .overlay(alignment: .bottom) {
                 if let notice {
                     Text(notice)
                         .font(.footnote)
-                        .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal)
+                        .padding(12)
+                        .glassEffect(
+                            .regular.tint(.red.opacity(0.08)),
+                            in: RoundedRectangle(cornerRadius: 16))
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
                 }
-                stationContent
+            }
+            .animation(.easeInOut(duration: 0.2), value: noticeSeq)
+            .task(id: noticeSeq) {
+                guard notice != nil else { return }
+                let seq = noticeSeq
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled, seq == noticeSeq else { return }
+                notice = nil
+            }
+            // 切源清旧提示，不串到新源页面
+            .onChange(of: moduleStore.currentSourceId) { _, _ in
+                notice = nil
             }
             .navigationTitle(lockedFavoritesOnly ? "收藏" : "历史")
             .navigationBarTitleDisplayMode(.inline)
@@ -302,10 +323,22 @@ struct HistoryView: View {
     /// 历史条目直接续播（修复轮 26）：先取详情定续播
     /// 集与会话（快），媒体取址进播放页后再做（延迟
     /// 首播），不必先进详情页再点一次继续播放
+    private func showNotice(_ text: String) {
+        noticeSeq += 1
+        notice = text
+    }
+
     private func resumeStation(_ entry: StationHistoryEntry) {
-        guard resumingStationId == nil else { return }
+        // 已有续播在途时点别的条目给提示：旧版
+        // 静默吞掉，看起来像按钮没反应
+        guard resumingStationId == nil else {
+            showNotice(resumingStationId == entry.dramaId
+                ? "正在打开《\(entry.title)》，请稍候"
+                : "正在打开上一部，请稍候")
+            return
+        }
         guard let provider = moduleStore.provider(for: entry.source) else {
-            notice = "源模块未安装或已停用，无法续播"
+            showNotice("源模块未安装或已停用，无法续播")
             return
         }
         resumingStationId = entry.dramaId
@@ -314,7 +347,7 @@ struct HistoryView: View {
             guard let detail = try? await provider.detail(
                 sourceId: entry.resolvedSourceId
             ), !detail.chapters.isEmpty else {
-                notice = "详情加载失败，请重试"
+                showNotice("详情加载失败，请重试")
                 return
             }
             // 对号校验（修复轮 29）：模块返回的剧与点
@@ -333,7 +366,7 @@ struct HistoryView: View {
                         + "模块返回《\(detail.drama.title)》"
                         + "（\(returnedKey)），对不上"
                 )
-                notice = "这部剧的详情对不上，已取消续播"
+                showNotice("这部剧的详情对不上，已取消续播")
                 return
             }
             let drama = StationPlaybackFactory.mergedDrama(
@@ -364,6 +397,8 @@ struct HistoryView: View {
                     index: index, startPosition: start, session: session
                 )
             }
+            // 成功打开播放页清旧提示
+            notice = nil
             showPlayer = true
         }
     }
@@ -496,5 +531,10 @@ private struct HistoryPosterCell: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
         }
+        // 整格可点：短标题右侧/标签下方空白旧版
+        // 落在 NavigationLink 命中区外，点了没反应
+        .frame(maxWidth: .infinity, maxHeight: .infinity,
+               alignment: .topLeading)
+        .contentShape(Rectangle())
     }
 }

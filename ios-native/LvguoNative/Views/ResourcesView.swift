@@ -74,7 +74,24 @@ struct ResourcesView: View {
     @EnvironmentObject private var historyStore: HistoryStore
     @State private var installURL = ""
     @State private var installing = false
-    @State private var message: String?
+    /// 结果文案统一 alert（不再挂列表顶部屏外）；
+    /// 有呈现占用时排队，空闲后补弹不丢弃
+    @State private var messageAlert: String?
+    @State private var queuedMessages: [String] = []
+    /// dialog/alert 关闭后的呈现冷却：冷却期内
+    /// 到达的文案也排队，防关闭动画未完立即
+    /// 呈现被系统丢弃；序号防旧计时提前解冻
+    @State private var presentationCoolingDown = false
+    @State private var presentationCooldownSeq = 0
+    /// 添加面板内的就近提示（仓库安装结果等）：
+    /// 挂面板列表顶部，不沉底屏外
+    @State private var sheetMessage: String?
+    /// 「选择本地文件」等添加面板关完（onDismiss）
+    /// 再弹 importer，不用 asyncAfter 猜时序
+    @State private var pendingFilePick = false
+    /// 登录页开着时又唤起的登录目标排队链式打开
+    @State private var pendingLoginTarget:
+        (target: ModuleLoginWebTarget, moduleId: String)?
     @State private var pendingDelete: InstalledModule?
     @State private var showAddModule = false
     @State private var showModuleFilePicker = false
@@ -137,15 +154,18 @@ struct ResourcesView: View {
                     // URL 输入框，且顶部挂着示例模块入口，
                     // 第 8 项已一并移除）
                     Button {
+                        sheetMessage = nil
                         showAddModule = true
                     } label: {
-                        Label("添加模块", systemImage: "plus.circle")
+                        Label(
+                            accountBusy
+                                ? "添加模块（账号处理中…）"
+                                : "添加模块",
+                            systemImage: "plus.circle")
                     }
-                    if let message {
-                        Text(message)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
+                    // 登录/同步在途时禁用添加入口：结果
+                    // 回来撞上添加面板会被丢弃
+                    .disabled(accountBusy)
                 }
 
                 // 已安装模块按 manifest.adult 分组：
@@ -183,8 +203,23 @@ struct ResourcesView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showAddModule) {
+            .sheet(
+                isPresented: $showAddModule,
+                onDismiss: {
+                    // 链式呈现：面板真关完才弹 importer；
+                    // 否则补弹排队的结果文案
+                    if pendingFilePick {
+                        pendingFilePick = false
+                        showModuleFilePicker = true
+                    } else {
+                        flushQueuedMessage()
+                    }
+                }
+            ) {
                 addModuleSheet
+                    // 安装中禁止下滑关闭：关掉面板
+                    // 结果文案无处落（收尾另有分流兜底）
+                    .interactiveDismissDisabled(installBusy)
                     .presentationDetents([.medium, .large])
                     .solidSheet()
                     .onAppear { Haptics.tap() }
@@ -226,6 +261,98 @@ struct ResourcesView: View {
             } message: {
                 Text("该站源的追剧、观看记录和已下载视频会保留，但在重新安装前不再显示，正在下载的集会暂停。")
             }
+            .onChange(of: showModuleFilePicker) { _, shown in
+                if !shown { flushQueuedMessageDelayed() }
+            }
+            .onChange(of: pendingDelete?.id) { _, newValue in
+                // dialog 关闭动画未完就弹 alert 会被
+                // 系统丢弃：延时约 0.4s 再 flush
+                if newValue == nil {
+                    flushQueuedMessageDelayed()
+                }
+            }
+            .onChange(of: messageAlert) { _, newValue in
+                // alert 本身也算呈现占用（见
+                // presentationBusy）：关掉后才补弹
+                // 队列里的下一条
+                if newValue == nil {
+                    flushQueuedMessageDelayed()
+                }
+            }
+        }
+        // 结果 alert 挂外层（与 List 上的 sheet/
+        // importer/dialog 分属不同视图，不抢呈现）
+        .alert(
+            "资源",
+            isPresented: Binding(
+                get: { messageAlert != nil },
+                set: { if !$0 { messageAlert = nil } }
+            )
+        ) {
+            Button("好", role: .cancel) { messageAlert = nil }
+        } message: {
+            Text(messageAlert ?? "")
+        }
+    }
+
+    /// 登录/同步任一在途
+    private var accountBusy: Bool {
+        invokingLoginId != nil || syncingHistoryId != nil
+    }
+
+    private var presentationBusy: Bool {
+        showAddModule || loginWebTarget != nil
+            || showModuleFilePicker || pendingDelete != nil
+            || messageAlert != nil
+            || presentationCoolingDown
+    }
+
+    /// 任一安装链在跑（手动 URL / 仓库）
+    private var installBusy: Bool {
+        installing || installingCatalogId != nil
+    }
+
+    /// 结果文案统一入口：有呈现占用（含 alert
+    /// 本身）时排队，空闲后 flush 补弹；队列
+    /// 用数组，后到不覆盖先到
+    private func presentMessage(_ text: String) {
+        if presentationBusy {
+            queuedMessages.append(text)
+        } else {
+            messageAlert = text
+        }
+    }
+
+    private func flushQueuedMessage() {
+        guard !presentationBusy,
+              !queuedMessages.isEmpty else { return }
+        messageAlert = queuedMessages.removeFirst()
+    }
+
+    /// dialog/alert 关闭后延时约 0.4s 再 flush：
+    /// 关闭动画未完立即呈现会被系统丢弃；延时
+    /// 期间又有呈现占用时 flush 自行守门，队列
+    /// 留待那次呈现关闭时再补弹
+    private func flushQueuedMessageDelayed() {
+        presentationCooldownSeq += 1
+        let seq = presentationCooldownSeq
+        presentationCoolingDown = true
+        Task {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard seq == presentationCooldownSeq else { return }
+            presentationCoolingDown = false
+            flushQueuedMessage()
+        }
+    }
+
+    /// 安装结果落点：面板还开着就近显 sheetMessage；
+    /// 面板已关（安装中本已锁关闭，此为兜底）走
+    /// presentMessage 立即/排队补弹，不丢消息
+    private func presentInstallMessage(_ text: String) {
+        if showAddModule {
+            sheetMessage = text
+        } else {
+            presentMessage(text)
         }
     }
 
@@ -297,7 +424,9 @@ struct ResourcesView: View {
                 : Color.primary.opacity(0.08),
             in: Capsule()
         )
-        .contentShape(Capsule())
+        // 热区≥44：胶囊视觉仍 28 高，上下留白可点
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
     }
 
     private func moduleRow(_ module: InstalledModule) -> some View {
@@ -387,7 +516,8 @@ struct ResourcesView: View {
                 // loginPage 必须带 accountId，不带必抛
                 // 「请选择平台」，入口是死的；逐平台登
                 // 录在「我的」页槽位行
-                if module.manifest?.hasLoginEntry == true,
+                if module.enabled,
+                   module.manifest?.hasLoginEntry == true,
                    module.manifest?.hasMultiAccount != true {
                     Button {
                         Task { await invokeModuleLogin(module) }
@@ -399,12 +529,13 @@ struct ResourcesView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(!module.enabled || invokingLoginId != nil)
+                    .disabled(accountBusy)
                 }
                 // 同步历史只认 history 能力（用户定：只
                 // 有绿果/抖音带账号同步，其他源不显示
                 // 同步按钮）；抖音补声明 history 后显示
-                if module.manifest?.hasHistoryCapability == true {
+                if module.enabled,
+                   module.manifest?.hasHistoryCapability == true {
                     Button {
                         Task { await invokeSyncHistory(module) }
                     } label: {
@@ -418,7 +549,7 @@ struct ResourcesView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(!module.enabled || syncingHistoryId != nil)
+                    .disabled(accountBusy)
                 }
                 Button(role: .destructive) {
                     pendingDelete = module
@@ -426,6 +557,19 @@ struct ResourcesView: View {
                     capsuleLabel("卸载", systemImage: "trash", destructive: true)
                 }
                 .buttonStyle(.plain)
+            }
+            // 禁用/隐藏都给原因，不让用户猜
+            if !isCurrent, module.enabled, !module.isUsable {
+                Text("模块不可用（清单加载失败），修复后才能设为当前。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if !module.enabled,
+               module.manifest?.hasLoginEntry == true
+                || module.manifest?.hasHistoryCapability == true {
+                Text("已停用，启用后可登录 / 同步历史。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
             // 源下方设置（修复轮 29 追加，用户定）：这个
             // 模块在首页怎么呈现——推荐流还是网格
@@ -451,7 +595,7 @@ struct ResourcesView: View {
                         Text("网格").tag("grid")
                     }
                     .pickerStyle(.segmented)
-                    .frame(maxWidth: 168, minHeight: 30)
+                    .frame(maxWidth: 168, minHeight: 44)
                     // 短视频模式开时首页固定推荐流，展示
                     // 选择暂不生效，禁用防误解
                     .disabled(
@@ -463,6 +607,18 @@ struct ResourcesView: View {
                         default: module.manifest?
                             .shortVideoDefault ?? false))
                 }
+            }
+            if module.manifest?.gridOnlyHome != true,
+               module.manifest?.hasShortVideoMode == true,
+               settings.moduleSwitch(
+                   module.id,
+                   key: module.manifest?
+                       .shortVideoSettingKey ?? "",
+                   default: module.manifest?
+                       .shortVideoDefault ?? false) {
+                Text("短视频模式已开启，首页固定推荐流，展示选择暂不生效。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
             // 源设置开关（抖音 1.0.13 manifest.settings）：
             // 清单声明什么呈现什么，如短视频模式开关
@@ -514,7 +670,7 @@ struct ResourcesView: View {
     private func invokeModuleLogin(_ module: InstalledModule) async {
         guard let provider = store.provider(for: module.id) else {
             Haptics.error()
-            message = "模块「\(module.name)」当前不可用，无法打开登录。"
+            presentMessage("模块「\(module.name)」当前不可用，无法打开登录。")
             return
         }
         invokingLoginId = module.id
@@ -527,7 +683,7 @@ struct ResourcesView: View {
             handleLoginResult(result, module: module)
         } catch {
             Haptics.error()
-            message = "模块「\(module.name)」登录唤起失败：\(error)"
+            presentMessage("模块「\(module.name)」登录唤起失败：\(error)")
         }
     }
 
@@ -536,11 +692,11 @@ struct ResourcesView: View {
     private func invokeSyncHistory(_ module: InstalledModule) async {
         syncingHistoryId = module.id
         defer { syncingHistoryId = nil }
-        message = await HistorySyncRunner.run(
+        presentMessage(await HistorySyncRunner.run(
             module: module,
             provider: store.provider(for: module.id),
             historyStore: historyStore
-        )
+        ))
     }
 
     /// 登录命令返回值的通用解读：字典带 url（http/https）
@@ -557,14 +713,13 @@ struct ResourcesView: View {
                 || (dict["skipLoginPage"] as? Bool) == true
                 || (dict["doNotOpen"] as? Bool) == true {
                 Haptics.success()
-                message = "模块「\(module.name)」已登录，无需重复登录。"
+                presentMessage("模块「\(module.name)」已登录，无需重复登录。")
                 return
             }
             let urlText = JSON.nativeText(dict["url"])
             if let url = URL(string: urlText),
                let scheme = url.scheme?.lowercased(),
                scheme == "https" || scheme == "http" {
-                lastLoginModuleId = module.id
                 // 多账号：accountId 以槽位传入为准，
                 // 登录返回自带 accountId/platform 兜底；
                 // 关页 pullSession 必须带回（三平台缺
@@ -581,52 +736,89 @@ struct ResourcesView: View {
                     cookieDomains: JSON.dictStringArray(
                         dict["cookieDomains"])
                 )
-                lastLoginSession = target.session
-                loginWebTarget = target
+                if loginWebTarget != nil {
+                    // 已有登录页在呈现：排队链式打开
+                    pendingLoginTarget = (target, module.id)
+                } else {
+                    lastLoginModuleId = module.id
+                    lastLoginSession = target.session
+                    loginWebTarget = target
+                }
                 return
             }
             let text = JSON.dictString(dict["message"])
             if !text.isEmpty {
-                message = text
+                presentMessage(text)
                 return
             }
         }
         if let text = result as? String, !text.isEmpty {
-            message = text
+            presentMessage(text)
             return
         }
-        message = "已唤起模块「\(module.name)」的登录流程，后续步骤由模块完成。"
+        presentMessage("已唤起模块「\(module.name)」的登录流程，后续步骤由模块完成。")
     }
 
     /// 登录页关闭后（修复轮 39）：让模块经会话桥取
     /// 回登录会话（pullSession）；历史合并在「我
     /// 的」页的同步历史里做
     private func handleLoginSheetDismiss() {
-        guard let moduleId = lastLoginModuleId else { return }
+        let moduleId = lastLoginModuleId
         lastLoginModuleId = nil
         let payload = lastLoginSession?.payload
         // payload 已取出（值拷贝），清登录页 cookie
         // 库与快照，不留旧会话给下次 pullSession
         lastLoginSession?.discard()
         lastLoginSession = nil
+        // 排队的下一个登录页链式打开
+        if let pending = pendingLoginTarget {
+            pendingLoginTarget = nil
+            lastLoginModuleId = pending.moduleId
+            lastLoginSession = pending.target.session
+            loginWebTarget = pending.target
+        }
+        guard let moduleId else {
+            flushQueuedMessage()
+            return
+        }
+        let module = store.modules.first { $0.id == moduleId }
+        let moduleName = module?.name ?? moduleId
         Task {
-            guard let provider = store.provider(for: moduleId) else {
+            // 关页必给结果文案（与「我的」页统一口
+            // 径）：pullSession 非 loggedIn 不再静默
+            guard let provider = store.provider(for: moduleId)
+            else {
+                presentMessage(
+                    "登录页已关闭，但模块「\(moduleName)」当前不可用，未能确认登录结果，请稍后查看账号状态。")
+                flushQueuedMessage()
                 return
             }
-            let session = await provider.pullSession(payload: payload)
+            let session = await provider.pullSession(
+                payload: payload)
             if (session?["loggedIn"] as? Bool) == true {
                 Haptics.success()
                 // 登录后自动同步一次历史（只认 history
-                // 能力，无账号同步的源不触发）
-                if let module = store.modules
-                    .first(where: { $0.id == moduleId }),
+                // 能力，无账号同步的源不触发）；同步
+                // 结果前缀登录成功，一条文案说清
+                if let module,
                    module.manifest?.hasHistoryCapability == true {
-                    message = await HistorySyncRunner.run(
+                    syncingHistoryId = module.id
+                    let text = await HistorySyncRunner.run(
                         module: module, provider: provider,
                         historyStore: historyStore
                     )
+                    syncingHistoryId = nil
+                    presentMessage(
+                        "模块「\(moduleName)」登录成功。" + text)
+                } else {
+                    presentMessage(
+                        "模块「\(moduleName)」登录成功。")
                 }
+            } else {
+                presentMessage(
+                    "未确认模块「\(moduleName)」登录成功：如已在登录页完成登录，请稍后查看账号状态；未完成可重新登录。")
             }
+            flushQueuedMessage()
         }
     }
 
@@ -641,13 +833,22 @@ struct ResourcesView: View {
     private var addModuleSheet: some View {
         NavigationStack {
             List {
+                // 面板内提示挂顶部就近可见，不沉底屏外
+                if let sheetMessage {
+                    Section {
+                        Text(sheetMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .transition(.opacity)
+                }
                 catalogSection
                 Section {
                     Button {
+                        // 等面板 onDismiss 真关完再弹
+                        // importer，链式呈现不猜时序
+                        pendingFilePick = true
                         showAddModule = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            showModuleFilePicker = true
-                        }
                     } label: {
                         Label("选择本地文件", systemImage: "doc.badge.plus")
                     }
@@ -666,7 +867,11 @@ struct ResourcesView: View {
                         Task { await installFromURL() }
                     } label: {
                         if installing {
-                            ProgressView()
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("安装中…")
+                            }
                         } else {
                             Text("下载并安装")
                         }
@@ -675,14 +880,6 @@ struct ResourcesView: View {
                     // 共用同一条安装链，并发装两个模块会
                     // 互相抢当前源
                     .disabled(installURL.trimmingCharacters(in: .whitespaces).isEmpty || installing || installingCatalogId != nil)
-                }
-                if let message {
-                    Section {
-                        Text(message)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    .transition(.opacity)
                 }
             }
             .animation(GlassAnim.fade, value: catalogState)
@@ -694,7 +891,10 @@ struct ResourcesView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
+                    // 安装中禁用取消（与禁止下滑关闭
+                    // 一致）：结果回来时面板还在
                     Button("取消") { showAddModule = false }
+                        .disabled(installBusy)
                 }
             }
         }
@@ -713,14 +913,14 @@ struct ResourcesView: View {
                 let manifest = try store.installPackage(data: data)
                 store.setCurrent(manifest.id)
                 Haptics.success()
-                message = "模块「\(manifest.name)」安装成功，已设为当前。"
+                presentMessage("模块「\(manifest.name)」安装成功，已设为当前。")
             } catch {
                 Haptics.error()
-                message = "\(error)"
+                presentMessage("\(error)")
             }
         case .failure(let error):
             Haptics.error()
-            message = "读取文件失败：\(error.localizedDescription)"
+            presentMessage("读取文件失败：\(error.localizedDescription)")
         }
     }
 
@@ -731,12 +931,19 @@ struct ResourcesView: View {
             let manifest = try await store.installFromURL(installURL)
             store.setCurrent(manifest.id)
             Haptics.success()
-            message = "模块「\(manifest.name)」安装成功，已设为当前。"
             installURL = ""
-            showAddModule = false
+            if showAddModule {
+                // 面板关完（onDismiss）再补弹结果
+                queuedMessages.append(
+                    "模块「\(manifest.name)」安装成功，已设为当前。")
+                showAddModule = false
+            } else {
+                presentMessage(
+                    "模块「\(manifest.name)」安装成功，已设为当前。")
+            }
         } catch {
             Haptics.error()
-            message = "\(error)"
+            presentInstallMessage("\(error)")
         }
     }
 
@@ -954,10 +1161,12 @@ struct ResourcesView: View {
                 )
                 Haptics.success()
                 if wasInstalled {
-                    message = "模块「\(manifest.name)」更新成功。"
+                    presentInstallMessage(
+                        "模块「\(manifest.name)」更新成功。")
                 } else {
                     store.setCurrent(manifest.id)
-                    message = "模块「\(manifest.name)」安装成功，已设为当前。"
+                    presentInstallMessage(
+                        "模块「\(manifest.name)」安装成功，已设为当前。")
                 }
                 return
             } catch {
@@ -965,8 +1174,9 @@ struct ResourcesView: View {
             }
         }
         Haptics.error()
-        message = lastError.map { "\($0)" }
-            ?? "下载失败：仓库没有给出可用的下载地址。"
+        presentInstallMessage(
+            lastError.map { "\($0)" }
+                ?? "下载失败：仓库没有给出可用的下载地址。")
     }
 }
 

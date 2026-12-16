@@ -21,6 +21,25 @@ private struct PlayerLaunch: Identifiable {
     let initialResolve: (() async -> PlaybackRequest?)?
 }
 
+/// 详情页全屏呈现单值（继续播放无反应修复）：
+/// 播放页与网页播放共用一个 fullScreenCover。
+/// 同一视图挂两个 fullScreenCover 时 SwiftUI
+/// 只认一个呈现位，后挂的网页播放会顶掉先挂
+/// 的播放页——点继续播放状态写了、封面不弹，
+/// 用户看到的就是「和没点一样」。合并成单值
+/// 枚举后呈现位只有一个，两种目标都必弹
+private enum DetailLaunch: Identifiable {
+    case player(PlayerLaunch)
+    case web(WebPlaybackTarget)
+
+    var id: UUID {
+        switch self {
+        case .player(let launch): return launch.id
+        case .web(let target): return target.id
+        }
+    }
+}
+
 struct DramaDetailView: View {
     let provider: ModuleProvider
     let item: DramaItem
@@ -46,16 +65,19 @@ struct DramaDetailView: View {
     @State private var errorText: String?
     @State private var message: String?
     @State private var resolvingIndex: Int?
-    /// 播放启动值（修复轮 34）：play() 打包好一次写
-    /// 入，封面按 item 呈现；延迟首播取址（修复轮
-    /// 26）装在启动值里，取址由播放页在页内执行
-    @State private var playerLaunch: PlayerLaunch?
-    /// 内嵌网页播放（三平台 webPlayback）：单值
-    /// 驱动 fullScreenCover，点集直进官方播放页
-    @State private var webLaunch: WebPlaybackTarget?
+    /// resolvingIndex 的开始时刻：取址/下载入队
+    /// 挂死时防连点守卫会把所有播放按钮永久
+    /// 锁死且无任何提示（继续播放无反应嫌疑
+    /// 之一）；超过 20 秒视为卡死，点播时自愈
+    /// 清掉再走，不让用户对着死按钮干点
+    @State private var resolvingSince: Date?
+    /// 全屏呈现单值：播放页（修复轮 34 单值
+    /// 启动）与内嵌网页播放（三平台）共用一个
+    /// fullScreenCover，见 DetailLaunch 注释
+    @State private var detailLaunch: DetailLaunch?
     /// 最近一次网页播放目标：关页时若源标记需重登，
     /// 把页内新登录会话回传源（onDismiss 时
-    /// webLaunch 已置空，靠这里留一份）
+    /// detailLaunch 已置空，靠这里留一份）
     @State private var lastWebTarget: WebPlaybackTarget?
     /// 入口预热去重（2.2.3）：已预热的首集键（条目
     /// id|集下标），同键只热一次；切季换条目后键变
@@ -92,6 +114,23 @@ struct DramaDetailView: View {
     @State private var resolvedCoverURL: String?
     @State private var followState: Bool?
     @State private var followBusy = false
+    /// 追剧状态查询在途守卫：重试连点不许并发
+    /// loadFollowState 重复 followSeen 多扣角标
+    @State private var followLoadBusy = false
+    /// 追剧状态加载失败的明确态：followState=nil
+    /// 分不清「没查/查失败」，失败单独标记，
+    /// 按钮呈现重试入口而不是按未追剧误导点按
+    @State private var followLoadFailed = false
+    /// 追剧操作代次：切季后旧操作收尾不许清掉
+    /// 新季的 busy、更不许把旧季结果写到新季
+    @State private var followToken = 0
+    /// toast 序号：同文案连点也要重新触发呈现
+    /// 与自动消失计时，靠序号变化驱动
+    @State private var messageSeq = 0
+    /// 取址在途代次 token：endResolving 只比
+    /// index 时，旧任务迟到收尾会清掉同集新一
+    /// 次的在途标记，token 对号才清
+    @State private var resolvingToken = 0
 
     /// 本页当前条目（切季后为所选季的条目）
     private var activeItem: DramaItem { currentItem ?? item }
@@ -148,14 +187,25 @@ struct DramaDetailView: View {
         historyEntry?.favorite ?? false
     }
 
-    private func toggleFavorite() {
-        Haptics.selection()
-        let drama = displayDrama
+    /// 底部 toast 统一入口：序号递增保证同文案
+    /// 连点也重新呈现、重新计时（旧版同值赋值
+    /// SwiftUI 视为无变化，提示纹丝不动）
+    private func showMessage(_ text: String) {
+        messageSeq += 1
+        message = text
+    }
+
+    /// 收藏按目标值落（不 toggle）：异步回调同步
+    /// 收藏时按源回的目标值 set，当前星标已是
+    /// 目标值就不动，避免回调把星标翻反
+    private func applyFavorite(drama: DramaItem, target: Bool) {
         if let entry = historyStore.entry(forDramaId: drama.id) {
-            historyStore.setFavorite(
-                dramaId: entry.dramaId, favorite: !entry.favorite
-            )
-        } else {
+            if entry.favorite != target {
+                historyStore.setFavorite(
+                    dramaId: entry.dramaId, favorite: target
+                )
+            }
+        } else if target {
             var entry = StationHistoryEntry()
             entry.dramaId = drama.id
             entry.source = provider.manifest.id
@@ -168,12 +218,51 @@ struct DramaDetailView: View {
         }
     }
 
+    private func toggleFavorite() {
+        Haptics.selection()
+        // 先捕获当前条目再算目标值：星标只翻
+        // 点按那一刻的剧，不受后续切季影响
+        let drama = displayDrama
+        let current = historyStore.entry(
+            forDramaId: drama.id)?.favorite ?? false
+        applyFavorite(drama: drama, target: !current)
+    }
+
     private func loadFollowState() async {
-        // 短视频详情不查短剧追剧状态
-        guard !shortVideoDetail, provider.supportsFollow else { return }
+        // 短视频详情不查短剧追剧状态；查询在途
+        // 时重试连点直接返回，不并发多扣角标。
+        // busy 按 followToken 对号清：切季作废
+        // 旧查询后，旧收尾不许解锁新季查询
+        guard !shortVideoDetail, provider.supportsFollow,
+              !followLoadBusy else { return }
+        followLoadBusy = true
+        let loadToken = followToken
+        defer {
+            if loadToken == followToken {
+                followLoadBusy = false
+            }
+        }
+        // 捕获条目对号：切季后旧季查询回来不许
+        // 把旧季追剧态写到新季按钮上
+        let itemId = activeItem.id
+        let sourceId = displayDrama.sourceId
         guard let result = await provider.isFollowing(
-            sourceId: displayDrama.sourceId
-        ) else { return }
+            sourceId: sourceId
+        ) else {
+            // 失败落明确状态：按钮变重试入口，
+            // 不再静默停在「未追剧」假象上
+            if activeItem.id == itemId, !Task.isCancelled,
+               loadToken == followToken {
+                followState = nil
+                followLoadFailed = true
+            }
+            return
+        }
+        // 切季作废的旧查询（loadToken 已变）不写
+        // 状态、不 followSeen、不扣角标
+        guard activeItem.id == itemId, !Task.isCancelled,
+              loadToken == followToken else { return }
+        followLoadFailed = false
         followState = result != nil
         if let item = result, item.hasUpdate {
             await provider.followSeen(sourceId: item.sourceId)
@@ -184,25 +273,43 @@ struct DramaDetailView: View {
     }
 
     private func toggleFollow() {
-        guard !followBusy else { return }
+        guard !followBusy, !followLoadBusy else { return }
         Haptics.selection()
         followBusy = true
+        followToken += 1
+        let token = followToken
         let target = !(followState ?? isFavorite)
         let drama = displayDrama
+        let itemId = activeItem.id
+        let episode = historyEntry?.episodeNumber ?? 0
         Task {
-            defer { followBusy = false }
+            // 只清自己那次的 busy：切季后新季已
+            // 开始的操作不许被旧任务收尾解锁
+            defer { if token == followToken { followBusy = false } }
             guard let followed = await provider.setFollow(
                 drama: drama, followed: target,
-                episode: historyEntry?.episodeNumber ?? 0
+                episode: episode
             ) else {
-                message = "追剧操作失败，请重试"
+                if activeItem.id == itemId {
+                    showMessage("追剧操作失败，请重试")
+                }
                 return
             }
-            followState = followed
-            if isFavorite != followed { toggleFavorite() }
+            // 角标与条目无关，照常刷新；页面状态
+            // 只在仍是同一条目时写，切季后旧季结
+            // 果不许翻新季星标/追剧钮
             if let result = await provider.followList(force: false) {
                 FollowBadgeStore.shared.updateCount = result.updateCount
             }
+            guard activeItem.id == itemId else {
+                // 收藏同步按捕获的旧季剧目落目标值，
+                // 不碰当前季星标
+                applyFavorite(drama: drama, target: followed)
+                return
+            }
+            followState = followed
+            followLoadFailed = false
+            applyFavorite(drama: drama, target: followed)
         }
     }
 
@@ -221,9 +328,10 @@ struct DramaDetailView: View {
                 if let errorText {
                     errorNotice(errorText)
                 }
-                if let message {
-                    notice(message, isError: false)
-                }
+                // message 不再内嵌在滚动区顶部：用户
+                // 在底部点继续播放被拦时提示出现在
+                // 屏外上方，看起来就是没反应；改走
+                // 底部悬浮 toast（见 overlay）
                 if shortVideoDetail {
                     // 短视频无选集：集表只供底部播放
                     // 按钮取址，不呈现集数列表
@@ -301,17 +409,46 @@ struct DramaDetailView: View {
             resolvedCoverURL = nil
         }
         .onChange(of: errorText) { _, _ in errorExpanded = false }
-        .fullScreenCover(item: $playerLaunch) { launch in
-            PlayerPage(
-                request: launch.request, session: launch.session,
-                initialResolve: launch.initialResolve
-            )
+        // 底部悬浮 toast：点播被拦（锁集/取址在途）
+        // 的提示贴着底部胶囊上方出现，点哪看哪，
+        // 3 秒自动消失；不挡触摸
+        .overlay(alignment: .bottom) {
+            if let message {
+                notice(message, isError: false)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 84)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
         }
+        .animation(GlassAnim.fade, value: message)
+        .animation(GlassAnim.fade, value: messageSeq)
+        // 计时按序号走：同文案连点序号变化会重
+        // 启计时，不会被上一次的计时提前清掉
+        .task(id: messageSeq) {
+            guard message != nil else { return }
+            let seq = messageSeq
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled, seq == messageSeq else { return }
+            message = nil
+        }
+        // 单个 fullScreenCover 呈现播放页/网页
+        // 播放（双 cover 互相顶掉是继续播放无
+        // 反应的主嫌疑，见 DetailLaunch）
         .fullScreenCover(
-            item: $webLaunch,
+            item: $detailLaunch,
             onDismiss: { reportWebSessionIfNeeded() }
-        ) { target in
-            WebPlaybackView(target: target)
+        ) { launch in
+            switch launch {
+            case .player(let player):
+                PlayerPage(
+                    request: player.request,
+                    session: player.session,
+                    initialResolve: player.initialResolve
+                )
+            case .web(let target):
+                WebPlaybackView(target: target)
+            }
         }
     }
 
@@ -381,6 +518,20 @@ struct DramaDetailView: View {
                 }
                 .buttonStyle(.plain)
             }
+            // 详情失败给重试入口：旧版只有错误文案，
+            // 用户只能退出重进
+            Button {
+                Haptics.tap()
+                Task { await loadDetail() }
+            } label: {
+                Text("重试")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular, in: Capsule())
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
@@ -448,8 +599,13 @@ struct DramaDetailView: View {
                             .font(.body)
                             .foregroundStyle(isFavorite
                                 ? appearance.themeColor.seed : .secondary)
+                            // 命中区补到 44（旧版只有图标
+                            // 本身约 17pt，贴标题极难中）
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(isFavorite ? "取消收藏" : "收藏")
                     }
                 }
                 if !shortVideoDetail, displayDrama.totalEpisodes > 0 {
@@ -473,18 +629,44 @@ struct DramaDetailView: View {
                 }
                 if !shortVideoDetail, provider.supportsFollow {
                     Button {
-                        toggleFollow()
+                        // 状态没查到时点按先重试查询，
+                        // 不拿未知态当未追剧去 toggle
+                        if followLoadFailed, followState == nil {
+                            Task { await loadFollowState() }
+                        } else {
+                            toggleFollow()
+                        }
                     } label: {
-                        Label(
-                            (followState ?? isFavorite) ? "已追剧" : "追剧",
-                            systemImage: (followState ?? isFavorite)
-                                ? "heart.fill" : "heart"
-                        )
+                        Group {
+                            if followBusy || followLoadBusy {
+                                // busy 转圈：旧版只有 disabled
+                                // 变灰，看不出在处理
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("处理中…")
+                                }
+                            } else if followLoadFailed,
+                                      followState == nil {
+                                Label(
+                                    "追剧状态加载失败，点按重试",
+                                    systemImage: "arrow.clockwise")
+                            } else {
+                                Label(
+                                    (followState ?? isFavorite)
+                                        ? "已追剧" : "追剧",
+                                    systemImage: (followState ?? isFavorite)
+                                        ? "heart.fill" : "heart"
+                                )
+                            }
+                        }
                         .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.glass)
-                    .disabled(followBusy)
+                    .disabled(followBusy || followLoadBusy)
                 }
                 if !displayDrama.desc.isEmpty {
                     Text(displayDrama.desc)
@@ -660,7 +842,10 @@ struct DramaDetailView: View {
                                         ? .semibold : .regular
                                 ))
                                 .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
+                                // 命中高补到 44（旧版胶囊
+                                // 约 30 高，贴边难中）
+                                .frame(minHeight: 44)
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                         .glassEffect(
@@ -684,7 +869,8 @@ struct DramaDetailView: View {
                                         ? .semibold : .regular
                                 ))
                                 .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
+                                .frame(minHeight: 44)
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                         .glassEffect(
@@ -705,7 +891,11 @@ struct DramaDetailView: View {
     private func switchSeason(
         _ target: (season: Int, label: String, entry: DramaItem)
     ) {
-        guard target.entry.id != activeItem.id else { return }
+        // 点当前季给震动反馈，不再静默无反应
+        guard target.entry.id != activeItem.id else {
+            Haptics.selection()
+            return
+        }
         withAnimation(GlassAnim.select) {
             currentItem = target.entry
             drama = nil
@@ -715,6 +905,18 @@ struct DramaDetailView: View {
             errorText = nil
             message = nil
             resolvingIndex = nil
+            resolvingSince = nil
+            // 在途任务代次作废：旧季取址/追剧收尾
+            // 不许清新季标记或写新季状态
+            resolvingToken += 1
+            followToken += 1
+            followBusy = false
+            followLoadBusy = false
+            // 下载模式与追剧态是上一季的：不清会
+            // 让新季点集直接下载、追剧钮串季
+            downloadMode = false
+            followState = nil
+            followLoadFailed = false
         }
         Task { await loadDetail() }
     }
@@ -890,7 +1092,11 @@ struct DramaDetailView: View {
             if !shortVideoDetail {
             Button {
                 downloadMode.toggle()
-                message = downloadMode ? "下载模式：点一集就下载这一集" : nil
+                if downloadMode {
+                    showMessage("下载模式：点一集就下载这一集")
+                } else {
+                    message = nil
+                }
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: downloadMode ? "checkmark" : "arrow.down.circle")
@@ -898,24 +1104,38 @@ struct DramaDetailView: View {
                         .font(.subheadline.weight(.medium))
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .frame(minHeight: 44)
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .glassEffect(.regular, in: Capsule())
             }
 
             Button {
-                guard let index = resume else { return }
+                // 点按必有反馈：无续播集也给提示，
+                // 不再静默 return（继续播放无反应）
+                guard let index = resume,
+                      chapters.indices.contains(index) else {
+                    showMessage("选集还没加载好，请稍候")
+                    return
+                }
                 play(chapter: chapters[index], index: index)
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "play.fill")
+                    if resolvingIndex != nil {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "play.fill")
+                    }
                     Text(playTitle)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 11)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                // 整块胶囊都是命中区：旧版只有文字
+                // 周边一圈可点，贴底点按容易落空
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             // 修复轮 27：继续播放按钮改跟随主题色（旧版写死绿）
@@ -923,7 +1143,10 @@ struct DramaDetailView: View {
                 .regular.tint(appearance.themeColor.seed.opacity(0.30)),
                 in: Capsule()
             )
-            .disabled(resolvingIndex != nil)
+            // 不再 disabled：取址在途时点按要能进
+            // play() 拿到「正在打开」提示，disabled
+            // 是完全无反应的死按钮（防连点在
+            // play() 内守卫）
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -1027,8 +1250,9 @@ struct DramaDetailView: View {
                                 .font(.footnote)
                                 .lineLimit(1)
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .contentShape(
+                            RoundedRectangle(cornerRadius: 12))
                     }
                     .buttonStyle(.plain)
                     .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
@@ -1048,13 +1272,30 @@ struct DramaDetailView: View {
                                 .allowsHitTesting(false)
                         }
                     }
-                    .disabled(resolvingIndex != nil)
+                    // 不 disabled：取址在途点集进
+                    // play() 拿提示，不做死按钮
                 }
             }
             if chapters.isEmpty && !loading {
-                Text("模块没有返回集数")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("模块没有返回集数")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    // 空集数给重试：旧版死胡同，
+                    // 只能退出重进
+                    Button {
+                        Haptics.tap()
+                        Task { await loadDetail() }
+                    } label: {
+                        Text("重试")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular, in: Capsule())
+                }
             }
         }
     }
@@ -1099,6 +1340,11 @@ struct DramaDetailView: View {
             chapters = cached.chapters
             restoredFromCache = true
             alignSeasonSelectionToResume()
+            // 缓存命中立刻预热取址，不等详情刷新回来
+            // （切源后首播：旧版预热被 detail 刷新串
+            // 行挡住，用户点集时只能现取址还与刷新
+            // 抢池；去重键保证刷新后同集不重复发）
+            warmStartEpisode()
         }
         loading = true
         defer {
@@ -1108,6 +1354,7 @@ struct DramaDetailView: View {
             let result = try await provider.detail(sourceId: target.sourceId)
             // 已切到别的季：旧季详情丢弃，不覆盖新季
             guard generation == detailGeneration else { return }
+            errorText = nil
             drama = result.drama
             chapters = result.chapters
             PageDataCache.storeDetail(
@@ -1133,7 +1380,9 @@ struct DramaDetailView: View {
         if !shortVideoDetail, !seasonLookupDone {
             seasonLookupDone = true
             Task {
-                try? await Task.sleep(nanoseconds: 600_000_000)
+                // 延后 2 秒再查选季，给入口预热取址
+                // 让路（旧 600ms 时取址慢仍加入抢池）
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
                 await lookupSeasons()
             }
         }
@@ -1151,8 +1400,10 @@ struct DramaDetailView: View {
         guard !provider.manifest.hasOffHostPlayback,
               let index = resumeIndex,
               chapters.indices.contains(index) else { return }
-        let key = "\(activeItem.id)|\(index)"
+        let key = "\(activeItem.id)|\(index)|\(chapters[index].id)"
         guard warmedStartKey != key else { return }
+        // 换集/换季旧预热取消，不与新首播抢优先槽
+        warmedTask?.cancel()
         warmedStartKey = key
         warmedAt = Date()
         let chapter = chapters[index]
@@ -1370,21 +1621,76 @@ struct DramaDetailView: View {
         .applyingHost403Preference(logContext: "详情页起播")
     }
 
+    /// 标记取址在途（带开始时刻，供卡死自愈
+    /// 判定），返回本次代次 token 供收尾对号
+    @discardableResult
+    private func beginResolving(index: Int) -> Int {
+        resolvingToken += 1
+        resolvingIndex = index
+        resolvingSince = Date()
+        return resolvingToken
+    }
+
+    /// 清取址标记：index 与 token 都对号才清，
+    /// 旧任务迟到收尾不许把同集新一次的标记
+    /// 误清（只比 index 时同集重取会被误清）
+    private func endResolving(index: Int, token: Int) {
+        guard resolvingIndex == index,
+              resolvingToken == token else { return }
+        resolvingIndex = nil
+        resolvingSince = nil
+    }
+
+    /// 防连点守卫（继续播放无反应修复）：取址
+    /// 在途返回 false 并给可见提示，不再静默
+    /// 吞点按；标记超过 20 秒视为上次取址挂死，
+    /// 自愈清掉放行本次，不永久锁死播放按钮
+    private func resolvingGateAllowsPlay() -> Bool {
+        guard let busy = resolvingIndex else { return true }
+        if let since = resolvingSince,
+           Date().timeIntervalSince(since) > 20 {
+            DiaryStore.shared.add(
+                "点播放：上次取址标记已卡 "
+                    + "\(Int(Date().timeIntervalSince(since))) 秒"
+                    + "（第 \(busy + 1) 集），自愈清掉放行")
+            resolvingIndex = nil
+            resolvingSince = nil
+            // 代次作废：被自愈的那次任务迟到收尾
+            // 不许再清后续标记
+            resolvingToken += 1
+            return true
+        }
+        showMessage("正在处理，请稍候")
+        DiaryStore.shared.add(
+            "点播放被防连点拦下：第 \(busy + 1) 集取址在途")
+        return false
+    }
+
     private func play(
         chapter: ChapterItem, index: Int,
         startPosition: Double? = nil
     ) {
+        Haptics.tap()
+        // 点按先留痕：之后无论被哪道守卫拦下，
+        // 日记都能分清「没点到」还是「点了被拦」
+        DiaryStore.shared.add(
+            "点播放按钮：《\(displayDrama.title)》"
+                + "第 \(chapter.episodeLabel) 集"
+                + (chapter.paidBadge.isEmpty
+                   ? "" : "（\(chapter.paidBadge)）"))
         // 源不交叉：锁集只提示已锁定，不去别的源
         // 找同剧；播放路径零弹窗、不弹解锁。例外：
         // 网页播放源（三平台）会员集同样进官方网页，
         // 权益由官方页决定，宿主不先拦死
         if !chapter.paidBadge.isEmpty,
            !provider.manifest.hasOffHostPlayback {
-            message = "该集已锁定"
+            showMessage("该集已锁定")
+            DiaryStore.shared.add("点播放被拦：该集已锁定")
             return
         }
-        // 防连点：取址在途不并发第二集，后到覆盖
-        guard resolvingIndex == nil else { return }
+        // 防连点：取址在途不并发第二集，后到覆盖；
+        // 被拦给提示、卡死自愈（见守卫注释）
+        guard resolvingGateAllowsPlay() else { return }
         // 外部/内嵌网页播放源（三平台）：先取址判
         // external/web，命中带官方播放页地址就全屏
         // 内嵌无感播放（与登录共用 cookie 库、已登
@@ -1392,15 +1698,21 @@ struct DramaDetailView: View {
         // 钮）；只有深链没网页才跳官方 App；源回流
         // 地址时照常走下面的宿主播放页
         if provider.manifest.hasOffHostPlayback {
-            resolvingIndex = index
+            // 捕获条目对号：取址期间切季，旧季结果
+            // 不许在新季页面弹播放/写历史/出提示
+            let itemId = activeItem.id
+            let drama = displayDrama
+            let total = chapters.count
+            let token = beginResolving(index: index)
             Task { @MainActor in
-                defer { resolvingIndex = nil }
+                defer { endResolving(index: index, token: token) }
                 do {
                     let plan = try await provider.resolveMedia(
-                        drama: displayDrama, chapter: chapter,
-                        index: index, total: chapters.count)
+                        drama: drama, chapter: chapter,
+                        index: index, total: total)
+                    guard activeItem.id == itemId else { return }
                     if plan.lockedInfo != nil {
-                        message = "该集已锁定"
+                        showMessage("该集已锁定")
                         return
                     }
                     guard let ext = plan.external else {
@@ -1416,7 +1728,9 @@ struct DramaDetailView: View {
                             + (ext.platform.isEmpty
                                ? "" : "（\(ext.platform)）")
                             + (ext.qualityLabel.isEmpty
-                               ? "" : " \(ext.qualityLabel)"))
+                               ? "" : " \(ext.qualityLabel)")
+                            + (ext.route.isEmpty
+                               ? "" : " 路线\(ext.route)"))
                     if let web = ext.webURL,
                        let scheme = web.scheme?.lowercased(),
                        scheme == "https" || scheme == "http" {
@@ -1425,10 +1739,31 @@ struct DramaDetailView: View {
                         // （此处已判 scheme）；未声明能力
                         // 的源 payload 带 hints 也不注入。
                         // preload 只认清单声明域名
+                        // 无边框路线门控同 hints：能力
+                        // 已声明才认 route/borderless/
+                        // 原页回退，未声明只打开主 url
+                        let borderlessRoute =
+                            provider.manifest
+                                .hasBorderlessPlayback
+                            ? ext.route : ""
+                        let borderless =
+                            provider.manifest
+                                .hasBorderlessPlayback
+                            && ext.borderless
                         var gatedHints: WebNativeHints?
                         if provider.manifest
                             .hasWebNativeHints,
                            var hints = ext.nativeHints {
+                            // embed 官方播放器本身无边框：
+                            // 源已置空 hideSelectors，宿主
+                            // 再兜底清一遍，防源 bug 误藏
+                            // 播放器控件成黑屏
+                            if borderless
+                                || hints.borderless {
+                                hints.hideSelectors = []
+                                hints.hideChrome = false
+                                hints.closeSelectors = []
+                            }
                             hints.preloadUrls =
                                 hints.preloadUrls.filter {
                                     URL(string: $0)?.host
@@ -1450,18 +1785,25 @@ struct DramaDetailView: View {
                             cookieDomains: ext.cookieDomains,
                             needsRelogin: ext.needsRelogin,
                             userAgent: ext.userAgent,
-                            nativeHints: gatedHints)
+                            nativeHints: gatedHints,
+                            fallbackURL: provider.manifest
+                                .hasBorderlessPlayback
+                                ? ext.fallbackURL : nil,
+                            route: borderlessRoute,
+                            borderless: borderless)
                         lastWebTarget = target
-                        webLaunch = target
+                        detailLaunch = .web(target)
                     } else if let app = ext.appURL {
                         _ = await UIApplication.shared.open(app)
                     } else {
-                        message = ext.message.isEmpty
+                        showMessage(ext.message.isEmpty
                             ? "源没有返回可打开的播放地址"
-                            : ext.message
+                            : ext.message)
                     }
                 } catch {
-                    message = error.localizedDescription
+                    if activeItem.id == itemId {
+                        showMessage(error.localizedDescription)
+                    }
                 }
             }
             return
@@ -1510,7 +1852,7 @@ struct DramaDetailView: View {
         // 入口预热命中：同集且预热未过期（180 秒）
         // 直接等/用同一取址任务，不重复 resolveMedia；
         // 预热失败或过期才走正常取址
-        let warmKey = "\(activeItem.id)|\(index)"
+        let warmKey = "\(activeItem.id)|\(index)|\(chapter.id)"
         let warmTask = warmedStartKey == warmKey ? warmedTask : nil
         let warmAt = warmedAt
         let resolve: () async -> PlaybackRequest? = {
@@ -1555,10 +1897,10 @@ struct DramaDetailView: View {
         // 取址闭包同属一个值，封面内容不再靠 if let 读
         // 另一个状态；打开留痕（修复轮 33）保留，与
         // PlayerPage 创建/打开两行成链二分白屏卡点
-        playerLaunch = PlayerLaunch(
+        detailLaunch = .player(PlayerLaunch(
             request: placeholder, session: session,
             initialResolve: resolve
-        )
+        ))
         DiaryStore.shared.add("点播放·已请求打开播放页")
     }
 
@@ -1566,30 +1908,46 @@ struct DramaDetailView: View {
 
     private func enqueueDownload(chapter: ChapterItem, index: Int) async {
         if provider.manifest.hasOffHostPlayback {
-            message = "该源在官方页面播放，不支持下载"
+            showMessage("该源在官方页面播放，不支持下载")
             return
         }
         // VIP 集与「默认包含 VIP 集」偏好（原版批量选集同语义）：
         // 章节标记 vip 且偏好未开时不入队，只提示
         if (chapter.raw["vip"] as? Bool) == true,
            !downloadPreferences.includeVip {
-            message = "第 \(chapter.episodeLabel) 集是 VIP 集，"
-                + "未加入下载（可在「我的 → 下载」打开默认包含 VIP 集）"
+            showMessage("第 \(chapter.episodeLabel) 集是 VIP 集，"
+                + "未加入下载（可在「我的 → 下载」打开默认包含 VIP 集）")
             return
         }
-        resolvingIndex = index
-        defer { resolvingIndex = nil }
+        // 入队在途不并发第二集（旧版直接覆盖
+        // resolvingIndex，先到的收尾会清掉后到
+        // 的标记）；被拦给提示不静默
+        guard resolvingGateAllowsPlay() else { return }
+        // 捕获条目/剧目对号：入队期间切季，任务
+        // 照常按旧季入队，但提示不许串到新季；
+        // 失败走底部 toast（旧版写顶部 errorText，
+        // 用户在底部选集区根本看不见）
+        let itemId = activeItem.id
+        let drama = displayDrama
+        let total = chapters.count
+        let token = beginResolving(index: index)
+        defer { endResolving(index: index, token: token) }
         do {
             _ = try await downloads.enqueueStation(
                 provider: provider,
-                drama: displayDrama,
+                drama: drama,
                 chapter: chapter,
                 index: index,
-                total: chapters.count
+                total: total
             )
-            message = "已加入下载：第 \(chapter.episodeLabel) 集（在「下载」页看进度）"
+            if activeItem.id == itemId {
+                showMessage(
+                    "已加入下载：第 \(chapter.episodeLabel) 集（在「下载」页看进度）")
+            }
         } catch {
-            errorText = error.localizedDescription
+            if activeItem.id == itemId {
+                showMessage("下载入队失败：\(error.localizedDescription)")
+            }
         }
     }
 }

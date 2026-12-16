@@ -46,6 +46,9 @@ struct SocialListView: View {
     @State private var replacing = false
     /// 正在取消/重新关注的条目 id（按钮转圈防连点）
     @State private var busyIds: Set<String> = []
+    /// 加载中又下拉刷新：记待补拉，当前页回来
+    /// 后自动 reload，不再把下拉吞掉
+    @State private var pendingReload = false
     /// 待确认取消关注的条目
     @State private var pendingUnfollow: SocialUserItem?
     /// 失败提示（源 message 原样呈现）
@@ -208,10 +211,13 @@ struct SocialListView: View {
 
     private func row(_ item: SocialUserItem) -> some View {
         HStack(spacing: 12) {
-            // 头像 + 昵称/简介整块可点进作者页；
-            // 没 secUid 时作者页拉不到资料，不给点
+            // 整行（除关注钮）可点进作者页：身份块
+            // 按钮撑满剩余宽度，右半边空白与
+            // chevron 都在命中区内；没 secUid 时
+            // 作者页拉不到资料，不给点并弱提示
             if item.secUid.isEmpty {
                 identity(item)
+                Spacer(minLength: 8)
             } else {
                 Button {
                     Haptics.tap()
@@ -219,19 +225,24 @@ struct SocialListView: View {
                     authorFinalFollowing = item.following
                     selectedAuthor = item
                 } label: {
-                    identity(item)
+                    HStack(spacing: 12) {
+                        identity(item)
+                        Spacer(minLength: 8)
+                        if kind == .followers {
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(
                     "\(item.nickname)的主页")
             }
-            Spacer(minLength: 8)
             if kind == .following {
                 followButton(item)
-            } else if !item.secUid.isEmpty {
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
             }
         }
         .padding(.vertical, 8)
@@ -251,6 +262,14 @@ struct SocialListView: View {
                     Text(subtitle(item))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                if item.secUid.isEmpty {
+                    // 资料不完整弱提示：旧版整行静默
+                    // 不可点，用户不知道为什么
+                    Text("资料不完整，无法打开主页")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
                         .lineLimit(1)
                 }
             }
@@ -319,7 +338,9 @@ struct SocialListView: View {
                 item.following
                     ? Color.primary.opacity(0.08) : Color.red,
                 in: Capsule())
-            .contentShape(Capsule())
+            // 胶囊视觉 32 高不变，命中区补到 44
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(busyIds.contains(item.id))
@@ -328,7 +349,12 @@ struct SocialListView: View {
     // MARK: - 数据
 
     private func reload() async {
-        guard !loading else { return }
+        // 加载中下拉不吞：记待补拉，当前请求
+        // 收尾后自动再拉首页
+        guard !loading else {
+            pendingReload = true
+            return
+        }
         cursor = SocialListCursor()
         hasMore = true
         replacing = true
@@ -343,7 +369,13 @@ struct SocialListView: View {
     private func loadMore(force: Bool = false) async {
         guard !loading, hasMore || force else { return }
         loading = true
-        defer { loading = false }
+        defer {
+            loading = false
+            if pendingReload {
+                pendingReload = false
+                Task { await reload() }
+            }
+        }
         for _ in 0..<3 {
             let page: SocialListPage?
             switch kind {

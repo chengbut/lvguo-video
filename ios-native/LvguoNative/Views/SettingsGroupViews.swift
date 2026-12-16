@@ -82,13 +82,21 @@ struct SwitchSettingsRow: View {
                 }
             }
             Spacer()
+            // Toggle 纯展示：整行 onTap 统一切换，
+            // 点开关本体也不会双触发切两次
             Toggle("", isOn: $isOn)
                 .labelsHidden()
+                .allowsHitTesting(false)
                 .onChange(of: isOn) { _, _ in Haptics.selection() }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .frame(minHeight: 44)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard !disabled else { return }
+            isOn.toggle()
+        }
         .opacity(disabled ? 0.45 : 1)
         .disabled(disabled)
     }
@@ -104,25 +112,29 @@ struct MenuSettingsRow: View {
     var onSelect: ((String) -> Bool)? = nil
 
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                if let subtitle {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        // 整行都是 Menu 的 label：点标题/副标题
+        // 也打开菜单，不再只有右侧胶囊可点
+        Menu {
+            ForEach(options, id: \.0) { option in
+                Button(option.1) {
+                    Haptics.selection()
+                    if onSelect?(option.0) == true { return }
+                    selection = option.0
                 }
             }
-            Spacer()
-            Menu {
-                ForEach(options, id: \.0) { option in
-                    Button(option.1) {
-                        Haptics.selection()
-                        if onSelect?(option.0) == true { return }
-                        selection = option.0
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .foregroundStyle(.primary)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.leading)
                     }
                 }
-            } label: {
+                Spacer()
                 HStack(spacing: 4) {
                     Text(currentLabel)
                         .foregroundStyle(.secondary)
@@ -136,13 +148,14 @@ struct MenuSettingsRow: View {
                 .background(
                     Color.primary.opacity(0.06), in: Capsule()
                 )
-                .contentShape(Capsule())
             }
-            .disabled(disabled)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 4)
-        .frame(minHeight: 44)
+        .buttonStyle(.plain)
+        .disabled(disabled)
         .opacity(disabled ? 0.45 : 1)
     }
 
@@ -158,41 +171,52 @@ struct ValueSettingsRow: View {
     var destructive: Bool = false
     var action: (() -> Void)? = nil
 
+    @ViewBuilder
     var body: some View {
-        Button {
-            Haptics.tap()
-            action?()
-        } label: {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .foregroundStyle(destructive ? .red : .primary)
-                    if let subtitle {
-                        Text(subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.leading)
-                    }
-                }
-                Spacer()
-                if let value {
-                    Text(value)
-                        .foregroundStyle(.secondary)
-                        .font(.callout)
-                }
-                if action != nil {
-                    Image(systemName: "chevron.right")
+        if let action {
+            Button {
+                Haptics.tap()
+                action()
+            } label: {
+                rowContent
+            }
+            .buttonStyle(.plain)
+        } else {
+            // 纯信息行：不套 Button、不降透明度，
+            // 不摆假按钮外观（无 chevron 本就如此，
+            // 再去掉 disabled 的置灰）
+            rowContent
+        }
+    }
+
+    private var rowContent: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .foregroundStyle(destructive ? .red : .primary)
+                if let subtitle {
+                    Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            Spacer()
+            if let value {
+                Text(value)
+                    .foregroundStyle(.secondary)
+                    .font(.callout)
+            }
+            if action != nil {
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(action == nil)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
     }
 }
 
@@ -633,17 +657,40 @@ enum StorageService {
     }
 }
 
+/// 存储页统一 alert 目标：迁移确认 / 删除确认 /
+/// 结果提示（notice 与 error 合一，就近弹给用户看）
+private enum StorageAlert: Identifiable {
+    case migrate(String)
+    case deleteAll
+    case message(String)
+
+    var id: String {
+        switch self {
+        case .migrate(let location): return "migrate-\(location)"
+        case .deleteAll: return "deleteAll"
+        case .message(let text): return "message-\(text)"
+        }
+    }
+}
+
 struct StorageSettingsView: View {
     @EnvironmentObject private var downloadManager: DownloadManager
     @EnvironmentObject private var resourceSettings: ResourceSettingsStore
 
     @State private var usage: StorageUsage?
     @State private var cacheBytes: Int64?
-    @State private var pendingLocation: String?
-    @State private var confirmDeleteAll = false
-    @State private var notice: String?
-    @State private var errorText: String?
+    /// 全页只挂一个 alert（迁移确认/删除确认/结果
+    /// 提示统一走它）：多 alert 叠同一视图会互相
+    /// 吞呈现；结果提示也不再挂列表底部屏外
+    @State private var storageAlert: StorageAlert?
     @State private var showFolderPicker = false
+    /// 文件夹选完先暂存结果，等 importer 真正关闭
+    /// （showFolderPicker 落 false）再呈现 alert，
+    /// 不与 importer 抢呈现被丢弃
+    @State private var pendingFolderOutcome: StorageAlert?
+    /// 已是自定义位置时选完新文件夹直接迁移，同样
+    /// 等 importer 关闭后再跑（迁移结果要弹 alert）
+    @State private var pendingFolderRelocate = false
 
     private var dataDirectory: URL { AppData.directory }
 
@@ -677,7 +724,8 @@ struct StorageSettingsView: View {
                     action: {
                         UIPasteboard.general.string =
                             downloadManager.downloadsDirectory.path
-                        notice = "路径已复制"
+                        Haptics.success()
+                        storageAlert = .message("路径已复制")
                     }
                 )
                 SettingsRowDivider()
@@ -694,12 +742,25 @@ struct StorageSettingsView: View {
                         set: { _ in }
                     ),
                     onSelect: { value in
+                        // 延时一拍呈现（核验修复）：菜单动作
+                        // 里直接置 importer/alert，呈现与菜
+                        // 单收起抢同一拍会被吞（点了没反应）。
+                        // 沿用 showStorageMessage 的 0.45 秒
+                        // 延时，等菜单关完再呈现
                         if value == "custom" {
                             // 先选文件夹，选好再走迁移确认
                             // （修复轮 11 第 9 项）
-                            showFolderPicker = true
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 0.45
+                            ) {
+                                showFolderPicker = true
+                            }
                         } else if value != resourceSettings.downloadsLocation {
-                            pendingLocation = value
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 0.45
+                            ) {
+                                storageAlert = .migrate(value)
+                            }
                         }
                         return true
                     }
@@ -735,7 +796,7 @@ struct StorageSettingsView: View {
                     ].compactMap { $0 }.joined(separator: " · "),
                     action: {
                         StorageService.clearCache()
-                        notice = "缓存已清理"
+                        storageAlert = .message("缓存已清理")
                         Task { await measure() }
                     }
                 )
@@ -744,14 +805,8 @@ struct StorageSettingsView: View {
                     title: "删除全部数据",
                     subtitle: "删除用户、记录、设置、站源模块、缓存和已下载的视频，完成后退出应用",
                     destructive: true,
-                    action: { confirmDeleteAll = true }
+                    action: { storageAlert = .deleteAll }
                 )
-            }
-            if let errorText {
-                SettingsNote(text: errorText, color: .red)
-            }
-            if let notice {
-                SettingsNote(text: notice)
             }
         }
         .task { await measure() }
@@ -762,53 +817,106 @@ struct StorageSettingsView: View {
         ) { result in
             handleFolderPick(result)
         }
-        .alert(
-            "迁移已下载内容？",
-            isPresented: Binding(
-                get: { pendingLocation != nil },
-                set: { if !$0 { pendingLocation = nil } }
-            )
-        ) {
-            Button("取消", role: .cancel) { pendingLocation = nil }
-            Button("迁移") {
-                if let target = pendingLocation {
-                    relocate(to: target)
-                }
-                pendingLocation = nil
-            }
-        } message: {
-            Text(
-                "将下载目录里的全部内容迁移到"
-                    + locationDisplayName(pendingLocation)
-                    + "。下载会先暂停，复制成功后清理旧目录。请保证目标有足够空间。"
-            )
+        .onChange(of: showFolderPicker) { _, shown in
+            if !shown { flushPendingFolderOutcome() }
         }
-        .alert("删除全部数据？", isPresented: $confirmDeleteAll) {
-            Button("取消", role: .cancel) {}
-            Button("删除", role: .destructive) {
-                // 删除范围（修复轮 14，H1）：内置位置时
-                // downloads 的父目录是 App 专属目录
-                // （support = 数据目录本身、documents =
-                // Documents/LvguoNative），保持原口径；
-                // 自定义位置时 downloadsDirectory =
-                // <用户文件夹>/downloads，父目录就是
-                // 用户文件夹本身，绝不能当删除根——
-                // 只清 downloads 子目录自身的内容
-                let downloadsBase = resourceSettings.downloadsLocation == "custom"
-                    ? downloadManager.downloadsDirectory
-                    : downloadManager.downloadsDirectory
-                        .deletingLastPathComponent()
-                StorageService.deleteAllData(
-                    dataDirectory: dataDirectory,
-                    downloadsBase: downloadsBase
-                )
-                notice = "数据已删除，请从后台划掉应用后重新打开。"
-                Task { await measure() }
+        .alert(
+            storageAlertTitle,
+            isPresented: Binding(
+                get: { storageAlert != nil },
+                set: { if !$0 { storageAlert = nil } }
+            ),
+            presenting: storageAlert
+        ) { alert in
+            switch alert {
+            case .migrate(let target):
+                Button("取消", role: .cancel) {}
+                Button("迁移") {
+                    relocate(to: target, fromAlert: true)
+                }
+            case .deleteAll:
+                Button("取消", role: .cancel) {}
+                Button("删除", role: .destructive) {
+                    // 删除范围（修复轮 14，H1）：内置位置时
+                    // downloads 的父目录是 App 专属目录
+                    // （support = 数据目录本身、documents =
+                    // Documents/LvguoNative），保持原口径；
+                    // 自定义位置时 downloadsDirectory =
+                    // <用户文件夹>/downloads，父目录就是
+                    // 用户文件夹本身，绝不能当删除根——
+                    // 只清 downloads 子目录自身的内容
+                    let downloadsBase = resourceSettings.downloadsLocation == "custom"
+                        ? downloadManager.downloadsDirectory
+                        : downloadManager.downloadsDirectory
+                            .deletingLastPathComponent()
+                    StorageService.deleteAllData(
+                        dataDirectory: dataDirectory,
+                        downloadsBase: downloadsBase
+                    )
+                    showStorageMessage(
+                        "数据已删除，请从后台划掉应用后重新打开。",
+                        afterAlert: true
+                    )
+                    Task { await measure() }
+                }
+            case .message:
+                Button("好", role: .cancel) {}
             }
-        } message: {
-            Text(
-                "将删除所有用户、追剧、观看记录、设置、已安装模块、缓存和已下载的视频，无法恢复。已导出到相册的视频保留。"
-            )
+        } message: { alert in
+            switch alert {
+            case .migrate(let target):
+                Text(
+                    "将下载目录里的全部内容迁移到"
+                        + locationDisplayName(target)
+                        + "。下载会先暂停，复制成功后清理旧目录。请保证目标有足够空间。"
+                )
+            case .deleteAll:
+                Text(
+                    "将删除所有用户、追剧、观看记录、设置、已安装模块、缓存和已下载的视频，无法恢复。已导出到相册的视频保留。"
+                )
+            case .message(let text):
+                Text(text)
+            }
+        }
+    }
+
+    private var storageAlertTitle: String {
+        switch storageAlert {
+        case .migrate: return "迁移已下载内容？"
+        case .deleteAll: return "删除全部数据？"
+        case .message: return "存储"
+        case nil: return "存储"
+        }
+    }
+
+    /// 结果提示统一弹 alert（不再挂列表底部屏外）；
+    /// 从 alert 按钮里触发时等当前 alert 关完再弹，
+    /// 同一 alert 状态直接换值会被吞
+    private func showStorageMessage(
+        _ text: String, afterAlert: Bool = false
+    ) {
+        if afterAlert {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.45
+            ) {
+                storageAlert = .message(text)
+            }
+        } else {
+            storageAlert = .message(text)
+        }
+    }
+
+    /// importer 关闭后才呈现选文件夹的结果/迁移
+    /// 确认；onChange 与选完后的延时兜底都走这里，
+    /// 暂存清掉即幂等，不会重复呈现
+    private func flushPendingFolderOutcome() {
+        guard !showFolderPicker else { return }
+        if pendingFolderRelocate {
+            pendingFolderRelocate = false
+            relocate(to: "custom")
+        } else if let outcome = pendingFolderOutcome {
+            pendingFolderOutcome = nil
+            storageAlert = outcome
         }
     }
 
@@ -848,9 +956,19 @@ struct StorageSettingsView: View {
         }
     }
 
-    /// 选完自定义文件夹：先做书签落盘，再走既有迁移
-    /// 确认（pendingLocation = "custom"）
+    /// 选完自定义文件夹：先做书签落盘，结果先暂存，
+    /// 等 importer 关闭（flushPendingFolderOutcome）
+    /// 再呈现迁移确认/错误，不与 importer 抢呈现
     private func handleFolderPick(_ result: Result<[URL], Error>) {
+        defer {
+            // 兜底：若 importer 已先关（onChange 已跑
+            // 过、暂存还没写），延时再 flush 一次
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.6
+            ) {
+                flushPendingFolderOutcome()
+            }
+        }
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
@@ -858,29 +976,36 @@ struct StorageSettingsView: View {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             guard let bookmark = ResourceSettingsStore
                 .makeDownloadsFolderBookmark(url) else {
-                errorText = "无法保存这个文件夹的访问书签，请换一个文件夹重试"
+                pendingFolderOutcome = .message(
+                    "无法保存这个文件夹的访问书签，请换一个文件夹重试")
                 return
             }
             resourceSettings.downloadsFolderBookmark = bookmark
             resourceSettings.downloadsFolderName = url.lastPathComponent
             if resourceSettings.downloadsLocation == "custom" {
-                // 已经是自定义位置：直接切换到新文件夹
-                relocate(to: "custom")
+                // 已经是自定义位置：importer 关后直接
+                // 切换到新文件夹
+                pendingFolderRelocate = true
             } else {
-                pendingLocation = "custom"
+                pendingFolderOutcome = .migrate("custom")
             }
         case .failure(let error):
-            errorText = "选择文件夹失败：\(error.localizedDescription)"
+            pendingFolderOutcome = .message(
+                "选择文件夹失败：\(error.localizedDescription)")
         }
     }
 
-    private func relocate(to location: String) {
+    private func relocate(
+        to location: String, fromAlert: Bool = false
+    ) {
         let base: URL
         if location == "custom" {
             guard let resolved = ResourceSettingsStore.resolveDownloadsFolder(
                 bookmarkBase64: resourceSettings.downloadsFolderBookmark
             ) else {
-                errorText = "自定义文件夹书签已失效，请重新选择文件夹"
+                showStorageMessage(
+                    "自定义文件夹书签已失效，请重新选择文件夹",
+                    afterAlert: fromAlert)
                 return
             }
             downloadManager.beginAccessingCustomFolder(resolved.url)
@@ -894,10 +1019,14 @@ struct StorageSettingsView: View {
         do {
             try downloadManager.relocateDownloads(toBase: base)
             resourceSettings.downloadsLocation = location
-            notice = "已迁移到" + locationDisplayName(location)
+            showStorageMessage(
+                "已迁移到" + locationDisplayName(location),
+                afterAlert: fromAlert)
             Task { await measure() }
         } catch {
-            errorText = error.localizedDescription
+            showStorageMessage(
+                error.localizedDescription,
+                afterAlert: fromAlert)
         }
     }
 }
@@ -917,6 +1046,9 @@ struct ProxySettingsView: View {
 
     @State private var editorTarget: ProxyEditorTarget?
     @State private var systemStatus = ""
+    /// 代理操作结果说明（取消选手动/清除/保存）：
+    /// 挂页面顶部就近可见，不静默
+    @State private var proxyNotice: String?
 
     private static let modes: [(String, String)] = [
         ("auto", "自动"), ("direct", "直连"), ("manual", "手动代理"),
@@ -930,6 +1062,9 @@ struct ProxySettingsView: View {
         // 一次过滤（批次 B）：旧版 body 里 filter 两遍
         let usableModules = moduleStore.modules.filter(\.isUsable)
         return SettingsGroupPage(title: "代理") {
+            if let proxyNotice {
+                SettingsNote(text: proxyNotice)
+            }
             if resourceSettings.proxyMode == "manual",
                !resourceSettings.proxyUrl.isEmpty,
                ProxySettings.dictionary(from: resourceSettings.proxyUrl)
@@ -948,10 +1083,18 @@ struct ProxySettingsView: View {
                     selection: $resourceSettings.proxyMode,
                     onSelect: { value in
                         if value == "manual" {
-                            editorTarget = ProxyEditorTarget(
-                                moduleId: nil, name: "全局",
-                                initial: resourceSettings.proxyUrl
-                            )
+                            // 延时一拍呈现（核验修复）：菜单
+                            // 动作里直接置 sheet 会与菜单收
+                            // 起抢同一拍被吞，沿用本文件
+                            // 0.45 秒延时等菜单关完再弹编辑器
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 0.45
+                            ) {
+                                editorTarget = ProxyEditorTarget(
+                                    moduleId: nil, name: "全局",
+                                    initial: resourceSettings.proxyUrl
+                                )
+                            }
                             return true
                         }
                         return false
@@ -1023,9 +1166,25 @@ struct ProxySettingsView: View {
             systemStatus = ProxySettings.systemStatusText()
         }
         .sheet(item: $editorTarget) { target in
-            ProxyAddressEditor(target: target) { address in
-                saveProxyAddress(address, for: target)
-            }
+            ProxyAddressEditor(
+                target: target,
+                onSave: { address in
+                    saveProxyAddress(address, for: target)
+                },
+                onCancel: {
+                    // 选了「手动代理」又取消：明说没切换、
+                    // 当前仍是什么，不让用户猜
+                    if let moduleId = target.moduleId {
+                        let mode = resourceSettings
+                            .sourceProxies[moduleId]?.mode
+                            ?? "follow"
+                        proxyNotice = "已取消，未修改「\(target.name)」的代理（当前：\(Self.sourceModes.first { $0.0 == mode }?.1 ?? mode)）。"
+                    } else {
+                        let mode = resourceSettings.proxyMode
+                        proxyNotice = "已取消，未切换到手动代理（当前：\(Self.modes.first { $0.0 == mode }?.1 ?? mode)）。"
+                    }
+                }
+            )
             .solidSheet()
         }
     }
@@ -1035,10 +1194,17 @@ struct ProxySettingsView: View {
         case "follow":
             resourceSettings.sourceProxies[module.id] = nil
         case "manual":
-            editorTarget = ProxyEditorTarget(
-                moduleId: module.id, name: module.name,
-                initial: resourceSettings.sourceProxies[module.id]?.url ?? ""
-            )
+            // 同全局菜单（核验修复）：本函数只由站源
+            // 菜单 onSelect 调用，sheet 延时一拍呈现
+            // 防与菜单收起抢拍被吞
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.45
+            ) {
+                editorTarget = ProxyEditorTarget(
+                    moduleId: module.id, name: module.name,
+                    initial: resourceSettings.sourceProxies[module.id]?.url ?? ""
+                )
+            }
         default:
             resourceSettings.sourceProxies[module.id] =
                 SourceProxySetting(mode: mode)
@@ -1048,12 +1214,27 @@ struct ProxySettingsView: View {
     private func saveProxyAddress(
         _ address: String, for target: ProxyEditorTarget
     ) {
+        // 空地址保存 = 明确清除代理：全局切回自动、
+        // 站源切回跟随全局，并给说明（不再静默丢弃）
+        if address.isEmpty {
+            if let moduleId = target.moduleId {
+                resourceSettings.sourceProxies[moduleId] = nil
+                proxyNotice = "已清除「\(target.name)」的代理，改为跟随全局。"
+            } else {
+                resourceSettings.proxyUrl = ""
+                resourceSettings.proxyMode = "auto"
+                proxyNotice = "已清除代理地址，连接方式改为自动。"
+            }
+            return
+        }
         if let moduleId = target.moduleId {
             resourceSettings.sourceProxies[moduleId] =
                 SourceProxySetting(mode: "manual", url: address)
+            proxyNotice = "「\(target.name)」的代理已保存。"
         } else {
             resourceSettings.proxyMode = "manual"
             resourceSettings.proxyUrl = address
+            proxyNotice = "代理地址已保存，连接方式为手动代理。"
         }
     }
 }
@@ -1061,8 +1242,17 @@ struct ProxySettingsView: View {
 private struct ProxyAddressEditor: View {
     let target: ProxyEditorTarget
     let onSave: (String) -> Void
+    let onCancel: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var address = ""
+    /// 格式无效时红字提示且不关页（不再存个无效
+    /// 地址进去、回头页面才提示按直连处理）
+    @State private var invalidHint = false
+    /// 已明确保存/取消（核验修复）：下滑关闭不经工
+    /// 具栏按钮，靠它在 onDisappear 区分——没走按钮
+    /// 就消失 = 下滑取消，补走 onCancel 给说明；已
+    /// 保存/已取消则不重复、不误报
+    @State private var finished = false
 
     var body: some View {
         NavigationStack {
@@ -1075,6 +1265,16 @@ private struct ProxyAddressEditor: View {
                     Text("支持 HTTP、HTTPS、SOCKS5")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                    if invalidHint {
+                        Text("代理地址格式无效，请检查后重试（需带主机，如 http://127.0.0.1:7890）。")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                    Text(target.moduleId == nil
+                        ? "留空保存将清除代理地址，连接方式改为自动。"
+                        : "留空保存将清除该站源的代理，改为跟随全局。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 } header: {
                     Text(target.moduleId == nil
                         ? "代理地址" : "\(target.name) · 代理地址")
@@ -1084,21 +1284,44 @@ private struct ProxyAddressEditor: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        finished = true
+                        onCancel()
+                        dismiss()
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         let trimmed = address.trimmingCharacters(
                             in: .whitespaces
                         )
-                        if !trimmed.isEmpty {
-                            onSave(trimmed)
+                        // 空地址也交回 onSave 明确清除；
+                        // 非空但格式无效则红字提示不关页
+                        if !trimmed.isEmpty,
+                           ProxySettings.dictionary(
+                               from: trimmed) == nil {
+                            invalidHint = true
+                            Haptics.error()
+                            return
                         }
+                        finished = true
+                        onSave(trimmed)
                         dismiss()
                     }
                 }
             }
             .onAppear { address = target.initial }
+            .onChange(of: address) { _, _ in
+                invalidHint = false
+            }
+            .onDisappear {
+                // 下滑关闭（核验修复）：没点保存/取消就
+                // 消失，按取消处理并给「已取消」说明，
+                // 不再静默关掉让用户猜切没切手动代理
+                guard !finished else { return }
+                finished = true
+                onCancel()
+            }
         }
         // 弹窗底色由调用处 solidSheet() 实体化
     }
@@ -1106,15 +1329,34 @@ private struct ProxyAddressEditor: View {
 
 // MARK: - 诊断
 
+/// 系统分享面板（生成文件后自动弹出，免连点两次：
+/// 先点生成、再点一次才分享的旧流程已废）
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(
+        context: Context
+    ) -> UIActivityViewController {
+        UIActivityViewController(
+            activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(
+        _ controller: UIActivityViewController, context: Context
+    ) {}
+}
+
 struct DiagnosticsView: View {
     @EnvironmentObject private var moduleStore: ModuleStore
     @EnvironmentObject private var downloadManager: DownloadManager
     @ObservedObject private var kernelMemory = KernelMemoryStore.shared
 
     @State private var exportURL: URL?
+    /// 备份生成后自动弹分享（不再要连点两次）
+    @State private var showExportShare = false
     @State private var showImporter = false
-    @State private var notice: String?
-    @State private var errorText: String?
+    /// 结果提示统一 alert（不再挂列表底部屏外）
+    @State private var diagMessage: String?
     @State private var updateInfo: AppUpdateInfo?
     @State private var updateStatus: String?
     @State private var updateBusy = false
@@ -1273,7 +1515,7 @@ struct DiagnosticsView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("导出备份")
                                     .foregroundStyle(.primary)
-                                Text("包含本地用户、追剧、观看记录、设置、站源开关和已安装模块，不含视频文件")
+                                Text("备份已生成，点此再次分享。包含本地用户、追剧、观看记录、设置、站源开关和已安装模块，不含视频文件")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -1296,9 +1538,12 @@ struct DiagnosticsView: View {
                                 exportURL = try BackupService.exportArchive(
                                     dataDirectory: AppData.directory
                                 )
-                                notice = "备份已生成，点一次「导出备份」即可分享"
+                                Haptics.success()
+                                // 生成即自动弹分享，不连点两次
+                                showExportShare = true
                             } catch {
-                                errorText = error.localizedDescription
+                                Haptics.error()
+                                diagMessage = error.localizedDescription
                             }
                         }
                     )
@@ -1310,29 +1555,47 @@ struct DiagnosticsView: View {
                     action: { showImporter = true }
                 )
             }
-            if let errorText {
-                SettingsNote(text: errorText, color: .red)
+        }
+        .sheet(isPresented: $showExportShare) {
+            if let exportURL {
+                ActivityShareSheet(url: exportURL)
             }
-            if let notice {
-                SettingsNote(text: notice)
-            }
+        }
+        .alert(
+            "诊断",
+            isPresented: Binding(
+                get: { diagMessage != nil },
+                set: { if !$0 { diagMessage = nil } }
+            )
+        ) {
+            Button("好", role: .cancel) { diagMessage = nil }
+        } message: {
+            Text(diagMessage ?? "")
         }
         .fileImporter(
             isPresented: $showImporter,
             allowedContentTypes: [.zip]
         ) { result in
+            // 结果等 importer 关闭后再弹 alert，
+            // 立刻呈现会被 importer 的关闭吞掉
+            let text: String
             switch result {
             case .success(let url):
                 do {
                     let count = try BackupService.restore(
                         archiveURL: url, dataDirectory: AppData.directory
                     )
-                    notice = "已恢复 \(count) 个文件，请从后台划掉应用后重新打开"
+                    text = "已恢复 \(count) 个文件，请从后台划掉应用后重新打开"
                 } catch {
-                    errorText = error.localizedDescription
+                    text = error.localizedDescription
                 }
             case .failure(let error):
-                errorText = error.localizedDescription
+                text = error.localizedDescription
+            }
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.6
+            ) {
+                diagMessage = text
             }
         }
     }
@@ -1389,6 +1652,10 @@ struct DiagnosticsView: View {
 struct PlaybackDiaryView: View {
     @ObservedObject private var diary = DiaryStore.shared
     @State private var exportURL: URL?
+    /// 导出生成后自动弹分享（不再连点两次）
+    @State private var showDiaryShare = false
+    /// 「复制全部」反馈：按钮短暂变「已复制」
+    @State private var copiedAll = false
 
     private static let failurePattern = try? NSRegularExpression(
         pattern: "err|fail|exception|异常|失败", options: [.caseInsensitive]
@@ -1430,12 +1697,27 @@ struct PlaybackDiaryView: View {
         }
         .navigationTitle("播放调试日记")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showDiaryShare) {
+            if let exportURL {
+                ActivityShareSheet(url: exportURL)
+            }
+        }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
                     UIPasteboard.general.string = diary.fullText
+                    Haptics.success()
+                    copiedAll = true
+                    Task {
+                        try? await Task.sleep(
+                            nanoseconds: 2_000_000_000)
+                        copiedAll = false
+                    }
                 } label: {
-                    Label("复制全部", systemImage: "doc.on.doc")
+                    Label(
+                        copiedAll ? "已复制" : "复制全部",
+                        systemImage: copiedAll
+                            ? "checkmark" : "doc.on.doc")
                 }
                 if let exportURL {
                     ShareLink(item: exportURL) {
@@ -1445,10 +1727,18 @@ struct PlaybackDiaryView: View {
                     Button {
                         let url = FileManager.default.temporaryDirectory
                             .appendingPathComponent("lvguo-diary.txt")
-                        try? diary.fullText.write(
-                            to: url, atomically: true, encoding: .utf8
-                        )
-                        exportURL = url
+                        do {
+                            try diary.fullText.write(
+                                to: url, atomically: true,
+                                encoding: .utf8
+                            )
+                            exportURL = url
+                            Haptics.success()
+                            // 生成即自动弹分享，不连点两次
+                            showDiaryShare = true
+                        } catch {
+                            Haptics.error()
+                        }
                     } label: {
                         Label("导出", systemImage: "square.and.arrow.up")
                     }

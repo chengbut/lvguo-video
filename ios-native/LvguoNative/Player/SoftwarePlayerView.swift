@@ -1315,6 +1315,15 @@ final class SoftwarePiPFrameTap {
     /// 队列上后台照常触发（音频后台模式保活），
     /// 60Hz 足够喂 ≤60fps 的帧，指针去重挡重复帧
     private var tickTimer: DispatchSourceTimer?
+    /// 全速供帧判定（coordinator 注入）：小窗活动/
+    /// 启动中或 App 不在前台时 60Hz 全速；前台正常
+    /// 播放只为保 possible 资格，降到 15Hz 入队——
+    /// 旧版前台也 60Hz 在主队列组第二条呈现路径，
+    /// 与解码/SwiftUI 布局抢同一线程，是软件内核
+    /// 独有的掉帧源。15Hz 仍持续喂带 PTS 的帧，
+    /// 时间线不断；真机看日记 possible 是否回落
+    var fullRateProvider: (() -> Bool)?
+    private var lastProcessedAt: TimeInterval = 0
     /// 上一拍时刻：节拍间隔异常拉长时留一行日记，
     /// 下次真机能直接判后台节拍有没有停摆过
     private var lastTickAt: TimeInterval = 0
@@ -1517,6 +1526,11 @@ final class SoftwarePiPFrameTap {
             lastFramePointer = nil
         }
         lastTickAt = tickNow
+        if fullRateProvider?() != true,
+           tickNow - lastProcessedAt < 1.0 / 15.0 {
+            return
+        }
+        lastProcessedAt = tickNow
         guard let source = frameSourceProvider?() else { return }
         if insertedHostView !== source.hostView {
             hostView.removeFromSuperview()
@@ -2574,6 +2588,11 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
                 return (hostView: output, output: output,
                         player: mePlayer,
                         enginePaused: self.engine?.isPaused)
+            }
+            pipTap.fullRateProvider = { [weak self] in
+                guard let self else { return true }
+                return self.pipBridge?.isActiveOrStarting == true
+                    || UIApplication.shared.applicationState != .active
             }
             self.pipTap = pipTap
             pipTap.start()
@@ -3657,12 +3676,12 @@ final class SoftwarePlayerContainerView: UIView {
     private weak var hostedView: UIView?
     /// 当前画面比例（coordinator 经 applyFit 写）
     var fit: VideoFitMode = .auto {
-        didSet { setNeedsLayout() }
+        didSet { if oldValue != fit { setNeedsLayout() } }
     }
     /// 视频自然尺寸（coordinator 在 naturalSize 就
     /// 绪时写）；未知时 frame 回退整屏
     var videoSize: CGSize = .zero {
-        didSet { setNeedsLayout() }
+        didSet { if oldValue != videoSize { setNeedsLayout() } }
     }
     /// 容器入窗回调（coordinator 注册）：入窗时复核挂载
     var onWindowAttached: (() -> Void)?

@@ -1,3 +1,4 @@
+import Network
 import SwiftUI
 
 /// 下载页：任务列表（进度/完成/失败/删除），下完点开本地播放。
@@ -11,8 +12,18 @@ struct DownloadsView: View {
     @State private var playSession: PlaybackSession?
     @State private var showPlayer = false
     @State private var notice: String?
+    /// toast 序号：同文案连点重新呈现/计时
+    @State private var noticeSeq = 0
     @State private var pendingDelete: DownloadJob?
     @State private var tab = 0
+    /// 已点暂停、等传输真正停下的任务：本地
+    /// 立即置「暂停中」，不等取消回调才有反馈
+    @State private var pausingIds: Set<String> = []
+    /// 当前是否在 Wi-Fi 上（本页自带监听，
+    /// DownloadManager 的 pathIsWiFi 是私有的）：
+    /// 仅 Wi-Fi 闸门挡住排队任务时给解释
+    @State private var pathIsWiFi: Bool?
+    @State private var pathMonitor = NWPathMonitor()
 
     /// 页签对齐 Flutter downloads_page.dart：「下载中 N」「已下载 N」
     /// （Flutter 另有「合并 N」页签是手动合并已下载 HLS 的入口；
@@ -52,11 +63,6 @@ struct DownloadsView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List {
-                        if let notice {
-                            Text(notice)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
                         ForEach(visible) { job in
                             jobRow(job)
                         }
@@ -71,7 +77,12 @@ struct DownloadsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if active.contains(where: { $0.state == "queued" || $0.state == "downloading" }) {
-                    Button("全部暂停") { downloads.pauseAll() }
+                    Button("全部暂停") {
+                        for job in active where job.state == "downloading" {
+                            markPausing(job)
+                        }
+                        downloads.pauseAll()
+                    }
                 }
                 if active.contains(where: { $0.state == "paused" || $0.state == "failed" }) {
                     Button("全部继续") { downloads.resumeAll() }
@@ -98,6 +109,93 @@ struct DownloadsView: View {
                 }
                 Button("取消", role: .cancel) { pendingDelete = nil }
             }
+            // notice 改底部 toast：旧版是列表顶部
+            // 一行，滚下去就看不见且永不清除
+            .overlay(alignment: .bottom) {
+                if let notice {
+                    Text(notice)
+                        .font(.footnote)
+                        .padding(12)
+                        .glassEffect(
+                            .regular, in: RoundedRectangle(cornerRadius: 16))
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 12)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: noticeSeq)
+            .task(id: noticeSeq) {
+                guard notice != nil else { return }
+                let seq = noticeSeq
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled, seq == noticeSeq else { return }
+                notice = nil
+            }
+            .onAppear { startPathMonitor() }
+            .onDisappear {
+                pathMonitor.pathUpdateHandler = nil
+                pathMonitor.cancel()
+            }
+            // 任务真正停下（或已消失）就清「暂停中」
+            .onChange(of: downloads.jobs.map { "\($0.id):\($0.state)" }) { _, _ in
+                pausingIds = pausingIds.filter { id in
+                    downloads.jobs.first { $0.id == id }?.state
+                        == "downloading"
+                }
+            }
+        }
+    }
+
+    private func showNotice(_ text: String) {
+        noticeSeq += 1
+        notice = text
+    }
+
+    private func startPathMonitor() {
+        // NWPathMonitor cancel 后不能重启，
+        // 每次出现新建一个再 start；替换前先断
+        // 旧 monitor 的 handler 再 cancel，防旧
+        // 回调写回与 handler 保留环累积
+        pathMonitor.pathUpdateHandler = nil
+        pathMonitor.cancel()
+        pathMonitor = NWPathMonitor()
+        pathMonitor.pathUpdateHandler = { path in
+            let wifi = path.usesInterfaceType(.wifi)
+            DispatchQueue.main.async { pathIsWiFi = wifi }
+        }
+        pathMonitor.start(queue: DispatchQueue(
+            label: "lvguo.downloads.path", qos: .utility))
+    }
+
+    /// 点暂停立即本地置「暂停中」：downloading
+    /// 的取消是异步的，旧版点完毫无变化直到
+    /// 传输真停；15 秒兜底清标记防卡死
+    private func markPausing(_ job: DownloadJob) {
+        guard job.state == "downloading" else { return }
+        pausingIds.insert(job.id)
+        let id = job.id
+        Task {
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            pausingIds.remove(id)
+        }
+    }
+
+    private func pause(_ job: DownloadJob) {
+        markPausing(job)
+        downloads.pause(job)
+    }
+
+    /// 整行主操作：已下载播放、下载中/排队暂停、
+    /// 已暂停继续、失败重试；处理中无操作
+    private func primaryAction(_ job: DownloadJob) {
+        switch job.state {
+        case "completed": play(job)
+        case "downloading", "queued":
+            if !pausingIds.contains(job.id) { pause(job) }
+        case "paused": downloads.resume(job)
+        case "failed": downloads.retry(job)
+        default: break
         }
     }
 
@@ -125,55 +223,78 @@ struct DownloadsView: View {
             Spacer()
             switch job.state {
             case "completed":
-                Button {
-                    play(job)
-                } label: {
-                    Image(systemName: "play.circle.fill")
-                        .font(.title2)
-                        // 修复轮 27：改跟随主题色（旧版写死绿）
-                        .foregroundStyle(appearance.themeColor.seed)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("播放 \(job.title)")
+                // 行尾只留图标视觉：动作由整行
+                // onTap 独占，防 Button 与整行双触发
+                Image(systemName: "play.circle.fill")
+                    .font(.title2)
+                    // 修复轮 27：改跟随主题色（旧版写死绿）
+                    .foregroundStyle(appearance.themeColor.seed)
+                    // 图标命中补到 44（旧版约 28）
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                    .accessibilityLabel("播放 \(job.title)")
             case "downloading", "queued":
-                Button {
-                    downloads.pause(job)
-                } label: {
+                if pausingIds.contains(job.id) {
+                    // 暂停中即时反馈：转圈代替暂停钮
+                    ProgressView()
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityLabel("正在暂停 \(job.title)")
+                } else {
                     Image(systemName: "pause.circle")
                         .font(.title2)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                        .accessibilityLabel("暂停 \(job.title)")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("暂停 \(job.title)")
             case "paused":
-                Button {
-                    downloads.resume(job)
-                } label: {
-                    Image(systemName: "play.circle")
-                        .font(.title2)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("继续下载 \(job.title)")
+                Image(systemName: "play.circle")
+                    .font(.title2)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                    .accessibilityLabel("继续下载 \(job.title)")
             case "failed":
-                Button {
-                    downloads.retry(job)
-                } label: {
-                    Image(systemName: "arrow.clockwise.circle")
-                        .font(.title2)
+                Image(systemName: "arrow.clockwise.circle")
+                    .font(.title2)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                    .accessibilityLabel("重试下载 \(job.title)")
+            case "converting":
+                // 处理中给转圈+文案：旧版整行无按钮
+                // 无反馈，像卡死
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("处理中")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("重试下载 \(job.title)")
+                .frame(minHeight: 44)
+                .accessibilityLabel("正在处理 \(job.title)")
             default:
                 EmptyView()
             }
         }
         .contentShape(Rectangle())
+        // 整行可点走主操作且独占点按：行尾图标
+        // 只作视觉（各状态动作与 primaryAction
+        // 一致），不再与整行双触发
+        .onTapGesture { primaryAction(job) }
         .swipeActions(edge: .trailing) {
             Button("删除", role: .destructive) { pendingDelete = job }
         }
     }
 
     private func subtitle(_ job: DownloadJob) -> String {
-        var parts = [job.subtitle, job.stateLabel]
+        var label = job.stateLabel
+        if pausingIds.contains(job.id), job.state == "downloading" {
+            label = "暂停中…"
+        } else if job.state == "queued",
+                  DownloadPolicy.wifiOnlyDownloads,
+                  pathIsWiFi == false {
+            // 被仅 Wi-Fi 闸门挡住要说清：旧版只显
+            // 「等待下载」，用户以为队列卡死
+            label = "等待 Wi-Fi（仅 Wi-Fi 下载已开启）"
+        }
+        var parts = [job.subtitle, label]
         if job.state == "failed", !job.error.isEmpty {
             parts.append(job.error)
         }
@@ -209,24 +330,26 @@ struct DownloadsView: View {
                 jobId: job.id, fileName: "playlist.m3u8",
                 root: downloads.downloadsDirectory
             ) else {
-                notice = "本地播放服务启动失败"
+                showNotice("本地播放服务启动失败")
                 return
             }
             playSession = session
             playRequest = PlaybackRequest(
                 url: url, title: "\(job.title) \(job.subtitle)", isLocal: true
             )
+            notice = nil
             showPlayer = true
             return
         }
         guard let fileURL = downloads.localFileURL(job) else {
-            notice = "本地文件不存在，可能已被删除"
+            showNotice("本地文件不存在，可能已被删除")
             return
         }
         playSession = session
         playRequest = PlaybackRequest(
             url: fileURL, title: "\(job.title) \(job.subtitle)", isLocal: true
         )
+        notice = nil
         showPlayer = true
     }
 }

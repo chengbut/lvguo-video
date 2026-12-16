@@ -53,6 +53,8 @@ private struct EdgeSwipeBackInstaller: UIViewControllerRepresentable {
         vc.coverDismiss = coverDismiss
         vc.onDismiss = onDismiss
         vc.installIfNeeded()
+        // push 后根视图更新时补启用（节流在内）
+        InstallerVC.enablePopGestures()
     }
 
     final class InstallerVC: UIViewController,
@@ -60,7 +62,14 @@ private struct EdgeSwipeBackInstaller: UIViewControllerRepresentable {
         var coverDismiss = false
         var onDismiss: (() -> Void)?
         private var edgeGesture: UIScreenEdgePanGestureRecognizer?
-        private var installedOn: UIView?
+        private weak var installedOn: UIView?
+
+        deinit {
+            if let edgeGesture {
+                installedOn?.removeGestureRecognizer(
+                    edgeGesture)
+            }
+        }
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
@@ -69,33 +78,72 @@ private struct EdgeSwipeBackInstaller: UIViewControllerRepresentable {
         }
 
         func installIfNeeded() {
-            guard coverDismiss,
-                  let hostView = parent?.view ?? view.superview,
-                  installedOn !== hostView else { return }
-            if let edgeGesture {
-                installedOn?.removeGestureRecognizer(edgeGesture)
+            // coverDismiss 关闭即卸载旧手势，
+            // 不留幽灵边缘手势继续吞触摸/误关页
+            guard coverDismiss else {
+                uninstall()
+                return
             }
+            guard let hostView = parent?.view
+                    ?? view.superview,
+                  installedOn !== hostView else { return }
+            uninstall()
             let gesture = UIScreenEdgePanGestureRecognizer(
                 target: self, action: #selector(handleEdge(_:))
             )
             gesture.edges = .left
             gesture.delegate = self
-            // 边缘返回优先：其他横滑手势等它失败
+            // 不吞左缘点按：触摸照常送达页面控件，
+            // 滑不够阈值松手点按不白吃；边缘区
+            // 本身即系统窄区（约 20pt），不扩大
+            gesture.cancelsTouchesInView = false
+            gesture.delaysTouchesBegan = false
+            gesture.delaysTouchesEnded = false
             hostView.addGestureRecognizer(gesture)
             edgeGesture = gesture
             installedOn = hostView
         }
 
+        private func uninstall() {
+            installedOn?.transform = .identity
+            if let edgeGesture {
+                installedOn?.removeGestureRecognizer(
+                    edgeGesture)
+            }
+            edgeGesture = nil
+            installedOn = nil
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            if isBeingDismissed
+                || parent?.isBeingDismissed == true {
+                uninstall()
+            }
+        }
+
         @objc private func handleEdge(
             _ gesture: UIScreenEdgePanGestureRecognizer
         ) {
-            guard gesture.state == .ended
-                || gesture.state == .cancelled else { return }
             let view = gesture.view
             let translation = gesture.translation(in: view).x
-            let velocity = gesture.velocity(in: view).x
-            if translation > 80 || velocity > 600 {
-                onDismiss?()
+            switch gesture.state {
+            case .changed:
+                // 跟随反馈：页面随手指小幅右移，
+                // 明确「正在滑回」而非无声吃手势
+                let shift = min(max(translation, 0) * 0.35, 48)
+                view?.transform = CGAffineTransform(
+                    translationX: shift, y: 0)
+            case .ended, .cancelled, .failed:
+                view?.transform = .identity
+                guard gesture.state == .ended else { return }
+                let velocity = gesture.velocity(in: view).x
+                if translation > 80
+                    || (translation > 24 && velocity > 600) {
+                    onDismiss?()
+                }
+            default:
+                break
             }
         }
 
@@ -106,8 +154,18 @@ private struct EdgeSwipeBackInstaller: UIViewControllerRepresentable {
             false
         }
 
-        /// 遍历窗口层级启用所有导航控制器的系统左滑返回
+        /// 启用当前窗口各导航栈的系统左滑返回：
+        /// 只对栈深 >1 的栈启用，绝不清 delegate
+        /// ——SwiftUI 的 delegate 负责根页/转场期
+        /// 拦截，清掉会让根页也能滑、转场中误弹。
+        /// 节流防 SwiftUI 高频 update 反复遍历
+        private static var lastEnableAt: Date = .distantPast
+
         static func enablePopGestures() {
+            let now = Date()
+            guard now.timeIntervalSince(lastEnableAt) > 0.5
+            else { return }
+            lastEnableAt = now
             for scene in UIApplication.shared.connectedScenes {
                 guard let windowScene = scene as? UIWindowScene
                 else { continue }
@@ -119,9 +177,10 @@ private struct EdgeSwipeBackInstaller: UIViewControllerRepresentable {
 
         private static func enable(in vc: UIViewController?) {
             guard let vc else { return }
-            if let nav = vc as? UINavigationController {
-                nav.interactivePopGestureRecognizer?.isEnabled = true
-                nav.interactivePopGestureRecognizer?.delegate = nil
+            if let nav = vc as? UINavigationController,
+               nav.viewControllers.count > 1 {
+                nav.interactivePopGestureRecognizer?
+                    .isEnabled = true
             }
             for child in vc.children { enable(in: child) }
             enable(in: vc.presentedViewController)

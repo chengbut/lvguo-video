@@ -790,11 +790,13 @@ final class PlayerContainerView: UIView {
     /// 小窗桥引用（makeUIView 时注入）：供 dismantleUIView
     /// 在视图拆除时编排桥的销毁顺序（修复轮 15）
     weak var pipBridge: PiPBridge?
+    // 同值不布局：updateUIView 随整页重算高频调用，
+    // 无条件 didSet 会让播放中每拍强制 layout 一遍
     var fit: VideoFitMode = .auto {
-        didSet { setNeedsLayout() }
+        didSet { if oldValue != fit { setNeedsLayout() } }
     }
     var videoSize: CGSize = .zero {
-        didSet { setNeedsLayout() }
+        didSet { if oldValue != videoSize { setNeedsLayout() } }
     }
 
     override init(frame: CGRect) {
@@ -1125,6 +1127,8 @@ struct PlayerPage: View {
     /// 回调若迟到，凭它吞掉，不误 toggle 控件/播停
     @State private var boostEndedAt: Date?
     @State private var scrubValue: Double?
+    /// 进度条轨道实测宽（轨道点按按比例 seek 用）
+    @State private var sliderTrackWidth: CGFloat = 0
     /// 进度条松手后的钉住释放计时（优化轮 ㉔）：seek
     /// 落位前 scrubValue 不清、滑块不回跳；引擎位置
     /// 追上时经 onChange 提前释放，本计时只作兜底
@@ -1281,6 +1285,8 @@ struct PlayerPage: View {
         )
         guard engine.phase == .ready, engine.duration > 0 else {
             DiaryStore.shared.add("小窗启动拦截：引擎未就绪（\(engine.phase)），不开黑窗")
+            // 拦截须给用户反馈，旧版只记日记、点了没反应
+            showToast("视频还没准备好，稍后再试小窗")
             return
         }
         if engine.activeKernel == .software {
@@ -1525,6 +1531,13 @@ struct PlayerPage: View {
             .offset(y: episodeSlideOffset + card.baseOffset)
             .opacity(episodeCardOpacity)
             .allowsHitTesting(episodeCardSettled)
+            // 定格卡全屏吃手势挡底层滑动，但点按须转
+            // 发唤出控件：取址慢/无超时时控件若已隐藏，
+            // 旧版卡上点哪都没反应、返回键也唤不出来，
+            // 用户被困在卡上。唤出后 chrome 在卡之上，
+            // 返回/上下集照常可用
+            .contentShape(Rectangle())
+            .onTapGesture { showControls() }
             .ignoresSafeArea()
         }
     }
@@ -1608,6 +1621,9 @@ struct PlayerPage: View {
             GeometryReader { proxy in
                 Color.clear
                     .onChange(of: proxy.size) { _, newSize in
+                        // 转屏即取消在途手势（onEnded 可能
+                        // 不回调），先复位再走落定显形
+                        resetGestureState()
                         // 转屏去抖（修复轮 25）：旋转动画
                         // 期间尺寸逐帧变、每帧 showControls
                         // 会反复重排隐藏计时并牵动整页重
@@ -1672,8 +1688,12 @@ struct PlayerPage: View {
             badges
             // 控件层置顶：暂停标记/徽章的全屏容器曾盖在
             // chrome 之上，控件看得见却点不动（锁/全屏失效）
-            if controlsVisible, !locked, engine.phase != .failed {
+            if controlsVisible || controlsGraceActive,
+               !locked, engine.phase != .failed {
                 chrome
+                    // 自动隐藏宽限期透明但仍可点（见
+                    // controlsGraceActive）；显形时不透明
+                    .opacity(controlsVisible ? 1 : 0)
                     .zIndex(2)
                     // 显隐淡入淡出（优化轮 ㉒）：与
                     // showControls/hideControls 的基线
@@ -1704,6 +1724,7 @@ struct PlayerPage: View {
         .sheet(isPresented: $showSettings) {
             PlaybackSettingsSheet(
                 engine: engine,
+                danmakuController: danmakuController,
                 qualityOptions: qualityDisplayOptions(
                     for: activeRequest
                 ),
@@ -1918,6 +1939,11 @@ struct PlayerPage: View {
             // 结恢复链的 75 秒时限、回前台结算扣除；
             // 只喂引擎记账，不动本处既有分支与延迟
             // 复查的取消口径
+            // 离开 active（inactive/background）即取消
+            // 在途手势并复位，防 boost/drag 卡死
+            if phase != .active {
+                resetGestureState()
+            }
             if phase == .background {
                 engine.noteAppBackgrounded()
             }
@@ -2822,7 +2848,13 @@ struct PlayerPage: View {
         previous: Bool, coverStyle: EpisodeCoverStyle = .animate,
         auto: Bool = false
     ) async {
-        guard let session, !switching else { return }
+        guard let session else { return }
+        // 切换中重复触发不静默丢弃（自动连播除外，
+        // 那是程序路径不打扰用户）
+        guard !switching else {
+            if !auto { showToast("正在切换，请稍候") }
+            return
+        }
         // 已到最后一集/第一集（2.2.12）：onNext/onPrevious
         // 取不到时旧行为弹「下一集加载失败」——播完不是
         // 失败。canNext/canPrevious 由会话按集数表维护，
@@ -3057,12 +3089,43 @@ struct PlayerPage: View {
     }
 
     private func selectEpisode(_ index: Int) async {
-        guard let session, !switching, index != session.index else { return }
+        guard let session else { return }
+        // 切换中/点当前集不静默丢弃，给明确反馈
+        guard !switching else {
+            showToast("正在切换，请稍候")
+            return
+        }
+        guard index != session.index else {
+            showToast("已经是这一集")
+            return
+        }
         switching = true
         defer { switching = false }
         saveProgressNow()
         session.lastError = nil
         session.lastLockedEpisode = nil
+        // 取址期间升封面卡作加载态（与按钮切集同口
+        // 径）：旧版选集后画面毫无变化干等取址，像
+        // 没点上。卡定格直升（无滑入动画），新集首
+        // 帧就绪由 dismissCardOnFirstFrame 淡出、取
+        // 址失败 applySwitched 清卡 + toast
+        episodeCardSnapshot = await captureLastFrameImage()
+        if episodeCard == nil {
+            episodeCardGeneration += 1
+            let label = session.episodeLabels.indices
+                .contains(index)
+                ? session.episodeLabels[index]
+                : "第 \(index + 1) 集"
+            episodeCard = EpisodeSwitchCard(
+                targetIndex: index,
+                label: label,
+                isNext: index > session.index,
+                baseOffset: 0
+            )
+            episodeSlideOffset = 0
+            episodeCardOpacity = 1
+            episodeCardSettled = true
+        }
         let target = await session.onSelectEpisode?(session, index)
         await applySwitched(target, fallbackMessage: "这一集加载失败")
     }
@@ -3115,7 +3178,10 @@ struct PlayerPage: View {
         var switched = current.withVariant(variant)
         switched.startPosition = engine.currentTime
         currentRequest = switched
-        engine.load(switched, autoplay: true)
+        // 保留暂停态：旧版恒 autoplay，用户暂停中换
+        // 画质会被强行播起来。意图在播（含缓冲）才
+        // 自动播，暂停中换完停在原位置等用户点播
+        engine.load(switched, autoplay: !engine.isPaused)
         let title = qualityDisplayOptions(for: current)
             .first {
                 $0.variant.quality == variant.quality
@@ -3129,6 +3195,14 @@ struct PlayerPage: View {
     // MARK: 控件显隐 / 提示
 
     @State private var hideWork: DispatchWorkItem?
+    /// 自动隐藏宽限（隐藏瞬间点按钮只唤出不执行）：
+    /// 自动隐藏后 chrome 以透明态多挂 0.4 秒且仍吃
+    /// 点按——手指正朝按钮落下时控件恰好藏掉，这
+    /// 一下直接命中按钮执行（同时经 chrome 点按/
+    /// 手势层唤回控件），而不是只唤出、要再点一次。
+    /// 用户明确点按隐藏不给宽限（hideControls 清旗）
+    @State private var controlsGraceActive = false
+    @State private var controlsGraceWork: DispatchWorkItem?
     /// 转屏尺寸落定计时（修复轮 25）：见 body 尺寸
     /// 观察处的去抖说明
     @State private var sizeSettleWork: DispatchWorkItem?
@@ -3175,6 +3249,9 @@ struct PlayerPage: View {
     }
 
     private func showControls() {
+        // 显形即结束自动隐藏宽限，chrome 回到正常挂载
+        controlsGraceActive = false
+        controlsGraceWork?.cancel()
         // 显隐统一走动效基线（优化轮 ㉒）：旧版直接
         // 置位、chrome 硬切出现
         withAnimation(PlayerPage.controlsAnim) {
@@ -3194,16 +3271,25 @@ struct PlayerPage: View {
     /// 忽略（只记交互时刻），兜住未来任何新路径的同类
     /// 误杀（诊断报告 §3.2 修法 3）。自动隐藏计时走
     /// scheduleControlsHide 自己的 5 秒复查、不经这里；
-    /// 锁定走 setLocked 的直接置位、也不经这里
-    private func hideControls() {
+    /// 锁定走 setLocked 的直接置位、也不经这里。
+    /// userInitiated（用户明确单击 toggle 隐藏）不吃
+    /// 1 秒守门：守门只防程序路径误杀，用户刚唤出就
+    /// 点空白要藏是明确意图，旧版吞掉表现为点了没反
+    /// 应。双击第一拍的 toggle 同走此路，识别器确认
+    /// 双击后 handleDoubleTap 仍会恢复显隐，不受影响
+    private func hideControls(userInitiated: Bool = false) {
         guard secondaryPanel == nil else {
             noteControlsInteraction()
             return
         }
-        guard Date().timeIntervalSince(controlsShownAt) >= 1 else {
+        guard userInitiated
+            || Date().timeIntervalSince(controlsShownAt) >= 1 else {
             noteControlsInteraction()
             return
         }
+        // 用户明确隐藏不给宽限，chrome 立即卸载
+        controlsGraceActive = false
+        controlsGraceWork?.cancel()
         withAnimation(PlayerPage.controlsAnim) {
             controlsVisible = false
         }
@@ -3247,10 +3333,27 @@ struct PlayerPage: View {
                 scheduleControlsHide(after: 5 - elapsed)
                 return
             }
+            // 切集卡在场/切集取址在途不自动隐藏：卡全
+            // 屏拦截、取址无超时，控件一藏返回出口就没
+            // 了（卡上点按可唤回，见 episodeSwitchCardLayer，
+            // 这里再从源头不让它藏）
             if !engine.isPaused, engine.phase == .ready,
                !engine.isStalled, !showSettings, !showEpisodes,
                !controlsMenuOpen, secondaryPanel == nil,
-               scrubValue == nil, dragKind == .none {
+               scrubValue == nil, dragKind == .none,
+               episodeCard == nil, !switching {
+                // 宽限转发：chrome 透明多挂 0.4 秒仍吃
+                // 点按，隐藏瞬间落向按钮的一下直接执行
+                // （见 controlsGraceActive），到点卸载
+                controlsGraceActive = true
+                controlsGraceWork?.cancel()
+                let graceWork = DispatchWorkItem { [self] in
+                    controlsGraceActive = false
+                }
+                controlsGraceWork = graceWork
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.4, execute: graceWork
+                )
                 withAnimation(PlayerPage.controlsAnim) {
                     controlsVisible = false
                 }
@@ -3318,6 +3421,9 @@ struct PlayerPage: View {
     private func setLocked(_ value: Bool) {
         locked = value
         lockPeek = false
+        // 锁定即结束自动隐藏宽限，透明 chrome 不留
+        controlsGraceActive = false
+        controlsGraceWork?.cancel()
         if value {
             withAnimation(PlayerPage.controlsAnim) {
                 controlsVisible = false
@@ -3396,6 +3502,31 @@ struct PlayerPage: View {
         Haptics.selection()
         engine.applyTransientRate(Float(settings.boostSpeed))
         showControls()
+    }
+
+    /// 手势取消兜底复位：DragGesture/长按序贯手势
+    /// 被系统取消（退后台、转屏、来电横幅等）时
+    /// onEnded 不回调，boostActive/dragKind 会永久
+    /// 卡住——倍速不恢复、自动隐藏被 dragKind 守门
+    /// 挡死、单击被 boostActive 吞。scenePhase 离
+    /// 开 active 与尺寸变化时强制复位到静止态
+    private func resetGestureState() {
+        boostPressTracked = false
+        if boostActive {
+            boostActive = false
+            engine.applyTransientRate(engine.playbackRate)
+        }
+        dragKind = .none
+        dragSeekTarget = nil
+        levelBadge = nil
+        episodeHint = nil
+        scrubReleaseWork?.cancel()
+        scrubValue = nil
+        // 跟手切集卡未定格（拖动中途被取消）：弹回
+        // 清卡；已定格的卡是切集在途，不动
+        if episodeCard != nil, !episodeCardSettled {
+            cancelEpisodeSwipe()
+        }
     }
 
     /// 长按倍速结束：恢复常速（只在真正触发过时）
@@ -3551,7 +3682,17 @@ struct PlayerPage: View {
         let size = windowSize
         guard size.height > 0 else { return false }
         if location.y < windowSafeInsets.top + 64 { return true }
-        if location.y > size.height - windowSafeInsets.bottom - 230 {
+        // 底部区按胶囊实际高度判（横屏进度行 44 +
+        // 工具栏 48 + 间距/内边距 ≈ 110；竖屏控制行
+        // 44 + 进度行 44 + 集数行 44 + 内边距 ≈ 150，
+        // 再加安全区底）：旧版一律底部 230pt 全宽，
+        // 横屏（高约 390）屏幕中心都落进区内，控件
+        // 显示时单击/双击/长按倍速全被吞。胶囊外点
+        // 按按钮本就不存在，手势照常 toggle/播停
+        let bottomCapsuleHeight: CGFloat =
+            size.height > size.width ? 150 : 110
+        if location.y > size.height - windowSafeInsets.bottom
+            - bottomCapsuleHeight {
             return true
         }
         return location.x < 76
@@ -3584,7 +3725,8 @@ struct PlayerPage: View {
         }
         controlsMenuOpen = false
         if controlsVisible {
-            hideControls()
+            // 用户明确单击：不吃 1 秒最小驻留守门
+            hideControls(userInitiated: true)
         } else {
             showControls()
         }
@@ -3829,13 +3971,22 @@ struct PlayerPage: View {
         } else if (loading || stalled), !suppressed {
             ZStack {
                 if loading {
-                    Color.black.opacity(0.55).ignoresSafeArea()
+                    // 遮罩只压暗不吃手势：旧版全屏拦截，
+                    // 加载/缓冲期间单击唤控件、双击播停
+                    // 全被吞（控件层在上但手势层在遮罩
+                    // 之下）。关命中后点按穿透到手势层，
+                    // 仅下方返回按钮保留命中
+                    Color.black.opacity(0.55)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
                 }
                 // 唯一一只圈：装载/缓冲同位同形，状态
-                // 切换不换圈、不跳位
+                // 切换不换圈、不跳位；圈本体同样不吃
+                // 手势（缓冲时点圈位置也要能播停/唤控件）
                 ProgressView()
                     .controlSize(.large)
                     .tint(.white)
+                    .allowsHitTesting(false)
                 if loading {
                     // 文案与返回挂在圈下方（偏移定位），
                     // 不参与圈的居中排版，圈位恒定
@@ -3843,6 +3994,7 @@ struct PlayerPage: View {
                         Text(engine.loadingMessage)
                             .font(.subheadline)
                             .foregroundStyle(.white)
+                            .allowsHitTesting(false)
                         // 加载态常驻返回：本页是
                         // fullScreenCover 呈现、没有手势
                         // 退出，旧版加载遮罩上没有任何出
@@ -3904,6 +4056,13 @@ struct PlayerPage: View {
                                 if let online = await fallback(session) {
                                     currentRequest = online
                                     engine.load(online, autoplay: true)
+                                } else {
+                                    // 取址失败须反馈，旧版 nil
+                                    // 静默、点了毫无反应
+                                    showToast(
+                                        session.lastError
+                                            ?? "在线播放加载失败，请重试"
+                                    )
                                 }
                             }
                         }
@@ -4476,8 +4635,20 @@ struct PlayerPage: View {
                 // 同一复合表达式在 .frame 与 .position
                 // 实参里各算一遍，拆开只算一次（仅在
                 // duration > 0 的分支里使用，取值不变）
-                let bufferedWidth: CGFloat = geometry.size.width
-                    * min(1, engine.bufferedPosition / engine.duration)
+                // duration 为 0 时不做除法（旧版得 inf/
+                // nan 宽度）；轨道宽同步记下供点按 seek
+                let bufferedWidth: CGFloat = engine.duration > 0
+                    ? geometry.size.width
+                        * min(1, engine.bufferedPosition / engine.duration)
+                    : 0
+                Color.clear
+                    .allowsHitTesting(false)
+                    .onAppear {
+                        sliderTrackWidth = geometry.size.width
+                    }
+                    .onChange(of: geometry.size.width) { _, width in
+                        sliderTrackWidth = width
+                    }
                 Capsule()
                     .fill(.white.opacity(0.22))
                     .frame(height: 4)
@@ -4529,8 +4700,44 @@ struct PlayerPage: View {
             // 修复轮 27：进度条改跟随主题色（旧版写死绿）
             .tint(appearance.themeColor.seed)
             .frame(height: 44)
+            // duration 未知（加载中/直播）进度条不可
+            // 拖且降透明，不假活
+            .disabled(engine.duration <= 0)
+            .opacity(engine.duration <= 0 ? 0.35 : 1)
         }
         .frame(height: 44)
+        // 轨道点按按比例 seek：系统 Slider 点轨道不
+        // 跳转（只有拖 thumb 才动），旧版点哪都没反
+        // 应。simultaneous 点按与拖动共存——拖动位移
+        // 超出点按容差时点按不成立，拖动松手仍走
+        // 上面 editing 的 seek；原地轻点按落点比例
+        // seek 并钉住 scrubValue 等引擎追上（同拖动
+        // 松手口径）
+        .simultaneousGesture(
+            SpatialTapGesture().onEnded { value in
+                guard engine.duration > 0,
+                      sliderTrackWidth > 0 else { return }
+                // thumb 中心行程内缩约 14pt，按行程算
+                // 比例与滑块位置对齐
+                let travel = max(sliderTrackWidth - 28, 1)
+                let fraction = min(
+                    max(0, (value.location.x - 14) / travel), 1
+                )
+                let target = Double(fraction) * engine.duration
+                // 点 thumb 原地（核验修复）：落点与当前
+                // 显示位置差不足 1.5 秒（与下方钉住释放
+                // 同阈值）不发 seek——旧版原地轻点也重
+                // seek 同一位置，白转一圈缓冲；只唤控件
+                guard abs(target - displayPosition) >= 1.5 else {
+                    showControls()
+                    return
+                }
+                scrubValue = target
+                engine.seek(to: target)
+                scheduleScrubRelease()
+                showControls()
+            }
+        )
         // 钉住提前释放（优化轮 ㉔）：引擎位置追上目标
         // （1.5 秒内）即清 scrubValue，滑块无缝交回
         // 引擎位置；追不上由 scheduleScrubRelease 的
@@ -4676,7 +4883,10 @@ struct PlayerPage: View {
             .first(where: { $0.activationState == .foregroundActive })
             ?? UIApplication.shared.connectedScenes
                 .compactMap({ $0 as? UIWindowScene }).first
-        else { return }
+        else {
+            showToast("全屏切换失败，请稍后再试")
+            return
+        }
         let toLandscape = windowSize.width <= windowSize.height
         let mask: UIInterfaceOrientationMask =
             toLandscape ? .landscape : .portrait
@@ -4688,6 +4898,12 @@ struct PlayerPage: View {
             DiaryStore.shared.add(
                 "全屏切换未生效：\(error.localizedDescription)"
             )
+            // 系统拒绝（方向锁定等）须告诉用户，旧版
+            // 只记日记、点了没反应。回调线程不保证主
+            // 线程，toast 切回主队列
+            DispatchQueue.main.async {
+                showToast("全屏切换失败，请检查系统方向锁定")
+            }
         }
         // 发起留痕（2.2.1 线 B）：errorHandler 只在系
         // 统拒绝时回调，旧版成功路径日记无行、全屏点
@@ -4964,11 +5180,23 @@ struct PlayerPage: View {
 /// 「点了没反应」观感互相叠加）。按下缩 0.9 + 淡
 /// 0.75、松手回弹，时长压在显隐基线之内
 private struct PlayerPressButtonStyle: ButtonStyle {
+    // disabled 外观（上下集到头/切集中）：旧版样式
+    // 不读 isEnabled，禁用钮与可用钮一模一样、点了
+    // 没反应像假活。禁用降到 0.35 透明且不做按压
+    // 缩放，一眼可辨不可点
+    @Environment(\.isEnabled) private var isEnabled
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .contentShape(Rectangle())
-            .scaleEffect(configuration.isPressed ? 0.9 : 1)
-            .opacity(configuration.isPressed ? 0.75 : 1)
+            .scaleEffect(
+                isEnabled && configuration.isPressed ? 0.9 : 1
+            )
+            .opacity(
+                isEnabled
+                    ? (configuration.isPressed ? 0.75 : 1)
+                    : 0.35
+            )
             .animation(
                 .easeInOut(duration: 0.15),
                 value: configuration.isPressed
@@ -5033,6 +5261,8 @@ func qualityDisplayOptions(
 /// 只给一行说明（见 README 对齐表）。
 struct PlaybackSettingsSheet: View {
     @ObservedObject var engine: PlaybackEngine
+    /// 本集弹幕数据（无数据时开关旁明示，不假活）
+    @ObservedObject var danmakuController: DanmakuController
     /// 清晰度展示项（优化轮 ⑳）：调用方按当前请求
     /// 算好（同画质多线路已分组标注、选中态按本体）
     let qualityOptions: [QualityDisplayOption]
@@ -5133,6 +5363,10 @@ struct PlaybackSettingsSheet: View {
                         .frame(minWidth: 64, minHeight: 44)
                         .contentShape(Rectangle())
                         .disabled(engine.abA == nil)
+                        // 未设 A 点时 B 点禁用须看得出来
+                        // （本行走 .plain 样式、不经
+                        // PlayerPressButtonStyle 的降透明）
+                        .opacity(engine.abA == nil ? 0.35 : 1)
                         if engine.abA != nil || engine.abB != nil {
                             Spacer()
                             Button("清除", role: .destructive) {
@@ -5185,6 +5419,22 @@ struct PlaybackSettingsSheet: View {
                 Section("弹幕") {
                     Toggle("显示弹幕", isOn: $danmakuPreferences.enabled)
                         .frame(minHeight: 44)
+                    // 本集无弹幕数据时明示：旧版开关照常
+                    // 可拨、画面毫无变化，像开关坏了。
+                    // 开关本身保留可拨（它是跨集偏好，
+                    // 下一集有数据即生效），只标注本集
+                    // 状态；加载未完成与源未提供同口径
+                    // 标注暂无，不误报「无弹幕」
+                    if danmakuController.items.isEmpty {
+                        Text(
+                            danmakuController.loaded
+                                ? "本集无弹幕"
+                                : "本集暂无弹幕（未加载到数据）"
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(minHeight: 44)
+                    }
                     Button {
                         showDanmakuSettings = true
                     } label: {
@@ -5238,7 +5488,15 @@ struct PlaybackSettingsSheet: View {
                     // 禁用/半透明条件），成败由桥反馈
                     Button {
                         dismiss()
-                        onPiP()
+                        // 等 sheet 收起动画走完再启动小窗：
+                        // 旧版 dismiss 后立即 onPiP，呈现
+                        // 转场未落定就起 PiP 易被系统吞掉、
+                        // 点了没反应。0.5 秒覆盖收起动画
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 0.5
+                        ) {
+                            onPiP()
+                        }
                     } label: {
                         Label("小窗播放", systemImage: "pip.enter")
                             .frame(
