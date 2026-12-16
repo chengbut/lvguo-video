@@ -11,6 +11,80 @@ func serializeJSON(_ value: Any) -> String {
     return text
 }
 
+/// IP 字面量主机证书放行（网飞猫配套）：这类源的直链
+/// 是 https://IP:端口/…，证书签给域名、与 IP 对不上，
+/// 系统默认校验必拒（URLSession -1202 / FFmpeg 证书
+/// 错误），桌面实测须 curl -k / ffmpeg -tls_verify 0
+/// 才通。放行口径钉死：只对 IP 字面量主机的
+/// server-trust 挑战放行，域名主机一律走系统默认
+/// 校验，不给任何源开全局免验口子。AVPlayer 自身
+/// 无放行口，IP https 计划由 buildAsset 强制改走
+/// 资源代理（本助手在代理侧放行）；软件内核直连
+/// 播放列表时经 formatContextOptions tls_verify=0
+/// 放行（见 SoftwarePlayerView.makeOptions）。
+enum IPLiteralTLS {
+    /// 主机是否为 IP 字面量（IPv4 四段十进制 /
+    /// IPv6 含冒号的十六进制组；URL.host 已剥掉
+    /// IPv6 的方括号）。域名（含数字开头）不算。
+    static func isIPLiteralHost(_ host: String?) -> Bool {
+        guard let host, !host.isEmpty else { return false }
+        if host.contains(":") {
+            // IPv6：只许十六进制、冒号与内嵌 IPv4 的点
+            return host.allSatisfy {
+                $0.isHexDigit || $0 == ":" || $0 == "."
+            }
+        }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        return parts.allSatisfy { part in
+            !part.isEmpty && part.count <= 3
+                && part.allSatisfy { $0.isNumber }
+                && (Int(part) ?? 256) <= 255
+        }
+    }
+
+    static func isIPLiteralHTTPS(_ url: URL?) -> Bool {
+        url?.scheme == "https" && isIPLiteralHost(url?.host)
+    }
+
+    /// URLSession 挑战统一处理：IP 字面量主机放行
+    /// 其证书，其余（域名 / 非 server-trust）交回
+    /// 系统默认。各取流 delegate 共用这一份口径。
+    static func handle(
+        _ challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (
+            URLSession.AuthChallengeDisposition, URLCredential?
+        ) -> Void
+    ) {
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod
+                == NSURLAuthenticationMethodServerTrust,
+              isIPLiteralHost(space.host),
+              let trust = space.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+
+    /// 无自有 delegate 的会话（下载 HLS 分片会话）
+    /// 挂这个共享 delegate，只做 IP 证书放行，
+    /// 其余回调不实现、走系统默认。
+    static let sharedDelegate = IPLiteralTLSDelegate()
+}
+
+final class IPLiteralTLSDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (
+            URLSession.AuthChallengeDisposition, URLCredential?
+        ) -> Void
+    ) {
+        IPLiteralTLS.handle(challenge, completionHandler: completionHandler)
+    }
+}
+
 /// 一个下载任务：站源集数。落盘形状自成一份
 /// （downloads.json），文件放在 downloads/<id>/ 目录里。
 struct DownloadJob: Identifiable {
@@ -951,7 +1025,14 @@ final class DownloadManager: ObservableObject {
                 forModule: moduleId.isEmpty ? nil : moduleId
             )
         )
-        let created = URLSession(configuration: config)
+        // IP 字面量主机证书放行（网飞猫配套）：
+        // HLS 分片可能是 https://IP:端口，无 delegate
+        // 时证书校验必拒，挂共享放行 delegate
+        let created = URLSession(
+            configuration: config,
+            delegate: IPLiteralTLS.sharedDelegate,
+            delegateQueue: nil
+        )
         dataSessions[key] = created
         return created
     }
@@ -1098,6 +1179,18 @@ extension DownloadJob {
 /// URLSession 下载进度/完成回调：完成时必须在回调内同步搬走
 /// 临时文件（回调返回后系统会删），所以目的地在注册时就定好。
 private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate {
+
+    /// IP 字面量主机证书放行（网飞猫配套，口径见
+    /// IPLiteralTLS）：只放 IP 主机，域名照常校验
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (
+            URLSession.AuthChallengeDisposition, URLCredential?
+        ) -> Void
+    ) {
+        IPLiteralTLS.handle(challenge, completionHandler: completionHandler)
+    }
     private struct Pending {
         var destination: URL
         var continuation: CheckedContinuation<Void, Error>
@@ -2029,6 +2122,18 @@ struct ProxyHeadWarmEntry {
 /// （失败静默）。凭据头与代理设置与 MediaProxyFetch
 /// 同口径；不登记资源在途取流（与 ⑧ 互不干扰）
 final class MediaProxyHeadWarmer: NSObject, URLSessionDataDelegate {
+
+    /// IP 字面量主机证书放行（网飞猫配套，口径见
+    /// IPLiteralTLS）：只放 IP 主机，域名照常校验
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (
+            URLSession.AuthChallengeDisposition, URLCredential?
+        ) -> Void
+    ) {
+        IPLiteralTLS.handle(challenge, completionHandler: completionHandler)
+    }
     static let byteLimit = 2 * 1024 * 1024
 
     private let remoteURL: URL
@@ -2178,6 +2283,18 @@ struct ProxyFullPrefetchEntry {
 /// 2026-12-04 口径：带宽无所谓，不许程序让人等；
 /// URLSession 下载几乎不占 CPU，不与解码抢资源）
 final class MediaProxyFullWarmer: NSObject, URLSessionDataDelegate {
+
+    /// IP 字面量主机证书放行（网飞猫配套，口径见
+    /// IPLiteralTLS）：只放 IP 主机，域名照常校验
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (
+            URLSession.AuthChallengeDisposition, URLCredential?
+        ) -> Void
+    ) {
+        IPLiteralTLS.handle(challenge, completionHandler: completionHandler)
+    }
     private let remoteURL: URL
     private let headers: [String: String]
     private let sourceId: String
@@ -2395,6 +2512,18 @@ final class MediaProxyFullWarmer: NSObject, URLSessionDataDelegate {
 /// 口），中途失败直接断开连接，内核/引擎侧收尾。
 /// 全部状态只在 workQueue 上访问。
 final class MediaProxyFetch: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate {
+
+    /// IP 字面量主机证书放行（网飞猫配套，口径见
+    /// IPLiteralTLS）：只放 IP 主机，域名照常校验
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (
+            URLSession.AuthChallengeDisposition, URLCredential?
+        ) -> Void
+    ) {
+        IPLiteralTLS.handle(challenge, completionHandler: completionHandler)
+    }
     /// 与 ModuleHostBridge.TransportVariant 同义的变体阶梯
     private enum Variant: Int, CaseIterable {
         case standard = 0

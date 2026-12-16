@@ -301,6 +301,18 @@ final class CoverImageCache {
         return nil
     }
 
+    /// 封面会话：挂 IP 字面量证书放行 delegate
+    /// （网飞猫配套，口径见 IPLiteralTLS）——封面
+    /// 地址模块任意给，落在 https://IP:端口 主机
+    /// 上时 shared 会话证书校验必拒、整片灰格；
+    /// 且 CoverURL 会把 http 升 https，IP 封面
+    /// 更躲不开。域名封面照常校验
+    private static let coverSession = URLSession(
+        configuration: .default,
+        delegate: IPLiteralTLS.sharedDelegate,
+        delegateQueue: nil
+    )
+
     private static func downloadOnce(
         _ url: URL, variant: CoverRequestVariant
     ) async -> Data? {
@@ -327,7 +339,7 @@ final class CoverImageCache {
         // 缓冲整读：旧版 AsyncBytes 逐字节 append，
         // 一张几百 KB 封面几十万次迭代，整页并发时
         // CPU 全耗在拼字节上、封面迟迟不上屏
-        guard let (data, response) = try? await URLSession.shared
+        guard let (data, response) = try? await coverSession
             .data(for: request) else {
             return nil
         }

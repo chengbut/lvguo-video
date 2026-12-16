@@ -340,6 +340,18 @@ extension PlaybackRequest {
 /// - 只有播放列表文本的计划：首个请求直接回文本（相对地址
 ///   按 Go NativeURL 的规则对 base 地址解析后再改写）。
 final class PlaybackResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate {
+
+    /// IP 字面量主机证书放行（网飞猫配套，口径见
+    /// IPLiteralTLS）：只放 IP 主机，域名照常校验
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (
+            URLSession.AuthChallengeDisposition, URLCredential?
+        ) -> Void
+    ) {
+        IPLiteralTLS.handle(challenge, completionHandler: completionHandler)
+    }
     static let scheme = "lvguo-media"
 
     struct Entry {
@@ -1332,6 +1344,18 @@ extension Data {
 /// 若是标准 MP4，则要查品牌/编码/盒子结构。
 /// 探针只读 16 字节，失败不阻断播放流程。
 final class MediaFormatProbe: NSObject, URLSessionDataDelegate {
+
+    /// IP 字面量主机证书放行（网飞猫配套，口径见
+    /// IPLiteralTLS）：只放 IP 主机，域名照常校验
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (
+            URLSession.AuthChallengeDisposition, URLCredential?
+        ) -> Void
+    ) {
+        IPLiteralTLS.handle(challenge, completionHandler: completionHandler)
+    }
     enum Support {
         /// 容器本身是 AVPlayer 认的（MP4 系 ftyp）
         case supported
@@ -1504,6 +1528,18 @@ final class MediaFormatProbe: NSObject, URLSessionDataDelegate {
 /// （start 后 retain 自身、结论送达后释放），调用
 /// 方无需再单独持有。
 final class MP4StructureProbe: NSObject, URLSessionDataDelegate {
+
+    /// IP 字面量主机证书放行（网飞猫配套，口径见
+    /// IPLiteralTLS）：只放 IP 主机，域名照常校验
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (
+            URLSession.AuthChallengeDisposition, URLCredential?
+        ) -> Void
+    ) {
+        IPLiteralTLS.handle(challenge, completionHandler: completionHandler)
+    }
     /// 一条轨道的结构结论（stsd 首条目）
     struct TrackInfo {
         var handler: String = ""
@@ -2747,6 +2783,10 @@ final class PlaybackEngine: ObservableObject {
             && !pipSwapFellBack
             && currentRequest?.playlistText == nil
             && currentRequest?.url != nil
+            // IP 字面量 https 直连必死于证书校验
+            // （网飞猫配套）：不切直连，小窗沿用
+            // 资源代理条目（同播放列表文本计划）
+            && !IPLiteralTLS.isIPLiteralHTTPS(currentRequest?.url)
     }
 
     /// 手动小窗是否值得走「先准备再启动」（播放页分发
@@ -3892,8 +3932,15 @@ final class PlaybackEngine: ObservableObject {
     private func buildAsset(
         for request: PlaybackRequest
     ) -> (asset: AVURLAsset, loaderKey: String?, usedProxy: Bool)? {
+        // IP 字面量 https（网飞猫配套）：证书与 IP
+        // 对不上，AVPlayer 直连必被系统校验拒且无
+        // 放行口——强制走资源代理，由代理侧
+        // IPLiteralTLS 放行；同理下面的 -12881
+        // 跳代理直连对它必然失败，一并豁免
+        let ipLiteralHTTPS = IPLiteralTLS.isIPLiteralHTTPS(request.url)
         let needsProxy = !request.headers.isEmpty
             || request.playlistText != nil
+            || ipLiteralHTTPS
         // 代理 -12881 失败记忆兜底：同来源/主机近期被
         // 代理拒收过且有直链地址时，直接带头直连，省掉
         // 先失败一轮；只有播放列表文本的计划没有直链可
@@ -3901,6 +3948,7 @@ final class PlaybackEngine: ObservableObject {
         // 见 ProxyFailureMemoryStore）
         if needsProxy, request.playlistText == nil,
            let url = request.url, !request.isLocal,
+           !ipLiteralHTTPS,
            ProxyFailureMemoryStore.shouldSkipProxy(for: request) {
             DiaryStore.shared.add(
                 "路由：该来源代理曾 -12881 失败，直接走直链+请求头"
@@ -4778,7 +4826,11 @@ final class PlaybackEngine: ObservableObject {
                     }
                     if self.currentLoadUsedProxy, !self.triedDirectFallback,
                        let request = self.currentRequest,
-                       request.url != nil, !request.isLocal {
+                       request.url != nil, !request.isLocal,
+                       // IP 字面量 https 直连必死于证书校验
+                       // （AVPlayer 无放行口，网飞猫配套），
+                       // 跳过直连档直接进恢复预算
+                       !IPLiteralTLS.isIPLiteralHTTPS(request.url) {
                         // 打开失败兜底（恢复阶梯新增一档）：绕开
                         // 资源代理，AVURLAsset 带 headers 直连再
                         // 试一次；直连也失败才进恢复预算

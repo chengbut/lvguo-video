@@ -2318,6 +2318,16 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         // 上光探测就耗数秒、还排在变体门控之后串行发
         // 生。压到 2MB / 2 秒：短剧流的流信息在文件
         // 头部足够判定，moov 定位不受 probesize 约束
+        // IP 字面量 https 证书放行（网飞猫配套）：
+        // 直链 https://IP:端口 证书与 IP 对不上，
+        // FFmpeg 默认校验必拒，桌面实测须
+        // -tls_verify 0；只对 IP 主机下发，域名
+        // 主机照常校验。回环代理路由的请求地址是
+        // 127.0.0.1 http，不命中本条、由代理侧
+        // IPLiteralTLS 放行远端
+        if IPLiteralTLS.isIPLiteralHTTPS(request.url) {
+            options.formatContextOptions["tls_verify"] = "0"
+        }
         options.formatContextOptions["probesize"] = "2097152"
         options.formatContextOptions["analyzeduration"] = "2000000"
         if request.startPosition > 0 {

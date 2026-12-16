@@ -275,6 +275,18 @@ final class ModuleHostBridge {
     ///   这里交回响应让模块能读 Location 自己处理，是更宽容的近似）。
     private final class RedirectGate: NSObject,
         URLSessionDataDelegate {
+
+    /// IP 字面量主机证书放行（网飞猫配套，口径见
+    /// IPLiteralTLS）：只放 IP 主机，域名照常校验
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (
+            URLSession.AuthChallengeDisposition, URLCredential?
+        ) -> Void
+    ) {
+        IPLiteralTLS.handle(challenge, completionHandler: completionHandler)
+    }
         let sameOriginOnly: Bool
 
         init(sameOriginOnly: Bool) {
