@@ -69,6 +69,16 @@
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip",
       "sha256": "a72eed58e277f0ccc04a19748f9d8f20b7df9ad37af32fbe34f863e2ca5f694c",
       "size": 12086
+    },
+    {
+      "id": "triple",
+      "name": "triple",
+      "version": "1.0.0",
+      "description": "三平台源：腾讯/爱奇艺/优酷一个源整合，分类分组/搜索聚合/详情分集，三家账号分开登录，点播放拉起官方App拿普通会员最高画质（需宿主externalPlayback/multiAccount配套）",
+      "adult": false,
+      "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/triple.zip",
+      "sha256": "ee3dba6bd3019314e1585d5d972344ed2fc6ad8e62107ea0ed51eea50186216e",
+      "size": 28142
     }
   ]
 }
