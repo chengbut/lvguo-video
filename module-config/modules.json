@@ -73,12 +73,12 @@
     {
       "id": "triple",
       "name": "triple",
-      "version": "1.0.3",
-      "description": "三平台源：腾讯/爱奇艺/优酷一个源整合，三家账号分开登录（各占一个不常用设备名额、身份固定），点集绿果内官方网页极致原生化播放（藏边框只剩视频/自动最高清全屏，需宿主webPlayback+nativeHints配套），防封第一",
+      "version": "1.0.4",
+      "description": "三平台源：腾讯/爱奇艺/优酷一个源整合，三家账号分开登录（各占一个不常用设备名额、身份固定），点集官方无边框播放（优酷embed/腾讯iframe/爱奇艺lite+hints，需宿主webPlayback配套），防封第一",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/triple.zip",
-      "sha256": "8999ad14b753d2fe9ffd2e7f528d53c3a39b06f4f08bd52cd498db5861316123",
-      "size": 37562
+      "sha256": "7d249e4edfd627acb406b691d50141fd3382b066013fe226829e028f2e569227",
+      "size": 39366
     }
   ]
 }
