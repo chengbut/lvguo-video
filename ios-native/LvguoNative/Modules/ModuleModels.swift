@@ -648,6 +648,9 @@ struct ShortCommentItem: Identifiable, Equatable {
     var authorUid: String = ""
     var avatar: String = ""
     var likeCount: Int = 0
+    /// 评论是否已赞（1.0.15 liked/userDigged）：
+    /// 只呈现红心状态，宿主不提供评论点赞动作
+    var liked: Bool = false
     var replyCount: Int = 0
     var ipLabel: String = ""
     var timeText: String = ""
@@ -673,7 +676,11 @@ struct ShortCommentItem: Identifiable, Equatable {
             item.avatar = JSON.nativeText(dict["authorAvatar"])
         }
         item.likeCount = JSON.dictInt(
-            dict["likeCount"] ?? dict["diggCount"])
+            dict["likeCount"] ?? dict["diggCount"]
+                ?? dict["digg"])
+        item.liked = JSON.dictBool(dict["liked"])
+            || JSON.dictBool(dict["userDigged"])
+            || JSON.dictBool(dict["isLiked"])
         item.replyCount = JSON.dictInt(dict["replyCount"])
         item.ipLabel = JSON.dictString(
             dict["ipLabel"] ?? dict["ip"])

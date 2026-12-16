@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 短视频模式呈现层（抖音 1.0.13）：与短剧严格
+/// 短视频模式呈现层（抖音 1.0.13，评论 1.0.15 预取契约）：与短剧严格
 /// 区分——短视频不带红心/收藏/分享、不带集数，
 /// 右侧只留头像关注 + 评论，底部作者文案、半屏
 /// 评论、作者个人页全屏。动作经 provider
@@ -56,6 +56,9 @@ struct ShortVideoOverlay: View {
     let item: DramaItem
     let provider: ModuleProvider
     let bottomInset: CGFloat
+    /// 是否当前条：只有当前条稳定后才后台预取
+    /// 评论，邻条预挂载不预取、不抢播放与 JS 池
+    var isActive: Bool = true
     /// 作者页打开/关闭通知格子暂停/续播，防详情双声
     var onAuthorSheetChange: (Bool) -> Void = { _ in }
 
@@ -79,11 +82,12 @@ struct ShortVideoOverlay: View {
     @State private var busy: Set<String> = []
 
     init(item: DramaItem, provider: ModuleProvider,
-         bottomInset: CGFloat,
+         bottomInset: CGFloat, isActive: Bool = true,
          onAuthorSheetChange: @escaping (Bool) -> Void = { _ in }) {
         self.item = item
         self.provider = provider
         self.bottomInset = bottomInset
+        self.isActive = isActive
         self.onAuthorSheetChange = onAuthorSheetChange
         let cacheKey = !item.authorSecUid.isEmpty
             ? item.authorSecUid
@@ -183,6 +187,22 @@ struct ShortVideoOverlay: View {
                     .frame(maxWidth: .infinity)
                     .padding(.bottom, bottomInset + 110)
                     .transition(.opacity)
+            }
+        }
+        // 当前条稳定 1 秒后后台预取首屏评论：首帧/
+        // 起播优先，快速滑过任务随 isActive 翻转
+        // 取消不发请求；节流去重/单飞/verify 冷却
+        // 全在 provider，打开评论零等待命中缓存
+        .task(id: isActive
+            ? "prefetch|\(item.awemeId)|\(item.sourceId)"
+            : "idle") {
+            guard isActive, !showComments else { return }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled, isActive,
+                  !showComments else { return }
+            if let total = await provider
+                .prefetchShortComments(item: item) {
+                commentTotal = total
             }
         }
         .onChange(of: following) { _, value in
@@ -369,6 +389,17 @@ struct ShortCommentsSheet: View {
                 .padding(16)
             }
             Divider()
+            // needVerify/发表失败等提示贴输入框上方：
+            // 评论非空时也看得见（旧版只在空态显示，
+            // 发表失败等于没提示）；只提示不自动重试
+            if let message, !comments.isEmpty {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+            }
             if let replyTarget {
                 HStack(spacing: 6) {
                     Text("回复 @\(replyTarget.nickname)")
@@ -413,6 +444,11 @@ struct ShortCommentsSheet: View {
                     ? "抖音用户" : comment.nickname)
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(.secondary)
+                if !comment.replyToName.isEmpty {
+                    Text("回复 @\(comment.replyToName)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Text(comment.text)
                     .font(.subheadline)
                 HStack(spacing: 12) {
@@ -439,34 +475,100 @@ struct ShortCommentsSheet: View {
                 .foregroundStyle(.secondary)
             }
             Spacer()
+            // 评论点赞数（1.0.15 likeCount/liked）：
+            // 右列红心+计数只呈现，宿主无评论点赞
+            // 动作不做假按钮；timeText 在左列元信息行
+            VStack(spacing: 2) {
+                Image(systemName: comment.liked
+                    ? "heart.fill" : "heart")
+                    .font(.system(size: 15))
+                    .foregroundStyle(comment.liked
+                        ? Color.red : Color.secondary)
+                Text(ShortCount.text(comment.likeCount))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 36)
+            .accessibilityLabel(
+                "点赞 \(comment.likeCount)")
         }
     }
 
+    /// 首屏零等待：预取缓存命中直接上屏不转圈；
+    /// 预取在飞短等落地不并发第二请求；都没命中
+    /// 才直拉（源内 60 秒缓存仍可能零请求命中）
     private func loadMore() async {
         guard hasMore, !loading else { return }
-        loading = true
+        if comments.isEmpty, cursor == 0 {
+            if let page = provider
+                .prefetchedShortComments(item: item) {
+                applyPage(page)
+                return
+            }
+            loading = true
+            await provider
+                .waitForShortCommentPrefetch(item: item)
+            if let page = provider
+                .prefetchedShortComments(item: item) {
+                loading = false
+                applyPage(page)
+                return
+            }
+        } else {
+            loading = true
+        }
         defer { loading = false }
         guard let page = await provider.shortComments(
             item: item, cursor: cursor
         ) else {
-            if comments.isEmpty {
-                message = "评论加载失败，请稍后重试"
-            }
+            message = "评论加载失败，请稍后重试"
             hasMore = false
             return
         }
+        applyPage(page)
+    }
+
+    private func applyPage(
+        _ page: ModuleProvider.ShortCommentPage
+    ) {
         var seen = Set(comments.map(\.id))
         comments += page.items.filter {
             seen.insert($0.id).inserted
         }
-        hasMore = page.hasMore && page.cursor != cursor
-        cursor = page.cursor
-        if page.total > 0 {
+        // total 以源为准（含真 0 回填右侧栏）；
+        // 有条目却 total 缺失的旧回包不摆假 0
+        if page.total > 0 || page.items.isEmpty {
             total = page.total
             onTotal(page.total)
         }
-        if !page.message.isEmpty, comments.isEmpty {
-            message = page.message
+        if page.needVerify {
+            // 风控冷却：停分页、只提示模块文案，
+            // 不自动重试（重开评论由用户手动触发，
+            // 源冷却期内零请求回 stale/提示）
+            hasMore = false
+            message = page.message.isEmpty
+                ? "抖音要求验证，评论暂停加载，请稍后再试"
+                : page.message
+            return
+        }
+        if !page.ok {
+            hasMore = false
+            if !page.message.isEmpty {
+                message = page.message
+            } else if comments.isEmpty {
+                message = page.needLogin
+                    ? "请先登录后查看评论"
+                    : "评论加载失败，请稍后重试"
+            }
+            return
+        }
+        hasMore = page.hasMore && page.cursor != cursor
+        cursor = page.cursor
+        if comments.isEmpty {
+            message = page.message.isEmpty
+                ? "暂无评论，来抢沙发吧" : page.message
+        } else if message != nil {
+            message = nil
         }
     }
 
@@ -482,6 +584,18 @@ struct ShortCommentsSheet: View {
                 replies[comment.id] = []
             }
             repliesHasMore.remove(comment.id)
+            message = "回复加载失败，请稍后重试"
+            return
+        }
+        if page.needVerify || !page.ok {
+            // needVerify 只提示不自动重试；未展开过
+            // 的保留展开钮，用户手动再点才再请求
+            repliesHasMore.remove(comment.id)
+            message = page.message.isEmpty
+                ? (page.needVerify
+                    ? "抖音要求验证，评论暂停加载，请稍后再试"
+                    : "回复加载失败，请稍后重试")
+                : page.message
             return
         }
         var seen = Set((replies[comment.id] ?? []).map(\.id))
@@ -504,25 +618,41 @@ struct ShortCommentsSheet: View {
         posting = true
         Task {
             let target = replyTarget
-            let data = await provider.shortCommentPost(
+            let parentId = replyParentId
+            let result = await provider.shortCommentPost(
                 item: item, text: text,
-                replyId: replyParentId,
+                replyId: parentId,
                 replyToId: target != nil
-                    && target?.id != replyParentId
+                    && target?.id != parentId
                     ? target?.id ?? "" : "")
             posting = false
-            if let data, JSON.dictBool(data["ok"]) {
-                Haptics.success()
-                input = ""
-                let parentId = replyParentId
-                replyTarget = nil
-                replyParentId = ""
-                // 发表后刷新首屏/楼中楼看新评论
+            guard let result, result.ok else {
+                // needVerify/needLogin/业务拒绝：只
+                // 提示模块文案、保留输入，绝不自动
+                // 重发（防重复发表/加剧风控）
+                Haptics.error()
+                let fallback = result?.needVerify == true
+                    ? "抖音要求验证，评论暂停加载，请稍后再试"
+                    : (result?.needLogin == true
+                        ? "请先登录抖音"
+                        : "评论未发送，请稍后重试")
+                message = result?.message.isEmpty == false
+                    ? result!.message : fallback
+                return
+            }
+            Haptics.success()
+            input = ""
+            replyTarget = nil
+            replyParentId = ""
+            message = nil
+            guard let posted = result.item else {
+                // 成功但源没回 item 才回落重拉
                 if !parentId.isEmpty,
                    let parent = comments.first(
                     where: { $0.id == parentId }) {
                     replies[parentId] = nil
                     repliesCursor[parentId] = nil
+                    repliesHasMore.remove(parentId)
                     await loadReplies(parent)
                 } else {
                     comments = []
@@ -530,11 +660,39 @@ struct ShortCommentsSheet: View {
                     hasMore = true
                     await loadMore()
                 }
-            } else {
-                Haptics.error()
-                let text = JSON.dictString(data?["message"])
-                message = text.isEmpty
-                    ? "评论未发送，请稍后重试" : text
+                return
+            }
+            // 正式 item 直接上屏，不整表重拉：
+            // 顶层插首位、楼中楼追加尾部，按 id
+            // 去重（源 3 秒同文案去重回 throttled
+            // 时不重复插入、不重复计数）
+            var countDelta = false
+            if !parentId.isEmpty {
+                if replies[parentId] != nil {
+                    if !replies[parentId]!.contains(
+                        where: { $0.id == posted.id }) {
+                        replies[parentId]!.append(posted)
+                        countDelta = true
+                    }
+                } else {
+                    // 楼中楼未展开：不造假列表遮住
+                    // 其余回复，只涨回复数/总数，
+                    // 展开时源已清缓存拉到新回复
+                    countDelta = true
+                }
+                if countDelta, !result.throttled,
+                   let index = comments.firstIndex(
+                    where: { $0.id == parentId }) {
+                    comments[index].replyCount += 1
+                }
+            } else if !comments.contains(
+                where: { $0.id == posted.id }) {
+                comments.insert(posted, at: 0)
+                countDelta = true
+            }
+            if countDelta, !result.throttled, total > 0 {
+                total += 1
+                onTotal(total)
             }
         }
     }

@@ -570,9 +570,9 @@ final class FeedDetailCache {
 // MARK: - 推荐流已看记录（修复轮 23）
 
 /// 推荐流已看记录：条目成为当前条即记一笔、落盘
-/// 保留最近 300 条。冷启动排序时未看的优先（见
-/// StationFeedView.freshOrder）——用户定的口径是
-/// 「每次打开先推没看过的，看完一轮再循环」
+/// 保留最近 300 条。宿主不洗牌、不按已看重排（保
+/// 源的官方顺序，抖音 1.0.15）；已看记录只在用户
+/// 下拉刷新时作 seen 交源去重换批
 enum FeedSeenStore {
     private static let cap = 300
     private static var cachedIDs: [String]?
@@ -589,6 +589,12 @@ enum FeedSeenStore {
     }
 
     static func seenIDs() -> Set<String> { Set(loadIDs()) }
+
+    /// 已看 id 按最近优先（刷新 seen 组装用：封顶
+    /// 截断时先保最近看过的）
+    static func orderedIDs() -> [String] {
+        Array(loadIDs().reversed())
+    }
 
     static func markSeen(_ id: String) {
         var ids = loadIDs()
@@ -1881,6 +1887,14 @@ struct StationFeedView: View {
     /// 首条（或滑到的当前条）首帧撤盖时回调一次，
     /// HomeView 据此放行分类/第一页并行刷新与全量
     /// 封面预取——撤盖前只保首条起播
+    /// 手动刷新换批代次（抖音 1.0.15）：HomeView
+    /// 下拉/重试刷新成功换批后自增，本视图据此整
+    /// 池重置到新批（同分类新到货的并尾逻辑不换批）
+    var refreshGeneration: Int = 0
+    /// 下拉刷新回调：把当前已见 id（池内条目 +
+    /// 已看记录）交给 HomeView 走 refresh+seen
+    /// 换批；首开/扩池/续拉不经这里、不传 refresh
+    var onPullRefresh: ([String]) async -> Void = { _ in }
     var onFirstFrameLifted: () -> Void = {}
 
     @EnvironmentObject private var tabSelection: TabSelectionStore
@@ -1975,6 +1989,17 @@ struct StationFeedView: View {
             }
             .scrollTargetBehavior(.paging)
             .scrollPosition(id: $activeId)
+            // 下拉刷新换批（抖音 1.0.15）：第一条处
+            // 下拉触发，seen=池内 id/sourceId 双写 +
+            // 已看记录（最近优先），源绕缓存换一批
+            // 并去重；新批到货经 refreshGeneration
+            // 整池重置、回第一条、保官方顺序不洗牌
+            .refreshable {
+                await onPullRefresh(
+                    items.flatMap { [$0.id, $0.sourceId] }
+                        + FeedSeenStore.orderedIDs()
+                )
+            }
         }
         .ignoresSafeArea()
         .background(Color.black)
@@ -1985,9 +2010,7 @@ struct StationFeedView: View {
                 let deduped = initialItems.filter {
                     seen.insert($0.id).inserted
                 }
-                // 冷启动新鲜序（修复轮 23）：未看打乱在
-                // 前、已看打乱在后——每次打开先推没看
-                // 过的，看完一轮再循环已看的
+                // 官方顺序原样上池（宿主不洗牌）
                 items = Self.freshOrder(deduped)
                 page = initialPage
                 hasMore = initialHasMore
@@ -2045,6 +2068,17 @@ struct StationFeedView: View {
         }
         .onChange(of: initialItems) { _, newItems in
             handleFreshInitialItems(newItems)
+        }
+        .onChange(of: refreshGeneration) { _, _ in
+            // 手动刷新换批到货：整池重置到新批官方
+            // 顺序并回第一条（与 initialItems 并尾
+            // 的先后无关：并尾只补缺、重置以新批为准）
+            guard !initialItems.isEmpty else { return }
+            boundCategoryId = categoryId
+            resetPool(with: initialItems)
+            DiaryStore.shared.add(
+                "推荐流下拉刷新换批：整池重置共 \(items.count) 条"
+            )
         }
         .onChange(of: provider.manifest.id) { _, _ in
             // 切源重关首帧闸：本视图实例跨源存活，
@@ -2150,33 +2184,14 @@ struct StationFeedView: View {
         return items.firstIndex { $0.id == activeId }
     }
 
-    /// 冷启动新鲜序（修复轮 23）：未看过的打乱在前、
-    /// 已看过的打乱在后——先推没看过的，看完一轮再
-    /// 循环已看的；两组各自随机，每次打开顺序不同。
-    /// 网格模式不走本视图，仍是模块原序
+    /// 官方顺序（抖音 1.0.15）：宿主不洗牌、不按
+    /// 已看分组重排，源给什么顺序就播什么顺序；
+    /// 换批靠下拉刷新 refresh+seen 由源换，不靠
+    /// 宿主打乱。保留函数名作各建池入口的统一收口
     private static func freshOrder(
         _ source: [DramaItem]
     ) -> [DramaItem] {
-        let seen = FeedSeenStore.seenIDs()
-        var unseen: [DramaItem] = []
-        var watched: [DramaItem] = []
-        for item in source {
-            if seen.contains(item.id) {
-                watched.append(item)
-            } else {
-                unseen.append(item)
-            }
-        }
-        unseen.shuffle()
-        watched.shuffle()
-        if !watched.isEmpty {
-            DiaryStore.shared.add(
-                "推荐流冷启动排序：共 \(source.count) 条，"
-                    + "未看 \(unseen.count) 条优先"
-                    + "（已看记录 \(seen.count) 条）"
-            )
-        }
-        return unseen + watched
+        source
     }
 
     /// 滑到新条目时：预取下一条详情 + 预解析下一条
@@ -2228,45 +2243,50 @@ struct StationFeedView: View {
         }
     }
 
+    /// 整池重置（切分类 / 手动刷新换批共用）：旧池
+    /// 盒子全部销毁（影子释放 + 引擎关停，2.2.15
+    /// A1——盒子按 id 持有，跨池同 id 也不能串用
+    /// 旧引擎），新批按官方顺序上池、回第一条
+    private func resetPool(with newItems: [DramaItem]) {
+        poolGeneration += 1
+        shadowRegistry.disposeAll(shadowReason: "切源换池")
+        var seen = Set<String>()
+        let deduped = newItems.filter {
+            seen.insert($0.id).inserted
+        }
+        items = Self.freshOrder(deduped)
+        page = initialPage
+        hasMore = initialHasMore
+        activeId = items.first?.id
+        poolWidened = false
+        if let first = items.first {
+            FeedSeenStore.markSeen(first.id)
+            detailCache.prefetch(first, provider: provider)
+            resolveCache.prefetch(
+                item: first, provider: provider,
+                detailCache: detailCache,
+                entry: historyStore.entry(
+                    forDramaId: first.id)
+            )
+        }
+        if firstFrameLifted {
+            prefetchNextAndMaybeLoadMore()
+            Task { await widenPool() }
+        }
+        syncShadowBoxes()
+    }
+
     /// 首页刷新到货 / 切分类（修复轮 29）：本视图实
     /// 例不重建时 initialItems 会变——同分类的新第
-    /// 一页把没见过的并进池尾再重排（模块刚给的新
-    /// 剧也进来，每次打开换一批的另一半）；分类变
-    /// 了整表重置到新分类（防跨分类串池）
+    /// 一页把没见过的按官方顺序并进池尾（模块刚给
+    /// 的新剧也进来）；分类变了整表重置到新分类
+    /// （防跨分类串池）。手动刷新换批走
+    /// refreshGeneration 整池重置，不走并尾
     private func handleFreshInitialItems(_ newItems: [DramaItem]) {
         guard !items.isEmpty else { return }
         if boundCategoryId != categoryId {
             boundCategoryId = categoryId
-            // 切源换池（2.2.15，A1）：旧池的盒子全部
-            // 销毁（影子释放 + 引擎关停），新池从零建
-            // 盒子——盒子按 id 持有，跨池同 id 也不能
-            // 串用旧引擎
-            poolGeneration += 1
-            shadowRegistry.disposeAll(shadowReason: "切源换池")
-            var seen = Set<String>()
-            let deduped = newItems.filter {
-                seen.insert($0.id).inserted
-            }
-            items = Self.freshOrder(deduped)
-            page = initialPage
-            hasMore = initialHasMore
-            activeId = items.first?.id
-            poolWidened = false
-            if let first = items.first {
-                FeedSeenStore.markSeen(first.id)
-                detailCache.prefetch(first, provider: provider)
-                resolveCache.prefetch(
-                    item: first, provider: provider,
-                    detailCache: detailCache,
-                    entry: historyStore.entry(
-                        forDramaId: first.id)
-                )
-            }
-            if firstFrameLifted {
-                prefetchNextAndMaybeLoadMore()
-                Task { await widenPool() }
-            }
-            syncShadowBoxes()
+            resetPool(with: newItems)
             return
         }
         // 同 id 条目字段合并：冷启动旧缓存无短视频
@@ -2328,9 +2348,9 @@ struct StationFeedView: View {
         )
     }
 
-    /// 冷启动扩池（修复轮 29）：后台多拉三页并进池
-    /// 子（去重），再重排未播尾部。池子只来自模块列
-    /// 表接口的分页——宿主能决定的是拉多少、怎么排
+    /// 冷启动扩池（修复轮 29）：后台多拉三页按官方
+    /// 顺序并进池子（去重、不洗牌）。池子只来自模
+    /// 块列表接口的分页，分页不传 refresh
     private func widenPool() async {
         guard !poolWidened else { return }
         poolWidened = true
@@ -2357,42 +2377,11 @@ struct StationFeedView: View {
         }
     }
 
-    /// 重排未播尾部（修复轮 29）：当前条及之前不动，
-    /// 之后的部分未看打乱在前、已看打乱在后——与冷
-    /// 启动 freshOrder 同口径，扩池后每次打开的后续
-    /// 顺序仍是新的。2.2.14 根因 2②/根因 3 配套：
-    /// 紧邻两条（index+1、index+2）钉住不参与重排
-    /// ——它们正是影子预开的覆盖面，旧版整体洗牌把
-    /// 「下一条」换人、已在预热的影子同秒被释放
-    /// （日记 4/4 次冷启动成对出现），钉住后影子不
-    /// 被扩池重排杀掉
+    /// 扩池/并尾后收口（抖音 1.0.15）：宿主不洗
+    /// 牌、未播尾部不重排，保源的官方顺序；只把
+    /// 影子候选按当前位置重新对齐。保留函数名作
+    /// 各并池入口的统一收口
     private func reorderUpcoming() {
-        guard let index = activeIndex,
-              items.count > index + 1 else { return }
-        let head = Array(items[...index])
-        let rest = Array(items[(index + 1)...])
-        let pinned = Array(rest.prefix(2))
-        let tail = Array(rest.dropFirst(pinned.count))
-        let seen = FeedSeenStore.seenIDs()
-        var unseen: [DramaItem] = []
-        var watched: [DramaItem] = []
-        for item in tail {
-            if seen.contains(item.id) {
-                watched.append(item)
-            } else {
-                unseen.append(item)
-            }
-        }
-        unseen.shuffle()
-        watched.shuffle()
-        items = head + pinned + unseen + watched
-        DiaryStore.shared.add(
-            "推荐流扩池重排：共 \(items.count) 条，"
-                + "未看 \(unseen.count) 条排在前面"
-                + "（紧邻 \(pinned.count) 条钉住不换）"
-        )
-        // 重排后位置可能已变（钉住的紧邻两条不变，
-        // 其余尾部洗牌）：影子候选按新位置重新对齐
         syncShadowBoxes()
     }
 
@@ -2836,6 +2825,7 @@ private struct FeedCellView: View {
                 ShortVideoOverlay(
                     item: item, provider: provider,
                     bottomInset: feedBottomInset,
+                    isActive: isActive,
                     onAuthorSheetChange: { open in
                         // 作者页打开暂停本条（详情播放
                         // 防双声），关闭且仍当前条续播

@@ -466,6 +466,37 @@ final class PlaybackKeepAlive {
         excludingSystem: PiPBridge,
         excludingSoftware: SoftwarePiPBridge
     ) {
+        // 本页桥先从托管收回（小窗返回播放界面不能
+        // 直接播放的根因）：离场时 adopt 给桥挂的
+        // onStopped 只认 restoreRequested，应用内返回
+        // 播放页收窗不走 restore 代理，didStop 回来
+        // 就被当成点 X 关闭、把引擎 pause 掉；随后
+        // 页内续播检查见 isPaused 为真全部跳过，用户
+        // 必须手动点播放。返回播放页即本页重新接管：
+        // 清关闭回调、放托管引用（看守凭身份守门自
+        // 行退出），收窗只关窗、不暂停，续播交页内
+        // resumeCheck/延迟复查。调用方 stop 本页桥与
+        // 本函数同在主线程同步栈内，didStop 不会插
+        // 队抢先。未被托管时清掉的也是上次托管残留
+        // 的过期回调，同样不该再暂停本页引擎
+        if bridge === excludingSystem {
+            DiaryStore.shared.add(
+                "回到播放界面：本页小窗从托管收回，收窗不暂停")
+            engine = nil
+            bridge = nil
+            handoverWatch?.cancel()
+            homeRetireInFlight = false
+        }
+        excludingSystem.onStopped = nil
+        if softwareBridge === excludingSoftware {
+            DiaryStore.shared.add(
+                "回到播放界面：本页小窗从托管收回，收窗不暂停（软件内核）")
+            softwareEngine = nil
+            softwareBridge = nil
+            handoverWatch?.cancel()
+            homeRetireInFlight = false
+        }
+        excludingSoftware.onStopped = nil
         if let bridge, bridge !== excludingSystem,
            bridge.isActiveOrStarting {
             DiaryStore.shared.add(
@@ -1053,6 +1084,11 @@ struct PlayerPage: View {
     /// 不许出（无封面卡的自动连播切集也会闪「正在
     /// 准备播放」一类字眼，用户点名不要）
     @State private var switchLoadActive = false
+    /// 自动连播在途（播完/片尾触发到新集装载发出）：
+    /// 这段窗口引擎仍是上一集 ready+paused，暂停大钮
+    /// 会闪现在末帧上；且自动切集不许把已隐藏的控件
+    /// 强制弹出（applySwitched 按 auto 分流）
+    @State private var autoAdvancing = false
     @State private var controlsVisible = true
     @State private var locked = false
     @State private var lockPeek = false
@@ -1629,7 +1665,8 @@ struct PlayerPage: View {
 
             centerOverlays
 
-            if engine.isPaused, engine.phase == .ready, !locked {
+            if engine.isPaused, engine.phase == .ready, !locked,
+               !autoAdvancing {
                 pausedMark
             }
             badges
@@ -2689,9 +2726,7 @@ struct PlayerPage: View {
                 return
             }
             guard settings.autoAdvance else { return }
-            Task {
-                await switchEpisode(previous: false, coverStyle: .none)
-            }
+            Task { await autoAdvanceToNext() }
         }
         engine.onOutroReached = {
             if sleepOption == .episodeEnd {
@@ -2699,9 +2734,7 @@ struct PlayerPage: View {
                 return
             }
             guard settings.autoAdvance else { return }
-            Task {
-                await switchEpisode(previous: false, coverStyle: .none)
-            }
+            Task { await autoAdvanceToNext() }
         }
         engine.onRecover = { [self] reason, attempt in
             await recoverRequest(reason: reason, attempt: attempt)
@@ -2772,8 +2805,22 @@ struct PlayerPage: View {
         return UIImage(cgImage: cgImage)
     }
 
+    /// 自动连播入口（播完/片尾共用）：先置在途标记
+    /// 压住暂停大钮闪现，片尾与播完双触发只认第一
+    /// 次；标记在切集返回后清（新集装载已发出、引擎
+    /// 不再是上一集 paused 态，失败则恢复正常显示）
+    private func autoAdvanceToNext() async {
+        guard !autoAdvancing else { return }
+        autoAdvancing = true
+        defer { autoAdvancing = false }
+        await switchEpisode(
+            previous: false, coverStyle: .none, auto: true
+        )
+    }
+
     private func switchEpisode(
-        previous: Bool, coverStyle: EpisodeCoverStyle = .animate
+        previous: Bool, coverStyle: EpisodeCoverStyle = .animate,
+        auto: Bool = false
     ) async {
         guard let session, !switching else { return }
         // 已到最后一集/第一集（2.2.12）：onNext/onPrevious
@@ -2806,7 +2853,11 @@ struct PlayerPage: View {
         let next = previous
             ? await session.onPrevious?(session)
             : await session.onNext?(session)
-        await applySwitched(next, fallbackMessage: previous ? "上一集加载失败" : "下一集加载失败")
+        await applySwitched(
+            next,
+            fallbackMessage: previous ? "上一集加载失败" : "下一集加载失败",
+            revealControls: !auto
+        )
     }
 
     /// 按钮切集的封面卡带入（修复轮 25）：目标集封
@@ -3016,7 +3067,10 @@ struct PlayerPage: View {
         await applySwitched(target, fallbackMessage: "这一集加载失败")
     }
 
-    private func applySwitched(_ next: PlaybackRequest?, fallbackMessage: String) async {
+    private func applySwitched(
+        _ next: PlaybackRequest?, fallbackMessage: String,
+        revealControls: Bool = true
+    ) async {
         guard let next else {
             // 切集没成（修复轮 25）：封面卡立即撤下，
             // 别把用户留在卡上干等
@@ -3030,9 +3084,22 @@ struct PlayerPage: View {
         }
         currentRequest = next
         switchLoadActive = true
+        // 旧集的拖动/滑动提示残留清掉：scrubValue 与
+        // dragSeekTarget 会把新集进度条与时间钉在旧集
+        // 位置（displayPosition 优先取它们），episodeHint
+        // 会在新集画面上残留「松手播放下一集」
+        scrubReleaseWork?.cancel()
+        scrubValue = nil
+        dragSeekTarget = nil
+        episodeHint = nil
         engine.load(effectiveRequest(next), autoplay: true, isSwitch: true)
         loadDanmaku()
-        showControls()
+        // 自动连播不弹出控件：用户正沉浸观看、控件已
+        // 隐藏时，旧版每切一集整套 chrome 弹出来停
+        // 5 秒；手动切集/选集照旧显形确认
+        if revealControls {
+            showControls()
+        }
     }
 
     private func switchQuality(_ variant: PlaybackVariant) {

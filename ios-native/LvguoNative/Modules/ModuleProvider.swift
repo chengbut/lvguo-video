@@ -19,6 +19,96 @@ struct ModuleAccountProfile {
     var displayName: String { name.isEmpty ? "模块登录" : name }
 }
 
+/// 关注/粉丝列表游标（抖音 1.0.14 followingList/
+/// followerList）：不是标量，源回 {offset, maxTime,
+/// minTime} 对象，下一页原样交回；maxTime/minTime
+/// 是毫秒时间戳（64 位 Int 装得下）
+struct SocialListCursor: Equatable {
+    var offset: Int = 0
+    var maxTime: Int = 0
+    var minTime: Int = 0
+
+    static func parse(_ value: Any?) -> SocialListCursor {
+        guard let dict = value as? [String: Any] else {
+            return SocialListCursor()
+        }
+        return SocialListCursor(
+            offset: JSON.dictInt(dict["offset"]),
+            maxTime: JSON.dictInt(
+                dict["maxTime"] ?? dict["max_time"]),
+            minTime: JSON.dictInt(
+                dict["minTime"] ?? dict["min_time"])
+        )
+    }
+
+    var payload: [String: Any] {
+        ["offset": offset, "maxTime": maxTime,
+         "minTime": minTime]
+    }
+}
+
+/// 关注/粉丝列表条目（源 relationUser）：头像/
+/// 昵称/简介 + 作者标识（secUid/uid，点头像进
+/// 作者页、取消关注都靠它）
+struct SocialUserItem: Identifiable, Equatable {
+    var id: String = ""
+    var secUid: String = ""
+    var uid: String = ""
+    var nickname: String = ""
+    var avatar: String = ""
+    var bio: String = ""
+    var douyinId: String = ""
+    var following: Bool = false
+    var followerCount: Int = 0
+
+    static func parse(_ dict: [String: Any]) -> SocialUserItem? {
+        var item = SocialUserItem()
+        item.secUid = JSON.dictString(
+            dict["authorSecUid"] ?? dict["secUid"]
+                ?? dict["sec_uid"])
+        item.uid = JSON.dictString(
+            dict["authorUid"] ?? dict["uid"]
+                ?? dict["userId"])
+        item.id = JSON.dictString(dict["id"])
+        if item.id.isEmpty { item.id = item.secUid }
+        if item.id.isEmpty { item.id = item.uid }
+        // 没标识的条目没法去重/进作者页/取消关注，
+        // 直接丢，不摆点不动的行
+        guard !item.id.isEmpty else { return nil }
+        item.nickname = JSON.dictString(
+            dict["nickname"] ?? dict["name"])
+        item.avatar = JSON.nativeText(dict["avatar"])
+        if item.avatar.isEmpty {
+            item.avatar = JSON.nativeText(dict["avatarUrl"])
+        }
+        if item.avatar.isEmpty {
+            item.avatar = JSON.nativeText(dict["authorAvatar"])
+        }
+        item.bio = JSON.dictString(
+            dict["bio"] ?? dict["signature"])
+        item.douyinId = JSON.dictString(dict["douyinId"])
+        item.following = JSON.dictBool(dict["following"])
+            || JSON.dictBool(dict["followingAuthor"])
+            || JSON.dictBool(dict["isFollowingAuthor"])
+        item.followerCount = JSON.dictInt(
+            dict["followerCount"] ?? dict["follower_count"])
+        return item
+    }
+}
+
+/// 关注/粉丝一页（源 {ok, items, cursor, hasMore,
+/// total}）：ok=false 时 message/needLogin 原样
+/// 带回给界面呈现，宿主不合成文案
+struct SocialListPage {
+    var ok: Bool = false
+    var needLogin: Bool = false
+    var message: String = ""
+    var items: [SocialUserItem] = []
+    var cursor: SocialListCursor = SocialListCursor()
+    var hasMore: Bool = false
+    var total: Int = 0
+}
+
 /// 模块导出函数的类型化封装（对应 Go provider 的 App 侧入口）：
 /// categories / catalogPage / search / detail / resolveMedia / account。
 /// 每个方法都走运行时池的 call（JSON 约定），结果按 Go models 的宽容解析。
@@ -58,13 +148,67 @@ struct ModuleProvider {
         )
     }
 
-    /// catalogPage(page, category) → {items, hasMore, warning}（Go moduleCatalogPage）
+    /// seen 去空去重封顶（抖音 1.0.15 seen 上限同
+    /// 口径 500）：刷新换批时把当前已见 id 交源去
+    /// 重，封顶防池子深时参数无限膨胀
+    private static func normalizedSeen(_ seen: [String]) -> [String] {
+        var known = Set<String>()
+        var result: [String] = []
+        for id in seen where !id.isEmpty && known.insert(id).inserted {
+            result.append(id)
+            if result.count >= 500 { break }
+        }
+        return result
+    }
+
+    /// catalogPage(page, category[, options]) →
+    /// {items, hasMore, warning}（Go moduleCatalogPage）
     /// timeout（修复轮 17）：同 categories，首页路径专用
+    /// 刷新换批（抖音 1.0.15 契约）：仅用户手动刷新
+    /// 首页首屏时调用方传 refresh=true + seen（当前
+    /// 已见 id），源绕缓存换一批并按 seen 去重、保
+    /// 官方顺序。首开/切分类/预拉/分页一律不传
+    /// options（参数与旧版逐字一致）；refresh 误传到
+    /// 分页（page>1）在此收口丢弃，分页不换批。不认
+    /// options 的源多收一个实参，JS 忽略、无害
     func catalogPage(
-        page: Int, category: String, timeout: TimeInterval? = nil
+        page: Int, category: String, refresh: Bool = false,
+        seen: [String] = [], timeout: TimeInterval? = nil
     ) async throws -> DramaPage {
+        var arguments: [Any] = [page, category]
+        if refresh, page == 1 {
+            arguments.append([
+                "refresh": true,
+                "seen": Self.normalizedSeen(seen),
+            ] as [String: Any])
+        }
         let result = try await pool.call(
-            "catalogPage", arguments: [page, category], timeout: timeout
+            "catalogPage", arguments: arguments, timeout: timeout
+        )
+        return DramaPage.parse(result, fallbackSource: manifest.id)
+    }
+
+    /// recommendations(genre, cursor, seen) → 同
+    /// catalogPage 的分页结构（抖音 1.0.15 契约）：
+    /// 刷新换批的 refresh/seen 放在 cursor 里
+    /// （cursor.refresh=true 才绕缓存换批），seen
+    /// 另作第三参交源去重。首开 refresh=false 时
+    /// cursor 不带 refresh 字段。宿主首页现走
+    /// catalogPage，本封装供推荐流首屏刷新同口径
+    /// 调用；条目顺序原样保留源的官方顺序，不洗牌
+    func recommendations(
+        genre: String, refresh: Bool = false,
+        seen: [String] = [], timeout: TimeInterval? = nil
+    ) async throws -> DramaPage {
+        let seenIds = Self.normalizedSeen(seen)
+        var cursor: [String: Any] = [:]
+        if refresh {
+            cursor["refresh"] = true
+            cursor["seen"] = seenIds
+        }
+        let result = try await pool.call(
+            "recommendations",
+            arguments: [genre, cursor, seenIds], timeout: timeout
         )
         return DramaPage.parse(result, fallbackSource: manifest.id)
     }
@@ -660,6 +804,274 @@ struct ModuleProvider {
         return data
     }
 
+    /// 评论一页（抖音 1.0.15 shortComments /
+    /// prefetchShortComments 回包）：ok/needVerify/
+    /// needLogin/cached/retryAfterMs 全透传模块自述，
+    /// 宿主据此呈现，不合成、不自动重试
+    struct ShortCommentPage {
+        var items: [ShortCommentItem] = []
+        var cursor: Int = 0
+        var hasMore: Bool = false
+        var total: Int = 0
+        var message: String = ""
+        var ok: Bool = true
+        var needVerify: Bool = false
+        var needLogin: Bool = false
+        var cached: Bool = false
+        var retryAfterMs: Int = 0
+    }
+
+    /// 发表评论结果（1.0.15 shortCommentPost）：
+    /// 成功回正式评论 item 直接上屏，不再整表重拉；
+    /// needVerify/needLogin 只提示，绝不自动重发
+    /// （防重复发表）；throttled 是源 3 秒同文案
+    /// 去重回的上次结果，上屏但不重复计数
+    struct ShortCommentPostResult {
+        var ok: Bool = false
+        var item: ShortCommentItem?
+        var needVerify: Bool = false
+        var needLogin: Bool = false
+        var throttled: Bool = false
+        var message: String = ""
+        var retryAfterMs: Int = 0
+    }
+
+    /// 评论预取宿主缓存：当前条稳定后后台预取首屏
+    /// 入这里，打开评论零等待命中（源内另有 60 秒
+    /// 缓存，宿主新鲜窗取 50 秒不越源新鲜期）。
+    /// 全局单飞 + 同条去重 + 失败 30 秒退避 +
+    /// verify 冷却期内零预取，绝不与播放/取流抢
+    /// JS 池、绝不扇出打官方。进程内静态，锁保护
+    private final class ShortCommentPrefetchStore {
+        static let shared = ShortCommentPrefetchStore()
+        private let lock = NSLock()
+        private var pages: [String: (page: ShortCommentPage,
+                                     at: Date)] = [:]
+        private var inFlight: Set<String> = []
+        private var lastAttempt: [String: Date] = [:]
+        private var verifyUntil: Date?
+
+        enum Begin {
+            case hit(ShortCommentPage)
+            case wait
+            case skip
+            case go
+        }
+
+        func begin(_ key: String) -> Begin {
+            lock.lock()
+            defer { lock.unlock() }
+            let now = Date()
+            if let entry = pages[key],
+               now.timeIntervalSince(entry.at) < 50 {
+                return .hit(entry.page)
+            }
+            if let verifyUntil, verifyUntil > now {
+                return .skip
+            }
+            if !inFlight.isEmpty {
+                // 已有预取在飞（同条去重/异条单飞）：
+                // 调用方短等后重判，不并发第二请求
+                return .wait
+            }
+            if let last = lastAttempt[key],
+               now.timeIntervalSince(last) < 30 {
+                return .skip
+            }
+            inFlight.insert(key)
+            lastAttempt[key] = now
+            return .go
+        }
+
+        func finish(_ key: String, page: ShortCommentPage?) {
+            lock.lock()
+            defer { lock.unlock() }
+            inFlight.remove(key)
+            if let page {
+                if page.needVerify {
+                    noteVerifyLocked(page.retryAfterMs)
+                } else if page.ok {
+                    storeLocked(key, page)
+                }
+            }
+        }
+
+        func peek(_ key: String, maxAge: TimeInterval)
+            -> ShortCommentPage? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = pages[key],
+                  Date().timeIntervalSince(entry.at) < maxAge
+            else { return nil }
+            var page = entry.page
+            page.cached = true
+            return page
+        }
+
+        func isInFlight(_ key: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return inFlight.contains(key)
+        }
+
+        func store(_ key: String, _ page: ShortCommentPage) {
+            lock.lock()
+            defer { lock.unlock() }
+            storeLocked(key, page)
+        }
+
+        func noteVerify(_ retryAfterMs: Int) {
+            lock.lock()
+            defer { lock.unlock() }
+            noteVerifyLocked(retryAfterMs)
+        }
+
+        func invalidate(_ key: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            pages[key] = nil
+            lastAttempt[key] = nil
+        }
+
+        /// 发表成功后把正式 item 并入缓存首屏：重开
+        /// 评论零等待仍看得到新评论；回复只涨总数
+        func notePosted(
+            _ key: String, item: ShortCommentItem,
+            isReply: Bool, countDelta: Bool
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard var entry = pages[key] else { return }
+            if !isReply,
+               !entry.page.items.contains(
+                where: { $0.id == item.id }) {
+                entry.page.items.insert(item, at: 0)
+            }
+            if countDelta, entry.page.total > 0 {
+                entry.page.total += 1
+            }
+            entry.at = Date()
+            pages[key] = entry
+        }
+
+        private func storeLocked(
+            _ key: String, _ page: ShortCommentPage
+        ) {
+            pages[key] = (page, Date())
+            if pages.count > 24,
+               let oldest = pages.min(
+                by: { $0.value.at < $1.value.at })?.key {
+                pages[oldest] = nil
+            }
+        }
+
+        private func noteVerifyLocked(_ retryAfterMs: Int) {
+            // 源冷却 5 分钟；retryAfterMs 缺失/异常
+            // 时按源口径封顶兜底，不无限期停预取
+            let seconds = retryAfterMs > 0
+                ? min(Double(retryAfterMs) / 1000, 300) : 300
+            let until = Date().addingTimeInterval(seconds)
+            if verifyUntil == nil || until > verifyUntil! {
+                verifyUntil = until
+            }
+        }
+    }
+
+    private func shortCommentCacheKey(
+        _ item: DramaItem
+    ) -> String {
+        let id = item.awemeId.isEmpty
+            ? item.sourceId : item.awemeId
+        return manifest.id + "|" + id
+    }
+
+    private static func parseShortCommentPage(
+        _ data: [String: Any]
+    ) -> ShortCommentPage {
+        let rows = (data["items"] as? [Any])
+            ?? (data["comments"] as? [Any]) ?? []
+        var page = ShortCommentPage()
+        page.items = rows.prefix(100).compactMap {
+            ($0 as? [String: Any]).flatMap(ShortCommentItem.parse)
+        }
+        page.cursor = JSON.dictInt(data["cursor"])
+        page.hasMore = JSON.dictBool(data["hasMore"])
+        page.total = JSON.dictInt(data["total"])
+        page.message = JSON.dictString(data["message"])
+        // ok 缺失按成功（旧模块只回 items 的兼容）
+        page.ok = data["ok"] == nil
+            || JSON.dictBool(data["ok"])
+        page.needVerify = JSON.dictBool(data["needVerify"])
+        page.needLogin = JSON.dictBool(data["needLogin"])
+        page.cached = JSON.dictBool(data["cached"])
+        page.retryAfterMs = JSON.dictInt(data["retryAfterMs"])
+        return page
+    }
+
+    /// 后台预取首屏评论（1.0.15 prefetchShortComments
+    /// {awemeId,count}）：只由当前条稳定后调用；
+    /// 节流去重在 store 里，旧模块未声明该动作时
+    /// shortAction 门控直接回 nil 静默跳过。回评论
+    /// 总数供右侧栏回填，拿不到回 nil
+    @discardableResult
+    func prefetchShortComments(item: DramaItem) async -> Int? {
+        guard supportsShortVideo,
+              !item.awemeId.isEmpty || !item.sourceId.isEmpty
+        else { return nil }
+        let store = ShortCommentPrefetchStore.shared
+        let key = shortCommentCacheKey(item)
+        // 单飞等待封顶 3 秒：上一条预取未完时等它
+        // 落地再判，滑走取消即收手，不排队打官方
+        let deadline = Date().addingTimeInterval(3)
+        while true {
+            switch store.begin(key) {
+            case .hit(let page):
+                return page.total
+            case .skip:
+                return nil
+            case .wait:
+                if Task.isCancelled || Date() >= deadline {
+                    return nil
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if Task.isCancelled { return nil }
+            case .go:
+                let data = await shortAction(
+                    "prefetchShortComments", payload: [
+                        "awemeId": item.awemeId,
+                        "sourceId": item.sourceId, "count": 20,
+                    ])
+                guard let data else {
+                    store.finish(key, page: nil)
+                    return nil
+                }
+                let page = Self.parseShortCommentPage(data)
+                store.finish(key, page: page)
+                return page.ok ? page.total : nil
+            }
+        }
+    }
+
+    /// 打开评论零等待命中：预取首屏新鲜期内直接
+    /// 上屏，不发请求、不转圈
+    func prefetchedShortComments(item: DramaItem)
+        -> ShortCommentPage? {
+        ShortCommentPrefetchStore.shared.peek(
+            shortCommentCacheKey(item), maxAge: 50)
+    }
+
+    /// 预取在飞时打开评论：短等它落地后命中缓存，
+    /// 不与预取并发打第二请求；封顶 2 秒后照常直拉
+    func waitForShortCommentPrefetch(item: DramaItem) async {
+        let store = ShortCommentPrefetchStore.shared
+        let key = shortCommentCacheKey(item)
+        let deadline = Date().addingTimeInterval(2)
+        while store.isInFlight(key), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if Task.isCancelled { return }
+        }
+    }
+
     func followAuthor(
         secUid: String, uid: String, follow: Bool
     ) async -> [String: Any]? {
@@ -669,11 +1081,13 @@ struct ModuleProvider {
         ])
     }
 
-    /// 评论分页：replyId 非空拉楼中楼
+    /// 评论分页：replyId 非空拉楼中楼。needVerify
+    /// 时记冷却（停后台预取）、有宿主 stale 首屏
+    /// 先上 stale 并带模块文案，不扇出不自动重试；
+    /// 首屏成功顺手入宿主缓存，重开零等待
     func shortComments(
         item: DramaItem, cursor: Int, replyId: String = ""
-    ) async -> (items: [ShortCommentItem], cursor: Int,
-                hasMore: Bool, total: Int, message: String)? {
+    ) async -> ShortCommentPage? {
         var payload: [String: Any] = [
             "awemeId": item.awemeId, "sourceId": item.sourceId,
             "cursor": cursor, "count": 20,
@@ -682,31 +1096,76 @@ struct ModuleProvider {
         guard let data = await shortAction(
             "shortComments", payload: payload
         ) else { return nil }
-        let rows = (data["items"] as? [Any])
-            ?? (data["comments"] as? [Any]) ?? []
-        let items = rows.prefix(100).compactMap {
-            ($0 as? [String: Any]).flatMap(ShortCommentItem.parse)
+        let page = Self.parseShortCommentPage(data)
+        let store = ShortCommentPrefetchStore.shared
+        let key = shortCommentCacheKey(item)
+        if page.needVerify {
+            store.noteVerify(page.retryAfterMs)
+            if replyId.isEmpty, cursor == 0, page.items.isEmpty,
+               var stale = store.peek(key, maxAge: 600) {
+                stale.needVerify = true
+                stale.ok = false
+                stale.hasMore = false
+                stale.message = page.message.isEmpty
+                    ? "抖音要求验证，评论暂停加载，请稍后再试"
+                    : page.message
+                stale.retryAfterMs = page.retryAfterMs
+                return stale
+            }
+            return page
         }
-        return (items, JSON.dictInt(data["cursor"]),
-                JSON.dictBool(data["hasMore"]),
-                JSON.dictInt(data["total"]),
-                JSON.dictString(data["message"]))
+        if page.ok, replyId.isEmpty, cursor == 0 {
+            store.store(key, page)
+        }
+        return page
     }
 
+    /// 发表/回复评论：短视频流按契约带
+    /// enterFrom=recommend；成功回正式 item 上屏，
+    /// needVerify 只回标记给界面提示，绝不自动重发
     func shortCommentPost(
         item: DramaItem, text: String, replyId: String = "",
         replyToId: String = ""
-    ) async -> [String: Any]? {
+    ) async -> ShortCommentPostResult? {
         var payload: [String: Any] = [
             "awemeId": item.awemeId, "sourceId": item.sourceId,
-            "text": text,
+            "text": text, "enterFrom": "recommend",
         ]
         if !replyId.isEmpty { payload["replyId"] = replyId }
         if !replyToId.isEmpty {
             payload["replyToId"] = replyToId
         }
-        return await shortAction(
-            "shortCommentPost", payload: payload)
+        guard let data = await shortAction(
+            "shortCommentPost", payload: payload
+        ) else { return nil }
+        var result = ShortCommentPostResult()
+        result.ok = JSON.dictBool(data["ok"])
+        result.needVerify = JSON.dictBool(data["needVerify"])
+        result.needLogin = JSON.dictBool(data["needLogin"])
+        result.throttled = JSON.dictBool(data["throttled"])
+        result.message = JSON.dictString(data["message"])
+        result.retryAfterMs = JSON.dictInt(data["retryAfterMs"])
+        if let dict = (data["item"] as? [String: Any])
+            ?? (data["comment"] as? [String: Any]) {
+            result.item = ShortCommentItem.parse(dict)
+        }
+        let store = ShortCommentPrefetchStore.shared
+        let key = shortCommentCacheKey(item)
+        if result.needVerify {
+            store.noteVerify(result.retryAfterMs)
+        } else if result.ok {
+            if let posted = result.item {
+                store.notePosted(
+                    key, item: posted,
+                    isReply: !replyId.isEmpty,
+                    countDelta: !result.throttled)
+            } else {
+                // 成功但源没回 item：源已清其缓存，
+                // 宿主缓存一并失效，界面回落重拉首屏
+                store.invalidate(key)
+            }
+        }
+        return result
     }
 
     /// 作者个人页：cursor 非 "0" 翻作品页
@@ -723,6 +1182,79 @@ struct ModuleProvider {
         ) else { return nil }
         return AuthorProfileData.parse(
             data, fallbackSource: manifest.id)
+    }
+
+    // MARK: - 我的页关注/粉丝列表（抖音 1.0.14）
+
+    /// 关注列表一页：followingList({cursor, count})
+    func followingList(
+        cursor: SocialListCursor, count: Int = 20
+    ) async -> SocialListPage? {
+        await relationList(
+            action: "followingList", cursor: cursor, count: count)
+    }
+
+    /// 粉丝列表一页：followerList({cursor, count})
+    func followerList(
+        cursor: SocialListCursor, count: Int = 20
+    ) async -> SocialListPage? {
+        await relationList(
+            action: "followerList", cursor: cursor, count: count)
+    }
+
+    /// 关系列表共用通道：不走 shortAction 的
+    /// shortVideoActions 名单门控——旧版模块清单
+    /// actions 里没 followingList/followerList/
+    /// unfollowAuthor 时会被宿主误拦、根本调不到
+    /// 源（myProfile 同坑先例）；直调 accountEntry，
+    /// 未知动作源回 ok=false/message 无害。仍守
+    /// supportsShortVideo：没短视频账号体系的源
+    /// 不发这类请求
+    private func relationList(
+        action: String, cursor: SocialListCursor, count: Int
+    ) async -> SocialListPage? {
+        guard supportsShortVideo,
+              let raw = await accountEntry(
+                action: action,
+                payload: ["cursor": cursor.payload,
+                          "count": count]
+              ),
+              let data = Self.unwrapAccountEnvelope(raw)
+                as? [String: Any] else { return nil }
+        var page = SocialListPage()
+        // 信封层 ok=false 时 unwrap 只剩 {message}，
+        // 内层 ok 缺失按失败处理、文案照呈现
+        page.ok = data["ok"] != nil
+            && JSON.dictBool(data["ok"])
+        page.needLogin = JSON.dictBool(data["needLogin"])
+        page.message = JSON.dictString(data["message"])
+        let rows = (data["items"] as? [Any])
+            ?? (data["users"] as? [Any]) ?? []
+        page.items = rows.prefix(100).compactMap {
+            ($0 as? [String: Any]).flatMap(SocialUserItem.parse)
+        }
+        page.cursor = SocialListCursor.parse(
+            data["cursor"] ?? data["nextCursor"])
+        page.hasMore = JSON.dictBool(data["hasMore"])
+        page.total = JSON.dictInt(data["total"])
+        return page
+    }
+
+    /// 取消关注作者：unfollowAuthor({authorSecUid,
+    /// authorUid})，回 {ok, followingAuthor}；通道
+    /// 口径同 relationList（绕名单门控）
+    func unfollowAuthor(
+        secUid: String, uid: String
+    ) async -> [String: Any]? {
+        guard supportsShortVideo,
+              let raw = await accountEntry(
+                action: "unfollowAuthor",
+                payload: ["authorSecUid": secUid,
+                          "authorUid": uid]
+              ),
+              let data = Self.unwrapAccountEnvelope(raw)
+                as? [String: Any] else { return nil }
+        return data
     }
 
     /// 账号状态摘要（修复轮 37）：经单入口查 status，

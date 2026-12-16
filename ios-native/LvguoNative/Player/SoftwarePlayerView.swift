@@ -1271,8 +1271,9 @@ final class SoftwarePiPBridge: NSObject, ObservableObject,
 /// 只出现在一行日志里，正确写法被注释掉）——系统
 /// 拿这种帧建不起播放时间线，possible 在原理上
 /// 不可能翻真。本类换打法：App 自建一只
-/// AVSampleBufferDisplayLayer，用 CADisplayLink
-/// 在内核的渲染节拍上被动旁路渲染视图当前帧的
+/// AVSampleBufferDisplayLayer，用主队列定时器
+/// （后台照常触发，CADisplayLink 退后台即停摆、
+/// 小窗画面会冻住）在节拍上被动旁路渲染视图当前帧的
 /// CVPixelBuffer（公开面 VideoOutput.pixelBuffer，
 /// 只读、不改主渲染路径、不增加解码、不动主路
 /// 帧），按播放器时钟（KSMEPlayer.
@@ -1307,8 +1308,16 @@ final class SoftwarePiPFrameTap {
     /// 新格式帧到时旧层直接丢弃、按新格式建一只新层，
     /// 宿主视图随之换新；旧版是 let，层身份终生不变）
     private var hostView = SoftwarePiPSampleView()
-    private var linkProxy: SoftwarePiPTapLinkProxy?
-    private var displayLink: CADisplayLink?
+    /// 帧旁路节拍定时器：不用 CADisplayLink——它绑
+    /// 场景的显示刷新，退后台/小窗浮在别的 App 上
+    /// 时不再触发，采样层断粮、小窗画面停住一段
+    /// 时间（声音照播）。DispatchSourceTimer 在主
+    /// 队列上后台照常触发（音频后台模式保活），
+    /// 60Hz 足够喂 ≤60fps 的帧，指针去重挡重复帧
+    private var tickTimer: DispatchSourceTimer?
+    /// 上一拍时刻：节拍间隔异常拉长时留一行日记，
+    /// 下次真机能直接判后台节拍有没有停摆过
+    private var lastTickAt: TimeInterval = 0
     private var started = false
     private weak var insertedHostView: UIView?
     private var timebase: CMTimebase?
@@ -1369,24 +1378,27 @@ final class SoftwarePiPFrameTap {
         timebase = created
         sampleLayer.controlTimebase = created
         sampleLayer.videoGravity = .resizeAspect
-        let proxy = SoftwarePiPTapLinkProxy()
-        proxy.tap = self
-        linkProxy = proxy
-        let link = CADisplayLink(
-            target: proxy,
-            selector: #selector(SoftwarePiPTapLinkProxy.onTick)
+        lastTickAt = 0
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(
+            deadline: .now(),
+            repeating: 1.0 / 60.0,
+            leeway: .milliseconds(2)
         )
-        link.add(to: .main, forMode: .common)
-        displayLink = link
+        timer.setEventHandler { [weak self] in
+            self?.tick()
+        }
+        timer.resume()
+        tickTimer = timer
         DiaryStore.shared.add("软件内核小窗自有层旁路启动（等待解码帧）")
     }
 
     func stop() {
         guard started else { return }
         started = false
-        displayLink?.invalidate()
-        displayLink = nil
-        linkProxy = nil
+        tickTimer?.cancel()
+        tickTimer = nil
+        lastTickAt = 0
         hostView.removeFromSuperview()
         insertedHostView = nil
         DiaryStore.shared.add(
@@ -1487,12 +1499,25 @@ final class SoftwarePiPFrameTap {
         return String(bytes: bytes, encoding: .ascii) ?? "\(type)"
     }
 
-    /// 旁路节拍（CADisplayLink 经弱代理转发，主线
-    /// 程）：取帧源 → 宿主视图跟随渲染视图 → 层
-    /// failed 自愈 → 时间基速率同步 → 新帧入队
+    /// 旁路节拍（主队列定时器 60Hz，后台照常触发）：
+    /// 取帧源 → 宿主视图跟随渲染视图 → 层 failed
+    /// 自愈 → 时间基速率同步 → 新帧入队
     func tick() {
-        guard started,
-              let source = frameSourceProvider?() else { return }
+        guard started else { return }
+        let tickNow = CACurrentMediaTime()
+        if lastTickAt > 0, tickNow - lastTickAt > 0.5 {
+            DiaryStore.shared.add(
+                "软件内核小窗帧旁路节拍间隔"
+                    + " \(String(format: "%.1f", tickNow - lastTickAt))"
+                    + " 秒（节拍曾停摆，期间小窗画面无新帧）"
+            )
+            // 停摆后时间线已断：下一帧冲旧样本重锚，
+            // 不让停摆前的排队帧在小窗里补播一截
+            timelineBroken = true
+            lastFramePointer = nil
+        }
+        lastTickAt = tickNow
+        guard let source = frameSourceProvider?() else { return }
         if insertedHostView !== source.hostView {
             hostView.removeFromSuperview()
             source.hostView.insertSubview(hostView, at: 0)
@@ -1976,16 +2001,6 @@ final class SoftwarePiPSampleView: UIView {
     var sampleLayer: AVSampleBufferDisplayLayer {
         // swiftlint:disable:next force_cast
         layer as! AVSampleBufferDisplayLayer
-    }
-}
-
-/// CADisplayLink 弱目标代理（修复轮 22）：link 强
-/// 持 target、旁路又持 link，代理隔断成环
-private final class SoftwarePiPTapLinkProxy: NSObject {
-    weak var tap: SoftwarePiPFrameTap?
-
-    @objc func onTick() {
-        tap?.tick()
     }
 }
 

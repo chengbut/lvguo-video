@@ -8864,9 +8864,32 @@ final class PlaybackEngine: ObservableObject {
             // 卡顿自适应不降画质：加深前向缓冲兜抖动
             item.preferredForwardBufferDuration = min(
                 30, item.preferredForwardBufferDuration + 5)
+            DiaryStore.shared.add(
+                "系统内核播放卡顿（stall）：前向缓冲目标加深至"
+                    + " \(Int(item.preferredForwardBufferDuration)) 秒，"
+                    + "1 秒后抢恢复")
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 guard let self, self.intentToPlay, !self.recovering else { return }
-                self.play()
+                // 小窗/前台画面已冻过一次：缓冲够播一截就
+                // playImmediately 抢恢复，不再等系统按
+                // automaticallyWaitsToMinimizeStalling 的
+                // 攒够阈值慢慢回血（那正是画面停住一段
+                // 时间的来源）；缓冲还空着则走普通 play
+                // 等它攒，不硬抢反复 stall
+                let ahead = item.loadedTimeRanges
+                    .map { $0.timeRangeValue }
+                    .filter {
+                        $0.start.seconds <= self.currentTime + 0.5
+                            && $0.end.seconds > self.currentTime
+                    }
+                    .map { $0.end.seconds - self.currentTime }
+                    .max() ?? 0
+                if item.isPlaybackLikelyToKeepUp || ahead > 2 {
+                    self.player.playImmediately(atRate: self.playbackRate)
+                    self.isPlaying = true
+                } else {
+                    self.play()
+                }
             }
         })
 

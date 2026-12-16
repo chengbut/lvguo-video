@@ -27,6 +27,19 @@ struct MineView: View {
     /// 示的头像 + 账号名；多个模块时取第一个已登录
     /// 的，都没登录时为 nil
     @State private var loggedInProfile: ModuleAccountProfile?
+    /// 当前源已登录且带短视频账号体系时的调用入口
+    /// （关注/粉丝列表用）：refreshLoginProfile 查
+    /// status 时顺带登记，body 里不现取 provider
+    /// （取入口可能读模块文件，不进渲染路径）；
+    /// 没登记时关注/粉丝只显示数字不可点
+    @State private var socialProvider: ModuleProvider?
+    /// 列表里取消/重新关注的本地增量 + 增量对应
+    /// 的源计数基线：源取关不更新资料快照，返回
+    /// 我的页刷新会拿旧数冲掉本地增减；源计数与
+    /// 基线一致时继续叠增量，源计数变了（已追上
+    /// 或外部变化）就清增量以源为准
+    @State private var followingCountDelta = 0
+    @State private var followingCountBaseline: Int?
     /// 已登录的模块 id 集合（退出登录入口门控）：
     /// refreshLoginProfile 逐个查 status 时一并收集，
     /// 只有真已登录的模块行才显示「退出登录」
@@ -191,6 +204,9 @@ struct MineView: View {
             // 切源后账号卡跟随当前源刷新（只显示当前源登录）
             .onChange(of: moduleStore.currentSourceId) { _, _ in
                 loggedInProfile = nil
+                socialProvider = nil
+                followingCountDelta = 0
+                followingCountBaseline = nil
                 loggedInModuleIds = []
                 Task { await refreshLoginProfile() }
             }
@@ -295,7 +311,10 @@ struct MineView: View {
     private var moduleLoginSection: some View {
         let modules = loginModules
         if !modules.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
+            // 顶部紧凑：头像/昵称与关注/粉丝同一行，
+            // 按钮行只留按钮（模块名已在「当前源」
+            // 里，不再重复摆一行）
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 12) {
                     if let avatarURL = loggedInProfile?.avatarURL {
                         // 已登录且模块给了头像（2.2.20）：圆
@@ -308,50 +327,55 @@ struct MineView: View {
                                     .scaledToFill()
                             default:
                                 Image(systemName: "person.circle.fill")
-                                    .font(.system(size: 36))
+                                    .font(.system(size: 40))
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        .frame(width: 36, height: 36)
+                        .frame(width: 40, height: 40)
                         .clipShape(Circle())
                     } else {
                         Image(systemName: "person.circle.fill")
-                            .font(.system(size: 36))
+                            .font(.system(size: 40))
                             .foregroundStyle(.secondary)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 40, height: 40)
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(loggedInProfile?.displayName ?? "模块登录")
                             .font(.body.weight(.semibold))
                             .lineLimit(1)
                         Text("当前源 · \(modules[0].name)")
-                            .font(.subheadline)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
-                    Spacer()
-                }
-                // 关注/粉丝（短视频账号口径）：源
-                // status 给了才显示，没给不摆假 0
-                if let profile = loggedInProfile,
-                   profile.loggedIn,
-                   profile.hasFollowingCount
-                    || profile.hasFollowerCount {
-                    HStack(spacing: 28) {
-                        if profile.hasFollowingCount {
-                            socialStat(profile.followingCount, "关注")
+                    Spacer(minLength: 8)
+                    // 关注/粉丝（短视频账号口径）：源
+                    // status 给了才显示，没给不摆假 0；
+                    // 带短视频账号体系时可点进列表
+                    if let profile = loggedInProfile,
+                       profile.loggedIn,
+                       profile.hasFollowingCount
+                        || profile.hasFollowerCount {
+                        HStack(spacing: 20) {
+                            if profile.hasFollowingCount {
+                                socialStatEntry(
+                                    profile.followingCount,
+                                    "关注", kind: .following)
+                            }
+                            if profile.hasFollowerCount {
+                                socialStatEntry(
+                                    profile.followerCount,
+                                    "粉丝", kind: .followers)
+                            }
                         }
-                        if profile.hasFollowerCount {
-                            socialStat(profile.followerCount, "粉丝")
-                        }
-                        Spacer()
                     }
                 }
                 ForEach(modules) { module in
                     moduleLoginRow(module)
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
             .background(
                 Color.primary.opacity(0.05),
                 in: RoundedRectangle(cornerRadius: 20)
@@ -363,15 +387,61 @@ struct MineView: View {
         }
     }
 
-    /// 关注/粉丝数字（我的页账号卡）
-    private func socialStat(_ value: Int, _ label: String) -> some View {
+    /// 关注/粉丝数字（我的页账号卡）：登记了
+    /// socialProvider（已登录+短视频账号体系）
+    /// 时整块可点进对应列表，否则只显示数字
+    @ViewBuilder
+    private func socialStatEntry(
+        _ value: Int, _ label: String, kind: SocialListKind
+    ) -> some View {
+        if let provider = socialProvider {
+            NavigationLink {
+                SocialListView(
+                    provider: provider, kind: kind,
+                    onFollowingCountChange: {
+                        adjustFollowingCount($0)
+                    })
+            } label: {
+                socialStat(value, label, tappable: true)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(label)列表")
+        } else {
+            socialStat(value, label, tappable: false)
+        }
+    }
+
+    private func socialStat(
+        _ value: Int, _ label: String, tappable: Bool
+    ) -> some View {
         VStack(spacing: 2) {
             Text(ShortCount.text(value))
                 .font(.headline)
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.primary)
+            HStack(spacing: 1) {
+                Text(label)
+                if tappable {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 7, weight: .bold))
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+
+    /// 列表里取消/重新关注后顶部关注数即时增减
+    /// （status 是旧快照、刷新也可能拿不到新数，
+    /// 先本地跟随，下次资料刷新以源为准）
+    private func adjustFollowingCount(_ delta: Int) {
+        followingCountDelta += delta
+        guard var profile = loggedInProfile else { return }
+        profile.followingCount = max(
+            0, profile.followingCount + delta)
+        loggedInProfile = profile
     }
 
     /// 小胶囊按钮（顶部账号卡专用）：单行不换行不
@@ -411,9 +481,8 @@ struct MineView: View {
 
     private func moduleLoginRow(_ module: InstalledModule) -> some View {
         HStack(spacing: 8) {
-            Text(module.name)
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
+            // 模块名已在顶部「当前源」显示，这里只
+            // 留按钮靠右（顶部紧凑）
             Spacer(minLength: 8)
             // 同步历史只认 history 能力（用户定：只有
             // 绿果/抖音带账号同步，其他源不显示）；
@@ -552,6 +621,7 @@ struct MineView: View {
         // 取第一个已登录的，同时收集全部已登录模块
         // id 给退出登录入口门控
         var firstProfile: ModuleAccountProfile?
+        var firstSocialProvider: ModuleProvider?
         var loggedInIds: Set<String> = []
         for module in loginModules {
             guard let provider = moduleStore.provider(for: module.id)
@@ -562,10 +632,34 @@ struct MineView: View {
                 loggedInIds.insert(module.id)
                 if firstProfile == nil {
                     firstProfile = profile
+                    // 关注/粉丝列表入口：已登录且带短
+                    // 视频账号体系才登记（数字可点）
+                    if provider.supportsShortVideo {
+                        firstSocialProvider = provider
+                    }
                 }
             }
         }
+        // 本地关注增量跨刷新保留（见
+        // followingCountDelta 注释）
+        if var profile = firstProfile,
+           profile.hasFollowingCount {
+            if let baseline = followingCountBaseline,
+               profile.followingCount == baseline {
+                profile.followingCount = max(
+                    0, profile.followingCount
+                        + followingCountDelta)
+            } else {
+                followingCountBaseline = profile.followingCount
+                followingCountDelta = 0
+            }
+            firstProfile = profile
+        } else if firstProfile == nil {
+            followingCountDelta = 0
+            followingCountBaseline = nil
+        }
         loggedInProfile = firstProfile
+        socialProvider = firstSocialProvider
         loggedInModuleIds = loggedInIds
     }
 

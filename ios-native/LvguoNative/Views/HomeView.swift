@@ -62,6 +62,11 @@ struct HomeView: View {
     /// 迟（封面只预取前 6 条），带宽与 JS 池只供
     /// 首条起播；撤盖回调置位后放行。切源重置
     @State private var feedFirstFrameLifted = false
+    /// 手动刷新换批代次（抖音 1.0.15）：下拉/重试
+    /// 刷新首屏成功换批后自增，推荐流据此整池重置
+    /// 到新批官方顺序（同分类合并逻辑只并尾不换批，
+    /// 不够表达用户主动刷新）
+    @State private var feedRefreshGeneration = 0
 
     /// 冷启动种子（推荐流首开不转圈）：init 同步读落
     /// 盘缓存作首帧状态——旧版首帧 items 空、loading
@@ -124,6 +129,12 @@ struct HomeView: View {
                             initialHasMore: hasMore,
                             navSuspended: navSuspended,
                             shortVideoMode: shortVideoOn,
+                            refreshGeneration: feedRefreshGeneration,
+                            onPullRefresh: { seenIds in
+                                await refreshHomeManually(
+                                    seenIds: seenIds
+                                )
+                            },
                             onFirstFrameLifted: {
                                 feedFirstFrameLifted = true
                                 // 闸放行后补全量封面预取
@@ -157,7 +168,7 @@ struct HomeView: View {
                                 .multilineTextAlignment(.center)
                                 .padding(.horizontal, 32)
                             Button("重试") {
-                                Task { await reloadFromModule() }
+                                Task { await refreshHomeManually() }
                             }
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
@@ -179,6 +190,12 @@ struct HomeView: View {
                             .animation(
                                 GlassAnim.fade, value: homeContentState
                             )
+                        }
+                        // 下拉刷新（抖音 1.0.15 换批）：只
+                        // 有用户下拉才传 refresh+seen，首
+                        // 开/后台刷新不传（见 loadFirstPage）
+                        .refreshable {
+                            await refreshHomeManually()
                         }
                     }
                 }
@@ -509,7 +526,9 @@ struct HomeView: View {
                     Text(errorText)
                         .font(.footnote)
                         .foregroundStyle(.red)
-                    Button("重试") { Task { await reloadFromModule() } }
+                    Button("重试") {
+                        Task { await refreshHomeManually() }
+                    }
                         .font(.footnote)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -788,24 +807,80 @@ struct HomeView: View {
         return result
     }
 
+    /// 用户手动刷新首页（下拉/重试，抖音 1.0.15
+    /// 换批）：首屏传 refresh=true + seen（当前已
+    /// 见 id，推荐流下拉时由流传入池内+已看记录），
+    /// 源绕缓存换一批并去重。分类还没拉到（首开失
+    /// 败重试）时无从换批，回落整表重载。首开/切源
+    /// 的 .task 与后台刷新走 reloadFromModule，不经
+    /// 这里、绝不传 refresh
     @MainActor
-    private func loadFirstPage(keepItemsOnFailure: Bool = false) async {
+    private func refreshHomeManually(
+        seenIds: [String] = []
+    ) async {
+        guard store.currentProvider() != nil,
+              !selectedCategory.isEmpty else {
+            await reloadFromModule()
+            return
+        }
+        let categoryTask = Task { await refreshCategories() }
+        await loadFirstPage(
+            keepItemsOnFailure: true, refresh: true,
+            seenIds: seenIds
+        )
+        await categoryTask.value
+    }
+
+    @MainActor
+    private func loadFirstPage(
+        keepItemsOnFailure: Bool = false,
+        refresh: Bool = false, seenIds: [String] = []
+    ) async {
         guard let provider = store.currentProvider(), !selectedCategory.isEmpty else { return }
         firstPageGeneration += 1
         let generation = firstPageGeneration
         let category = selectedCategory
+        // seen 只在手动刷新时组装：调用方给了（推荐
+        // 流池内+已看）用调用方的，否则用当前网格条
+        // 目 id/sourceId 双写（源按任一认）；切源残留
+        // 的旧源条目不算已见。非刷新路径 seen 恒空、
+        // provider 不拼 options，参数与旧版一致
+        let seen: [String]
+        if refresh, !seenIds.isEmpty {
+            seen = seenIds
+        } else if refresh,
+                  itemsModuleId == provider.manifest.id {
+            seen = items.flatMap { [$0.id, $0.sourceId] }
+        } else {
+            seen = []
+        }
         loading = true
         errorText = nil
         defer { if generation == firstPageGeneration { loading = false } }
         do {
             let result = try await provider.catalogPage(
                 page: 1, category: category,
+                refresh: refresh, seen: seen,
                 timeout: Self.homeCallTimeout
             )
             // 已被更新的第一页请求取代：旧响应直接丢弃，
             // 不覆盖新分类条目/选中态
             guard generation == firstPageGeneration else { return }
+            // 换批后 seen 把新批全过滤掉（源只过滤不
+            // 补拉时可能）：保留当前批不给空白首页，
+            // 下次下拉 refreshSeq 再递增换下一批
+            if refresh, result.items.isEmpty, !items.isEmpty {
+                DiaryStore.shared.add(
+                    "首页手动刷新换批为空（seen 去重后无新条目），保留当前内容"
+                )
+                return
+            }
             items = Self.deduped(result.items)
+            // 换批成功通知推荐流整池重置到新批；旧批
+            // 预拉的下一页作废，防新旧批拼接
+            if refresh { feedRefreshGeneration += 1 }
+            prefetchedNextItems = []
+            prefetchedNextPage = 0
             itemsModuleId = provider.manifest.id
             page = 1
             hasMore = result.hasMore
@@ -912,17 +987,22 @@ struct HomeView: View {
             && prefetchedNextPage == next
             && !prefetchedNextItems.isEmpty) else { return }
         let moduleId = provider.manifest.id
+        // 第一页代次守门：手动刷新换批后旧批在途预拉
+        // 回来不许回填下一页缓存（新旧批拼接）
+        let generation = firstPageGeneration
         prefetchingNext = true
         Task { @MainActor in
             defer { prefetchingNext = false }
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard store.currentSourceId == moduleId,
                   selectedCategory == category,
+                  generation == firstPageGeneration,
                   page + 1 == next, hasMore, !loadingMore else { return }
             if let result = try? await provider.catalogPage(
                 page: next, category: category,
                 timeout: Self.homeCallTimeout
             ), selectedCategory == category,
+               generation == firstPageGeneration,
                store.currentSourceId == moduleId {
                 prefetchedNextCategory = category
                 prefetchedNextPage = next
