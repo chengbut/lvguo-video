@@ -1807,7 +1807,6 @@ fun LvguoApp(
                             )
                         },
                         onSyncHistory = { appState.syncHistory(it) },
-                            onLvguoSyncNow = { appState.syncLvguoNow() },
                         onSetShortVideoMode = { m, on ->
                             appState.setShortVideoMode(m.id, on)
                         },
@@ -2302,6 +2301,7 @@ fun LvguoApp(
                                 )
                             },
                             onSyncHistory = { appState.syncHistory(it) },
+                            onLvguoSyncNow = { appState.syncLvguoNow() },
                             onRefreshAccount = {
                                 appState.refreshAccountStatusesOnMine()
                             },
