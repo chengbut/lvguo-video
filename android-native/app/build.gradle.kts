@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 368 // 2.7.0 日记#340 ai2048代理线/m3u8/容器识别设HLS MIME+容器不支持列格式类停同题重试
+        versionCode = 369 // 2.7.0 日记#346-349 mpv tls-verify恒no修366误伤红果全线error=-1（368 ai2048容器改动未含，待其线顺延）
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

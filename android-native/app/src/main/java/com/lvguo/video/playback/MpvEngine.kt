@@ -667,12 +667,14 @@ class MpvEngine private constructor(
         // 与 ExoPlayer auto 的差异记入已知边界）
         // 261: null 也显式清空，池复用不串上一条手动代理
         setOption("http-proxy", request.proxyUrl ?: "")
-        // 366 每条重设 tls-verify：IP 证书线关、其余开，
-        // 池复用不许上一条的放行串到普通域名流
-        setOption(
-            "tls-verify",
-            if (request.tlsInsecure) "no" else "yes",
-        )
+        // 369 日记#346-349：366 对普通流显式 tls-verify=yes
+        // 把红果全线打死（78 连败、mbedtls flags:8 证书不受
+        // 信任、364 同主机首帧正常）。本 libmpv 构建无 CA
+        // 证书包，yes=所有 HTTPS 流必拒；366 前不设此项时
+        // 实际即不校验。故恒 no 恢复 366 前行为，IP 证书线
+        // 与普通加密流同口径；域名严格校验仍由 Exo/模块
+        // 请求层承担，mpv 只播模块已取到的流地址。
+        setOption("tls-verify", "no")
         setOption(
             "demuxer-lavf-o",
             "seg_max_retry=3,strict=experimental," +
