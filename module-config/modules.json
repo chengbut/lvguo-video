@@ -63,12 +63,12 @@
     {
       "id": "ncat",
       "name": "网飞猫",
-      "version": "1.0.0",
-      "description": "网飞猫源 1.0.0：APP接口匿名取流免登录免VIP，五频道，超清2干净1080P主线+极速蓝光同流异节点备线，轻量抗卡不拖设备",
+      "version": "1.0.2",
+      "description": "网飞猫源 1.0.2：APP接口匿名取流，免登录免VIP，电影/连续剧/动漫/综艺纪录/短剧五频道网格浏览，不提供推荐流。主线超清2干净1080P（详情内嵌直链零解析），极速蓝光同流异节点备线，采集线末位兜底；高峰抗卡轻量策略：不测速不竞速不预取，取流最多2个短请求拿备线交宿主切线，线路健康学习慢线降权，token/详情持久缓存，不拖设备。1.0.2修iOS -1103：关重定向跟随、响应上限收紧、gzip。",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/ncat.zip",
-      "sha256": "399f8df1aa9dae4e53668dae13b86d4b6caea78bcfa327b556fde618c2da625e",
-      "size": 11826
+      "sha256": "589d4f4cc782992fc2d7c6bc24472996eaba9d8af1356a4c5d4fa5a804736d4b",
+      "size": 11892
     }
   ]
 }
