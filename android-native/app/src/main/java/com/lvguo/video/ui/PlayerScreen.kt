@@ -261,7 +261,7 @@ fun PlayerScreen(
     val context = LocalContext.current
     var chapterIndex by remember(request.drama.id) { mutableIntStateOf(request.chapterIndex) }
     var variantIndex by remember(request.variants) {
-        mutableIntStateOf(request.variants.indexOfFirst { it.isDefault }.coerceAtLeast(0))
+        mutableIntStateOf(request.variants.indexOfFirst { it.isDefault && it.isPlayable }.let { if (it >= 0) it else request.variants.indexOfFirst { v -> v.isPlayable }.coerceAtLeast(0) })
     }
     var playing by remember { mutableStateOf(false) }
     var buffering by remember { mutableStateOf(true) }
@@ -1099,6 +1099,7 @@ fun PlayerScreen(
     }
 
     fun reloadWith(chosen: UiVariant, keepPosMs: Long) {
+        if (!chosen.isPlayable) return
         // 本轮恢复已派发重装：放行下一次报错再进恢复链
         recoveryInFlight = false
         overrideVariant = chosen; overrideChapter = chapterIndex

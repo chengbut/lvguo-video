@@ -225,11 +225,25 @@ data class UiVariant(
     val externalPackage: String = "",
     val externalPlatform: String = "",
     val externalQualityLabel: String = "",
+    /** 376 全部官方包名（兜底拉起逐个试）。 */
+    val externalPackages: List<String> = emptyList(),
+    /** 376 网页播放变体：webPlayUrl 非空即绿果内官方
+     *  网页播放，不进宿主播放器、不拉起官方 App。 */
+    val webPlayUrl: String = "",
+    val webPlatform: String = "",
+    val webAccountId: String = "",
+    val webCookieDomains: List<String> = emptyList(),
 ) {
     val isExternal: Boolean
         get() = externalAppUrl.isNotEmpty() ||
             externalWebUrl.isNotEmpty() ||
-            externalPackage.isNotEmpty()
+            externalPackage.isNotEmpty() ||
+            externalPackages.isNotEmpty()
+    val isWeb: Boolean get() = webPlayUrl.isNotEmpty()
+    /** 外部/网页变体统一拦截口径：绝不进播放器/下载/投屏。 */
+    val isExternalOrWeb: Boolean get() = isExternal || isWeb
+    val isPlayable: Boolean
+        get() = !isExternalOrWeb && url.isNotBlank()
 }
 
 data class PlayRequest(

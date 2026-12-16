@@ -325,6 +325,36 @@ class AppState(context: Context) {
     var externalPlayRequest by mutableStateOf<UiVariant?>(null)
     var externalPlayTitle by mutableStateOf("")
         private set
+    /** 376 网页播放请求（三平台绿果内官方网页）：
+     *  MainActivity 消费后全屏 WebView 打开，不进播放器。 */
+    var webPlayRequest by mutableStateOf<UiVariant?>(null)
+    var webPlayTitle by mutableStateOf("")
+        private set
+
+    /** 该剧所属源是否声明网页/外部播放（详情点播拦截：
+     *  不开内置播放器，resolve 后直接开官方网页/App）。 */
+    fun isExternalOrWebSource(drama: UiDrama): Boolean {
+        val mf = manifestFor(
+            drama.source.ifEmpty { moduleStore.currentSourceId },
+        ) ?: return false
+        return mf.hasWebPlayback || mf.hasExternalPlayback
+    }
+
+    /** 外部/网页变体统一发布：网页优先，外部兜底。 */
+    private fun publishExternalOrWeb(
+        drama: UiDrama,
+        variant: UiVariant,
+    ) {
+        if (variant.isWeb) {
+            webPlayTitle = drama.title
+            webPlayRequest = variant
+        } else {
+            externalPlayTitle = drama.title
+            externalPlayRequest = variant
+        }
+        playVariants = emptyList()
+        playVariantsChapter = -1
+    }
     /** 推荐流已 resolve 的变体（dramaId -> 第 1 集变体），失败记 feedErrors。 */
     var feedVariants by mutableStateOf<Map<String, List<UiVariant>>>(emptyMap())
         private set
@@ -4028,6 +4058,8 @@ class AppState(context: Context) {
         chapterIndex: Int,
         variants: List<UiVariant>,
     ) {
+        // 376 外部/网页变体无流可探，探针只会烧池
+        if (variants.any { it.isExternalOrWeb }) return
         if (variants.size <= 1 &&
             variants.firstOrNull()?.decryptionKeyHex.isNullOrBlank()
         ) return
@@ -4070,7 +4102,39 @@ class AppState(context: Context) {
             totalEpisodes = drama.totalEpisodes,
         )
         val plan = engine.resolveMedia(raw, chapter, chapterIndex, totalOverride.takeIf { it > 0 } ?: chapters.size)
-        // 369 外部播放优先：三平台源不给流、给官方 App
+        // 376 网页播放优先（用户改口径）：绿果内官方
+        // 网页无感播放，不拉起官方 App；external 只兜底
+        plan.web?.let { web ->
+            DiaryStore.add(
+                "网页播放：《${drama.title}》第${chapterIndex + 1}集" +
+                    " 平台=${web.platformName.ifEmpty { web.platform }}" +
+                    " cookie域=${web.cookieDomains.size}",
+            )
+            return listOf(
+                UiVariant(
+                    id = "web",
+                    label = web.qualityLabel.ifEmpty { "官方网页" },
+                    isDefault = true,
+                    webPlayUrl = web.url,
+                    webPlatform = web.platformName
+                        .ifEmpty { web.platform },
+                    webAccountId = web.accountId,
+                    webCookieDomains = web.cookieDomains,
+                    // 兜底拉起信息一并带上（网页失败改官方App）
+                    externalAppUrl = plan.external?.appUrl ?: "",
+                    externalWebUrl = plan.external?.webUrl ?: "",
+                    externalPackage =
+                        plan.external?.packageName ?: "",
+                    externalPackages =
+                        plan.external?.packageNames ?: emptyList(),
+                    externalPlatform =
+                        plan.external?.platform ?: "",
+                    externalQualityLabel =
+                        plan.external?.qualityLabel ?: "",
+                ),
+            )
+        }
+        // 369 外部播放：三平台源不给流、给官方 App
         // 深链+网页兜底，宿主跳转（画质权益官方决定）
         plan.external?.let { ext ->
             DiaryStore.add(
@@ -4088,6 +4152,7 @@ class AppState(context: Context) {
                     externalAppUrl = ext.appUrl,
                     externalWebUrl = ext.webUrl,
                     externalPackage = ext.packageName,
+                    externalPackages = ext.packageNames,
                     externalPlatform = ext.platform,
                     externalQualityLabel = ext.qualityLabel,
                 ),
@@ -4241,12 +4306,9 @@ class AppState(context: Context) {
         noteEpisodeSwitch(drama, chapterIndex)
         val cached = variantCache["${drama.id}#$chapterIndex"]
             ?.takeIf { System.currentTimeMillis() - it.second < VARIANT_TTL_MS }?.first
-        val cachedExternal = cached?.firstOrNull { it.isExternal }
+        val cachedExternal = cached?.firstOrNull { it.isExternalOrWeb }
         if (cachedExternal != null) {
-            externalPlayTitle = drama.title
-            externalPlayRequest = cachedExternal
-            playVariants = emptyList()
-            playVariantsChapter = -1
+            publishExternalOrWeb(drama, cachedExternal)
         } else if (cached != null) {
             playVariants = cached
             playVariantsChapter = chapterIndex
@@ -4270,12 +4332,9 @@ class AppState(context: Context) {
         val cached = variantCache["${drama.id}#$chapterIndex"]
             ?.takeIf { System.currentTimeMillis() - it.second < VARIANT_TTL_MS }?.first
         if (cached != null) {
-            val external = cached.firstOrNull { it.isExternal }
+            val external = cached.firstOrNull { it.isExternalOrWeb }
             if (external != null) {
-                externalPlayTitle = drama.title
-                externalPlayRequest = external
-                playVariants = emptyList()
-                playVariantsChapter = -1
+                publishExternalOrWeb(drama, external)
             } else {
                 playVariants = cached
                 playVariantsChapter = chapterIndex
@@ -4313,12 +4372,9 @@ class AppState(context: Context) {
                     playerResolveKey == key
                 ) {
                     val external =
-                        variants.firstOrNull { it.isExternal }
+                        variants.firstOrNull { it.isExternalOrWeb }
                     if (external != null) {
-                        externalPlayTitle = drama.title
-                        externalPlayRequest = external
-                        playVariants = emptyList()
-                        playVariantsChapter = -1
+                        publishExternalOrWeb(drama, external)
                     } else {
                         playVariants = variants
                         playVariantsChapter = chapterIndex
@@ -4443,13 +4499,10 @@ class AppState(context: Context) {
         val variants = resolveVariants(
             drama, chapterIndex, force = true, priority = 0,
         )
-        val external = variants.firstOrNull { it.isExternal }
+        val external = variants.firstOrNull { it.isExternalOrWeb }
         if (external != null) {
             if (playDramaId == drama.id) {
-                externalPlayTitle = drama.title
-                externalPlayRequest = external
-                playVariants = emptyList()
-                playVariantsChapter = -1
+                publishExternalOrWeb(drama, external)
             }
             return emptyList()
         }
@@ -4465,6 +4518,9 @@ class AppState(context: Context) {
      * 只写缓存不写播放状态，失败静默，新鲜命中不重复）。
      */
     fun prefetchNeighbors(drama: UiDrama, chapterIndex: Int, total: Int) {
+        // 376 网页/外部源无流预取：邻集 resolve 只拼
+        // 官方页链接，预取纯浪费池且可能刷源请求
+        if (isExternalOrWebSource(drama)) return
         // 260 正常只预解析下一集：上一集回看概率低、纯浪费
         // 实例池与带宽（同 feed 只预载下一条口径）
         // 285 快切峰时临时扩到后续 4 集并行，峰后 ready
@@ -4893,13 +4949,13 @@ class AppState(context: Context) {
                 )
                 // 369 外部播放源不在 feed 内播：不发布变体、
                 // 不落流池，提示点开详情走官方 App
-                if (variants.any { it.isExternal }) {
+                if (variants.any { it.isExternalOrWeb }) {
                     // 外部条不拖冷启动门/竞速窗口
                     releaseColdGate("外部播放条")
                     if (!revalidate) endColdRace("外部播放条")
                     if (drama.id in feedWantedIds || force) {
                         feedErrors = feedErrors +
-                            (drama.id to "官方播放：点开详情选集")
+                            (drama.id to "官方网页播放：点开详情选集")
                     }
                     return@launch
                 }
@@ -5286,7 +5342,7 @@ class AppState(context: Context) {
     private fun pickDownloadVariant(
         variants: List<UiVariant>,
     ): UiVariant? {
-        val playable = variants.filter { !it.isExternal }
+        val playable = variants.filter { !it.isExternalOrWeb }
         if (playable.isEmpty()) return null
         val quality = settings.downloadQuality
         if (quality == 0) {
@@ -6450,8 +6506,8 @@ class AppState(context: Context) {
         scope.launch {
             try {
                 val variants = resolveVariants(drama, chapterIndex)
-                if (variants.any { it.isExternal }) {
-                    message = "官方播放不支持下载"
+                if (variants.any { it.isExternalOrWeb }) {
+                    message = "官方网页播放不支持下载"
                     return@launch
                 }
                 val variant = pickDownloadVariant(variants)
@@ -6488,6 +6544,10 @@ class AppState(context: Context) {
     }
 
     fun downloadAll(drama: UiDrama) {
+        if (isExternalOrWebSource(drama)) {
+            message = "官方网页播放不支持下载"
+            return
+        }
         message = "正在准备下载全集…"
         scope.launch {
             try {
@@ -7357,7 +7417,12 @@ class AppState(context: Context) {
                         // 355 cookie 只留模块一份：导入确认后
                         // 清 WebView 副本，防两份会话分叉互踢
                         manifestFor(request.moduleId)?.let { mf ->
-                            if ("cookieExport" in mf.capabilities) {
+                            // 376 网页播放源靠 WebView cookie
+                            // 共享登录态，清了网页播放就掉登录；
+                            // 这类源保留副本（同页同会话不分叉）
+                            if ("cookieExport" in mf.capabilities &&
+                                !mf.hasWebPlayback
+                            ) {
                                 clearWebViewCookies(
                                     request.cookieHosts
                                         .takeIf { it.isNotEmpty() }

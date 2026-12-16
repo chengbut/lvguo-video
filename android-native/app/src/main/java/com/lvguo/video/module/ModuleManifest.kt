@@ -61,7 +61,12 @@ data class ModuleManifest(
      *  （null）保持旧口径可选，避免误伤未声明的旧源。 */
     val continuousFeed: Boolean? = null,
 ) {
-    val forcedGrid: Boolean get() = continuousFeed == false
+    val forcedGrid: Boolean
+        get() = continuousFeed == false ||
+            hasWebPlayback || hasExternalPlayback
+    /** 376 网页播放能力（绿果内官方网页）。 */
+    val hasWebPlayback: Boolean
+        get() = "webPlayback" in capabilities
     val hasExternalPlayback: Boolean
         get() = "externalPlayback" in capabilities ||
             externalPlaybackEntry.isNotEmpty()
@@ -129,7 +134,7 @@ data class ModuleManifest(
             // 362 抖音源 1.0.15 comments 能力（评论/预取/发表）
             "shortVideoMode", "comments",
             // 369 三平台源：官方App外部播放 + 多账号
-            "externalPlayback", "multiAccount",
+            "externalPlayback", "multiAccount", "webPlayback",
         )
 
         private val ID_PATTERN = Regex("^[a-z0-9][a-z0-9_-]{0,31}$")

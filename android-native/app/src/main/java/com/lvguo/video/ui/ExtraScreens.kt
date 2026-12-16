@@ -1197,3 +1197,304 @@ fun DiagnosticsScreen(
         }
     }
 }
+
+/**
+ * 376 网页播放屏（三平台）：绿果内全屏 WebView 打开官方
+ * 播放页无感播放。共享登录 cookie（同 CookieManager，
+ * 登录后不清副本）、桌面 UA 与登录一致防会话跳变、
+ * 自动播放免手势、注入 JS 找 video 播放+全屏+最高画质、
+ * 单圈加载、常亮、外部 scheme 拦截不跳出、官方 App
+ * 兜底按钮。真机未验：各站页面结构不同，JS 为通用
+ * best-effort，失败仍可手动点页面播放/全屏。
+ */
+@Composable
+fun WebPlaybackScreen(
+    title: String,
+    platform: String,
+    url: String,
+    onClose: () -> Unit,
+    onOpenOfficialApp: () -> Unit,
+) {
+    var loading by remember { mutableStateOf(true) }
+    var loadError by remember { mutableStateOf("") }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var customView by remember {
+        mutableStateOf<android.view.View?>(null)
+    }
+    var customCallback by remember {
+        mutableStateOf<WebChromeClient.CustomViewCallback?>(null)
+    }
+    BackHandler {
+        val cb = customCallback
+        if (customView != null && cb != null) {
+            cb.onCustomViewHidden()
+        } else if (webViewRef?.canGoBack() == true) {
+            webViewRef?.goBack()
+        } else {
+            onClose()
+        }
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(onClick = onClose) { Text("关闭") }
+            Text(
+                title.ifEmpty { platform },
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = {
+                loadError = ""
+                loading = true
+                webViewRef?.loadUrl(url)
+            }) { Text("刷新") }
+            TextButton(onClick = onOpenOfficialApp) {
+                Text("官方App")
+            }
+        }
+        if (loadError.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    loadError,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = {
+                    loadError = ""
+                    loading = true
+                    webViewRef?.loadUrl(url)
+                }) { Text("重新加载") }
+            }
+        }
+        Box(Modifier.fillMaxSize()) {
+            AndroidView(
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        webViewRef = this
+                        keepScreenOn = true
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.mixedContentMode =
+                            WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                        settings.useWideViewPort = true
+                        settings.loadWithOverviewMode = true
+                        settings.setSupportZoom(true)
+                        settings.builtInZoomControls = true
+                        settings.displayZoomControls = false
+                        settings.textZoom = 100
+                        // 自动播放免手势（无感播放核心）
+                        settings.mediaPlaybackRequiresUserGesture =
+                            false
+                        settings.setSupportMultipleWindows(true)
+                        settings.javaScriptCanOpenWindowsAutomatically =
+                            true
+                        // 与三平台登录同桌面 UA：会话/设备
+                        // 口径一致，不因 UA 跳变被风控
+                        settings.userAgentString =
+                            "Mozilla/5.0 (Windows NT 10.0; " +
+                            "Win64; x64) AppleWebKit/537.36 " +
+                            "(KHTML, like Gecko) " +
+                            "Chrome/120.0.0.0 Safari/537.36"
+                        val wv = this
+                        CookieManager.getInstance().apply {
+                            setAcceptCookie(true)
+                            setAcceptThirdPartyCookies(wv, true)
+                        }
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onShowCustomView(
+                                view: android.view.View?,
+                                callback: CustomViewCallback?,
+                            ) {
+                                customView = view
+                                customCallback = callback
+                            }
+
+                            override fun onHideCustomView() {
+                                customView = null
+                                customCallback = null
+                            }
+
+                            override fun onCreateWindow(
+                                view: WebView?,
+                                isDialog: Boolean,
+                                isUserGesture: Boolean,
+                                resultMsg: Message?,
+                            ): Boolean {
+                                val transport = resultMsg?.obj as?
+                                    WebView.WebViewTransport
+                                    ?: return false
+                                val popup = WebView(ctx)
+                                popup.webViewClient =
+                                    object : WebViewClient() {
+                                        override fun shouldOverrideUrlLoading(
+                                            v: WebView?,
+                                            req: WebResourceRequest?,
+                                        ): Boolean {
+                                            val target =
+                                                req?.url?.toString()
+                                                    ?: return true
+                                            if (target.startsWith(
+                                                    "http://",
+                                                ) ||
+                                                target.startsWith(
+                                                    "https://",
+                                                )
+                                            ) {
+                                                wv.loadUrl(target)
+                                            }
+                                            return true
+                                        }
+                                    }
+                                transport.webView = popup
+                                resultMsg.sendToTarget()
+                                return true
+                            }
+                        }
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                            ): Boolean {
+                                val target =
+                                    request?.url?.toString()
+                                        ?: return true
+                                // 外部 scheme（唤起官方App等）
+                                // 拦截留在绿果内，不跳出
+                                if (!target.startsWith("http://") &&
+                                    !target.startsWith("https://")
+                                ) {
+                                    DiaryStore.add(
+                                        "网页播放拦截外部scheme：" +
+                                            target.substringBefore(":"),
+                                    )
+                                    return true
+                                }
+                                return false
+                            }
+
+                            override fun onPageFinished(
+                                view: WebView?,
+                                finishedUrl: String?,
+                            ) {
+                                loading = false
+                                CookieManager.getInstance().flush()
+                                // 无感播放注入：找 video 播放、
+                                // 全屏、关下载横幅；轮询至
+                                // 播放中或 30 次止
+                                view?.evaluateJavascript(
+                                    WEB_PLAY_JS, null,
+                                )
+                            }
+
+                            override fun onReceivedError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                error: WebResourceError?,
+                            ) {
+                                if (request?.isForMainFrame ==
+                                    true
+                                ) {
+                                    loading = false
+                                    loadError =
+                                        "官方网页没打开，可点" +
+                                        "重新加载或改用官方App"
+                                }
+                            }
+                        }
+                        loadUrl(url)
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+            val cv = customView
+            if (cv != null) {
+                AndroidView(
+                    factory = { cv },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            if (loading) {
+                Box(
+                    Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment =
+                            Alignment.CenterHorizontally,
+                    ) {
+                        androidx.compose.material3
+                            .CircularProgressIndicator()
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "正在打开${platform}官方网页…",
+                            fontSize = 13.sp,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            webViewRef?.apply {
+                stopLoading()
+                loadUrl("about:blank")
+                destroy()
+            }
+            webViewRef = null
+        }
+    }
+}
+
+/** 通用无感播放注入：video.play + 全屏 + 关横幅。
+ *  画质档位各站菜单结构不同，只点已展开菜单里的
+ *  最高档文本，不主动开菜单防误点。 */
+private const val WEB_PLAY_JS = """
+(function(){
+  if (window.__lvguoWebPlay) return;
+  window.__lvguoWebPlay = true;
+  var tries = 0;
+  var timer = setInterval(function(){
+    tries++;
+    try {
+      document.querySelectorAll('video').forEach(function(v){
+        v.setAttribute('playsinline','');
+        if (v.paused) { var p = v.play(); if (p) p.catch(function(){}); }
+      });
+      var v = document.querySelector('video');
+      if (v && !v.paused && v.readyState >= 2) {
+        var box = v.closest('div') || v;
+        if (!document.fullscreenElement &&
+            box.requestFullscreen) {
+          var fp = box.requestFullscreen();
+          if (fp) fp.catch(function(){});
+        }
+        clearInterval(timer);
+        return;
+      }
+      var btns = document.querySelectorAll(
+        '[class*="play"],[class*="Play"],button');
+      for (var i = 0; i < btns.length; i++) {
+        var t = (btns[i].className || '') + ' ' +
+          (btns[i].textContent || '');
+        if (/play|播放/i.test(t) && btns[i].offsetParent) {
+          btns[i].click(); break;
+        }
+      }
+    } catch (e) {}
+    if (tries > 30) clearInterval(timer);
+  }, 1000);
+})();
+"""

@@ -371,24 +371,41 @@ data class ExternalPlayback(
     val platform: String = "",
     val qualityLabel: String = "",
     val message: String = "",
+    /** 376 全部官方包名（爱奇艺 phone+pad），逐个试拉起。 */
+    val packageNames: List<String> = emptyList(),
 ) {
     companion object {
         fun parse(media: JSONObject): ExternalPlayback? {
-            var dict = media.optJSONObject("externalPlayback")
+            // 376 内层/外层逐字段合并：内层半空不再遮蔽
+            // 外层 pageUrl/app/androidPackages（旧版内层
+            // 非空即锁死，少给一份冗余就漏判进播放器）
+            val inner = media.optJSONObject("externalPlayback")
                 ?.takeIf { it.length() > 0 }
-            if (dict == null) {
-                val kind = ModuleJson.str(
-                    media.opt("playbackType").takeIf {
-                        it != null && it !== JSONObject.NULL
-                    } ?: media.opt("type"),
-                )
-                if (kind == "external" ||
-                    kind == "externalPlayback"
-                ) {
-                    dict = media
+            val kind = listOf("playbackType", "type")
+                .firstNotNullOfOrNull { key ->
+                    ModuleJson.str(media.opt(key)).trim()
+                        .takeIf { it.isNotEmpty() }
+                }?.lowercase()?.replace("-", "")?.replace("_", "")
+                ?: ""
+            val triggered = inner != null ||
+                media.opt("externalPlayback") == true ||
+                kind == "external" || kind == "externalplayback"
+            if (!triggered) return null
+            // 合并字典：外层打底、内层覆盖非空值
+            val d = JSONObject()
+            for (src in listOf(media, inner)) {
+                if (src == null) continue
+                val keys = src.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = src.opt(k)
+                    if (v == null || v === JSONObject.NULL) continue
+                    if (v is String && v.isBlank() &&
+                        d.has(k)
+                    ) continue
+                    d.put(k, v)
                 }
             }
-            val d = dict ?: return null
             fun first(keys: List<String>): String =
                 keys.firstNotNullOfOrNull { key ->
                     ModuleJson.str(d.opt(key)).trim()
@@ -423,16 +440,8 @@ data class ExternalPlayback(
                 ),
                 packageName = first(
                     listOf("packageName", "appPackage", "package"),
-                ).ifEmpty {
-                    val app = d.optJSONObject("app")
-                    val pkgs = app?.optJSONArray("androidPackages")
-                        ?: d.optJSONArray("androidPackages")
-                    if (pkgs != null && pkgs.length() > 0) {
-                        ModuleJson.str(pkgs.opt(0))
-                    } else {
-                        ""
-                    }
-                },
+                ).ifEmpty { packageNamesOf(d).firstOrNull() ?: "" },
+                packageNames = packageNamesOf(d),
                 platform = first(
                     listOf("platformName", "platform", "accountId"),
                 ),
@@ -445,6 +454,103 @@ data class ExternalPlayback(
                 it.appUrl.isNotEmpty() || it.webUrl.isNotEmpty() ||
                     it.packageName.isNotEmpty()
             }
+        }
+
+        /** app.androidPackages + 顶层 androidPackages 合并去重。 */
+        fun packageNamesOf(d: JSONObject): List<String> {
+            val out = LinkedHashSet<String>()
+            listOf("packageName", "appPackage", "package")
+                .forEach { key ->
+                    ModuleJson.str(d.opt(key)).trim()
+                        .takeIf { it.isNotEmpty() }?.let { out.add(it) }
+                }
+            for (arr in listOf(
+                d.optJSONObject("app")?.optJSONArray("androidPackages"),
+                d.optJSONArray("androidPackages"),
+            )) {
+                if (arr == null) continue
+                for (i in 0 until arr.length()) {
+                    ModuleJson.str(arr.opt(i)).trim()
+                        .takeIf { it.isNotEmpty() }?.let { out.add(it) }
+                }
+            }
+            return out.toList()
+        }
+    }
+}
+
+/** 376 网页播放（三平台改口径：绿果内官方网页无感播放，
+ *  不再拉起官方 App；external 只作兜底）。宿主内置
+ *  WebView 打开官方播放页，共享登录 cookie、自动播放+
+ *  全屏+最高画质。 */
+data class WebPlayback(
+    val url: String = "",
+    val platform: String = "",
+    val platformName: String = "",
+    val accountId: String = "",
+    val cookieDomains: List<String> = emptyList(),
+    val qualityLabel: String = "",
+    val message: String = "",
+) {
+    companion object {
+        fun parse(media: JSONObject): WebPlayback? {
+            val inner = media.optJSONObject("webPlayback")
+                ?.takeIf { it.length() > 0 }
+            val kind = listOf("playbackType", "type")
+                .firstNotNullOfOrNull { key ->
+                    ModuleJson.str(media.opt(key)).trim()
+                        .takeIf { it.isNotEmpty() }
+                }?.lowercase()?.replace("-", "")?.replace("_", "")
+                ?: ""
+            if (inner == null &&
+                media.opt("webPlayback") != true &&
+                kind != "web" && kind != "webplayback"
+            ) return null
+            val d = JSONObject()
+            for (src in listOf(media, inner)) {
+                if (src == null) continue
+                val keys = src.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = src.opt(k)
+                    if (v == null || v === JSONObject.NULL) continue
+                    if (v is String && v.isBlank() && d.has(k)) continue
+                    d.put(k, v)
+                }
+            }
+            fun first(keys: List<String>): String =
+                keys.firstNotNullOfOrNull { key ->
+                    ModuleJson.str(d.opt(key)).trim()
+                        .takeIf { it.isNotEmpty() }
+                } ?: ""
+            val url = first(
+                listOf("pageUrl", "webUrl", "fallbackWebUrl", "url"),
+            )
+            if (!url.startsWith("http://") &&
+                !url.startsWith("https://")
+            ) return null
+            val domains = ArrayList<String>()
+            val arr = d.optJSONArray("cookieDomains")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    ModuleJson.str(arr.opt(i)).trim()
+                        .takeIf { it.isNotEmpty() }
+                        ?.let { domains.add(it) }
+                }
+            }
+            return WebPlayback(
+                url = url,
+                platform = first(listOf("platform", "accountId")),
+                platformName = first(
+                    listOf("platformName", "platform"),
+                ),
+                accountId = first(listOf("accountId", "platform")),
+                cookieDomains = domains,
+                qualityLabel = first(
+                    listOf("qualityLabel", "qualityText"),
+                ),
+                message = first(listOf("message", "hint")),
+            )
         }
     }
 }
@@ -468,10 +574,12 @@ data class MediaPlan(
     /** 369 外部播放（三平台官方 App 路线）：非空时宿主
      *  跳转打开，不装载流变体。 */
     val external: ExternalPlayback? = null,
+    /** 376 网页播放：非空时宿主内嵌官方网页，不装载流。 */
+    val web: WebPlayback? = null,
 ) {
     val isPlayable: Boolean
-        get() = external != null || url.isNotEmpty() ||
-            playlistText.isNotEmpty()
+        get() = web != null || external != null ||
+            url.isNotEmpty() || playlistText.isNotEmpty()
 
     companion object {
         /**
@@ -855,6 +963,7 @@ data class MediaPlan(
                 tlsInsecure = effective.tlsInsecure,
                 variants = variants.ifEmpty { listOf(outer) },
                 external = ExternalPlayback.parse(media),
+                web = WebPlayback.parse(media),
             )
         }
     }

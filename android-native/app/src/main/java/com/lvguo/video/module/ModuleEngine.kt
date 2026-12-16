@@ -254,9 +254,17 @@ class ModuleEngine(
         index: Int,
         total: Int,
     ): MediaPlan {
+        // 376 task 顶层补齐标识：三平台 parseTask 只读
+        // 顶层 videoUrl/sourceId/platform/pageUrl，旧版
+        // 只给 chapter 原样回传，平台识别靠章节字段兜底，
+        // 占位/合成章节一丢字段就抛无法识别进播放器报错
         val task = JSONObject()
             .put("dramaId", drama.id)
             .put("dramaTitle", drama.title)
+            .put("sourceId", drama.sourceId)
+            .put("platform", chapter.raw.optString("platform"))
+            .put("pageUrl", chapter.raw.optString("pageUrl"))
+            .put("videoUrl", chapter.raw.optString("videoUrl"))
             .put("chapter", chapter.raw)
             .put("index", index)
             .put("total", total)

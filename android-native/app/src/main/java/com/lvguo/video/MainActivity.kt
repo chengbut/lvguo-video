@@ -109,6 +109,7 @@ import com.lvguo.video.data.SettingsStore
 import com.lvguo.video.ui.LocalIsPad
 import com.lvguo.video.ui.LocalIsTv
 import com.lvguo.video.ui.LoginWebViewScreen
+import com.lvguo.video.ui.WebPlaybackScreen
 import com.lvguo.video.ui.SmsLoginDialog
 import com.lvguo.video.ui.MineScreen
 import com.lvguo.video.ui.PipController
@@ -564,10 +565,26 @@ fun LvguoApp(
         }
         // 三平台：官方页链接定点官方包打开（App 内播
         // 最高画质），不行再无包名打开（浏览器兜底）
-        val opened = open(ext.externalAppUrl, ext.externalPackage) ||
-            open(ext.externalWebUrl, ext.externalPackage) ||
-            open(ext.externalAppUrl) ||
-            open(ext.externalWebUrl)
+        // 376 逐包试（爱奇艺 phone/pad），再无包名兜底
+        val pkgs = ext.externalPackages.ifEmpty {
+            listOf(ext.externalPackage).filter { it.isNotEmpty() }
+        }
+        var opened = false
+        for (pkg in pkgs) {
+            // appUrl 空时先定点 webUrl，pkg-only 拉首页
+            // 只作最后兜底（旧顺序第一跳就开 App 首页丢集）
+            if ((ext.externalAppUrl.isNotEmpty() &&
+                    open(ext.externalAppUrl, pkg)) ||
+                open(ext.externalWebUrl, pkg)
+            ) {
+                opened = true
+                break
+            }
+        }
+        if (!opened) {
+            opened = open(ext.externalAppUrl) ||
+                open(ext.externalWebUrl)
+        }
         val platform = ext.externalPlatform.ifEmpty { "官方" }
         appState.showMessage(
             if (opened) {
@@ -753,6 +770,15 @@ fun LvguoApp(
             appState.noteNowPlaying(
                 d.id, index, positionMs = pos,
             )
+            // 376 三平台拦截：网页/外部源不开内置播放器
+            // （旧版先进播放页转圈、resolve 失败报取播放
+            // 地址失败）；留在详情 resolve，好了直接开
+            // 官方网页/App
+            if (appState.isExternalOrWebSource(d)) {
+                appState.beginPlay(d, index)
+                appState.showMessage("正在打开官方网页…")
+                return
+            }
             appState.beginPlay(d, index)
             playRequest = PlayRequest(
                 drama = d, chapters = chapters, chapterIndex = index,
@@ -1063,6 +1089,24 @@ fun LvguoApp(
                             appState.onLoginClosed(cookie, ua)
                         },
                     )
+                    appState.webPlayRequest != null -> {
+                        val web = appState.webPlayRequest!!
+                        WebPlaybackScreen(
+                            title = appState.webPlayTitle,
+                            platform = web.webPlatform
+                                .ifEmpty { "官方" },
+                            url = web.webPlayUrl,
+                            onClose = {
+                                appState.webPlayRequest = null
+                            },
+                            onOpenOfficialApp = {
+                                appState.webPlayRequest = null
+                                appState.externalPlayTitle =
+                                    appState.webPlayTitle
+                                appState.externalPlayRequest = web
+                            },
+                        )
+                    }
                     req != null -> {
                         val effective = if (
                             appState.playDramaId == req.drama.id &&
@@ -1464,7 +1508,15 @@ fun LvguoApp(
                             onSearch = { appState.search(it) },
                             onOpenDrama = { openDrama(it) },
                             onPlayFeed = { drama, pos ->
-                                playRequest = appState.feedPlayRequest(drama, pos)
+                                // 376 网页/外部源不进播放器
+                                if (appState
+                                        .isExternalOrWebSource(drama)
+                                ) {
+                                    appState.beginPlay(drama, 0)
+                                } else {
+                                    playRequest = appState
+                                        .feedPlayRequest(drama, pos)
+                                }
                             },
                             // 362 用户显式刷新（下拉/刷新钮/重试）：
                             // 抖音官方推荐传 refresh+seen 换批
