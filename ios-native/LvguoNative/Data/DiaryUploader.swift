@@ -112,16 +112,23 @@ enum DiaryUploadKeychain {
     }
 }
 
-/// 内置日记令牌（预备）：构建期由 CI 从仓库 secret
-/// 注入 Info.plist 的 LvguoDiaryUploadToken（构建设置
+/// 内置日记令牌：构建期由 CI 从仓库 secret 注入
+/// Info.plist 的 LvguoDiaryUploadToken（构建设置
 /// LVGUO_DIARY_UPLOAD_TOKEN，仓库内默认为空、绝不写
-/// 真令牌进源码）。生效口径：用户在设置页粘贴的
-/// Keychain 令牌优先（可覆盖/可换），留空时用内置
-/// 令牌兜底——装上即能上报，不必再手动粘贴。未注
-/// 入（本地/无 secret 构建）时内置为空，行为与旧版
-/// 完全一致。令牌值绝不进日记、日志与界面文案，
-/// 对外只暴露「有没有、在用哪把」
+/// 真令牌进源码）。用户定规（2026-12-16）：令牌内
+/// 置后不再显示上传日记——设置页整组上报入口（开
+/// 关/仓库/令牌输入/连接检测/手动上报）隐藏，全自
+/// 动上报。故内置模式下生效口径一律以内置为准：
+/// 强制启用、固定日记仓、内置令牌优先，旧设置
+/// （开关关、仓库改过、Keychain 里残留的手填令牌）
+/// 一律不许把全自动堵死；手填令牌只在未注入的包
+/// （本地/无 secret 构建）里作兜底，那时入口照常
+/// 显示、行为与旧版完全一致。令牌值绝不进日记、
+/// 日志与界面文案，对外只暴露「有没有、在用哪把」
 enum DiaryUploadToken {
+    /// 内置令牌唯一有权写的仓库（受限令牌只给此仓
+    /// Issues 写权限）；内置模式固定发这里
+    static let builtInRepo = "chengbut/lvguo-diary"
     /// 内置令牌（构建期注入；未注入为空串）
     static let builtInToken: String = {
         let raw = Bundle.main.object(
@@ -136,17 +143,31 @@ enum DiaryUploadToken {
 
     static var hasBuiltInToken: Bool { !builtInToken.isEmpty }
 
-    /// 当前生效令牌：手填（Keychain）优先，内置兜底
+    /// 内置模式：包里带了内置令牌。设置页据此隐藏
+    /// 整组上报入口，上报器据此全自动（见下三项）
+    static var isBuiltInMode: Bool { hasBuiltInToken }
+
+    /// 当前生效令牌：内置模式只认内置（入口已隐藏，
+    /// 残留手填令牌无从清除、绝不能顶掉内置）；未
+    /// 内置时用手填（Keychain）
     static func effectiveToken() -> String {
-        let manual = DiaryUploadKeychain.readToken()
-        return manual.isEmpty ? builtInToken : manual
+        isBuiltInMode ? builtInToken : DiaryUploadKeychain.readToken()
+    }
+
+    /// 生效开关：内置模式全自动，旧存储的关不作数
+    static func effectiveEnabled(stored: Bool) -> Bool {
+        isBuiltInMode || stored
+    }
+
+    /// 生效仓库：内置模式固定日记仓，旧存储的改仓
+    /// 不作数（受限令牌对别的仓也无权）
+    static func effectiveRepo(stored: String) -> String {
+        isBuiltInMode ? builtInRepo : stored
     }
 
     /// 当前在用的是不是内置令牌（界面/日记口径用，
     /// 只报来源不报值）
-    static var usingBuiltInToken: Bool {
-        hasBuiltInToken && DiaryUploadKeychain.readToken().isEmpty
-    }
+    static var usingBuiltInToken: Bool { isBuiltInMode }
 }
 
 /// 连接检测结果（2.2.7，用户点名要「当场知道连没连
@@ -491,7 +512,11 @@ final class DiaryUploader {
     private func sendBlockers() -> [String] {
         guard let settings else { return ["设置未就绪"] }
         var blockers: [String] = []
-        if !settings.diaryUploadEnabled {
+        // 内置模式全自动：旧存储的关不堵（入口已隐藏，
+        // 用户无从再打开）
+        if !DiaryUploadToken.effectiveEnabled(
+            stored: settings.diaryUploadEnabled
+        ) {
             blockers.append("开关未开")
         }
         if DiaryUploadToken.effectiveToken().isEmpty {
@@ -529,7 +554,10 @@ final class DiaryUploader {
 
     /// 上报仓库拆 owner/repo：形式不对视为不可发
     private var repoParts: (owner: String, repo: String)? {
-        guard let raw = settings?.diaryUploadRepo else { return nil }
+        // 内置模式固定日记仓，旧存储的仓库不作数
+        let raw = DiaryUploadToken.effectiveRepo(
+            stored: settings?.diaryUploadRepo ?? ""
+        )
         let parts = raw.trimmingCharacters(in: .whitespaces)
             .split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count == 2 else { return nil }
@@ -849,7 +877,9 @@ final class DiaryUploader {
         defaults.set(
             Self.fingerprint(
                 token: DiaryUploadToken.effectiveToken(),
-                repo: settings?.diaryUploadRepo ?? ""
+                repo: DiaryUploadToken.effectiveRepo(
+                    stored: settings?.diaryUploadRepo ?? ""
+                )
             ),
             forKey: Self.checkFingerprintKey
         )

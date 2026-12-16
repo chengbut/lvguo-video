@@ -209,10 +209,14 @@ final class SettingsStore: ObservableObject {
     /// 默认关。开 + 令牌非空时，落失败页后防抖 30 秒
     /// 把日记最近 500 行发到上报仓库的 issue；关或令
     /// 牌为空完全静默。上报器在 DiaryUploader，本处
-    /// 只存偏好；令牌存 Keychain，绝不进本文件
+    /// 只存偏好；令牌存 Keychain，绝不进本文件。包里
+    /// 带内置令牌时（DiaryUploadToken.isBuiltInMode）
+    /// 设置页整组入口隐藏、全自动上报，此存储值被上
+    /// 报器忽略（保留原样，未内置的包回来仍可用）
     @Published var diaryUploadEnabled: Bool { didSet { save() } }
     /// 日记上报仓库（owner/repo 形式）：默认用户的
-    /// 私有日记仓，可改指其他仓库
+    /// 私有日记仓，可改指其他仓库；内置模式固定日
+    /// 记仓，此存储值同样被忽略
     @Published var diaryUploadRepo: String { didSet { save() } }
     @Published var boostSpeed: Double { didSet { save() } }
     /// 长按倍速开关（修复轮 20）：默认开；关掉后播放页
@@ -295,15 +299,16 @@ final class SettingsStore: ObservableObject {
         // 日记自动上报（2.2.6 线 3）：仓库缺失或空白
         // 时回落默认私有日记仓。开关：用户显式设过以
         // 存储值为准；从未设过时，包里注入了内置令
-        // 牌就默认开（装上即上报、零配置），没注入
-        // 维持旧默认关
+        // 牌就默认开，没注入维持旧默认关。内置模式下
+        // 上报器另行强制启用+固定仓库（effective*），
+        // 这里的存储值只供未内置的包使用、不改写
         diaryUploadEnabled = dict["diaryUploadEnabled"] == nil
             ? DiaryUploadToken.hasBuiltInToken
             : JSON.dictBool(dict["diaryUploadEnabled"])
         let storedDiaryRepo = JSON.dictString(dict["diaryUploadRepo"])
             .trimmingCharacters(in: .whitespaces)
         diaryUploadRepo = storedDiaryRepo.isEmpty
-            ? "chengbut/lvguo-diary" : storedDiaryRepo
+            ? DiaryUploadToken.builtInRepo : storedDiaryRepo
         let storedBoost = (dict["boostSpeed"] as? NSNumber)?.doubleValue ?? 2.0
         boostSpeed = storedBoost > 0 ? storedBoost : 2.0
         longPressBoostEnabled = dict["longPressBoostEnabled"] == nil

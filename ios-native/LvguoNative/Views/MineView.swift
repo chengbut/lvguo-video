@@ -1087,67 +1087,72 @@ struct PlaybackSettingsView: View {
                 }
             }
             Toggle("自动画中画", isOn: $settings.autoPictureInPicture)
-            // 日记自动上报（2.2.6 线 3，用户全权授权）：
-            // 与后台播放同组——落失败页后自动把日记发到
-            // 私有仓库，Muse 侧直接读，用户不再截图。
-            // 默认关；令牌存 Keychain，此处只摆输入行
-            Toggle(isOn: $settings.diaryUploadEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("日记自动上报")
-                    Text("播放失败后自动把全部调试日记发到上报仓库，也可手动上报，省去手动截图导出")
+            // 日记上报入口：包里带内置令牌时整组隐藏、
+            // 全自动上报（用户 2026-12-16 定规：内置后
+            // 不再显示上传日记）；未内置的包才显示下方
+            // 手动配置入口，行为与旧版一致
+            if !DiaryUploadToken.isBuiltInMode {
+                // 日记自动上报（2.2.6 线 3，用户全权授权）：
+                // 与后台播放同组——落失败页后自动把日记发到
+                // 私有仓库，Muse 侧直接读，用户不再截图。
+                // 默认关；令牌存 Keychain，此处只摆输入行
+                Toggle(isOn: $settings.diaryUploadEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("日记自动上报")
+                        Text("播放失败后自动把全部调试日记发到上报仓库，也可手动上报，省去手动截图导出")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if settings.diaryUploadEnabled {
+                    HStack {
+                        Text("上报仓库")
+                        TextField("owner/repo", text: $settings.diaryUploadRepo)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                    }
+                    HStack {
+                        Text("上报令牌")
+                        SecureField("GitHub 令牌", text: $diaryTokenDraft)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                    }
+                    // 本组只在未内置令牌时显示（内置整组隐藏）
+                    Text("令牌只存本机钥匙串，只发日记原文，不带账号与设备信息；留空则不发送。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                }
-            }
-            if settings.diaryUploadEnabled {
-                HStack {
-                    Text("上报仓库")
-                    TextField("owner/repo", text: $settings.diaryUploadRepo)
-                        .multilineTextAlignment(.trailing)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                }
-                HStack {
-                    Text("上报令牌")
-                    SecureField("GitHub 令牌", text: $diaryTokenDraft)
-                        .multilineTextAlignment(.trailing)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                }
-                Text(DiaryUploadToken.hasBuiltInToken
-                    ? "已内置上报令牌，留空即用内置令牌发送；粘贴自己的令牌可覆盖（只存本机钥匙串）。只发日记原文，不带账号与设备信息。"
-                    : "令牌只存本机钥匙串，只发日记原文，不带账号与设备信息；留空则不发送。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if diaryTokenSaveFailed {
-                    Text("令牌保存失败，请重新粘贴")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-                // 连接状态（2.2.7）：最近一次自检结果+
-                // 时间；令牌/仓库变更后记录即过期，显
-                // 示待重检——用户当场就知道连没连上
-                HStack {
-                    Text("连接状态")
-                    Spacer()
-                    Text(diaryConnStatusText)
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Button("检测连接") { runDiaryValidation() }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                        .disabled(diaryConnChecking)
-                    Spacer()
-                    Button("立即上报全部日记") { runDiaryManualUpload() }
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                        .disabled(diaryUploadBusy)
-                }
-                if let diaryUploadStatusText {
-                    Text(diaryUploadStatusText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if diaryTokenSaveFailed {
+                        Text("令牌保存失败，请重新粘贴")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    // 连接状态（2.2.7）：最近一次自检结果+
+                    // 时间；令牌/仓库变更后记录即过期，显
+                    // 示待重检——用户当场就知道连没连上
+                    HStack {
+                        Text("连接状态")
+                        Spacer()
+                        Text(diaryConnStatusText)
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button("检测连接") { runDiaryValidation() }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                            .disabled(diaryConnChecking)
+                        Spacer()
+                        Button("立即上报全部日记") { runDiaryManualUpload() }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                            .disabled(diaryUploadBusy)
+                    }
+                    if let diaryUploadStatusText {
+                        Text(diaryUploadStatusText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             Section("手势与显示") {
@@ -1197,8 +1202,11 @@ struct PlaybackSettingsView: View {
         .navigationTitle("播放")
         .navigationBarTitleDisplayMode(.inline)
         // 令牌草稿与 Keychain 同步（2.2.6 线 3）：进页载
-        // 入一次，之后每次改动写回 Keychain（清空即删除）
+        // 入一次，之后每次改动写回 Keychain（清空即删除）。
+        // 内置模式整组入口隐藏：不载草稿、不自动检测，
+        // 上报全自动走 DiaryUploader 的启动/失败触发
         .onAppear {
+            guard !DiaryUploadToken.isBuiltInMode else { return }
             if !diaryTokenLoaded {
                 diaryTokenDraft = DiaryUploadKeychain.readToken()
                 diaryTokenLoaded = true
@@ -1215,7 +1223,9 @@ struct PlaybackSettingsView: View {
         // 就红字提示+写日记行，堵住 2.2.6「粘了像存
         // 了、实际没存进去」的静默坑
         .onChange(of: diaryTokenDraft) { _, newValue in
-            if diaryTokenLoaded {
+            // 内置模式不碰 Keychain（草稿从未载入，
+            // 此守卫防残留状态误写回/误删旧手填令牌）
+            if !DiaryUploadToken.isBuiltInMode, diaryTokenLoaded {
                 let result = DiaryUploadKeychain.writeToken(newValue)
                 let readBack = DiaryUploadKeychain.readToken()
                 let expected = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1236,7 +1246,9 @@ struct PlaybackSettingsView: View {
             }
         }
         .onChange(of: settings.diaryUploadRepo) { _, _ in
-            refreshDiaryConnDisplay()
+            if !DiaryUploadToken.isBuiltInMode {
+                refreshDiaryConnDisplay()
+            }
         }
     }
 
@@ -1261,7 +1273,9 @@ struct PlaybackSettingsView: View {
     }
 
     private var diaryShouldAutoValidate: Bool {
-        guard settings.diaryUploadEnabled else { return false }
+        // 内置模式入口隐藏、不做连接检测（全自动上报）
+        guard !DiaryUploadToken.isBuiltInMode,
+              settings.diaryUploadEnabled else { return false }
         let token = DiaryUploadToken.effectiveToken()
         guard !token.isEmpty else { return false }
         if DiaryUploader.lastConnectionCheck == nil { return true }
