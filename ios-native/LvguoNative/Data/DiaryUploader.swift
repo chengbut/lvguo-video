@@ -1126,7 +1126,7 @@ final class DiaryUploader {
         let first = (defaults.object(
             forKey: Self.deviceFirstKey) as? NSNumber)?
             .int64Value
-            .flatMap { $0 > 0 ? $0 : nil } ?? now
+        let firstSeen = (first ?? 0) > 0 ? first! : now
         let info: [String: Any] = [
             "id": selfDeviceId,
             "alias": UIDevice.current.model,
@@ -1138,7 +1138,7 @@ final class DiaryUploader {
             "versionCode": appVersionCode,
             "modules": modulesText,
             "account": account,
-            "firstSeen": first,
+            "firstSeen": firstSeen,
             "lastSeen": now,
         ]
         guard let jsonData = try? JSONSerialization.data(
