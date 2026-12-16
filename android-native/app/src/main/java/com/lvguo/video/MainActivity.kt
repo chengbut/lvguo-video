@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
@@ -966,9 +967,9 @@ fun LvguoApp(
         } ?: false
         LaunchedEffect(login, loginSlotLoggedIn) {
             if (login != null && loginSlotLoggedIn) {
-                appState.loginRequest = null
-                appState.message =
-                    "「${login.moduleName}」已登录，换号请先退出登录"
+                appState.dismissLoginRequest(
+                    "「${login.moduleName}」已登录，换号请先退出登录",
+                )
             }
         }
         // 312 原生短信登录弹窗（当前源一个入口）

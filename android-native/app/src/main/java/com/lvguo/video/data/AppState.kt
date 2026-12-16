@@ -375,6 +375,12 @@ class AppState(context: Context) {
         private set
     var loginRequest by mutableStateOf<LoginRequest?>(null)
         private set
+
+    /** 已登录守卫：关登录请求并提示（MainActivity 渲染层兜底）。 */
+    fun dismissLoginRequest(msg: String) {
+        loginRequest = null
+        message = msg
+    }
     /** 312 原生短信登录弹窗（绕开登录页网关 502/显示不全）。 */
     var smsLoginRequest by mutableStateOf<SmsLoginRequest?>(null)
         private set

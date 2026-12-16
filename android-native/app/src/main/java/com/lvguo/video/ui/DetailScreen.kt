@@ -316,8 +316,7 @@ fun DetailScreen(
                             blurCover = blurCover,
                             // 头图按屏高比例收：540dp 屏约 227dp，
                             // 选集标题行+首行格能露头，不再占六成
-                            headerHeight = (maxHeight * 0.42f)
-                                .coerceIn(240.dp, 300.dp),
+                            headerHeight = 260.dp,
                             onBack = onBack,
                             onToggleFavorite = onToggleFavorite,
                             onToggleFollow = onToggleFollow,
