@@ -296,9 +296,10 @@ object DiaryUploadTokenStore {
 object BuiltinDiaryToken {
     // TODO(令牌到位后填): Base64 密文分片，勿填明文
     private val cipherShards: List<String> = listOf(
-        "",
-        "",
-        "",
+        "PUrbEu2S7XrDX/hDobngUZ4A+SO4t5RMyHXzDrPb",
+        "mnjAnL1yzVrFONWazF+Hf9hV4YL6OZEywwOlivVg",
+        "80XuIfyPGQyVCBcJhYIqa4cLMgW9vDIYm1QOI4Oz",
+        "Ilqm",
     )
     private val keyParts: IntArray = intArrayOf(
         0x5A, 0x3C, 0x91, 0x27, 0xE4, 0x6B, 0x08, 0xD3,
