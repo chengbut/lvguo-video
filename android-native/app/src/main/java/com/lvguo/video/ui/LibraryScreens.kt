@@ -2566,6 +2566,90 @@ fun MineScreen(
     ) {
         // 360 顶部紧凑：不再留54dp标题行，账号卡直接顶上
         Spacer(Modifier.height(4.dp))
+        // TV 我的页登录分区：绿果自有账号在上管三端
+        // 同步（优先级最高），源账号在下只管当前源
+        // 内登录/同步，最终汇入绿果账号。手机布局不变。
+        if (isTv) {
+            Text(
+                "绿果账号 · 管同步",
+                fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(
+                    horizontal = 28.dp, vertical = 2.dp,
+                ),
+            )
+        }
+        // 绿果自有同步（TV 先行骨架）：三端同账号同步
+        // 所有源历史/收藏/进度，不走各源官方登录。
+        // 契约由安卓线牵头，未定版前只摆入口与配对
+        // 方式，如实报准备中，不假配对/假同步
+        if (isTv) MineEntryCard(
+            kind = "sync", title = "绿果账号",
+            subtitle = "未登录 · 未配对 · 三端同步历史/收藏/进度",
+            expanded = expandedSection == "绿果账号",
+            onToggle = {
+                expandedSection =
+                    if (expandedSection == "绿果账号") {
+                        null
+                    } else {
+                        "绿果账号"
+                    }
+            },
+            initialFocus = true,
+        ) {
+            var syncNotice by remember {
+                mutableStateOf<String?>(null)
+            }
+            ValueRow(
+                "账号状态",
+                "未登录，历史/收藏/进度只保存在本机；" +
+                    "登录配对后安卓/iOS/电视同账号自动汇合，冲突以绿果账号为准",
+                showChevron = false,
+            ) {}
+            ValueRow(
+                "扫码配对（推荐）",
+                "电视出二维码，用手机绿果扫一扫确认",
+            ) {
+                syncNotice =
+                    com.lvguo.video.data
+                        .PendingLvguoSyncClient.PENDING_MESSAGE
+            }
+            ValueRow(
+                "输入配对码",
+                "手机绿果出 6 位配对码，在电视上输入",
+            ) {
+                syncNotice =
+                    com.lvguo.video.data
+                        .PendingLvguoSyncClient.PENDING_MESSAGE
+            }
+            ValueRow(
+                "按源隔离",
+                "每个源的历史/收藏分开记、分开显示，" +
+                    "卡片标来源，切源只看该源，不混",
+                showChevron = false,
+            ) {}
+            syncNotice?.let { notice ->
+                ValueRow("提示", notice, showChevron = false) {}
+            }
+        }
+        if (isTv) {
+            Text(
+                "源账号 · 管源内",
+                fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(
+                    horizontal = 28.dp, vertical = 2.dp,
+                ),
+            )
+            Text(
+                "只管当前源的登录与源内同步，最终汇入绿果账号",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(
+                    horizontal = 28.dp, vertical = 0.dp,
+                ),
+            )
+        }
         // 312 账号卡只显示当前源一个：切换源就用该源登录，
         // 不再把多个源的登录行堆叠在一张卡里（太丑）。
         // 当前源无登录能力时只摆当前源名+无需登录，无按钮。
@@ -2894,60 +2978,8 @@ fun MineScreen(
             subtitle = "站源模块管理",
             expanded = false,
             onToggle = onOpenResources,
-            initialFocus = true,
+            initialFocus = !isTv,
         ) {}
-        // 绿果自有同步（TV 先行骨架）：三端同账号同步
-        // 所有源历史/收藏/进度，不走各源官方登录。
-        // 契约由安卓线牵头，未定版前只摆入口与配对
-        // 方式，如实报准备中，不假配对/假同步
-        if (isTv) MineEntryCard(
-            kind = "sync", title = "绿果同步",
-            subtitle = "未配对 · 三端同步历史/收藏/进度",
-            expanded = expandedSection == "绿果同步",
-            onToggle = {
-                expandedSection =
-                    if (expandedSection == "绿果同步") {
-                        null
-                    } else {
-                        "绿果同步"
-                    }
-            },
-        ) {
-            var syncNotice by remember {
-                mutableStateOf<String?>(null)
-            }
-            ValueRow(
-                "同步状态",
-                "未配对，历史/收藏/进度只保存在本机；" +
-                    "配对后安卓/iOS/电视同账号自动汇合",
-                showChevron = false,
-            ) {}
-            ValueRow(
-                "扫码配对（推荐）",
-                "电视出二维码，用手机绿果扫一扫确认",
-            ) {
-                syncNotice =
-                    com.lvguo.video.data
-                        .PendingLvguoSyncClient.PENDING_MESSAGE
-            }
-            ValueRow(
-                "输入配对码",
-                "手机绿果出 6 位配对码，在电视上输入",
-            ) {
-                syncNotice =
-                    com.lvguo.video.data
-                        .PendingLvguoSyncClient.PENDING_MESSAGE
-            }
-            ValueRow(
-                "按源隔离",
-                "每个源的历史/收藏分开记、分开显示，" +
-                    "卡片标来源，切源只看该源，不混",
-                showChevron = false,
-            ) {}
-            syncNotice?.let { notice ->
-                ValueRow("提示", notice, showChevron = false) {}
-            }
-        }
         // 378 我的设备：全部装机一览（端/机型/版本/
         // 最近在线/模块版本），展开时拉取
         // TV 不显示入口（用户要求），后台设备上报保留

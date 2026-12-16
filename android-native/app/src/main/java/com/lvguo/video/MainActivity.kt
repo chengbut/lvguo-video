@@ -411,20 +411,23 @@ private fun seedColor(name: String): Color = when (name) {
 
 /** TV 无水波纹 Indication（LocalIndication 不接受 null）。 */
 private object TvNoIndication :
-    androidx.compose.foundation.Indication {
-    @Composable
-    override fun rememberUpdatedInstance(
+    androidx.compose.foundation.IndicationNodeFactory {
+    override fun create(
         interactionSource: androidx.compose.foundation
             .interaction.InteractionSource,
-    ): androidx.compose.foundation.IndicationInstance =
-        remember {
-            object : androidx.compose.foundation.IndicationInstance {
-                override fun androidx.compose.ui.graphics.drawscope
-                    .ContentDrawScope.drawIndication() {
-                    drawContent()
-                }
+    ): androidx.compose.ui.Modifier.Node =
+        object : androidx.compose.ui.Modifier.Node(),
+            androidx.compose.ui.node.DrawModifierNode {
+            override fun androidx.compose.ui.graphics.drawscope
+                .ContentDrawScope.draw() {
+                drawContent()
             }
         }
+
+    override fun equals(other: Any?): Boolean =
+        other === this
+
+    override fun hashCode(): Int = 0
 }
 
 /**
