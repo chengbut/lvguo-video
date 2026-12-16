@@ -635,8 +635,8 @@ fun GlassBottomBar(
             // 273 Kyant 口径：真玻璃只给底栏/搜索等静态面，
             // blur 压到 8dp（2-8 档）保流畅；视频上走假玻璃
             // （glassSurface 渐变+折射边，不做 backdrop 采样）
-            blurRadius = 18.dp, // 307 磨砂靠模糊不靠刷白
-            noiseFactor = 0.02f,
+            blurRadius = 12.dp, // 307 磨砂靠模糊不靠刷白
+            noiseFactor = 0f,
         )
     }
     m = if (hazeState != null && !isTv) {

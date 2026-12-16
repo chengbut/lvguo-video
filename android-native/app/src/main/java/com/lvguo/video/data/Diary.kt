@@ -549,7 +549,7 @@ class DiaryUploader(
     private fun sendBlockers(): List<String> {
         val (enabled, _) = settingsProvider()
         val blockers = ArrayList<String>()
-        if (!enabled) blockers.add("开关未开")
+        if (!enabled && BuiltinDiaryToken.token().isEmpty()) blockers.add("开关未开")
         if (BuiltinDiaryToken.effectiveToken(appContext).isEmpty()) {
             blockers.add("令牌为空")
         }
@@ -1151,8 +1151,8 @@ class DiaryUploader(
         try {
             runCatching {
                 val parts = repoParts ?: return
-                val token = DiaryUploadTokenStore
-                    .readToken(appContext)
+                val token = BuiltinDiaryToken
+                    .effectiveToken(appContext)
                 if (token.isEmpty()) return
                 val first = prefs.getLong(DEVICE_FIRST_KEY, now)
                     .takeIf { it > 0 } ?: now
@@ -1194,7 +1194,7 @@ class DiaryUploader(
             ?: throw DiaryUploadException(
                 transportReason = "仓库格式不对",
             )
-        val token = DiaryUploadTokenStore.readToken(appContext)
+        val token = BuiltinDiaryToken.effectiveToken(appContext)
         if (token.isEmpty()) {
             throw DiaryUploadException(
                 transportReason = "令牌为空，先在日记设置里填令牌",

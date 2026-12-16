@@ -2570,7 +2570,7 @@ fun MineScreen(
         // TV 我的页登录分区：绿果自有账号在上管三端
         // 同步（优先级最高），源账号在下只管当前源
         // 内登录/同步，最终汇入绿果账号。手机布局不变。
-        if (isTv) {
+        run {
             Text(
                 "绿果账号 · 管同步",
                 fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
@@ -2584,7 +2584,7 @@ fun MineScreen(
         // 所有源历史/收藏/进度，不走各源官方登录。
         // 契约由安卓线牵头，未定版前只摆入口与配对
         // 方式，如实报准备中，不假配对/假同步
-        if (isTv) MineEntryCard(
+        MineEntryCard(
             kind = "sync", title = "绿果账号",
             subtitle = "三端同步历史/收藏/进度 · 冲突以绿果账号为准",
             expanded = expandedSection == "绿果账号",
@@ -2596,7 +2596,7 @@ fun MineScreen(
                         "绿果账号"
                     }
             },
-            initialFocus = true,
+            initialFocus = isTv,
         ) {
             val syncClient = remember(mineContext) {
                 com.lvguo.video.data.LvguoSyncClient(mineContext)
