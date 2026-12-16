@@ -24,12 +24,22 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.zIndex
+import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.lvguo.video.BuildConfig
+
+
+/** TV 统一背景：深蓝灰到近黑静态渐变（液态玻璃氛围），不纯黑、不逐帧模糊。 */
+fun Modifier.tvGradientBackground(): Modifier = background(
+    Brush.verticalGradient(
+        listOf(Color(0xFF1B2436), Color(0xFF111827), Color(0xFF0B0F16))
+    )
+)
 
 /** TV 判定结果经 CompositionLocal 传给各屏（侧边栏/列数/overscan 共用一份）。 */
 val LocalIsTv = compositionLocalOf { false }
@@ -177,12 +187,19 @@ fun Modifier.tvFocusHighlight(
  * clickable 的 onFocusChanged 传入，这里只绘制。
  */
 fun Modifier.tvCoverFocus(shape: Shape, focused: Boolean): Modifier = composed {
+    // TV 门控：调用方已按 isTv 挂载，这里再兜一层——
+    // 界面模式运行时切回手机/新调用方漏门控时，手机
+    // 触摸焦点不许冒白框/放大/阴影，整段原样返回
+    val isTv = LocalIsTv.current
     val scale = animateFloatAsState(
-        targetValue = if (focused) 1.06f else 1f,
+        targetValue = if (isTv && focused) 1.06f else 1f,
         animationSpec = tween(120),
         label = "tvCoverScale",
     )
-    this
+    if (!isTv) {
+        this
+    } else {
+        this
         .zIndex(if (focused) 1f else 0f)
         .shadow(if (focused) 10.dp else 0.dp, shape, clip = false)
         .border(
@@ -198,23 +215,34 @@ fun Modifier.tvCoverFocus(shape: Shape, focused: Boolean): Modifier = composed {
             scaleX = scale.value
             scaleY = scale.value
         }
+    }
 }
 
 /**
  * TV 初始焦点（11.4）：进屏时把遥控焦点落到主操作上，免得
  * 用户先按方向键「找」焦点。仅 TV 模式请求，手机不抢触摸焦点；
  * [key] 变化（如切季/换条目）时重新请求一次。
+ * requestFocus 返回 false（目标还没进组合/被 tvBlockFocus
+ * 封堵/焦点系统未就绪）不抛异常，旧版只看 isFailure 会把
+ * false 当成功、焦点落空无人补——必须查返回值，false 时
+ * 延帧重试 3 次（共 4 次尝试），仍失败就停，不无限抢焦，
+ * 用户按方向键仍可自行找回。
  */
 fun Modifier.tvInitialFocus(key: Any? = Unit): Modifier = composed {
     val isTv = LocalIsTv.current
     val requester = remember { FocusRequester() }
     LaunchedEffect(isTv, key) {
         if (isTv) {
-            // 首帧目标可能还没进组合（网格卡/rail 项），
-            // 立即请求失败就隔一帧重试一次，不无限抢焦
-            if (runCatching { requester.requestFocus() }.isFailure) {
-                kotlinx.coroutines.delay(80)
-                runCatching { requester.requestFocus() }
+            var attempt = 0
+            while (attempt <= 3) {
+                val focused = runCatching {
+                    requester.requestFocus()
+                }.getOrDefault(false)
+                if (focused) break
+                attempt++
+                if (attempt <= 3) {
+                    kotlinx.coroutines.delay(80)
+                }
             }
         }
     }

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LinearProgressIndicator
@@ -431,6 +432,30 @@ private fun UpdateNotes(update: UpdateChecker.Update) {
 @Composable
 fun UpdateFlowDialog(flow: UpdateFlowController) {
     if (!flow.dialogVisible) return
+    // TV 状态切换重新落安全钮：初始焦点带状态 key（只认
+    // 状态种类+版本，不带下载进度，进度刷新不抢焦）。
+    // 安全钮 = 取消/以后再说/后台下载/知道了/关闭，
+    // 不落忽略/关闭自动更新/立即安装等不可逆项。
+    // GlassAlertDialog 的 dismiss 组初始请求先跑、本钮
+    // 初始请求后跑，最终落安全钮；手机 tvInitialFocus
+    // 不请求、焦点环零宽，触摸路径不变。
+    val focusKey = when (val s = flow.state) {
+        UpdateFlowState.Idle -> "idle"
+        UpdateFlowState.Checking -> "checking"
+        is UpdateFlowState.Available ->
+            "available:${s.update.version}"
+        is UpdateFlowState.Downloading ->
+            "downloading:${s.update.version}"
+        is UpdateFlowState.Ready -> "ready:${s.update.version}"
+        is UpdateFlowState.NeedPermission ->
+            "permission:${s.update.version}"
+        UpdateFlowState.UpToDate -> "uptodate"
+        is UpdateFlowState.Failed ->
+            "failed:${s.update?.version}:${s.message}"
+    }
+    val safeFocus = Modifier.tvInitialFocus(focusKey)
+        .tvFocusHighlight(RoundedCornerShape(50))
+    val plainFocus = Modifier.tvFocusHighlight(RoundedCornerShape(50))
     when (val state = flow.state) {
         UpdateFlowState.Idle -> Unit
         UpdateFlowState.Checking -> GlassAlertDialog(
@@ -439,7 +464,10 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
             text = { Text("正在检查新版本…") },
             confirmButton = {},
             dismissButton = {
-                TextButton(onClick = { flow.dismissDialog() }) {
+                TextButton(
+                    onClick = { flow.dismissDialog() },
+                    modifier = safeFocus,
+                ) {
                     Text("取消")
                 }
             },
@@ -467,12 +495,14 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                         onClick = {
                             flow.startDownload(state.update)
                         },
+                        modifier = plainFocus,
                     ) { Text("下载更新") }
                 } else {
                     TextButton(
                         onClick = {
                             flow.openBrowserDownload(state.update)
                         },
+                        modifier = plainFocus,
                     ) { Text("去发布页") }
                 }
             },
@@ -480,8 +510,12 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                 Row {
                     TextButton(
                         onClick = { flow.ignore(state.update) },
+                        modifier = plainFocus,
                     ) { Text("忽略此版本") }
-                    TextButton(onClick = { flow.dismissDialog() }) {
+                    TextButton(
+                        onClick = { flow.dismissDialog() },
+                        modifier = safeFocus,
+                    ) {
                         Text("以后再说")
                     }
                 }
@@ -531,7 +565,10 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = { flow.dismissDialog() }) {
+                    TextButton(
+                        onClick = { flow.dismissDialog() },
+                        modifier = safeFocus,
+                    ) {
                         Text("后台下载")
                     }
                 },
@@ -539,9 +576,11 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                     Row {
                         TextButton(
                             onClick = { flow.ignore(state.update) },
+                            modifier = plainFocus,
                         ) { Text("忽略此版本") }
                         TextButton(
                             onClick = { flow.disableAutoUpdate() },
+                            modifier = plainFocus,
                         ) { Text("关闭自动更新") }
                     }
                 },
@@ -560,7 +599,10 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                 }
             },
             confirmButton = {
-                TextButton(onClick = { flow.install() }) {
+                TextButton(
+                    onClick = { flow.install() },
+                    modifier = plainFocus,
+                ) {
                     Text("立即安装")
                 }
             },
@@ -568,8 +610,12 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                 Row {
                     TextButton(
                         onClick = { flow.ignore(state.update) },
+                        modifier = plainFocus,
                     ) { Text("忽略此版本") }
-                    TextButton(onClick = { flow.dismissDialog() }) {
+                    TextButton(
+                        onClick = { flow.dismissDialog() },
+                        modifier = safeFocus,
+                    ) {
                         Text("以后再说")
                     }
                 }
@@ -590,14 +636,21 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                     onClick = {
                         flow.openInstallPermissionSettings()
                     },
+                    modifier = plainFocus,
                 ) { Text("去开启许可") }
             },
             dismissButton = {
                 Row {
-                    TextButton(onClick = { flow.install() }) {
+                    TextButton(
+                        onClick = { flow.install() },
+                        modifier = plainFocus,
+                    ) {
                         Text("已开启，立即安装")
                     }
-                    TextButton(onClick = { flow.dismissDialog() }) {
+                    TextButton(
+                        onClick = { flow.dismissDialog() },
+                        modifier = safeFocus,
+                    ) {
                         Text("以后再说")
                     }
                 }
@@ -618,7 +671,10 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                 )
             },
             confirmButton = {
-                TextButton(onClick = { flow.dismissDialog() }) {
+                TextButton(
+                    onClick = { flow.dismissDialog() },
+                    modifier = safeFocus,
+                ) {
                     Text("知道了")
                 }
             },
@@ -641,15 +697,22 @@ fun UpdateFlowDialog(flow: UpdateFlowController) {
                             onClick = {
                                 flow.openBrowserDownload(state.update)
                             },
+                            modifier = plainFocus,
                         ) { Text("浏览器下载") }
                     }
-                    TextButton(onClick = { flow.retry() }) {
+                    TextButton(
+                        onClick = { flow.retry() },
+                        modifier = plainFocus,
+                    ) {
                         Text("重试")
                     }
                 }
             },
             dismissButton = {
-                TextButton(onClick = { flow.dismissDialog() }) {
+                TextButton(
+                    onClick = { flow.dismissDialog() },
+                    modifier = safeFocus,
+                ) {
                     Text("关闭")
                 }
             },

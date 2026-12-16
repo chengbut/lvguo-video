@@ -45,6 +45,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -161,6 +162,9 @@ fun LoginWebViewScreen(
     // 会话全丢（只有点「完成」才导出）
     BackHandler { closeWithCookies() }
     var loadError by remember { mutableStateOf("") }
+    // TV 重新加载点击后错误行整行移除、焦点元素消失：
+    // tick 变化把焦点交回「完成」（tvInitialFocus 仅 TV 请求）
+    var doneFocusTick by remember { mutableIntStateOf(0) }
     var loginWebViewRef by remember { mutableStateOf<WebView?>(null) }
     var autoRetryCount by remember { mutableStateOf(0) }
     // 主框架出错后紧跟的 onPageFinished 不许把错误文案清掉
@@ -183,7 +187,7 @@ fun LoginWebViewScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                Modifier.tvInitialFocus()
+                Modifier.tvInitialFocus(doneFocusTick)
                     .tvFocusHighlight(RoundedCornerShape(50))
                     .glassSurface(RoundedCornerShape(50), elevation = if (isTv) 0.dp else 2.dp)
                     .clickable { closeWithCookies() }
@@ -227,11 +231,17 @@ fun LoginWebViewScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = {
-                    loadError = ""
-                    autoRetryCount = 0
-                    loginWebViewRef?.loadUrl(effectiveUrl)
-                }) { Text("重新加载") }
+                TextButton(
+                    onClick = {
+                        loadError = ""
+                        autoRetryCount = 0
+                        loginWebViewRef?.loadUrl(effectiveUrl)
+                        // 本行随 loadError 清空被移除，焦点交「完成」
+                        if (isTv) doneFocusTick++
+                    },
+                    modifier = Modifier
+                        .tvFocusHighlight(RoundedCornerShape(50)),
+                ) { Text("重新加载") }
             }
         }
         AndroidView(
@@ -1201,7 +1211,8 @@ fun SmsLoginDialog(
 
 /**
  * TV 短信登录体：手机号/验证码字段胶囊（方向键选字段）+
- * 遥控数字键盘（首键初始焦点）+ 获取验证码/扫码登录。
+ * 遥控数字键盘（初始焦点归弹窗「取消」，键盘不抢）+
+ * 获取验证码/扫码登录。
  * 全程不弹系统 IME；扫码为首选（emphasized）。
  */
 @Composable
@@ -1259,7 +1270,10 @@ private fun TvSmsLoginBody(
             onDigit = { if (!busy) onDigit(it) },
             onDelete = { if (!busy) onDelete() },
             onClear = { if (!busy) onClear() },
-            initialFocus = true,
+            // 初始焦点二选一：GlassAlertDialog 已给「取消」
+            // 初始焦点，键盘首键不再挂，防双初始竞态；
+            // 方向键上移进键盘输入
+            initialFocus = false,
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TvKey(

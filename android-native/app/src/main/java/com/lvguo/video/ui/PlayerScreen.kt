@@ -328,6 +328,20 @@ fun PlayerScreen(
     val isTv = LocalIsTv.current
     val tvFocusRequester = remember { FocusRequester() }
     val tvControlFocusRequester = remember { FocusRequester() }
+    // TV 面板触发钮焦点归还：各触发钮一个 requester
+    // （画质标签与底栏画质、顶栏设置与底栏设置同时组合，
+    // 必须分开；选集/倍速横竖屏互斥共用一个）。
+    // 打开面板时记 target，关闭时仲裁 effect 归还该钮。
+    val tvEpisodesFocusRequester = remember { FocusRequester() }
+    val tvQualityFocusRequester = remember { FocusRequester() }
+    val tvQualityLabelFocusRequester = remember { FocusRequester() }
+    val tvSpeedFocusRequester = remember { FocusRequester() }
+    val tvSettingsFocusRequester = remember { FocusRequester() }
+    val tvSettingsTopFocusRequester = remember { FocusRequester() }
+    val tvCastFocusRequester = remember { FocusRequester() }
+    var tvPanelReturnTarget by remember {
+        mutableStateOf<String?>(null)
+    }
     // TV 有效值门控：不自动 PiP / 不后台播放（盒子按 Home
     // 应暂停释放解码器），不改用户设置存储，手机口径不变
     val effectiveBackgroundPlay = backgroundPlay && !isTv
@@ -2032,24 +2046,115 @@ fun PlayerScreen(
     LaunchedEffect(isTv) {
         if (isTv) runCatching { tvFocusRequester.requestFocus() }
     }
-    // TV 焦点归还：面板关闭后焦点回根节点，防面板内焦点
-    // 元素被移除后整页失联（返回键也走根层键处理）；
-    // 控件焦点态进出同理（进落播放钮、退回根节点）
-    LaunchedEffect(tvPanelOpen, tvControlsFocus, isTv) {
-        if (!isTv) return@LaunchedEffect
-        when {
-            tvControlsFocus && !tvPanelOpen ->
-                runCatching { tvControlFocusRequester.requestFocus() }
-            !tvPanelOpen ->
-                runCatching { tvFocusRequester.requestFocus() }
+    // TV 焦点归还仲裁（单点，防多 effect 互相抢焦）：
+    // 面板关闭归还触发钮（选集/画质/倍速/设置，打开时记
+    // target、未记按关闭的面板推导）；投屏关且设置仍开
+    // 归还设置内投屏钮；失败卡清除、控件态进出维持原
+    // 口径（进落播放钮、退回根节点）。归还触发钮同时进
+    // 控件焦点态，方向键归 chrome 不再落播放态 seek。
+    val tvPrevPanelState = remember {
+        object {
+            var settings = false
+            var episodes = false
+            var quality = false
+            var speed = false
+            var cast = false
+            var failure = false
+            var controls = false
+            var suppressControls = false
         }
     }
-    // 投屏面板嵌在设置面板内：关闭后焦点元素被移除，
-    // 焦点先回根节点防失联，方向键再从根节点搜进设置面板
-    LaunchedEffect(showCast, isTv) {
-        if (isTv && !showCast && tvPanelOpen) {
-            runCatching { tvFocusRequester.requestFocus() }
+    LaunchedEffect(
+        showSettings, showEpisodes, showQualityPanel,
+        showSpeedPanel, showCast, failureText,
+        tvControlsFocus, isTv,
+    ) {
+        val prev = tvPrevPanelState
+        val failure = failureText.isNotBlank()
+        if (isTv) {
+            fun request(requester: FocusRequester): Boolean =
+                runCatching { requester.requestFocus() }
+                    .getOrDefault(false)
+            val castClosed = prev.cast && !showCast
+            val closedTarget = when {
+                prev.episodes && !showEpisodes -> "episodes"
+                prev.quality && !showQualityPanel -> "quality"
+                prev.speed && !showSpeedPanel -> "speed"
+                prev.settings && !showSettings -> "settings"
+                else -> null
+            }
+            when {
+                // 投屏嵌在设置内：关投屏回设置投屏钮，
+                // 不回根节点让用户方向键重新找
+                castClosed && showSettings -> {
+                    if (!request(tvCastFocusRequester)) {
+                        request(tvFocusRequester)
+                    }
+                }
+                closedTarget != null && !tvPanelOpen -> {
+                    val target = tvPanelReturnTarget ?: closedTarget
+                    tvPanelReturnTarget = null
+                    pokeChrome()
+                    val landed = when (target) {
+                        "episodes" ->
+                            request(tvEpisodesFocusRequester)
+                        "quality" ->
+                            request(tvQualityFocusRequester)
+                        "qualityLabel" ->
+                            request(tvQualityLabelFocusRequester) ||
+                                request(tvQualityFocusRequester)
+                        "speed" -> request(tvSpeedFocusRequester)
+                        "settingsTop" ->
+                            request(tvSettingsTopFocusRequester)
+                        else ->
+                            request(tvSettingsFocusRequester) ||
+                                request(tvSettingsTopFocusRequester)
+                    }
+                    if (!landed) {
+                        if (tvControlsFocus) {
+                            request(tvControlFocusRequester)
+                        } else {
+                            request(tvFocusRequester)
+                        }
+                    }
+                    if (!tvControlsFocus) {
+                        // 抑制紧接着的控件态分支改落播放钮
+                        prev.suppressControls = true
+                        tvControlsFocus = true
+                    }
+                }
+                // 面板关但仍有面板/失败卡开着：不归还，
+                // 清掉过期 target（设置内开选集除外，
+                // target 已记 episodes 等选集关时归还）
+                closedTarget != null && tvPanelOpen &&
+                    !(closedTarget == "settings" && showEpisodes) ->
+                    tvPanelReturnTarget = null
+                prev.failure && !failure && !tvPanelOpen -> {
+                    tvPanelReturnTarget = null
+                    if (tvControlsFocus) {
+                        request(tvControlFocusRequester)
+                    } else {
+                        request(tvFocusRequester)
+                    }
+                }
+                tvControlsFocus != prev.controls && !tvPanelOpen -> {
+                    if (prev.suppressControls) {
+                        prev.suppressControls = false
+                    } else if (tvControlsFocus) {
+                        request(tvControlFocusRequester)
+                    } else {
+                        request(tvFocusRequester)
+                    }
+                }
+            }
         }
+        prev.settings = showSettings
+        prev.episodes = showEpisodes
+        prev.quality = showQualityPanel
+        prev.speed = showSpeedPanel
+        prev.cast = showCast
+        prev.failure = failure
+        prev.controls = tvControlsFocus
     }
     // iOS 对齐：交互后 5 秒自动隐藏 chrome（220ms 淡出）；
     // 仅播放中/就绪/未卡顿/无面板/未拖进度时隐藏。
@@ -2330,6 +2435,8 @@ fun PlayerScreen(
                                     KeyEvent.KEYCODE_MENU -> {
                                         if (repeat == 0) {
                                             tvControlsFocus = false
+                                            tvPanelReturnTarget =
+                                                "settings"
                                             showSettings = true
                                             pokeChrome()
                                         }
@@ -2435,6 +2542,7 @@ fun PlayerScreen(
                                 }
                                 KeyEvent.KEYCODE_MENU -> {
                                     if (repeat == 0) {
+                                        tvPanelReturnTarget = "settings"
                                         showSettings = true; pokeChrome()
                                     }
                                     true
@@ -3075,8 +3183,16 @@ fun PlayerScreen(
                             Color.Black.copy(alpha = 0.65f),
                             RoundedCornerShape(50),
                         )
+                        // 面板开时画质标签封堵焦点（在 chrome
+                        // 之外，单独封）；关面板归还本标签
+                        .tvBlockFocus(isTv && tvPanelOpen)
+                        .focusRequester(tvQualityLabelFocusRequester)
                         .tvFocusHighlight(RoundedCornerShape(50))
-                        .clickable { pokeChrome(); showQualityPanel = true } // 305 只弹画质
+                        .clickable {
+                            pokeChrome()
+                            tvPanelReturnTarget = "qualityLabel"
+                            showQualityPanel = true
+                        } // 305 只弹画质
                         .padding(horizontal = 9.dp, vertical = 3.dp),
                 )
             }
@@ -3285,12 +3401,17 @@ fun PlayerScreen(
             visible = chromeVisible && !locked,
             enter = fadeIn(tween(300)), // 301 控件淡入淡出
             exit = fadeOut(tween(300)),
-            modifier = Modifier.fillMaxSize().graphicsLayer {
-                translationY = episodeDragY.value
-                alpha = 1f - (abs(episodeDragY.value) /
-                    (pageHeightPx * 0.35f).coerceAtLeast(1f))
-                    .coerceIn(0f, 1f)
-            },
+            // 面板开时整棵 chrome 封堵焦点：方向键只在
+            // 面板内走，不落进被面板盖住的底栏/顶栏钮；
+            // 手机不封（isTv 门控），触摸路径不变
+            modifier = Modifier.fillMaxSize()
+                .tvBlockFocus(isTv && tvPanelOpen)
+                .graphicsLayer {
+                    translationY = episodeDragY.value
+                    alpha = 1f - (abs(episodeDragY.value) /
+                        (pageHeightPx * 0.35f).coerceAtLeast(1f))
+                        .coerceIn(0f, 1f)
+                },
         ) {
             Box(Modifier.fillMaxSize()) {
                 // 顶/底渐变（iOS 原值：顶黑 .45→透，底透→黑 .78）
@@ -3376,9 +3497,12 @@ fun PlayerScreen(
                     // （横屏顶栏同样显示设置，底栏小窗在右端）
                     Box(
                         Modifier.size(44.dp)
+                            .focusRequester(tvSettingsTopFocusRequester)
                             .tvFocusHighlight(RoundedCornerShape(50))
                             .clickable {
-                                pokeChrome(); showSettings = true
+                                pokeChrome()
+                                tvPanelReturnTarget = "settingsTop"
+                                showSettings = true
                             },
                         contentAlignment = Alignment.Center,
                     ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
@@ -3435,10 +3559,13 @@ fun PlayerScreen(
                         Box(
                             Modifier.heightIn(min = toolbarHeight)
                                 .widthIn(min = 44.dp)
+                                .focusRequester(tvSpeedFocusRequester)
                                 .tvFocusHighlight(RoundedCornerShape(12.dp))
                                 .clickable {
                                     // 305 点倍速只弹倍速（原点击轮换）
-                                    pokeChrome(); showSpeedPanel = true
+                                    pokeChrome()
+                                    tvPanelReturnTarget = "speed"
+                                    showSpeedPanel = true
                                 }
                                 .padding(horizontal = 4.dp),
                             contentAlignment = Alignment.Center,
@@ -3818,11 +3945,16 @@ fun PlayerScreen(
                                 }
                                 Box(
                                     Modifier.size(width = 52.dp, height = 48.dp)
+                                        .focusRequester(
+                                            tvEpisodesFocusRequester,
+                                        )
                                         .tvFocusHighlight(
                                             RoundedCornerShape(12.dp),
                                         )
                                         .clickable {
                                             pokeChrome()
+                                            tvPanelReturnTarget =
+                                                "episodes"
                                             showEpisodes = true
                                         },
                                     contentAlignment = Alignment.Center,
@@ -3851,8 +3983,13 @@ fun PlayerScreen(
                             }
                             Box(
                                 Modifier.heightIn(min = 48.dp).widthIn(min = 44.dp)
+                                    .focusRequester(tvQualityFocusRequester)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
-                                    .clickable { pokeChrome(); showQualityPanel = true } // 305 只弹画质
+                                    .clickable {
+                                        pokeChrome()
+                                        tvPanelReturnTarget = "quality"
+                                        showQualityPanel = true
+                                    } // 305 只弹画质
                                     .padding(horizontal = 4.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -3886,8 +4023,13 @@ fun PlayerScreen(
                             // 305 设置与小窗互换位置
                             Box(
                                 Modifier.size(width = 44.dp, height = 48.dp)
+                                    .focusRequester(tvSettingsFocusRequester)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
-                                    .clickable { pokeChrome(); showSettings = true },
+                                    .clickable {
+                                        pokeChrome()
+                                        tvPanelReturnTarget = "settings"
+                                        showSettings = true
+                                    },
                                 contentAlignment = Alignment.Center,
                             ) { PlayerLabeledGlyph(PlayerGlyphKind.GEAR, "设置") }
                             Spacer(Modifier.size(4.dp))
@@ -3916,8 +4058,13 @@ fun PlayerScreen(
                             Spacer(Modifier.weight(1f))
                             Box(
                                 Modifier.heightIn(min = 44.dp).widthIn(min = 44.dp)
+                                    .focusRequester(tvQualityFocusRequester)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
-                                    .clickable { pokeChrome(); showQualityPanel = true } // 305 只弹画质
+                                    .clickable {
+                                        pokeChrome()
+                                        tvPanelReturnTarget = "quality"
+                                        showQualityPanel = true
+                                    } // 305 只弹画质
                                     .padding(horizontal = 4.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -3944,8 +4091,13 @@ fun PlayerScreen(
                         ) {
                             Box(
                                 Modifier.weight(1f).heightIn(min = 44.dp)
+                                    .focusRequester(tvEpisodesFocusRequester)
                                     .tvFocusHighlight(RoundedCornerShape(12.dp))
-                                    .clickable { pokeChrome(); showEpisodes = true },
+                                    .clickable {
+                                        pokeChrome()
+                                        tvPanelReturnTarget = "episodes"
+                                        showEpisodes = true
+                                    },
                                 contentAlignment = Alignment.CenterStart,
                             ) {
                                 Text(
@@ -4203,6 +4355,7 @@ fun PlayerScreen(
                     PlayerSettingsChip("后退10秒") { doSeekBy(-10_000) }
                     PlayerSettingsChip("前进10秒") { doSeekBy(10_000) }
                     PlayerActionChip(LvIcon.GRID, "选集") {
+                        tvPanelReturnTarget = "episodes"
                         showSettings = false; showEpisodes = true
                     }
                 }
@@ -4511,7 +4664,9 @@ fun PlayerScreen(
             }
             if (!isTv) OutlinedButton(modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { locked = true; showSettings = false }) { Text("锁定") }
             OutlinedButton(
-                modifier = Modifier.height(36.dp).tvFocusHighlight(RoundedCornerShape(50)),
+                modifier = Modifier.height(36.dp)
+                    .focusRequester(tvCastFocusRequester)
+                    .tvFocusHighlight(RoundedCornerShape(50)),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White), border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp), onClick = { showCast = !showCast },
                 enabled = variant != null,
             ) { Text("投屏") }
@@ -4637,7 +4792,21 @@ fun PlayerScreen(
                         modifier = Modifier.weight(1f),
                     )
                     Box(
-                        Modifier.size(44.dp).tvFocusHighlight(RoundedCornerShape(50)).clickable { showEpisodes = false },
+                        Modifier.size(44.dp)
+                            // 选集为空/当前集不在列表时没有当前集
+                            // 初始焦点，落关闭钮防整面板无焦点
+                            .then(
+                                if (request.chapters.isEmpty() ||
+                                    chapterIndex !in
+                                    request.chapters.indices
+                                ) {
+                                    Modifier.tvInitialFocus(showEpisodes)
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .tvFocusHighlight(RoundedCornerShape(50))
+                            .clickable { showEpisodes = false },
                         contentAlignment = Alignment.Center,
                     ) {
                         LvIconView(
@@ -4678,7 +4847,14 @@ fun PlayerScreen(
                                         Modifier
                                     }
                                 )
-                                .tvFocusHighlight(RoundedCornerShape(10.dp))
+                                .tvFocusHighlight(
+                                    RoundedCornerShape(10.dp),
+                                    focusedBorderColor = if (current) {
+                                        Color.Black.copy(alpha = 0.85f)
+                                    } else {
+                                        Color.White.copy(alpha = 0.95f)
+                                    },
+                                )
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(
                                     if (current) Color.White
@@ -4737,7 +4913,15 @@ private fun PlayerSettingsChip(
 ) {
     Box(
         modifier.height(34.dp)
-            .tvFocusHighlight(RoundedCornerShape(50))
+            // 选中白底传黑框，未选保持白框
+            .tvFocusHighlight(
+                RoundedCornerShape(50),
+                focusedBorderColor = if (selected) {
+                    Color.Black.copy(alpha = 0.85f)
+                } else {
+                    Color.White.copy(alpha = 0.95f)
+                },
+            )
             .clip(RoundedCornerShape(50))
             .background(
                 if (selected) Color.White else Color.White.copy(alpha = 0.08f),
@@ -4775,7 +4959,15 @@ private fun PlayerActionChip(
 ) {
     Row(
         modifier.height(38.dp)
-            .tvFocusHighlight(RoundedCornerShape(50))
+            // 选中白底传黑框，未选保持白框
+            .tvFocusHighlight(
+                RoundedCornerShape(50),
+                focusedBorderColor = if (selected) {
+                    Color.Black.copy(alpha = 0.85f)
+                } else {
+                    Color.White.copy(alpha = 0.95f)
+                },
+            )
             .clip(RoundedCornerShape(50))
             .background(
                 if (selected) Color.White else Color.White.copy(alpha = 0.08f),

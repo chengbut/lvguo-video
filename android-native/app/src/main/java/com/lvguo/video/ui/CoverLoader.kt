@@ -10,6 +10,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import java.util.concurrent.atomic.AtomicInteger
@@ -140,20 +141,55 @@ object CoverLoader {
         key: String,
         maxPixelSize: Int,
     ): Bitmap? {
+        // 大图失败回退已缓存小图，详情海报不长期灰占位
+        val fallback = memory.get(url) ?: memory.get("$url#big")
         return try {
-            val bytes = diskData(url)
-                ?: downloadSemaphore.withPermit { download(url) }
-                    ?.also { storeDiskData(url, it) }
-                ?: return null
-            val bitmap = decodeSemaphore.withPermit {
-                downsampled(bytes, maxPixelSize)
-            } ?: return null
-            memory.put(key, bitmap)
-            bitmap
+            // 磁盘坏数据（错误页/截断图）解码失败必须删掉重下，
+            // 旧逻辑先落盘后解码，坏文件永久命中、封面永远灰
+            var bytes = diskData(url)
+            var fromDisk = bytes != null
+            var bitmap: Bitmap? = null
+            var downgraded = false
+            for (attempt in 0..1) {
+                if (bytes == null) {
+                    if (attempt > 0) delay(600)
+                    bytes = downloadSemaphore.withPermit { download(url) }
+                    fromDisk = false
+                }
+                val data = bytes ?: continue
+                bitmap = decodeSemaphore.withPermit {
+                    downsampled(data, maxPixelSize)
+                }
+                if (bitmap == null && maxPixelSize > 512) {
+                    // 大图档解码失败降到小图档再试
+                    bitmap = decodeSemaphore.withPermit {
+                        downsampled(data, 512)
+                    }
+                    downgraded = bitmap != null
+                }
+                if (bitmap != null) {
+                    // 解码验过才落盘，坏数据不进磁盘缓存
+                    if (!fromDisk) storeDiskData(url, data)
+                    break
+                }
+                if (fromDisk) {
+                    diskFile(url)?.let { runCatching { it.delete() } }
+                }
+                bytes = null
+            }
+            val result = bitmap ?: return fallback
+            // 降档成功的小图存小图键，不冒充大图键
+            val resultKey = if (downgraded) {
+                url
+            } else {
+                key
+            }
+            memory.put(resultKey, result)
+            result
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            null
+            fallback
         }
     }
 

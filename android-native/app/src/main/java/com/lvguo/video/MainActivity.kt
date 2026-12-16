@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -72,6 +73,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawWithContent
@@ -120,8 +123,8 @@ import com.lvguo.video.ui.ResourcesScreen
 import com.lvguo.video.ui.UiDrama
 import com.lvguo.video.ui.rememberDisplayMode
 import com.lvguo.video.ui.tvBlockFocus
+import com.lvguo.video.ui.tvGradientBackground
 import com.lvguo.video.ui.tvFocusHighlight
-import com.lvguo.video.ui.tvInitialFocus
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.delay
@@ -512,13 +515,23 @@ fun LvguoApp(
     var lastSharedBackup by remember { mutableStateOf("") }
     // 358 短视频评论/个人页打开时下方导航栏消失
     var shortSheetOpen by remember { mutableStateOf(false) }
-    // TV 顶部栏初始焦点只在冷启动抢一次，退播放/登录回来
-    // 不与详情播放钮等页面初始焦点竞态
+    // TV 顶栏焦点：常驻 FocusRequester 只挂当前选中 tab
+    // （顶栏随子页进出组合，requester 本体记在根组合不
+    // 随顶栏销毁）。冷启动请求成功获焦才置 done，不再
+    // 600ms 计时假装完成（请求失败/600ms 内进子页都会
+    // 把 done 烧掉、回来焦点落空）；子页（详情/资源/
+    // 诊断/登录/播放/网页）全关返回时递增 nonce 归还
+    // 选中 tab，迷你窗关闭同走 nonce。请求 effect 见
+    // tvTopBarVisible 处，只在顶栏可见时发，不与子页
+    // 初始焦点竞态（子页还开着时顶栏不可见、不请求）
+    val tvTabFocusRequester = remember { FocusRequester() }
     var tvTopFocusDone by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        delay(600)
-        tvTopFocusDone = true
-    }
+    var tvTabFocusNonce by remember { mutableStateOf(0) }
+    // 已处理到的 nonce（初值 -1 让冷启动 nonce=0 也
+    // 处理一次）；顶栏显隐翻转（短视频全屏进出）重跑
+    // effect 时靠它挡住重复抢焦
+    var tvTabFocusHandledNonce by remember { mutableStateOf(-1) }
+    var tvSubPageWasOpen by remember { mutableStateOf(false) }
     // 285 详情/播放器退出转场：记正退出的页 key，弹簧淡出
     // 下沉完才真关页（fade-through，底层随即淡入上浮）
     var exitingKey by remember { mutableStateOf<Any?>(null) }
@@ -678,6 +691,7 @@ fun LvguoApp(
         },
         background = when {
             dark && settings.pureBlack && !isTv -> Color.Black
+            isTv -> Color(0xFF111827)
             dark -> Color(0xFF0B0B0F) // 261: 纯黑开关旧版两分支同色无效
             else -> Color(0xFFF2F2F7)
         },
@@ -1061,7 +1075,67 @@ fun LvguoApp(
         val tvShortFullscreen = isTv && homeFeedOverlay &&
             appState.shortVideoMode && tab == Tab.HOME &&
             detailDrama == null && playRequest == null && login == null
-        Box(Modifier.fillMaxSize().background(scheme.background)) {
+        // TV 顶栏可见口径抽一份：渲染与焦点归还共用，
+        // 防两处条件漂移（顶栏藏着还请求 tab 焦点，
+        // 或顶栏回来了却不归还）
+        val tvTopBarVisible = isTv && playRequest == null &&
+            login == null && !tvShortFullscreen && noSubPage &&
+            appState.webPlayRequest == null
+        // 子页全关才算「返回」：登录盖在资源页上、网页
+        // 盖在详情上、播放退回详情时下层子页还在，
+        // tvSubPageOpen 不翻假，不抢下层子页的焦点；
+        // 详情/播放退出动画期间 detailDrama/playRequest
+        // 仍非空，动画完真关页才翻假请求，顶栏同帧
+        // 已回组合，无竞态
+        val tvSubPageOpen = detailDrama != null ||
+            showResources || showDiagnostics ||
+            login != null || playRequest != null ||
+            appState.webPlayRequest != null
+        LaunchedEffect(isTv, tvSubPageOpen) {
+            if (!isTv) {
+                // 界面模式切回手机再切 TV 时重新请一次
+                // 冷启动焦点，不被旧 handled 挡住
+                tvTabFocusHandledNonce = -1
+                return@LaunchedEffect
+            }
+            if (tvSubPageOpen) {
+                tvSubPageWasOpen = true
+            } else if (tvSubPageWasOpen) {
+                tvSubPageWasOpen = false
+                tvTabFocusNonce++
+            }
+        }
+        // 冷启动（nonce=0 且未 done）与返回/关迷你窗
+        // （nonce 递增）共用一条请求：顶栏可见才发，
+        // requestFocus 查返回值，false 延帧重试 3 次；
+        // 成功才置 done。切 tab 不改 nonce/done，不抢焦。
+        // 返回短视频全屏时顶栏不可见、effect 不发，
+        // 焦点归 feed 自管，不与之竞态
+        LaunchedEffect(isTv, tvTopBarVisible, tvTabFocusNonce) {
+            if (!isTv || !tvTopBarVisible) {
+                return@LaunchedEffect
+            }
+            if (tvTabFocusNonce == tvTabFocusHandledNonce) {
+                return@LaunchedEffect
+            }
+            var attempt = 0
+            while (attempt <= 3) {
+                val focused = runCatching {
+                    tvTabFocusRequester.requestFocus()
+                }.getOrDefault(false)
+                if (focused) {
+                    tvTopFocusDone = true
+                    break
+                }
+                attempt++
+                if (attempt <= 3) delay(80)
+            }
+            // 成功或重试耗尽都记已处理：中途被顶栏隐藏
+            // 取消则不记，顶栏回来续请；耗尽不无限抢，
+            // 下次子页返回 nonce 递增再请
+            tvTabFocusHandledNonce = tvTabFocusNonce
+        }
+        Box(Modifier.fillMaxSize().then(if (isTv) Modifier.tvGradientBackground() else Modifier.background(scheme.background))) {
           Column(
             Modifier.fillMaxSize().padding(
                 // overscan 覆盖登录页（完成钮不贴边被裁），
@@ -1084,16 +1158,47 @@ fun LvguoApp(
             // 藏顶部导航，焦点只在子页内，BACK 退子页。
             // 导航占布局高度（不悬浮压内容），overscan
             // 边距由外层 Column 统一给（48/32）
-            if (isTv && playRequest == null && login == null &&
-                !tvShortFullscreen && noSubPage &&
-                appState.webPlayRequest == null
-            ) {
+            if (tvTopBarVisible) {
                 Row(
                     Modifier.fillMaxWidth().zIndex(2f)
                         .padding(top = 2.dp, bottom = 14.dp),
-                    horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    // 左侧源名：与导航栏平齐同排，液态玻璃
+                    // 胶囊（仅首页显示，其余页占位保导航居中）
+                    Box(Modifier.weight(1f)) {
+                        if (tab == Tab.HOME &&
+                            appState.currentSourceName.isNotBlank()
+                        ) {
+                            Box(
+                                Modifier
+                                    .shadow(
+                                        16.dp, RoundedCornerShape(50),
+                                        clip = false,
+                                        ambientColor = Color.Black
+                                            .copy(alpha = 0.40f),
+                                        spotColor = Color.Black
+                                            .copy(alpha = 0.40f),
+                                    )
+                                    .glassSurface(
+                                        RoundedCornerShape(50),
+                                        dense = true,
+                                    )
+                                    .padding(
+                                        horizontal = 22.dp,
+                                        vertical = 16.dp,
+                                    ),
+                            ) {
+                                Text(
+                                    appState.currentSourceName,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    color = Color.White,
+                                )
+                            }
+                        }
+                    }
                     Row(
                         Modifier
                             .shadow(
@@ -1116,6 +1221,21 @@ fun LvguoApp(
                             val selected = tab == t
                             Row(
                                 Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        if (selected) {
+                                            Color.White
+                                                .copy(alpha = 0.92f)
+                                        } else {
+                                            Color.Transparent
+                                        },
+                                    )
+                                    // 焦点环必须在 background
+                                    // 之后、clickable 之前：
+                                    // 在白底之前画会被选中
+                                    // 白胶囊盖住看不见（黑框
+                                    // 传了也白传）；在 clickable
+                                    // 之前靠 hasFocus 感知子级
                                     .tvFocusHighlight(
                                         RoundedCornerShape(50),
                                         focusedBorderColor = if (selected) {
@@ -1127,20 +1247,18 @@ fun LvguoApp(
                                         },
                                         focusedScale = 1.08f,
                                     )
+                                    // 常驻 requester 只挂选中
+                                    // tab：冷启动/子页返回/
+                                    // 关迷你窗的归还请求都落
+                                    // 这里（见 tvTopBarVisible
+                                    // 处 effect）
                                     .then(
-                                        if (selected && !tvTopFocusDone) {
-                                            Modifier.tvInitialFocus(tab)
+                                        if (selected) {
+                                            Modifier.focusRequester(
+                                                tvTabFocusRequester,
+                                            )
                                         } else {
                                             Modifier
-                                        },
-                                    )
-                                    .clip(RoundedCornerShape(50))
-                                    .background(
-                                        if (selected) {
-                                            Color.White
-                                                .copy(alpha = 0.92f)
-                                        } else {
-                                            Color.Transparent
                                         },
                                     )
                                     .clickable {
@@ -1178,6 +1296,7 @@ fun LvguoApp(
                             }
                         }
                     }
+                    Spacer(Modifier.weight(1f))
                 }
             }
             Box(
@@ -1240,9 +1359,7 @@ fun LvguoApp(
                     // loginSlotLoggedIn），落回下层页面
                     login != null && !loginSlotLoggedIn -> Box(
                         Modifier.fillMaxSize().then(
-                            if (isTv) Modifier.background(
-                                Color(0xFF0B0B0F),
-                            ) else Modifier,
+                            if (isTv) Modifier.tvGradientBackground() else Modifier,
                         ),
                     ) {
                         LoginWebViewScreen(
@@ -1257,9 +1374,7 @@ fun LvguoApp(
                     }
                     appState.webPlayRequest != null -> Box(
                         Modifier.fillMaxSize().then(
-                            if (isTv) Modifier.background(
-                                Color(0xFF0B0B0F),
-                            ) else Modifier,
+                            if (isTv) Modifier.tvGradientBackground() else Modifier,
                         ),
                     ) {
                         val web = appState.webPlayRequest!!
@@ -1445,9 +1560,7 @@ fun LvguoApp(
                     }
                     showDiagnostics -> Box(
                         Modifier.fillMaxSize().then(
-                            if (isTv) Modifier.background(
-                                Color(0xFF0B0B0F),
-                            ) else Modifier,
+                            if (isTv) Modifier.tvGradientBackground() else Modifier,
                         ),
                     ) {
                         DiagnosticsScreen(
@@ -1460,9 +1573,7 @@ fun LvguoApp(
                     }
                     showResources -> Box(
                         Modifier.fillMaxSize().then(
-                            if (isTv) Modifier.background(
-                                Color(0xFF0B0B0F),
-                            ) else Modifier,
+                            if (isTv) Modifier.tvGradientBackground() else Modifier,
                         ),
                     ) {
                         ResourcesScreen(
@@ -1501,9 +1612,7 @@ fun LvguoApp(
                     }
                     detail != null -> Box(
                         Modifier.fillMaxSize().then(
-                            if (isTv) Modifier.background(
-                                Color(0xFF0B0B0F),
-                            ) else Modifier,
+                            if (isTv) Modifier.tvGradientBackground() else Modifier,
                         ),
                     ) {
                         val last = appState.historyItems
@@ -1677,19 +1786,32 @@ fun LvguoApp(
                             warning = appState.homeWarning,
                             initialMode = appState.homeMode,
                             shortVideoMode = appState.shortVideoMode,
+                            tvHomeGrid = settings.tvHomeGrid,
                             // TV tvOS 行式墙：继续观看/收藏行
+                            // TV 切源隔离：只显示当前源的历史/收藏，
+                            // 无源标记旧数据不混入（与历史页口径一致）
                             historyDramas = remember(
                                 appState.historyItems,
+                                appState.currentSourceId, isTv,
                             ) {
                                 appState.historyItems
+                                    .filter {
+                                        !isTv || it.source ==
+                                            appState.currentSourceId
+                                    }
                                     .map { it.drama }
                                     .distinctBy { it.id }
                             },
                             favoriteDramas = remember(
                                 appState.historyItems,
+                                appState.currentSourceId, isTv,
                             ) {
                                 appState.historyItems
-                                    .filter { it.favorite }
+                                    .filter {
+                                        it.favorite && (!isTv ||
+                                            it.source ==
+                                            appState.currentSourceId)
+                                    }
                                     .map { it.drama }
                                     .distinctBy { it.id }
                             },
@@ -1850,7 +1972,7 @@ fun LvguoApp(
                         ) {
                         Box(
                             Modifier.fillMaxSize()
-                                .background(scheme.background),
+                                .then(if (isTv) Modifier.tvGradientBackground() else Modifier.background(scheme.background)),
                         ) {
                         LvPageTransition(
                             transitionKey =
@@ -1898,7 +2020,11 @@ fun LvguoApp(
                             },
                         )
                         Tab.DOWNLOADS -> DownloadsScreen(
-                            items = appState.downloads,
+                            // TV 切源隔离：下载只显示当前源
+                            items = if (isTv) appState.downloads.filter {
+                                it.drama.source ==
+                                    appState.currentSourceId
+                            } else appState.downloads,
                             blurCovers = appState.blursCover(explore = false),
                             onPlay = { d ->
                                 appState.localPlayRequest(d)?.let {
@@ -2001,7 +2127,10 @@ fun LvguoApp(
                             onDeleteAllData = {
                                 appState.deleteAllData()
                             },
-                            follows = appState.follows,
+                            // TV 切源隔离：追剧只显示当前源
+                            follows = if (isTv) appState.follows.filter {
+                                it.source == appState.currentSourceId
+                            } else appState.follows,
                             onCheckFollows = {
                                 appState.checkFollowUpdates(force = true)
                             },
@@ -2042,7 +2171,14 @@ fun LvguoApp(
                 // 小窗与 nowPlaying，详情高亮跟随。holder
                 // 已被释放（关 PiP 等）则自清死卡不残留。
                 val mini = appState.miniPlayer
-                if (mini != null && playRequest == null) {
+                // TV 登录/网页播放时迷你窗隐藏：浮在登录/
+                // 官方网页上既遮挡又能被 D-pad 聚焦误触
+                // （暂停/关闭）；状态保留，关页后回来续显
+                // 续轮询。手机保持原样不回归
+                if (mini != null && playRequest == null &&
+                    !(isTv && (login != null ||
+                        appState.webPlayRequest != null))
+                ) {
                     LaunchedEffect(mini.drama.id) {
                         while (true) {
                             delay(1000)
@@ -2090,6 +2226,10 @@ fun LvguoApp(
                             .clip(RoundedCornerShape(16.dp))
                             .background(scheme.surface.copy(alpha = 0.84f)) // 307 微信胶囊半透
                             .glassSurface(RoundedCornerShape(16.dp), specular = true)
+                            // TV 整行焦点环（background
+                            // 之后、clickable 之前，同顶栏
+                            // 口径）；手机边框 0 不回归
+                            .tvFocusHighlight(RoundedCornerShape(16.dp))
                             .clickable {
                                 // 286 点小窗回全屏：选集兜底
                                 // + holder 实时位置，play 成功
@@ -2134,31 +2274,52 @@ fun LvguoApp(
                                 maxLines = 1,
                             )
                         }
-                        TextButton(onClick = {
-                            val p = com.lvguo.video.playback
-                                .PlaybackHolder.peek()
-                            if (p != null) {
-                                if (p.isPlaying) p.pause() else p.play()
-                                appState.updateMiniPlayer(
-                                    positionMs =
-                                        p.currentPosition.coerceAtLeast(0),
-                                    playing = p.isPlaying,
-                                )
-                            }
-                        }) { Text(if (mini.playing) "暂停" else "播放") }
-                        TextButton(onClick = {
-                            // 286 关小窗 = 显式停播：撤卡+
-                            // 释放 holder+清同步源，详情保留
-                            appState.dismissMiniPlayer()
-                            appState.clearNowPlaying()
-                            com.lvguo.video.playback.PlaybackHolder
-                                .release(context)
-                        }) { Text("关闭") }
+                        TextButton(
+                            onClick = {
+                                val p = com.lvguo.video.playback
+                                    .PlaybackHolder.peek()
+                                if (p != null) {
+                                    if (p.isPlaying) p.pause() else p.play()
+                                    appState.updateMiniPlayer(
+                                        positionMs =
+                                            p.currentPosition.coerceAtLeast(0),
+                                        playing = p.isPlaying,
+                                    )
+                                }
+                            },
+                            // TV 按钮焦点环；手机边框 0
+                            modifier = Modifier.tvFocusHighlight(
+                                RoundedCornerShape(50),
+                            ),
+                        ) { Text(if (mini.playing) "暂停" else "播放") }
+                        TextButton(
+                            onClick = {
+                                // 286 关小窗 = 显式停播：撤卡+
+                                // 释放 holder+清同步源，详情保留
+                                appState.dismissMiniPlayer()
+                                appState.clearNowPlaying()
+                                com.lvguo.video.playback.PlaybackHolder
+                                    .release(context)
+                                // TV 焦点正落在「关闭」上，
+                                // 撤卡后归还选中 tab（顶栏
+                                // 可见时；详情上关则等详情
+                                // 返回统一归还，不抢详情）
+                                if (tvTopBarVisible) {
+                                    tvTabFocusNonce++
+                                }
+                            },
+                            modifier = Modifier.tvFocusHighlight(
+                                RoundedCornerShape(50),
+                            ),
+                        ) { Text("关闭") }
                     }
                 }
                 if (message != null) {
                     Snackbar(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f), contentColor = MaterialTheme.colorScheme.onSurface, shape = RoundedCornerShape(20.dp),
                         modifier = Modifier.align(Alignment.BottomCenter)
+                            // TV 纯提示不可聚焦：整棵封堵，
+                            // D-pad 不许落进提示条误触/丢焦
+                            .tvBlockFocus(isTv)
                             .then(
                                 if (immersive || showingDetail) {
                                     Modifier.navigationBarsPadding()
@@ -2167,14 +2328,20 @@ fun LvguoApp(
                                 }
                             )
                             .widthIn(max = 520.dp).padding(start = 16.dp, end = 16.dp, bottom = 92.dp),
-                        action = {
-                            TextButton(
-                                onClick = { appState.clearMessage() },
-                                modifier = Modifier.tvFocusHighlight(
-                                    RoundedCornerShape(50),
-                                ),
-                            ) {
-                                Text("知道了")
+                        // TV 不给「知道了」按钮（3.5s 自动
+                        // 消失，见 message effect）；手机保留
+                        action = if (isTv) {
+                            null
+                        } else {
+                            {
+                                TextButton(
+                                    onClick = { appState.clearMessage() },
+                                    modifier = Modifier.tvFocusHighlight(
+                                        RoundedCornerShape(50),
+                                    ),
+                                ) {
+                                    Text("知道了")
+                                }
                             }
                         },
                     ) { Text(message) }

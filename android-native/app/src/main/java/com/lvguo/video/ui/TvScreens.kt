@@ -187,6 +187,11 @@ fun TvDetailHeader(
     onBack: () -> Unit,
     onToggleFavorite: () -> Unit,
     onToggleFollow: () -> Unit,
+    // 详情错误卡可见时播放钮不挂初始焦点（初始焦点只归
+    // 错误卡重试，防双初始竞态）；错误卡移除后调用方以
+    // playFocusKey 变化重新请求，焦点归还播放钮
+    playInitialFocus: Boolean = true,
+    playFocusKey: Any? = drama.id,
 ) {
     var descExpanded by remember(drama.id) { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth()) {
@@ -286,8 +291,19 @@ fun TvDetailHeader(
             ) {
                 Row(
                     Modifier.height(52.dp)
-                        .tvInitialFocus(drama.id)
-                        .tvFocusHighlight(RoundedCornerShape(50))
+                        .then(
+                            if (playInitialFocus) {
+                                Modifier.tvInitialFocus(playFocusKey)
+                            } else {
+                                Modifier
+                            }
+                        )
+                        // 白底播放钮：白焦点框看不见，传黑框
+                        .tvFocusHighlight(
+                            RoundedCornerShape(50),
+                            focusedBorderColor =
+                                Color.Black.copy(alpha = 0.85f),
+                        )
                         .background(Color.White, RoundedCornerShape(50))
                         .semantics {
                             role = Role.Button
@@ -328,10 +344,21 @@ private fun TvPillButton(
 ) {
     Box(
         Modifier.height(52.dp)
-            .tvFocusHighlight(RoundedCornerShape(50))
+            // 选中白底传黑框，未选半透底保持白框
+            .tvFocusHighlight(
+                RoundedCornerShape(50),
+                focusedBorderColor = if (selected) {
+                    Color.Black.copy(alpha = 0.85f)
+                } else {
+                    Color.White.copy(alpha = 0.95f)
+                },
+            )
             .background(
-                MaterialTheme.colorScheme.onSurface
-                    .copy(alpha = if (selected) 0.34f else 0.18f),
+                if (selected) {
+                    Color.White.copy(alpha = 0.92f)
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f)
+                },
                 RoundedCornerShape(50),
             )
             .semantics {
@@ -343,7 +370,10 @@ private fun TvPillButton(
             .padding(horizontal = 24.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, fontSize = 16.sp, fontWeight = FontWeight.Medium, color = Color.White)
+        Text(
+            label, fontSize = 16.sp, fontWeight = FontWeight.Medium,
+            color = if (selected) Color.Black else Color.White,
+        )
     }
 }
 

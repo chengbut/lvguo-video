@@ -33,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -137,6 +138,25 @@ fun DetailScreen(
     var errorExpanded by remember(errorText) { mutableStateOf(false) }
     // TV 错误卡「知道了」本地收起；新错误（errorText 变化）重新出现
     var errorDismissed by remember(errorText) { mutableStateOf(false) }
+    // TV 初始焦点仲裁：错误卡可见时初始焦点只归重试，
+    // 播放钮不挂 tvInitialFocus（防双初始竞态谁后跑谁赢）；
+    // 错误卡被收起/重试成功移除后 tick 变化，焦点归还播放钮
+    val tvErrorVisible = isTv && !errorText.isNullOrBlank() &&
+        !errorDismissed
+    var tvErrorWasVisible by remember(drama.id) {
+        mutableStateOf(false)
+    }
+    var tvPlayReturnTick by remember(drama.id) {
+        mutableIntStateOf(0)
+    }
+    LaunchedEffect(tvErrorVisible) {
+        if (tvErrorVisible) {
+            tvErrorWasVisible = true
+        } else if (tvErrorWasVisible) {
+            tvErrorWasVisible = false
+            tvPlayReturnTick++
+        }
+    }
     // 跨条目合季（3.6）：选季列表与查找标记不随切季重置，只查一次；
     // 离开详情页后组合销毁，下次进入重新查（同 iOS seasonLookupDone）
     var crossSeasons by remember { mutableStateOf<List<UiSeasonEntry>>(emptyList()) }
@@ -278,7 +298,17 @@ fun DetailScreen(
         // 百集剧不再一帧全量组合所有玻璃格（旧 FlowRow 在单个
         // item 内，滚动到选集区即全量 measure/draw）
         // iOS 截图：手机 4 列；按设备宽自适应（窄屏 3、平板 6、宽屏/TV 8）
+        // TV 集名/分组：源有集名时宽卡两行（集数+集名），
+        // 有正片/花絮/加更等分组时分段带组标题；都没有才数字平铺
+        val hasEpisodeTitles = remember(chapters, drama.title) {
+            chapters.any { episodeTitleOf(it, drama.title).isNotBlank() }
+        }
+        val tvHasEpisodeTitles = isTv && hasEpisodeTitles
+        val episodeGroups = remember(visible) { episodeGroupsOf(visible) }
+        val tvEpisodeGroups = if (isTv) episodeGroups else emptyList()
+        val tvGrouped = tvEpisodeGroups.size > 1
         val episodeColumns = when {
+            isTv && tvHasEpisodeTitles -> 4
             isTv -> if (maxWidth >= 1000.dp) 12 else 10
             maxWidth >= 840.dp -> 8
             maxWidth >= 600.dp -> 6
@@ -344,6 +374,8 @@ fun DetailScreen(
                             onBack = onBack,
                             onToggleFavorite = onToggleFavorite,
                             onToggleFollow = onToggleFollow,
+                            playInitialFocus = !tvErrorVisible,
+                            playFocusKey = drama.id to tvPlayReturnTick,
                         )
                     }
                 } else {
@@ -607,7 +639,13 @@ fun DetailScreen(
                                         color = Color.Black,
                                         modifier = Modifier
                                             .tvInitialFocus(errorText)
-                                            .tvFocusHighlight(RoundedCornerShape(50))
+                                            // 白底重试钮传黑框
+                                            .tvFocusHighlight(
+                                                RoundedCornerShape(50),
+                                                focusedBorderColor =
+                                                    Color.Black
+                                                        .copy(alpha = 0.85f),
+                                            )
                                             .background(Color.White, RoundedCornerShape(50))
                                             .semantics {
                                                 role = Role.Button
@@ -731,7 +769,7 @@ fun DetailScreen(
                         } else {
                             "选集（${chapters.size}）"
                         },
-                        fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                        fontSize = if (isTv) 19.sp else 17.sp, fontWeight = FontWeight.Bold,
                         color = if (isTv) Color.White
                             else MaterialTheme.colorScheme.onSurface,
                     )
@@ -772,7 +810,9 @@ fun DetailScreen(
                                     LvIcon.DOWNLOAD
                                 },
                                 size = 19.dp,
-                                tint = if (downloadMode) {
+                                tint = if (isTv) {
+                                    Color.White
+                                } else if (downloadMode) {
                                     primary
                                 } else {
                                     MaterialTheme.colorScheme.onSurface
@@ -805,18 +845,40 @@ fun DetailScreen(
                             )
                         }
                     }
-                    Text(
-                        if (descending) "倒序" else "正序",
-                        fontSize = 13.sp,
-                        color = if (isTv) Color.White else primary,
-                        modifier = Modifier
-                            .tvFocusHighlight(RoundedCornerShape(6.dp))
-                            .heightIn(min = 44.dp)
+                    // 正倒序整钮可聚焦：胶囊底+文字一体，焦点框
+                    // 框整钮，不再像落在旁边下载小图标上
+                    Box(
+                        Modifier.heightIn(min = 44.dp)
+                            .tvFocusHighlight(RoundedCornerShape(50))
+                            .then(
+                                if (isTv) {
+                                    Modifier.background(
+                                        Color.White.copy(alpha = 0.14f),
+                                        RoundedCornerShape(50),
+                                    )
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .semantics {
+                                role = Role.Button
+                                contentDescription =
+                                    if (descending) "倒序，点击切正序"
+                                    else "正序，点击切倒序"
+                            }
                             .clickable { descending = !descending; rangeIndex = 0 }
-                            .padding(horizontal = 8.dp, vertical = 10.dp),
-                    )
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            if (descending) "倒序" else "正序",
+                            fontSize = if (isTv) 15.sp else 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (isTv) Color.White else primary,
+                        )
+                    }
                 }
-                if (ranges.size > 1) {
+                if (ranges.size > 1 && !(isTv && (tvGrouped || tvHasEpisodeTitles))) {
                     // 272 分段横滑 LazyRow：集数多时不再多行
                     // FlowRow 占高挤选集
                     LazyRow(
@@ -891,102 +953,92 @@ fun DetailScreen(
                     )
                 }
             } else {
-                itemsIndexed(
-                    episodeRows,
-                    key = { _, row -> row.first().index },
-                ) { rowIndex, row ->
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .padding(
-                                start = pagePad, end = pagePad,
-                                top = if (rowIndex == 0) 0.dp else if (isTv) 6.dp else 8.dp,
-                            ),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        row.forEach { (index, chapter) ->
-                            val isLast = index == lastChapterIndex
-                            val queued = index in queuedIndices
-                            Box(
-                                Modifier.weight(1f)
-                                    // 触控高 44（iOS 格高约 38，安卓
-                                    // 按 44 下限，格宽/间距不变）
-                                    .height(if (isTv) 44.dp else 48.dp)
-                                    .tvFocusHighlight(RoundedCornerShape(if (isTv) 10.dp else 16.dp))
-                                    .then(
-                                        if (isLast) {
-                                            Modifier.clip(RoundedCornerShape(16.dp))
-                                                .background(
-                                                    MaterialTheme.colorScheme.onSurface
-                                                        .copy(alpha = 0.12f)
-                                                )
-                                        } else if (isTv) {
-                                            // TV 小格不用玻璃/阴影，
-                                            // 平底色保帧率
-                                            Modifier.clip(RoundedCornerShape(10.dp))
-                                                .background(
-                                                    MaterialTheme.colorScheme.onSurface
-                                                        .copy(alpha = 0.08f)
-                                                )
-                                        } else {
-                                            Modifier.glassSurface(
-                                                RoundedCornerShape(16.dp), elevation = 2.dp)
-                                        }
-                                    )
-                                    .semantics {
-                                        role = Role.Button
-                                        contentDescription =
-                                            "第 ${chapter.episodeLabel.ifBlank { "${index + 1}" }} 集"
-                                        selected = isLast
-                                    }
-                                    .combinedClickable(
-                                        onClick = {
-                                            if (downloadMode) {
-                                                enqueueDownload(index)
-                                            } else {
-                                                playAt(index)
-                                            }
-                                        },
-                                        onLongClick = { enqueueDownload(index) },
-                                    ),
-                                contentAlignment = Alignment.Center,
-                            ) {
+                if (isTv && (tvGrouped || tvHasEpisodeTitles)) {
+                    // TV 分组/集名形态：按组分段（组标题+宽卡行），
+                    // 不走 30 集分段，整组懒加载行
+                    tvEpisodeGroups.forEach { (groupName, groupItems) ->
+                        if (tvGrouped) {
+                            item(key = "epgroup:$groupName") {
                                 Row(
+                                    Modifier.fillMaxWidth()
+                                        .padding(
+                                            start = pagePad, end = pagePad,
+                                            top = 14.dp, bottom = 8.dp,
+                                        ),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    if (downloadMode) {
-                                        LvIconView(
-                                            if (queued) LvIcon.CHECK else LvIcon.DOWNLOAD,
-                                            size = 11.dp,
-                                            tint = if (isLast) {
-                                                MaterialTheme.colorScheme.onSurface
-                                            } else if (queued) {
-                                                primary
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
-                                        )
-                                    }
                                     Text(
-                                        chapter.episodeLabel.ifBlank { "${index + 1}" },
-                                        fontSize = if (isTv) 15.sp else 15.sp,
-                                        maxLines = 1,
-                                        fontWeight = if (isLast) FontWeight.SemiBold
-                                            else FontWeight.Normal,
-                                        color = if (isLast) {
-                                            MaterialTheme.colorScheme.onSurface
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface
-                                        },
+                                        groupName,
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        "${groupItems.size} 集",
+                                        fontSize = 13.sp,
+                                        color = Color.White.copy(alpha = 0.55f),
                                     )
                                 }
                             }
                         }
-                        // 末行不满列时占位，格宽与满行一致
-                        repeat(episodeColumns - row.size) {
-                            Spacer(Modifier.weight(1f))
+                        itemsIndexed(
+                            groupItems.chunked(episodeColumns),
+                            key = { _, row -> "ep:${row.first().index}" },
+                        ) { rowIndex, row ->
+                            EpisodeCellRow(
+                                row = row,
+                                columns = episodeColumns,
+                                isTv = true,
+                                pagePad = pagePad,
+                                topPad = if (rowIndex == 0) 0.dp else 8.dp,
+                                resumeIndex = resumeIndex,
+                                lastChapterIndex = lastChapterIndex,
+                                historyEpisodeNumber = historyEpisodeNumber,
+                                downloadMode = downloadMode,
+                                queuedIndices = queuedIndices,
+                                hasTitles = tvHasEpisodeTitles,
+                                dramaTitle = drama.title,
+                                onEpisodeClick = { index ->
+                                    if (downloadMode) {
+                                        enqueueDownload(index)
+                                    } else {
+                                        playAt(index)
+                                    }
+                                },
+                                onEpisodeLongClick = { enqueueDownload(it) },
+                            )
                         }
                     }
+                } else {
+                itemsIndexed(
+                    episodeRows,
+                    key = { _, row -> row.first().index },
+                ) { rowIndex, row ->
+                    EpisodeCellRow(
+                        row = row,
+                        columns = episodeColumns,
+                        isTv = isTv,
+                        pagePad = pagePad,
+                        topPad = if (rowIndex == 0) 0.dp
+                            else if (isTv) 6.dp else 8.dp,
+                        resumeIndex = resumeIndex,
+                        lastChapterIndex = lastChapterIndex,
+                        historyEpisodeNumber = historyEpisodeNumber,
+                        downloadMode = downloadMode,
+                        queuedIndices = queuedIndices,
+                        hasTitles = false,
+                        dramaTitle = drama.title,
+                        onEpisodeClick = { index ->
+                            if (downloadMode) {
+                                enqueueDownload(index)
+                            } else {
+                                playAt(index)
+                            }
+                        },
+                        onEpisodeLongClick = { enqueueDownload(it) },
+                    )
+                }
                 }
             }
             item {
@@ -1065,4 +1117,262 @@ private fun chapterIsVip(chapter: UiChapter): Boolean {
     return runCatching {
         JSONObject(chapter.rawJson).opt("vip") == true
     }.getOrDefault(false)
+}
+
+/**
+ * 选集一行格子。TV：当前集（续播集）白底黑字高亮、已看集
+ * 降透明度；源有集名时宽卡两行（第X集 + 集名省略），无集名
+ * 只显数字。手机保持原玻璃格形态。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun EpisodeCellRow(
+    row: List<IndexedValue<UiChapter>>,
+    columns: Int,
+    isTv: Boolean,
+    pagePad: androidx.compose.ui.unit.Dp,
+    topPad: androidx.compose.ui.unit.Dp,
+    resumeIndex: Int,
+    lastChapterIndex: Int,
+    historyEpisodeNumber: Int?,
+    downloadMode: Boolean,
+    queuedIndices: Set<Int>,
+    hasTitles: Boolean,
+    dramaTitle: String,
+    onEpisodeClick: (Int) -> Unit,
+    onEpisodeLongClick: (Int) -> Unit,
+) {
+    val primary = MaterialTheme.colorScheme.onSurface
+    Row(
+        Modifier.fillMaxWidth()
+            .padding(start = pagePad, end = pagePad, top = topPad),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        row.forEach { (index, chapter) ->
+            val isLast = index == lastChapterIndex
+            val isCurrent = isTv && index == resumeIndex
+            val episodeNumber = chapter.episodeLabel.trim().toIntOrNull()
+            val watched = isTv && historyEpisodeNumber != null &&
+                episodeNumber != null && episodeNumber < historyEpisodeNumber
+            val queued = index in queuedIndices
+            val shape = RoundedCornerShape(if (isTv) 10.dp else 16.dp)
+            val episodeTitle = if (hasTitles) {
+                episodeTitleOf(chapter, dramaTitle)
+            } else {
+                ""
+            }
+            Box(
+                Modifier.weight(1f)
+                    .height(
+                        when {
+                            isTv && hasTitles -> 68.dp
+                            isTv -> 44.dp
+                            else -> 48.dp
+                        }
+                    )
+                    .tvFocusHighlight(
+                        shape,
+                        focusedBorderColor = if (isCurrent) {
+                            Color.Black.copy(alpha = 0.85f)
+                        } else {
+                            Color.White.copy(alpha = 0.95f)
+                        },
+                        focusedScale = if (hasTitles) 1.04f else 1.06f,
+                    )
+                    .then(
+                        when {
+                            isCurrent -> Modifier.clip(shape)
+                                .background(Color.White.copy(alpha = 0.92f))
+                            isTv -> Modifier.clip(shape)
+                                .background(Color.White.copy(alpha = 0.10f))
+                            isLast -> Modifier.clip(shape)
+                                .background(primary.copy(alpha = 0.12f))
+                            else -> Modifier.glassSurface(shape, elevation = 2.dp)
+                        }
+                    )
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = buildString {
+                            append("第 ${chapter.episodeLabel.ifBlank { "${index + 1}" }} 集")
+                            if (episodeTitle.isNotBlank()) append(" $episodeTitle")
+                            if (isCurrent) append("，当前集")
+                            if (watched) append("，已看")
+                        }
+                        selected = isCurrent || isLast
+                    }
+                    .combinedClickable(
+                        onClick = { onEpisodeClick(index) },
+                        onLongClick = { onEpisodeLongClick(index) },
+                    )
+                    .padding(horizontal = if (hasTitles) 14.dp else 4.dp),
+                contentAlignment = if (hasTitles) {
+                    Alignment.CenterStart
+                } else {
+                    Alignment.Center
+                },
+            ) {
+                val mainColor = when {
+                    isCurrent -> Color.Black
+                    isTv && watched -> Color.White.copy(alpha = 0.45f)
+                    isTv -> Color.White
+                    else -> primary
+                }
+                if (hasTitles) {
+                    Column {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                "第 ${chapter.episodeLabel.ifBlank { "${index + 1}" }} 集",
+                                fontSize = 15.sp, maxLines = 1,
+                                fontWeight = FontWeight.Bold,
+                                color = mainColor,
+                            )
+                            if (isCurrent) {
+                                Text(
+                                    "继续",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    modifier = Modifier
+                                        .background(
+                                            Color.Black.copy(alpha = 0.75f),
+                                            RoundedCornerShape(50),
+                                        )
+                                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            } else if (watched) {
+                                Text(
+                                    "已看",
+                                    fontSize = 11.sp,
+                                    color = Color.White.copy(alpha = 0.45f),
+                                )
+                            }
+                            if (downloadMode) {
+                                LvIconView(
+                                    if (queued) LvIcon.CHECK else LvIcon.DOWNLOAD,
+                                    size = 12.dp,
+                                    tint = mainColor,
+                                )
+                            }
+                        }
+                        if (episodeTitle.isNotBlank()) {
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                episodeTitle,
+                                fontSize = 13.sp, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = when {
+                                    isCurrent -> Color.Black.copy(alpha = 0.65f)
+                                    watched -> Color.White.copy(alpha = 0.40f)
+                                    else -> Color.White.copy(alpha = 0.72f)
+                                },
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (downloadMode) {
+                            LvIconView(
+                                if (queued) LvIcon.CHECK else LvIcon.DOWNLOAD,
+                                size = 11.dp,
+                                tint = if (queued && !isTv) {
+                                    primary
+                                } else {
+                                    mainColor
+                                },
+                            )
+                        }
+                        Text(
+                            chapter.episodeLabel.ifBlank { "${index + 1}" },
+                            fontSize = 15.sp, maxLines = 1,
+                            fontWeight = if (isCurrent || isLast) {
+                                FontWeight.Bold
+                            } else {
+                                FontWeight.Normal
+                            },
+                            color = mainColor,
+                        )
+                    }
+                }
+            }
+        }
+        repeat(columns - row.size) {
+            Spacer(Modifier.weight(1f))
+        }
+    }
+}
+
+/**
+ * 集名：源 title 去掉「第X集/EPx/纯数字」等集号前缀后剩下的
+ * 才是真集名；只剩集号或与剧名相同视为无集名。
+ */
+private fun episodeTitleOf(chapter: UiChapter, dramaTitle: String): String {
+    var title = chapter.title.trim()
+    if (title.isBlank() || title == dramaTitle.trim()) return ""
+    title = title
+        .replace(Regex("^第\\s*\\d+\\s*[集期话回]\\s*[:：·\\-—_ ]*"), "")
+        .replace(Regex("^(?i)EP\\s*\\d+\\s*[:：·\\-—_ ]*"), "")
+        .replace(Regex("^\\d+\\s*[:：·\\-—_]\\s*"), "")
+        .trim()
+    if (title.isBlank()) return ""
+    if (title == chapter.episodeLabel.trim()) return ""
+    if (title.matches(Regex("^第?\\s*\\d+\\s*[集期话回]?$"))) return ""
+    if (title == dramaTitle.trim()) return ""
+    return title
+}
+
+/**
+ * 选集分组（正片/花絮/加更…）：优先源原始 JSON 的分组/类型
+ * 字段；无字段时按集名里的明确标记（花絮/加更/预告/特辑等）
+ * 归组，其余正片。只有一个组时返回单组（调用方不显组标题，
+ * 即平铺）。组序：正片在前，其余按首次出现序。
+ */
+private fun episodeGroupsOf(
+    visible: List<IndexedValue<UiChapter>>,
+): List<Pair<String, List<IndexedValue<UiChapter>>>> {
+    if (visible.isEmpty()) return emptyList()
+    val markers = listOf(
+        "花絮", "加更", "预告", "特辑", "幕后", "采访",
+        "纯享", "衍生", "番外", "彩蛋", "直播",
+    )
+    fun groupOf(chapter: UiChapter): String {
+        if (chapter.rawJson.isNotBlank()) {
+            val raw = runCatching { JSONObject(chapter.rawJson) }.getOrNull()
+            if (raw != null) {
+                for (key in listOf(
+                    "group", "groupName", "section", "tab",
+                    "category", "episodeType", "videoType",
+                    "contentType", "kind", "type",
+                )) {
+                    val value = raw.opt(key)
+                    if (value is String) {
+                        val text = value.trim()
+                        // 只认描述性分组名，纯英文/数字类型码不猜
+                        if (text.isNotBlank() &&
+                            text.any { it.code > 127 }
+                        ) {
+                            return text
+                        }
+                    }
+                }
+            }
+        }
+        val title = chapter.title
+        for (marker in markers) {
+            if (title.contains(marker)) return marker
+        }
+        return "正片"
+    }
+    val grouped = LinkedHashMap<String, MutableList<IndexedValue<UiChapter>>>()
+    for (item in visible) {
+        grouped.getOrPut(groupOf(item.value)) { mutableListOf() }.add(item)
+    }
+    if (grouped.size <= 1) return listOf("" to visible)
+    val ordered = grouped.entries.sortedBy { if (it.key == "正片") 0 else 1 }
+    return ordered.map { it.key to it.value.toList() }
 }

@@ -314,7 +314,16 @@ fun CoverImage(
             return@LaunchedEffect
         }
         requestedSize = maxPixelSize
-        val loaded = CoverLoader.load(url, maxPixelSize)
+        // 失败重试：旧逻辑只请求一次，超时即长期灰占位
+        // （详情海报/网格灰卡）。有小图先显小图，升级失败
+        // 保留小图不回灰；无图退避重试 3 次。
+        var loaded = CoverLoader.load(url, maxPixelSize)
+        var attempt = 0
+        while (loaded == null && attempt < 3) {
+            delay(if (attempt == 0) 2000 else 5000)
+            loaded = CoverLoader.load(url, maxPixelSize)
+            attempt++
+        }
         if (loaded != null) {
             bitmap = loaded
             fadedIn = true
@@ -502,12 +511,49 @@ fun DramaCard(
     }
 }
 
+/**
+ * TV 初始焦点一次性守卫：同一守卫只许请求一次焦点。
+ * 切分类/切形态（网格/行式/榜单）时首卡是新挂载，
+ * tvInitialFocus 的 effect 会重跑、抢走分类胶囊焦点；
+ * 守卫在 HomeScreen 层持有、跨挂载存活，首卡只在
+ * 进首页第一次上屏时落焦，之后重挂载一律不抢。
+ * consumed 是普通字段非 snapshot 状态：消费不触发
+ * 重组，首卡 modifier 不因守卫翻转而新挂载再抢焦；
+ * 详情返回恢复原卡时守卫预先消费（见 HomeScreen），
+ * 恢复标记清空与首卡 modifier 切换彻底解耦。
+ */
+private class TvInitialFocusGuard {
+    var consumed: Boolean = false
+}
+
+private fun Modifier.tvInitialFocusOnce(
+    guard: TvInitialFocusGuard,
+): Modifier = composed {
+    val isTv = LocalIsTv.current
+    val requester = remember { FocusRequester() }
+    LaunchedEffect(isTv) {
+        if (isTv && !guard.consumed) {
+            guard.consumed = true
+            // 同 tvInitialFocus：首帧目标可能还没进组合，
+            // 立即请求失败隔一帧重试一次，不无限抢焦
+            if (runCatching { requester.requestFocus() }.isFailure) {
+                delay(80)
+                runCatching { requester.requestFocus() }
+            }
+        }
+    }
+    this.focusRequester(requester)
+}
+
 @Composable
 fun EmptyState(
     text: String,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
     description: String = "",
+    // TV 初始焦点等调用方修饰符，只作用于动作钮；
+    // 默认无，其它调用方/手机不变
+    actionModifier: Modifier = Modifier,
 ) {
     Column(Modifier.fillMaxSize().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -526,7 +572,7 @@ fun EmptyState(
         }
         if (actionLabel != null && onAction != null) {
             Spacer(Modifier.height(20.dp))
-            Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))
+            Box(actionModifier.tvFocusHighlight(RoundedCornerShape(50))
                 .glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = true)
                 .clickable { onAction() }
                 .padding(horizontal = 20.dp, vertical = 12.dp)) {
@@ -782,7 +828,10 @@ fun HomeScreen(
     searchSuggestions: List<String> = emptyList(),
     onQueryChange: (String) -> Unit = {},
     shortVideoMode: Boolean = false,
-    /** TV tvOS 行式墙：继续观看/收藏行（现有数据，不新增请求）。 */
+    /** TV 首页布局设置（我的设置）：true 网格 / false 行式 */
+    tvHomeGrid: Boolean = true,
+    /** TV 行式墙收藏行（现有数据，不新增请求）；
+     *  historyDramas 首页已不用（无继续观看行），保留参数兼容调用方。 */
     historyDramas: List<UiDrama> = emptyList(),
     favoriteDramas: List<UiDrama> = emptyList(),
     onShortVideoAction: (UiDrama, String, String, (String) -> Unit) -> Unit =
@@ -874,6 +923,32 @@ fun HomeScreen(
             HomeGridStateCache.restorePending = false
         }
     }
+    // TV 初始焦点守卫（见 TvInitialFocusGuard）：首页
+    // 网格/行式/榜单/空态共用一只，进首页只落一次焦，
+    // 切分类/切形态首卡重挂载不抢分类胶囊。详情返回
+    // 待恢复原卡时预先消费：恢复标记 600ms 后清空、
+    // 首卡 modifier 随之切换也不再请求，焦点稳在原卡
+    // （恢复消费与 modifier 解耦）。恢复卡本身另设
+    // 守卫（按恢复 id 重建）：落焦一次后懒列表滚出
+    // 再滚回重挂载不回抢。搜索结果按查询词另设守卫，
+    // 每次新搜索仍落首卡；搜索页入口态（清除历史/
+    // 无模块空态）按进入搜索会话另设一只。
+    val homeInitialFocusGuard = remember {
+        TvInitialFocusGuard().apply {
+            consumed = restoreFocusId.isNotEmpty()
+        }
+    }
+    val restoreFocusGuard = remember(restoreFocusId) {
+        TvInitialFocusGuard()
+    }
+    val searchInitialFocusGuard = remember(searchQuery) {
+        TvInitialFocusGuard().apply {
+            consumed = restoreFocusId.isNotEmpty()
+        }
+    }
+    val searchEntryFocusGuard = remember(searching) {
+        TvInitialFocusGuard()
+    }
     fun openFromHome(drama: UiDrama) {
         HomeGridStateCache.lastOpenedId = drama.id
         HomeGridStateCache.restorePending = true
@@ -895,23 +970,10 @@ fun HomeScreen(
         HomeGridStateCache.ranking("$sourceId|$selectedRankingBoardId")
     }
     val searchGridState = remember { HomeGridStateCache.search() }
-    // TV tvOS 首页：默认 hero + 横向行式墙；点分类进网格浏览，
-    // 页头钮可切回行式。hero 跟随当前聚焦卡（无聚焦用首条，
-    // 数据只用模块现有列表，不合成内容）
-    var tvBrowseGrid by remember(sourceId) { mutableStateOf(false) }
-    var tvHeroDrama by remember(sourceId) {
-        mutableStateOf<UiDrama?>(null)
-    }
-    // hero 跟随防抖：焦点快速横移时不逐格换全幅大图，
-    // 停稳 280ms 才切，横移过程零 hero 重组/解码
-    var tvHeroPending by remember(sourceId) {
-        mutableStateOf<UiDrama?>(null)
-    }
-    LaunchedEffect(tvHeroPending) {
-        val target = tvHeroPending ?: return@LaunchedEffect
-        kotlinx.coroutines.delay(280)
-        tvHeroDrama = target
-    }
+    // TV 首页（用户 2026-12-16）：不要大海报 hero、不要
+    // 继续观看行，分类行下直接网格推荐（默认网格，页头
+    // 钮可切行式墙）；点分类同样落网格浏览
+    val tvBrowseGrid = tvHomeGrid
     val tvRowsState = remember { HomeGridStateCache.rows() }
     // 独立搜索页（2.1）：推入式全屏，返回键先退搜索页不退首页
     BackHandler(enabled = searching) { searching = false }
@@ -920,18 +982,23 @@ fun HomeScreen(
     // 上/下一个并把胶囊行滚到选中项。329 合并去重口径不变：
     // 类别按模块原样原序在前、榜单在后，同名只留类别，
     // 类别/榜单各自内部也按 id+名称去重防重复 key。
-    val chipCategories = remember(categories) {
-        categories.filter { it.name.isNotBlank() }
+    val chipCategories = remember(categories, isTv) {
+        categories.filter {
+                it.name.isNotBlank() &&
+                    // TV 首页不显示热播榜类别（用户要求删除）
+                    !(isTv && it.name.contains("热播榜"))
+            }
             .distinctBy { it.id }
             .distinctBy { it.name.trim() }
     }
-    val chipBoards = remember(rankingBoards, chipCategories) {
+    val chipBoards = remember(rankingBoards, chipCategories, isTv) {
         val categoryNames = chipCategories
             .map { it.name.trim() }.toSet()
         rankingBoards
             .filter {
                 it.name.isNotBlank() &&
-                    it.name.trim() !in categoryNames
+                    it.name.trim() !in categoryNames &&
+                    !(isTv && it.name.contains("热播榜"))
             }
             .distinctBy { it.id }
             .distinctBy { it.name.trim() }
@@ -1300,8 +1367,10 @@ fun HomeScreen(
                 // tvFocusHighlight，免双环双放大
                 items(chipCategories, key = { "cat:" + it.id }) { c ->
                     GlassChip(c.name, selected = !showRankings && c.id == selectedCategoryId, dense = true) {
+                        // 用户已用遥控点分类，焦点归用户：
+                        // 消费初始守卫，新分类首卡挂载不抢胶囊
+                        homeInitialFocusGuard.consumed = true
                         // TV 点分类进网格浏览形态
-                        if (isTv) tvBrowseGrid = true
                         if (!showRankings && c.id == selectedCategoryId) onRefresh()
                         else { showRankings = false; onCategory(c) }
                     }
@@ -1312,6 +1381,9 @@ fun HomeScreen(
                         selected = showRankings && b.id == selectedRankingBoardId,
                         dense = true,
                     ) {
+                        // 同分类胶囊：点榜单后榜单首卡/空态
+                        // 挂载不抢胶囊焦点
+                        homeInitialFocusGuard.consumed = true
                         showRankings = true
                         onSelectRankingBoard(b.id)
                     }
@@ -1319,7 +1391,10 @@ fun HomeScreen(
             }
             Spacer(Modifier.height(if (isTv) 4.dp else 8.dp))
         }
-        if (warning.isNotBlank()) {
+        // TV 加载更多失败不压类别行，改底部小条（见下）
+        if (warning.isNotBlank() &&
+            !(isTv && warning.startsWith("加载更多失败"))
+        ) {
             // 错误卡 + 重试（对照 iOS stationContent errorText 卡片）
             Row(
                 Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
@@ -1355,21 +1430,12 @@ fun HomeScreen(
                         ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        sourceName.ifBlank { "绿果视频" },
-                        fontSize = 20.sp, fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
+                    // 源名已挪到顶部导航栏同排左侧液态玻璃
+                    // 胶囊（MainActivity），此处不再重复显示
                     Box(Modifier.weight(1f)) {
-                        // 分类胶囊并入页头一行，行式墙首屏
-                        // 不再被 hero 下的分类行吃掉一整行高
+                        // 分类胶囊并入页头一行，省一整行高给推荐
                         if (!shortVideoMode) HomeChips()
                     }
-                    GlassChip(
-                        if (tvBrowseGrid) "行式" else "网格",
-                        dense = true,
-                    ) { tvBrowseGrid = !tvBrowseGrid }
                     HomeHeader(showTitle = false, compact = true)
                 }
             } else {
@@ -1432,6 +1498,11 @@ fun HomeScreen(
                 }
                 if (tvSearchKeyboardOpen) {
                     Spacer(Modifier.height(12.dp))
+                    // 清除历史后清除钮/历史胶囊卸载、焦点
+                    // 无处落：以历史有无为 key 重挂载键盘，
+                    // 首键初始焦点把焦点接回。键盘无内部
+                    // 状态、query 外部持有，重挂载无副作用
+                    key(searchHistory.isEmpty()) {
                     TvLetterKeyboard(
                         query = query,
                         onQueryChange = {
@@ -1446,6 +1517,7 @@ fun HomeScreen(
                         modifier = Modifier.fillMaxWidth()
                             .padding(horizontal = 16.dp),
                     )
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
             } else {
@@ -1517,6 +1589,8 @@ fun HomeScreen(
                 !hasModule -> EmptyState(
                     "还没有可用的站源模块，先去「资源」页安装。",
                     "去资源页", onOpenResources,
+                    actionModifier = Modifier
+                        .tvInitialFocusOnce(searchEntryFocusGuard),
                 )
                 searchQuery.isEmpty() -> {
                     if (searchHistory.isEmpty()) {
@@ -1543,7 +1617,23 @@ fun HomeScreen(
                                 onClick = onClearSearchHistory,
                                 modifier = Modifier
                                     .heightIn(min = 44.dp)
-                                    .tvFocusHighlight(RoundedCornerShape(50)),
+                                    .tvFocusHighlight(RoundedCornerShape(50))
+                                    // 键盘开着时初始焦点归键盘
+                                    // 首键，清除钮不抢（防误清）；
+                                    // 键盘收起且历史区上屏时才
+                                    // 落清除钮，一次性守卫防
+                                    // 重挂载回抢
+                                    .then(
+                                        if (isTv &&
+                                            !tvSearchKeyboardOpen
+                                        ) {
+                                            Modifier.tvInitialFocusOnce(
+                                                searchEntryFocusGuard,
+                                            )
+                                        } else {
+                                            Modifier
+                                        },
+                                    ),
                             ) {
                                 Text("清除", fontSize = 12.sp)
                             }
@@ -1634,8 +1724,14 @@ fun HomeScreen(
                         fontWeight = FontWeight.SemiBold)
                     Text(searchError, fontSize = 13.sp,
                         color = MaterialTheme.colorScheme.error)
+                    // 搜后键盘收起、转圈期无焦点：失败
+                    // 重试上屏即落焦可直接确认重试；key
+                    // 只认查询词，错误文案更新不重抢。
+                    // 每次失败重试钮都是新挂载（转圈期
+                    // 卸载），故不用一次性守卫
                     Box(Modifier.heightIn(min = 44.dp)
                         .tvFocusHighlight(RoundedCornerShape(50))
+                        .tvInitialFocus(searchQuery)
                         .clip(RoundedCornerShape(50))
                         .background(
                             MaterialTheme.colorScheme.primary
@@ -1651,7 +1747,16 @@ fun HomeScreen(
                 }
                 searchResults.isEmpty() -> EmptyState(
                     "没有找到相关内容",
+                    // TV 空态给可聚焦动作并落初始焦点，
+                    // 不让焦点丢在转圈卸载处；点开键盘
+                    // 首键接焦。手机保持纯文案不变
+                    if (isTv) "重新搜索" else null,
+                    // 手机 actionLabel 为 null 动作钮不渲染，
+                    // 此 lambda 不会被点到
+                    { if (isTv) tvSearchKeyboardOpen = true },
                     description = "换个关键词试试。",
+                    actionModifier = Modifier
+                        .tvInitialFocus(searchQuery),
                 )
                 // iOS 结果网格：adaptive min 104、列距 12、行距 14、
                 // 格子固定 2:3（同首页网格 DramaCell）
@@ -1707,12 +1812,19 @@ fun HomeScreen(
                             drama, blurCover = blurCovers,
                             modifier = when {
                                 // 搜后收键盘，焦点落首卡直接选片；
-                                // 返回详情落回原卡
+                                // 返回详情落回原卡。首卡走按
+                                // 查询词的一次性守卫：恢复时
+                                // 预消费，恢复标记清空后
+                                // modifier 切换不抢原卡；结果
+                                // 重挂载（滚出滚回）不回抢
                                 drama.id == restoreFocusId ->
-                                    Modifier.tvInitialFocus(drama.id)
-                                isTv && index == 0 &&
-                                    restoreFocusId.isEmpty() ->
-                                    Modifier.tvInitialFocus(searchQuery)
+                                    Modifier.tvInitialFocusOnce(
+                                        restoreFocusGuard,
+                                    )
+                                isTv && index == 0 ->
+                                    Modifier.tvInitialFocusOnce(
+                                        searchInitialFocusGuard,
+                                    )
                                 else -> Modifier
                             },
                         ) { openFromHome(drama) }
@@ -1720,11 +1832,16 @@ fun HomeScreen(
                     if (searchHasMore) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             Box(Modifier.fillMaxWidth(), Alignment.Center) {
-                                if (searchLoadingMore) {
+                                if (searchLoadingMore && !isTv) {
                                     CircularProgressIndicator()
                                 } else {
                                     // iOS 加载更多：minH 44、primary .06
-                                    // 胶囊、subheadline 15
+                                    // 胶囊、subheadline 15。TV 按钮
+                                    // 常驻：转圈替换按钮会卸载焦点
+                                    // 节点丢焦，改内嵌转圈+点击
+                                    // 无-op（不用 clickable
+                                    // enabled=false，那同样摘焦点），
+                                    // 焦点全程不丢；手机保持原样
                                     Box(Modifier.fillMaxWidth()
                                         .heightIn(min = 44.dp)
                                         .tvFocusHighlight(RoundedCornerShape(50))
@@ -1734,9 +1851,36 @@ fun HomeScreen(
                                                 .copy(alpha = 0.06f),
                                             RoundedCornerShape(50),
                                         )
-                                        .clickable { onLoadMoreSearch() },
+                                        .clickable {
+                                            if (!searchLoadingMore) {
+                                                onLoadMoreSearch()
+                                            }
+                                        },
                                         contentAlignment = Alignment.Center) {
-                                        Text("加载更多", fontSize = 15.sp)
+                                        if (searchLoadingMore) {
+                                            Row(
+                                                verticalAlignment =
+                                                    Alignment
+                                                        .CenterVertically,
+                                                horizontalArrangement =
+                                                    Arrangement
+                                                        .spacedBy(8.dp),
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    Modifier.size(18.dp),
+                                                    strokeWidth = 2.dp,
+                                                )
+                                                Text(
+                                                    "加载更多",
+                                                    fontSize = 15.sp,
+                                                )
+                                            }
+                                        } else {
+                                            Text(
+                                                "加载更多",
+                                                fontSize = 15.sp,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -2045,155 +2189,23 @@ fun HomeScreen(
         } else if (isTv && !tvBrowseGrid && !showRankings &&
             items.isNotEmpty() && hasModule
         ) {
-            // TV tvOS 首页：hero 大海报（聚焦条/首条）+ 分类行
-            // + 横向行式海报墙。继续观看/收藏只在非短视频模式
-            // 出现（短剧/短视频严格区分不串行）；行数据全是
-            // 现有列表，不新增源请求、不合成分类
-            val hero = remember(
-                tvHeroDrama, items, historyDramas, favoriteDramas,
-            ) {
-                tvHeroDrama?.takeIf { h ->
-                    items.any { it.id == h.id } ||
-                        historyDramas.any { it.id == h.id } ||
-                        favoriteDramas.any { it.id == h.id }
-                } ?: items.first()
-            }
+            // TV 行式墙：收藏（非短视频）+ 当前分类推荐行；
+            // 无 hero 大海报、无继续观看行（用户拍板），
+            // 行数据全是现有列表，不新增源请求、不合成分类
             LazyColumn(
                 state = tvRowsState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 32.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                item(key = "tv-hero") {
-                    Box(
-                        Modifier.fillMaxWidth().height(210.dp)
-                            .clip(RoundedCornerShape(20.dp)),
-                    ) {
-                        CoverImage(
-                            hero.coverUrl, hero.title,
-                            Modifier.fillMaxSize(),
-                            blur = blurCovers, maxPixelSize = 720,
-                            fade = false,
-                            alignment = Alignment.TopCenter,
-                        )
-                        Box(
-                            Modifier.fillMaxSize().drawWithCache {
-                                val brush = Brush.verticalGradient(
-                                    listOf(
-                                        Color.Transparent,
-                                        Color.Black.copy(alpha = 0.88f),
-                                    ),
-                                    startY = size.height * 0.35f,
-                                    endY = size.height,
-                                )
-                                onDrawBehind { drawRect(brush) }
-                            },
-                        )
-                        Column(
-                            Modifier.align(Alignment.BottomStart)
-                                .fillMaxWidth(0.72f)
-                                .padding(start = 32.dp, bottom = 18.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                hero.title.ifBlank { "短剧" },
-                                color = Color.White, fontSize = 30.sp,
-                                lineHeight = 36.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val heroMeta = listOf(
-                                hero.score.takeIf { it.isNotBlank() }
-                                    ?.let { "评分 $it" } ?: "",
-                                hero.year,
-                                if (hero.totalEpisodes > 0) {
-                                    "共 ${hero.totalEpisodes} 集"
-                                } else {
-                                    ""
-                                },
-                                hero.author.takeIf { it.isNotBlank() }
-                                    ?.let { "@$it" } ?: "",
-                            ).filter { it.isNotBlank() }
-                                .joinToString(" · ")
-                            if (heroMeta.isNotBlank()) {
-                                Text(
-                                    heroMeta, color = Color.White
-                                        .copy(alpha = 0.85f),
-                                    fontSize = 15.sp, maxLines = 1,
-                                )
-                            }
-                            val heroDesc = hero.desc
-                                .ifBlank { hero.tags.joinToString(" · ") }
-                            if (heroDesc.isNotBlank()) {
-                                Text(
-                                    heroDesc, color = Color.White
-                                        .copy(alpha = 0.88f),
-                                    fontSize = 14.sp, lineHeight = 19.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Row(
-                                horizontalArrangement =
-                                    Arrangement.spacedBy(12.dp),
-                            ) {
-                                Box(
-                                    Modifier.tvFocusHighlight(
-                                        RoundedCornerShape(50),
-                                    ).clip(RoundedCornerShape(50))
-                                        .background(Color.White)
-                                        .clickable {
-                                            val idx = items.indexOfFirst {
-                                                it.id == hero.id
-                                            }
-                                            if (shortVideoMode &&
-                                                idx >= 0
-                                            ) {
-                                                openCard(hero, idx)
-                                            } else {
-                                                onPlayFeed(hero, 0L)
-                                            }
-                                        }
-                                        .padding(
-                                            horizontal = 28.dp,
-                                            vertical = 12.dp,
-                                        ),
-                                ) {
-                                    Text(
-                                        "▶ 播放", color = Color.Black,
-                                        fontSize = 16.sp,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                }
-                                Box(
-                                    Modifier.tvFocusHighlight(
-                                        RoundedCornerShape(50),
-                                    ).clip(RoundedCornerShape(50))
-                                        .background(
-                                            Color.White.copy(alpha = 0.22f),
-                                        )
-                                        .clickable { openFromHome(hero) }
-                                        .padding(
-                                            horizontal = 28.dp,
-                                            vertical = 12.dp,
-                                        ),
-                                ) {
-                                    Text(
-                                        "详情", color = Color.White,
-                                        fontSize = 16.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                // 行式墙：一行一个 LazyRow，卡宽 124dp，
-                // 聚焦放大浮起并把 hero 切到聚焦条
+                // 行式墙：一行一个 LazyRow，卡宽 124dp，聚焦放大浮起
                 fun rowItems(
                     title: String,
                     dramas: List<UiDrama>,
+                    // 首行首卡带首页初始焦点守卫（与网格/
+                    // 榜单共用一只）：行式墙作首页第一形态
+                    // 上屏时落焦，切形态/切分类重挂载不抢
+                    initialFocusFirst: Boolean = false,
                     open: (UiDrama, Int) -> Unit,
                 ): List<Pair<String, @Composable () -> Unit>> =
                     if (dramas.isEmpty()) {
@@ -2229,22 +2241,21 @@ fun HomeScreen(
                                                 blurCover = blurCovers,
                                                 modifier = Modifier
                                                     .width(124.dp)
-                                                    .onFocusChanged {
-                                                        if (it.hasFocus) {
-                                                            tvHeroPending =
-                                                                drama
-                                                        }
-                                                    }
                                                     .then(
-                                                        if (drama.id ==
-                                                            restoreFocusId
-                                                        ) {
-                                                            Modifier
-                                                                .tvInitialFocus(
-                                                                    drama.id,
-                                                                )
-                                                        } else {
-                                                            Modifier
+                                                        when {
+                                                            drama.id ==
+                                                                restoreFocusId ->
+                                                                Modifier
+                                                                    .tvInitialFocusOnce(
+                                                                        restoreFocusGuard,
+                                                                    )
+                                                            initialFocusFirst &&
+                                                                index == 0 ->
+                                                                Modifier
+                                                                    .tvInitialFocusOnce(
+                                                                        homeInitialFocusGuard,
+                                                                    )
+                                                            else -> Modifier
                                                         },
                                                     ),
                                             ) { open(drama, index) }
@@ -2257,11 +2268,15 @@ fun HomeScreen(
                 val tvRows = mutableListOf<
                     Pair<String, @Composable () -> Unit>,
                 >()
+                // 初始焦点只给第一个非空行的首卡：
+                // 收藏行在场归收藏行，否则归推荐行
+                val favoritesRowShown = !shortVideoMode &&
+                    favoriteDramas.isNotEmpty()
                 if (!shortVideoMode) {
-                    tvRows += rowItems("继续观看", historyDramas) {
-                        drama, _ -> openFromHome(drama)
-                    }
-                    tvRows += rowItems("收藏", favoriteDramas) {
+                    tvRows += rowItems(
+                        "收藏", favoriteDramas,
+                        initialFocusFirst = favoritesRowShown,
+                    ) {
                         drama, _ -> openFromHome(drama)
                     }
                 }
@@ -2274,6 +2289,7 @@ fun HomeScreen(
                         }?.name?.let { "$it · 推荐" } ?: "推荐"
                     },
                     items,
+                    initialFocusFirst = !favoritesRowShown,
                 ) { drama, index -> openCard(drama, index) }
                 items(tvRows, key = { it.first }) { row -> row.second() }
             }
@@ -2291,14 +2307,23 @@ fun HomeScreen(
                     Text("正在加载榜单…", fontSize = 14.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                // 榜单空态动作钮带首页初始守卫：作第一
+                // 形态上屏时落焦，点胶囊切进来时守卫已
+                // 消费不抢胶囊。点重试/刷新重开守卫，
+                // 加载完首卡（或仍空态钮）接回焦点，
+                // 不丢在骨架/转圈卸载处
                 rankingError.isNotBlank() && rankingItems.isEmpty() ->
                     EmptyState(rankingError, "重试", {
+                        homeInitialFocusGuard.consumed = false
                         onSelectRankingBoard(selectedRankingBoardId)
-                    })
+                    }, actionModifier = Modifier
+                        .tvInitialFocusOnce(homeInitialFocusGuard))
                 rankingItems.isEmpty() -> EmptyState(
                     "这个榜单暂时没有内容", "刷新", {
+                        homeInitialFocusGuard.consumed = false
                         onSelectRankingBoard(selectedRankingBoardId)
-                    })
+                    }, actionModifier = Modifier
+                        .tvInitialFocusOnce(homeInitialFocusGuard))
                 else -> LazyVerticalStaggeredGrid(
                     StaggeredGridCells.Fixed(columns), Modifier.fillMaxSize(),
                     state = rankingGridState,
@@ -2333,12 +2358,20 @@ fun HomeScreen(
                             DramaCard(
                                 item.drama, blurCover = blurCovers,
                                 variableRatio = true,
-                                modifier = if (
-                                    item.drama.id == restoreFocusId
-                                ) {
-                                    Modifier.tvInitialFocus(item.drama.id)
-                                } else {
-                                    Modifier
+                                // 榜单首卡带首页初始守卫（与
+                                // 网格/行式共用一只）：点榜单
+                                // 胶囊切进来不抢胶囊，恢复
+                                // 原卡优先且守卫已预消费
+                                modifier = when {
+                                    item.drama.id == restoreFocusId ->
+                                        Modifier.tvInitialFocusOnce(
+                                            restoreFocusGuard,
+                                        )
+                                    isTv && index == 0 ->
+                                        Modifier.tvInitialFocusOnce(
+                                            homeInitialFocusGuard,
+                                        )
+                                    else -> Modifier
                                 },
                             ) { openFromHome(item.drama) }
                         }
@@ -2349,6 +2382,10 @@ fun HomeScreen(
             !hasModule && items.isEmpty() && !loading -> EmptyState(
                 "还没有可用的站源模块",
                 "去资源页", onOpenResources,
+                // 空态动作钮带首页初始守卫落焦，
+                // 遥控进首页即可确认去资源页
+                actionModifier = Modifier
+                    .tvInitialFocusOnce(homeInitialFocusGuard),
                 // 379 TV 资源页无「从 URL 安装/内置示例模块」
                 // 入口，文案按 isTv 分开不指向不存在入口
                 description = if (isTv) {
@@ -2360,8 +2397,17 @@ fun HomeScreen(
             loading && items.isEmpty() -> HomeSkeletonGrid(columns, 8.dp)
             items.isEmpty() -> EmptyState(
                 "这个分类暂时没有内容",
-                "刷新", onRefresh,
+                // 点刷新重开初始守卫：加载完首卡（或
+                // 仍空态钮）接回焦点，不丢在骨架卸载处；
+                // 点分类胶囊切到空分类时守卫已消费，
+                // 空态钮挂载不抢胶囊
+                "刷新", {
+                    homeInitialFocusGuard.consumed = false
+                    onRefresh()
+                },
                 description = "换个分类看看。",
+                actionModifier = Modifier
+                    .tvInitialFocusOnce(homeInitialFocusGuard),
             )
             // TV 无竖滑手势通路，推荐流在电视上落网格（遥控选片）
             mode == HomeMode.FEED && !isTv -> {
@@ -2675,20 +2721,38 @@ fun HomeScreen(
                     }
                     DramaCard(
                         drama, blurCover = blurCovers,
-                        modifier = if (drama.id == restoreFocusId) {
-                            Modifier.tvInitialFocus(drama.id)
-                        } else {
-                            Modifier
+                        modifier = when {
+                            drama.id == restoreFocusId ->
+                                Modifier.tvInitialFocusOnce(
+                                    restoreFocusGuard,
+                                )
+                            // TV 首页无 hero 后初始焦点落网格
+                            // 首卡，进首页即可遥控选片。走
+                            // 一次性守卫而非 key：切分类/
+                            // 切形态首卡新挂载 effect 重跑
+                            // 也不抢分类胶囊；详情返回恢复
+                            // 原卡时守卫预消费，恢复标记
+                            // 清空后 modifier 切换不回抢
+                            isTv && index == 0 ->
+                                Modifier.tvInitialFocusOnce(
+                                    homeInitialFocusGuard,
+                                )
+                            else -> Modifier
                         },
                     ) { openCard(drama, index) }
                 }
                 if (hasMore) item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(Modifier.fillMaxWidth(), Alignment.Center) {
-                        if (loading) {
+                        if (loading && !isTv) {
                             if (!pullSpinnerVisible) {
                                 CircularProgressIndicator()
                             }
                         }
+                        // TV 按钮常驻：转圈替换按钮会卸载
+                        // 焦点节点丢焦，改内嵌转圈+点击
+                        // 无-op（不用 clickable
+                        // enabled=false，那同样摘焦点），
+                        // 加载全程焦点不丢；手机保持原样
                         else Box(Modifier.fillMaxWidth()
                             .heightIn(min = 44.dp)
                             .tvFocusHighlight(RoundedCornerShape(50))
@@ -2698,21 +2762,68 @@ fun HomeScreen(
                                     .copy(alpha = 0.06f),
                                 RoundedCornerShape(50),
                             )
-                            .clickable { onLoadMore() },
+                            .clickable {
+                                if (!loading) onLoadMore()
+                            },
                             contentAlignment = Alignment.Center) {
                             // 340 失败后按钮变重试入口（自动
                             // 触发已停，手动点这里再拉）
-                            Text(
-                                if (warning.startsWith("加载更多失败")) {
-                                    "重试加载更多"
-                                } else {
-                                    "加载更多"
-                                },
-                                fontSize = 15.sp,
-                            )
+                            if (loading && !pullSpinnerVisible) {
+                                Row(
+                                    verticalAlignment =
+                                        Alignment.CenterVertically,
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(8.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Text(
+                                        "加载更多", fontSize = 15.sp,
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    if (warning.startsWith(
+                                            "加载更多失败",
+                                        )
+                                    ) {
+                                        "重试加载更多"
+                                    } else {
+                                        "加载更多"
+                                    },
+                                    fontSize = 15.sp,
+                                )
+                            }
                         }
                     }
                 }
+            }
+        }
+        // TV 加载更多失败底部小条：不压类别行，可聚焦重试
+        if (isTv && warning.startsWith("加载更多失败")) {
+            Row(
+                Modifier.align(Alignment.BottomCenter)
+                    .padding(bottom = 20.dp)
+                    .glassSurface(
+                        RoundedCornerShape(50),
+                        elevation = 4.dp, dense = true,
+                    )
+                    .padding(start = 20.dp, end = 8.dp,
+                        top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "加载更多失败，网络或源超时",
+                    fontSize = 14.sp, color = Color.White,
+                )
+                Spacer(Modifier.width(12.dp))
+                TextButton(
+                    onClick = onLoadMore,
+                    modifier = Modifier
+                        .tvFocusHighlight(RoundedCornerShape(50)),
+                ) { Text("重试") }
             }
         }
         // 354 下拉刷新指示悬浮内容区顶部（不占布局、不挡触摸）
@@ -3845,7 +3956,13 @@ private fun ShortSheetShell(
                     onClick = { close() },
                     modifier = Modifier
                         .tvFocusHighlight(RoundedCornerShape(50))
-                        .tvInitialFocus(title),
+                        // key 用 Unit 不认 title：评论总数
+                        // 异步回填改标题（评论→评论 N）/
+                        // 个人页作者名到位都会改 title，
+                        // 以 title 为 key 会重跑请求把焦点
+                        // 从评论行拽回关闭钮。只在 sheet
+                        // 挂载时落一次焦
+                        .tvInitialFocus(),
                 ) { Text("关闭") }
             }
             content()
@@ -4012,6 +4129,10 @@ private fun ShortCommentSheet(
                 if (items.isEmpty() && !loading) {
                     TextButton(
                         onClick = { loadPage(0L, append = false) },
+                        // TV 焦点环：与关闭钮同口径，
+                        // 遥控移焦到重试看得见落点
+                        modifier = Modifier
+                            .tvFocusHighlight(RoundedCornerShape(50)),
                     ) { Text("重试") }
                 }
             }

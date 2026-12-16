@@ -176,7 +176,10 @@ fun CastSheet(
                 }
                 TextButton(
                     onClick = onDismiss,
-                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50)),
+                    // TV 打开先落关闭（安全钮）；设备列表异步
+                    // 到达不再抢焦，用户方向键下移选设备
+                    modifier = Modifier.tvInitialFocus()
+                        .tvFocusHighlight(RoundedCornerShape(50)),
                 ) { Text("关闭") }
             }
             when {
@@ -191,18 +194,12 @@ fun CastSheet(
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                else -> devices.forEachIndexed { index, device ->
+                else -> devices.forEach { device ->
                     Row(
                         Modifier.fillMaxWidth()
                             .heightIn(min = 48.dp)
-                            // TV 遥控：首台初始焦点 + 焦点高亮
-                            .then(
-                                if (index == 0) {
-                                    Modifier.tvInitialFocus(device.controlUrl)
-                                } else {
-                                    Modifier
-                                }
-                            )
+                            // TV 遥控：只给焦点高亮，不挂初始
+                            // 焦点（初始归关闭，设备到达不抢焦）
                             .tvFocusHighlight(RoundedCornerShape(12.dp))
                             .semantics {
                                 role = Role.Button

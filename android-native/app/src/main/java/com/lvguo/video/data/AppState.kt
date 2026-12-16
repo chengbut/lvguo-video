@@ -10,6 +10,7 @@ import com.lvguo.video.module.CatalogCategory
 import com.lvguo.video.module.ChapterItem
 import com.lvguo.video.module.DanmakuItem
 import com.lvguo.video.module.DramaItem
+import com.lvguo.video.module.DramaPage
 import com.lvguo.video.module.ModuleEngine
 import com.lvguo.video.module.ModuleException
 import com.lvguo.video.module.ModuleJson
@@ -672,6 +673,9 @@ class AppState(context: Context) {
     // 重试打模块；成功/切类别/刷新清零
     private var homeLoadMoreFailures = 0
     private var homeLoadMoreRetryAtMs = 0L
+    // TV 分页节流：上次 loadMore 发起时刻，两次间隔不足
+    // 1.5s 不重复打源（网格多卡 LaunchedEffect 并发触发）
+    private var homeLoadMoreLastAtMs = 0L
     private var searchGeneration = 0
     // 305 搜索/建议任务句柄：新请求取消旧的，阻塞调用走
     // runInterruptible 才能真正中断 future.get 腾池位
@@ -2120,6 +2124,13 @@ class AppState(context: Context) {
         if (System.currentTimeMillis() < homeLoadMoreRetryAtMs) {
             return
         }
+        // TV 节流：预取提前量大、多卡同时触发，1.5s 内只放一路
+        if (tvDevice && System.currentTimeMillis() -
+            homeLoadMoreLastAtMs < 1_500L
+        ) {
+            return
+        }
+        homeLoadMoreLastAtMs = System.currentTimeMillis()
         val generation = homeGeneration
         val categoryId = effectiveHomeCategoryId()
         homeLoading = true
@@ -2140,17 +2151,47 @@ class AppState(context: Context) {
                 } else {
                     null
                 }
-                val page = runInterruptible(Dispatchers.IO) {
-                    if (shortOfficial) {
-                        engine.recommendations(
-                            "shortVideo",
-                            JSONObject()
-                                .put("offset", homePage * 20)
-                                .put("seen", seenNow ?: JSONArray()),
-                            seenNow ?: JSONArray(),
+                // TV 加载更多超时自动重试一次（退避 1.2s），
+                // 冷却类错误不重试，仍失败才走下方退避提示
+                var attempt = 0
+                lateinit var page: DramaPage
+                while (true) {
+                    try {
+                        page = runInterruptible(Dispatchers.IO) {
+                            if (shortOfficial) {
+                                engine.recommendations(
+                                    "shortVideo",
+                                    JSONObject()
+                                        .put("offset", homePage * 20)
+                                        .put(
+                                            "seen",
+                                            seenNow ?: JSONArray(),
+                                        ),
+                                    seenNow ?: JSONArray(),
+                                )
+                            } else {
+                                engine.catalogPage(
+                                    nextPage, categoryId,
+                                )
+                            }
+                        }
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val msg = e.message ?: ""
+                        if (!tvDevice || attempt >= 1 ||
+                            generation != homeGeneration ||
+                            msg.contains("冷却") ||
+                            msg.contains("频繁")
+                        ) {
+                            throw e
+                        }
+                        attempt++
+                        DiaryStore.add(
+                            "TV 加载更多失败自动重试一次：$msg",
                         )
-                    } else {
-                        engine.catalogPage(nextPage, categoryId)
+                        delay(1_200L)
                     }
                 }
                 if (generation != homeGeneration) return@launch
@@ -2205,7 +2246,8 @@ class AppState(context: Context) {
                     val backoffMs = minOf(
                         3_000L shl (homeLoadMoreFailures - 1)
                             .coerceAtMost(4),
-                        30_000L,
+                        // TV 底部小条手动重试别等太久，封顶 5s
+                        if (tvDevice) 5_000L else 30_000L,
                     )
                     homeLoadMoreRetryAtMs =
                         System.currentTimeMillis() + backoffMs
@@ -5336,6 +5378,7 @@ class AppState(context: Context) {
         settingsStore.put("videoFit", next.videoFit)
         settingsStore.put("autoAdvance", next.autoAdvance)
         settingsStore.put("diaryUploadEnabled", next.diaryUploadEnabled)
+        settingsStore.put("tvHomeGrid", next.tvHomeGrid)
         settingsStore.put("diaryUploadRepo", next.diaryUploadRepo)
         settingsStore.put("danmakuEnabled", next.danmakuEnabled)
         val danmaku = next.danmakuPrefs
@@ -5558,6 +5601,7 @@ class AppState(context: Context) {
         diaryUploadEnabled = settingsStore.getBoolean(
             "diaryUploadEnabled", tvDevice,
         ),
+        tvHomeGrid = settingsStore.getBoolean("tvHomeGrid", true),
         diaryUploadRepo = settingsStore.getString("diaryUploadRepo", "")
             .trim().ifEmpty { "chengbut/lvguo-diary" },
         danmakuEnabled = settingsStore.getBoolean("danmakuEnabled", true),
