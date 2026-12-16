@@ -13,9 +13,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -102,6 +102,9 @@ object CoverLoader {
     @Volatile
     private var prefetchSemaphore = Semaphore(PREFETCH_CONCURRENCY)
     private val storesSinceTrim = AtomicInteger(0)
+    // 清扫防重入：init 与每落 64 张都可能触发，两路并发清扫
+    // 会互删文件、排序键中途变化（日记#378 闪退根源之一）
+    private val trimming = AtomicBoolean(false)
 
     /** App 启动时调一次：定磁盘目录 + 后台清扫超限（对齐 iOS init）。 */
     fun init(context: Context) {
@@ -206,31 +209,19 @@ object CoverLoader {
                     fromDisk = false
                 }
                 val data = bytes ?: continue
-                // 380 解码是 CPU 活，走 Default 池不占 IO 池
-                // 线程（旧版在 IO scope 里解，快滑时解码排队
-                // 堵下载/读盘）；信号量仍封顶并发路数
                 bitmap = decodeSemaphore.withPermit {
-                    withContext(Dispatchers.Default) {
-                        downsampled(data, maxPixelSize)
-                    }
+                    downsampled(data, maxPixelSize)
                 }
                 if (bitmap == null && maxPixelSize > 512) {
                     // 大图档解码失败降到小图档再试
                     bitmap = decodeSemaphore.withPermit {
-                        withContext(Dispatchers.Default) {
-                            downsampled(data, 512)
-                        }
+                        downsampled(data, 512)
                     }
                     downgraded = bitmap != null
                 }
                 if (bitmap != null) {
-                    // 解码验过才落盘，坏数据不进磁盘缓存。
-                    // 380 落盘异步：旧版同步写盘完才返回封面，
-                    // 滚动中新封面被写盘 IO 挡在上屏前（掉帧+
-                    // 灰格停留）；异步写失败至多下次重下
-                    if (!fromDisk) {
-                        scope.launch { storeDiskData(url, data) }
-                    }
+                    // 解码验过才落盘，坏数据不进磁盘缓存
+                    if (!fromDisk) storeDiskData(url, data)
                     break
                 }
                 if (fromDisk) {
@@ -299,13 +290,7 @@ object CoverLoader {
                             !inFlight.containsKey("$url#big") &&
                             !isNegativelyCached(url)
                         ) {
-                            // 380 预取按网格档 512 解：旧版 384
-                            // 入缓存后网格请求 512 判定长边
-                            // 不够、再走磁盘二次解码，预取白
-                            // 解一遍还多一次读盘；512 一次到位
-                            // （内存 LRU 有界，单图 RGB_565
-                            // 约 0.75MB 封顶）
-                            load(url, 512)
+                            load(url, 384)
                         }
                     }
                 } finally {
@@ -385,27 +370,41 @@ object CoverLoader {
 
     /** 磁盘层上限约 200MB：超出时按修改时间删最旧（启动后台跑）。 */
     private fun trimDiskCache() {
-        val dir = diskDir ?: return
-        val all = dir.listFiles()?.filter { it.isFile } ?: return
-        // 正在写的唯一 tmp 不计入上限也不删；超过 1 小时的
-        // 孤儿 tmp（进程被杀残留）顺手清掉
-        val now = System.currentTimeMillis()
-        val files = all.filter { file ->
-            if (file.name.endsWith(".tmp")) {
-                if (now - file.lastModified() > 3_600_000L) {
-                    runCatching { file.delete() }
+        if (!trimming.compareAndSet(false, true)) return
+        try {
+            // 清扫是后台维护活，任何异常都不许冒泡闪退
+            runCatching {
+                val dir = diskDir ?: return@runCatching
+                val all = dir.listFiles()?.filter { it.isFile }
+                    ?: return@runCatching
+                // 正在写的唯一 tmp 不计入上限也不删；超过 1 小时的
+                // 孤儿 tmp（进程被杀残留）顺手清掉
+                val now = System.currentTimeMillis()
+                // 先把修改时间/大小快照进值再排序：比较器现读
+                // lastModified 时，并发命中刷新 mtime、落盘改文件
+                // 会让排序键中途变化，TimSort 抛「Comparison method
+                // violates its general contract」未捕获直接闪退
+                // （日记#378 TV 实证；对齐 iOS 先快照口径）
+                val entries = all.mapNotNull { file ->
+                    val modified = file.lastModified()
+                    if (file.name.endsWith(".tmp")) {
+                        if (now - modified > 3_600_000L) {
+                            runCatching { file.delete() }
+                        }
+                        null
+                    } else {
+                        Triple(file, modified, file.length())
+                    }
                 }
-                false
-            } else {
-                true
+                var total = entries.sumOf { it.third }
+                if (total <= diskLimitBytes) return@runCatching
+                for ((file, _, size) in entries.sortedBy { it.second }) {
+                    if (total <= diskLimitBytes) break
+                    if (file.delete()) total -= size
+                }
             }
-        }
-        var total = files.sumOf { it.length() }
-        if (total <= diskLimitBytes) return
-        for (file in files.sortedBy { it.lastModified() }) {
-            if (total <= diskLimitBytes) break
-            val size = file.length()
-            if (file.delete()) total -= size
+        } finally {
+            trimming.set(false)
         }
     }
 
@@ -472,9 +471,7 @@ object CoverLoader {
         val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size, options)
             ?: return null
         val longest = maxOf(bitmap.width, bitmap.height)
-        if (longest <= maxPixelSize * 13 / 10) {
-            return bitmap.preparedForDraw()
-        }
+        if (longest <= maxPixelSize * 13 / 10) return bitmap
         val scale = maxPixelSize.toFloat() / longest
         val scaled = Bitmap.createScaledBitmap(
             bitmap,
@@ -483,19 +480,6 @@ object CoverLoader {
             true,
         )
         if (scaled !== bitmap) bitmap.recycle()
-        return scaled.preparedForDraw()
-    }
-
-    /**
-     * 380 解码线程预上传 GPU：旧版 bitmap 首次绘制时才在
-     * 渲染线程上传纹理，快滑时新封面成批上屏=成批上传
-     * 抢帧。prepareToDraw（API 29+）在后台先备好，
-     * 低 API 跳过（minSdk 26 守卫防 NoSuchMethod）。
-     */
-    private fun Bitmap.preparedForDraw(): Bitmap {
-        if (android.os.Build.VERSION.SDK_INT >= 29) {
-            runCatching { prepareToDraw() }
-        }
-        return this
+        return scaled
     }
 }

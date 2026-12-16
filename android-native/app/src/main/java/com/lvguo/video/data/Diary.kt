@@ -9,7 +9,6 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.lvguo.video.BuildConfig
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -288,17 +287,14 @@ object DiaryUploadTokenStore {
 
 /**
  * 内置受限上报令牌（只限日记仓 Issues 写，泄露可单独吊销）：
- * 密文分片存储，令牌 UTF-8 字节逐字节 XOR 密钥流
- * （keyParts[i % size] xor (i * 31) 的低 8 位），结果 Base64
- * 后切成数片，顺序即拼接顺序；仓库与日志里不落明文。
- * 取令牌一律走 effectiveToken：手动填的优先，无手动令牌时
- * 用内置——日记上报、设备上报、设备拉取、连接检测同口径，
- * 不许再有哪条线只认手填令牌（380 前设备线即因此不显示）。
- * 内置令牌在场即全自动：日记开关视为有效开启（入口隐藏），
- * 设备登记蹭同一开关随之开启。
+ * 密文分片占位，令牌值到位后填入。填法：令牌 UTF-8 字节逐字节
+ * XOR 密钥流（keyParts[i % size] xor (i * 31) 的低 8 位），
+ * 结果 Base64 后切成数片填入 cipherShards，顺序即拼接顺序；
+ * 仓库里不落明文。占位为空时内置令牌为空，行为与旧版一致。
+ * 上报取令牌：手动填的优先，无手动令牌时用内置。
  */
 object BuiltinDiaryToken {
-    // Base64 密文分片，勿填明文（见上方说明）
+    // TODO(令牌到位后填): Base64 密文分片，勿填明文
     private val cipherShards: List<String> = listOf(
         "PUrbEu2S7XrDX/hDobngUZ4A+SO4t5RMyHXzDrPb",
         "mnjAnL1yzVrFONWazF+Hf9hV4YL6OZEywwOlivVg",
@@ -331,9 +327,6 @@ object BuiltinDiaryToken {
     /** 有效令牌：手动优先，其次内置。 */
     fun effectiveToken(context: Context): String =
         DiaryUploadTokenStore.readToken(context).ifEmpty { token() }
-
-    /** 内置令牌是否在场（在场即日记/设备全自动，不看手填）。 */
-    fun hasBuiltin(): Boolean = token().isNotEmpty()
 }
 
 enum class DiaryConnectionState(val label: String, val storedForm: String) {
@@ -464,7 +457,7 @@ class DiaryUploader(
         }
         val blockers = sendBlockers()
         if (blockers.isNotEmpty()) {
-            if (diaryAutoEnabled()) setPending()
+            if (settingsProvider().first) setPending()
             logSkip(blockers)
             return
         }
@@ -504,7 +497,7 @@ class DiaryUploader(
             if (!hasPending && !newVersion) return@launch
             val blockers = sendBlockers()
             if (blockers.isNotEmpty()) {
-                if (diaryAutoEnabled()) setPending()
+                if (settingsProvider().first) setPending()
                 logSkip(blockers)
                 return@launch
             }
@@ -553,17 +546,10 @@ class DiaryUploader(
 
     // MARK: - 发送条件
 
-    /**
-     * 有效开启：手动开关开，或内置令牌在场（内置后入口隐藏、
-     * 全自动，存量开关为关也不卡日记与设备上报）。无内置时
-     * 仍看手动开关，设备登记蹭同一开关。
-     */
-    private fun diaryAutoEnabled(): Boolean =
-        settingsProvider().first || BuiltinDiaryToken.hasBuiltin()
-
     private fun sendBlockers(): List<String> {
+        val (enabled, _) = settingsProvider()
         val blockers = ArrayList<String>()
-        if (!diaryAutoEnabled()) blockers.add("开关未开")
+        if (!enabled) blockers.add("开关未开")
         if (BuiltinDiaryToken.effectiveToken(appContext).isEmpty()) {
             blockers.add("令牌为空")
         }
@@ -849,8 +835,7 @@ class DiaryUploader(
     }
 
     private fun failureReason(e: Exception): String {
-        val upload = e as? DiaryUploadException
-            ?: return "未知错误（${e.javaClass.simpleName}）"
+        val upload = e as? DiaryUploadException ?: return "未知错误"
         upload.transportReason?.let { return it }
         return when (upload.status) {
             401 -> "HTTP 401，令牌无效"
@@ -1104,13 +1089,10 @@ class DiaryUploader(
     // 节流上报一条评论（机器标记+人读行），列表按设备
     // 编号去重取最近一次。不取串号/IMEI/位置/账号名，
     // 编号本机随机生成；不心跳，版本变或隔 6 小时才报。
-    // 用户已定：设备登记蹭日记开关；内置令牌在场时开关
-    // 有效开启、入口隐藏、全自动（diaryAutoEnabled），
-    // 无手填令牌也上报/拉取。令牌一律 effectiveToken。
-    // 上报字段如实披露见 DEVICE_REPORT_DISCLOSURE，
+    // 注意：设备登记目前蹭日记上报开关（sendBlockers 含
+    // 开关检查），是否拆独立开关默认关待用户拍板，未擅改
+    // 开关语义；上报字段如实披露见 DEVICE_REPORT_DISCLOSURE，
     // 设置页文案须与之对齐，不得再写「不带设备信息」。
-    // 失败一律记日记写明原因，不静默；节流只在成功后
-    // 推进，失败本会话退避重试、不被节流锁死。
 
     // 注册表查找/创建单飞：同进程内上报与拉列表并发时只
     // 一条线找/建注册表，防建出两条致列表分裂（跨设备
@@ -1152,213 +1134,73 @@ class DiaryUploader(
             .joinToString(" ").trim()
             .ifEmpty { "Android 设备" }
 
-    // 设备跳过原因每进程只记一条，防每次启动刷屏；
-    // 原因变了（签名不同）再记。
-    private var lastDeviceSkipSignature = ""
-
-    private fun logDeviceSkip(blockers: List<String>) {
-        val signature = blockers.joinToString(",")
-        if (signature == lastDeviceSkipSignature) return
-        lastDeviceSkipSignature = signature
-        DiaryStore.add(
-            "我的设备：跳过上报（${blockers.joinToString("、")}）",
-        )
-    }
-
-    /**
-     * 启动节流上报本机（后台调用）。令牌走 effectiveToken：
-     * 无手填、只有内置令牌也照常上报。被开关/令牌/仓库
-     * 拦下记日记写明原因，不静默。节流（同版本 6 小时）
-     * 只认成功记录且绑仓库：换仓库不被旧节流锁死；
-     * 失败不推进节流，瞬时失败本会话退避重试至多 3 次，
-     * 配置类错误（401/403/404）不重试、下次启动再报。
-     * [force] 供 loadDevices 发现列表无本机时绕过节流补报。
-     */
-    suspend fun reportDevice(
-        modulesText: String,
-        force: Boolean = false,
-        attempt: Int = 0,
-    ) {
-        val blockers = sendBlockers()
-        if (blockers.isNotEmpty()) {
-            logDeviceSkip(blockers)
+    /** 启动节流上报本机（后台调用，失败只记日记）。 */
+    suspend fun reportDevice(modulesText: String) {
+        if (sendBlockers().isNotEmpty()) return
+        val now = System.currentTimeMillis()
+        val lastAt = prefs.getLong(DEVICE_REPORT_AT_KEY, 0L)
+        val lastVer = prefs.getInt(DEVICE_REPORT_VER_KEY, 0)
+        if (lastVer == versionCode &&
+            now - lastAt < 6 * 60 * 60 * 1000L
+        ) {
             return
         }
-        lastDeviceSkipSignature = ""
-        if (modulesText.isNotEmpty()) {
-            // 存最近一次模块行：列表无本机补报时复用，
-            // 不报空模块行覆盖已有登记。
-            prefs.edit()
-                .putString(DEVICE_MODULES_KEY, modulesText)
-                .apply()
-        }
-        if (!force) {
-            val now = System.currentTimeMillis()
-            val lastAt = prefs.getLong(DEVICE_REPORT_AT_KEY, 0L)
-            val lastVer = prefs.getInt(DEVICE_REPORT_VER_KEY, 0)
-            val lastRepo = prefs.getString(DEVICE_REPORT_REPO_KEY, "")
-            val repo = settingsProvider().second.trim()
-            if (lastVer == versionCode &&
-                lastRepo == repo &&
-                now - lastAt < 6 * 60 * 60 * 1000L
-            ) {
-                return
-            }
-            // 单飞：已有上报在跑直接跳过（失败不推进节流，
-            // 那条线失败会自己重试/下次触发再报）。
-            if (!deviceReportMutex.tryLock()) return
-        } else {
-            // 补报要等正在跑的上报完，不能 tryLock 跳过后
-            // 列表重拉仍无本机。
-            deviceReportMutex.lock()
-        }
+        // 单飞：已有上报在跑直接跳过（失败不推进节流，
+        // 下次启动/触发会再报，不丢登记）。
+        if (!deviceReportMutex.tryLock()) return
         try {
-            val parts = repoParts
-            val token = BuiltinDiaryToken.effectiveToken(appContext)
-            if (parts == null || token.isEmpty()) {
-                // sendBlockers 已查过，走到这里多半是设置
-                // 刚被改；如实记，不静默。
-                logDeviceSkip(
-                    listOf(
-                        if (parts == null) "仓库格式不对" else "令牌为空",
-                    ),
-                )
-                return
-            }
-            val now = System.currentTimeMillis()
-            val first = prefs.getLong(DEVICE_FIRST_KEY, now)
-                .takeIf { it > 0 } ?: now
-            val info = JSONObject()
-                .put("id", selfDeviceId)
-                .put("alias", deviceModel())
-                .put("form", deviceForm())
-                .put("model", deviceModel())
-                .put("os", "Android ${Build.VERSION.RELEASE}")
-                .put("versionName", versionName)
-                .put("versionCode", versionCode)
-                .put("modules", modulesText)
-                .put("firstSeen", first)
-                .put("lastSeen", now)
-            withDeviceIssue(parts, token) { number ->
-                addComment(
-                    parts, token, number,
-                    "<!--lvguo-device:$info-->\n" +
-                        "${deviceModel()} · ${deviceForm()} · " +
-                        "绿果 $versionName($versionCode)",
-                )
-            }
-            // 空模块行（列表补报时模块还没就绪）不写节流：
-            // 启动线模块就绪后的真上报不被锁 6 小时。
-            if (modulesText.isNotEmpty()) {
+            runCatching {
+                val parts = repoParts ?: return
+                val token = DiaryUploadTokenStore
+                    .readToken(appContext)
+                if (token.isEmpty()) return
+                val first = prefs.getLong(DEVICE_FIRST_KEY, now)
+                    .takeIf { it > 0 } ?: now
+                val info = JSONObject()
+                    .put("id", selfDeviceId)
+                    .put("alias", deviceModel())
+                    .put("form", deviceForm())
+                    .put("model", deviceModel())
+                    .put("os", "Android ${Build.VERSION.RELEASE}")
+                    .put("versionName", versionName)
+                    .put("versionCode", versionCode)
+                    .put("modules", modulesText)
+                    .put("firstSeen", first)
+                    .put("lastSeen", now)
+                withDeviceIssue(parts, token) { number ->
+                    addComment(
+                        parts, token, number,
+                        "<!--lvguo-device:$info-->\n" +
+                            "${deviceModel()} · ${deviceForm()} · " +
+                            "绿果 $versionName($versionCode)",
+                    )
+                }
                 prefs.edit()
                     .putLong(DEVICE_REPORT_AT_KEY, now)
                     .putInt(DEVICE_REPORT_VER_KEY, versionCode)
-                    .putString(
-                        DEVICE_REPORT_REPO_KEY,
-                        settingsProvider().second.trim(),
-                    )
                     .apply()
-            }
-            DiaryStore.add("我的设备：本机已上报（$versionName/$versionCode）")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val reason = failureReason(e)
-            val upload = e as? DiaryUploadException
-            val transient = upload != null &&
-                (upload.transportReason != null ||
-                    upload.status == 429 ||
-                    upload.status in 500..599)
-            if (transient && attempt < DEVICE_MAX_RETRY) {
-                val delaySec = 60L shl attempt
-                DiaryStore.add(
-                    "我的设备：上报失败（$reason），" +
-                        "${delaySec} 秒后重试（第 ${attempt + 1}/" +
-                        "$DEVICE_MAX_RETRY 次）",
-                )
-                scope.launch {
-                    delay(delaySec * 1000)
-                    reportDevice(modulesText, force, attempt + 1)
-                }
-            } else {
-                DiaryStore.add(
-                    "我的设备：上报失败（$reason），" +
-                        "未记节流，下次启动/打开设备页再报",
-                )
+                DiaryStore.add("我的设备：本机已上报（$versionName/$versionCode）")
+            }.onFailure { e ->
+                DiaryStore.add("我的设备：上报失败（${e.message}）")
             }
         } finally {
             deviceReportMutex.unlock()
         }
     }
 
-    /**
-     * 拉全部设备（按编号去重、最近在线在前）。令牌走
-     * effectiveToken，无手填、只有内置令牌也能拉；拉取
-     * 不看日记开关（看列表不该被开关卡，内置时本就全
-     * 自动）。失败记日记写明原因，并把原因带进异常给页面展示。
-     * 列表里没有本机（首装还没上报/注册表被删/节流误锁）
-     * 时当场绕过节流补报一次再重拉，本机当次就显示，
-     * 不等下次启动；补报仍失败则返回已拉到的列表，
-     * 原因已记日记。
-     */
+    /** 拉全部设备（按编号去重、最近在线在前）。 */
     suspend fun loadDevices(): List<DeviceInfo> {
         val parts = repoParts
-        val token = BuiltinDiaryToken.effectiveToken(appContext)
-        if (parts == null || token.isEmpty()) {
-            val reason = if (parts == null) {
-                "仓库格式不对"
-            } else {
-                "令牌为空（无手动令牌且无内置令牌）"
-            }
-            DiaryStore.add("我的设备：拉取失败（$reason）")
-            throw DiaryUploadException(transportReason = reason)
-        }
-        try {
-            var devices = pullDevices(parts, token)
-            val blockers = sendBlockers()
-            if (devices.none { it.isSelf } &&
-                blockers.isNotEmpty()
-            ) {
-                // 能拉不能报（如手动令牌但开关关）：本机
-                // 不在列表的原因如实记，不装作没这回事。
-                logDeviceSkip(blockers)
-            }
-            if (devices.none { it.isSelf } &&
-                blockers.isEmpty()
-            ) {
-                DiaryStore.add("我的设备：列表无本机，立即补报后重拉")
-                reportDevice(
-                    prefs.getString(DEVICE_MODULES_KEY, "") ?: "",
-                    force = true,
-                )
-                devices = pullDevices(parts, token)
-                if (devices.none { it.isSelf }) {
-                    DiaryStore.add(
-                        "我的设备：补报后列表仍无本机" +
-                            "（上报失败原因见上，或注册表索引延迟，稍后刷新）",
-                    )
-                }
-            }
-            return devices
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val reason = failureReason(e)
-            DiaryStore.add("我的设备：拉取失败（$reason）")
-            // 页面只展示 message：把如实原因带进异常，
-            // 不只剩一个 HTTP 码；status 保留供上层判断。
+            ?: throw DiaryUploadException(
+                transportReason = "仓库格式不对",
+            )
+        val token = DiaryUploadTokenStore.readToken(appContext)
+        if (token.isEmpty()) {
             throw DiaryUploadException(
-                status = (e as? DiaryUploadException)?.status ?: 0,
-                transportReason = reason,
+                transportReason = "令牌为空，先在日记设置里填令牌",
             )
         }
-    }
-
-    private suspend fun pullDevices(
-        parts: Pair<String, String>,
-        token: String,
-    ): List<DeviceInfo> =
-        withDeviceIssue(parts, token) { number ->
+        return withDeviceIssue(parts, token) { number ->
             val byId = LinkedHashMap<String, DeviceInfo>()
             // 接口 per_page 上限 100，只能靠翻页：最新在前
             // 翻 20 页共 2000 条（旧版 5 页/500 条，评论涨
@@ -1394,6 +1236,7 @@ class DiaryUploader(
             }
             byId.values.sortedByDescending { it.lastSeen }
         }
+    }
 
     private fun parseDeviceMarker(body: String): DeviceInfo? {
         val start = body.indexOf("<!--lvguo-device:")
@@ -1620,11 +1463,6 @@ class DiaryUploader(
         private const val DEVICE_FIRST_KEY = "deviceRegistryFirstV1"
         private const val DEVICE_REPORT_AT_KEY = "deviceRegistryReportAtV1"
         private const val DEVICE_REPORT_VER_KEY = "deviceRegistryReportVerV1"
-        // 节流绑仓库：换上报仓库后旧成功记录不锁新仓登记。
-        private const val DEVICE_REPORT_REPO_KEY = "deviceRegistryReportRepoV1"
-        // 最近一次非空模块行，列表无本机补报时复用。
-        private const val DEVICE_MODULES_KEY = "deviceRegistryModulesV1"
-        private const val DEVICE_MAX_RETRY = 3
         // V2 存「owner/repo#号」绑仓库；V1 裸号不读。
         private const val DEVICE_ISSUE_KEY = "deviceRegistryIssueV2"
         private const val DEVICE_ISSUE_TITLE = "[设备注册表] 绿果各端设备"
@@ -1637,15 +1475,13 @@ class DiaryUploader(
          * 设备信息」。
          */
         const val DEVICE_REPORT_DISCLOSURE =
-            "绿果内置受限上报令牌（仅限日记仓库，可单独吊销）" +
-                "会自动上报播放日记，并把本机设备信息节流上报到" +
+            "开启日记自动上报后，本机还会把设备信息节流上报到" +
                 "同一仓库的「设备注册表」（版本变化或间隔 6 小时" +
                 "才报一条）：本机随机生成的设备编号、设备别名/机型、" +
                 "端（手机/平板/电视）、系统版本、绿果版本、" +
                 "已装模块与版本、首次/最近在线时间；" +
                 "不取串号、IMEI、位置与账号名。" +
-                "手动填写令牌时优先用手动令牌（加密存本机）；" +
-                "无内置也无手动令牌时不发送。"
+                "令牌只存本机加密存储；留空则不发送。"
         private const val CHUNK_LIMIT = 60_000
         private const val MAX_RETRY = 4
 

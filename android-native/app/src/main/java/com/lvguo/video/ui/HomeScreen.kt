@@ -1255,19 +1255,12 @@ fun HomeScreen(
         if (mode == HomeMode.FEED && items.isNotEmpty() &&
             !showRankings && !searching
         ) return
-        // 380 pullOffsetPx 拖动中逐事件变：显隐/过阈值走
-        // derived 布尔（只翻转时重组），位移/透明度在
-        // graphicsLayer 绘制相位读。旧版组合期读 fraction，
-        // 下拉每一帧指示器整棵（含玻璃面）重组
-        val pullVisible by remember {
-            derivedStateOf { pullOffsetPx > 0f || pullRefreshing }
+        if (pullOffsetPx <= 0f && !pullRefreshing) return
+        val fraction = if (pullRefreshing) {
+            1f
+        } else {
+            (pullOffsetPx / pullTriggerPx).coerceIn(0f, 1f)
         }
-        val pullPastThreshold by remember {
-            derivedStateOf {
-                pullRefreshing || pullOffsetPx >= pullTriggerPx
-            }
-        }
-        if (!pullVisible) return
         Box(
             Modifier.fillMaxWidth()
                 .graphicsLayer {
@@ -1276,12 +1269,7 @@ fun HomeScreen(
                     } else {
                         pullOffsetPx * 0.55f
                     }
-                    alpha = if (pullRefreshing) {
-                        1f
-                    } else {
-                        (pullOffsetPx / pullTriggerPx)
-                            .coerceIn(0f, 1f)
-                    }
+                    alpha = fraction
                 }
                 .padding(top = 6.dp),
             contentAlignment = Alignment.TopCenter,
@@ -1293,7 +1281,7 @@ fun HomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (pullPastThreshold) {
+                if (pullRefreshing || fraction >= 1f) {
                     CircularProgressIndicator(
                         Modifier.size(16.dp), strokeWidth = 2.dp,
                     )
@@ -1301,7 +1289,7 @@ fun HomeScreen(
                 Text(
                     when {
                         pullRefreshing -> "刷新中…"
-                        pullPastThreshold -> "松开刷新"
+                        fraction >= 1f -> "松开刷新"
                         else -> "下拉刷新"
                     },
                     fontSize = 13.sp,
@@ -3853,10 +3841,7 @@ private fun ShortVideoOverlay(
     // 不是一上来就停在沉底位置。
     var entered by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { entered = true }
-    // 380 sink 持 State、padding 恒定、位移走 graphicsLayer
-    // translationY：旧版 sink 进 padding，600ms 下沉动画
-    // 每一帧覆盖层整棵重组+重布局（视频播放中抢帧）
-    val sinkState = animateDpAsState(
+    val sink by animateDpAsState(
         targetValue = when {
             tvMode -> 0.dp
             navHidden -> 76.dp
@@ -3866,19 +3851,13 @@ private fun ShortVideoOverlay(
         animationSpec = tween(600),
         label = "shortOverlaySink",
     )
-    val sinkDensity = LocalDensity.current
     Box(Modifier.fillMaxSize()) {
         Column(
             Modifier.align(Alignment.BottomEnd)
                 .navigationBarsPadding()
-                .graphicsLayer {
-                    translationY = with(sinkDensity) {
-                        sinkState.value.toPx()
-                    }
-                }
                 .padding(
                     end = if (tvMode) 40.dp else 10.dp,
-                    bottom = if (tvMode) 64.dp else 110.dp,
+                    bottom = if (tvMode) 64.dp else 110.dp - sink,
                 ),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -3887,15 +3866,10 @@ private fun ShortVideoOverlay(
         Column(
             Modifier.align(Alignment.BottomStart)
                 .navigationBarsPadding()
-                .graphicsLayer {
-                    translationY = with(sinkDensity) {
-                        sinkState.value.toPx()
-                    }
-                }
                 .padding(
                     start = if (tvMode) 48.dp else 16.dp,
                     end = if (tvMode) 160.dp else 84.dp,
-                    bottom = if (tvMode) 48.dp else 96.dp,
+                    bottom = if (tvMode) 48.dp else 96.dp - sink,
                 ),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {

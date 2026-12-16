@@ -2024,48 +2024,6 @@ private fun AccountCapsule(
     }
 }
 
-/** 380 绿果账号表单行：左标签 + 输入框，手机展开区
- *  四行同宽对齐（账号/密码/邀请码/服务地址）。 */
-@Composable
-private fun LvguoAccountField(
-    label: String,
-    value: String,
-    placeholder: String,
-    password: Boolean = false,
-    keyboardType: androidx.compose.ui.text.input.KeyboardType =
-        androidx.compose.ui.text.input.KeyboardType.Text,
-    onChange: (String) -> Unit,
-) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            label, fontSize = 15.sp,
-            modifier = Modifier.width(72.dp),
-        )
-        OutlinedTextField(
-            value, onChange,
-            Modifier.weight(1f),
-            placeholder = {
-                Text(
-                    placeholder, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            },
-            singleLine = true,
-            visualTransformation = if (password) {
-                androidx.compose.ui.text.input
-                    .PasswordVisualTransformation()
-            } else {
-                androidx.compose.ui.text.input
-                    .VisualTransformation.None
-            },
-            keyboardOptions =
-                androidx.compose.foundation.text.KeyboardOptions(
-                    keyboardType = keyboardType,
-                ),
-        )
-    }
-}
-
 /**
  * 我的：模块登录区、资源模块管理入口、播放/外观/弹幕/下载/存储/代理/诊断设置。
  * 设置变更经 onSettingsChange 回传整份 UiSettings，数据层负责落盘。
@@ -2116,14 +2074,6 @@ fun MineScreen(
     devicesLoading: Boolean = false,
     devicesError: String = "",
     onLoadDevices: () -> Unit = {},
-    // 380 绿果自有账号真实客户端（AppState 装配传入；
-    // null 时如实报准备中，不假登录/假同步）
-    lvguoSyncClient:
-        com.lvguo.video.data.HttpLvguoSyncClient? = null,
-    // 380 立即同步走数据层全流程（AppState
-    // syncLvguoAccountNow：推队列→拉取→合并→落盘）
-    onLvguoSyncNow: (suspend () ->
-        Result<com.lvguo.video.data.LvguoSyncOutcome>)? = null,
 ) {
     val isTv = LocalIsTv.current
     // 真 TV 设备判定（不受界面模式手动档影响）：界面模式
@@ -2600,86 +2550,6 @@ fun MineScreen(
         mutableStateOf(UpdateChecker.checkEnabled(mineContext))
     }
     UpdateFlowDialog(updateFlow)
-    // 380 绿果账号（手机+TV 共用）：状态/表单草稿提
-    // 到 MineScreen 层，展开二级页关掉再开不丢草稿；
-    // 密码只留内存草稿、提交后即清，绝不落盘/进日志。
-    // 380 已接真实 HttpLvguoSyncClient（AppState 装配
-    // 经参数传入，手机/TV 同一份）：登录/注册/同步/
-    // 退出真调用，失败如实文案不假成功。
-    var lvguoSyncStatus by remember {
-        mutableStateOf<com.lvguo.video.data.LvguoSyncStatus?>(null)
-    }
-    var lvguoSyncNotice by remember {
-        mutableStateOf<String?>(null)
-    }
-    var lvguoBusyAction by remember {
-        mutableStateOf<String?>(null)
-    }
-    // 草稿回填本机缓存：账号名/服务地址进页即见已存
-    // 值（只读本机，不打网络）；密码/邀请码永不回填
-    var lvguoAccountDraft by remember {
-        mutableStateOf(
-            lvguoSyncClient?.storedAccount()?.username ?: "",
-        )
-    }
-    var lvguoPasswordDraft by remember { mutableStateOf("") }
-    var lvguoInviteDraft by remember { mutableStateOf("") }
-    var lvguoServerDraft by remember {
-        mutableStateOf(lvguoSyncClient?.baseUrl() ?: "")
-    }
-    LaunchedEffect(Unit) {
-        // status() 只读本机缓存（token/账号/地址落盘
-        // 值），进「我的」不无条件打同步服务（防封口径）
-        lvguoSyncStatus = lvguoSyncClient?.status()
-            ?: com.lvguo.video.data.LvguoSyncStatus(
-                state = com.lvguo.video.data
-                    .LvguoSyncState.UNAVAILABLE,
-                message = com.lvguo.video.data.PendingLvguoSyncClient.PENDING_MESSAGE,
-            )
-    }
-    val lvguoPaired = lvguoSyncStatus?.state ==
-        com.lvguo.video.data.LvguoSyncState.PAIRED
-    // 卡副标题状态只一行：手机/TV 同口径，TV 未配对
-    // 时保留原「未配对」措辞，焦点与文案都不回退
-    val lvguoStatusLine = when {
-        lvguoPaired -> "已登录" +
-            (lvguoSyncStatus?.accountLabel
-                ?.takeIf { it.isNotBlank() }
-                ?.let { "（$it）" } ?: "") +
-            " · 三端同步历史/收藏/进度"
-        isTv -> "未登录 · 未配对 · 三端同步历史/收藏/进度"
-        else -> "未登录 · 三端同步历史/收藏/进度"
-    }
-    fun lvguoRun(action: String, block: suspend () -> Unit) {
-        if (lvguoBusyAction != null) return
-        lvguoBusyAction = action
-        mineScope.launch {
-            try {
-                block()
-            } finally {
-                lvguoBusyAction = null
-            }
-        }
-    }
-    // 380 登录/注册成功后立即全量同步一次（数据层全
-    // 流程），结果拼进提示；同步失败不冒充已同步
-    suspend fun lvguoSyncAfterAuth(prefix: String): String {
-        val sync = onLvguoSyncNow ?: return prefix
-        return sync().fold(
-            onSuccess = { outcome ->
-                lvguoSyncStatus = outcome.status
-                "$prefix，同步完成：推送 " +
-                    "${outcome.pushedCount} 条、拉取 " +
-                    "${outcome.pulledCount} 条、并入 " +
-                    "${outcome.appliedCount} 条"
-            },
-            onFailure = {
-                "$prefix；同步失败：" +
-                    (it.message ?: "请稍后再试") +
-                    "，可点「立即同步」重试"
-            },
-        )
-    }
     // TV 限宽居中不拉满；顶部视口留边，滚动行不贴顶栏被切
     Box(
         Modifier.fillMaxSize(),
@@ -2696,28 +2566,26 @@ fun MineScreen(
     ) {
         // 360 顶部紧凑：不再留54dp标题行，账号卡直接顶上
         Spacer(Modifier.height(4.dp))
-        // 380 我的页登录分区双端一致：绿果自有账号在上
-        // 管三端同步（优先级最高），源账号在下只管当前
-        // 源内登录/同步，最终汇入绿果账号。状态只在绿果
-        // 卡副标题摆一行，不另摆重复状态卡占半屏。
-        Text(
-            "绿果账号 · 管同步",
-            fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(
-                horizontal = if (isTv) 28.dp else 20.dp,
-                vertical = 2.dp,
-            ),
-        )
-        // 绿果自有同步：三端同账号同步所有源历史/收藏/
-        // 进度，不走各源官方登录。手机展开为紧凑表单
-        // （注册/登录/邀请码/服务地址/同步/退出），TV
-        // 展开保持原配对行序与焦点链。380 已接真实
-        // 客户端；未配置服务地址/未登录如实报错，不假
-        // 登录/假配对/假同步。
-        MineEntryCard(
+        // TV 我的页登录分区：绿果自有账号在上管三端
+        // 同步（优先级最高），源账号在下只管当前源
+        // 内登录/同步，最终汇入绿果账号。手机布局不变。
+        if (isTv) {
+            Text(
+                "绿果账号 · 管同步",
+                fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(
+                    horizontal = 28.dp, vertical = 2.dp,
+                ),
+            )
+        }
+        // 绿果自有同步（TV 先行骨架）：三端同账号同步
+        // 所有源历史/收藏/进度，不走各源官方登录。
+        // 契约由安卓线牵头，未定版前只摆入口与配对
+        // 方式，如实报准备中，不假配对/假同步
+        if (isTv) MineEntryCard(
             kind = "sync", title = "绿果账号",
-            subtitle = lvguoStatusLine,
+            subtitle = "未登录 · 未配对 · 三端同步历史/收藏/进度",
             expanded = expandedSection == "绿果账号",
             onToggle = {
                 expandedSection =
@@ -2727,456 +2595,52 @@ fun MineScreen(
                         "绿果账号"
                     }
             },
-            // TV 首卡初始焦点不变；手机触摸不抢焦
-            initialFocus = isTv,
+            initialFocus = true,
         ) {
-            if (isTv) {
-                ValueRow(
-                    "账号状态",
-                    if (lvguoPaired) {
-                        lvguoStatusLine +
-                            "；冲突以绿果账号为准"
-                    } else {
-                        "未登录，历史/收藏/进度只保存在本机；" +
-                            "登录配对后安卓/iOS/电视同账号自动汇合，冲突以绿果账号为准"
-                    },
-                    showChevron = false,
-                ) {}
-                ValueRow(
-                    "扫码配对（推荐）",
-                    "电视出二维码，用手机绿果扫一扫确认",
-                ) {
-                    lvguoRun("pair") {
-                        // 380 真调用：服务端暂无配对码端
-                        // 点，客户端如实失败（不假出码）；
-                        // 端点就绪后在此接二维码渲染
-                        // （LvguoPairing.buildPayload）
-                        val client = lvguoSyncClient
-                        if (client == null) {
-                            lvguoSyncNotice = com.lvguo.video.data.PendingLvguoSyncClient.PENDING_MESSAGE
-                        } else {
-                            client.requestPairingCode()
-                                .onSuccess { code ->
-                                    lvguoSyncNotice =
-                                        "配对码：$code，" +
-                                            "用手机绿果扫码或输码确认"
-                                }
-                                .onFailure {
-                                    lvguoSyncNotice =
-                                        it.message
-                                            ?: "配对失败，请稍后再试"
-                                }
-                        }
-                    }
-                }
-                ValueRow(
-                    "输入配对码",
-                    "手机绿果出 6 位配对码，在电视上输入",
-                ) {
-                    // 服务端暂无配对码端点、电视输码
-                    // 键盘 UI 亦未就绪：如实说明，不假
-                    // 配对（电视账号密码登录 UI 待补）
-                    lvguoSyncNotice =
-                        "配对码暂未开通：同步服务暂无配对" +
-                            "端点，电视端账号登录待补；" +
-                            "手机端可先登录绿果账号同步"
-                }
-                ValueRow(
-                    "按源隔离",
-                    "每个源的历史/收藏分开记、分开显示，" +
-                        "卡片标来源，切源只看该源，不混",
-                    showChevron = false,
-                ) {}
-                lvguoSyncNotice?.let { notice ->
-                    ValueRow(
-                        "提示", notice, showChevron = false,
-                    ) {}
-                }
-            } else {
-                // 手机展开：状态一行 + 液态玻璃实体表单卡，
-                // 控件齐全但不重复摆状态/说明长文
-                Text(
-                    when {
-                        lvguoPaired -> lvguoStatusLine
-                        lvguoSyncStatus == null ->
-                            "正在读取账号状态…"
-                        lvguoSyncStatus?.state ==
-                            com.lvguo.video.data
-                                .LvguoSyncState.UNAVAILABLE ->
-                            lvguoSyncStatus?.message
-                                ?.takeIf { it.isNotBlank() }
-                                ?: ("未登录 · 同步服务未配置，" +
-                                    "数据只保存在本机")
-                        else ->
-                            "未登录 · 登录后三端自动汇合，" +
-                                "冲突以绿果账号为准"
-                    },
-                    fontSize = 13.sp, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = MaterialTheme.colorScheme
-                        .onSurfaceVariant,
-                    modifier = Modifier.padding(
-                        horizontal = 20.dp, vertical = 6.dp,
-                    ),
-                )
-                Column(
-                    Modifier.fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                        .glassSurface(
-                            RoundedCornerShape(20.dp),
-                            elevation = 2.dp,
-                            specular = true, solid = true,
-                        )
-                        .border(
-                            1.dp,
-                            MaterialTheme.colorScheme.onSurface
-                                .copy(alpha = 0.05f),
-                            RoundedCornerShape(20.dp),
-                        )
-                        .padding(16.dp),
-                    verticalArrangement =
-                        Arrangement.spacedBy(10.dp),
-                ) {
-                    LvguoAccountField(
-                        "账号", lvguoAccountDraft, "请输入账号",
-                    ) { lvguoAccountDraft = it }
-                    LvguoAccountField(
-                        "密码", lvguoPasswordDraft, "请输入密码",
-                        password = true,
-                        keyboardType = androidx.compose.ui
-                            .text.input.KeyboardType.Password,
-                    ) { lvguoPasswordDraft = it }
-                    LvguoAccountField(
-                        "邀请码", lvguoInviteDraft,
-                        "注册时填写",
-                        keyboardType = androidx.compose.ui
-                            .text.input.KeyboardType.Ascii,
-                    ) { lvguoInviteDraft = it }
-                    LvguoAccountField(
-                        "服务地址", lvguoServerDraft,
-                        "https://同步服务器地址",
-                        keyboardType = androidx.compose.ui
-                            .text.input.KeyboardType.Uri,
-                    ) { lvguoServerDraft = it }
-                    Row(
-                        horizontalArrangement =
-                            Arrangement.spacedBy(10.dp),
-                    ) {
-                        AccountCapsule(
-                            if (lvguoBusyAction == "login") {
-                                "登录中…"
-                            } else {
-                                "登录"
-                            },
-                            dark = true,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            if (lvguoBusyAction != null) {
-                                return@AccountCapsule
-                            }
-                            val account =
-                                lvguoAccountDraft.trim()
-                            val server =
-                                lvguoServerDraft.trim()
-                            val password = lvguoPasswordDraft
-                            if (account.isEmpty() ||
-                                password.isEmpty()
-                            ) {
-                                lvguoSyncNotice =
-                                    "请先填写账号和密码"
-                            } else {
-                                lvguoRun("login") {
-                                    // 380 真调用：地址有改动
-                                    // 先 configure 落盘（换
-                                    // 地址清旧会话，客户端
-                                    // 语义），再 login；成
-                                    // 功回填状态并自动同步
-                                    // 一次，失败如实文案。
-                                    // 密码只经此调用传出，
-                                    // 提交后清草稿不落盘
-                                    try {
-                                        val client =
-                                            lvguoSyncClient
-                                        if (client == null) {
-                                            lvguoSyncNotice =
-                                                com.lvguo.video.data.PendingLvguoSyncClient.PENDING_MESSAGE
-                                        } else {
-                                            val configured =
-                                                if (server !=
-                                                    client
-                                                        .baseUrl()
-                                                ) {
-                                                    client
-                                                        .configure(
-                                                            server,
-                                                        )
-                                                } else {
-                                                    Result.success(
-                                                        client
-                                                            .status(),
-                                                    )
-                                                }
-                                            configured
-                                                .onFailure {
-                                                    lvguoSyncNotice =
-                                                        it.message
-                                                            ?: "服务地址无效"
-                                                }
-                                            if (configured
-                                                    .isSuccess
-                                            ) {
-                                                client.login(
-                                                    account,
-                                                    password,
-                                                ).onSuccess {
-                                                        acct ->
-                                                    lvguoSyncStatus =
-                                                        client
-                                                            .status()
-                                                    lvguoServerDraft =
-                                                        client
-                                                            .baseUrl()
-                                                    lvguoSyncNotice =
-                                                        lvguoSyncAfterAuth(
-                                                            "已登录绿果账号（${acct.label}）",
-                                                        )
-                                                }.onFailure {
-                                                    lvguoSyncStatus =
-                                                        client
-                                                            .status()
-                                                    lvguoSyncNotice =
-                                                        it.message
-                                                            ?: "登录失败，请稍后再试"
-                                                }
-                                            }
-                                        }
-                                    } finally {
-                                        lvguoPasswordDraft = ""
-                                    }
-                                }
-                            }
-                        }
-                        AccountCapsule(
-                            if (lvguoBusyAction == "register") {
-                                "注册中…"
-                            } else {
-                                "注册"
-                            },
-                            dark = false,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            if (lvguoBusyAction != null) {
-                                return@AccountCapsule
-                            }
-                            val account =
-                                lvguoAccountDraft.trim()
-                            val invite =
-                                lvguoInviteDraft.trim()
-                            val server =
-                                lvguoServerDraft.trim()
-                            val password = lvguoPasswordDraft
-                            when {
-                                account.isEmpty() ||
-                                    password.isEmpty() ->
-                                    lvguoSyncNotice =
-                                        "请先填写账号和密码"
-                                invite.isEmpty() ->
-                                    lvguoSyncNotice =
-                                        "注册需填写邀请码"
-                                else -> lvguoRun("register") {
-                                    // 380 真调用：地址有改动
-                                    // 先 configure，再
-                                    // register（邀请码一次
-                                    // 性）；成功即登录、清
-                                    // 邀请码草稿并自动同步
-                                    // 一次，失败如实文案。
-                                    // 密码/邀请码不落盘不
-                                    // 进日志，密码提交即清
-                                    try {
-                                        val client =
-                                            lvguoSyncClient
-                                        if (client == null) {
-                                            lvguoSyncNotice =
-                                                com.lvguo.video.data.PendingLvguoSyncClient.PENDING_MESSAGE
-                                        } else {
-                                            val configured =
-                                                if (server !=
-                                                    client
-                                                        .baseUrl()
-                                                ) {
-                                                    client
-                                                        .configure(
-                                                            server,
-                                                        )
-                                                } else {
-                                                    Result.success(
-                                                        client
-                                                            .status(),
-                                                    )
-                                                }
-                                            configured
-                                                .onFailure {
-                                                    lvguoSyncNotice =
-                                                        it.message
-                                                            ?: "服务地址无效"
-                                                }
-                                            if (configured
-                                                    .isSuccess
-                                            ) {
-                                                client.register(
-                                                    account,
-                                                    password,
-                                                    invite,
-                                                ).onSuccess {
-                                                        acct ->
-                                                    lvguoInviteDraft =
-                                                        ""
-                                                    lvguoSyncStatus =
-                                                        client
-                                                            .status()
-                                                    lvguoServerDraft =
-                                                        client
-                                                            .baseUrl()
-                                                    lvguoSyncNotice =
-                                                        lvguoSyncAfterAuth(
-                                                            "注册并登录成功（${acct.label}）",
-                                                        )
-                                                }.onFailure {
-                                                    lvguoSyncStatus =
-                                                        client
-                                                            .status()
-                                                    lvguoSyncNotice =
-                                                        it.message
-                                                            ?: "注册失败，请稍后再试"
-                                                }
-                                            }
-                                        }
-                                    } finally {
-                                        lvguoPasswordDraft = ""
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Row(
-                        horizontalArrangement =
-                            Arrangement.spacedBy(10.dp),
-                    ) {
-                        AccountCapsule(
-                            if (lvguoBusyAction == "sync") {
-                                "同步中…"
-                            } else {
-                                "立即同步"
-                            },
-                            dark = false,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            // 380 立即同步走数据层全流程
-                            // （AppState.syncLvguoAccountNow：
-                            // 推队列+本机增量→拉取→合并
-                            // →落盘），不是只 pull
-                            lvguoRun("sync") {
-                                val sync = onLvguoSyncNow
-                                if (sync == null) {
-                                    lvguoSyncNotice = com.lvguo.video.data.PendingLvguoSyncClient.PENDING_MESSAGE
-                                } else {
-                                    sync().onSuccess { outcome ->
-                                        lvguoSyncStatus =
-                                            outcome.status
-                                        lvguoSyncNotice =
-                                            "同步完成：推送 " +
-                                                "${outcome.pushedCount} 条、拉取 " +
-                                                "${outcome.pulledCount} 条、并入 " +
-                                                "${outcome.appliedCount} 条"
-                                    }.onFailure {
-                                        lvguoSyncStatus =
-                                            lvguoSyncClient
-                                                ?.status()
-                                                ?: lvguoSyncStatus
-                                        lvguoSyncNotice =
-                                            "同步失败：" +
-                                                (it.message
-                                                    ?: "请稍后再试")
-                                    }
-                                }
-                            }
-                        }
-                        AccountCapsule(
-                            if (lvguoBusyAction == "logout") {
-                                "退出中…"
-                            } else {
-                                "退出登录"
-                            },
-                            dark = false, danger = true,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            // 380 真退出：清 token/账号/
-                            // 游标/队列，保留服务地址与
-                            // 本机历史/收藏；未登录时客
-                            // 户端回未登录状态不假装退出
-                            lvguoRun("logout") {
-                                lvguoPasswordDraft = ""
-                                val client = lvguoSyncClient
-                                if (client == null) {
-                                    lvguoSyncNotice = com.lvguo.video.data.PendingLvguoSyncClient.PENDING_MESSAGE
-                                } else if (client.status()
-                                        .state !=
-                                    com.lvguo.video.data
-                                        .LvguoSyncState.PAIRED
-                                ) {
-                                    lvguoSyncStatus =
-                                        client.status()
-                                    lvguoSyncNotice =
-                                        "当前未登录绿果账号"
-                                } else {
-                                    client.logout()
-                                        .onSuccess { status ->
-                                            lvguoSyncStatus =
-                                                status
-                                            lvguoSyncNotice =
-                                                "已退出绿果账号，" +
-                                                    "本机数据保留"
-                                        }
-                                        .onFailure {
-                                            lvguoSyncNotice =
-                                                it.message
-                                                    ?: "退出失败，请稍后再试"
-                                        }
-                                }
-                            }
-                        }
-                    }
-                    lvguoSyncNotice?.let { notice ->
-                        Text(
-                            notice, fontSize = 13.sp,
-                            lineHeight = 18.sp,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                        )
-                    }
-                    Text(
-                        "按源隔离记历史/收藏 · 冲突以绿果账号为准",
-                        fontSize = 12.sp, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme
-                            .onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
+            var syncNotice by remember {
+                mutableStateOf<String?>(null)
+            }
+            ValueRow(
+                "账号状态",
+                "未登录，历史/收藏/进度只保存在本机；" +
+                    "登录配对后安卓/iOS/电视同账号自动汇合，冲突以绿果账号为准",
+                showChevron = false,
+            ) {}
+            ValueRow(
+                "扫码配对（推荐）",
+                "电视出二维码，用手机绿果扫一扫确认",
+            ) {
+                syncNotice =
+                    com.lvguo.video.data
+                        .PendingLvguoSyncClient.PENDING_MESSAGE
+            }
+            ValueRow(
+                "输入配对码",
+                "手机绿果出 6 位配对码，在电视上输入",
+            ) {
+                syncNotice =
+                    com.lvguo.video.data
+                        .PendingLvguoSyncClient.PENDING_MESSAGE
+            }
+            ValueRow(
+                "按源隔离",
+                "每个源的历史/收藏分开记、分开显示，" +
+                    "卡片标来源，切源只看该源，不混",
+                showChevron = false,
+            ) {}
+            syncNotice?.let { notice ->
+                ValueRow("提示", notice, showChevron = false) {}
             }
         }
-        Text(
-            "源账号 · 管源内",
-            fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(
-                horizontal = if (isTv) 28.dp else 20.dp,
-                vertical = 2.dp,
-            ),
-        )
-        // 手机源卡副行已标「当前源」，不再重复摆说明行；
-        // TV 保留原说明（大屏信息密度与焦点均不变）
         if (isTv) {
+            Text(
+                "源账号 · 管源内",
+                fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(
+                    horizontal = 28.dp, vertical = 2.dp,
+                ),
+            )
             Text(
                 "只管当前源的登录与源内同步，最终汇入绿果账号",
                 fontSize = 12.sp,

@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 380 // 2.7.3 绿果账号同步接线+网页播放沉浸
-        versionName = "2.7.3"
+        versionCode = 379 // 2.7.2 日记22项整合修复+恢复378三件套
+        versionName = "2.7.2"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10015
-            versionName = "1.0.14"
+            versionCode = 10016
+            versionName = "1.0.15"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }

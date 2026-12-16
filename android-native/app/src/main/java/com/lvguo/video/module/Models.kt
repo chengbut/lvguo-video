@@ -899,31 +899,8 @@ data class QrLoginHints(
     val successTexts: List<String> = emptyList(),
     val successCookieNames: List<String> = emptyList(),
     val pollIntervalMs: Long = 1500L,
-    /** 源表态自动调出扫码（autoOpenQr/qrFirst）：没给
-     *  默认 true（给了 qrHints 就是要扫码优先）；源明确
-     *  给 false（如已登录守卫）宿主不自动点选。 */
-    val autoOpenQr: Boolean = true,
-    /** 源表态放大二维码（enlargeQr），没给默认 true。 */
-    val enlargeQr: Boolean = true,
 ) {
     companion object {
-        /** 布尔三态：键没给/给 null 用默认值，明确给才认。 */
-        private fun boolOrDefault(
-            obj: JSONObject,
-            keys: List<String>,
-            default: Boolean,
-        ): Boolean {
-            for (key in keys) {
-                if (!obj.has(key)) continue
-                val value = obj.opt(key)
-                if (value == null ||
-                    value === JSONObject.NULL
-                ) continue
-                return ModuleJson.bool(value)
-            }
-            return default
-        }
-
         fun parse(dict: JSONObject?): QrLoginHints? {
             val obj = dict?.optJSONObject("qrHints")
                 ?: dict?.optJSONObject("loginQrHints")
@@ -981,12 +958,6 @@ data class QrLoginHints(
                 successCookieNames =
                     list(success, "cookieNames"),
                 pollIntervalMs = interval.coerceIn(800L, 5000L),
-                autoOpenQr = boolOrDefault(
-                    obj, listOf("autoOpenQr", "qrFirst"), true,
-                ),
-                enlargeQr = boolOrDefault(
-                    obj, listOf("enlargeQr"), true,
-                ),
             )
             val any = listOf(
                 hints.loginTriggerSelectors,

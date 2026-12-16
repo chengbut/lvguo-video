@@ -1146,11 +1146,8 @@ fun LvguoApp(
         // 过扫描边距，不垫。横屏挖孔走 displayCutout 横向垫。
         val noSubPage = detailDrama == null && !showResources &&
             !showDiagnostics
-        // 380 手机网页播放并入沉浸：官方页全屏铺满，
-        // 不垫 insets 留黑边（TV 走过扫描边距不变）
         val immersive = !isTv && login == null &&
             (playRequest != null ||
-                appState.webPlayRequest != null ||
                 (tab == Tab.HOME && noSubPage)) // 263 首页恒边到边，顶栏下透内容
         val showingDetail = !isTv && login == null &&
             playRequest == null && detailDrama != null &&
@@ -2304,13 +2301,6 @@ fun LvguoApp(
                                 )
                             },
                             onSyncHistory = { appState.syncHistory(it) },
-                            // 380 绿果账号真实客户端+数据层
-                            // 全流程同步（AppState 装配）
-                            lvguoSyncClient =
-                                appState.lvguoSyncClient,
-                            onLvguoSyncNow = {
-                                appState.syncLvguoAccountNow()
-                            },
                             onRefreshAccount = {
                                 appState.refreshAccountStatusesOnMine()
                             },

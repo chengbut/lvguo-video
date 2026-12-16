@@ -247,6 +247,23 @@ class ModuleEngine(
             manifest.id,
         )
 
+    /**
+     * 选季标题搜索专用 search：非必需的选季行不许与播放
+     * 抢池——最低优先排队（resolve/detail 先借实例）、
+     * 单次至多 8s（用户显式搜索仍走 [search] 的
+     * DETAIL/20s 不变）。超时由调用方按选季总预算再收窄。
+     */
+    fun searchForSeasons(
+        page: Int, query: String, timeoutMs: Long,
+    ): DramaPage = DramaPage.parse(
+        call(
+            "search", JSONArray().put(page).put(query),
+            timeoutMs = timeoutMs.coerceIn(1L, 8_000L),
+            priority = PRIORITY_LOW,
+        ),
+        manifest.id,
+    )
+
     /** detail(sourceId) → {drama, chapters}。 */
     fun detail(sourceId: String): DramaDetail {
         val result = call(
@@ -440,12 +457,17 @@ class ModuleEngine(
      * 信封 {ok,data}、data.items 或直接数组都认。同步阻塞，
      * 调用方须在后台线程调用（同本类其他 API）。
      */
-    fun fetchSeasons(sourceId: String): List<JSONObject>? {
+    fun fetchSeasons(
+        sourceId: String, timeoutMs: Long = 8_000L,
+    ): List<JSONObject>? {
         if (!supportsSeasons) return null
         val result = runCatching {
             call(
                 "seasons", JSONArray().put(sourceId),
-                timeoutMs = 12_000L, priority = PRIORITY_LOW,
+                // 选季行非必需：单次至多 8s、最低优先，
+                // 不许久占 TV 双实例池堵 resolve 取流
+                timeoutMs = timeoutMs.coerceIn(1L, 8_000L),
+                priority = PRIORITY_LOW,
             )
         }
         if (result.isFailure) return null

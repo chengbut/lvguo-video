@@ -4,6 +4,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.Spring
@@ -34,7 +35,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -129,14 +129,6 @@ fun Modifier.lvEntrance(): Modifier {
     LaunchedEffect(reduced) {
         if (!reduced) progress.animateTo(1f, LvMotion.springSoft)
     }
-    // 380 入场落定后撤 graphicsLayer：alpha=1/scale=1 的常驻
-    // layer 在滚动/视频合成时仍是一层离屏合成（减动效/TV
-    // 初值即 1，此前也白挂一层）。derived 只在落定翻转一次，
-    // 动画途中不逐帧重组；撤层后绘制与静态面完全一致
-    val settled by remember {
-        derivedStateOf { progress.value >= 0.999f }
-    }
-    if (settled) return this
     return this.graphicsLayer {
         val p = progress.value
         alpha = (0.3f + 0.7f * p).coerceIn(0f, 1f)
@@ -600,20 +592,10 @@ fun GlassBottomBar(
 ) {
     // 282 椭圆导航栏：全圆角胶囊（用户定，改回椭圆）
     val shape = RoundedCornerShape(50)
-    // 380 dragXPx 持 State 对象：拖动中逐事件写值只喂布局/
-    // 绘制相位（药丸 offset、按钮 scaleFor 的 graphicsLayer），
-    // 不在组合期读——旧版 by 委托在组合期读 buttonPos，
-    // 拖动/spring 每一帧整栏（含全部 tab）重组
-    val dragXState = remember { mutableFloatStateOf(-1f) }
-    var dragXPx by dragXState
-    val dragging by remember {
-        derivedStateOf { dragXState.floatValue >= 0f }
-    }
-    // 松手位置（药丸吸附动画起点，见下方 indicatorAnim）
-    var releaseXPx by remember { mutableFloatStateOf(-1f) }
+    var dragXPx by remember { mutableFloatStateOf(-1f) }
     // 326 外框不动：删整栏拖动放大，只缩放内部按钮/药丸。
-    val pillScaleState = animateFloatAsState(
-        targetValue = if (dragging) 1.12f else 1f,
+    val pillScale by animateFloatAsState(
+        targetValue = if (dragXPx >= 0f) 1.12f else 1f,
         animationSpec = if (lvMotionDuration(LvMotion.SHORT) == 0) {
             tween(0)
         } else {
@@ -631,7 +613,7 @@ fun GlassBottomBar(
         .navigationBarsPadding()
         .padding(start = 20.dp, end = 20.dp, bottom = 10.dp) // 301 微信式悬浮胶囊边距
         .shadow(
-            if (isTv) 0.dp else 6.dp, shape, clip = false, // 262/380 阴影降档，滑动/显隐时少重绘
+            if (isTv) 0.dp else 8.dp, shape, clip = false, // 262 阴影降档，滑动/显隐时少重绘
             ambientColor = Color.Black.copy(alpha = if (dark) 0.25f else 0.12f),
             spotColor = Color.Black.copy(alpha = if (dark) 0.25f else 0.12f),
         )
@@ -653,12 +635,8 @@ fun GlassBottomBar(
             // 273 Kyant 口径：真玻璃只给底栏/搜索等静态面，
             // blur 压到 8dp（2-8 档）保流畅；视频上走假玻璃
             // （glassSurface 渐变+折射边，不做 backdrop 采样）
-            // 380 18->12dp：底栏压在滚动网格/视频上，backdrop
-            // 逐帧采样，半径是每帧 GPU 成本主项；12dp 仍是
-            // 强磨砂（tint 不变），观感档位不变。噪点 shader
-            // 一并关（0.02 肉眼几乎不可见，逐帧多一遍采样）
-            blurRadius = 12.dp,
-            noiseFactor = 0f,
+            blurRadius = 18.dp, // 307 磨砂靠模糊不靠刷白
+            noiseFactor = 0.02f,
         )
     }
     m = if (hazeState != null && !isTv) {
@@ -685,55 +663,28 @@ fun GlassBottomBar(
             SideEffect { if (selectedIndex >= 0) lastSelected = selectedIndex }
             // 279 药丸跟手拖动：拖动中直跟手指，松手吸附最近段
             val density = LocalDensity.current
-            // 380 药丸位置改 Animatable(px)：拖动跟手在 offset
-            // 布局相位直读 dragXState，不再把每个拖动事件喂
-            // animateDpAsState target 逐帧重组整栏；松手从
-            // 松手位置（releaseXPx，onDragEnd/Cancel 先存）
-            // spring 吸附到段位，与旧版松手动画口径一致，
-            // 不跳回旧段位。首帧直达段位不入场滑动（同旧版
-            // animateDpAsState 初值=target）
-            val indicatorAnim = remember { Animatable(0f) }
-            var indicatorInit by remember {
-                androidx.compose.runtime.mutableStateOf(false)
-            }
-            val segmentPx = with(density) { segment.toPx() }
-            val insetPx = with(density) { 5.dp.toPx() }
-            val indicatorReduced =
-                lvMotionDuration(LvMotion.INDICATOR) == 0
-            LaunchedEffect(
-                lastSelected, dragging, segmentPx, tabCount,
-            ) {
-                if (dragging) return@LaunchedEffect
-                val target = segmentPx * lastSelected.coerceIn(
-                    0, (tabCount - 1).coerceAtLeast(0),
-                ) + insetPx
-                if (!indicatorInit) {
-                    indicatorInit = true
-                    indicatorAnim.snapTo(target)
-                    return@LaunchedEffect
-                }
-                if (releaseXPx >= 0f) {
-                    indicatorAnim.snapTo(releaseXPx)
-                    releaseXPx = -1f
-                }
-                when {
-                    // TV 药丸直达不弹簧（逐帧 offset 重绘）；
-                    // 旧版 TV tween 120，Animatable 同口径
-                    isTv -> indicatorAnim.animateTo(
-                        target, tween(120),
+            val indicatorX by animateDpAsState(
+                targetValue = if (dragXPx >= 0f) {
+                    with(density) { dragXPx.toDp() }
+                } else {
+                    segment * lastSelected.coerceIn(0, (tabCount - 1).coerceAtLeast(0)) + 5.dp
+                },
+                // 277 导航切换：弹簧滑动（微回弹不抖），
+                // 减动效时 lvMotionDuration 归零走 tween
+                animationSpec = if (dragXPx >= 0f || isTv) {
+                    // TV 药丸直达不弹簧（逐帧 offset 重绘）
+                    tween(if (isTv) 120 else 0)
+                } else if (lvMotionDuration(LvMotion.INDICATOR) == 0) {
+                    tween(0)
+                } else {
+                    spring(
+                        dampingRatio = 0.82f,
+                        stiffness = Spring.StiffnessMediumLow,
                     )
-                    indicatorReduced -> indicatorAnim.snapTo(target)
-                    // 277 导航切换：弹簧滑动（微回弹不抖）
-                    else -> indicatorAnim.animateTo(
-                        target,
-                        spring(
-                            dampingRatio = 0.82f,
-                            stiffness = Spring.StiffnessMediumLow,
-                        ),
-                    )
-                }
-            }
-            val indicatorAlphaState = animateFloatAsState(
+                },
+                label = "tabIndicatorX",
+            )
+            val indicatorAlpha by animateFloatAsState(
                 targetValue = if (selectedIndex >= 0) 1f else 0f,
                 animationSpec = tween(
                     lvMotionDuration(LvMotion.MEDIUM),
@@ -747,20 +698,12 @@ fun GlassBottomBar(
             Box(
                 Modifier.align(Alignment.CenterStart)
                     // 动画值在布局/绘制相位读，不逐帧重组整条底栏
-                    .offset {
-                        val x = if (dragXState.floatValue >= 0f) {
-                            dragXState.floatValue
-                        } else {
-                            indicatorAnim.value
-                        }
-                        IntOffset(x.toInt(), 0)
-                    }
+                    .offset { IntOffset(indicatorX.roundToPx(), 0) }
                     .width(segment - 10.dp)
                     .height(48.dp) // 301 选中药丸
                     .graphicsLayer {
-                        alpha = indicatorAlphaState.value
-                        scaleX = pillScaleState.value
-                        scaleY = pillScaleState.value
+                        alpha = indicatorAlpha
+                        scaleX = pillScale; scaleY = pillScale
                     }
                     // 262: 移动中的指示药丸去掉阴影（逐帧阴影
                     // 重绘是胶囊滑动卡顿源之一），高光+描边保
@@ -817,7 +760,7 @@ fun GlassBottomBar(
         // 按钮缩放位置：拖动跟手，松手弹簧落到选中格，
         // 相邻按钮随进度此消彼长。
         val densityForScale = LocalDensity.current
-        val settledPosState = animateFloatAsState(
+        val settledPos by animateFloatAsState(
             targetValue = selectedIndex.coerceAtLeast(0).toFloat(),
             animationSpec = if (isTv ||
                 lvMotionDuration(LvMotion.SHORT) == 0
@@ -833,31 +776,20 @@ fun GlassBottomBar(
             },
             label = "navButtonPos",
         )
-        // 380 buttonPos 不在组合期算：scaleFor 由调用方在
-        // graphicsLayer（绘制相位）里调，lambda 内读
-        // dragXState/settledPosState 才不逐帧重组整栏；
-        // 旧版组合期算 buttonPos 并捕获 Float，spring/拖动
-        // 每帧 content(scaleFor) 全栏重组
-        val scaleSegmentPx = if (tabCount > 0) {
-            with(densityForScale) { (maxWidth / tabCount).toPx() }
+        val buttonPos = if (dragXPx >= 0f && tabCount > 0) {
+            val segmentPx = with(densityForScale) {
+                (maxWidth / tabCount).toPx()
+            }
+            val insetPx = with(densityForScale) { 5.dp.toPx() }
+            ((dragXPx - insetPx) / segmentPx)
+                .coerceIn(0f, (tabCount - 1).coerceAtLeast(0).toFloat())
         } else {
-            1f
+            settledPos
         }
-        val scaleInsetPx = with(densityForScale) { 5.dp.toPx() }
         val scaleFor: (Int) -> Float = { index ->
-            val dragX = dragXState.floatValue
-            if (selectedIndex < 0 && dragX < 0f) {
+            if (selectedIndex < 0 && dragXPx < 0f) {
                 1f
             } else {
-                val buttonPos = if (dragX >= 0f && tabCount > 0) {
-                    ((dragX - scaleInsetPx) / scaleSegmentPx)
-                        .coerceIn(
-                            0f,
-                            (tabCount - 1).coerceAtLeast(0).toFloat(),
-                        )
-                } else {
-                    settledPosState.value
-                }
                 val proximity = (1f - kotlin.math.abs(
                     buttonPos - index,
                 )).coerceIn(0f, 1f)
@@ -885,15 +817,10 @@ fun GlassBottomBar(
                         val idx = kotlin.math.round(
                             (dragXPx - insetPx) / segmentPx,
                         ).toInt().coerceIn(0, tabCount - 1)
-                        // 380 先存松手位置供药丸吸附动画起点
-                        releaseXPx = dragXPx
                         dragXPx = -1f
                         if (idx != selectedIndex) onDragSelect(idx)
                     },
-                    onDragCancel = {
-                        releaseXPx = dragXPx
-                        dragXPx = -1f
-                    },
+                    onDragCancel = { dragXPx = -1f },
                 )
             },
             verticalAlignment = Alignment.CenterVertically,
