@@ -56,7 +56,12 @@ data class ModuleManifest(
     /** 369 多账号槽位（manifest multiAccount:{accounts:[...]}
      *  或顶层 accounts，对齐 iOS ModuleAccountSlot）。 */
     val accountSlots: List<ModuleAccountSlot> = emptyList(),
+    /** 375 源声明 continuousFeed=false 即不提供推荐流
+     *  （网飞猫）：宿主强制网格、收掉推荐流控件。缺失
+     *  （null）保持旧口径可选，避免误伤未声明的旧源。 */
+    val continuousFeed: Boolean? = null,
 ) {
+    val forcedGrid: Boolean get() = continuousFeed == false
     val hasExternalPlayback: Boolean
         get() = "externalPlayback" in capabilities ||
             externalPlaybackEntry.isNotEmpty()
@@ -173,6 +178,13 @@ data class ModuleManifest(
                     dict.optJSONObject("multiAccount")
                         ?.opt("accounts") ?: dict.opt("accounts"),
                 ),
+                continuousFeed = if (dict.opt("continuousFeed")
+                    is Boolean
+                ) {
+                    dict.optBoolean("continuousFeed")
+                } else {
+                    null
+                },
             )
             manifest.validate()
             return manifest

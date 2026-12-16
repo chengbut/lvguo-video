@@ -385,6 +385,12 @@ fun PlayerScreen(
     var excludedUrls by remember { mutableStateOf<Set<String>>(emptySet()) }
     var deadHosts by remember { mutableStateOf<Set<String>>(emptySet()) }
     var hostFailCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    // 375 首帧后停滞按主机记账（日记#358 同主机同位置
+    // 五代重演）：二次停滞判死主机换线，不被首帧清零
+    var stallHostCounts by remember {
+        mutableStateOf<Map<String, Int>>(emptyMap())
+    }
+    var highWaterPosMs by remember { mutableLongStateOf(0L) }
     var lastReason by remember { mutableStateOf("") }
     // 301 日记#247后台切集:后台不跑首帧看门狗/恢复链,
     // 回前台attach载入后再计预算;PiP可见仍算前台
@@ -483,6 +489,17 @@ fun PlayerScreen(
             // 延后 1.5s 再预开（快切浏览时影子本就用不
             // 上，延后期间切走 generation 作废不白跑）
             delay(1_500)
+            // 375 影子让行：当前集缓冲领先 <10s 时等它攒够
+            // （至多再等 15s），不与当前集抢同一 CDN 带宽
+            var waited = 0L
+            while (waited < 15_000L) {
+                val buffered = mpvEngine?.bufferedMs()
+                    ?: PlaybackHolder.peek()?.bufferedPosition ?: 0L
+                if (buffered - positionMs >= 10_000L) break
+                delay(1_000)
+                waited += 1_000L
+                if (gen != shadow.generation) return@launch
+            }
             if (gen != shadow.generation) return@launch
             val variants = runCatching { onPeekVariants(chapter) }
                 .getOrDefault(emptyList())
@@ -982,6 +999,7 @@ fun PlayerScreen(
         recoveryGeneration++
         attempts = 0; refreshes = 0; chainStartedAt = 0L
         successCleared = false; formatConfirmUsed = false; reresolveUsed = 0
+        stallHostCounts = emptyMap(); highWaterPosMs = 0L
         shadow.adoptedChapter = -1; shadow.adoptedUrl = ""
         excludedUrls = emptySet(); deadHosts = emptySet(); hostFailCounts = emptyMap()
         recovering = false; recoveryText = ""; recoveryInFlight = false
@@ -1150,7 +1168,7 @@ fun PlayerScreen(
         // 285 mpv 失败 END 后文件已卸载、curPosMs() 归零，
         // 只取它恢复重装会从 0 重播；轮询 positionMs 是
         // 卸载前最后位置（切集/重装时已同步重置，不串集）
-        val keepPos = maxOf(curPosMs(), positionMs)
+        val keepPos = maxOf(curPosMs(), positionMs, highWaterPosMs)
         if (isLocalSource) {
             // 本地下载无重取址可用，直接落失败页（Flutter 口径）
             terminalFailure(reason, raw)
@@ -1180,6 +1198,23 @@ fun PlayerScreen(
         // 免误判整台主机坏（日记#230-232）
         val isLocalError = "Subprocess failed" in raw ||
             "ytdl" in raw || "内核创建失败" in raw
+        // 375 首帧后停滞记主机账：同主机二次停滞判死换线
+        if (reason.startsWith("position_stalled") &&
+            failedVariant != null
+        ) {
+            val host = hostOf(failedVariant.url)
+            if (host.isNotBlank()) {
+                val count = (stallHostCounts[host] ?: 0) + 1
+                stallHostCounts = stallHostCounts + (host to count)
+                if (count >= 2 && host !in deadHosts) {
+                    DiaryStore.add(
+                        "恢复链换主机：$host 首帧后停滞 $count 次，判死换线",
+                    )
+                    deadHosts = deadHosts + host
+                    excludedUrls = excludedUrls + failedVariant.url
+                }
+            }
+        }
         // 首帧前失败的变体记入排除集；同主机 ≥2 或实播 403 整台判死
         if (!firstFrameSeen && failedVariant != null && !isLocalError) {
             excludedUrls = excludedUrls + failedVariant.url
@@ -1285,11 +1320,21 @@ fun PlayerScreen(
                 // attempt 4-6 先取第一个 quality 不同的可播变体作备用线路
                 // 261: 变体须属本集，旧版切集后恢复链可能
                 // 把上一集变体当本集播
-                val alternative = if (attempts > 3 &&
+                // 375 当前主机已判死时不等 attempt>3 立即换线；
+                // 同画质异主机也算备用线（网飞猫双 1080 线）
+                val alternative = if (
+                    (attempts > 3 ||
+                        hostOf(currentUrl) in deadHosts) &&
                     request.variantsChapterIndex == chapterIndex
                 ) {
                     request.variants.firstOrNull {
-                        it.quality != currentQuality && it.url !in excludedUrls &&
+                        hostOf(it.url) != hostOf(currentUrl) &&
+                            it.url !in excludedUrls &&
+                            hostOf(it.url) !in deadHosts &&
+                            it.probeReachable != false
+                    } ?: request.variants.firstOrNull {
+                        it.quality != currentQuality &&
+                            it.url !in excludedUrls &&
                             hostOf(it.url) !in deadHosts &&
                             it.probeReachable != false
                     }
@@ -1313,9 +1358,11 @@ fun PlayerScreen(
                     continue
                 }
                 refreshes++
-                val needRotate = resolved.any {
-                    it.url in excludedUrls || hostOf(it.url) in deadHosts
-                } && resolved.firstOrNull { it.isDefault }?.url in excludedUrls
+                val defaultResolved =
+                    resolved.firstOrNull { it.isDefault }
+                val needRotate = defaultResolved != null &&
+                    (defaultResolved.url in excludedUrls ||
+                        hostOf(defaultResolved.url) in deadHosts)
                 val chosen = if (needRotate) {
                     chooseVariant(resolved, currentUrl)
                 } else {
@@ -1638,6 +1685,9 @@ fun PlayerScreen(
         while (true) {
             if (!scrubbing) {
                 positionMs = curPosMs()
+                if (positionMs > highWaterPosMs) {
+                    highWaterPosMs = positionMs
+                }
                 val engine = mpvEngine
                 durationMs = if (engine != null) {
                     engine.durationMs()
@@ -1680,9 +1730,12 @@ fun PlayerScreen(
                 lastAdvancePos = positionMs
                 lastAdvanceAt = now
             }
-            // 成功清零：越过起始点 1s 且有首帧才清（每链一次，iOS 语义）
+            // 375 成功清零门槛抬高：越过起始点 30s 或缓冲
+            // 领先 10s 才清。旧 1s 口径下每代播 4 秒即清零，
+            // 恢复永远 attempt=1 同主机同位置重演（日记#358）
             if (firstFrameSeen && !successCleared &&
-                positionMs > loadStartPosMs + 1000L
+                (positionMs > loadStartPosMs + 30_000L ||
+                    curBufferedMs() - positionMs >= 10_000L)
             ) {
                 successCleared = true
                 attempts = 0; refreshes = 0; chainStartedAt = 0L
@@ -1750,6 +1803,20 @@ fun PlayerScreen(
             }
             if (++ticks % 20 == 0 && positionMs > 0 && recordHistory) {
                 onProgress(chapterIndex, positionMs, durationMs)
+            }
+            // 375 Exo 周期状态日记（对齐 mpv 5s 状态行）：
+            // 只在缓冲领先 <5s 或缓冲中记，正常播放不刷屏；
+            // 下轮卡顿可看供给速率（缓冲末端推进 vs 实时）
+            if (ticks % 20 == 0 && mpvEngine == null &&
+                firstFrameSeen && positionMs > 0 &&
+                (buffering || curBufferedMs() - positionMs < 5_000L)
+            ) {
+                DiaryStore.add(
+                    "Exo状态：位置=${positionMs}ms " +
+                        "缓冲末端=${curBufferedMs()}ms " +
+                        "领先=${curBufferedMs() - positionMs}ms " +
+                        "缓冲中=$buffering 主机=${hostOf(variant?.url ?: "")}",
+                )
             }
             // 267 轮询 500->250ms：进度/首帧判定/看门狗
             // 响应翻倍，仍远低于逐帧开销

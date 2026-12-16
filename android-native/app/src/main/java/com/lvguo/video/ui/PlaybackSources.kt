@@ -21,6 +21,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import com.lvguo.video.data.DiaryStore
 import com.lvguo.video.data.ProxySettings
+import com.lvguo.video.data.TlsCompat
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -63,7 +64,21 @@ fun mediaSourceFor(
     // 代理真生效（9.8）：手动/直连时走自写 HttpURLConnection 数据源
     // 按站源取代理；auto 跟随系统走 Media3 默认实现。
     val effective = ProxySettings.effective(sourceId)
-    val httpFactory: DataSource.Factory = if (effective.mode == "auto") {
+    // 375 网飞猫卡顿黑屏根因：366 把 IP 证书 HLS 塞给
+    // libmpv（cache-pause-wait=1，放2秒卡2秒；iOS 走
+    // 系统/KS 内核流畅）。改回 ncat 线原配套口径：Exo +
+    // 作用域受限证书放行（仅声明 tlsInsecure 或 IP 字面量
+    // HTTPS 的连接，域名严格校验），缓冲/连接复用同其他源。
+    val tlsInsecure = variant.tlsInsecure ||
+        TlsCompat.isIpLiteralHttps(variant.url)
+    val httpFactory: DataSource.Factory = if (tlsInsecure) {
+        DataSource.Factory {
+            ProxyHttpDataSource(
+                properties, userAgent, sourceId, tlsInsecure = true,
+                tlsHost = hostOf(variant.url),
+            )
+        }
+    } else if (effective.mode == "auto") {
         DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             // HLS 播放列表/首分片主机卡住时早失败进重试/
@@ -218,13 +233,12 @@ fun sanitizeHeaders(
  * 密钥只会报晦涩的 demux 错误，落日记走系统内核恢复链。
  */
 fun usesMpvKernel(variant: UiVariant): Boolean =
-    // 366 IP 直连 HTTPS 证书不匹配（网飞猫超清2 HLS）：
-    // Exo 数据源无从放行证书，走 libmpv 关 tls-verify
-    // （302 跳另一 IP、分片同 IP 一并容忍）
-    variant.tlsInsecure ||
-        (variant.decryptionKeyHex.isNotBlank() &&
-            !isHlsOrDash(variant) &&
-            mpvKeyHex(variant) != null)
+    // 375 IP 证书 HLS 不再走 libmpv：Exo 数据源单连接
+    // 放行证书（见 mediaSourceFor），与 iOS 系统内核同路；
+    // libmpv 只留带密钥 progressive MP4。
+    variant.decryptionKeyHex.isNotBlank() &&
+        !isHlsOrDash(variant) &&
+        mpvKeyHex(variant) != null
 
 /** 变体密钥归一为 32 位小写 hex（mpv decryption_key 用）；
  * 非法返回 null。密钥只在内存流转，不落盘不进日志。 */
@@ -474,6 +488,9 @@ private class ProxyHttpDataSource(
     private val defaultProperties: Map<String, String>,
     private val userAgent: String?,
     private val sourceId: String?,
+    /** 375 仅 IP 证书线单连接放行，逐跳重设含 302 跳另一 IP。 */
+    private val tlsInsecure: Boolean = false,
+    private val tlsHost: String = "",
 ) : BaseDataSource(false) {
     private var connection: HttpURLConnection? = null
     private var input: InputStream? = null
@@ -493,6 +510,17 @@ private class ProxyHttpDataSource(
         var redirects = 0
         while (true) {
             val conn = ProxySettings.openHttp(currentUrl, sourceId)
+            // 逐跳收紧：IP 字面量跳、或声明线原主机才放行，
+            // 302 跳到无关域名仍严格校验
+            TlsCompat.applyIfNeeded(
+                conn,
+                tlsInsecure &&
+                    (TlsCompat.isIpLiteralHttps(currentUrl) ||
+                        (tlsHost.isNotEmpty() &&
+                            hostOf(currentUrl).equals(
+                                tlsHost, ignoreCase = true,
+                            ))),
+            )
             connection = conn
             // 同 auto 口径：卡住早失败换源，不拖首帧
             conn.connectTimeout = 8_000
@@ -636,9 +664,13 @@ private class ProxyHttpDataSource(
         responseHeaders
 
     override fun close() {
+        // 375 完整消费时只关流不 disconnect，让连接回
+        // keep-alive 池复用（HLS 分片逐片握手是卡顿源）；
+        // 未读完（seek/切线中断）才 disconnect 弃连接
+        val fullyConsumed = bytesRemaining == 0L
         runCatching { input?.close() }
         input = null
-        connection?.disconnect()
+        if (!fullyConsumed) connection?.disconnect()
         connection = null
         uri = null
         // open 失败/未 open/重复 close 不许重复 transferEnded

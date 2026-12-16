@@ -140,6 +140,8 @@ data class UiModuleItem(
     val accounts: List<com.lvguo.video.module.ModuleAccountSlot> =
         emptyList(),
     val hasMultiAccount: Boolean = false,
+    /** 375 continuousFeed=false 强制网格：收推荐流控件。 */
+    val forcedGrid: Boolean = false,
 )
 
 data class UiSettings(
@@ -3165,6 +3167,8 @@ private fun InstalledModuleCard(
                     onClick = { onRemoveRequest(m) },
                 )
             }
+            // 375 强制网格源收掉首页展示控件（无推荐流可选）
+            if (!m.forcedGrid) {
             Spacer(Modifier.height(6.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -3183,7 +3187,8 @@ private fun InstalledModuleCard(
                     small = true,
                 ) { onSetModuleHomeMode(m, "grid") }
             }
-            if (m.hasShortVideo) {
+            }
+            if (m.hasShortVideo && !m.forcedGrid) {
                 Spacer(Modifier.height(6.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,

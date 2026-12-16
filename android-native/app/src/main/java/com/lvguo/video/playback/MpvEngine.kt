@@ -406,10 +406,10 @@ class MpvEngine private constructor(
         setOption("demuxer-readahead-secs", "10")
         // 起播不等缓存攒够：首帧尽快，卡顿时只等 1 秒
         setOption("cache-pause-initial", "no")
-        // 266 低速（10KB/s 级）：cache-pause 后只等 1 秒缓存
-        // 就恢复出画，不攒满 2 秒反复转圈；UI 侧转圈另有
+        // 375 cache-pause 后等 3 秒缓存再恢复：1 秒口径是
+        // 放2秒卡2秒的放大器（攒1秒播、立刻欠载）；UI 转圈另有
         // 持续门槛防闪烁（PlayerScreen bufferingShown）
-        setOption("cache-pause-wait", "1")
+        setOption("cache-pause-wait", "3")
         setOption("stream-buffer-size", "4MiB")
         setOption("network-timeout", "12") // 305 死链快失败换源，原20s
         setOption("hr-seek", "no")

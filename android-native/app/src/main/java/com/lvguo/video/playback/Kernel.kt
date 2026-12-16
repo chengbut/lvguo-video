@@ -44,10 +44,14 @@ object KernelPlayerFactory {
             // feed/影子再收紧 6/12 秒：暂停预载照样拉到
             // max 上限，12s 足够首帧+起步余量，少囤的
             // 带宽留给当前条取流/首分片
+            // 375 无感播放：重缓冲门槛 2s 是「放2秒卡2秒」
+            // 的放大器（攒2秒就播、立刻欠载再卡）。全屏页
+            // 回 Media3 默认重缓冲 5s，起播仍 1s 保首帧；
+            // feed 影子抢带宽口径不变 1s/2s。
             .setBufferDurationsMs(
                 if (feed) 6_000 else 20_000,
                 if (feed) 12_000 else 60_000,
-                1_000, 2_000,
+                1_000, if (feed) 2_000 else 5_000,
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()

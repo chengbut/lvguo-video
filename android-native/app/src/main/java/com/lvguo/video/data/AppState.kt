@@ -363,7 +363,9 @@ class AppState(context: Context) {
     var shortVideoModes by mutableStateOf<Map<String, Boolean>>(emptyMap())
         private set
     val shortVideoMode: Boolean
-        get() = shortVideoModes[moduleStore.currentSourceId] == true &&
+        get() = manifestFor(moduleStore.currentSourceId)
+            ?.forcedGrid != true &&
+            shortVideoModes[moduleStore.currentSourceId] == true &&
             manifestFor(moduleStore.currentSourceId)?.capabilities?.let {
                 it.contains("shortVideo") || it.contains("shortVideoMode")
             } == true
@@ -765,12 +767,11 @@ class AppState(context: Context) {
         // 网飞猫默认网格：冷启动当前源是 ncat 且用户没
         // 手动选过展示方式时直接网格，不被全局 homeMode
         // 的旧 feed 值带回推荐流；显式选过 feed 照旧。
-        homeMode = if (moduleStore.currentSourceId == "ncat") {
-            if (settingsStore.moduleHomeMode("ncat") == "grid") {
-                HomeMode.GRID
-            } else {
-                HomeMode.FEED
-            }
+        homeMode = if (moduleStore.currentSourceId == "ncat" ||
+            manifestFor(moduleStore.currentSourceId)?.forcedGrid == true
+        ) {
+            // 375 强制网格源冷启动直接网格，显式旧 feed 不算
+            HomeMode.GRID
         } else if (settingsStore.getString("homeMode", "feed") == "grid") {
             HomeMode.GRID
         } else {
@@ -835,10 +836,8 @@ class AppState(context: Context) {
                 !hasUsable &&
                     !settingsStore.getBoolean("moduleCatalogBootstrapped")
             }
-            // 冷启动自动选源落到网飞猫时默认网格
-            if (moduleStore.currentSourceId == "ncat") {
-                applyCurrentModuleHomeMode()
-            }
+            // 冷启动自动选源落到强制网格源时收口网格
+            applyCurrentModuleHomeMode()
             publishModules()
             // 278 模块实例并行预热：JS 加载提前与缓存上屏
             // 并行，首条 resolve 不再等实例冷加载
@@ -1014,6 +1013,7 @@ class AppState(context: Context) {
                     ?: m.manifest?.accountSlots ?: emptyList(),
                 hasMultiAccount = m.manifest?.hasMultiAccount == true ||
                     (accountProfiles[m.id]?.accounts?.size ?: 0) > 1,
+                forcedGrid = m.manifest?.forcedGrid == true,
             )
         }
         publishModuleCatalog()
@@ -2200,6 +2200,19 @@ class AppState(context: Context) {
     }
 
     fun updateHomeMode(mode: HomeMode) {
+        // 375 强制网格源不许切推荐流（控件已收，此为兜底）
+        if (mode == HomeMode.FEED &&
+            manifestFor(moduleStore.currentSourceId)?.forcedGrid == true
+        ) {
+            homeMode = HomeMode.GRID
+            releaseColdGate("强制网格")
+            coldRaceActive = false
+            feedBurstUntil = 0L
+            cancelAllFeedJobs()
+            settingsStore.put("homeMode", "grid")
+            publishModules()
+            return
+        }
         // 切网格后没有当前条要独占，放门让后台照常跑
         if (mode == HomeMode.GRID) {
             releaseColdGate("切网格")
@@ -2221,18 +2234,38 @@ class AppState(context: Context) {
 
     /** 每模块首页展示（资源页分段，对齐 iOS moduleHomeModes）。 */
     fun setModuleHomeMode(moduleId: String, mode: String) {
-        val next = moduleHomeModes + (moduleId to mode)
+        // 375 强制网格：feed 请求一律落 grid
+        val effectiveMode = if (
+            manifestFor(moduleId)?.forcedGrid == true
+        ) {
+            "grid"
+        } else {
+            mode
+        }
+        val next = moduleHomeModes + (moduleId to effectiveMode)
         moduleHomeModes = next
         settingsStore.moduleHomeModes = next
         if (moduleId == moduleStore.currentSourceId) {
-            homeMode = if (mode == "grid") HomeMode.GRID else HomeMode.FEED
-            settingsStore.put("homeMode", mode)
+            homeMode = if (effectiveMode == "grid") {
+                HomeMode.GRID
+            } else {
+                HomeMode.FEED
+            }
+            if (effectiveMode == "grid") {
+                releaseColdGate("切网格")
+                coldRaceActive = false
+                feedBurstUntil = 0L
+                cancelAllFeedJobs()
+            }
+            settingsStore.put("homeMode", effectiveMode)
         }
         publishModules()
     }
 
     fun moduleHomeMode(moduleId: String): String =
-        when (moduleHomeModes[moduleId]) {
+        if (manifestFor(moduleId)?.forcedGrid == true) {
+            "grid"
+        } else when (moduleHomeModes[moduleId]) {
             "grid" -> "grid"
             "feed" -> "feed"
             // 网飞猫默认网格（用户定）：没手动选过就网格
@@ -2244,12 +2277,21 @@ class AppState(context: Context) {
      *  也生效；显式设置优先）。 */
     private fun applyCurrentModuleHomeMode() {
         val id = moduleStore.currentSourceId
-        // 只收口网飞猫默认网格，不动其他源既有口径
-        if (id != "ncat") return
+        // 375 强制网格收口；源更新解除强制（显式 true）
+        // 时按每模块偏好恢复；未声明源不动既有口径
+        val manifest = manifestFor(id)
+        if (manifest?.forcedGrid != true &&
+            manifest?.continuousFeed != true && id != "ncat"
+        ) {
+            return
+        }
         homeMode = if (moduleHomeMode(id) == "grid") {
             // 网格没有当前条独占，冷启动自动落 ncat 时
             // 一并放门，别让后台等满冷门超时
-            releaseColdGate("网飞猫默认网格")
+            releaseColdGate("强制网格")
+            coldRaceActive = false
+            feedBurstUntil = 0L
+            cancelAllFeedJobs()
             HomeMode.GRID
         } else {
             HomeMode.FEED
@@ -2270,7 +2312,9 @@ class AppState(context: Context) {
             homePage = 0
             feedPageIndex = 0
             feedPageItemId = ""
-            if (enabled) {
+            if (enabled &&
+                manifestFor(moduleId)?.forcedGrid != true
+            ) {
                 homeMode = HomeMode.FEED
                 settingsStore.put("homeMode", "feed")
             }
@@ -4060,20 +4104,30 @@ class AppState(context: Context) {
             val isDefault = !defaultMarked && variant.url == plan.url &&
                 variant.quality == plan.quality
             if (isDefault) defaultMarked = true
+            // 375 quality-v 编码（1079 等）显示归一标准档
+            val displayQuality = listOf(
+                360, 480, 540, 720, 1080, 1440, 2160,
+            ).firstOrNull {
+                kotlin.math.abs(it - variant.quality) <= 10
+            } ?: variant.quality
             UiVariant(
                 id = "${variant.quality}#$index",
                 // 366 线路名优先（网飞猫同 1080 多线路靠
                 // 超清2/极速蓝光/IK 区分），无名才用画质
                 label = when {
                     variant.label.isBlank() ->
-                        if (variant.quality > 0) "${variant.quality}P"
+                        if (variant.quality > 0) "${displayQuality}P"
                         else "线路${index + 1}"
                     // 线路名+画质都给（超清2 · 1080P），
                     // 名字已含画质数字不重复拼
                     variant.quality >= 100 &&
                         !variant.label.contains(
                             variant.quality.toString(),
-                        ) -> "${variant.label} · ${variant.quality}P"
+                        ) -> {
+                        // 375 源用 quality-v 编码线路优先级
+                        // （1080/1079/1078），显示归一到标准档
+                        "${variant.label} · ${displayQuality}P"
+                    }
                     else -> variant.label
                 },
                 url = variant.url,
@@ -4150,9 +4204,24 @@ class AppState(context: Context) {
                     }
                 }
             } else {
-                runCatching {
-                    VariantGate.order(list, drama.source.ifEmpty { null })
-                }.getOrDefault(list)
+                // 375 明文 HLS 默认线免同步探针（最坏堵首播
+                // 2s，网飞猫 IP 线探针还逐跳握手）：先播，
+                // 死线由恢复链顺位换线；带密钥/容器不明
+                // 照旧同步探判加密与可达。
+                val chosen = list.firstOrNull { it.isDefault }
+                val plainHls = chosen != null &&
+                    chosen.decryptionKeyHex.isBlank() &&
+                    chosen.url.substringBefore('?')
+                        .lowercase().endsWith(".m3u8")
+                if (plainHls) {
+                    list
+                } else {
+                    runCatching {
+                        VariantGate.order(
+                            list, drama.source.ifEmpty { null },
+                        )
+                    }.getOrDefault(list)
+                }
             }
         }
     }
@@ -5890,7 +5959,10 @@ class AppState(context: Context) {
             if (!hadCurrent) moduleStore.setCurrent(moduleId)
             !hadCurrent
         }
-        if (becameCurrent) applyCurrentModuleHomeMode()
+        // 375 当前源原地更新后 continuousFeed 可能变化，一并重判
+        if (becameCurrent || moduleId == moduleStore.currentSourceId) {
+            applyCurrentModuleHomeMode()
+        }
         publishModules()
         refreshAccountStatus(moduleId)
         // 安装后探活：把模块代码真正加载一遍，加载不了当场报原因
