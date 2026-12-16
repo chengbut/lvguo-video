@@ -459,7 +459,7 @@ private func laneKey(size: CGSize) -> String {
 /// 逐 scalar 重算宽度，文本不变宽度不变，缓存后
 /// 每帧只查表。键带字号倍率，容量封顶防长集膨胀
 nonisolated private static let widthCacheLock = NSLock()
-nonisolated private static var widthCache: [String: Double] = [:]
+private static var widthCache: [String: Double] = [:]
 
 nonisolated private static func textWidth(
     _ text: String, scale: Double
