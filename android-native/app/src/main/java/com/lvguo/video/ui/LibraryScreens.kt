@@ -2945,8 +2945,6 @@ private fun StoreModuleCard(
     }
 }
 
-/** 354 分组标题（非18+ / 18+，资源页与模块仓库共用）。 */
-@Composable
 /** 已安装卡首页展示初值：显式设置优先，网飞猫
  *  ncat 没选过默认网格，其余默认推荐流。 */
 private fun defaultModuleHomeMode(
@@ -2958,6 +2956,8 @@ private fun defaultModuleHomeMode(
     else -> if (moduleId == "ncat") "grid" else "feed"
 }
 
+/** 354 分组标题（非18+ / 18+，资源页与模块仓库共用）。 */
+@Composable
 private fun ModuleGroupTitle(text: String) {
     Text(
         text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
