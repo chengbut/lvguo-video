@@ -86,15 +86,19 @@ object UpdateChecker {
      * Range 通的 gh.idayer.com、ghproxy.xyz。检查/
      * 下载/模块商店共用本表多线竞速，任一失效自动
      * 切其余线路，原有更新不依赖单镜像。
+     * 2026-12-16 复测（tv-v1.0.4 资产 Range + API）：
+     * gh-proxy.com/.org 双通最快排前；ghproxy.vip、
+     * ghproxy.xyz APK 通（API 分别限流透传/无效）；
+     * gh.noki.icu 只通 API、APK 超时，垫底只供检查
+     * 竞速；ghfast.top 双死、gh.idayer.com 双 429，
+     * 两条死线删除，免得串行兜底在死线上耗超时。
      */
     val MIRROR_PREFIXES = listOf(
         "https://gh-proxy.com/",
         "https://gh-proxy.org/",
-        "https://gh.noki.icu/",
-        "https://ghfast.top/",
         "https://ghproxy.vip/",
-        "https://gh.idayer.com/",
         "https://ghproxy.xyz/",
+        "https://gh.noki.icu/",
     )
 
     /** 发布资产里的一个安装包（GitHub assets[] 一项）。 */
@@ -1009,7 +1013,9 @@ object UpdateChecker {
                     },
                 )
             }
-            val deadline = System.currentTimeMillis() + 20_000
+            // 坏镜像快速失败：总竞速上限 12s（旧 20s），
+            // 首个有效响应后仍宽限 1.5s 比新鲜度。
+            val deadline = System.currentTimeMillis() + 12_000
             var graceDeadline = Long.MAX_VALUE
             var lastError: Exception? = null
             val bodies = mutableListOf<String>()
@@ -1089,8 +1095,10 @@ object UpdateChecker {
     ): String {
         // 走全局代理设置（9.8 同口径）；只 GET 版本信息
         val conn = ProxySettings.openHttp(url)
-        conn.connectTimeout = if (direct) 8_000 else 15_000
-        conn.readTimeout = 15_000
+        // 镜像挂死快速失败切换（旧镜像连接/读各 15s，
+        // 一条死线能拖满整个竞速窗口）；直连同理收紧。
+        conn.connectTimeout = 6_000
+        conn.readTimeout = 8_000
         conn.setRequestProperty("Accept", "application/vnd.github+json")
         conn.setRequestProperty("User-Agent", "LvguoVideo Android")
         conn.setRequestProperty("Cache-Control", "no-cache")

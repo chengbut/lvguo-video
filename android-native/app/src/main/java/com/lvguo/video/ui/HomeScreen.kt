@@ -405,40 +405,6 @@ fun CoverImage(
     }
 }
 
-/**
- * TV 海报卡焦点（轻量版，替代 tvFocusHighlight 用在滚动面）：
- * 原版 scale/elevation 用 by 委托在组合相位读，180ms 动画每帧
- * 重组整卡 + 阴影逐帧重绘，盒子 GPU 弱必卡。这里 scale 只在
- * graphicsLayer 块里读（绘制相位），阴影获焦静态 10dp 不动画，
- * 描边保留，tvOS 浮起观感不变。
- */
-private fun Modifier.tvCardFocus(shape: Shape): Modifier = composed {
-    var focused by remember { mutableStateOf(false) }
-    val scaleState = animateFloatAsState(
-        targetValue = if (focused) 1.07f else 1f,
-        animationSpec = tween(140),
-        label = "tvCardScale",
-    )
-    this
-        .onFocusChanged { focused = it.hasFocus }
-        .zIndex(if (focused) 1f else 0f)
-        .shadow(if (focused) 10.dp else 0.dp, shape, clip = false)
-        .border(
-            width = if (focused) 2.dp else 0.dp,
-            color = if (focused) {
-                Color.White.copy(alpha = 0.9f)
-            } else {
-                Color.Transparent
-            },
-            shape = shape,
-        )
-        .graphicsLayer {
-            val sc = scaleState.value
-            scaleX = sc
-            scaleY = sc
-        }
-}
-
 @Composable
 fun DramaCard(
     drama: UiDrama,
@@ -461,16 +427,27 @@ fun DramaCard(
     // 标题 footnote medium 13 预留两行、集数 caption2 11 secondary；
     // TV 三米外看标题放大到 15、副标题 12
     val coverRadius = if (effectiveVariableRatio) 10.dp else 14.dp
+    var tvFocused by remember { mutableStateOf(false) }
     Column(
         modifier.then(
             if (isTv) {
-                Modifier.tvCardFocus(RoundedCornerShape(14.dp))
+                // 焦点框只框海报（见 CoverImage 外层 Box），
+                // 整卡只感知焦点状态，片名/副标题在框外
+                Modifier.onFocusChanged { tvFocused = it.hasFocus }
             } else {
                 Modifier.tvFocusHighlight(RoundedCornerShape(14.dp))
             },
         ).clickable { onClick() },
     ) {
-        Box {
+        Box(
+            if (isTv) {
+                Modifier.tvCoverFocus(
+                    RoundedCornerShape(coverRadius), tvFocused,
+                )
+            } else {
+                Modifier
+            },
+        ) {
             val ratioCallback = remember(effectiveVariableRatio) {
                 if (effectiveVariableRatio) {
                     { ratio: Float ->
@@ -2685,9 +2662,13 @@ fun HomeScreen(
                     // 判定），只留底部手动重试按钮，防失败
                     // 后 loading 翻转反复自动重试
                     LaunchedEffect(index, items.size, hasMore, loading, warning) {
+                        // TV 8 列：距尾 6 条不足一行才触发必等
+                        // 转圈，提前 4 行（32 条）预拉下一页
+                        val prefetchAhead =
+                            if (isTv) columns * 4 else 6
                         if (hasMore && !loading &&
                             !warning.startsWith("加载更多失败") &&
-                            index >= items.size - 6
+                            index >= items.size - prefetchAhead
                         ) {
                             onLoadMore()
                         }

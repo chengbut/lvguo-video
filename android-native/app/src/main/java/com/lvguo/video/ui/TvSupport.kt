@@ -17,6 +17,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -151,6 +152,35 @@ fun Modifier.tvFocusHighlight(shape: Shape = RoundedCornerShape(12.dp)): Modifie
         .border(
             // TV 常驻 2dp 只换色不改布局；手机保持 0 不回归
             width = if (LocalIsTv.current) 2.dp else 0.dp,
+            color = if (focused) {
+                Color.White.copy(alpha = 0.95f)
+            } else {
+                Color.Transparent
+            },
+            shape = shape,
+        )
+        .graphicsLayer {
+            scaleX = scale.value
+            scaleY = scale.value
+        }
+}
+
+/**
+ * TV 海报卡焦点框（Apple TV 式）：白框/放大/阴影只作用于海报图，
+ * 片名与状态文字在框外下方完整显示，不被框切。焦点状态由整卡
+ * clickable 的 onFocusChanged 传入，这里只绘制。
+ */
+fun Modifier.tvCoverFocus(shape: Shape, focused: Boolean): Modifier = composed {
+    val scale = animateFloatAsState(
+        targetValue = if (focused) 1.06f else 1f,
+        animationSpec = tween(120),
+        label = "tvCoverScale",
+    )
+    this
+        .zIndex(if (focused) 1f else 0f)
+        .shadow(if (focused) 10.dp else 0.dp, shape, clip = false)
+        .border(
+            width = 2.dp,
             color = if (focused) {
                 Color.White.copy(alpha = 0.95f)
             } else {

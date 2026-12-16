@@ -69,6 +69,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -435,8 +436,16 @@ private fun PosterGridCell(
             },
         )
     }
+    var tvFocused by remember { mutableStateOf(false) }
     Column(
-        Modifier.tvFocusHighlight(RoundedCornerShape(16.dp))
+        Modifier.then(
+            if (isTv) {
+                // 焦点框只框海报，标题/状态在框外下方完整显示
+                Modifier.onFocusChanged { tvFocused = it.hasFocus }
+            } else {
+                Modifier.tvFocusHighlight(RoundedCornerShape(16.dp))
+            },
+        )
             .then(
                 if (requestInitialFocus) {
                     Modifier.tvInitialFocus(initialFocusKey)
@@ -454,9 +463,14 @@ private fun PosterGridCell(
                     false
                 }
             }
-            .clip(RoundedCornerShape(16.dp))
-            // 焦点框内留边，标题/状态不贴框底被切
-            .padding(horizontal = 4.dp, vertical = 4.dp)
+            .then(
+                if (isTv) {
+                    Modifier
+                } else {
+                    Modifier.clip(RoundedCornerShape(16.dp))
+                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                },
+            )
             .then(
                 if (isTv) {
                     Modifier.combinedClickable(
@@ -471,6 +485,15 @@ private fun PosterGridCell(
     ) {
         Box(
             Modifier.fillMaxWidth().aspectRatio(2f / 3f)
+                .then(
+                    if (isTv) {
+                        Modifier.tvCoverFocus(
+                            RoundedCornerShape(16.dp), tvFocused,
+                        )
+                    } else {
+                        Modifier
+                    },
+                )
                 .clip(RoundedCornerShape(16.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant),
         ) {
@@ -2673,19 +2696,20 @@ fun MineScreen(
             if (!isTv) SwitchRow("自动画中画", "仅后台播放开启时生效", settings.autoPip) {
                 onSettingsChange(settings.copy(autoPip = it))
             }
-            // 日记自动上报（对齐 iOS「我的→播放」同组位置）：默认关；
-            // 令牌只存本机加密存储，不进设置 JSON
-            SwitchRow(
+            // 日记自动上报（对齐 iOS「我的→播放」同组位置）：手机默认关、
+            // 令牌只存本机加密存储不进设置 JSON；TV 内置令牌全自动，
+            // 不显示开关（数据层强制有效开启，见 AppState）
+            if (!isTvDevice) SwitchRow(
                 "日记自动上报",
                 "播放失败后自动把全部调试日记发到上报仓库，也可手动上报，省去手动截图导出",
                 settings.diaryUploadEnabled,
             ) {
                 onSettingsChange(settings.copy(diaryUploadEnabled = it))
             }
-            if (settings.diaryUploadEnabled) {
+            if (settings.diaryUploadEnabled || isTvDevice) {
                 if (isTv) {
                     Text(
-                        "上报仓库与令牌请在手机上设置，电视上可直接检测连接与上报。",
+                        "已内置上报令牌，播放失败后自动上报，无需手动填写。",
                         fontSize = 13.sp,
                         color = MaterialTheme.colorScheme
                             .onSurfaceVariant,
@@ -2722,13 +2746,13 @@ fun MineScreen(
                             androidx.compose.ui.text.input.PasswordVisualTransformation(),
                     )
                 }
-                Text(
+                if (!isTv) Text(
                     DiaryUploader.DEVICE_REPORT_DISCLOSURE,
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
                 )
-                if (diaryTokenSaveFailed) {
+                if (!isTv && diaryTokenSaveFailed) {
                     Text(
                         "令牌保存失败，请重新粘贴",
                         fontSize = 12.sp,
@@ -2757,13 +2781,13 @@ fun MineScreen(
                     ) {
                         Text("检测连接")
                     }
-                    Spacer(Modifier.weight(1f))
-                    TextButton(
-                        onClick = onDiaryManualUpload, enabled = !diaryBusy,
-                        modifier = Modifier
-                            .tvFocusHighlight(RoundedCornerShape(50)),
-                    ) {
-                        Text("立即上报全部日记")
+                    if (!isTv) {
+                        Spacer(Modifier.weight(1f))
+                        TextButton(
+                            onClick = onDiaryManualUpload, enabled = !diaryBusy,
+                        ) {
+                            Text("立即上报全部日记")
+                        }
                     }
                 }
                 if (diaryUploadStatusText != null) {

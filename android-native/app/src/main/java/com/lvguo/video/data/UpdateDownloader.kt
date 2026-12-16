@@ -94,15 +94,17 @@ object UpdateDownloader {
     /** 一条下载线路：prefix 为空是直连，否则是镜像前缀。 */
     private data class Route(val prefix: String, val label: String)
 
+    // 可用镜像优先、直连垫底兜底：用户网络直连 GitHub
+    // 常超时，探活全失败走串行兜底时不该先在直连上
+    // 耗满超时再轮到镜像（探活有效线路仍按实测排序）。
     private fun allRoutes(): List<Route> =
-        listOf(Route("", "直连 GitHub")) +
-            UpdateChecker.MIRROR_PREFIXES.map { prefix ->
-                Route(
-                    prefix,
-                    "镜像 " + prefix.removePrefix("https://")
-                        .removeSuffix("/"),
-                )
-            }
+        UpdateChecker.MIRROR_PREFIXES.map { prefix ->
+            Route(
+                prefix,
+                "镜像 " + prefix.removePrefix("https://")
+                    .removeSuffix("/"),
+            )
+        } + Route("", "直连 GitHub")
 
     /** 失败分类：给用户看的人话摘要按类归纳，不堆原始异常。 */
     private enum class ErrorKind(val human: String) {
@@ -780,8 +782,8 @@ object UpdateDownloader {
                 rangeFrom = 0L,
                 rangeEnd = 524_287L,
                 ifRange = null,
-                connectTimeoutMs = 5_000,
-                readTimeoutMs = 5_000,
+                connectTimeoutMs = 4_000,
+                readTimeoutMs = 4_000,
             )
             conn = opened
             val valid = when (code) {
@@ -1003,7 +1005,7 @@ object UpdateDownloader {
                     route.prefix + asset.downloadUrl, route,
                     rangeFrom = from + have, rangeEnd = to,
                     ifRange = null,
-                    connectTimeoutMs = 8_000, readTimeoutMs = 6_000,
+                    connectTimeoutMs = 5_000, readTimeoutMs = 6_000,
                 )
                 conn = opened
                 if (code != HttpURLConnection.HTTP_PARTIAL) {
@@ -1110,9 +1112,10 @@ object UpdateDownloader {
                 rangeFrom = resumeFrom.takeIf { it > 0 },
                 rangeEnd = null,
                 ifRange = ifRange.takeIf { resumeFrom > 0 },
-                connectTimeoutMs =
-                    if (route.prefix.isEmpty()) 8_000 else 15_000,
-                readTimeoutMs = 15_000,
+                // 坏镜像快速失败切换：旧镜像连接/读各 15s，
+                // 一条死线串行兜底要耗半分钟才换下一条。
+                connectTimeoutMs = 6_000,
+                readTimeoutMs = 8_000,
             )
             conn = opened
             when {

@@ -22,6 +22,7 @@ import com.lvguo.video.ui.CoverLoader
 import com.lvguo.video.ui.DanmakuPrefs
 import com.lvguo.video.ui.HomeMode
 import com.lvguo.video.ui.PlayRequest
+import com.lvguo.video.ui.isTvDevice
 import com.lvguo.video.ui.processDanmaku
 import com.lvguo.video.ui.UiCategory
 import com.lvguo.video.ui.UiChapter
@@ -144,6 +145,9 @@ private data class HistoryPushOutcome(
 )
 class AppState(context: Context) {
     private val appContext = context.applicationContext
+    /** 真 TV 设备（flavor/UiMode/leanback/无触摸屏，同 ui.isTvDevice 口径）：
+     *  日记上报 TV 内置令牌全自动，不看手动开关存量值。 */
+    private val tvDevice: Boolean by lazy { appContext.isTvDevice() }
     private val moduleStore = ModuleStore(appContext)
     private val historyStore = HistoryStore(appContext)
     private val settingsStore = SettingsStore(appContext)
@@ -476,7 +480,9 @@ class AppState(context: Context) {
         versionName = APP_VERSION,
         versionCode = BuildConfig.VERSION_CODE,
         settingsProvider = {
-            settings.diaryUploadEnabled to settings.diaryUploadRepo
+            // TV 内置令牌全自动上报：存量开关为关也有效开启；手机看开关
+            (settings.diaryUploadEnabled || tvDevice) to
+                settings.diaryUploadRepo
         },
     )
 
@@ -656,6 +662,8 @@ class AppState(context: Context) {
     private data class CategoryPageCache(
         val items: List<UiDrama>,
         val hasMore: Boolean,
+        // 已加载到的页码：切回恢复多页，不从第 1 页串行重拉
+        val page: Int = 1,
     )
     private val categoryPageCache =
         LinkedHashMap<String, CategoryPageCache>()
@@ -825,8 +833,8 @@ class AppState(context: Context) {
                 diaryUploader.reportDevice(modulesText)
             }
         }
-        if (settings.diaryUploadEnabled &&
-            diaryTokenDraft.isNotEmpty() &&
+        if ((settings.diaryUploadEnabled || tvDevice) &&
+            BuiltinDiaryToken.effectiveToken(appContext).isNotEmpty() &&
             diaryUploader.lastConnectionCheck() == null
         ) {
             validateDiaryConnection()
@@ -1751,13 +1759,15 @@ class AppState(context: Context) {
         categoryId: String,
         items: List<UiDrama>,
         hasMore: Boolean,
+        page: Int = 1,
     ) {
         if (moduleId.isEmpty() || categoryId.isEmpty() ||
             items.isEmpty()
         ) return
         val key = "$moduleId|$categoryId"
         categoryPageCache.remove(key)
-        categoryPageCache[key] = CategoryPageCache(items, hasMore)
+        categoryPageCache[key] =
+            CategoryPageCache(items.take(240), hasMore, page)
         while (categoryPageCache.size > 12) {
             categoryPageCache.remove(
                 categoryPageCache.keys.first(),
@@ -1836,7 +1846,7 @@ class AppState(context: Context) {
                 shortOnly(cachedPage.items)
             }
             itemsModuleId = moduleId
-            homePage = 1
+            homePage = cachedPage.page
             homeHasMore = cachedPage.hasMore
             feedPageIndex = 0
             feedPageItemId = homeItems.firstOrNull()?.id ?: ""
@@ -1979,12 +1989,23 @@ class AppState(context: Context) {
                         "洗牌追加，当前条不打断",
                 )
             } else {
+                // 网格切回多页缓存：后台刷新只换第一页，
+                // 已加载的后续页保留接尾，不缩回一页重拉
+                val keptExtra = if (keepItemsOnFailure &&
+                    homeMode == HomeMode.GRID &&
+                    homeItems.size > fresh.size
+                ) {
+                    val freshIds = fresh.mapTo(HashSet()) { it.id }
+                    homeItems.filter { it.id !in freshIds }
+                } else {
+                    emptyList()
+                }
                 // 278 第一页 feed 恒洗牌随机，pager 回第一条；
                 // 362 抖音官方推荐按官方顺序，首条就是官方首条
                 homeItems = if (homeMode == HomeMode.FEED && !official) {
                     avoidRecentHead(fresh.shuffled())
                 } else {
-                    fresh
+                    fresh + keptExtra
                 }
                 if (homeMode == HomeMode.FEED) {
                     feedSessionKey++
@@ -1997,16 +2018,26 @@ class AppState(context: Context) {
             // 362 recommendations 源内补拉多页时 cursor.offset
             // 已越过一页（源 PAGE_SIZE=20）：页码按 offset 推，
             // loadMore 不重复拉已补的页
-            homePage = if (page.cursorOffset > 0) {
-                maxOf(1, page.cursorOffset / 20)
-            } else {
-                1
+            // 多页缓存保留时页码不回退到 1（homeItems
+            // 已含后续页），hasMore 以缓存口径为准
+            val keptMultiPage = keepItemsOnFailure &&
+                homeMode == HomeMode.GRID &&
+                homeItems.size > fresh.size
+            if (!keptMultiPage) {
+                homePage = if (page.cursorOffset > 0) {
+                    maxOf(1, page.cursorOffset / 20)
+                } else {
+                    1
+                }
+                homeHasMore = hasMore
             }
-            homeHasMore = hasMore
             homeWarning = warning
             // 340 第一页入类别缓存供切回秒显；刷新成功
             // loadMore 退避清零
-            rememberCategoryPage(moduleId, categoryId, fresh, hasMore)
+            rememberCategoryPage(
+                moduleId, categoryId, homeItems, homeHasMore,
+                homePage,
+            )
             homeLoadMoreFailures = 0
             homeLoadMoreRetryAtMs = 0L
             prefetchHomeCovers()
@@ -2140,7 +2171,15 @@ class AppState(context: Context) {
                 homeLoadMoreFailures = 0
                 homeLoadMoreRetryAtMs = 0L
                 homeWarning = page.warning
-                prefetchHomeCovers()
+                // 多页入类别缓存：切走切回不串行重拉
+                rememberCategoryPage(
+                    moduleStore.currentSourceId, categoryId,
+                    homeItems, homeHasMore, homePage,
+                )
+                // 预取新页封面（旧版预取首 4 张重复无用）
+                prefetchHomeCovers(
+                    shortOnly(page.items.map { cacheAndMap(it) }),
+                )
                 prefetchGridDetails(
                     shortOnly(page.items.map { cacheAndMap(it) }),
                 )
@@ -2238,12 +2277,20 @@ class AppState(context: Context) {
     }
 
     /** 封面预取：已加载条目的封面先入缓存，快滑到时直接命中。 */
-    private fun prefetchHomeCovers() {
+    private fun prefetchHomeCovers(
+        items: List<UiDrama> = homeItems,
+    ) {
         // 262: 只预取首屏几张（旧版全量至多 24 张与首播抢
         // 带宽）；feed 当前+下一条另有定向预取，网格按需载。
         // 275 独占门内只取首条封面，其余等门开
-        val count = if (coldGateArmed && !coldGateReleased) 1 else 4
-        CoverLoader.prefetch(homeItems.take(count).map { it.coverUrl })
+        // TV 网格首屏 8 列×3 行：预取 24 张（解码并发
+        // 已封顶 3 路，不抢首播），滚到即命中
+        val count = when {
+            coldGateArmed && !coldGateReleased -> 1
+            tvDevice && homeMode == HomeMode.GRID -> 24
+            else -> 4
+        }
+        CoverLoader.prefetch(items.take(count).map { it.coverUrl })
     }
 
     /** 首页眼睛按钮：会话模糊模式在 关闭 ↔ 全部 之间切换（同 iOS）。 */
@@ -3050,14 +3097,17 @@ class AppState(context: Context) {
         if (sourceCooldownRemainingMs() > 0) return
         // 340 句柄表先摘已完成，防长会话无限涨
         gridDetailPrefetchJobs.removeAll { it.isCompleted }
-        items.take(9).forEachIndexed { index, drama ->
+        // TV 每页 9 路详情预取占模块池，分页请求排队等
+        // 池位显慢：TV 降到 4 路、错峰拉长，分页优先
+        items.take(if (tvDevice) 4 else 9)
+            .forEachIndexed { index, drama ->
             if (chaptersRaw[drama.id]?.isNotEmpty() == true) {
                 return@forEachIndexed
             }
             // 340 错峰 wrapper 与内层预取 job 都存句柄，
             // 切类别整批取消（见 cancelGridDetailPrefetch）
             gridDetailPrefetchJobs += scope.launch {
-                delay(index * 120L)
+                delay(index * if (tvDevice) 400L else 120L)
                 prefetchDetail(drama)?.let {
                     gridDetailPrefetchJobs += it
                 }
@@ -3101,20 +3151,43 @@ class AppState(context: Context) {
             return
         }
         val startedAt = System.currentTimeMillis()
+        val hadCache = detailChapters.isNotEmpty()
         scope.launch {
             try {
-                val detail = fetchDetailShared(drama)
+                // TV/手机共用：模块瞬时超时/加载失败自动重试
+                // 一次（退避 800ms，forceFresh 摘表另起一路，
+                // 不 join 已挂住的旧请求），仍失败才报错；
+                // 有缓存先显缓存，后台刷新失败静默不弹错
+                var lastError: Exception? = null
+                var detail: Pair<DramaItem, List<ChapterItem>>? = null
+                for (attempt in 0..1) {
+                    try {
+                        detail = fetchDetailShared(
+                            drama, forceFresh = attempt > 0,
+                        )
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastError = e
+                        if (attempt == 0) delay(800L)
+                    }
+                }
+                val loaded = detail ?: throw lastError
+                    ?: ModuleException("详情加载失败")
                 DiaryStore.add(
                     "详情加载：${System.currentTimeMillis() - startedAt}ms" +
-                        " 集数=${detail.second.size}",
+                        " 集数=${loaded.second.size}",
                 )
                 if (detailRequestId != drama.id) return@launch
-                detailDrama = cacheAndMap(detail.first)
-                detailChapters = detail.second.map { it.toUi() }
+                detailDrama = cacheAndMap(loaded.first)
+                detailChapters = loaded.second.map { it.toUi() }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (detailRequestId == drama.id) {
+                // 有缓存选集可看时刷新失败不打扰用户，
+                // 无缓存才进错误卡（重试钮保留）
+                if (detailRequestId == drama.id && !hadCache) {
                     message = e.message ?: "详情加载失败"
                 }
             } finally {
@@ -5481,7 +5554,10 @@ class AppState(context: Context) {
                 )
             } ?: "auto",
         autoAdvance = settingsStore.getBoolean("autoAdvance", true),
-        diaryUploadEnabled = settingsStore.getBoolean("diaryUploadEnabled"),
+        // TV 默认开（内置令牌全自动）；手机默认关，存量值优先
+        diaryUploadEnabled = settingsStore.getBoolean(
+            "diaryUploadEnabled", tvDevice,
+        ),
         diaryUploadRepo = settingsStore.getString("diaryUploadRepo", "")
             .trim().ifEmpty { "chengbut/lvguo-diary" },
         danmakuEnabled = settingsStore.getBoolean("danmakuEnabled", true),
@@ -9316,7 +9392,8 @@ class AppState(context: Context) {
         diaryConnStatusText = when {
             record == null -> "尚未检测"
             !diaryUploader.connectionCheckMatches(
-                DiaryUploadTokenStore.readToken(appContext),
+                // 指纹走有效令牌（手动优先、其次内置），TV 内置时状态正确
+                BuiltinDiaryToken.effectiveToken(appContext),
                 settings.diaryUploadRepo,
             ) -> "令牌或仓库已变更，待重新检测"
             else -> {

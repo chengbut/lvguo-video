@@ -285,6 +285,49 @@ object DiaryUploadTokenStore {
     }
 }
 
+/**
+ * 内置受限上报令牌（只限日记仓 Issues 写，泄露可单独吊销）：
+ * 密文分片占位，令牌值到位后填入。填法：令牌 UTF-8 字节逐字节
+ * XOR 密钥流（keyParts[i % size] xor (i * 31) 的低 8 位），
+ * 结果 Base64 后切成数片填入 cipherShards，顺序即拼接顺序；
+ * 仓库里不落明文。占位为空时内置令牌为空，行为与旧版一致。
+ * 上报取令牌：手动填的优先，无手动令牌时用内置。
+ */
+object BuiltinDiaryToken {
+    // TODO(令牌到位后填): Base64 密文分片，勿填明文
+    private val cipherShards: List<String> = listOf(
+        "",
+        "",
+        "",
+    )
+    private val keyParts: IntArray = intArrayOf(
+        0x5A, 0x3C, 0x91, 0x27, 0xE4, 0x6B, 0x08, 0xD3,
+    )
+
+    @Volatile private var cached: String? = null
+
+    fun token(): String {
+        cached?.let { return it }
+        val joined = cipherShards.joinToString("")
+        if (joined.isEmpty()) return ""
+        val text = runCatching {
+            val cipher = Base64.decode(joined, Base64.NO_WRAP)
+            val plain = ByteArray(cipher.size)
+            for (i in cipher.indices) {
+                val key = keyParts[i % keyParts.size] xor (i * 31)
+                plain[i] = (cipher[i].toInt() xor key).toByte()
+            }
+            String(plain, Charsets.UTF_8)
+        }.getOrDefault("")
+        if (text.isNotEmpty()) cached = text
+        return text
+    }
+
+    /** 有效令牌：手动优先，其次内置。 */
+    fun effectiveToken(context: Context): String =
+        DiaryUploadTokenStore.readToken(context).ifEmpty { token() }
+}
+
 enum class DiaryConnectionState(val label: String, val storedForm: String) {
     CONNECTED("已连通", "connected"),
     INVALID_TOKEN("令牌无效", "invalidToken"),
@@ -377,7 +420,7 @@ class DiaryUploader(
         // 免得 sendBlockers 在主线程第一次读时卡帧。
         scope.launch(Dispatchers.IO) {
             runCatching {
-                DiaryUploadTokenStore.readToken(appContext)
+                BuiltinDiaryToken.effectiveToken(appContext)
             }
         }
         scope.launch {
@@ -506,7 +549,7 @@ class DiaryUploader(
         val (enabled, _) = settingsProvider()
         val blockers = ArrayList<String>()
         if (!enabled) blockers.add("开关未开")
-        if (DiaryUploadTokenStore.readToken(appContext).isEmpty()) {
+        if (BuiltinDiaryToken.effectiveToken(appContext).isEmpty()) {
             blockers.add("令牌为空")
         }
         if (repoParts == null) blockers.add("仓库格式不对")
@@ -724,7 +767,7 @@ class DiaryUploader(
             val chunks = withContext(Dispatchers.Default) {
                 chunkText(plan.lines.joinToString("\n"))
             }
-            val token = DiaryUploadTokenStore.readToken(appContext)
+            val token = BuiltinDiaryToken.effectiveToken(appContext)
             var issueCreated = false
             try {
                 var firstBody = platformHeader(source, plan.note) +
@@ -885,7 +928,7 @@ class DiaryUploader(
             .putString(
                 CHECK_FINGERPRINT_KEY,
                 fingerprint(
-                    DiaryUploadTokenStore.readToken(appContext),
+                    BuiltinDiaryToken.effectiveToken(appContext),
                     settingsProvider().second,
                 ),
             )
@@ -907,7 +950,7 @@ class DiaryUploader(
         }
 
     private suspend fun performValidation(): DiaryConnectionState {
-        val token = DiaryUploadTokenStore.readToken(appContext)
+        val token = BuiltinDiaryToken.effectiveToken(appContext)
         if (token.isEmpty()) return DiaryConnectionState.TOKEN_EMPTY
         val parts = repoParts ?: return DiaryConnectionState.REPO_FORMAT_INVALID
         return try {
