@@ -136,6 +136,10 @@ data class UiModuleItem(
     /** 357 我的页顶部关注/粉丝数，-1 = 源没给。 */
     val followingCount: Long = -1,
     val followerCount: Long = -1,
+    /** 369 多账号槽位（三平台各平台登录行）。 */
+    val accounts: List<com.lvguo.video.module.ModuleAccountSlot> =
+        emptyList(),
+    val hasMultiAccount: Boolean = false,
 )
 
 data class UiSettings(
@@ -1319,6 +1323,9 @@ fun MineScreen(
     onSettingsChange: (UiSettings) -> Unit = {},
     onOpenResources: () -> Unit = {},
     onModuleLogin: (UiModuleItem) -> Unit = {},
+    /** 369 多账号槽位登录/退出（module, accountId, name）。 */
+    onModuleAccountLogin: (UiModuleItem, String, String) -> Unit =
+        { m, _, _ -> onModuleLogin(m) },
     // 332 账号块同 iOS：已登录双钮并存，「登录」走重登
     onModuleRelogin: (UiModuleItem) -> Unit = onModuleLogin,
     onSyncHistory: (UiModuleItem) -> Unit = {},
@@ -1892,10 +1899,15 @@ fun MineScreen(
                             onSyncHistory(currentModule)
                         }
                         Spacer(Modifier.width(8.dp))
+                        // 369 多账号源顶部不放整体登录/退出
+                        // （会误清三平台），只留同步；各平台
+                        // 登录/退出在下方账号行单独操作
                         // 账号块单钮：已登录只显示浅红
                         // 「退出登录」，未登录只显示黑色
                         // 「登录」，两者不同时出现。
-                        if (currentModule.accountLoggedIn) {
+                        if (currentModule.accounts.isEmpty() &&
+                            currentModule.accountLoggedIn
+                        ) {
                             AccountCapsule(
                                 "退出登录", dark = false,
                                 danger = true,
@@ -1904,9 +1916,73 @@ fun MineScreen(
                             }
                             Spacer(Modifier.width(8.dp))
                         }
-                        if (!currentModule.accountLoggedIn) {
+                        if (currentModule.accounts.isEmpty() &&
+                            !currentModule.accountLoggedIn
+                        ) {
                             AccountCapsule("登录", dark = true) {
                                 onModuleLogin(currentModule)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 369 多账号行：三平台各平台单独登录/退出，
+        // 三个账号可同时保持登录（源提供功能、宿主呈现）
+        val multiModule = modules.firstOrNull { it.isCurrent }
+            ?.takeIf { it.accounts.isNotEmpty() }
+        if (multiModule != null) {
+            GlassCard(Modifier.fillMaxWidth()) {
+                Column(
+                    Modifier.padding(
+                        horizontal = 14.dp, vertical = 10.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "${multiModule.name}账号",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    multiModule.accounts.forEach { slot ->
+                        Row(
+                            verticalAlignment =
+                                Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    slot.name, fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    when {
+                                        slot.loggedIn &&
+                                            slot.accountName
+                                                .isNotBlank() ->
+                                            "已登录（${slot.accountName}）"
+                                        slot.loggedIn -> "已登录"
+                                        else -> "未登录"
+                                    },
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            AccountCapsule(
+                                if (slot.loggedIn) {
+                                    "退出登录"
+                                } else {
+                                    "登录"
+                                },
+                                dark = !slot.loggedIn,
+                                danger = slot.loggedIn,
+                            ) {
+                                onModuleAccountLogin(
+                                    multiModule, slot.id, slot.name,
+                                )
                             }
                         }
                     }
@@ -2962,6 +3038,8 @@ private fun InstalledModuleCard(
     onSetModuleHomeMode: (UiModuleItem, String) -> Unit,
     onRemoveRequest: (UiModuleItem) -> Unit,
     onModuleLogin: (UiModuleItem) -> Unit,
+    onModuleAccountLogin: (UiModuleItem, String, String) -> Unit =
+        { m, _, _ -> onModuleLogin(m) },
     onSyncHistory: (UiModuleItem) -> Unit,
     onUpdateRequest: (CatalogModuleItem) -> Unit,
     onSetShortVideoMode: (UiModuleItem, Boolean) -> Unit = { _, _ -> },
@@ -3039,7 +3117,23 @@ private fun InstalledModuleCard(
                 }
                 // 328/354 只有账号源（红果/抖音）显示
                 // 模块登录+同步历史，其他源隐藏。
-                if (m.hasLogin) {
+                if (m.hasLogin && m.accounts.isNotEmpty()) {
+                    // 369 多账号：每平台一个登录胶囊
+                    m.accounts.forEach { slot ->
+                        ModuleCapsuleButton(
+                            text = slot.name + if (slot.loggedIn) {
+                                "已登录"
+                            } else {
+                                "登录"
+                            },
+                            onClick = {
+                                onModuleAccountLogin(
+                                    m, slot.id, slot.name,
+                                )
+                            },
+                        )
+                    }
+                } else if (m.hasLogin) {
                     ModuleCapsuleButton(
                         text = if (m.accountLoggedIn) {
                             "退出登录"
@@ -3048,6 +3142,8 @@ private fun InstalledModuleCard(
                         },
                         onClick = { onModuleLogin(m) },
                     )
+                }
+                if (m.hasLogin) {
                     ModuleCapsuleButton(
                         text = "同步历史",
                         onClick = { onSyncHistory(m) },
@@ -3123,6 +3219,8 @@ fun ResourcesScreen(
     onInstallCatalogModule: (CatalogModuleItem) -> Unit = {},
     onRemove: (UiModuleItem) -> Unit = {},
     onModuleLogin: (UiModuleItem) -> Unit = {},
+    onModuleAccountLogin: (UiModuleItem, String, String) -> Unit =
+        { m, _, _ -> onModuleLogin(m) },
     onSyncHistory: (UiModuleItem) -> Unit = {},
     onSetShortVideoMode: (UiModuleItem, Boolean) -> Unit = { _, _ -> },
 ) {
@@ -3470,6 +3568,7 @@ fun ResourcesScreen(
                             pendingRemoveModule = it
                         },
                         onModuleLogin = onModuleLogin,
+                        onModuleAccountLogin = onModuleAccountLogin,
                         onSyncHistory = onSyncHistory,
                         onUpdateRequest = { requestStoreInstall(it) },
                     )
@@ -3502,6 +3601,7 @@ fun ResourcesScreen(
                             pendingRemoveModule = it
                         },
                         onModuleLogin = onModuleLogin,
+                        onModuleAccountLogin = onModuleAccountLogin,
                         onSyncHistory = onSyncHistory,
                         onUpdateRequest = { requestStoreInstall(it) },
                     )

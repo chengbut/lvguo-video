@@ -50,7 +50,19 @@ data class ModuleManifest(
      */
     val loginServiceBase: String = "",
     val loginServiceShareToken: String = "",
+    /** 369 三平台配套：externalPlayback 入口名（manifest
+     *  externalPlayback:{entry}，可空只声明能力名）。 */
+    val externalPlaybackEntry: String = "",
+    /** 369 多账号槽位（manifest multiAccount:{accounts:[...]}
+     *  或顶层 accounts，对齐 iOS ModuleAccountSlot）。 */
+    val accountSlots: List<ModuleAccountSlot> = emptyList(),
 ) {
+    val hasExternalPlayback: Boolean
+        get() = "externalPlayback" in capabilities ||
+            externalPlaybackEntry.isNotEmpty()
+    val hasMultiAccount: Boolean
+        get() = "multiAccount" in capabilities ||
+            accountSlots.size > 1
     val hasLoginEntry: Boolean get() = loginEntry.isNotEmpty()
     val hasHistorySyncEntry: Boolean get() = historySyncEntry.isNotEmpty()
 
@@ -111,6 +123,8 @@ data class ModuleManifest(
             "pageFetch", "follow", "favorites", "shortVideo",
             // 362 抖音源 1.0.15 comments 能力（评论/预取/发表）
             "shortVideoMode", "comments",
+            // 369 三平台源：官方App外部播放 + 多账号
+            "externalPlayback", "multiAccount",
         )
 
         private val ID_PATTERN = Regex("^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -152,9 +166,78 @@ data class ModuleManifest(
                 loginServiceShareToken = ModuleJson.str(
                     dict.optJSONObject("loginService")?.opt("shareToken"),
                 ),
+                externalPlaybackEntry = ModuleJson.str(
+                    dict.optJSONObject("externalPlayback")?.opt("entry"),
+                ),
+                accountSlots = ModuleAccountSlot.parseList(
+                    dict.optJSONObject("multiAccount")
+                        ?.opt("accounts") ?: dict.opt("accounts"),
+                ),
             )
             manifest.validate()
             return manifest
+        }
+    }
+}
+
+/** 369 多账号槽位（对齐 iOS ModuleAccountSlot）：一个源内
+ *  多个平台账号（腾讯/爱奇艺/优酷）各自登录态。manifest
+ *  声明槽位、status.accounts 回登录态，宿主合并展示；
+ *  登录/退出经 accountEntry 带 {accountId, platform}。 */
+data class ModuleAccountSlot(
+    val id: String = "",
+    val name: String = "",
+    val loggedIn: Boolean = false,
+    val accountName: String = "",
+) {
+    companion object {
+        fun parseList(value: Any?): List<ModuleAccountSlot> {
+            val arr = value as? org.json.JSONArray ?: return emptyList()
+            val seen = HashSet<String>()
+            val out = ArrayList<ModuleAccountSlot>()
+            for (i in 0 until minOf(arr.length(), 16)) {
+                val entry = arr.opt(i)
+                val slot = when (entry) {
+                    is String -> entry.trim().takeIf { it.isNotEmpty() }
+                        ?.let { ModuleAccountSlot(id = it, name = it) }
+                    is JSONObject -> {
+                        val id = listOf(
+                            "accountId", "platform", "id", "key",
+                        ).firstNotNullOfOrNull { key ->
+                            ModuleJson.str(entry.opt(key))
+                                .takeIf { it.isNotBlank() }
+                        } ?: ""
+                        if (id.isEmpty()) {
+                            null
+                        } else {
+                            ModuleAccountSlot(
+                                id = id,
+                                name = listOf(
+                                    "name", "label", "platformName",
+                                ).firstNotNullOfOrNull { key ->
+                                    ModuleJson.str(entry.opt(key))
+                                        .takeIf { it.isNotBlank() }
+                                } ?: id,
+                                loggedIn = ModuleJson.bool(
+                                    entry.opt("loggedIn"),
+                                ) || ModuleJson.bool(
+                                    entry.opt("isLoggedIn"),
+                                ),
+                                accountName = listOf(
+                                    "accountName", "nickname",
+                                    "userName",
+                                ).firstNotNullOfOrNull { key ->
+                                    ModuleJson.str(entry.opt(key))
+                                        .takeIf { it.isNotBlank() }
+                                } ?: "",
+                            )
+                        }
+                    }
+                    else -> null
+                }
+                if (slot != null && seen.add(slot.id)) out.add(slot)
+            }
+            return out
         }
     }
 }

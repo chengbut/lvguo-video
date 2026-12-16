@@ -532,6 +532,54 @@ fun LvguoApp(
     }
 
     val context = LocalContext.current
+    // 369 外部播放（三平台官方 App）：app 深链优先、
+    // 包名定点次之、网页兜底；拉起后关播放页回详情，
+    // 画质/会员权益由官方 App 决定，宿主不抽流
+    LaunchedEffect(appState.externalPlayRequest) {
+        val ext = appState.externalPlayRequest
+            ?: return@LaunchedEffect
+        appState.externalPlayRequest = null
+        playRequest = null
+        exitingKey = null
+        fun open(url: String, pkg: String = ""): Boolean {
+            if (url.isBlank() && pkg.isBlank()) return false
+            return runCatching {
+                val intent = if (url.isNotBlank()) {
+                    Intent(
+                        Intent.ACTION_VIEW,
+                        android.net.Uri.parse(url),
+                    )
+                } else {
+                    context.packageManager
+                        .getLaunchIntentForPackage(pkg)
+                        ?: return@runCatching false
+                }
+                if (pkg.isNotBlank() && url.isNotBlank()) {
+                    intent.setPackage(pkg)
+                }
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+        }
+        // 三平台：官方页链接定点官方包打开（App 内播
+        // 最高画质），不行再无包名打开（浏览器兜底）
+        val opened = open(ext.externalAppUrl, ext.externalPackage) ||
+            open(ext.externalWebUrl, ext.externalPackage) ||
+            open(ext.externalAppUrl) ||
+            open(ext.externalWebUrl)
+        val platform = ext.externalPlatform.ifEmpty { "官方" }
+        appState.showMessage(
+            if (opened) {
+                "已打开$platform" +
+                    ext.externalQualityLabel.takeIf {
+                        it.isNotEmpty()
+                    }?.let { "（$it）" }.orEmpty()
+            } else {
+                "未能打开$platform，请确认已安装官方 App"
+            },
+        )
+    }
     val settings = appState.settings
     // UiSettings 尚无 displayMode/followSystemColor 字段，先经
     // SettingsStore 直读同键（键名与 iOS/Flutter 一致）；settings
@@ -1210,6 +1258,12 @@ fun LvguoApp(
                         },
                         onRemove = { appState.removeModule(it) },
                         onModuleLogin = { appState.moduleAccountAction(it) },
+                        onModuleAccountLogin = { m, accountId, name ->
+                            appState.moduleAccountAction(
+                                m, accountId = accountId,
+                                accountName = name,
+                            )
+                        },
                         onSyncHistory = { appState.syncHistory(it) },
                         onSetShortVideoMode = { m, on ->
                             appState.setShortVideoMode(m.id, on)
@@ -1593,6 +1647,12 @@ fun LvguoApp(
                             onSettingsChange = { appState.updateSettings(it) },
                             onOpenResources = { showResources = true },
                             onModuleLogin = { appState.moduleAccountAction(it) },
+                            onModuleAccountLogin = { m, accountId, name ->
+                                appState.moduleAccountAction(
+                                    m, accountId = accountId,
+                                    accountName = name,
+                                )
+                            },
                             onModuleRelogin = {
                                 appState.moduleAccountAction(
                                     it, forceLogin = true,

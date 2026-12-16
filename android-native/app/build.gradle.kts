@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 369 // 2.7.0 日记#346-349 mpv tls-verify恒no修366误伤红果全线error=-1（368 ai2048容器改动未含，待其线顺延）
+        versionCode = 370 // 2.7.0 三平台配套 externalPlayback官方App跳转+multiAccount三账号独立登录（369已含AppState半截，本版补齐其余文件防编译断）
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

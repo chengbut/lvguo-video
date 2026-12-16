@@ -361,8 +361,94 @@ data class MediaVariant(
     val isPlayable: Boolean get() = url.isNotEmpty() || playlistText.isNotEmpty()
 }
 
-/**
- * resolveMedia 的结果 → 播放计划（对应 iOS MediaPlan）。
+/** 369 外部播放目标（对齐 iOS ExternalPlayback）：appUrl/
+ *  deepLink 优先（官方 App，画质/会员权益由官方决定），
+ *  webUrl/url 兜底；packageName 给安卓定点拉起官方包。 */
+data class ExternalPlayback(
+    val appUrl: String = "",
+    val webUrl: String = "",
+    val packageName: String = "",
+    val platform: String = "",
+    val qualityLabel: String = "",
+    val message: String = "",
+) {
+    companion object {
+        fun parse(media: JSONObject): ExternalPlayback? {
+            var dict = media.optJSONObject("externalPlayback")
+            if (dict == null) {
+                val kind = ModuleJson.str(
+                    media.opt("playbackType").takeIf {
+                        it != null && it !== JSONObject.NULL
+                    } ?: media.opt("type"),
+                )
+                if (kind == "external" ||
+                    kind == "externalPlayback"
+                ) {
+                    dict = media
+                }
+            }
+            val d = dict ?: return null
+            fun first(keys: List<String>): String =
+                keys.firstNotNullOfOrNull { key ->
+                    ModuleJson.str(d.opt(key)).trim()
+                        .takeIf { it.isNotEmpty() }
+                } ?: ""
+            val ext = ExternalPlayback(
+                appUrl = first(
+                    listOf(
+                        "appUrl", "appURL", "deepLink", "deeplink",
+                        "schemeUrl", "openUrl",
+                    ),
+                ).ifEmpty {
+                    val app = d.optJSONObject("app")
+                    if (app == null) {
+                        ""
+                    } else {
+                        listOf(
+                            "deepLink", "appUrl", "url", "schemeUrl",
+                        ).firstNotNullOfOrNull { key ->
+                            ModuleJson.str(app.opt(key)).trim()
+                                .takeIf { it.isNotEmpty() }
+                        } ?: ""
+                    }
+                },
+                // 三平台源字段：pageUrl/fallbackWebUrl 网页
+                // 兜底，app.androidPackages 官方包名表
+                webUrl = first(
+                    listOf(
+                        "webUrl", "webURL", "fallbackWebUrl",
+                        "pageUrl", "url", "link",
+                    ),
+                ),
+                packageName = first(
+                    listOf("packageName", "appPackage", "package"),
+                ).ifEmpty {
+                    val app = d.optJSONObject("app")
+                    val pkgs = app?.optJSONArray("androidPackages")
+                        ?: d.optJSONArray("androidPackages")
+                    if (pkgs != null && pkgs.length() > 0) {
+                        ModuleJson.str(pkgs.opt(0))
+                    } else {
+                        ""
+                    }
+                },
+                platform = first(
+                    listOf("platformName", "platform", "accountId"),
+                ),
+                qualityLabel = first(
+                    listOf("qualityLabel", "qualityText"),
+                ),
+                message = first(listOf("message")),
+            )
+            return ext.takeIf {
+                it.appUrl.isNotEmpty() || it.webUrl.isNotEmpty() ||
+                    it.packageName.isNotEmpty()
+            }
+        }
+    }
+}
+
+/** resolveMedia 的结果 → 播放计划（对应 iOS MediaPlan）。
  * 全部变体都保留：清晰度切换与备用线路直接用变体重开，不必再问模块。
  */
 data class MediaPlan(
@@ -378,8 +464,13 @@ data class MediaPlan(
     val label: String = "",
     val tlsInsecure: Boolean = false,
     val variants: List<MediaVariant> = emptyList(),
+    /** 369 外部播放（三平台官方 App 路线）：非空时宿主
+     *  跳转打开，不装载流变体。 */
+    val external: ExternalPlayback? = null,
 ) {
-    val isPlayable: Boolean get() = url.isNotEmpty() || playlistText.isNotEmpty()
+    val isPlayable: Boolean
+        get() = external != null || url.isNotEmpty() ||
+            playlistText.isNotEmpty()
 
     companion object {
         /**
@@ -762,6 +853,7 @@ data class MediaPlan(
                 label = effective.label,
                 tlsInsecure = effective.tlsInsecure,
                 variants = variants.ifEmpty { listOf(outer) },
+                external = ExternalPlayback.parse(media),
             )
         }
     }
