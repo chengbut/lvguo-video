@@ -42,13 +42,13 @@
     },
     {
       "adult": false,
-      "description": "抖音短剧 1.0.14 短剧短视频区分",
+      "description": "抖音短剧 1.0.15 官方推荐评论",
       "id": "douyin",
       "name": "抖音短剧",
-      "sha256": "f33f4163bd686e029ce63c85b3b29d8dff083ab7179683ce13dd5366bbcc80d2",
-      "size": 102885,
+      "sha256": "4567227ec7749da95437f5eb16cacdb5db727ea0143647bf63a48231f4b3c90a",
+      "size": 109689,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/douyin.zip",
-      "version": "1.0.14"
+      "version": "1.0.15"
     },
     {
       "id": "xifan",
