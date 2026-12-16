@@ -27,6 +27,10 @@ struct MineView: View {
     /// 示的头像 + 账号名；多个模块时取第一个已登录
     /// 的，都没登录时为 nil
     @State private var loggedInProfile: ModuleAccountProfile?
+    /// 多账号槽位（三平台）：当前源各平台登录态，
+    /// refreshLoginProfile 从 status.accounts 填
+    @State private var accountSlots: [ModuleAccountSlot] = []
+    @State private var busyAccountId: String?
     /// 当前源已登录且带短视频账号体系时的调用入口
     /// （关注/粉丝列表用）：refreshLoginProfile 查
     /// status 时顺带登记，body 里不现取 provider
@@ -372,6 +376,12 @@ struct MineView: View {
                 }
                 ForEach(modules) { module in
                     moduleLoginRow(module)
+                    if module.manifest?.hasMultiAccount == true,
+                       !accountSlots.isEmpty {
+                        ForEach(accountSlots) { slot in
+                            accountSlotRow(module, slot)
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 14)
@@ -501,7 +511,8 @@ struct MineView: View {
             // 退出登录：仅已登录且模块有账号体系时出
             // 现（没声明登录的模块不显示）；先确认再退
             if loggedInModuleIds.contains(module.id),
-               module.manifest?.supportsAccount == true {
+               module.manifest?.supportsAccount == true,
+               module.manifest?.hasMultiAccount != true {
                 Button(role: .destructive) {
                     pendingLogoutModule = module
                 } label: {
@@ -516,7 +527,8 @@ struct MineView: View {
             }
             // 登录与退出登录只显其一：已登录只出退出
             if !loggedInModuleIds.contains(module.id),
-               module.manifest?.hasLoginEntry == true {
+               module.manifest?.hasLoginEntry == true,
+               module.manifest?.hasMultiAccount != true {
                 Button {
                     Task { await invokeLogin(module) }
                 } label: {
@@ -538,6 +550,78 @@ struct MineView: View {
                 .buttonStyle(.plain)
                 .disabled(statusModuleId != nil)
             }
+        }
+    }
+
+    /// 多账号一行：平台名 + 登录态/账号名，右侧
+    /// 登录/退出只动这一个平台账号
+    private func accountSlotRow(
+        _ module: InstalledModule, _ slot: ModuleAccountSlot
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(slot.name)
+                .font(.subheadline.weight(.medium))
+            Text(slot.loggedIn
+                 ? (slot.accountName.isEmpty
+                    ? "已登录" : slot.accountName)
+                 : "未登录")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            if slot.loggedIn {
+                Button {
+                    Task { await invokeSlotLogout(module, slot) }
+                } label: {
+                    capsuleLabel(
+                        "退出", busy: busyAccountId == slot.id,
+                        destructive: true)
+                }
+                .buttonStyle(.plain)
+                .disabled(busyAccountId != nil)
+            } else {
+                Button {
+                    Task { await invokeSlotLogin(module, slot) }
+                } label: {
+                    capsuleLabel(
+                        "登录", busy: busyAccountId == slot.id,
+                        prominent: true)
+                }
+                .buttonStyle(.plain)
+                .disabled(busyAccountId != nil)
+            }
+        }
+    }
+
+    private func invokeSlotLogin(
+        _ module: InstalledModule, _ slot: ModuleAccountSlot
+    ) async {
+        guard let provider = moduleStore.provider(for: module.id)
+        else { return }
+        busyAccountId = slot.id
+        defer { busyAccountId = nil }
+        do {
+            let result = try await provider.login(accountId: slot.id)
+            handleLoginResult(result, module: module)
+        } catch {
+            loginNotice = LoginNotice(
+                text: "\(slot.name)登录唤起失败：\(error)")
+        }
+    }
+
+    private func invokeSlotLogout(
+        _ module: InstalledModule, _ slot: ModuleAccountSlot
+    ) async {
+        guard let provider = moduleStore.provider(for: module.id)
+        else { return }
+        busyAccountId = slot.id
+        defer { busyAccountId = nil }
+        do {
+            _ = try await provider.logout(accountId: slot.id)
+            await refreshLoginProfile()
+        } catch {
+            loginNotice = LoginNotice(
+                text: "\(slot.name)退出失败：\(error)")
         }
     }
 
@@ -628,6 +712,9 @@ struct MineView: View {
             else { continue }
             guard let profile = await provider.accountProfile()
             else { continue }
+            if !profile.accounts.isEmpty {
+                accountSlots = profile.accounts
+            }
             if profile.loggedIn {
                 loggedInIds.insert(module.id)
                 if firstProfile == nil {
@@ -657,6 +744,10 @@ struct MineView: View {
         } else if firstProfile == nil {
             followingCountDelta = 0
             followingCountBaseline = nil
+        }
+        if loginModules.isEmpty
+            || loginModules[0].manifest?.hasMultiAccount != true {
+            accountSlots = []
         }
         loggedInProfile = firstProfile
         socialProvider = firstSocialProvider

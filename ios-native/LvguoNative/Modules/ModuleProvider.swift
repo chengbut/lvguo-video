@@ -14,6 +14,9 @@ struct ModuleAccountProfile {
     var followerCount: Int = 0
     var hasFollowingCount: Bool = false
     var hasFollowerCount: Bool = false
+    /// 多账号槽位状态（三平台）：status.accounts
+    /// 与 manifest 声明合并后的结果
+    var accounts: [ModuleAccountSlot] = []
 
     /// 顶部标题位用的名字：没给名字时回落通用标题
     var displayName: String { name.isEmpty ? "模块登录" : name }
@@ -451,16 +454,22 @@ struct ModuleProvider {
     /// 约定解读：字典带 url → 模块自有登录页；带 message
     /// → 展示文案；其余 → 视为流程已唤起。宿主不提供凭
     /// 据输入、不收集不存储任何账号信息
-    func login() async throws -> Any? {
+    func login(accountId: String? = nil) async throws -> Any? {
+        // 多账号：payload 带 accountId+platform 双键，
+        // 源认哪个都行；单账号传 nil 行为不变
+        let payload: [String: Any]? = accountId.map {
+            ["accountId": $0, "platform": $0]
+        }
         do {
             let raw = try await account(
-                command: manifest.loginEntry, payload: nil
+                command: manifest.loginEntry, payload: payload
             )
             return unwrapLoginResult(raw)
         } catch {
             // 单入口模块没有 account 导出（修复轮 38）：
             // 改走 accountEntry(命令名)
-            guard let raw = await accountEntry(action: manifest.loginEntry)
+            guard let raw = await accountEntry(
+                action: manifest.loginEntry, payload: payload)
             else { throw error }
             return unwrapLoginResult(raw)
         }
@@ -1289,6 +1298,22 @@ struct ModuleProvider {
         var profile = ModuleAccountProfile()
         profile.loggedIn = (data["loggedIn"] as? Bool) ?? false
         profile.name = JSON.dictString(data["name"])
+        // 多账号合并：status.accounts 给登录态，
+        // manifest 槽位补齐未登录的平台行；任一
+        // 账号已登录即整体已登录（顶部卡不误报）
+        let statusSlots = ModuleAccountSlot.parseList(
+            data["accounts"] ?? data["platforms"])
+        if !statusSlots.isEmpty || !manifest.accountSlots.isEmpty {
+            var merged = statusSlots
+            for slot in manifest.accountSlots
+            where !merged.contains(where: { $0.id == slot.id }) {
+                merged.append(slot)
+            }
+            profile.accounts = merged
+            if merged.contains(where: \.loggedIn) {
+                profile.loggedIn = true
+            }
+        }
         // 头像字段别名兜底（2.2.22）：标准字段是 avatar；
         // 模块没给 avatar 时按顺序另认 avatarUrl、
         // avatar_url、headImg、headimgurl，取第一个非
@@ -1482,13 +1507,16 @@ struct ModuleProvider {
     /// 准返回是否真退出（返回值本身丢弃）。没导出
     /// accountEntry 时 pool.call 抛错，调用方提示失
     /// 败、不假报成功。无账号体系直接抛可展示错误
-    func logout() async throws -> Bool {
+    func logout(accountId: String? = nil) async throws -> Bool {
         guard supportsAccount else {
             throw ModuleError.bridge("该模块不支持退出登录")
         }
+        let payload: [String: Any] = accountId.map {
+            ["accountId": $0, "platform": $0]
+        } ?? [:]
         let raw = try await pool.call(
             "accountEntry",
-            arguments: ["logout", [String: Any]()]
+            arguments: ["logout", payload]
         )
         if let dict = raw as? [String: Any],
            let ok = dict["ok"] as? Bool, !ok {
@@ -1501,6 +1529,13 @@ struct ModuleProvider {
         // 调用方刷新账号状态展示，不假报已退出
         guard let profile = await accountProfile() else {
             return false
+        }
+        // 多账号只退一个：该槽位不再已登录即成功，
+        // 其他平台账号不受影响
+        if let accountId,
+           let slot = profile.accounts.first(
+               where: { $0.id == accountId }) {
+            return !slot.loggedIn
         }
         return !profile.loggedIn
     }

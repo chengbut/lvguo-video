@@ -45,6 +45,11 @@ struct ContentView: View {
     /// 冷启动种子模式：短视频开关开固定推荐流，
     /// 首帧不闪网格
     private var seedStationMode: StationViewMode {
+        // 源声明只网格（网飞猫）：冷启动首帧直接网格，
+        // 不闪推荐流骨架
+        if moduleStore.currentModule?.manifest?.gridOnlyHome == true {
+            return .grid
+        }
         if let manifest = moduleStore.currentModule?.manifest,
            manifest.hasShortVideoMode,
            settingsStore.moduleSwitch(

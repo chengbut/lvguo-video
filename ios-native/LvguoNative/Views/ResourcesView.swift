@@ -428,28 +428,36 @@ struct ResourcesView: View {
                 Text("首页展示")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Picker(
-                    "首页展示",
-                    selection: Binding(
-                        get: { settings.moduleHomeMode(module.id) },
-                        set: { settings.moduleHomeModes[module.id] = $0 }
-                    )
-                ) {
-                    Text("推荐流").tag("feed")
-                    Text("网格").tag("grid")
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 168, minHeight: 30)
-                // 短视频模式开时首页固定推荐流，展示
-                // 选择暂不生效，禁用防误解
-                .disabled(
-                    module.manifest?.hasShortVideoMode == true
+                // 源声明只网格（continuousFeed=false，
+                // 网飞猫）：不给推荐流选项，只显网格
+                if module.manifest?.gridOnlyHome == true {
+                    Text("网格（源声明）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Picker(
+                        "首页展示",
+                        selection: Binding(
+                            get: { settings.moduleHomeMode(module.id) },
+                            set: { settings.moduleHomeModes[module.id] = $0 }
+                        )
+                    ) {
+                        Text("推荐流").tag("feed")
+                        Text("网格").tag("grid")
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 168, minHeight: 30)
+                    // 短视频模式开时首页固定推荐流，展示
+                    // 选择暂不生效，禁用防误解
+                    .disabled(
+                        module.manifest?.hasShortVideoMode == true
                     && settings.moduleSwitch(
                         module.id,
                         key: module.manifest?
                             .shortVideoSettingKey ?? "",
                         default: module.manifest?
                             .shortVideoDefault ?? false))
+                }
             }
             // 源设置开关（抖音 1.0.13 manifest.settings）：
             // 清单声明什么呈现什么，如短视频模式开关

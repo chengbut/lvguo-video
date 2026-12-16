@@ -16,6 +16,14 @@ struct ModuleManifest: Equatable {
     /// rankings 能力时宿主不展示（与安卓 rankingBoards
     /// 同口径，解析本身不设门控）
     var rankings: [ModuleRanking] = []
+    /// 首页连续推荐流声明（网飞猫 1.0.2 起）：
+    /// continuousFeed=false 表示源只提供网格浏览、
+    /// 不提供推荐流，宿主首页强制网格、不给推荐流
+    /// 选项；缺失（旧模块未声明）为 nil，按可推荐
+    /// 流处理，不改变既有源的首页呈现
+    var continuousFeed: Bool? = nil
+    /// 源声明只网格、无推荐 tab/推荐流
+    var gridOnlyHome: Bool { continuousFeed == false }
     /// Go 侧为 *bool：缺失即校验失败，原生侧用 Optional 保留这一语义
     var adult: Bool? = nil
     var mediaAuthPaths: [String] = []
@@ -54,6 +62,22 @@ struct ModuleManifest: Equatable {
     var shortVideoActions: [String] = []
     /// manifest.settings 开关项（源设置，宿主渲染）
     var settingItems: [ModuleSettingItem] = []
+    /// 三平台源配套：externalPlayback（resolveMedia
+    /// 回官方 App/网页跳转而非流地址）与 multiAccount
+    /// （一个源多个平台账号同时登录）。manifest 可写
+    /// externalPlayback:{entry} / multiAccount:{accounts:
+    /// [{id|platform,name|label}]}，也可只声明能力名，
+    /// 账号槽位再由 status.accounts 给出
+    var externalPlaybackEntry: String = ""
+    var accountSlots: [ModuleAccountSlot] = []
+    var hasExternalPlayback: Bool {
+        capabilities.contains("externalPlayback")
+            || !externalPlaybackEntry.isEmpty
+    }
+    var hasMultiAccount: Bool {
+        capabilities.contains("multiAccount")
+            || accountSlots.count > 1
+    }
     var hasShortVideoMode: Bool {
         capabilities.contains("shortVideoMode")
             && !shortVideoSettingKey.isEmpty
@@ -92,6 +116,7 @@ struct ModuleManifest: Equatable {
             || capabilities.contains("history")
             || capabilities.contains("login")
             || capabilities.contains("account")
+            || capabilities.contains("multiAccount")
     }
 
     static let apiVersion = 1
@@ -119,6 +144,7 @@ struct ModuleManifest: Equatable {
         // 供模块回落直连
         "pageFetch", "follow", "favorites",
         "shortVideo", "shortVideoMode",
+        "externalPlayback", "multiAccount",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
@@ -168,6 +194,10 @@ struct ModuleManifest: Equatable {
         if let adult = dict["adult"] as? Bool {
             manifest.adult = adult
         }
+        // 与 adult 同口径取布尔声明，缺失保持 nil
+        if let continuous = dict["continuousFeed"] as? Bool {
+            manifest.continuousFeed = continuous
+        }
         // allowEmptyCatalog / groupName / baseUrl 三个字段
         // 已删（修复轮 32 清理）：全树只写不读，解码走字典
         // 取值、删字段不影响模块 JSON 解析
@@ -191,6 +221,13 @@ struct ModuleManifest: Equatable {
         }
         manifest.settingItems =
             ModuleSettingItem.parseList(dict["settings"])
+        if let ext = dict["externalPlayback"] as? [String: Any] {
+            manifest.externalPlaybackEntry =
+                JSON.dictString(ext["entry"])
+        }
+        let multi = dict["multiAccount"] as? [String: Any]
+        manifest.accountSlots = ModuleAccountSlot.parseList(
+            multi?["accounts"] ?? dict["accounts"])
         try manifest.validate()
         let unknown = manifest.capabilities.filter {
             !Self.knownCapabilities.contains($0)
@@ -334,6 +371,47 @@ struct ModuleSettingItem: Identifiable, Equatable {
             item.detail = JSON.dictString(dict["description"])
             item.defaultBool = JSON.dictBool(dict["default"])
             return item
+        }
+    }
+}
+
+/// 多账号槽位（三平台：腾讯/爱奇艺/优酷各一个）：
+/// id 是回传源的 accountId/platform，name 只展示
+struct ModuleAccountSlot: Identifiable, Equatable {
+    var id: String = ""
+    var name: String = ""
+    var loggedIn: Bool = false
+    var accountName: String = ""
+
+    static func parseList(_ value: Any?) -> [ModuleAccountSlot] {
+        var seen = Set<String>()
+        return (value as? [Any] ?? []).prefix(16).compactMap { entry in
+            if let text = entry as? String {
+                let id = text.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                guard !id.isEmpty, seen.insert(id).inserted
+                else { return nil }
+                return ModuleAccountSlot(id: id, name: id)
+            }
+            guard let dict = entry as? [String: Any] else {
+                return nil
+            }
+            var slot = ModuleAccountSlot()
+            slot.id = JSON.dictString(
+                dict["accountId"] ?? dict["platform"]
+                    ?? dict["id"] ?? dict["key"])
+            slot.name = JSON.dictString(
+                dict["name"] ?? dict["label"]
+                    ?? dict["platformName"])
+            if slot.name.isEmpty { slot.name = slot.id }
+            slot.loggedIn = JSON.dictBool(dict["loggedIn"])
+                || JSON.dictBool(dict["isLoggedIn"])
+            slot.accountName = JSON.dictString(
+                dict["accountName"] ?? dict["nickname"]
+                    ?? dict["userName"])
+            guard !slot.id.isEmpty,
+                  seen.insert(slot.id).inserted else { return nil }
+            return slot
         }
     }
 }

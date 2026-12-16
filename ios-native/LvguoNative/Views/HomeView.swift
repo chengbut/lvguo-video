@@ -273,6 +273,13 @@ struct HomeView: View {
     /// 格只由资源页该源下方的设置决定，页头切换钮已
     /// 撤；切模块时与设置变更时都经这里重应用
     private func applyStationMode() {
+        // 源声明只网格（continuousFeed=false，网飞猫）：
+        // 无推荐 tab/推荐流，盖过用户展示设置与短视频
+        // 开关——内容归源，源不给推荐流宿主不合成
+        if store.currentModule?.manifest?.gridOnlyHome == true {
+            stationMode = .grid
+            return
+        }
         // 短视频模式开：首页固定推荐流，盖过网格设置
         if shortVideoOn {
             stationMode = .feed

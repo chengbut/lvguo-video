@@ -423,6 +423,52 @@ struct MediaVariant {
 /// resolveMedia 的结果 → 播放计划（对应 Dart 侧 PlaybackPlan）。
 /// 全部变体都保留：播放页的清晰度切换与恢复时的「备用线路」
 /// 直接用变体重开，不必再问模块。
+/// 外部播放目标：appUrl/deepLink 优先（官方 App），
+/// webUrl/url 兜底（浏览器/网页）；platform/qualityLabel
+/// 只展示，宿主不合成
+struct ExternalPlayback: Equatable {
+    var appURL: URL?
+    var webURL: URL?
+    var platform: String = ""
+    var qualityLabel: String = ""
+    var message: String = ""
+
+    static func parse(_ media: [String: Any]) -> ExternalPlayback? {
+        var dict = media["externalPlayback"] as? [String: Any]
+        if dict == nil {
+            let kind = JSON.dictString(
+                media["playbackType"] ?? media["type"])
+            if kind == "external" || kind == "externalPlayback" {
+                dict = media
+            }
+        }
+        guard let dict else { return nil }
+        func url(_ keys: [String]) -> URL? {
+            for key in keys {
+                let text = JSON.nativeText(dict[key])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let u = URL(string: text), u.scheme != nil {
+                    return u
+                }
+            }
+            return nil
+        }
+        var ext = ExternalPlayback()
+        ext.appURL = url(["appUrl", "appURL", "deepLink",
+                          "deeplink", "schemeUrl", "openUrl"])
+        ext.webURL = url(["webUrl", "webURL", "url", "link"])
+        ext.platform = JSON.dictString(
+            dict["platform"] ?? dict["platformName"]
+                ?? dict["accountId"])
+        ext.qualityLabel = JSON.dictString(
+            dict["qualityLabel"] ?? dict["qualityText"])
+        ext.message = JSON.dictString(dict["message"])
+        guard ext.appURL != nil || ext.webURL != nil
+        else { return nil }
+        return ext
+    }
+}
+
 struct MediaPlan {
     var url: String = ""
     var headers: [String: String] = [:]
@@ -439,8 +485,14 @@ struct MediaPlan {
     /// 锁集信息（DOUYIN_LOCKED）：有值即该集被锁，
     /// 播放路径零弹窗、只简短提示，不装载本计划
     var lockedInfo: LockedEpisodeInfo? = nil
+    /// 外部播放（三平台官方 App 路线）：源不给流，
+    /// 给官方 App 深链 + 网页兜底，宿主跳转打开，
+    /// 画质/会员权益由官方 App 决定
+    var external: ExternalPlayback? = nil
 
-    var isPlayable: Bool { !url.isEmpty || !playlistText.isEmpty }
+    var isPlayable: Bool {
+        external != nil || !url.isEmpty || !playlistText.isEmpty
+    }
 
     /// 计划自带的 CENC 密钥 → hex 串（修复轮 10，对齐
     /// 老版链路：Go jsMedia.cencKey 是 []byte，JSON 形
@@ -627,6 +679,15 @@ struct MediaPlan {
             }) {
                 plan.variants[index].playlistText = outer.playlistText
             }
+        }
+        plan.external = ExternalPlayback.parse(media)
+        if plan.external != nil {
+            // 外部播放优先：同包的 url 是网页地址，
+            // 绝不当流地址喂播放器
+            plan.url = ""
+            plan.playlistText = ""
+            plan.backupUrls = []
+            plan.variants = []
         }
         plan.quality = effective.quality
         plan.durationMs = effective.durationMs

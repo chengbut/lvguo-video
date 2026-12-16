@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 详情页：模块 detail() 拉剧目信息与集数列表，
 /// 点集 → resolveMedia() 拿播放计划 → PlayerPage 播放（headers 沿用一期注入）。
@@ -1106,7 +1107,9 @@ struct DramaDetailView: View {
     /// 常取址链兜底。同一首集只热一次（页级键去
     /// 重）；切季换条目后键变化，对新首集再热一次
     private func warmStartEpisode() {
-        guard let index = resumeIndex,
+        // 外部播放源无流可预热，跳过省一次取址
+        guard !provider.manifest.hasExternalPlayback,
+              let index = resumeIndex,
               chapters.indices.contains(index) else { return }
         let key = "\(activeItem.id)|\(index)"
         guard warmedStartKey != key else { return }
@@ -1292,7 +1295,8 @@ struct DramaDetailView: View {
     ) -> PlaybackRequest? {
         // 锁集计划带 url 也不组装请求（预热/取址
         // 共用此口，锁集信息由调用方写会话）
-        guard plan.lockedInfo == nil, plan.isPlayable else { return nil }
+        guard plan.lockedInfo == nil, plan.external == nil,
+              plan.isPlayable else { return nil }
         let variants = plan.variants.filter(\.isPlayable).map { variant in
             PlaybackVariant(
                 quality: variant.quality,
@@ -1336,6 +1340,62 @@ struct DramaDetailView: View {
             message = "该集已锁定"
             return
         }
+        // 外部播放源（三平台官方 App 路线）：先取址
+        // 判 external，命中就跳官方 App（深链失败回
+        // 落网页），不进宿主播放器；源回流地址时
+        // 照常走下面的播放页
+        if provider.manifest.hasExternalPlayback {
+            resolvingIndex = index
+            Task { @MainActor in
+                defer { resolvingIndex = nil }
+                do {
+                    let plan = try await provider.resolveMedia(
+                        drama: displayDrama, chapter: chapter,
+                        index: index, total: chapters.count)
+                    if plan.lockedInfo != nil {
+                        message = "该集已锁定"
+                        return
+                    }
+                    guard let ext = plan.external else {
+                        playInHost(chapter: chapter, index: index,
+                                   startPosition: startPosition)
+                        return
+                    }
+                    historyStore.record(makeEntry(
+                        index: index, position: 0, duration: 0))
+                    DiaryStore.shared.add(
+                        "外部播放：《\(displayDrama.title)》"
+                            + "第 \(chapter.episodeLabel) 集"
+                            + (ext.platform.isEmpty
+                               ? "" : "（\(ext.platform)）")
+                            + (ext.qualityLabel.isEmpty
+                               ? "" : " \(ext.qualityLabel)"))
+                    if let app = ext.appURL,
+                       UIApplication.shared.canOpenURL(app) {
+                        UIApplication.shared.open(app)
+                    } else if let web = ext.webURL {
+                        UIApplication.shared.open(web)
+                    } else if let app = ext.appURL {
+                        UIApplication.shared.open(app)
+                    } else {
+                        message = ext.message.isEmpty
+                            ? "源没有返回可打开的播放地址"
+                            : ext.message
+                    }
+                } catch {
+                    message = error.localizedDescription
+                }
+            }
+            return
+        }
+        playInHost(chapter: chapter, index: index,
+                   startPosition: startPosition)
+    }
+
+    private func playInHost(
+        chapter: ChapterItem, index: Int,
+        startPosition: Double? = nil
+    ) {
         let playDrama = displayDrama
         errorText = nil
         // 续播点（对齐 Flutter _startAt）：显式传入优先；
@@ -1427,6 +1487,10 @@ struct DramaDetailView: View {
 
 
     private func enqueueDownload(chapter: ChapterItem, index: Int) async {
+        if provider.manifest.hasExternalPlayback {
+            message = "该源在官方 App 播放，不支持下载"
+            return
+        }
         // VIP 集与「默认包含 VIP 集」偏好（原版批量选集同语义）：
         // 章节标记 vip 且偏好未开时不入队，只提示
         if (chapter.raw["vip"] as? Bool) == true,

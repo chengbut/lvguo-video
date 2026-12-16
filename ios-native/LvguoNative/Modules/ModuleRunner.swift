@@ -440,6 +440,11 @@ final class ModuleHostBridge {
         return outcome
     }
 
+    /// GET/HEAD 带 body 的日记去重：每模块每主机
+    /// 只记一条，不随每次列表请求刷屏
+    private static let getBodyLogLock = NSLock()
+    private static var loggedGetBodyKeys: Set<String> = []
+
     /// 带传输变体阶梯的请求入口：fetch/fetchText/fetchPlaylist
     /// 共用。总时长仍受 timeout + 10 秒约束（与旧实现一致），
     /// 每次尝试按剩余预算收紧单次超时；成功变体按主机记住。
@@ -447,8 +452,36 @@ final class ModuleHostBridge {
         _ request: URLRequest, timeout: TimeInterval,
         followRedirects: Bool = true, maxBytes: Int = 8 << 20
     ) -> FetchOutcome {
+        var request = request
         let host = request.url?.host?.lowercased() ?? ""
         let method = (request.httpMethod ?? "GET").uppercased()
+        // URLSession 拒绝 GET/HEAD 带 body：任务在发出
+        // 前就以 NSURLErrorDataLengthExceedsMaximum
+        // (-1103) 失败、请求根本到不了服务端（网飞猫
+        // 读接口全是 GET + JSON body、参数同时在
+        // query 里，curl/安卓能过、iOS 全挂 -1103）。
+        // GET body 本无定义语义，宿主在此剥掉 body 与
+        // Content-Length 让请求正常发出；真靠 GET body
+        // 传参的源在 iOS 本就发不出去，剥掉至少能试
+        if method == "GET" || method == "HEAD",
+           request.httpBody != nil {
+            let dropped = request.httpBody?.count ?? 0
+            request.httpBody = nil
+            request.setValue(nil, forHTTPHeaderField: "Content-Length")
+            if dropped > 0 {
+                let key = manifest.id + "|" + host
+                Self.getBodyLogLock.lock()
+                let firstTime = Self.loggedGetBodyKeys
+                    .insert(key).inserted
+                Self.getBodyLogLock.unlock()
+                if firstTime {
+                    appendLog(
+                        "host.fetch \(method) 带 \(dropped) 字节 body，"
+                            + "iOS 发不出已剥掉（防 -1103），参数走 query"
+                    )
+                }
+            }
+        }
         let idempotent = method == "GET" || method == "HEAD"
         shared.lock.lock()
         let preferred = shared.transportVariantByHost[host]
