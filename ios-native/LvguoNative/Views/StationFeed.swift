@@ -2848,10 +2848,13 @@ private struct FeedCellView: View {
                     .allowsHitTesting(false)
             }
             if openingFull {
+                // 单圈统一（用户定）：只出一只圈，不再
+                // 圈外套圆底——与播放页加载圈同形，转场
+                // 期间两页叠加也不成双圈
                 ProgressView()
+                    .controlSize(.large)
                     .tint(.white)
-                    .padding(14)
-                    .background(.black.opacity(0.45), in: Circle())
+                    .shadow(color: .black.opacity(0.45), radius: 6)
             }
         }
         .contentShape(Rectangle())
@@ -3418,6 +3421,9 @@ private struct FeedCellView: View {
     /// 放页出失败页、不再回流内弹「打开失败」
     private func openFullScreen() {
         guard let session else { return }
+        // 推页前先收首页等待圈：播放页自带单圈加载，
+        // 转场期间两圈同屏即双圈
+        openingFull = false
         engine.pause()
         let position = engine.currentTime
         let index = session.index

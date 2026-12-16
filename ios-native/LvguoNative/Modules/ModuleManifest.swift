@@ -396,19 +396,31 @@ struct ModuleAccountSlot: Identifiable, Equatable {
             guard let dict = entry as? [String: Any] else {
                 return nil
             }
+            // 三平台 status.accounts 形状 {id, name,
+            // loggedIn, nickname}（另双写 accountId/
+            // platform/accountName）：逐键取第一个非空，
+            // 空串/null 不能遮蔽后面的真值（旧版 ?? 链
+            // 遇 accountName:"" 就丢 nickname）。对齐
+            // 安卓 ModuleAccountSlot.parseList
+            func firstText(_ keys: [String]) -> String {
+                for key in keys {
+                    let text = JSON.dictString(dict[key])
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    if !text.isEmpty { return text }
+                }
+                return ""
+            }
             var slot = ModuleAccountSlot()
-            slot.id = JSON.dictString(
-                dict["accountId"] ?? dict["platform"]
-                    ?? dict["id"] ?? dict["key"])
-            slot.name = JSON.dictString(
-                dict["name"] ?? dict["label"]
-                    ?? dict["platformName"])
+            slot.id = firstText(
+                ["accountId", "platform", "id", "key"])
+            slot.name = firstText(
+                ["name", "label", "platformName"])
             if slot.name.isEmpty { slot.name = slot.id }
             slot.loggedIn = JSON.dictBool(dict["loggedIn"])
                 || JSON.dictBool(dict["isLoggedIn"])
-            slot.accountName = JSON.dictString(
-                dict["accountName"] ?? dict["nickname"]
-                    ?? dict["userName"])
+            slot.accountName = firstText(
+                ["accountName", "nickname", "userName"])
             guard !slot.id.isEmpty,
                   seen.insert(slot.id).inserted else { return nil }
             return slot

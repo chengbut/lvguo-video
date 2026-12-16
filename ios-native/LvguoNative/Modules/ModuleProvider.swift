@@ -1278,7 +1278,12 @@ struct ModuleProvider {
         let data = (dict["data"] as? [String: Any]) ?? dict
         let loggedIn = (data["loggedIn"] as? Bool) ?? false
         guard loggedIn else { return "未登录" }
-        let name = (data["name"] as? String) ?? ""
+        // 名字别名：name 缺失/为空时认 nickname
+        // （三平台 status 顶层与账号槽位都给 nickname）
+        var name = JSON.dictString(data["name"])
+        if name.isEmpty {
+            name = JSON.dictString(data["nickname"])
+        }
         return name.isEmpty ? "已登录" : "已登录（\(name)）"
     }
 
@@ -1298,6 +1303,9 @@ struct ModuleProvider {
         var profile = ModuleAccountProfile()
         profile.loggedIn = (data["loggedIn"] as? Bool) ?? false
         profile.name = JSON.dictString(data["name"])
+        if profile.name.isEmpty {
+            profile.name = JSON.dictString(data["nickname"])
+        }
         // 多账号合并：status.accounts 给登录态，
         // manifest 槽位补齐未登录的平台行；任一
         // 账号已登录即整体已登录（顶部卡不误报）

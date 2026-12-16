@@ -3711,6 +3711,8 @@ struct PlayerPage: View {
             let q = (raw * 2).rounded() / 2
             if dragSeekTarget == nil || abs((dragSeekTarget ?? 0) - q) >= 0.5 {
                 dragSeekTarget = q
+                // 横滑拖动预取落点分片（网飞猫 seek 无感）
+                engine.prefetchSeekTarget(q)
             }
         case .level(let brightness, let start):
             let fraction = min(max(0, start - Double(value.translation.height / size.height)), 1)
@@ -3806,42 +3808,56 @@ struct PlayerPage: View {
 
     @ViewBuilder
     private var centerOverlays: some View {
-        // 切集卡在场时（修复轮 25）加载态由卡自己表
-        // 达，不再叠一层黑罩转圈；切集装载在途（无卡
-        // 的自动连播）同样不出浮层（2.2.1 线 B）——
-        // 画面留上一集末帧，新集就绪直接交接
-        if (engine.phase == .loading || initialResolving),
-           episodeCard == nil, !switchLoadActive,
-           !pipBridge.isActive, !softwarePipBridge.isActive {
+        // 单圈统一（用户定）：装载与缓冲共用同一只
+        // 转圈、钉在同一位置，只渲染一次。旧版两套
+        // 分支各出一圈——装载圈在文案上方、缓冲圈在
+        // 正中，状态一切换就双圈跳位；且缓冲分支没
+        // 吃切集卡/切集装载/小窗的抑制，切集时会在
+        // 卡上再叠一圈。现在抑制口径一处判定：切集
+        // 卡在场（修复轮 25）、切集装载在途（无卡的
+        // 自动连播，2.2.1 线 B）、小窗激活时都不出
+        // 圈，画面留上一集末帧、新集就绪直接交接
+        let suppressed: Bool = episodeCard != nil
+            || switchLoadActive
+            || pipBridge.isActive
+            || softwarePipBridge.isActive
+        let loading: Bool = engine.phase == .loading
+            || initialResolving
+        let stalled: Bool = engine.isStalled && !engine.isPaused
+        if engine.phase == .failed {
+            failureOverlay
+        } else if (loading || stalled), !suppressed {
             ZStack {
-                Color.black.opacity(0.55).ignoresSafeArea()
-                VStack(spacing: 12) {
-                    ProgressView()
-                        .controlSize(.large)
-                        .tint(.white)
-                    Text(engine.loadingMessage)
-                        .font(.subheadline)
-                        .foregroundStyle(.white)
-                    // 加载态常驻返回：本页是
-                    // fullScreenCover 呈现、没有手势退出，
-                    // 旧版加载遮罩上没有任何出口，加载
-                    // 久等时用户被困在黑屏里出不去。动作
-                    // 与失败页的「返回」一致
-                    Button("返回") {
-                        saveProgressNow()
-                        engine.pause()
-                        dismiss()
+                if loading {
+                    Color.black.opacity(0.55).ignoresSafeArea()
+                }
+                // 唯一一只圈：装载/缓冲同位同形，状态
+                // 切换不换圈、不跳位
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(.white)
+                if loading {
+                    // 文案与返回挂在圈下方（偏移定位），
+                    // 不参与圈的居中排版，圈位恒定
+                    VStack(spacing: 12) {
+                        Text(engine.loadingMessage)
+                            .font(.subheadline)
+                            .foregroundStyle(.white)
+                        // 加载态常驻返回：本页是
+                        // fullScreenCover 呈现、没有手势
+                        // 退出，旧版加载遮罩上没有任何出
+                        // 口，加载久等时用户被困在黑屏里
+                        // 出不去。动作与失败页「返回」一致
+                        Button("返回") {
+                            saveProgressNow()
+                            engine.pause()
+                            dismiss()
+                        }
+                        .buttonStyle(.glass)
                     }
-                    .buttonStyle(.glass)
-                    .padding(.top, 8)
+                    .offset(y: 76)
                 }
             }
-        } else if engine.phase == .failed {
-            failureOverlay
-        } else if engine.isStalled, !engine.isPaused {
-            ProgressView()
-                .controlSize(.large)
-                .tint(.white)
         }
     }
 
@@ -4485,6 +4501,9 @@ struct PlayerPage: View {
                         let q = (value * 4).rounded() / 4
                         if scrubValue == nil || abs((scrubValue ?? 0) - q) >= 0.25 {
                             scrubValue = q
+                            // 拖动预取落点分片（网飞猫 seek
+                            // 无感）：引擎侧节流，松手命中缓存
+                            engine.prefetchSeekTarget(q)
                         }
                     }
                 ),

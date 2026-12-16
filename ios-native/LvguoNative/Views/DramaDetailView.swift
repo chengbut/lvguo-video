@@ -1372,11 +1372,11 @@ struct DramaDetailView: View {
                                ? "" : " \(ext.qualityLabel)"))
                     if let app = ext.appURL,
                        UIApplication.shared.canOpenURL(app) {
-                        UIApplication.shared.open(app)
+                        _ = await UIApplication.shared.open(app)
                     } else if let web = ext.webURL {
-                        UIApplication.shared.open(web)
+                        _ = await UIApplication.shared.open(web)
                     } else if let app = ext.appURL {
-                        UIApplication.shared.open(app)
+                        _ = await UIApplication.shared.open(app)
                     } else {
                         message = ext.message.isEmpty
                             ? "源没有返回可打开的播放地址"

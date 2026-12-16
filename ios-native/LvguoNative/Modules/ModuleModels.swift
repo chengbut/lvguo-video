@@ -424,8 +424,8 @@ struct MediaVariant {
 /// 全部变体都保留：播放页的清晰度切换与恢复时的「备用线路」
 /// 直接用变体重开，不必再问模块。
 /// 外部播放目标：appUrl/deepLink 优先（官方 App），
-/// webUrl/url 兜底（浏览器/网页）；platform/qualityLabel
-/// 只展示，宿主不合成
+/// webUrl/pageUrl/fallbackWebUrl/url 兜底（浏览器/网页）；
+/// platform/qualityLabel 只展示，宿主不合成
 struct ExternalPlayback: Equatable {
     var appURL: URL?
     var webURL: URL?
@@ -434,35 +434,93 @@ struct ExternalPlayback: Equatable {
     var message: String = ""
 
     static func parse(_ media: [String: Any]) -> ExternalPlayback? {
-        var dict = media["externalPlayback"] as? [String: Any]
-        if dict == nil {
-            let kind = JSON.dictString(
-                media["playbackType"] ?? media["type"])
-            if kind == "external" || kind == "externalPlayback" {
-                dict = media
-            }
+        // 三平台源形状：顶层 type/playbackType="external"
+        // + pageUrl/fallbackWebUrl，externalPlayback 对象
+        // 内另给一份 webUrl/platform 等。对象在时以对象
+        // 为主、顶层同名字段补空（对象内 appUrl 为空串
+        // 是常态，不能因空串遮蔽顶层真值）；对象不在
+        // 时认顶层 type 标记（含 externalPlayback:true
+        // 布尔标记形）。对齐安卓 ExternalPlayback.parse
+        let nested = media["externalPlayback"] as? [String: Any]
+        func isExternalKind(_ value: Any?) -> Bool {
+            let kind = JSON.dictString(value)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            return kind == "external" || kind == "externalplayback"
         }
-        guard let dict else { return nil }
-        func url(_ keys: [String]) -> URL? {
-            for key in keys {
-                let text = JSON.nativeText(dict[key])
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if let u = URL(string: text), u.scheme != nil {
-                    return u
+        let dict: [String: Any]
+        if let nested {
+            dict = nested
+        } else if isExternalKind(media["playbackType"])
+                    || isExternalKind(media["type"])
+                    || JSON.dictBool(media["externalPlayback"]) {
+            dict = media
+        } else {
+            return nil
+        }
+        // 候选字典序：externalPlayback 对象 → 顶层 media
+        // （对象即 media 时只查一遍）
+        let dicts = nested == nil ? [dict] : [dict, media]
+        func firstText(_ keys: [String]) -> String {
+            for source in dicts {
+                for key in keys {
+                    let text = JSON.nativeText(source[key])
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    if !text.isEmpty { return text }
+                }
+            }
+            return ""
+        }
+        func url(_ keys: [String],
+                 topKeys: [String]? = nil) -> URL? {
+            for (index, source) in dicts.enumerated() {
+                // 顶层兜底只认明确的网页字段：顶层 url
+                // 可能是流地址/伪协议，不当网页打开
+                let useKeys = index == 0 ? keys : (topKeys ?? keys)
+                for key in useKeys {
+                    let text = JSON.nativeText(source[key])
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    if let u = URL(string: text), u.scheme != nil {
+                        return u
+                    }
                 }
             }
             return nil
         }
         var ext = ExternalPlayback()
         ext.appURL = url(["appUrl", "appURL", "deepLink",
-                          "deeplink", "schemeUrl", "openUrl"])
-        ext.webURL = url(["webUrl", "webURL", "url", "link"])
-        ext.platform = JSON.dictString(
-            dict["platform"] ?? dict["platformName"]
-                ?? dict["accountId"])
-        ext.qualityLabel = JSON.dictString(
-            dict["qualityLabel"] ?? dict["qualityText"])
-        ext.message = JSON.dictString(dict["message"])
+                          "deeplink", "schemeUrl", "openUrl",
+                          "iosScheme"])
+        if ext.appURL == nil {
+            // app 子对象（三平台 app:{iosScheme,...}）
+            for source in dicts {
+                guard let app = source["app"] as? [String: Any]
+                else { continue }
+                for key in ["deepLink", "appUrl", "appURL",
+                            "iosScheme", "schemeUrl", "url"] {
+                    let text = JSON.nativeText(app[key])
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    if let u = URL(string: text), u.scheme != nil {
+                        ext.appURL = u
+                        break
+                    }
+                }
+                if ext.appURL != nil { break }
+            }
+        }
+        ext.webURL = url(
+            ["webUrl", "webURL", "fallbackWebUrl",
+             "pageUrl", "url", "link"],
+            topKeys: ["webUrl", "webURL", "fallbackWebUrl",
+                      "pageUrl"])
+        ext.platform = firstText(
+            ["platformName", "platform", "accountId"])
+        ext.qualityLabel = firstText(
+            ["qualityLabel", "qualityText"])
+        ext.message = firstText(["message", "hint"])
         guard ext.appURL != nil || ext.webURL != nil
         else { return nil }
         return ext

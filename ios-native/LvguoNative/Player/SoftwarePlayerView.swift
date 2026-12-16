@@ -2327,6 +2327,17 @@ struct SoftwarePlayerSurface: UIViewRepresentable {
         // IPLiteralTLS 放行远端
         if IPLiteralTLS.isIPLiteralHTTPS(request.url) {
             options.formatContextOptions["tls_verify"] = "0"
+            // seek 无感（网飞猫长片）：FFmpeg 默认每分片
+            // 新建连接，seek 后首分片要重走 TCP+TLS 全
+            // 程串行；持久连接复用 + 断线重连（上限
+            // 2 秒不掩盖死链），rw_timeout 15 秒防单段
+            // 挂死拖住 seek。与 tls_verify 同门控，只
+            // 对 IP 直链下发，域名源行为不变
+            options.formatContextOptions["multiple_requests"] = "1"
+            options.formatContextOptions["reconnect"] = "1"
+            options.formatContextOptions["reconnect_streamed"] = "1"
+            options.formatContextOptions["reconnect_delay_max"] = "2"
+            options.formatContextOptions["rw_timeout"] = "15000000"
         }
         options.formatContextOptions["probesize"] = "2097152"
         options.formatContextOptions["analyzeduration"] = "2000000"
