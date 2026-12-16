@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 371 // 2.7.0 三平台核验补：外部缓存拦截/恢复下载短路/feed放冷门/cookie按平台清/槽位登录判定/官方包queries
+        versionCode = 372 // 2.7.0 网飞猫默认网格（371已含切源/资源页口径，本版补冷启动Stores默认+自动选源放冷门；手动选推荐流不覆盖）
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

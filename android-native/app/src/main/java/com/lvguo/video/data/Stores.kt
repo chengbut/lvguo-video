@@ -442,13 +442,19 @@ class SettingsStore(context: Context) {
         get() = getInt("quality", 0)
         set(value) = put("quality", value)
 
-    /** 每模块首页展示：moduleId -> "feed"/"grid"（缺省 feed）。 */
+    /** 每模块首页展示：moduleId -> "feed"/"grid"
+     *  （缺省 feed；网飞猫 ncat 缺省 grid，用户手动
+     *  选过 feed/grid 后以显式设置为准）。 */
     var moduleHomeModes: Map<String, String>
         get() = stringMap("moduleHomeModes")
         set(value) = putStringMap("moduleHomeModes", value)
 
     fun moduleHomeMode(id: String): String =
-        if (moduleHomeModes[id] == "grid") "grid" else "feed"
+        when (moduleHomeModes[id]) {
+            "grid" -> "grid"
+            "feed" -> "feed"
+            else -> if (id == "ncat") "grid" else "feed"
+        }
 
     @Synchronized
     private fun stringMap(key: String): Map<String, String> {

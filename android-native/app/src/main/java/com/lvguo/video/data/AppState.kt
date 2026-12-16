@@ -2242,6 +2242,9 @@ class AppState(context: Context) {
         // 只收口网飞猫默认网格，不动其他源既有口径
         if (id != "ncat") return
         homeMode = if (moduleHomeMode(id) == "grid") {
+            // 网格没有当前条独占，冷启动自动落 ncat 时
+            // 一并放门，别让后台等满冷门超时
+            releaseColdGate("网飞猫默认网格")
             HomeMode.GRID
         } else {
             HomeMode.FEED
