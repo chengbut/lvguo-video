@@ -1816,6 +1816,7 @@ class HostBridge(
         urlString: String,
         referer: String,
         credentials: JSONObject?,
+        insecureTls: Boolean = false,
     ): Triple<String, String, String?> {
         val url = try { URL(urlString) } catch (e: Exception) { null }
             ?: return Triple("", "", "播放列表地址无效")
@@ -1824,6 +1825,7 @@ class HostBridge(
             // 播放列表是小文本，12s 还没回来就是慢链，
             // 早失败让模块换候选/恢复链接手，不占实例 30s
             timeoutMs = 12_000, followRedirects = true, limit = 4 shl 20,
+            insecureTls = insecureTls,
         )) {
             is Outcome.Oversized -> Triple("", "", "播放列表过大或读取失败")
             is Outcome.Failure -> Triple("", "", outcome.message)
@@ -1854,6 +1856,8 @@ class HostBridge(
             urlString,
             ModuleJson.str(payload.opt("referer")),
             payload.optJSONObject("credentials"),
+            insecureTls = ModuleJson.bool(payload.opt("tlsInsecure")) ||
+                ModuleJson.bool(payload.opt("insecureTls")),
         )
         if (error != null) return envelope("error" to error)
         if (!isValidPlaylist(playlist)) {
@@ -3098,6 +3102,7 @@ var __hostObject = {
       anyStatus: !!request.anyStatus,
       acceptStatus: request.acceptStatus || [],
       followRedirects: !!request.followRedirects,
+      tlsInsecure: !!request.tlsInsecure || !!request.insecureTls,
       ticket: request.ticket || 0,
       background: !!request.background,
       direct: !!request.direct
@@ -3124,6 +3129,7 @@ var __hostObject = {
       userAgent: request.userAgent || '',
       cookie: request.cookie || '',
       noCache: !!request.noCache,
+      tlsInsecure: !!request.tlsInsecure || !!request.insecureTls,
       body: request.body || '',
       mirrors: request.mirrors || []
     })));
@@ -3157,6 +3163,7 @@ var __hostObject = {
     var env = JSON.parse(__bridge.fetchPlaylistEnvelope(JSON.stringify({
       url: String(request.url || ''),
       referer: request.referer || '',
+      tlsInsecure: !!request.tlsInsecure || !!request.insecureTls,
       credentials: request.credentials || null
     })));
     if (env.error) { throw new Error(env.error); }

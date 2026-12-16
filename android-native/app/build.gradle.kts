@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 366 // 2.7.0 网飞猫配套：IP直连HTTPS证书线容忍(mpv tls-verify关/探针/fetch/下载/投屏单连接放行)+线路名透传
+        versionCode = 367 // 2.7.0 网飞猫配套补：同址变体去重防线路名错位+fetch shim透传tlsInsecure+线路名拼画质
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

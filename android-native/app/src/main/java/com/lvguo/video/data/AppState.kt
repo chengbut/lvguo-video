@@ -3985,9 +3985,17 @@ class AppState(context: Context) {
                 id = "${variant.quality}#$index",
                 // 366 线路名优先（网飞猫同 1080 多线路靠
                 // 超清2/极速蓝光/IK 区分），无名才用画质
-                label = variant.label.ifBlank {
-                    if (variant.quality > 0) "${variant.quality}P"
-                    else "线路${index + 1}"
+                label = when {
+                    variant.label.isBlank() ->
+                        if (variant.quality > 0) "${variant.quality}P"
+                        else "线路${index + 1}"
+                    // 线路名+画质都给（超清2 · 1080P），
+                    // 名字已含画质数字不重复拼
+                    variant.quality >= 100 &&
+                        !variant.label.contains(
+                            variant.quality.toString(),
+                        ) -> "${variant.label} · ${variant.quality}P"
+                    else -> variant.label
                 },
                 url = variant.url,
                 headers = variant.headers,

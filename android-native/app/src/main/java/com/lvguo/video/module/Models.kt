@@ -714,6 +714,29 @@ data class MediaPlan(
                     }
                 }
             }
+            // 367 同址去重：网飞猫把极速蓝光既挂主线
+            // backupUrls（复制主变体 label=超清2）又作独立
+            // variant 入列，同 url 两条 label 还错位。按 url
+            // 去重，保留 label 在全表只出现一次的那条
+            // （真实线路名），同名/无名保留先到者。
+            val labelCounts = variants.groupingBy { it.label }
+                .eachCount()
+            val deduped = ArrayList<MediaVariant>()
+            for (variant in variants) {
+                val existing = deduped.indexOfFirst {
+                    it.url.isNotEmpty() && it.url == variant.url
+                }
+                if (existing < 0) {
+                    deduped.add(variant)
+                } else if (
+                    (labelCounts[variant.label] ?: 0) == 1 &&
+                    (labelCounts[deduped[existing].label] ?: 0) > 1
+                ) {
+                    deduped[existing] = variant
+                }
+            }
+            variants.clear()
+            variants.addAll(deduped)
             // 选画质最高且可播的变体（先带 URL，其次带播放列表文本）；都不可用回落外层
             val chosen = variants.filter { it.url.isNotEmpty() }.maxByOrNull { it.quality }
                 ?: variants.filter { it.playlistText.isNotEmpty() }.maxByOrNull { it.quality }
