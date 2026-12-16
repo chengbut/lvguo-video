@@ -2737,6 +2737,8 @@ fun MineScreen(
                     syncClient.logout()
                     syncTick++
                     syncNotice = "已退出登录"
+                    // 381 设备解绑绿果账号：立即重报登记
+                    onLvguoSyncNow()
                 }
             }
             ValueRow(
@@ -3153,7 +3155,12 @@ fun MineScreen(
                             if (device.isSelf) "（本机）" else "",
                         "$formLabel · ${device.os} · " +
                             "绿果 ${device.versionName}" +
-                            "(${device.versionCode}) · $agoText" +
+                            "(${device.versionCode}) · $agoText\n" +
+                            if (device.account.isNotBlank()) {
+                                "绿果账号：${device.account}"
+                            } else {
+                                "未绑定绿果账号"
+                            } +
                             if (device.modules.isNotBlank()) {
                                 "\n" + device.modules
                             } else {

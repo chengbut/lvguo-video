@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 380 // 2.7.2 日记22项整合修复+恢复378三件套
-        versionName = "2.7.3"
+        versionCode = 381 // 381 抖音封面遮挡+滑动没反应+触控跟手
+        versionName = "2.7.4"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

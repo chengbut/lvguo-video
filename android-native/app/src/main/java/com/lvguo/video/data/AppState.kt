@@ -186,6 +186,9 @@ class AppState(context: Context) {
 
     /** 立即同步一轮（登录后/手动/启动），自有账号优先合并。 */
     fun syncLvguoNow() {
+        // 381 设备与绿果账号挂钩：登录/注册/配对/退出后
+        // 都走这里，账号变化绕过节流立即重报设备登记
+        reportDeviceBinding()
         if (!lvguoSync.isLoggedIn) {
             lvguoSyncStatus = lvguoSync.status()
             return
@@ -200,6 +203,23 @@ class AppState(context: Context) {
                 ),
             )
             if (result.isSuccess) publishHistory()
+        }
+    }
+
+    /** 381 设备登记带当前绿果账号（未登录为空=解绑）。 */
+    private fun reportDeviceBinding() {
+        val modulesText = modules
+            .joinToString("、") { "${it.name} ${it.version}" }
+        if (modulesText.isEmpty()) return
+        scope.launch {
+            diaryUploader.reportDevice(
+                modulesText,
+                if (lvguoSync.isLoggedIn) {
+                    lvguoSync.username
+                } else {
+                    ""
+                },
+            )
         }
     }
 
@@ -980,7 +1000,14 @@ class AppState(context: Context) {
             if (modules.isNotEmpty()) {
                 val modulesText = modules
                     .joinToString("、") { "${it.name} ${it.version}" }
-                diaryUploader.reportDevice(modulesText)
+                diaryUploader.reportDevice(
+                    modulesText,
+                    if (lvguoSync.isLoggedIn) {
+                        lvguoSync.username
+                    } else {
+                        ""
+                    },
+                )
             }
         }
         if ((settings.diaryUploadEnabled || tvDevice) &&

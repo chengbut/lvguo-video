@@ -545,6 +545,10 @@ fun PlayerScreen(
     // 达标 animateTo 全屏后切集归零，否则 spring 回弹。
     // settling 期间锁手势+chrome，防动画中途二次拖拽串集。
     val episodeDragY = remember { Animatable(0f) }
+    // 381 触控跟手：拖动位移走普通状态同步写入（绘制期读），
+    // 不再每 move launch snapTo 排队；Animatable 只做松手结算，
+    // 结算每帧回写本状态。旧版 move 协程排队时整块像没反应。
+    var episodeDragYPx by remember { mutableFloatStateOf(0f) }
     var episodeDragTarget by remember { mutableIntStateOf(-1) }
     var episodeDragging by remember { mutableStateOf(false) }
     var episodeSettling by remember { mutableStateOf(false) }
@@ -925,6 +929,7 @@ fun PlayerScreen(
                     )
                 }
                 firstFrameSeen = true
+                hasVideoTrack = true // 381 已渲染首帧必有视频轨，防音频封面误盖
                 buffering = false
                 // 301 首帧即作废旧恢复链,防迟到恢复切回上一集(#248)
                 recoveryGeneration++
@@ -951,7 +956,9 @@ fun PlayerScreen(
             override fun onVideoSizeChanged(
                 videoSize: androidx.media3.common.VideoSize,
             ) {
+                if (mpvEngine != null) return
                 if (videoSize.height > 0 && videoSize.width > 0) {
+                    hasVideoTrack = true // 381 尺寸到达即视频证据
                     // 300 旋转元数据:90/270度显示比例取倒数
                     val raw = videoSize.width *
                         videoSize.pixelWidthHeightRatio / videoSize.height
@@ -963,6 +970,10 @@ fun PlayerScreen(
             override fun onTracksChanged(
                 tracks: androidx.media3.common.Tracks,
             ) {
+                // 381 mpv 播时 Exo 已 clearMediaItems，空轨道回调
+                // 不许把 hasVideoTrack 打成 false（抖音封面遮挡根因）；
+                // 装载期空 groups 同理不判定，只认非空轨道表。
+                if (mpvEngine != null || tracks.groups.isEmpty()) return
                 // 音频模式判定（4.28）：有音轨无视频轨 = 纯音频源
                 hasVideoTrack = tracks.groups.any {
                     it.type == C.TRACK_TYPE_VIDEO && it.length > 0
@@ -1244,6 +1255,10 @@ fun PlayerScreen(
             player = PlaybackHolder.adopt(shadowPlayer)
             // 影子无 surface 出不了首帧，STATE_READY 即首帧等价就绪门槛
             firstFrameSeen = true
+            // 381 影子已有视频尺寸即视频证据，防音频封面误盖
+            if (shadowPlayer.videoSize.width > 0) {
+                hasVideoTrack = true
+            }
             loadStartedAt = System.currentTimeMillis()
             loadStartPosMs = startMs
             buffering = false
@@ -1780,6 +1795,7 @@ fun PlayerScreen(
     // 播完走与系统内核相同的 endedTrigger，报错进恢复链
     mpvEventTrigger.onFirstFrame = {
         firstFrameSeen = true
+        hasVideoTrack = true // 381 mpv 首帧必有画面
         buffering = false
         // 301 首帧即作废旧恢复链,防迟到恢复切回上一集(#248)
         recoveryGeneration++
@@ -2043,6 +2059,8 @@ fun PlayerScreen(
                     }
                     if (pictureOut) {
                         firstFrameSeen = true
+                        // 381 轮询认帧必有真实画面，同步视频轨
+                        hasVideoTrack = true
                         buffering = false
                         // 379 轮询认帧与回调同口径：作废旧
                         // 恢复链+重武装停滞看门狗，但不清
@@ -2877,7 +2895,7 @@ fun PlayerScreen(
         Box(
             Modifier.fillMaxSize().background(Color.Black)
                 .graphicsLayer {
-                    translationY = episodeDragY.value
+                    translationY = episodeDragYPx
                 },
             Alignment.Center,
         ) {
@@ -2936,7 +2954,10 @@ fun PlayerScreen(
             }
             // 音频模式封面层（4.28）：纯音频源没有画面，封面+标题
             // 居中呈现（控件仍在下方玻璃条，进度/倍速照常）
-            if (audioOnly && (!isTv || audioModeOverride == true)) {
+            // 381 大封面只给纯音频（无视频轨）；有画面时手动
+            // 音频模式也不许封面遮挡暂停画面。
+            if (audioOnly && !hasVideoTrack &&
+                (!isTv || audioModeOverride == true)) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.align(Alignment.Center).padding(16.dp),
@@ -2983,14 +3004,14 @@ fun PlayerScreen(
             // 显隐。chrome 按钮/进度/面板在手势层之上，点按与
             // 进度拖动优先，不被切集抢
             if (!locked) {
-                // 285 起拖门槛：touchSlop 压到 60%，轻滑即跟手
+                // 381 起拖门槛：touchSlop 压到 40%，轻滑即跟手
                 // 切集；单击/双击静止点按不受影响，移动即取消
                 // 点按让给拖动。只作用于手势层，不动全局
                 val baseViewConfig = LocalViewConfiguration.current
                 val gestureViewConfig = remember(baseViewConfig) {
                     object : ViewConfiguration by baseViewConfig {
                         override val touchSlop: Float =
-                            baseViewConfig.touchSlop * 0.6f
+                            baseViewConfig.touchSlop * 0.4f
                     }
                 }
                 CompositionLocalProvider(
@@ -3093,6 +3114,7 @@ fun PlayerScreen(
                                     var brightnessSide = true
                                     var startFraction = 0f
                                     var totalDrag = 0f
+                                    var totalDragX = 0f
                                     var startX = 0f
                                     // 275 甩速判定 + 上一集影子意图去重
                                     val velocityTracker = VelocityTracker()
@@ -3102,6 +3124,7 @@ fun PlayerScreen(
                                             // settling 动画中锁手势
                                             mode = if (episodeSettling) 3 else 0
                                             totalDrag = 0f
+                                            totalDragX = 0f
                                             startX = offset.x
                                             velocityTracker.resetTracking()
                                             shadowTriggeredFor = Int.MIN_VALUE
@@ -3170,23 +3193,40 @@ fun PlayerScreen(
                                                     episodeDragTarget =
                                                         target
                                                     scope.launch {
-                                                        episodeDragY
-                                                            .animateTo(
-                                                                if (direction < 0) {
-                                                                    -pageHeightPx
-                                                                } else {
-                                                                    pageHeightPx
-                                                                },
-                                                                tween(240),
+                                                        try {
+                                                            episodeDragY
+                                                                .snapTo(
+                                                                    episodeDragYPx,
+                                                                )
+                                                            episodeDragY
+                                                                .animateTo(
+                                                                    if (direction < 0) {
+                                                                        -pageHeightPx
+                                                                    } else {
+                                                                        pageHeightPx
+                                                                    },
+                                                                    tween(200),
+                                                                ) {
+                                                                    episodeDragYPx =
+                                                                        value
+                                                                }
+                                                            switchChapter(
+                                                                target,
                                                             )
-                                                        switchChapter(target)
-                                                        episodeDragY
-                                                            .snapTo(0f)
-                                                        episodeDragTarget =
-                                                            -1
-                                                        episodeSettling =
-                                                            false
-                                                        gestureText = ""
+                                                        } finally {
+                                                            // 381 结算必解锁，
+                                                            // 防 settling 卡死后
+                                                            // 滑动永远没反应
+                                                            episodeDragYPx =
+                                                                0f
+                                                            episodeDragTarget =
+                                                                -1
+                                                            episodeDragging =
+                                                                false
+                                                            episodeSettling =
+                                                                false
+                                                            gestureText = ""
+                                                        }
                                                     }
                                                 } else {
                                                     if (target !in request
@@ -3200,23 +3240,37 @@ fun PlayerScreen(
                                                             }
                                                     }
                                                     scope.launch {
-                                                        episodeDragY
-                                                            .animateTo(
-                                                                0f,
-                                                                spring(
-                                                                    dampingRatio =
-                                                                        0.85f,
-                                                                    stiffness =
-                                                                        Spring
-                                                                            .StiffnessMediumLow,
-                                                                ),
-                                                                initialVelocity =
-                                                                    velocityY,
-                                                            )
-                                                        episodeDragTarget =
-                                                            -1
-                                                        episodeSettling =
-                                                            false
+                                                        try {
+                                                            episodeDragY
+                                                                .snapTo(
+                                                                    episodeDragYPx,
+                                                                )
+                                                            episodeDragY
+                                                                .animateTo(
+                                                                    0f,
+                                                                    spring(
+                                                                        dampingRatio =
+                                                                            0.9f,
+                                                                        stiffness =
+                                                                            Spring
+                                                                                .StiffnessMedium,
+                                                                    ),
+                                                                    initialVelocity =
+                                                                        velocityY,
+                                                                ) {
+                                                                    episodeDragYPx =
+                                                                        value
+                                                                }
+                                                        } finally {
+                                                            episodeDragYPx =
+                                                                0f
+                                                            episodeDragTarget =
+                                                                -1
+                                                            episodeDragging =
+                                                                false
+                                                            episodeSettling =
+                                                                false
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3227,28 +3281,61 @@ fun PlayerScreen(
                                                 episodeDragging = false
                                                 episodeSettling = true
                                                 scope.launch {
-                                                    episodeDragY.animateTo(
-                                                        0f,
-                                                        spring(
-                                                            dampingRatio =
-                                                                0.85f,
-                                                            stiffness = Spring
-                                                                .StiffnessMediumLow,
-                                                        ),
-                                                    )
-                                                    episodeDragTarget = -1
-                                                    episodeSettling = false
-                                                    gestureText = ""
+                                                    try {
+                                                        episodeDragY
+                                                            .snapTo(
+                                                                episodeDragYPx,
+                                                            )
+                                                        episodeDragY
+                                                            .animateTo(
+                                                                0f,
+                                                                spring(
+                                                                    dampingRatio =
+                                                                        0.9f,
+                                                                    stiffness =
+                                                                        Spring
+                                                                            .StiffnessMedium,
+                                                                ),
+                                                            ) {
+                                                                episodeDragYPx =
+                                                                    value
+                                                            }
+                                                    } finally {
+                                                        episodeDragYPx = 0f
+                                                        episodeDragTarget =
+                                                            -1
+                                                        episodeDragging =
+                                                            false
+                                                        episodeSettling =
+                                                            false
+                                                        gestureText = ""
+                                                    }
                                                 }
                                             }
                                             mode = 0
                                         },
                                     ) { change, dragAmount ->
+                                        // 381 仲裁认累计位移不认首个事件：
+                                        // 首帧 dx 略大于 dy 就整段判忽略，
+                                        // 是竖滑没反应的主因。累计够
+                                        // 6dp 量级且竖向占优才定模式，
+                                        // 未定前不消费、不丢位移。
+                                        totalDragX += dragAmount.x
+                                        totalDrag += dragAmount.y
                                         if (mode == 0) {
+                                            val decided =
+                                                abs(totalDrag) >=
+                                                    2.dp.toPx() ||
+                                                    abs(totalDragX) >=
+                                                    14.dp.toPx()
+                                            if (!decided) {
+                                                return@detectDragGestures
+                                            }
                                             val verticalDominant =
-                                                abs(dragAmount.y) >= abs(dragAmount.x)
+                                                abs(totalDrag) >=
+                                                    abs(totalDragX) * 0.7f
                                             if (!verticalDominant) {
-                                                mode = 3 // 横滑进度不在本批，留仲裁位
+                                                mode = 3 // 真横滑才忽略
                                             } else {
                                                 val multiEpisode =
                                                     request.chapters.size > 1
@@ -3290,7 +3377,6 @@ fun PlayerScreen(
                                             }
                                         }
                                         if (mode == 1 || mode == 2) change.consume()
-                                        totalDrag += dragAmount.y
                                         when (mode) {
                                             1 -> {
                                                 val fraction = (startFraction -
@@ -3388,10 +3474,9 @@ fun PlayerScreen(
                                                                     0.3f,
                                                             )
                                                     }
-                                                scope.launch {
-                                                    episodeDragY
-                                                        .snapTo(shownDrag)
-                                                }
+                                                // 381 同步写位移，
+                                                // 本帧即跟手
+                                                episodeDragYPx = shownDrag
                                                 // 285 提示门槛与提交门槛
                                                 // 同步 14%（旧 25%）
                                                 val threshold =
@@ -3638,7 +3723,7 @@ fun PlayerScreen(
             Box(
                 Modifier.fillMaxSize()
                     .graphicsLayer {
-                        translationY = episodeDragY.value +
+                        translationY = episodeDragYPx +
                             if (targetIndex > chapterIndex) {
                                 pageHeightPx
                             } else {
@@ -3691,8 +3776,8 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize()
                 .tvBlockFocus(isTv && tvPanelOpen)
                 .graphicsLayer {
-                    translationY = episodeDragY.value
-                    alpha = 1f - (abs(episodeDragY.value) /
+                    translationY = episodeDragYPx
+                    alpha = 1f - (abs(episodeDragYPx) /
                         (pageHeightPx * 0.35f).coerceAtLeast(1f))
                         .coerceIn(0f, 1f)
                 },

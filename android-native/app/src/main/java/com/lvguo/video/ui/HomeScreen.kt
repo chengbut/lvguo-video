@@ -2604,16 +2604,16 @@ fun HomeScreen(
                         // 显小的是门槛：系统 touchSlop 起拖晚、慢拖
                         // 须过半页（snapPositionalThreshold 默认
                         // 0.5）才切条，轻滑常回弹。touchSlop 压到
-                        // 55% 起拖更早（页内点按暂停/胶囊点按静止
+                        // 40%（381 跟手） 起拖更早（页内点按暂停/胶囊点按静止
                         // 不受影响，移动即取消点按让给竖滑），慢拖
-                        // 过 18% 页高即切下一条；横滑 pager 不认、
+                        // 过 14% 页高（381）即切下一条；横滑 pager 不认、
                         // 不抢。只作用于 pager 子树，不动全局手势
                         val baseViewConfig =
                             LocalViewConfiguration.current
                         val feedViewConfig = remember(baseViewConfig) {
                             object : ViewConfiguration by baseViewConfig {
                                 override val touchSlop: Float =
-                                    baseViewConfig.touchSlop * 0.55f
+                                    baseViewConfig.touchSlop * 0.4f
                             }
                         }
                         CompositionLocalProvider(
@@ -2624,7 +2624,7 @@ fun HomeScreen(
                             modifier = Modifier.fillMaxSize(),
                             flingBehavior = PagerDefaults.flingBehavior(
                                 state = pager,
-                                snapPositionalThreshold = 0.18f,
+                                snapPositionalThreshold = 0.14f,
                             ),
                             contentPadding = PaddingValues(0.dp),
                             pageSize = PageSize.Fixed(pageHeight),

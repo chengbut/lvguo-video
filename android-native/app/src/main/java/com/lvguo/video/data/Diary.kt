@@ -379,6 +379,9 @@ data class DeviceInfo(
     val versionName: String = "",
     val versionCode: Int = 0,
     val modules: String = "",
+    // 381 设备与绿果账号挂钩：上报时本机绿果账号名，
+    // 空 = 未登录/未绑定（旧记录无此字段同样为空）
+    val account: String = "",
     val firstSeen: Long = 0L,
     val lastSeen: Long = 0L,
     val isSelf: Boolean = false,
@@ -1087,8 +1090,11 @@ class DiaryUploader(
     // MARK: - 我的设备（378，三端同口径）
     // 复用日记令牌+私有仓：注册表 issue 一条，每台设备
     // 节流上报一条评论（机器标记+人读行），列表按设备
-    // 编号去重取最近一次。不取串号/IMEI/位置/账号名，
+    // 编号去重取最近一次。不取串号/IMEI/位置，
     // 编号本机随机生成；不心跳，版本变或隔 6 小时才报。
+    // 381 设备与绿果账号挂钩：登记带本机绿果账号名
+    // （未登录为空），账号变化（登录/退出/换号）绕过
+    // 6 小时节流立即重报，设备列表按账号归属展示。
     // 注意：设备登记目前蹭日记上报开关（sendBlockers 含
     // 开关检查），是否拆独立开关默认关待用户拍板，未擅改
     // 开关语义；上报字段如实披露见 DEVICE_REPORT_DISCLOSURE，
@@ -1135,12 +1141,20 @@ class DiaryUploader(
             .ifEmpty { "Android 设备" }
 
     /** 启动节流上报本机（后台调用，失败只记日记）。 */
-    suspend fun reportDevice(modulesText: String) {
+    suspend fun reportDevice(
+        modulesText: String,
+        account: String = "",
+    ) {
         if (sendBlockers().isNotEmpty()) return
         val now = System.currentTimeMillis()
         val lastAt = prefs.getLong(DEVICE_REPORT_AT_KEY, 0L)
         val lastVer = prefs.getInt(DEVICE_REPORT_VER_KEY, 0)
-        if (lastVer == versionCode &&
+        // 381 账号挂钩变化（登录/退出/换号）不等节流，
+        // 立即重报登记，列表归属不滞后 6 小时
+        val accountChanged = prefs.getString(
+            DEVICE_REPORT_ACCOUNT_KEY, null,
+        ) != account
+        if (!accountChanged && lastVer == versionCode &&
             now - lastAt < 6 * 60 * 60 * 1000L
         ) {
             return
@@ -1165,6 +1179,7 @@ class DiaryUploader(
                     .put("versionName", versionName)
                     .put("versionCode", versionCode)
                     .put("modules", modulesText)
+                    .put("account", account)
                     .put("firstSeen", first)
                     .put("lastSeen", now)
                 withDeviceIssue(parts, token) { number ->
@@ -1172,12 +1187,18 @@ class DiaryUploader(
                         parts, token, number,
                         "<!--lvguo-device:$info-->\n" +
                             "${deviceModel()} · ${deviceForm()} · " +
-                            "绿果 $versionName($versionCode)",
+                            "绿果 $versionName($versionCode)" +
+                            if (account.isNotBlank()) {
+                                " · 绿果账号 $account"
+                            } else {
+                                " · 未绑定绿果账号"
+                            },
                     )
                 }
                 prefs.edit()
                     .putLong(DEVICE_REPORT_AT_KEY, now)
                     .putInt(DEVICE_REPORT_VER_KEY, versionCode)
+                    .putString(DEVICE_REPORT_ACCOUNT_KEY, account)
                     .apply()
                 DiaryStore.add("我的设备：本机已上报（$versionName/$versionCode）")
             }.onFailure { e ->
@@ -1258,6 +1279,7 @@ class DiaryUploader(
             versionName = obj.optString("versionName"),
             versionCode = obj.optInt("versionCode"),
             modules = obj.optString("modules"),
+            account = obj.optString("account"),
             firstSeen = obj.optLong("firstSeen"),
             lastSeen = obj.optLong("lastSeen"),
             isSelf = id == selfDeviceId,
@@ -1463,6 +1485,8 @@ class DiaryUploader(
         private const val DEVICE_FIRST_KEY = "deviceRegistryFirstV1"
         private const val DEVICE_REPORT_AT_KEY = "deviceRegistryReportAtV1"
         private const val DEVICE_REPORT_VER_KEY = "deviceRegistryReportVerV1"
+        private const val DEVICE_REPORT_ACCOUNT_KEY =
+            "deviceRegistryReportAccountV1"
         // V2 存「owner/repo#号」绑仓库；V1 裸号不读。
         private const val DEVICE_ISSUE_KEY = "deviceRegistryIssueV2"
         private const val DEVICE_ISSUE_TITLE = "[设备注册表] 绿果各端设备"
@@ -1479,8 +1503,9 @@ class DiaryUploader(
                 "同一仓库的「设备注册表」（版本变化或间隔 6 小时" +
                 "才报一条）：本机随机生成的设备编号、设备别名/机型、" +
                 "端（手机/平板/电视）、系统版本、绿果版本、" +
-                "已装模块与版本、首次/最近在线时间；" +
-                "不取串号、IMEI、位置与账号名。" +
+                "已装模块与版本、首次/最近在线时间、" +
+                "本机绿果账号名（设备与账号挂钩，未登录为空）；" +
+                "不取串号、IMEI 与位置。" +
                 "令牌只存本机加密存储；留空则不发送。"
         private const val CHUNK_LIMIT = 60_000
         private const val MAX_RETRY = 4
