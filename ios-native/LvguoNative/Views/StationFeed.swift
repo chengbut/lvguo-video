@@ -41,6 +41,15 @@ enum HomeCatalogCache {
         )
     }
 
+    /// 源更新/卸载后失效首页落盘缓存（备忘+文件）：
+    /// 旧源分类/条目不许冷启动顶上新源再后台刷新
+    /// 纠正（期间点旧分类取流必慢/必错）
+    static func invalidate(moduleId: String) {
+        memo[moduleId] = nil
+        try? FileManager.default.removeItem(
+            at: fileURL(moduleId: moduleId))
+    }
+
     static func load(moduleId: String) -> Payload? {
         if let hit = memo[moduleId] { return hit }
         guard let dict = AppData.readJSONDictionary(fileURL(moduleId: moduleId)),

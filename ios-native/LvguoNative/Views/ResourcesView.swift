@@ -383,7 +383,12 @@ struct ResourcesView: View {
                 // 模块在清单里声明了 loginEntry 才出现；
                 // 点按只是把命令交给模块自己的登录流程，
                 // 宿主不提供凭据输入、不收集任何账号信息
-                if module.manifest?.hasLoginEntry == true {
+                // 多账号源不在资源页给单登录入口：源
+                // loginPage 必须带 accountId，不带必抛
+                // 「请选择平台」，入口是死的；逐平台登
+                // 录在「我的」页槽位行
+                if module.manifest?.hasLoginEntry == true,
+                   module.manifest?.hasMultiAccount != true {
                     Button {
                         Task { await invokeModuleLogin(module) }
                     } label: {
@@ -541,11 +546,16 @@ struct ResourcesView: View {
     /// 登录命令返回值的通用解读：字典带 url（http/https）
     /// → 打开模块自有登录页；带 message 或字符串 → 展示
     /// 文案；其余 → 视为流程已由模块接管
-    private func handleLoginResult(_ result: Any?, module: InstalledModule) {
+    private func handleLoginResult(
+        _ result: Any?, module: InstalledModule,
+        accountId: String = ""
+    ) {
         if let dict = result as? [String: Any] {
             // 防互踢（抖音 1.0.11）：已登录不开登录页，
             // 重复登录=新会话易挤掉官方 App
-            if (dict["alreadyLoggedIn"] as? Bool) == true {
+            if (dict["alreadyLoggedIn"] as? Bool) == true
+                || (dict["skipLoginPage"] as? Bool) == true
+                || (dict["doNotOpen"] as? Bool) == true {
                 Haptics.success()
                 message = "模块「\(module.name)」已登录，无需重复登录。"
                 return
@@ -555,10 +565,21 @@ struct ResourcesView: View {
                let scheme = url.scheme?.lowercased(),
                scheme == "https" || scheme == "http" {
                 lastLoginModuleId = module.id
+                // 多账号：accountId 以槽位传入为准，
+                // 登录返回自带 accountId/platform 兜底；
+                // 关页 pullSession 必须带回（三平台缺
+                // 了必抛错、登录存不进去）
+                let slotId = accountId.isEmpty
+                    ? JSON.dictString(
+                        dict["accountId"] ?? dict["platform"])
+                    : accountId
                 let target = ModuleLoginWebTarget(
                     url: url, moduleId: module.id,
                     title: module.name,
-                    userAgent: JSON.dictString(dict["userAgent"])
+                    userAgent: JSON.dictString(dict["userAgent"]),
+                    accountId: slotId,
+                    cookieDomains: JSON.dictStringArray(
+                        dict["cookieDomains"])
                 )
                 lastLoginSession = target.session
                 loginWebTarget = target
@@ -959,6 +980,14 @@ final class ModuleLoginSessionBox {
     /// 所属模块 id：退出登录时按模块清 cookie 用，
     /// 各源隔离、互不清对方的
     let moduleId: String
+    /// 多账号平台 id（三平台）：关页 pullSession 必
+    /// 须带回，缺了源抛「缺少有效 accountId」、登
+    /// 录存不进去、状态永远未登录只能反复登
+    var accountId: String = ""
+    /// 本平台 cookie 域名（登录返回 cookieDomains）：
+    /// 三家共用一个数据存储，交付时只交本平台的，
+    /// 不把三家 cookie 混成一串存进一家会话
+    var cookieDomains: [String] = []
     /// 登录页实际使用的 UA：与模块取流 UA 对齐——模
     /// 块 fetchText 未声明 UA 时宿主用的就是
     /// ModuleHostBridge.defaultUserAgent（红果模块
@@ -1048,14 +1077,33 @@ final class ModuleLoginSessionBox {
     /// cookie 串（与模块 importCookie 约定一致）+
     /// userAgent
     var payload: [String: Any] {
-        // cookie 不分叉：同名只留最后一条（最新值），
-        // 防多域名变体同名 sessionid 并存交模块打架
+        // 本平台过滤：cookieDomains 给了就只交域名
+        // 命中（等于或子域）的 cookie；没给保持全量
+        // （单账号源行为不变）
+        let domains = cookieDomains.map {
+            $0.lowercased().trimmingCharacters(
+                in: CharacterSet(charactersIn: "."))
+        }.filter { !$0.isEmpty }
+        let scoped = domains.isEmpty ? cookies : cookies.filter {
+            let domain = ($0["domain"] as? String ?? "")
+                .lowercased().trimmingCharacters(
+                    in: CharacterSet(charactersIn: "."))
+            return domains.contains {
+                domain == $0 || domain.hasSuffix("." + $0)
+            }
+        }
+        // cookie 不分叉：同名+同域+同路径只留最后
+        // 一条（最新值）；旧版只按名字去重，三平台
+        // 同名 cookie 不同域会被误删一家
         var seen: Set<String> = []
         var deduped: [[String: Any]] = []
-        for item in cookies.reversed() {
+        for item in scoped.reversed() {
             let name = item["name"] as? String ?? ""
-            if !name.isEmpty, seen.contains(name) { continue }
-            seen.insert(name)
+            let key = name + "|"
+                + (item["domain"] as? String ?? "") + "|"
+                + (item["path"] as? String ?? "")
+            if !name.isEmpty, seen.contains(key) { continue }
+            seen.insert(key)
             deduped.append(item)
         }
         deduped.reverse()
@@ -1065,11 +1113,16 @@ final class ModuleLoginSessionBox {
             else { return nil }
             return "\(name)=\(value)"
         }.joined(separator: "; ")
-        return [
+        var payload: [String: Any] = [
             "cookies": deduped,
             "cookie": header,
             "userAgent": userAgent,
         ]
+        if !accountId.isEmpty {
+            payload["accountId"] = accountId
+            payload["platform"] = accountId
+        }
+        return payload
     }
 }
 
@@ -1083,11 +1136,14 @@ struct ModuleLoginWebTarget: Identifiable {
 
     init(
         url: URL, moduleId: String, title: String = "",
-        userAgent: String = ""
+        userAgent: String = "", accountId: String = "",
+        cookieDomains: [String] = []
     ) {
         self.url = url
         self.title = title
         session = ModuleLoginSessionBox(moduleId: moduleId)
+        session.accountId = accountId
+        session.cookieDomains = cookieDomains
         // 模块返回的 UA 优先：登录页与模块取流同一套
         // 指纹（抖音是桌面 Chrome UA，宿主强塞 iPhone
         // UA 打开桌面登录页会跳移动版/空白、无登录界面）

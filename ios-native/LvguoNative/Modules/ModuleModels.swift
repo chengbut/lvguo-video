@@ -436,6 +436,20 @@ struct ExternalPlayback: Equatable {
     /// type="web"）；未声明但给了 webURL 的外部源
     /// 宿主同样内嵌（无感优先，深链只作兜底按钮）
     var embedded: Bool = false
+    /// 多账号平台 id（三平台 webPlayback.accountId）：
+    /// 网页内重登后关页 pullSession 回传靠它，缺了
+    /// 源会抛「缺少有效 accountId」、登录存不进去
+    var accountId: String = ""
+    /// 该平台 cookie 域名（三平台 cookieDomains）：
+    /// 回传会话时只交本平台 cookie，不把三家混交
+    var cookieDomains: [String] = []
+    /// 会话已失效/需重登（三平台 1.0.2 被动标记）：
+    /// 页内提示 + 关页回传新会话，不后台探活
+    var needsRelogin: Bool = false
+    /// 官方页 UA（源 webPlayback.userAgent）：与登
+    /// 录页同一 UA，cookie 指纹不分叉；源没给时宿
+    /// 主用默认 UA
+    var userAgent: String = ""
 
     static func parse(_ media: [String: Any]) -> ExternalPlayback? {
         // 三平台源形状：顶层 type/playbackType="external"
@@ -445,8 +459,9 @@ struct ExternalPlayback: Equatable {
         // 是常态，不能因空串遮蔽顶层真值）；对象不在
         // 时认顶层 type 标记（含 externalPlayback:true
         // 布尔标记形）。对齐安卓 ExternalPlayback.parse
-        let nested = (media["webPlayback"] as? [String: Any])
-            ?? (media["externalPlayback"] as? [String: Any])
+        let webNested = media["webPlayback"] as? [String: Any]
+        let extNested = media["externalPlayback"] as? [String: Any]
+        let nested = webNested ?? extNested
         func isExternalKind(_ value: Any?) -> Bool {
             let kind = JSON.dictString(value)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -467,7 +482,14 @@ struct ExternalPlayback: Equatable {
         }
         // 候选字典序：externalPlayback 对象 → 顶层 media
         // （对象即 media 时只查一遍）
-        let dicts = nested == nil ? [dict] : [dict, media]
+        // web 对象优先、external 对象补空、顶层兜底：
+        // 两对象都给时 external 里的深链/app 不许被
+        // 整包忽略
+        var dicts: [[String: Any]] = [dict]
+        if let extNested, webNested != nil {
+            dicts.append(extNested)
+        }
+        if nested != nil { dicts.append(media) }
         func firstText(_ keys: [String]) -> String {
             for source in dicts {
                 for key in keys {
@@ -483,8 +505,11 @@ struct ExternalPlayback: Equatable {
                  topKeys: [String]? = nil) -> URL? {
             for (index, source) in dicts.enumerated() {
                 // 顶层兜底只认明确的网页字段：顶层 url
-                // 可能是流地址/伪协议，不当网页打开
-                let useKeys = index == 0 ? keys : (topKeys ?? keys)
+                // 可能是流地址/伪协议，不当网页打开；
+                // 中间的 external 对象不是顶层，照常认
+                let isTop = nested != nil
+                    && index == dicts.count - 1
+                let useKeys = isTop ? (topKeys ?? keys) : keys
                 for key in useKeys {
                     let text = JSON.nativeText(source[key])
                         .trimmingCharacters(
@@ -528,6 +553,31 @@ struct ExternalPlayback: Equatable {
         ext.qualityLabel = firstText(
             ["qualityLabel", "qualityText"])
         ext.message = firstText(["message", "hint"])
+        ext.accountId = firstText(["accountId"])
+        ext.userAgent = firstText(["userAgent"])
+        // cookieDomains 在 webPlayback 对象与顶层各
+        // 给一份，取第一份非空；域名归一小写去点
+        for source in dicts {
+            let domains = JSON.dictStringArray(
+                source["cookieDomains"])
+                .map {
+                    $0.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                        .lowercased()
+                        .trimmingCharacters(
+                            in: CharacterSet(charactersIn: "."))
+                }
+                .filter { !$0.isEmpty }
+            if !domains.isEmpty {
+                ext.cookieDomains = domains
+                break
+            }
+        }
+        ext.needsRelogin = dicts.contains {
+            JSON.dictBool($0["needsRelogin"])
+                || JSON.dictBool($0["sessionExpired"])
+                || JSON.dictBool($0["sessionStale"])
+        }
         ext.embedded = media["webPlayback"] != nil
             || isExternalKind(media["playbackType"])
                 && JSON.dictString(media["playbackType"])

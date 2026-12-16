@@ -1,4 +1,5 @@
 import SwiftUI
+import WebKit
 
 /// 我的：照搬 Flutter mine_page.dart 的结构——页头下一列
 /// 设置分组入口卡（内容层卡片，批次 B 起不用液态玻璃，
@@ -31,6 +32,11 @@ struct MineView: View {
     /// refreshLoginProfile 从 status.accounts 填
     @State private var accountSlots: [ModuleAccountSlot] = []
     @State private var busyAccountId: String?
+    /// 账号资料刷新单飞：onAppear/切源/源更新/登录
+    /// 关页可并发触发，status 只发一轮；在途时新请
+    /// 求记 pending，当前轮完再补一轮不丢刷新
+    @State private var refreshingProfile = false
+    @State private var profileRefreshPending = false
     /// 当前源已登录且带短视频账号体系时的调用入口
     /// （关注/粉丝列表用）：refreshLoginProfile 查
     /// status 时顺带登记，body 里不现取 provider
@@ -206,6 +212,12 @@ struct MineView: View {
                 Task { await refreshLoginProfile() }
             }
             // 切源后账号卡跟随当前源刷新（只显示当前源登录）
+            .onChange(of: moduleStore.moduleRevision) { old, new in
+                // 当前源刚更新：账号卡按新源 status 重刷
+                let current = moduleStore.currentSourceId
+                guard new[current] != old[current] else { return }
+                Task { await refreshLoginProfile() }
+            }
             .onChange(of: moduleStore.currentSourceId) { _, _ in
                 loggedInProfile = nil
                 socialProvider = nil
@@ -561,14 +573,30 @@ struct MineView: View {
         HStack(spacing: 8) {
             Text(slot.name)
                 .font(.subheadline.weight(.medium))
-            Text(slot.loggedIn
-                 ? (slot.accountName.isEmpty
-                    ? "已登录" : slot.accountName)
-                 : "未登录")
+            Text(slot.sessionExpired
+                 ? "登录已失效"
+                 : (slot.sessionStale
+                    ? "登录可能已失效"
+                    : (slot.loggedIn
+                       ? (slot.accountName.isEmpty
+                          ? "已登录" : slot.accountName)
+                       : "未登录")))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer(minLength: 8)
+            if slot.needsRelogin {
+                Button {
+                    Task { await invokeSlotLogin(module, slot) }
+                } label: {
+                    capsuleLabel(
+                        "重新登录",
+                        busy: busyAccountId == slot.id,
+                        prominent: true)
+                }
+                .buttonStyle(.plain)
+                .disabled(busyAccountId != nil)
+            }
             if slot.loggedIn {
                 Button {
                     Task { await invokeSlotLogout(module, slot) }
@@ -584,7 +612,8 @@ struct MineView: View {
                     Task { await invokeSlotLogin(module, slot) }
                 } label: {
                     capsuleLabel(
-                        "登录", busy: busyAccountId == slot.id,
+                        slot.needsRelogin ? "重新登录" : "登录",
+                        busy: busyAccountId == slot.id,
                         prominent: true)
                 }
                 .buttonStyle(.plain)
@@ -602,7 +631,8 @@ struct MineView: View {
         defer { busyAccountId = nil }
         do {
             let result = try await provider.login(accountId: slot.id)
-            handleLoginResult(result, module: module)
+            handleLoginResult(
+                result, module: module, accountId: slot.id)
         } catch {
             loginNotice = LoginNotice(
                 text: "\(slot.name)登录唤起失败：\(error)")
@@ -617,7 +647,38 @@ struct MineView: View {
         busyAccountId = slot.id
         defer { busyAccountId = nil }
         do {
+            // 先向源要本平台 cookie 域名（loginPage
+            // 本地返回、不发请求）：三家共用一个数据
+            // 存储，退一家只删这一家的 cookie，整库
+            // 清会把另两家一起踢掉；不删则网页仍登
+            // 录、下次 pullSession 又交回旧会话
+            var domains: [String] = []
+            if let raw = try? await provider.login(
+                accountId: slot.id),
+               let dict = raw as? [String: Any] {
+                domains = JSON.dictStringArray(
+                    dict["cookieDomains"])
+            }
             _ = try await provider.logout(accountId: slot.id)
+            if !domains.isEmpty {
+                let store = ModuleWebDataStore.store(
+                    for: module.id).httpCookieStore
+                let normalized = domains.map {
+                    $0.lowercased().trimmingCharacters(
+                        in: CharacterSet(charactersIn: "."))
+                }
+                for cookie in await store.allCookies() {
+                    let domain = cookie.domain.lowercased()
+                        .trimmingCharacters(
+                            in: CharacterSet(charactersIn: "."))
+                    if normalized.contains(where: {
+                        domain == $0
+                            || domain.hasSuffix("." + $0)
+                    }) {
+                        await store.deleteCookie(cookie)
+                    }
+                }
+            }
             await refreshLoginProfile()
         } catch {
             loginNotice = LoginNotice(
@@ -654,10 +715,15 @@ struct MineView: View {
     /// 带 url → 打开模块自有登录页（并登记关页后自动
     /// 同步）；带 message 或纯字符串 → 展示文案；其
     /// 余 → 视为流程已由模块接管
-    private func handleLoginResult(_ result: Any?, module: InstalledModule) {
+    private func handleLoginResult(
+        _ result: Any?, module: InstalledModule,
+        accountId: String = ""
+    ) {
         if let dict = result as? [String: Any] {
             // 防互踢（抖音 1.0.11）：已登录不开登录页
-            if (dict["alreadyLoggedIn"] as? Bool) == true {
+            if (dict["alreadyLoggedIn"] as? Bool) == true
+                || (dict["skipLoginPage"] as? Bool) == true
+                || (dict["doNotOpen"] as? Bool) == true {
                 Haptics.success()
                 loginNotice = LoginNotice(
                     text: "模块「\(module.name)」已登录，无需重复登录。"
@@ -673,10 +739,21 @@ struct MineView: View {
                 // 门控）：无历史能力的模块也要把登录会
                 // 话与 cookie 交回去
                 syncAfterLoginId = module.id
+                // 多账号：accountId 以槽位传入为准，
+                // 登录返回自带 accountId/platform 兜底；
+                // 关页 pullSession 必须带回（三平台缺
+                // 了必抛错、登录存不进去）
+                let slotId = accountId.isEmpty
+                    ? JSON.dictString(
+                        dict["accountId"] ?? dict["platform"])
+                    : accountId
                 let target = ModuleLoginWebTarget(
                     url: url, moduleId: module.id,
                     title: module.name,
-                    userAgent: JSON.dictString(dict["userAgent"])
+                    userAgent: JSON.dictString(dict["userAgent"]),
+                    accountId: slotId,
+                    cookieDomains: JSON.dictStringArray(
+                        dict["cookieDomains"])
                 )
                 lastLoginSession = target.session
                 loginWebTarget = target
@@ -701,6 +778,20 @@ struct MineView: View {
     /// 的 status，取第一个已登录的；都不登录或都查
     /// 不到时清掉，顶部回落通用图标 +「模块登录」
     private func refreshLoginProfile() async {
+        if refreshingProfile {
+            profileRefreshPending = true
+            return
+        }
+        refreshingProfile = true
+        defer { refreshingProfile = false }
+        await refreshLoginProfileOnce()
+        while profileRefreshPending {
+            profileRefreshPending = false
+            await refreshLoginProfileOnce()
+        }
+    }
+
+    private func refreshLoginProfileOnce() async {
         // 逐个查完（不再首个已登录就返回）：顶部资料
         // 取第一个已登录的，同时收集全部已登录模块
         // id 给退出登录入口门控
@@ -1023,7 +1114,9 @@ struct PlaybackSettingsView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
                 }
-                Text("令牌只存本机钥匙串，只发日记原文，不带账号与设备信息；留空则不发送。")
+                Text(DiaryUploadToken.hasBuiltInToken
+                    ? "已内置上报令牌，留空即用内置令牌发送；粘贴自己的令牌可覆盖（只存本机钥匙串）。只发日记原文，不带账号与设备信息。"
+                    : "令牌只存本机钥匙串，只发日记原文，不带账号与设备信息；留空则不发送。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if diaryTokenSaveFailed {
@@ -1169,7 +1262,7 @@ struct PlaybackSettingsView: View {
 
     private var diaryShouldAutoValidate: Bool {
         guard settings.diaryUploadEnabled else { return false }
-        let token = DiaryUploadKeychain.readToken()
+        let token = DiaryUploadToken.effectiveToken()
         guard !token.isEmpty else { return false }
         if DiaryUploader.lastConnectionCheck == nil { return true }
         return !DiaryUploader.connectionCheckMatches(
@@ -1183,7 +1276,7 @@ struct PlaybackSettingsView: View {
             diaryConnState = record.state
             diaryConnCheckedAt = record.at
             diaryConnCurrent = DiaryUploader.connectionCheckMatches(
-                token: DiaryUploadKeychain.readToken(),
+                token: DiaryUploadToken.effectiveToken(),
                 repo: settings.diaryUploadRepo
             )
         } else {

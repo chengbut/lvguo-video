@@ -46,6 +46,14 @@ struct WebPlaybackTarget: Identifiable {
     let platform: String
     let moduleId: String
     var appURL: URL? = nil
+    /// 多账号平台 id + cookie 域名 + 需重登标记
+    /// （三平台 1.0.2）：需重登时页内提示，关页把
+    /// 页内新登录会话 pullSession 回传源，状态才
+    /// 能从失效变已登录，不反复提示
+    var accountId: String = ""
+    var cookieDomains: [String] = []
+    var needsRelogin: Bool = false
+    var userAgent: String = ""
 }
 
 /// 内嵌网页无感播放页：全屏官方播放页（与登录共
@@ -81,7 +89,12 @@ struct WebPlaybackView: View {
                         .font(.headline)
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    if !target.platform.isEmpty {
+                    if target.needsRelogin {
+                        Text("登录已失效，可在页内重新登录")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                    } else if !target.platform.isEmpty {
                         Text(target.platform)
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.55))
@@ -190,8 +203,9 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         let webView = WKWebView(
             frame: .zero, configuration: configuration)
         // UA 与登录/模块取流一致，会话指纹不分叉
-        webView.customUserAgent =
-            ModuleHostBridge.defaultUserAgent
+        webView.customUserAgent = target.userAgent.isEmpty
+            ? ModuleHostBridge.defaultUserAgent
+            : target.userAgent
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.isOpaque = false
@@ -229,6 +243,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         var onError: (String?) -> Void
         weak var webView: WKWebView?
         var loadedToken = 0
+        private var autoplayInjected = false
         private var blockedSchemeLogged = false
 
         init(onLoading: @escaping (Bool) -> Void,
@@ -295,6 +310,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 "内嵌网页播放页加载完成："
                     + "\(webView.url?.host ?? "?")"
                     + "\(webView.url?.path ?? "")")
+            // 自动播放兜底只注入一次：SPA 多次
+            // didFinish 叠 interval 会把用户暂停又
+            // 抢播起来
+            guard !autoplayInjected else { return }
+            autoplayInjected = true
             // 自动播放兜底：官方页播放器就绪后对
             // video 元素补一次 play（已在播则无害），
             // 短间隔重试几次等播放器挂载，不点页面

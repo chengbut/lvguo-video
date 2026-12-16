@@ -218,7 +218,7 @@ struct HomeView: View {
             .toolbarBackground(
                 shortVideoOn ? .hidden : .automatic,
                 for: .tabBar)
-            .task(id: store.currentSourceId) {
+            .task(id: "\(store.currentSourceId)|\(store.revision(for: store.currentSourceId))") {
                 // 切到哪个模块就按哪个模块的「首页展示」
                 // 设置呈现（修复轮 29 追加/补修）
                 applyStationMode()
@@ -987,7 +987,8 @@ struct HomeView: View {
     @MainActor
     private func schedulePrefetchNextPage() {
         guard stationMode == .grid, hasMore, !prefetchingNext, !loadingMore,
-              let provider = store.currentProvider() else { return }
+              let provider = store.currentProvider(),
+              !provider.manifest.noPrefetch else { return }
         let category = selectedCategory
         let next = page + 1
         guard !(prefetchedNextCategory == category
@@ -1113,8 +1114,13 @@ struct HomeView: View {
     /// 串行不扇出、源保护
     @MainActor
     private func prefetchNeighborCategory() {
+        // 网页播放多平台源的相邻分类是另一平台，
+        // 预拉等于额外打一家官方接口，跳过；源声
+        // 明 noPrefetch 同样跳过（防封口径）
         guard stationMode == .grid,
               let provider = store.currentProvider(),
+              !provider.manifest.noPrefetch,
+              !provider.manifest.hasOffHostPlayback,
               let index = categories.firstIndex(
                   where: { $0.id == selectedCategory }
               ) else { return }
@@ -1301,6 +1307,19 @@ enum PageDataCache {
     private static var details: [String: DetailEntry] = [:]
     private static var suggestions: [String: (words: [String], savedAt: Date)] = [:]
     private static let ttl: TimeInterval = 600
+
+    /// 源更新/卸载后失效该源全部页面缓存：旧版分类/
+    /// 详情/搜索结果不许顶上新源（网飞猫旧推荐分类、
+    /// 三平台旧选集就是这么残留的），下次进页按新
+    /// 源重拉；只清内存，不打网络
+    static func invalidate(moduleId: String) {
+        let prefix = moduleId + "|"
+        lists = lists.filter { !$0.key.hasPrefix(prefix) }
+        details = details.filter { !$0.key.hasPrefix(prefix) }
+        suggestions = suggestions.filter {
+            !$0.key.hasPrefix(prefix)
+        }
+    }
 
     static func catalogKey(moduleId: String, category: String) -> String {
         "\(moduleId)|cat|\(category)"

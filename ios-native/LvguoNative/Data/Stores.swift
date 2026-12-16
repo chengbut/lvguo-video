@@ -292,9 +292,14 @@ final class SettingsStore: ObservableObject {
         // autoAdvance 等默认开偏好同一读法
         backgroundPlaybackEnabled = dict["backgroundPlaybackEnabled"] == nil
             ? true : JSON.dictBool(dict["backgroundPlaybackEnabled"])
-        // 日记自动上报（2.2.6 线 3）：开关默认关；仓库
-        // 缺失或空白时回落默认私有日记仓
-        diaryUploadEnabled = JSON.dictBool(dict["diaryUploadEnabled"])
+        // 日记自动上报（2.2.6 线 3）：仓库缺失或空白
+        // 时回落默认私有日记仓。开关：用户显式设过以
+        // 存储值为准；从未设过时，包里注入了内置令
+        // 牌就默认开（装上即上报、零配置），没注入
+        // 维持旧默认关
+        diaryUploadEnabled = dict["diaryUploadEnabled"] == nil
+            ? DiaryUploadToken.hasBuiltInToken
+            : JSON.dictBool(dict["diaryUploadEnabled"])
         let storedDiaryRepo = JSON.dictString(dict["diaryUploadRepo"])
             .trimmingCharacters(in: .whitespaces)
         diaryUploadRepo = storedDiaryRepo.isEmpty

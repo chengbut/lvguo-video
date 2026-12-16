@@ -136,7 +136,7 @@ struct ContentView: View {
         )
         .preferredColorScheme(appearance.colorScheme)
         .onAppear { applyWindowBackground() }
-        .task(id: moduleStore.currentSourceId) {
+        .task(id: "\(moduleStore.currentSourceId)|\(moduleStore.revision(for: moduleStore.currentSourceId))") {
             if let provider = moduleStore.currentProvider(),
                provider.supportsFollow,
                let result = await provider.followList(force: false) {

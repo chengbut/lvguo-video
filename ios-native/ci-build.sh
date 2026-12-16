@@ -28,6 +28,17 @@ BUILD_ARGS=(
   CODE_SIGNING_REQUIRED=NO
   CODE_SIGN_IDENTITY=""
 )
+# 日记令牌内置（预备）：workflow 把仓库 secret 映射
+# 到同名环境变量时，经构建设置注入 Info.plist 的
+# LvguoDiaryUploadToken；没映射/为空则用工程默认空
+# 值，包内无令牌、行为同旧版。值绝不 echo（GitHub
+# 对 secret 本身也会打码），日志只记注入与否
+if [ -n "${LVGUO_DIARY_UPLOAD_TOKEN:-}" ]; then
+  BUILD_ARGS+=(LVGUO_DIARY_UPLOAD_TOKEN="$LVGUO_DIARY_UPLOAD_TOKEN")
+  echo "diary token: injected from CI secret (value not logged)"
+else
+  echo "diary token: not injected (no CI secret env)"
+fi
 xcodebuild build "${BUILD_ARGS[@]}" 2>&1 | tee build.log
 BUILD_RC=${PIPESTATUS[0]}
 if [ "$BUILD_RC" != "0" ] && grep -q "Build input files cannot be found" build.log; then
@@ -54,6 +65,14 @@ if [ "$BUILD_RC" != "0" ] && grep -q "Build input files cannot be found" build.l
   fi
 fi
 if [ "$BUILD_RC" = "0" ]; then
+  # 日记令牌注入核验（预备）：只报成品 Info.plist
+  # 里该键的长度，绝不打印值——注入链断了在 CI 日
+  # 志当场可见，不等真机「令牌为空」才发现
+  APP_PLIST="build/DerivedData/Build/Products/Release-iphoneos/LvguoNative.app/Info.plist"
+  if [ -f "$APP_PLIST" ]; then
+    TOKEN_LEN="$(plutil -extract LvguoDiaryUploadToken raw -o - "$APP_PLIST" 2>/dev/null | wc -c | tr -d ' ')"
+    echo "diary token in built app: length=${TOKEN_LEN:-0} (0/1 = not injected)"
+  fi
   # 体积收口（修复轮 32）：xcodebuild build 不做安装期
   # strip，主可执行带着完整符号表出厂（2.1.1 实测
   # __LINKEDIT 约 12.3 MB、16 万符号）。打包前对主程

@@ -570,12 +570,14 @@ struct ModuleProvider {
     /// 登录本身（发码/验码）不在宿主侧发生。导出缺失
     /// 或调用失败一律返回 nil
     func accountEntry(
-        action: String, payload: [String: Any]? = nil
+        action: String, payload: [String: Any]? = nil,
+        timeout: TimeInterval? = nil
     ) async -> Any? {
         do {
             return try await pool.call(
                 "accountEntry",
-                arguments: [action, payload ?? [String: Any]()]
+                arguments: [action, payload ?? [String: Any]()],
+                timeout: timeout
             )
         } catch {
             return nil
@@ -1270,7 +1272,7 @@ struct ModuleProvider {
     /// 只回「已登录（账号名）/ 未登录」一句给界面展示；
     /// 查不到返回 nil。账号名只进界面提示，不进日记
     func accountStatusSummary() async -> String? {
-        guard let raw = await accountEntry(action: "status") else {
+        guard let raw = await accountEntry(action: "status", timeout: 10) else {
             return nil
         }
         guard let dict = raw as? [String: Any] else { return nil }
@@ -1294,7 +1296,7 @@ struct ModuleProvider {
     /// 字段。名字和头像地址绝不进日记，只记已登录与
     /// 否与有无头像两个布尔；查不到返回 nil
     func accountProfile() async -> ModuleAccountProfile? {
-        guard let raw = await accountEntry(action: "status") else {
+        guard let raw = await accountEntry(action: "status", timeout: 10) else {
             return nil
         }
         guard let dict = raw as? [String: Any] else { return nil }
@@ -1412,7 +1414,8 @@ struct ModuleProvider {
                 _ payload: [String: Any]
             ) async -> [String: Any]? {
                 guard let raw = await accountEntry(
-                    action: "myProfile", payload: payload
+                    action: "myProfile", payload: payload,
+                    timeout: 20
                 ), let mine = Self.unwrapAccountEnvelope(raw)
                     as? [String: Any],
                    JSON.dictBool(mine["ok"]) else {

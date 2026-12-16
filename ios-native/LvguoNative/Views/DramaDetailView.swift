@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import WebKit
 
 /// 详情页：模块 detail() 拉剧目信息与集数列表，
 /// 点集 → resolveMedia() 拿播放计划 → PlayerPage 播放（headers 沿用一期注入）。
@@ -52,6 +53,10 @@ struct DramaDetailView: View {
     /// 内嵌网页播放（三平台 webPlayback）：单值
     /// 驱动 fullScreenCover，点集直进官方播放页
     @State private var webLaunch: WebPlaybackTarget?
+    /// 最近一次网页播放目标：关页时若源标记需重登，
+    /// 把页内新登录会话回传源（onDismiss 时
+    /// webLaunch 已置空，靠这里留一份）
+    @State private var lastWebTarget: WebPlaybackTarget?
     /// 入口预热去重（2.2.3）：已预热的首集键（条目
     /// id|集下标），同键只热一次；切季换条目后键变
     /// 化，会对新首集再热一次
@@ -302,8 +307,37 @@ struct DramaDetailView: View {
                 initialResolve: launch.initialResolve
             )
         }
-        .fullScreenCover(item: $webLaunch) { target in
+        .fullScreenCover(
+            item: $webLaunch,
+            onDismiss: { reportWebSessionIfNeeded() }
+        ) { target in
             WebPlaybackView(target: target)
+        }
+    }
+
+    /// 网页播放关页回传会话：只在源标记需重登时做
+    /// （正常播放关页零额外调用、不探活）。用户在
+    /// 页内重登后，把本平台 cookie 经 pullSession
+    /// 交回源，失效标记才清得掉；没重登交回的仍是
+    /// 旧 cookie，源按失效判定继续提示，无害
+    private func reportWebSessionIfNeeded() {
+        guard let target = lastWebTarget,
+              target.needsRelogin,
+              !target.accountId.isEmpty else { return }
+        lastWebTarget = nil
+        let provider = self.provider
+        Task { @MainActor in
+            let store = ModuleWebDataStore.store(
+                for: target.moduleId)
+            let all = await store.httpCookieStore.allCookies()
+            let box = ModuleLoginSessionBox(
+                moduleId: target.moduleId)
+            box.accountId = target.accountId
+            box.cookieDomains = target.cookieDomains
+            box.update(all)
+            _ = await provider.pullSession(
+                payload: box.payload)
+            box.discard()
         }
     }
 
@@ -1341,11 +1375,16 @@ struct DramaDetailView: View {
         startPosition: Double? = nil
     ) {
         // 源不交叉：锁集只提示已锁定，不去别的源
-        // 找同剧；播放路径零弹窗、不弹解锁
-        if !chapter.paidBadge.isEmpty {
+        // 找同剧；播放路径零弹窗、不弹解锁。例外：
+        // 网页播放源（三平台）会员集同样进官方网页，
+        // 权益由官方页决定，宿主不先拦死
+        if !chapter.paidBadge.isEmpty,
+           !provider.manifest.hasOffHostPlayback {
             message = "该集已锁定"
             return
         }
+        // 防连点：取址在途不并发第二集，后到覆盖
+        guard resolvingIndex == nil else { return }
         // 外部/内嵌网页播放源（三平台）：先取址判
         // external/web，命中带官方播放页地址就全屏
         // 内嵌无感播放（与登录共用 cookie 库、已登
@@ -1381,13 +1420,19 @@ struct DramaDetailView: View {
                     if let web = ext.webURL,
                        let scheme = web.scheme?.lowercased(),
                        scheme == "https" || scheme == "http" {
-                        webLaunch = WebPlaybackTarget(
+                        let target = WebPlaybackTarget(
                             url: web,
                             title: "\(displayDrama.title)"
                                 + " · \(chapter.episodeLabel)",
                             platform: ext.platform,
                             moduleId: provider.manifest.id,
-                            appURL: ext.appURL)
+                            appURL: ext.appURL,
+                            accountId: ext.accountId,
+                            cookieDomains: ext.cookieDomains,
+                            needsRelogin: ext.needsRelogin,
+                            userAgent: ext.userAgent)
+                        lastWebTarget = target
+                        webLaunch = target
                     } else if let app = ext.appURL {
                         _ = await UIApplication.shared.open(app)
                     } else {

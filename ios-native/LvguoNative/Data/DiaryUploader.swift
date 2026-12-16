@@ -112,6 +112,43 @@ enum DiaryUploadKeychain {
     }
 }
 
+/// 内置日记令牌（预备）：构建期由 CI 从仓库 secret
+/// 注入 Info.plist 的 LvguoDiaryUploadToken（构建设置
+/// LVGUO_DIARY_UPLOAD_TOKEN，仓库内默认为空、绝不写
+/// 真令牌进源码）。生效口径：用户在设置页粘贴的
+/// Keychain 令牌优先（可覆盖/可换），留空时用内置
+/// 令牌兜底——装上即能上报，不必再手动粘贴。未注
+/// 入（本地/无 secret 构建）时内置为空，行为与旧版
+/// 完全一致。令牌值绝不进日记、日志与界面文案，
+/// 对外只暴露「有没有、在用哪把」
+enum DiaryUploadToken {
+    /// 内置令牌（构建期注入；未注入为空串）
+    static let builtInToken: String = {
+        let raw = Bundle.main.object(
+            forInfoDictionaryKey: "LvguoDiaryUploadToken"
+        ) as? String ?? ""
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 构建设置未定义时 plist 里会残留未展开的
+        // $(...) 字面量，按未注入处理，绝不当令牌发
+        if trimmed.hasPrefix("$(") { return "" }
+        return trimmed
+    }()
+
+    static var hasBuiltInToken: Bool { !builtInToken.isEmpty }
+
+    /// 当前生效令牌：手填（Keychain）优先，内置兜底
+    static func effectiveToken() -> String {
+        let manual = DiaryUploadKeychain.readToken()
+        return manual.isEmpty ? builtInToken : manual
+    }
+
+    /// 当前在用的是不是内置令牌（界面/日记口径用，
+    /// 只报来源不报值）
+    static var usingBuiltInToken: Bool {
+        hasBuiltInToken && DiaryUploadKeychain.readToken().isEmpty
+    }
+}
+
 /// 连接检测结果（2.2.7，用户点名要「当场知道连没连
 /// 上」）：设置页「连接状态」行直接显示 label；持久形
 /// 只存枚举与简短原因，绝不存令牌本身
@@ -457,7 +494,7 @@ final class DiaryUploader {
         if !settings.diaryUploadEnabled {
             blockers.append("开关未开")
         }
-        if DiaryUploadKeychain.readToken().isEmpty {
+        if DiaryUploadToken.effectiveToken().isEmpty {
             blockers.append("令牌为空")
         }
         if repoParts == nil {
@@ -482,7 +519,10 @@ final class DiaryUploader {
         // 不到（锁屏后台被可访问级别挡下）——两者处置
         // 完全不同，旧版混成一句「令牌为空」无从排查
         if blockers.contains("令牌为空") {
-            line += "（钥匙串最近读取状态 \(DiaryUploadKeychain.lastReadStatus)）"
+            // 手填与内置都为空才会走到这里；内置是否
+            // 注入一并记清，区分「包没带令牌」与「钥
+            // 匙串读不到」
+            line += "（内置令牌\(DiaryUploadToken.hasBuiltInToken ? "已注入" : "未注入")，钥匙串最近读取状态 \(DiaryUploadKeychain.lastReadStatus)）"
         }
         DiaryStore.shared.add(line)
     }
@@ -589,7 +629,7 @@ final class DiaryUploader {
             DiaryStore.shared.add("日记自动上报：日记为空，无内容可上报")
             return .skipped(reason: "日记为空")
         }
-        let token = DiaryUploadKeychain.readToken()
+        let token = DiaryUploadToken.effectiveToken()
         var issueCreated = false
         do {
             var firstBody = "触发来源：\(source.logLabel)\n\n" + chunks[0]
@@ -808,7 +848,7 @@ final class DiaryUploader {
         defaults.set(Date().timeIntervalSince1970, forKey: Self.checkAtKey)
         defaults.set(
             Self.fingerprint(
-                token: DiaryUploadKeychain.readToken(),
+                token: DiaryUploadToken.effectiveToken(),
                 repo: settings?.diaryUploadRepo ?? ""
             ),
             forKey: Self.checkFingerprintKey
@@ -821,7 +861,7 @@ final class DiaryUploader {
     }
 
     private func performValidation() async -> DiaryConnectionState {
-        let token = DiaryUploadKeychain.readToken()
+        let token = DiaryUploadToken.effectiveToken()
         if token.isEmpty { return .tokenEmpty }
         guard let parts = repoParts else { return .repoFormatInvalid }
         do {

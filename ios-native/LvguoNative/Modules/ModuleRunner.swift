@@ -446,11 +446,18 @@ final class ModuleHostBridge {
     private static var loggedGetBodyKeys: Set<String> = []
 
     /// 带传输变体阶梯的请求入口：fetch/fetchText/fetchPlaylist
-    /// 共用。总时长仍受 timeout + 10 秒约束（与旧实现一致），
-    /// 每次尝试按剩余预算收紧单次超时；成功变体按主机记住。
+    /// 共用。没给明确预算时总时长受 timeout + 10 秒
+    /// 约束（旧行为）；模块给了 timeoutMs 预算
+    /// （strictBudget）时总时长就封顶 timeout——网飞
+    /// 猫 1.0.5 单请求预算 2.5 秒、接口总预算 7 秒，
+    /// 宿主再 +10 秒跨变体重试，一次 fetch 就能把源
+    /// 的全部预算烧穿、JS 实例同步阻塞，源收紧了
+    /// 宿主照样卡。每次尝试按剩余预算收紧单次超时；
+    /// 成功变体按主机记住。
     private func perform(
         _ request: URLRequest, timeout: TimeInterval,
-        followRedirects: Bool = true, maxBytes: Int = 8 << 20
+        followRedirects: Bool = true, maxBytes: Int = 8 << 20,
+        strictBudget: Bool = false
     ) -> FetchOutcome {
         var request = request
         let host = request.url?.host?.lowercased() ?? ""
@@ -493,11 +500,13 @@ final class ModuleHostBridge {
         for variant in TransportVariant.allCases where !order.contains(variant) {
             order.append(variant)
         }
-        let deadline = Date().addingTimeInterval(timeout + 10)
+        let deadline = Date().addingTimeInterval(
+            strictBudget ? timeout : timeout + 10)
         var lastOutcome: FetchOutcome = .failure("请求未完成", nil)
         for (index, variant) in order.enumerated() {
             let remaining = deadline.timeIntervalSinceNow
-            if index > 0, remaining < 3 { break }
+            if index > 0,
+               remaining < (strictBudget ? 0.8 : 3) { break }
             var attempt = request
             attempt.timeoutInterval = max(1, min(timeout, remaining))
             let outcome = performOnce(
@@ -524,7 +533,14 @@ final class ModuleHostBridge {
                 }
                 // 诊断只记主机名与错误类型，不记 URL/参数
                 appendLog("host.fetch \(host) 传输变体 \(variant.rawValue) 失败（错误码 \(code ?? 0)），换连接重试")
-                Thread.sleep(forTimeInterval: 0.4)
+                // 严格预算下退避也算预算：剩余不够就
+                // 不睡，把时间留给下一次尝试本身
+                let backoff = strictBudget
+                    ? min(0.4, max(0, deadline.timeIntervalSinceNow - 0.8))
+                    : 0.4
+                if backoff > 0 {
+                    Thread.sleep(forTimeInterval: backoff)
+                }
             }
         }
         return lastOutcome
@@ -605,7 +621,8 @@ final class ModuleHostBridge {
 
         switch perform(
             request, timeout: request.timeoutInterval,
-            followRedirects: followRedirects, maxBytes: limit
+            followRedirects: followRedirects, maxBytes: limit,
+            strictBudget: timeoutMs > 0
         ) {
         case .oversized:
             return envelope([
@@ -942,6 +959,19 @@ final class ModuleHostBridge {
         var referer = JSON.dictString(payload["referer"])
         if referer.isEmpty { referer = urlString }
         let userAgent = JSON.dictString(payload["userAgent"])
+        // 模块自带 headers 透传（三平台 httpText 的
+        // 桌面 UA/Referer 靠它）：旧版整包丢弃，UA
+        // 变宿主默认 iPhone、与登录指纹分叉
+        var extraHeaders: [String: String] = [:]
+        if let headers = payload["headers"] as? [String: Any] {
+            for (name, value) in headers {
+                extraHeaders[name] = JSON.dictString(value)
+            }
+        }
+        let anyStatus = JSON.dictBool(payload["anyStatus"])
+        let limitValue = JSON.dictInt(payload["limit"])
+        let maxBytes = limitValue > 0
+            ? min(limitValue, 64 << 20) : 8 << 20
         let cookie = JSON.dictString(payload["cookie"])
         let noCache = JSON.dictBool(payload["noCache"])
         let body = JSON.dictString(payload["body"])
@@ -972,6 +1002,9 @@ final class ModuleHostBridge {
             )
             : nil
         var lastError = "请求失败"
+        var lastStatus = 0
+        var lastBlocked = false
+        var lastBody = ""
         var tried = 0
         for candidate in candidates {
             guard let candidateURL = URL(string: candidate) else { continue }
@@ -1009,8 +1042,17 @@ final class ModuleHostBridge {
                     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     request.setValue("application/json", forHTTPHeaderField: "Accept")
                 }
+                // 模块 headers 最后盖：UA/Referer 以源
+                // 声明为准，不被宿主默认值冲掉
+                for (name, value) in extraHeaders {
+                    request.setValue(value, forHTTPHeaderField: name)
+                }
                 var abandonCandidate = false
-                switch perform(request, timeout: timeout) {
+                switch perform(
+                    request, timeout: timeout,
+                    maxBytes: maxBytes,
+                    strictBudget: deadline != nil
+                ) {
                 case .oversized:
                     lastError = "站源返回的数据过大"
                     abandonCandidate = true
@@ -1021,12 +1063,33 @@ final class ModuleHostBridge {
                     let reason = Self.blockReason(
                         headers: response.allHeaderFields, body: data
                     )
-                    if (200...299).contains(status), reason.isEmpty {
+                    let text = String(
+                        decoding: data, as: UTF8.self)
+                    var responseHeaders: [String: String] = [:]
+                    for (key, value) in response.allHeaderFields {
+                        responseHeaders[
+                            String(describing: key)
+                        ] = "\(value)"
+                    }
+                    // status/headers 必须回给源：三平台
+                    // 熔断靠它判 403/429 与成功降档，旧
+                    // 版只回 body，status 恒 0、熔断只升
+                    // 不降、风控也不冷却照打
+                    if anyStatus
+                        || (200...299).contains(status)
+                            && reason.isEmpty {
                         return envelope([
-                            "body": String(decoding: data, as: UTF8.self),
+                            "body": text,
+                            "text": text,
+                            "status": status,
+                            "headers": responseHeaders,
+                            "blocked": !reason.isEmpty,
                             "url": response.url?.absoluteString ?? candidate,
                         ])
                     }
+                    lastStatus = status
+                    lastBlocked = !reason.isEmpty
+                    lastBody = text
                     lastError = Self.responseErrorText(
                         host: candidateURL.host ?? host, status: status, reason: reason
                     )
@@ -1038,12 +1101,22 @@ final class ModuleHostBridge {
                 if abandonCandidate { break }
             }
         }
+        // 抛错带 status/blocked/body：源 catch 里靠
+        // e.status 判 403/429 熔断，裸 Error 它判不出
         if multiple {
             return envelope([
-                "error": "站源请求失败：已尝试 \(tried) 个域名，最后错误：\(lastError)"
+                "error": "站源请求失败：已尝试 \(tried) 个域名，最后错误：\(lastError)",
+                "status": lastStatus,
+                "blocked": lastBlocked,
+                "body": lastBody,
             ])
         }
-        return envelope(["error": lastError])
+        return envelope([
+            "error": lastError,
+            "status": lastStatus,
+            "blocked": lastBlocked,
+            "body": lastBody,
+        ])
     }
 
     // MARK: - host.fetchPlaylist
@@ -2219,6 +2292,9 @@ var __hostObject = {
     request = request || {};
     var env = JSON.parse(__host_fetchText(JSON.stringify({
       url: String(request.url || ''),
+      headers: request.headers || {},
+      anyStatus: !!request.anyStatus,
+      limit: request.limit || 0,
       referer: request.referer || '',
       userAgent: request.userAgent || '',
       cookie: request.cookie || '',
@@ -2227,8 +2303,12 @@ var __hostObject = {
       mirrors: request.mirrors || [],
       timeoutMs: request.timeoutMs || 0
     })));
-    if (env.error) { throw new Error(env.error); }
-    return { body: env.body || '', url: env.url || '' };
+    if (env.error) { __throwFetchError(env); }
+    return {
+      body: env.body || '', text: env.text || env.body || '',
+      url: env.url || '', status: env.status || 0,
+      headers: env.headers || {}, blocked: !!env.blocked
+    };
   },
   fetchPlaylist: function (request) {
     request = request || {};

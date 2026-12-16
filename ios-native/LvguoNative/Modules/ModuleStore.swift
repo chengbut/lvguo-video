@@ -25,6 +25,14 @@ struct InstalledModule: Identifiable {
 final class ModuleStore: ObservableObject {
     @Published private(set) var modules: [InstalledModule] = []
     @Published private(set) var currentSourceId: String = ""
+    /// 模块安装/更新代次：更新当前源时 id 不变，
+    /// 首页/追剧角标/账号卡靠它感知「源换新代码
+    /// 了」并重载，不拿旧分类旧状态顶着新源
+    @Published private(set) var moduleRevision: [String: Int] = [:]
+
+    func revision(for id: String) -> Int {
+        moduleRevision[id] ?? 0
+    }
 
     let dataDirectory: URL
     var modulesDirectory: URL { dataDirectory.appendingPathComponent("modules") }
@@ -205,6 +213,8 @@ final class ModuleStore: ObservableObject {
         pools[id] = nil
         providers[id] = nil
         runtimeErrors[id] = nil
+        PageDataCache.invalidate(moduleId: id)
+        HomeCatalogCache.invalidate(moduleId: id)
         disabledIds.remove(id)
         saveLibraryState()
         reload()
@@ -268,10 +278,30 @@ final class ModuleStore: ObservableObject {
     /// 安装收尾（主线程）：清该模块的运行时池与提供者
     /// 缓存、刷新列表，下次取用按新代码重建
     private func finishInstall(_ manifest: ModuleManifest) {
+        let oldVersion = modules.first {
+            $0.id == manifest.id
+        }?.manifest?.version ?? ""
         pools[manifest.id] = nil
         providers[manifest.id] = nil
         runtimeErrors[manifest.id] = nil
+        lastWarmupAt[manifest.id] = nil
+        // 源更新后旧页面/首页缓存一并失效，新源分类
+        // 与条目从头拉，不拿旧缓存顶上再慢慢纠正
+        PageDataCache.invalidate(moduleId: manifest.id)
+        HomeCatalogCache.invalidate(moduleId: manifest.id)
+        moduleRevision[manifest.id] =
+            revision(for: manifest.id) + 1
+        DiaryStore.shared.add(
+            "模块安装/更新：\(manifest.id) "
+                + (oldVersion.isEmpty
+                   ? manifest.version
+                   : "\(oldVersion) → \(manifest.version)"))
         reload()
+        // 当前源刚更新：立刻后台预热新代码，回首页
+        // 首调命中热实例，不在首屏串行付 evaluate
+        if currentSourceId == manifest.id {
+            prewarmCurrentRuntime()
+        }
     }
 
     /// 安装一个 zip 包：包根目录或唯一一层文件夹里放 manifest.json + main.js

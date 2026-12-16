@@ -24,6 +24,10 @@ struct ModuleManifest: Equatable {
     var continuousFeed: Bool? = nil
     /// 源声明只网格、无推荐 tab/推荐流
     var gridOnlyHome: Bool { continuousFeed == false }
+    /// 源声明不预拉（manifest noPrefetch 或能力
+    /// noPrefetch）：宿主不预拉相邻分类/下一页，
+    /// 尊重源防封口径，不额外打官方接口
+    var noPrefetch: Bool = false
     /// Go 侧为 *bool：缺失即校验失败，原生侧用 Optional 保留这一语义
     var adult: Bool? = nil
     var mediaAuthPaths: [String] = []
@@ -158,6 +162,7 @@ struct ModuleManifest: Equatable {
         "pageFetch", "follow", "favorites",
         "shortVideo", "shortVideoMode",
         "externalPlayback", "multiAccount", "webPlayback",
+        "noPrefetch",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
@@ -211,6 +216,8 @@ struct ModuleManifest: Equatable {
         if let continuous = dict["continuousFeed"] as? Bool {
             manifest.continuousFeed = continuous
         }
+        manifest.noPrefetch = JSON.dictBool(dict["noPrefetch"])
+            || manifest.capabilities.contains("noPrefetch")
         // allowEmptyCatalog / groupName / baseUrl 三个字段
         // 已删（修复轮 32 清理）：全树只写不读，解码走字典
         // 取值、删字段不影响模块 JSON 解析
@@ -399,6 +406,15 @@ struct ModuleAccountSlot: Identifiable, Equatable {
     var name: String = ""
     var loggedIn: Bool = false
     var accountName: String = ""
+    /// 会话失效被动标记（三平台 1.0.2）：源 status
+    /// 只读本地会话、不探活，cookie 在但已失效时
+    /// loggedIn=false 并带这三字段；宿主据此显示
+    /// 「登录已失效/重新登录」，不误报未登录、也
+    /// 不为校验登录态额外打官方接口
+    var sessionExpired: Bool = false
+    var sessionStale: Bool = false
+    var needsRelogin: Bool = false
+    var sessionHint: String = ""
 
     static func parseList(_ value: Any?) -> [ModuleAccountSlot] {
         var seen = Set<String>()
@@ -438,6 +454,17 @@ struct ModuleAccountSlot: Identifiable, Equatable {
                 || JSON.dictBool(dict["isLoggedIn"])
             slot.accountName = firstText(
                 ["accountName", "nickname", "userName"])
+            slot.sessionExpired = JSON.dictBool(
+                dict["sessionExpired"])
+            slot.sessionStale = JSON.dictBool(
+                dict["sessionStale"])
+            slot.needsRelogin = JSON.dictBool(
+                dict["needsRelogin"])
+                || slot.sessionExpired || slot.sessionStale
+            slot.sessionHint = firstText(["sessionHint"])
+            // 失效会话绝不算已登录（源已如此回，宿主
+            // 再守一道，防旧源/别名形状误报）
+            if slot.sessionExpired { slot.loggedIn = false }
             guard !slot.id.isEmpty,
                   seen.insert(slot.id).inserted else { return nil }
             return slot
