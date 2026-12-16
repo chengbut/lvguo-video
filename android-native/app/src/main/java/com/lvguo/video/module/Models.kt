@@ -288,6 +288,10 @@ data class DramaPage(
     val items: List<DramaItem> = emptyList(),
     val hasMore: Boolean = false,
     val warning: String = "",
+    // 362 recommendations 返回的 cursor.offset（已消费条数，
+    // 源内补拉多页时 >一页）：宿主据此推下一页码防重复拉；
+    // catalogPage 无 cursor 时为 0，调用方按页码走。
+    val cursorOffset: Int = 0,
 ) {
     companion object {
         fun parse(value: Any?, fallbackSource: String): DramaPage {
@@ -302,6 +306,9 @@ data class DramaPage(
                 items = items,
                 hasMore = ModuleJson.bool(dict.opt("hasMore")),
                 warning = ModuleJson.str(dict.opt("warning")),
+                cursorOffset = ModuleJson.int(
+                    dict.optJSONObject("cursor")?.opt("offset"),
+                ).coerceAtLeast(0),
             )
         }
     }

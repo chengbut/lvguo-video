@@ -1412,7 +1412,11 @@ fun LvguoApp(
                             onPlayFeed = { drama, pos ->
                                 playRequest = appState.feedPlayRequest(drama, pos)
                             },
-                            onRefresh = { appState.refreshHome() },
+                            // 362 用户显式刷新（下拉/刷新钮/重试）：
+                            // 抖音官方推荐传 refresh+seen 换批
+                            onRefresh = {
+                                appState.refreshHome(userRefresh = true)
+                            },
                             onLoadMore = { appState.loadMoreHome() },
                             onModeChange = { appState.updateHomeMode(it) },
                             onFeedOverlayChange = { homeFeedOverlay = it },

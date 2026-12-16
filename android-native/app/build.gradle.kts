@@ -17,7 +17,7 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 361 // 2.7.0 我的页顶部紧凑 关注粉丝数量显示 status不覆盖回填
+        versionCode = 362 // 2.7.0 适配抖音源1.0.15：首页官方推荐不洗牌下拉refresh+seen换批(短剧catalogPage options/短视频recommendations)、评论分页+预取+发表上屏+total回填+needVerify/needLogin提示
         versionName = "2.7.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")

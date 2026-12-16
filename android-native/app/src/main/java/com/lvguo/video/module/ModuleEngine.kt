@@ -174,14 +174,42 @@ class ModuleEngine(
             .map { it.copy(name = it.name.ifEmpty { it.id }) }
     }
 
-    /** catalogPage(page, category) → {items, hasMore, warning}。 */
-    fun catalogPage(page: Int, category: String): DramaPage =
-        DramaPage.parse(
+    /**
+     * catalogPage(page, category, options?) → {items, hasMore, warning}。
+     * 362 抖音源 1.0.15：options 原样透传第三参（下拉刷新
+     * {refresh:true, seen:[sourceId]} 绕缓存换批+去重，官方顺序
+     * 不洗牌）；无 options 时不传第三参，旧模块签名不变、
+     * 普通进入仍走源缓存秒开。
+     */
+    fun catalogPage(
+        page: Int, category: String, options: JSONObject? = null,
+    ): DramaPage {
+        val args = JSONArray().put(page).put(category)
+        if (options != null) args.put(options)
+        return DramaPage.parse(
             call(
-                "catalogPage", JSONArray().put(page).put(category),
+                "catalogPage", args,
                 timeoutMs = 20_000L, priority = PRIORITY_DETAIL,
             ), manifest.id,
         )
+    }
+
+    /**
+     * recommendations(genre, cursor, seen) → {items, hasMore, cursor}。
+     * 362 抖音短视频官方推荐：首屏下拉刷新 cursor={refresh:true}、
+     * seen=已看 sourceId 数组，源绕缓存换批、去重不足补拉；
+     * loadMore cursor={offset} 续拉。仅声明 recommendations
+     * 能力的源走这里，调用方先看 manifest.capabilities。
+     */
+    fun recommendations(
+        genre: String, cursor: JSONObject, seen: JSONArray,
+    ): DramaPage = DramaPage.parse(
+        call(
+            "recommendations",
+            JSONArray().put(genre).put(cursor).put(seen),
+            timeoutMs = 20_000L, priority = PRIORITY_DETAIL,
+        ), manifest.id,
+    )
 
     /** search(page, query) → 同 catalogPage 的分页结构。 */
     fun search(page: Int, query: String): DramaPage =

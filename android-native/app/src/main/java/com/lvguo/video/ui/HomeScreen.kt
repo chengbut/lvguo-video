@@ -671,6 +671,11 @@ fun HomeScreen(
             emptyMap(),
         )
     }
+    // 362 评论接口 total 回填的评论数（条目 commentCount
+    // 会假 0，预取/打开评论后以接口总数为准）
+    var commentTotals by remember {
+        mutableStateOf<Map<String, Long>>(emptyMap())
+    }
     var searching by remember { mutableStateOf(false) }
     // 325 切源重置榜单页：旧源榜单页不残留到新源
     var showRankings by remember(sourceId, rankingBoards.map { it.id }) {
@@ -1776,6 +1781,10 @@ fun HomeScreen(
                                 ShortVideoOverlay(
                                     drama = drama,
                                     following = followingNow,
+                                    commentCount = maxOf(
+                                        drama.commentCount,
+                                        commentTotals[drama.id] ?: 0L,
+                                    ),
                                     // 359 导航消失（评论/个人页打开）
                                     // 时文案/评论/头像随之下沉
                                     navHidden = commentDrama != null ||
@@ -1875,6 +1884,11 @@ fun HomeScreen(
             // 359 评论头像/昵称点进他人主页（评论区留在下层，
             // 关个人页回评论区；功能源 authorProfile 提供）
             onProfile = { profileDrama = it },
+            onCommentTotal = { d, total ->
+                if (total > (commentTotals[d.id] ?: 0L)) {
+                    commentTotals = commentTotals + (d.id to total)
+                }
+            },
         )
     }
     profileDrama?.let { drama ->
@@ -2743,6 +2757,8 @@ private fun ShortVideoOverlay(
     onFollowAuthor: () -> Unit,
     // 359 下方导航已消失（点开评论/个人页）
     navHidden: Boolean = false,
+    // 362 评论数以接口 total 回填为准（条目数会假 0）
+    commentCount: Long = drama.commentCount,
 ) {
     // 357：删红心/收藏/分享；头像放左下作者行（点进个人页），
     // 关注胶囊紧跟作者名保留，右侧只留评论。
@@ -2770,7 +2786,7 @@ private fun ShortVideoOverlay(
                 .padding(end = 10.dp, bottom = 110.dp - sink),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            ShortRailButton("💬", drama.commentCount, false, onComment)
+            ShortRailButton("💬", commentCount, false, onComment)
         }
         Column(
             Modifier.align(Alignment.BottomStart)
@@ -2900,110 +2916,215 @@ private fun ShortCommentSheet(
     onAction: (UiDrama, String, String, (String) -> Unit) -> Unit,
     // 359 评论头像/昵称点进他人主页
     onProfile: (UiDrama) -> Unit = {},
+    // 362 评论接口 total 回填右侧评论数（条目数会假 0）
+    onCommentTotal: (UiDrama, Long) -> Unit = { _, _ -> },
 ) {
     var items by remember(drama.id) {
         mutableStateOf<List<org.json.JSONObject>>(emptyList())
     }
     var loading by remember(drama.id) { mutableStateOf(true) }
-    var error by remember(drama.id) { mutableStateOf("") }
+    var loadingMore by remember(drama.id) { mutableStateOf(false) }
+    var notice by remember(drama.id) { mutableStateOf("") }
     var draft by remember(drama.id) { mutableStateOf("") }
-    LaunchedEffect(drama.id) {
-        onAction(drama, "shortComments", "{}") { text ->
+    var posting by remember(drama.id) { mutableStateOf(false) }
+    // 362 总数以评论接口 total 为准回填标题；官方没给
+    // total 时源回本页条数，故只认比现值大的（下限口径，
+    // 不把 drama.commentCount 的真值改小、也不假 0）
+    var total by remember(drama.id) {
+        mutableLongStateOf(drama.commentCount)
+    }
+    var cursor by remember(drama.id) { mutableLongStateOf(0L) }
+    var hasMore by remember(drama.id) { mutableStateOf(false) }
+    // 362 回复目标（楼中楼）：id + 昵称，发表带 replyId
+    var replyToId by remember(drama.id) { mutableStateOf("") }
+    var replyToName by remember(drama.id) { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    fun retryHint(obj: org.json.JSONObject): String {
+        val retryMs = obj.optLong("retryAfterMs")
+        val base = obj.optString("message").ifEmpty {
+            when {
+                obj.optBoolean("needLogin") -> "请先登录抖音"
+                obj.optBoolean("needVerify") ->
+                    "抖音要求验证，评论暂停加载，请稍后再试"
+                else -> "评论加载失败，请稍后重试"
+            }
+        }
+        if (retryMs <= 0) return base
+        val seconds = (retryMs + 999) / 1000
+        val wait = if (seconds >= 60) {
+            "${(seconds + 59) / 60}分钟"
+        } else {
+            "${seconds}秒"
+        }
+        return "$base（约${wait}后可重试）"
+    }
+
+    fun loadPage(nextCursor: Long, append: Boolean) {
+        if (append) {
+            if (loadingMore || !hasMore) return
+            loadingMore = true
+        } else {
+            loading = true
+        }
+        val payload = org.json.JSONObject()
+            .put("cursor", nextCursor)
+            .put("count", 20)
+        onAction(drama, "shortComments", payload.toString()) { text ->
             loading = false
-            runCatching {
-                val obj = org.json.JSONObject(text)
-                val arr = obj.optJSONArray("items")
-                    ?: obj.optJSONArray("comments")
-                val list = mutableListOf<org.json.JSONObject>()
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        arr.optJSONObject(i)?.let { list.add(it) }
+            loadingMore = false
+            val obj = runCatching { org.json.JSONObject(text) }
+                .getOrNull()
+            if (obj == null) {
+                if (!append) notice = "评论加载失败，请稍后重试"
+                return@onAction
+            }
+            val arr = obj.optJSONArray("items")
+                ?: obj.optJSONArray("comments")
+            val pageItems = mutableListOf<org.json.JSONObject>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { pageItems.add(it) }
+                }
+            }
+            val ok = obj.optBoolean("ok", pageItems.isNotEmpty())
+            if (!ok && pageItems.isEmpty()) {
+                // needVerify/needLogin/频控：按源文案提示，
+                // 不自动重试，用户点重试才再拉
+                if (!append) notice = retryHint(obj)
+                hasMore = false
+                return@onAction
+            }
+            notice = if (obj.optLong("retryAfterMs") > 0 &&
+                obj.optBoolean("stale")
+            ) {
+                retryHint(obj)
+            } else {
+                ""
+            }
+            val merged = if (append) {
+                val seenIds = items.mapTo(HashSet()) {
+                    it.optString("id").ifEmpty {
+                        it.optString("commentId")
                     }
                 }
-                items = list
-                if (list.isEmpty()) {
-                    error = obj.optString("message")
-                        .ifEmpty { "暂无评论" }
+                items + pageItems.filter {
+                    val id = it.optString("id").ifEmpty {
+                        it.optString("commentId")
+                    }
+                    id.isEmpty() || seenIds.add(id)
                 }
-            }.onFailure { error = "评论加载失败" }
+            } else {
+                pageItems
+            }
+            items = merged
+            val newTotal = obj.optLong("total")
+            if (newTotal > total) {
+                total = newTotal
+                onCommentTotal(drama, newTotal)
+            }
+            cursor = obj.optLong("cursor")
+            hasMore = obj.optBoolean("hasMore") &&
+                pageItems.isNotEmpty() && cursor > nextCursor
+            if (merged.isEmpty() && notice.isEmpty()) {
+                notice = obj.optString("message")
+                    .ifEmpty { "暂无评论，来抢沙发吧" }
+            }
         }
     }
+
+    LaunchedEffect(drama.id) { loadPage(0L, append = false) }
+    // 362 分页：滚到距尾 3 条内续拉下一页（cursor 数字）
+    LaunchedEffect(listState, items.size, hasMore) {
+        snapshotFlow {
+            listState.layoutInfo.visibleItemsInfo
+                .lastOrNull()?.index ?: -1
+        }.collect { lastVisible ->
+            if (hasMore && !loading && !loadingMore &&
+                items.isNotEmpty() &&
+                lastVisible >= items.size - 3
+            ) {
+                loadPage(cursor, append = true)
+            }
+        }
+    }
+
     ShortSheetShell(
-        "评论 " + formatCount(drama.commentCount), onDismiss,
+        if (total > 0) "评论 " + formatCount(total) else "评论",
+        onDismiss,
     ) {
-        if (loading) {
+        if (notice.isNotBlank()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    notice, fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                if (items.isEmpty() && !loading) {
+                    TextButton(
+                        onClick = { loadPage(0L, append = false) },
+                    ) { Text("重试") }
+                }
+            }
+        }
+        if (loading && items.isEmpty()) {
             Box(Modifier.fillMaxWidth().padding(24.dp), Alignment.Center) {
                 CircularProgressIndicator()
             }
-        } else if (items.isEmpty()) {
-            Text(error.ifEmpty { "暂无评论" }, fontSize = 14.sp)
         }
         LazyColumn(
-            Modifier.weight(1f),
+            state = listState,
+            modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            items(items.size) { index ->
-                val c = items[index]
-                // 359 评论头像保留且可点：进评论者个人页。
-                // 源评论条目带 authorSecUid/authorId/avatar，
-                // 拼一个作者载体 drama 给 authorProfile 动作，
-                // id 用 secUid 防与原作者页 remember 串状态
-                val commenterSec = c.optString("authorSecUid")
-                    .ifEmpty { c.optString("authorId") }
-                val openCommenter = {
-                    if (commenterSec.isNotBlank()) {
-                        onProfile(
-                            drama.copy(
-                                id = "comment-author-" + commenterSec,
-                                title = c.optString("nickname"),
-                                author = c.optString("nickname"),
-                                authorId = commenterSec,
-                                authorAvatar = c.optString("avatar")
-                                    .ifEmpty {
-                                        c.optString("authorAvatar")
-                                    },
-                            ),
-                        )
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(
+                items,
+                key = { c ->
+                    c.optString("id").ifEmpty {
+                        c.optString("commentId")
+                    }.ifEmpty { c.hashCode().toString() }
+                },
+            ) { c ->
+                ShortCommentRow(
+                    drama = drama, comment = c, depth = 0,
+                    onProfile = onProfile,
+                    onReply = { id, name ->
+                        replyToId = id
+                        replyToName = name
+                    },
+                )
+            }
+            if (loadingMore) {
+                item {
                     Box(
-                        Modifier.size(36.dp).clip(RoundedCornerShape(50))
-                            .clickable { openCommenter() },
+                        Modifier.fillMaxWidth().padding(12.dp),
+                        Alignment.Center,
                     ) {
-                        CoverImage(
-                            c.optString("avatar"), c.optString("nickname"),
-                            Modifier.fillMaxSize(),
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
                         )
-                    }
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            c.optString("nickname")
-                                .ifEmpty { "抖音用户" },
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                            modifier = Modifier.clickable {
-                                openCommenter()
-                            },
-                        )
-                        Text(c.optString("text"), fontSize = 15.sp)
-                        val meta = listOf(
-                            c.optString("time"), c.optString("ip"),
-                        ).filter { it.isNotBlank() }.joinToString(" · ")
-                        if (meta.isNotBlank()) {
-                            Text(
-                                meta, fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme
-                                    .onSurfaceVariant,
-                            )
-                        }
-                    }
-                    val likes = c.optLong("likeCount")
-                    if (likes > 0) {
-                        Text("♥ " + formatCount(likes), fontSize = 12.sp)
                     }
                 }
+            }
+        }
+        if (replyToId.isNotBlank()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "回复 @$replyToName", fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = {
+                    replyToId = ""
+                    replyToName = ""
+                }) { Text("取消") }
             }
         }
         Row(
@@ -3012,21 +3133,269 @@ private fun ShortCommentSheet(
         ) {
             OutlinedTextField(
                 value = draft, onValueChange = { draft = it },
-                placeholder = { Text("爱评论的人，运气不会差") },
+                placeholder = {
+                    Text(
+                        if (replyToId.isNotBlank()) {
+                            "回复 @$replyToName"
+                        } else {
+                            "爱评论的人，运气不会差"
+                        },
+                    )
+                },
                 modifier = Modifier.weight(1f), singleLine = true,
                 shape = RoundedCornerShape(50),
             )
             TextButton(
-                enabled = draft.isNotBlank(),
+                enabled = draft.isNotBlank() && !posting,
                 onClick = {
                     val text = draft.trim()
-                    draft = ""
+                    val replyId = replyToId
+                    posting = true
+                    // 362 草稿等结果回来再清：失败保留草稿+
+                    // 提示，不自动重发防重复；短视频流
+                    // enterFrom 必须 recommend
+                    val payload = org.json.JSONObject()
+                        .put("text", text)
+                        .put("enterFrom", "recommend")
+                    if (replyId.isNotBlank()) {
+                        payload.put("replyId", replyId)
+                    }
                     onAction(
-                        drama, "shortCommentPost",
-                        org.json.JSONObject().put("text", text).toString(),
-                    ) {}
+                        drama, "shortCommentPost", payload.toString(),
+                    ) { resultText ->
+                        posting = false
+                        val obj = runCatching {
+                            org.json.JSONObject(resultText)
+                        }.getOrNull()
+                        if (obj == null ||
+                            !obj.optBoolean("ok", false)
+                        ) {
+                            notice = if (obj != null) {
+                                retryHint(obj)
+                            } else {
+                                "评论未发送，请稍后重试"
+                            }
+                            return@onAction
+                        }
+                        draft = ""
+                        notice = ""
+                        // 成功回正式评论 item 直接上屏（可为
+                        // null，判空；null 时靠下次打开拉取）
+                        val item = obj.optJSONObject("item")
+                            ?: obj.optJSONObject("comment")
+                        if (item != null) {
+                            items = if (replyId.isBlank()) {
+                                listOf(item) + items
+                            } else {
+                                items.map { parent ->
+                                    val parentId = parent
+                                        .optString("id")
+                                        .ifEmpty {
+                                            parent.optString(
+                                                "commentId",
+                                            )
+                                        }
+                                    if (parentId != replyId) {
+                                        parent
+                                    } else {
+                                        val copy = org.json
+                                            .JSONObject(parent.toString())
+                                        val replies = copy
+                                            .optJSONArray(
+                                                "pinnedReplies",
+                                            )
+                                            ?: org.json.JSONArray()
+                                        replies.put(item)
+                                        copy.put(
+                                            "pinnedReplies", replies,
+                                        )
+                                        copy.put(
+                                            "replyCount",
+                                            copy.optLong("replyCount") + 1,
+                                        )
+                                        copy
+                                    }
+                                }
+                            }
+                        }
+                        replyToId = ""
+                        replyToName = ""
+                        total += 1
+                        onCommentTotal(drama, total)
+                    }
                 },
-            ) { Text("发送") }
+            ) { Text(if (posting) "发送中" else "发送") }
+        }
+    }
+}
+
+@Composable
+private fun ShortCommentRow(
+    drama: UiDrama,
+    comment: org.json.JSONObject,
+    depth: Int,
+    onProfile: (UiDrama) -> Unit,
+    onReply: (String, String) -> Unit,
+) {
+    val c = comment
+    // 359 评论头像保留且可点：进评论者个人页
+    val commenterSec = c.optString("authorSecUid")
+        .ifEmpty { c.optString("authorId") }
+    val openCommenter = {
+        if (commenterSec.isNotBlank()) {
+            onProfile(
+                drama.copy(
+                    id = "comment-author-" + commenterSec,
+                    title = c.optString("nickname"),
+                    author = c.optString("nickname"),
+                    authorId = commenterSec,
+                    authorAvatar = c.optString("avatar")
+                        .ifEmpty { c.optString("authorAvatar") },
+                ),
+            )
+        }
+    }
+    Column(
+        modifier = Modifier.padding(start = (depth * 46).dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(
+                Modifier.size(36.dp).clip(RoundedCornerShape(50))
+                    .clickable { openCommenter() },
+            ) {
+                CoverImage(
+                    c.optString("avatar")
+                        .ifEmpty { c.optString("authorAvatar") },
+                    c.optString("nickname"),
+                    Modifier.fillMaxSize(),
+                )
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    c.optString("nickname").ifEmpty { "抖音用户" },
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.clickable { openCommenter() },
+                )
+                if (c.optString("text").isNotBlank()) {
+                    Text(c.optString("text"), fontSize = 15.sp)
+                }
+                // 362 贴纸/图片（sticker{thumb,full}、
+                // images[{thumb,full}]）
+                val stickerUrl = c.optJSONObject("sticker")
+                    ?.let {
+                        it.optString("thumb")
+                            .ifEmpty { it.optString("full") }
+                    } ?: ""
+                if (stickerUrl.isNotBlank()) {
+                    Box(
+                        Modifier.size(72.dp)
+                            .clip(RoundedCornerShape(8.dp)),
+                    ) {
+                        CoverImage(
+                            stickerUrl, "贴纸", Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+                val images = c.optJSONArray("images")
+                if (images != null && images.length() > 0) {
+                    Row(
+                        horizontalArrangement =
+                            Arrangement.spacedBy(6.dp),
+                    ) {
+                        for (i in 0 until minOf(images.length(), 3)) {
+                            val url = images.optJSONObject(i)?.let {
+                                it.optString("thumb")
+                                    .ifEmpty { it.optString("full") }
+                            } ?: ""
+                            if (url.isNotBlank()) {
+                                Box(
+                                    Modifier.size(72.dp)
+                                        .clip(RoundedCornerShape(8.dp)),
+                                ) {
+                                    CoverImage(
+                                        url, "评论图片",
+                                        Modifier.fillMaxSize(),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                // 362 meta 认 timeText（回落 time）+ IP
+                val meta = listOf(
+                    c.optString("timeText")
+                        .ifEmpty { c.optString("time") },
+                    c.optString("ip")
+                        .ifEmpty { c.optString("ipLabel") },
+                ).filter { it.isNotBlank() }.joinToString(" · ")
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (meta.isNotBlank()) {
+                        Text(
+                            meta, fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                    if (depth == 0) {
+                        val commentId = c.optString("id")
+                            .ifEmpty { c.optString("commentId") }
+                        Text(
+                            "回复", fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier.clickable {
+                                if (commentId.isNotBlank()) {
+                                    onReply(
+                                        commentId,
+                                        c.optString("nickname"),
+                                    )
+                                }
+                            },
+                        )
+                    }
+                    val replyCount = c.optLong("replyCount")
+                    if (replyCount > 0) {
+                        Text(
+                            "${formatCount(replyCount)}条回复",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+            // 362 点赞数+已赞态（liked 红心）
+            val likes = c.optLong("likeCount")
+            if (likes > 0 || c.optBoolean("liked")) {
+                Text(
+                    "♥ " + formatCount(likes),
+                    fontSize = 12.sp,
+                    color = if (c.optBoolean("liked")) {
+                        Color(0xFFFE2C55)
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+        }
+        // 362 嵌套回复（pinnedReplies，无置顶标记不渲染
+        // 「置顶」字样）缩进一层
+        val pinned = c.optJSONArray("pinnedReplies")
+            ?: c.optJSONArray("replies")
+        if (depth == 0 && pinned != null) {
+            for (i in 0 until pinned.length()) {
+                pinned.optJSONObject(i)?.let { reply ->
+                    ShortCommentRow(
+                        drama = drama, comment = reply, depth = 1,
+                        onProfile = onProfile, onReply = onReply,
+                    )
+                }
+            }
         }
     }
 }

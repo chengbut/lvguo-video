@@ -102,7 +102,8 @@ data class ModuleManifest(
             "loginPage", "qualityCheck", "dailySync",
             "syncBidirectional", "officialQuality", "cookieExport", "sendCode",
             "pageFetch", "follow", "favorites", "shortVideo",
-            "shortVideoMode",
+            // 362 抖音源 1.0.15 comments 能力（评论/预取/发表）
+            "shortVideoMode", "comments",
         )
 
         private val ID_PATTERN = Regex("^[a-z0-9][a-z0-9_-]{0,31}$")

@@ -342,6 +342,31 @@ class AppState(context: Context) {
     private fun effectiveHomeCategoryId(): String =
         if (shortVideoMode) "shortVideo" else selectedCategoryId
 
+    /**
+     * 362 抖音官方推荐不洗牌：短剧 recommend（精选小剧场）与
+     * 短视频 shortVideo（tab/feed）按源给的官方顺序上屏，
+     * 下拉刷新传 refresh+seen 换批。其他源首页真随机是长期
+     * 规格、抖音其他类别（题材/热播等）也维持原口径，
+     * 一律不在这里动。
+     */
+    private fun officialOrder(
+        moduleId: String = moduleStore.currentSourceId,
+        categoryId: String = effectiveHomeCategoryId(),
+    ): Boolean = moduleId == "douyin" &&
+        (categoryId == "recommend" || categoryId == "shortVideo")
+
+    /** 362 已看 sourceId（刷新换批去重用，封顶 500 防 payload 膨胀）。 */
+    private fun seenSourceIds(): JSONArray {
+        val seen = JSONArray()
+        homeItems.asSequence()
+            .map { sourceIdOf(it) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(500)
+            .forEach { seen.put(it) }
+        return seen
+    }
+
     /** 358 短视频只刷短视频：源混入短剧/未标记条目一律滤掉。 */
     private fun shortOnly(items: List<UiDrama>): List<UiDrama> =
         if (!shortVideoMode) {
@@ -981,9 +1006,18 @@ class AppState(context: Context) {
      * 有缓存时分类刷新与第一页刷新并行（模块引擎单实例串行执行，
      * 结构上并行、实际排队，见清单 8.5）。
      */
-    fun refreshHome(coldStart: Boolean = false) {
+    fun refreshHome(
+        coldStart: Boolean = false,
+        // 362 用户显式刷新（下拉/刷新钮/点已选中类别/重试）：
+        // 抖音官方推荐传 refresh+seen 换批；冷启动/切源/切模式
+        // 等普通进入不传，走缓存秒开。非抖音源忽略此标记。
+        userRefresh: Boolean = false,
+    ) {
         // 非冷启动的刷新（手动/切源）是用户意图，不许被独占门堵
         if (!coldStart) releaseColdGate("手动刷新")
+        // seen 在缓存上屏改 homeItems 前快照：去重的是用户
+        // 刷新前正看着的这一批，不是刚恢复的缓存批
+        val seenSnapshot = if (userRefresh) seenSourceIds() else null
         val generation = ++homeGeneration
         homeWarning = ""
         // 340 新刷新取代旧目录/loadMore 请求，旧的取消腾池
@@ -1048,9 +1082,14 @@ class AppState(context: Context) {
                 loadFirstPage(
                     generation = generation,
                     keepItemsOnFailure = true,
+                    // 362 官方刷新换批整页替换保序，不走尾部
+                    // 洗牌合并；普通后台刷新维持原合并口径
                     mergeTail = !selectionChanged &&
                         restoredFromCache &&
-                        homeMode == HomeMode.FEED,
+                        homeMode == HomeMode.FEED &&
+                        !(userRefresh && officialOrder(moduleId)),
+                    officialRefresh = userRefresh,
+                    seen = seenSnapshot,
                 )
                 return@launch
             }
@@ -1092,6 +1131,8 @@ class AppState(context: Context) {
                     generation = generation,
                     keepItemsOnFailure = restoredFromCache ||
                         homeItems.isNotEmpty(),
+                    officialRefresh = userRefresh,
+                    seen = seenSnapshot,
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -1135,9 +1176,12 @@ class AppState(context: Context) {
         cached: CatalogCache.Payload,
     ) {
         applyCachedCategories(cached)
-        // 278 缓存上屏也随机（旧版固定顺序，用户报不随机）
+        // 278 缓存上屏也随机（旧版固定顺序，用户报不随机）；
+        // 362 抖音官方推荐缓存按存的官方顺序上屏不洗牌
         val mapped = deduped(cached.items.map { cacheAndMap(it) })
-        homeItems = if (homeMode == HomeMode.FEED) {
+        homeItems = if (homeMode == HomeMode.FEED &&
+            !officialOrder(moduleId, selectedCategoryId)
+        ) {
             avoidRecentHead(mapped.shuffled())
         } else {
             mapped
@@ -1188,6 +1232,13 @@ class AppState(context: Context) {
                 else pool.categoryId
         }
         val mapped = deduped(pool.items.map { cacheAndMap(it) })
+        // 362 抖音官方推荐流池按存的官方顺序整池上屏：不随机
+        // 选首条、不洗牌（362 起落盘也保序，见 scheduleFeedPoolSave；
+        // 升级前旧池顺序要等一次刷新换批后才纠正）
+        val official = officialOrder(
+            moduleId,
+            pool.categoryId.ifEmpty { selectedCategoryId },
+        )
         val withStream = mapped.filter {
             pool.streams[it.id]?.variants?.isNotEmpty() == true
         }
@@ -1200,30 +1251,40 @@ class AppState(context: Context) {
             .ifEmpty { mapped }
         // 300 首条优先有种子条(跳detail直resolve),无种子
         // 首条结构性慢一截;近期避让已在headPool内
-        val head = headPool.filter { pool.seeds.containsKey(it.id) }
-            .ifEmpty { headPool }.randomOrNull()
+        val head = if (official) {
+            mapped.firstOrNull()
+        } else {
+            headPool.filter { pool.seeds.containsKey(it.id) }
+                .ifEmpty { headPool }.randomOrNull()
+        }
         // 285 首条无流（带密钥流不落盘，池60带流0）走竞速：
         // 候选位优先未看+有第1集种子（跳 detail 直 resolve，
         // 先到概率高），组内仍洗牌保随机；首条带流时纯洗牌
         // 正常口径不变
-        val restSorted = mapped.filter { it.id != head?.id }.shuffled()
-            .sortedBy { item ->
-                val seeded = pool.seeds.containsKey(item.id)
-                val recentPenalty = if (item.id in recent) 4 else 0
-                recentPenalty + when {
-                    !item.watched && seeded -> 0
-                    seeded -> 1
-                    !item.watched -> 2
-                    else -> 3
+        // 362 官方顺序整池原序，连种子/未看排序与带流塞位
+        // 都不做；非官方维持原洗牌+排序口径
+        val restSorted = if (official) {
+            mapped.filter { it.id != head?.id }
+        } else {
+            mapped.filter { it.id != head?.id }.shuffled()
+                .sortedBy { item ->
+                    val seeded = pool.seeds.containsKey(item.id)
+                    val recentPenalty = if (item.id in recent) 4 else 0
+                    recentPenalty + when {
+                        !item.watched && seeded -> 0
+                        seeded -> 1
+                        !item.watched -> 2
+                        else -> 3
+                    }
                 }
-            }
+        }
         // 带流兜底条塞进竞速候选区（第2-6位随机位），首条慢/失败时换位
         val rest = restSorted.toMutableList()
         val streamIdx = rest.indexOfFirst {
             pool.streams[it.id]?.variants?.isNotEmpty() == true &&
                 it.id !in recent
         }
-        if (streamIdx > 4) {
+        if (!official && streamIdx > 4) {
             val item = rest.removeAt(streamIdx)
             rest.add((1..4).random().coerceAtMost(rest.size), item)
         }
@@ -1281,12 +1342,20 @@ class AppState(context: Context) {
             if (moduleId != moduleStore.currentSourceId ||
                 itemsModuleId != moduleId || homeMode != HomeMode.FEED
             ) return@launch
-            // 278 带流条目优先入池（首条随机池更大），其余洗牌补满
-            val streamed = homeItems.filter { feedVariants.containsKey(it.id) }
-            val others = homeItems.filter { !feedVariants.containsKey(it.id) }
-                .shuffled()
-            val items = (streamed + others).take(60)
-                .mapNotNull { dramaRaw[it.id] }
+            // 278 带流条目优先入池（首条随机池更大），其余洗牌补满；
+            // 362 抖音官方推荐按当前官方顺序原样入池，下次冷启动
+            // 上屏不乱序
+            val items = if (officialOrder(moduleId, selectedCategoryId)) {
+                homeItems.take(60)
+            } else {
+                val streamed = homeItems.filter {
+                    feedVariants.containsKey(it.id)
+                }
+                val others = homeItems.filter {
+                    !feedVariants.containsKey(it.id)
+                }.shuffled()
+                (streamed + others).take(60)
+            }.mapNotNull { dramaRaw[it.id] }
             if (items.isEmpty()) return@launch
             val streams = feedVariants.mapValues { (id, variants) ->
                 CatalogCache.CachedStream(
@@ -1482,7 +1551,10 @@ class AppState(context: Context) {
             "$moduleId|${effectiveHomeCategoryId()}"
         ]?.takeIf { shortOnly(it.items).isNotEmpty() }
         if (cachedPage != null) {
-            homeItems = if (homeMode == HomeMode.FEED) {
+            // 362 抖音官方推荐切回缓存保序，其余源维持随机
+            homeItems = if (homeMode == HomeMode.FEED &&
+                !officialOrder(moduleId, effectiveHomeCategoryId())
+            ) {
                 avoidRecentHead(shortOnly(cachedPage.items).shuffled())
             } else {
                 shortOnly(cachedPage.items)
@@ -1530,14 +1602,51 @@ class AppState(context: Context) {
         // 275 冷启动后台刷新：新池洗牌合并到尾部，不替换
         // 正在播的当前条与已排好的后续顺序
         mergeTail: Boolean = false,
+        // 362 用户显式刷新 + 刷新前已看 sourceId 快照；
+        // 仅抖音官方推荐消费，其余源/普通进入原样忽略
+        officialRefresh: Boolean = false,
+        seen: JSONArray? = null,
     ) {
         val engine = moduleStore.currentEngine() ?: return
         val moduleId = moduleStore.currentSourceId
         val categoryId = effectiveHomeCategoryId()
+        val official = officialOrder(moduleId, categoryId)
+        val doOfficialRefresh = official && officialRefresh
         homeLoading = true
         try {
             val page = runInterruptible(Dispatchers.IO) {
-                engine.catalogPage(1, categoryId)
+                when {
+                    // 短视频官方推荐：refresh 在 cursor 里，
+                    // seen 第三参数组（源内去重不足补拉）
+                    doOfficialRefresh && categoryId == "shortVideo" ->
+                        engine.recommendations(
+                            "shortVideo",
+                            JSONObject()
+                                .put("offset", 0)
+                                .put("refresh", true)
+                                .put("seen", seen ?: JSONArray()),
+                            seen ?: JSONArray(),
+                        )
+                    // 短剧官方推荐：refresh/seen 在第 3 参
+                    // options，refresh 严格布尔 true、仅第 1 页；
+                    // seen 元素是 sourceId（aweme:<id>/剧 id），
+                    // 源按条目 sourceId/id 匹配纯过滤不补拉
+                    doOfficialRefresh -> engine.catalogPage(
+                        1, categoryId,
+                        JSONObject()
+                            .put("refresh", true)
+                            .put("seen", seen ?: JSONArray()),
+                    )
+                    // 普通进入不带 refresh，走源缓存秒开
+                    else -> engine.catalogPage(1, categoryId)
+                }
+            }
+            if (doOfficialRefresh) {
+                DiaryStore.add(
+                    "362 抖音官方推荐刷新：类别=$categoryId " +
+                        "seen=${seen?.length() ?: 0}条 " +
+                        "回${page.items.size}条 官方顺序不洗牌",
+                )
             }
             val rawItems = page.items
             val hasMore = page.hasMore
@@ -1550,19 +1659,32 @@ class AppState(context: Context) {
                         "${rawItems.size - fresh.size}条，剩${fresh.size}条",
                 )
             }
+            // 362 官方刷新 seen 纯过滤可能把新批滤空：保留
+            // 当前批不刷成空白，下次刷新 seen 已更新再换
+            if (doOfficialRefresh && fresh.isEmpty() &&
+                homeItems.isNotEmpty()
+            ) {
+                DiaryStore.add(
+                    "362 抖音官方推荐刷新回空（seen 过滤），保留当前批",
+                )
+                return
+            }
             if (mergeTail && homeItems.isNotEmpty()) {
                 val existingIds = homeItems.mapTo(HashSet()) { it.id }
                 val newOnes = fresh
                     .filter { it.id !in existingIds }
                 // 278 后台换池：当前条留在原下标（pager 页码
-                // 不脱节、不打断播放），其余旧池+新条洗牌填回
+                // 不脱节、不打断播放），其余旧池+新条洗牌填回；
+                // 362 抖音官方推荐不洗牌，新条按官方顺序接尾
                 val curIdx = feedPageIndex.coerceIn(
                     0, homeItems.lastIndex,
                 )
                 val current = homeItems[curIdx]
                 val rest = (homeItems.filterIndexed { i, _ ->
                     i != curIdx
-                } + newOnes).shuffled()
+                } + newOnes).let {
+                    if (official) it else it.shuffled()
+                }
                 homeItems = rest.toMutableList().apply {
                     add(curIdx.coerceAtMost(size), current)
                 }
@@ -1571,8 +1693,9 @@ class AppState(context: Context) {
                         "洗牌追加，当前条不打断",
                 )
             } else {
-                // 278 第一页 feed 恒洗牌随机，pager 回第一条
-                homeItems = if (homeMode == HomeMode.FEED) {
+                // 278 第一页 feed 恒洗牌随机，pager 回第一条；
+                // 362 抖音官方推荐按官方顺序，首条就是官方首条
+                homeItems = if (homeMode == HomeMode.FEED && !official) {
                     avoidRecentHead(fresh.shuffled())
                 } else {
                     fresh
@@ -1585,7 +1708,14 @@ class AppState(context: Context) {
                 }
             }
             itemsModuleId = moduleId
-            homePage = 1
+            // 362 recommendations 源内补拉多页时 cursor.offset
+            // 已越过一页（源 PAGE_SIZE=20）：页码按 offset 推，
+            // loadMore 不重复拉已补的页
+            homePage = if (page.cursorOffset > 0) {
+                maxOf(1, page.cursorOffset / 20)
+            } else {
+                1
+            }
             homeHasMore = hasMore
             homeWarning = warning
             // 340 第一页入类别缓存供切回秒显；刷新成功
@@ -1671,11 +1801,37 @@ class AppState(context: Context) {
                 val engine = moduleStore.currentEngine()
                     ?: throw ModuleException("还没有可用源模块")
                 val nextPage = homePage + 1
+                // 362 抖音短视频续拉走 recommendations：
+                // cursor.offset=已消费页数*20（源 PAGE_SIZE），
+                // seen=当前全部 sourceId，源去重不足补拉；
+                // 其余源/类别维持 catalogPage 分页
+                val shortOfficial = officialOrder(
+                    moduleStore.currentSourceId, categoryId,
+                ) && categoryId == "shortVideo"
+                val seenNow = if (shortOfficial) {
+                    seenSourceIds()
+                } else {
+                    null
+                }
                 val page = runInterruptible(Dispatchers.IO) {
-                    engine.catalogPage(nextPage, categoryId)
+                    if (shortOfficial) {
+                        engine.recommendations(
+                            "shortVideo",
+                            JSONObject()
+                                .put("offset", homePage * 20)
+                                .put("seen", seenNow ?: JSONArray()),
+                            seenNow ?: JSONArray(),
+                        )
+                    } else {
+                        engine.catalogPage(nextPage, categoryId)
+                    }
                 }
                 if (generation != homeGeneration) return@launch
-                homePage = nextPage
+                homePage = if (page.cursorOffset > 0) {
+                    maxOf(nextPage, page.cursorOffset / 20)
+                } else {
+                    nextPage
+                }
                 val beforeCount = homeItems.size
                 appendHomeItems(
                     shortOnly(page.items.map { cacheAndMap(it) }),
@@ -1730,7 +1886,10 @@ class AppState(context: Context) {
         val existingIds = homeItems.mapTo(HashSet()) { it.id }
         val fresh = deduped(newItems)
             .filter { it.id !in existingIds }
-        homeItems = homeItems + if (homeMode == HomeMode.FEED) {
+        // 362 抖音官方推荐续页按官方顺序接尾不洗牌
+        homeItems = homeItems + if (homeMode == HomeMode.FEED &&
+            !officialOrder()
+        ) {
             fresh.shuffled()
         } else {
             fresh
@@ -1969,20 +2128,44 @@ class AppState(context: Context) {
         onResult: (JSONObject?) -> Unit = {},
     ) {
         val engine = engineFor(drama) ?: run { onResult(null); return }
+        // 362 评论类动作失败由评论页内提示（needVerify/
+        // needLogin/retryAfterMs），不走全局 toast 双报；
+        // 预取静默，绝不打扰滑动
+        val commentAction = action == "shortComments" ||
+            action == "shortCommentPost" ||
+            action == "prefetchShortComments"
         scope.launch {
             val result = runCatching {
                 withContext(Dispatchers.IO) {
+                    val sourceId = sourceIdOf(drama)
                     val payload = JSONObject(extra.toString())
-                        .put("sourceId", sourceIdOf(drama))
-                        .put("awemeId", drama.awemeId)
+                        .put("sourceId", sourceId)
+                        // 362 awemeId 可能为空（作者页作品网格
+                        // 没填）：sourceId=aweme:<id> 兜底拆
+                        .put(
+                            "awemeId",
+                            drama.awemeId.ifEmpty {
+                                if (sourceId.startsWith("aweme:")) {
+                                    sourceId.removePrefix("aweme:")
+                                } else {
+                                    ""
+                                }
+                            },
+                        )
                         .put("authorId", drama.authorId)
                         .put("title", drama.title)
-                    unwrapAccountEnvelope(
+                    // 362 不抛解包：源失败是
+                    // {ok:true,data:{ok:false,needVerify/…}}，
+                    // 抛错解包会把 need* 全丢、评论页只剩
+                    // 「加载失败」；内层失败原样透给调用方
+                    unwrapAccountEnvelopeLenient(
                         engine.accountEntry(action, payload),
                     ) as? JSONObject
                 }
             }.getOrElse {
-                message = it.message ?: "操作失败"
+                if (!commentAction) {
+                    message = it.message ?: "操作失败"
+                }
                 null
             }
             if (action == "shortShare") {
@@ -1991,10 +2174,87 @@ class AppState(context: Context) {
                 if (url.isNotBlank()) message = url
             }
             val msg = result?.optString("message") ?: ""
-            if (msg.isNotBlank() && result?.optBoolean("ok", true) == false) {
+            if (!commentAction && msg.isNotBlank() &&
+                result?.optBoolean("ok", true) == false
+            ) {
                 message = msg
             }
+            // 362 评论总数回填右侧评论数（条目 commentCount
+            // 会假 0）：total 官方没给时=本页条数，只认
+            // 比现值大的（下限口径，不把真总数改小）
+            if (result != null &&
+                (action == "shortComments" ||
+                    action == "prefetchShortComments")
+            ) {
+                backfillCommentCount(
+                    drama.id, result.optLong("total"),
+                )
+            }
             onResult(result)
+        }
+    }
+
+    private fun backfillCommentCount(dramaId: String, total: Long) {
+        if (total <= 0) return
+        val index = homeItems.indexOfFirst { it.id == dramaId }
+        if (index < 0) return
+        val current = homeItems[index]
+        if (total <= current.commentCount) return
+        homeItems = homeItems.toMutableList().apply {
+            this[index] = current.copy(commentCount = total)
+        }
+    }
+
+    // 362 评论预取节流：同条目只预取一次、并发封顶 1 路、
+    // 落定 700ms 后才发（不与当前条取流/滑动抢池），
+    // 忙时只记最新一条待预取，滑走的自动作废
+    private val prefetchedCommentIds = HashSet<String>()
+    private var commentPrefetchInFlight = false
+    private var commentPrefetchPending: UiDrama? = null
+
+    private fun prefetchShortCommentsFor(drama: UiDrama) {
+        if (!shortVideoMode) return
+        val source = drama.source.ifEmpty { moduleStore.currentSourceId }
+        if (manifestFor(source)?.capabilities
+                ?.contains("comments") != true
+        ) {
+            return
+        }
+        if (drama.id in prefetchedCommentIds) return
+        if (commentPrefetchInFlight) {
+            commentPrefetchPending = drama
+            return
+        }
+        commentPrefetchInFlight = true
+        scope.launch {
+            delay(700L)
+            // 700ms 内已滑走：不预取、不标记，滑回再试
+            if (feedCurrentId != drama.id || !shortVideoMode) {
+                commentPrefetchInFlight = false
+                drainCommentPrefetchPending()
+                return@launch
+            }
+            if (prefetchedCommentIds.size > 300) {
+                prefetchedCommentIds.clear()
+            }
+            prefetchedCommentIds.add(drama.id)
+            // 入参只给 count（awemeId 由 shortVideoAction 拼，
+            // 不带 replyId/refresh，预取首屏入源缓存）
+            shortVideoAction(
+                drama, "prefetchShortComments",
+                JSONObject().put("count", 20),
+            ) {
+                commentPrefetchInFlight = false
+                drainCommentPrefetchPending()
+            }
+        }
+    }
+
+    private fun drainCommentPrefetchPending() {
+        val pending = commentPrefetchPending ?: return
+        commentPrefetchPending = null
+        if (pending.id == feedCurrentId) {
+            prefetchShortCommentsFor(pending)
         }
     }
 
@@ -3821,6 +4081,11 @@ class AppState(context: Context) {
                 listOfNotNull(current.coverUrl, next?.coverUrl)
             }
         )
+        // 362 短视频刷到条目预取评论首屏（节流见
+        // prefetchShortCommentsFor），点开评论零请求命中源缓存
+        if (shortVideoMode && !isLoginInProgress()) {
+            prefetchShortCommentsFor(current)
+        }
         if (index >= items.size - (if (burst) 10 else 4)) loadMoreHome()
     }
 
@@ -3951,6 +4216,14 @@ class AppState(context: Context) {
      *  失败）。首条链转预取继续跑，不浪费。 */
     private fun maybeColdRaceSwap(finishedId: String) {
         if (!coldRaceActive || feedPageIndex != 0) return
+        // 362 抖音官方推荐首条是官方首条，竞速只并行预取
+        // 不换位（换位即打乱官方顺序）；首条失败靠页内重试
+        if (officialOrder()) {
+            if (finishedId == homeItems.firstOrNull()?.id) {
+                endColdRace("官方首条先到")
+            }
+            return
+        }
         val head = homeItems.firstOrNull() ?: return
         if (head.id != coldRaceHeadId) {
             coldRaceActive = false
@@ -7333,6 +7606,27 @@ class AppState(context: Context) {
             unwrapAccountEnvelope(inner)
         } else {
             data
+        }
+    }
+
+    /**
+     * 362 不抛信封解包（短视频动作专用）：源业务失败是
+     * {ok:true,data:{ok:false,needVerify/needLogin/
+     * retryAfterMs/message}}，内层失败字段必须原样透给
+     * 评论页按文案提示；抛错解包会全丢。只剥 data 层，
+     * 最内层对象原样返回，ok 判断交给调用方。
+     */
+    private fun unwrapAccountEnvelopeLenient(raw: Any?): Any? {
+        val dict = raw as? JSONObject ?: return raw
+        val data = dict.opt("data")
+        if (data == null || data === JSONObject.NULL) return dict
+        val inner = data as? JSONObject ?: return data
+        return if (inner.has("data") &&
+            inner.opt("data") is JSONObject
+        ) {
+            unwrapAccountEnvelopeLenient(inner)
+        } else {
+            inner
         }
     }
 
