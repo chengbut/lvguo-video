@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -18,14 +19,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -47,10 +58,12 @@ fun TvLetterKeyboard(
     onSearch: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // 输出小写：拼音首字母/英文名联想按小写归一化，
+    // 大写输出在部分源联想里匹配不到（键面仍显大写）
     val rows = listOf(
-        "ABCDEFGHIJ",
-        "KLMNOPQRST",
-        "UVWXYZ",
+        "abcdefghij",
+        "klmnopqrst",
+        "uvwxyz",
         "1234567890",
     )
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -58,7 +71,7 @@ fun TvLetterKeyboard(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 row.forEachIndexed { colIndex, ch ->
                     TvKey(
-                        label = ch.toString(),
+                        label = ch.uppercaseChar().toString(),
                         modifier = Modifier.weight(1f)
                             .then(
                                 if (rowIndex == 0 && colIndex == 0) {
@@ -92,15 +105,16 @@ fun TvLetterKeyboard(
 }
 
 @Composable
-private fun TvKey(
+internal fun TvKey(
     label: String,
     modifier: Modifier = Modifier,
     emphasized: Boolean = false,
+    keyHeight: Dp = 56.dp,
     onClick: () -> Unit,
 ) {
     val primary = MaterialTheme.colorScheme.primary
     Box(
-        modifier.height(56.dp)
+        modifier.height(keyHeight)
             .tvFocusHighlight(RoundedCornerShape(10.dp))
             .then(
                 if (emphasized) {
@@ -118,28 +132,75 @@ private fun TvKey(
 }
 
 /**
+ * 遥控数字键盘（TV 登录）：3 列键格，方向键移动、确认输入。
+ * 盒子系统 IME 缺失/难用时短信登录不卡死；首键可带初始焦点。
+ * 输入目标（手机号/验证码）由调用方切换，本件只报数字/删除/清空。
+ */
+@Composable
+fun TvNumericKeyboard(
+    onDigit: (Char) -> Unit,
+    onDelete: () -> Unit,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier,
+    initialFocus: Boolean = false,
+) {
+    val rows = listOf("123", "456", "789")
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        rows.forEachIndexed { rowIndex, row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                row.forEachIndexed { colIndex, ch ->
+                    TvKey(
+                        label = ch.toString(),
+                        modifier = Modifier.weight(1f).then(
+                            if (initialFocus && rowIndex == 0 && colIndex == 0) {
+                                Modifier.tvInitialFocus()
+                            } else {
+                                Modifier
+                            }
+                        ),
+                        keyHeight = 52.dp,
+                    ) { onDigit(ch) }
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TvKey("清空", Modifier.weight(1f), keyHeight = 52.dp) { onClear() }
+            TvKey("0", Modifier.weight(1f), keyHeight = 52.dp) { onDigit('0') }
+            TvKey("删除", Modifier.weight(1f), keyHeight = 52.dp) { onDelete() }
+        }
+    }
+}
+
+/**
  * 电视详情头图（11.5）：封面作大图背景（裁切铺满 + 底部渐隐
- * 压暗），标题/元信息/标签/简介压在左下，返回/收藏/分享为
- * 大号可聚焦圆钮。选集区仍由 DetailScreen 共享（TV 格子放大）。
+ * 压暗），标题/元信息/标签/简介压在左下，返回/收藏为大号
+ * 可聚焦圆钮，追剧胶囊与简介展开同在头图内（旧版 TV 无追剧
+ * 入口、简介截断不能展开）。分享在盒子上基本无目标，TV 不摆。
+ * 头图高由调用方按屏高比例给（旧固定 340dp 占 540dp 屏六成，
+ * 选集全在折叠线下）；简介展开时头图随内容长高。
+ * 选集区仍由 DetailScreen 共享（TV 格子放大）。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TvDetailHeader(
     drama: UiDrama,
     isFavorite: Boolean,
+    isFollowing: Boolean,
     blurCover: Boolean,
+    headerHeight: Dp,
     onBack: () -> Unit,
     onToggleFavorite: () -> Unit,
-    onShare: () -> Unit,
+    onToggleFollow: () -> Unit,
 ) {
     val primary = MaterialTheme.colorScheme.primary
+    var descExpanded by remember(drama.id) { mutableStateOf(false) }
     Box(
-        Modifier.fillMaxWidth().height(340.dp)
+        Modifier.fillMaxWidth().heightIn(min = headerHeight)
             .clip(RoundedCornerShape(20.dp)),
     ) {
         CoverImage(
             drama.coverUrl, drama.title,
-            Modifier.fillMaxWidth().height(340.dp),
+            Modifier.matchParentSize(),
             blur = blurCover,
             maxPixelSize = 1080,
         )
@@ -147,7 +208,7 @@ fun TvDetailHeader(
         Box(
             // 260 有限 endY：background 渐变默认 endY=∞，
             // 魅族等 GPU shader 错乱（整屏花），改 drawWithCache
-            Modifier.fillMaxWidth().height(340.dp).drawWithCache {
+            Modifier.matchParentSize().drawWithCache {
                 val brush = Brush.verticalGradient(
                     listOf(
                         Color.Black.copy(alpha = 0.25f),
@@ -166,21 +227,47 @@ fun TvDetailHeader(
         ) {
             TvRoundButton(LvIcon.CHEVRON_LEFT, onBack)
             Spacer(Modifier.weight(1f))
+            // 追剧胶囊（手机版在集数行，TV 头图补齐同入口）
+            Box(
+                Modifier.height(48.dp)
+                    .tvFocusHighlight(RoundedCornerShape(50))
+                    .background(
+                        if (isFollowing) {
+                            primary.copy(alpha = 0.85f)
+                        } else {
+                            Color.Black.copy(alpha = 0.45f)
+                        },
+                        RoundedCornerShape(50),
+                    )
+                    .semantics {
+                        role = Role.Button
+                        contentDescription = if (isFollowing) "取消追剧" else "追剧"
+                        selected = isFollowing
+                    }
+                    .clickable { onToggleFollow() }
+                    .padding(horizontal = 20.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    if (isFollowing) "已追剧" else "追剧",
+                    fontSize = 16.sp, fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
             TvRoundButton(
                 if (isFavorite) LvIcon.STAR_FILL else LvIcon.STAR,
                 onToggleFavorite,
                 tint = if (isFavorite) primary else Color.White,
             )
-            Spacer(Modifier.width(10.dp))
-            TvRoundButton(LvIcon.SHARE, onShare)
         }
         Column(
             Modifier.align(Alignment.BottomStart)
-                .fillMaxWidth(0.72f).padding(24.dp),
+                .fillMaxWidth(0.72f).padding(20.dp),
         ) {
             Text(
                 drama.title.ifBlank { "短剧" },
-                fontSize = 34.sp, lineHeight = 40.sp,
+                fontSize = 30.sp, lineHeight = 36.sp,
                 fontWeight = FontWeight.Bold, color = Color.White,
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
@@ -200,7 +287,7 @@ fun TvDetailHeader(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    drama.tags.forEach { tag ->
+                    drama.tags.take(4).forEach { tag ->
                         Text(
                             tag, fontSize = 12.sp, color = Color.White,
                             modifier = Modifier
@@ -215,11 +302,36 @@ fun TvDetailHeader(
             }
             if (drama.desc.isNotBlank()) {
                 Spacer(Modifier.height(10.dp))
-                Text(
-                    drama.desc, fontSize = 14.sp, lineHeight = 20.sp,
-                    color = Color.White.copy(alpha = 0.88f),
-                    maxLines = 3, overflow = TextOverflow.Ellipsis,
-                )
+                Row(verticalAlignment = Alignment.Top) {
+                    Text(
+                        drama.desc, fontSize = 14.sp, lineHeight = 20.sp,
+                        color = Color.White.copy(alpha = 0.88f),
+                        maxLines = if (descExpanded) Int.MAX_VALUE else 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (descExpanded || drama.desc.length > 60) {
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            if (descExpanded) "收起" else "展开",
+                            fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                            color = Color.White,
+                            modifier = Modifier
+                                .tvFocusHighlight(RoundedCornerShape(8.dp))
+                                .background(
+                                    Color.Black.copy(alpha = 0.45f),
+                                    RoundedCornerShape(8.dp),
+                                )
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription =
+                                        if (descExpanded) "收起简介" else "展开简介"
+                                }
+                                .clickable { descExpanded = !descExpanded }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                }
             }
         }
     }

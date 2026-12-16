@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import com.lvguo.video.BuildConfig
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -53,6 +54,19 @@ object UpdateChecker {
     private const val LATEST_URL =
         "https://api.github.com/repos/chengbut/lvguo-video" +
             "/releases/latest"
+    // TV 独立版本号/独立 tag（tv-v<版本>）：TV 更新查
+    // releases 列表找最新 tv-v*；手机保持 latest（发布脚本
+    // --latest 只标手机 tag），latest 若被误标成 tv tag
+    // 再回退列表找手机 tag。两边互不误读对方版本。
+    // 列表分页查（见 fetchFromList）：per_page=100、
+    // 最多翻 3 页找本形态 tag，手机发布再密也不会把
+    // tv-v* 挤出可查范围；每页限读 LIST_MAX_BYTES，
+    // 总读量有界，查不到 fail-closed 不凑对方版本。
+    private const val LIST_URL =
+        "https://api.github.com/repos/chengbut/lvguo-video" +
+            "/releases?per_page=100"
+    private const val LIST_PAGE_SIZE = 100
+    private const val LIST_MAX_PAGES = 3
     private const val RELEASE_PREFIX =
         "https://github.com/chengbut/lvguo-video/releases/"
     private const val DOWNLOAD_PREFIX =
@@ -233,7 +247,7 @@ object UpdateChecker {
             return Result.Failed("应用版本号无效")
         }
         val body = try {
-            fetchLatest()
+            fetchRelease(context)
         } catch (e: HttpStatusException) {
             return Result.Failed(
                 if (e.code == 403 || e.code == 429) {
@@ -251,7 +265,7 @@ object UpdateChecker {
         val json = runCatching { JSONObject(body) }.getOrNull()
             ?: return Result.Failed("更新服务器没有返回有效数据")
         val tag = json.optString("tag_name").trim()
-        val version = tag.removePrefix("v").removePrefix("V")
+        val version = tagVersion(tag)
         if (parseVersion(version) == null) {
             return Result.Failed("更新服务器没有返回有效的版本号")
         }
@@ -677,8 +691,10 @@ object UpdateChecker {
      * - 名字带 ABI（arm64-v8a 等）时按
      *   Build.SUPPORTED_ABIS 顺序优先，不支持的 ABI
      *   直接排除；无 ABI / universal 通用包兜底。
-     * 现命名 lvguo-<版本>-android-phone.apk /
-     * -android-tv.apk（通用包）照常命中。无匹配返回
+     * 现命名手机 lvguo-<手机版本>-android-phone.apk、
+     * TV lvguo-tv-<TV版本>.apk（通用包）照常命中：
+     * TV 资产含 tv token，手机资产含 phone token 且
+     * tag 已按形态分流，双保险。无匹配返回
      * null，界面回退到浏览器/发布页。
      */
     private fun pickAsset(
@@ -773,8 +789,22 @@ object UpdateChecker {
         return null
     }
 
-    /** tv flavor 或 TV 设备（UiMode 电视模式 / leanback 特性，同 ui.isTvDevice 口径）。 */
-    private fun isTvFormFactor(context: Context): Boolean {
+    /** tag -> 版本号：手机 v2.7.0 / TV tv-v1.0.0 都剥到三段数字。 */
+    private fun tagVersion(tag: String): String =
+        tag.trim().removePrefix("tv-")
+            .removePrefix("v").removePrefix("V")
+
+    private fun isTvTag(tag: String): Boolean =
+        tag.trim().startsWith("tv-v")
+
+    /**
+     * tv flavor 或 TV 设备。设备信号：UiMode 电视模式 /
+     * leanback 特性 / 无触摸屏（国产盒子常不声明 leanback、
+     * UiMode 也不是 television，但没有触摸屏；手机必有
+     * 触摸屏，不误判）。phone 包误装盒子时据此切 TV 更新
+     * 线（tv-v* tag + tv 资产）。UpdateDownloader 复用本判定。
+     */
+    internal fun isTvFormFactor(context: Context): Boolean {
         if (BuildConfig.FLAVOR == "tv") return true
         val appContext = context.applicationContext
         val uiMode = appContext
@@ -785,34 +815,188 @@ object UpdateChecker {
         ) {
             return true
         }
-        return appContext.packageManager
-            .hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        val pm = appContext.packageManager
+        if (pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)) {
+            return true
+        }
+        return !pm.hasSystemFeature(
+            PackageManager.FEATURE_TOUCHSCREEN,
+        )
     }
 
     /**
-     * 取最新发布 JSON。直连 api.github.com 在部分网络
-     * 下超时（用户实测 github.com 直连超时），直连短
-     * 超时失败后自动换公共镜像（与下载共用
-     * [MIRROR_PREFIXES] 一份清单）。镜像返回内容仍走
-     * 下方 tag/资产地址白名单校验，安装包另有
-     * size+sha256+包信息校验。
+     * 取本形态的最新发布 JSON（单个 release 对象）。
+     * TV：查 releases 列表选最新 tv-v* tag（独立版本号，
+     * 不读手机版本）；手机：保持 releases/latest 原路，
+     * latest 若被误标成 tv tag 才回退列表选最新手机 tag，
+     * 绝不把 TV 版本报给手机、也不把手机版本报给 TV。
+     * 直连 api.github.com 在部分网络下超时（用户实测
+     * github.com 直连超时），直连短超时失败后自动换
+     * 公共镜像（与下载共用 [MIRROR_PREFIXES] 一份清单）。
+     * 镜像返回内容仍走 tag/资产地址白名单校验，
+     * 安装包另有 size+sha256+包信息校验。
      */
-    private fun fetchLatest(): String {
-        // 直连与镜像并行竞速，但不再首个响应就胜出：
-        // 镜像可能回旧缓存（同 tag 旧资产），首胜会误判
-        // 已是最新、用户更新不了（302 修）。改为首个有效
-        // 响应后宽限 1.5s 收集其余线路，按 tag 版本 +
-        // 资产 updated_at 取最新一份；URL 带时间戳防
-        // 镜像/CDN 缓存旧 JSON。
-        val bust = "?lvguo_ts=" + System.currentTimeMillis()
-        val urls = listOf(LATEST_URL + bust) +
-            MIRROR_PREFIXES.map { it + LATEST_URL + bust }
+    private fun fetchRelease(context: Context): String {
+        if (isTvFormFactor(context)) {
+            return fetchFromList(tv = true)
+        }
+        val latest = fetchRaced(LATEST_URL, LATEST_MAX_BYTES) {
+            it.takeIf { body -> isValidRelease(body) }
+        }
+        val tag = runCatching {
+            JSONObject(latest).optString("tag_name")
+        }.getOrDefault("")
+        if (!isTvTag(tag)) return latest
+        return fetchFromList(tv = false)
+    }
+
+    /**
+     * 分页查 releases 列表选本形态最新一条：per_page=100
+     * 最多翻 [LIST_MAX_PAGES] 页（300 条），手机 tag 再密
+     * 也挤不掉 tv-v*。每页走 fetchRaced 竞速：某线路本页
+     * 无匹配但列表有效时回哨兵（带本页条数），新鲜度排序
+     * 里真发布恒胜哨兵，镜像旧缓存缺 tv tag 时不会误判
+     * 无更新；全线路都无匹配才按条数决定翻页/收尾。
+     * 翻完仍无匹配抛错 fail-closed，不拿对方形态凑数。
+     * 总读量上限 = 页数 × [LIST_MAX_BYTES]，逐页释放。
+     */
+    private fun fetchFromList(tv: Boolean): String {
+        for (page in 1..LIST_MAX_PAGES) {
+            val body = fetchRaced(
+                "$LIST_URL&page=$page",
+                LIST_MAX_BYTES,
+            ) { raw ->
+                selectFromList(raw, tv) ?: pageSentinel(raw)
+            }
+            val json = runCatching { JSONObject(body) }
+                .getOrNull()
+            if (json != null &&
+                json.optString("tag_name").isNotEmpty()
+            ) {
+                return body
+            }
+            val count = json?.optInt("lvguo_page_count", -1)
+                ?: -1
+            if (count < LIST_PAGE_SIZE) break
+        }
+        throw Exception(
+            if (tv) {
+                "未找到 TV 版发布（tv-v*），稍后再试"
+            } else {
+                "未找到手机版发布，稍后再试"
+            },
+        )
+    }
+
+    /**
+     * 本页无本形态匹配时的哨兵：列表 JSON 有效才回，
+     * 带本页条数供翻页判定；无效响应回 null 被竞速滤掉。
+     * 哨兵无 tag_name，新鲜度键为空，恒输给真发布。
+     */
+    private fun pageSentinel(body: String): String? {
+        val array = runCatching { JSONArray(body) }
+            .getOrNull() ?: return null
+        return JSONObject()
+            .put("lvguo_page_count", array.length())
+            .toString()
+    }
+
+    private const val LATEST_MAX_BYTES = 512 * 1024
+    // 列表一页 100 条发布说明+assets，512K 必截断；每页
+    // 限读 4MB 防故障镜像大响应 OOM（261 口径），截断
+    // 致 JSON 无效时该线路被滤、查不到 fail-closed，
+    // 不会误报版本。正常一页远小于此。
+    private const val LIST_MAX_BYTES = 4 * 1024 * 1024
+
+    /** 单 release 响应是否可信：tag 版本可解析 + 发布页属本仓库。 */
+    private fun isValidRelease(body: String): Boolean {
+        val json = runCatching { JSONObject(body) }
+            .getOrNull() ?: return false
+        return parseVersion(
+            tagVersion(json.optString("tag_name")),
+        ) != null &&
+            json.optString("html_url").trim()
+                .startsWith(RELEASE_PREFIX)
+    }
+
+    /**
+     * 从 releases 列表选本形态最新一条（跳 draft/prerelease，
+     * 同 releases/latest 口径；tag 形态严格分流，版本可解析、
+     * 发布页属本仓库才有资格）。无匹配返回 null（fail-closed，
+     * 不拿对方形态的版本凑数）。
+     */
+    private fun selectFromList(body: String, tv: Boolean): String? {
+        val array = runCatching { JSONArray(body) }
+            .getOrNull() ?: return null
+        var best: JSONObject? = null
+        var bestVersion = ""
+        var bestPublished = ""
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            if (item.optBoolean("draft") ||
+                item.optBoolean("prerelease")
+            ) {
+                continue
+            }
+            val tag = item.optString("tag_name").trim()
+            if (isTvTag(tag) != tv) continue
+            if (!tv && !tag.startsWith("v") &&
+                !tag.startsWith("V")
+            ) {
+                continue
+            }
+            val version = tagVersion(tag)
+            if (parseVersion(version) == null) continue
+            if (!item.optString("html_url").trim()
+                    .startsWith(RELEASE_PREFIX)
+            ) {
+                continue
+            }
+            val published = item.optString("published_at")
+            val cmp = if (best == null) {
+                1
+            } else {
+                compareVersions(version, bestVersion)
+            }
+            if (cmp > 0 ||
+                (cmp == 0 && published > bestPublished)
+            ) {
+                best = item
+                bestVersion = version
+                bestPublished = published
+            }
+        }
+        return best?.toString()
+    }
+
+    /**
+     * 直连+镜像并行竞速取发布 JSON，[select] 把每条线路的
+     * 原始响应归一成单个 release 对象（无效返回 null 滤掉）。
+     * 不再首个响应就胜出：镜像可能回旧缓存（同 tag 旧
+     * 资产），首胜会误判已是最新、用户更新不了（302 修）。
+     * 改为首个有效响应后宽限 1.5s 收集其余线路，按 tag
+     * 版本 + 资产 updated_at 取最新一份；URL 带时间戳防
+     * 镜像/CDN 缓存旧 JSON。
+     */
+    private fun fetchRaced(
+        baseUrl: String,
+        maxBytes: Int,
+        select: (String) -> String?,
+    ): String {
+        val sep = if ('?' in baseUrl) "&" else "?"
+        val bust = sep + "lvguo_ts=" + System.currentTimeMillis()
+        val urls = listOf(baseUrl + bust) +
+            MIRROR_PREFIXES.map { it + baseUrl + bust }
         val executor = Executors.newFixedThreadPool(urls.size)
         try {
             val futures = urls.mapIndexed { index, url ->
                 executor.submit(
                     Callable {
-                        fetchLatestFrom(url, direct = index == 0)
+                        fetchLatestFrom(
+                            url,
+                            direct = index == 0,
+                            maxBytes = maxBytes,
+                        )
                     },
                 )
             }
@@ -833,10 +1017,13 @@ object UpdateChecker {
                     progressed = true
                     iterator.remove()
                     try {
-                        bodies += future.get()
-                        if (graceDeadline == Long.MAX_VALUE) {
-                            graceDeadline =
-                                System.currentTimeMillis() + 1_500
+                        val selected = select(future.get())
+                        if (selected != null) {
+                            bodies += selected
+                            if (graceDeadline == Long.MAX_VALUE) {
+                                graceDeadline =
+                                    System.currentTimeMillis() + 1_500
+                            }
                         }
                     } catch (e: Exception) {
                         lastError =
@@ -847,28 +1034,14 @@ object UpdateChecker {
                     Thread.sleep(50)
                 }
             }
-            // 取最新前先滤掉坏响应：tag 可解析且发布页
-            // 属本仓库才有资格比新鲜度，防坏镜像回更高
-            // tag + 非白名单地址确定性胜出、整批有效
-            // 响应被丢弃。
-            val validBodies = bodies.filter { body ->
-                val json = runCatching {
-                    JSONObject(body)
-                }.getOrNull() ?: return@filter false
-                val tag = json.optString("tag_name").trim()
-                    .removePrefix("v").removePrefix("V")
-                parseVersion(tag) != null &&
-                    json.optString("html_url").trim()
-                        .startsWith(RELEASE_PREFIX)
-            }
-            if (validBodies.isEmpty()) {
+            if (bodies.isEmpty()) {
                 throw lastError
                     ?: Exception("更新服务器没有返回有效数据")
             }
-            return validBodies.maxWithOrNull(
+            return bodies.maxWithOrNull(
                 compareBy<String> { freshnessVersion(it) }
                     .thenBy { freshnessUpdatedAt(it) },
-            ) ?: validBodies.first()
+            ) ?: bodies.first()
         } finally {
             executor.shutdownNow()
         }
@@ -877,8 +1050,7 @@ object UpdateChecker {
     /** 响应新鲜度键一：tag 版本（解析不了记空串垫底）。 */
     private fun freshnessVersion(body: String): String {
         val tag = runCatching {
-            JSONObject(body).optString("tag_name").trim()
-                .removePrefix("v").removePrefix("V")
+            tagVersion(JSONObject(body).optString("tag_name"))
         }.getOrDefault("")
         val parsed = parseVersion(tag) ?: return ""
         // 补零拼串使字典序=版本序
@@ -904,6 +1076,7 @@ object UpdateChecker {
     private fun fetchLatestFrom(
         url: String,
         direct: Boolean,
+        maxBytes: Int,
     ): String {
         // 走全局代理设置（9.8 同口径）；只 GET 版本信息
         val conn = ProxySettings.openHttp(url)
@@ -921,7 +1094,7 @@ object UpdateChecker {
             // 261: 流式限读，旧版全量 readBytes 再截断，
             // 故障镜像大响应可 OOM
             val body = conn.inputStream.use { input ->
-                val buf = ByteArray(512 * 1024)
+                val buf = ByteArray(maxBytes)
                 var total = 0
                 while (total < buf.size) {
                     val n = input.read(buf, total, buf.size - total)
@@ -930,13 +1103,8 @@ object UpdateChecker {
                 }
                 String(buf, 0, total, Charsets.UTF_8)
             }
-            // 镜像限流时可能 200 回错误 JSON，验 tag 再认
-            val tag = runCatching {
-                JSONObject(body).optString("tag_name")
-            }.getOrDefault("")
-            if (tag.isBlank()) {
-                throw Exception("更新服务器没有返回有效数据")
-            }
+            // 镜像限流时可能 200 回错误 JSON：不在这里认，
+            // 交 fetchRaced 的 select 层按 tag/白名单滤掉
             return body
         } finally {
             conn.disconnect()

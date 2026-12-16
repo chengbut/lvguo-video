@@ -440,7 +440,10 @@ fun DanmakuSettingsForm(
             fontSize = 13.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        TextButton(onClick = { showWords = true }) { Text("管理屏蔽词") }
+        TextButton(
+            onClick = { showWords = true },
+            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50)),
+        ) { Text("管理屏蔽词") }
     }
     if (showWords) {
         DanmakuWordsDialog(
@@ -484,6 +487,8 @@ private fun DanmakuSliderRow(
         Slider(
             value = value, onValueChange = onChange,
             valueRange = range, steps = steps,
+            // TV 获焦高亮：左右键调值、上下键移焦
+            modifier = Modifier.tvFocusHighlight(RoundedCornerShape(12.dp)),
         )
     }
 }
@@ -517,6 +522,7 @@ private fun DanmakuChipRow(
                         role = Role.Button
                         this.selected = selected
                     }
+                    .tvFocusHighlight(RoundedCornerShape(50))
                     .clickable { onSelect(value) }
                     .padding(horizontal = 14.dp, vertical = 10.dp),
             )
@@ -539,7 +545,18 @@ private fun DanmakuWordsDialog(
         title = { Text("弹幕屏蔽词") },
         text = {
             Column {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                if (LocalIsTv.current) {
+                    Text(
+                        "屏蔽词请在手机上添加，电视上可查看与删除。",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (!LocalIsTv.current) Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     OutlinedTextField(
                         input, { input = it }, Modifier.weight(1f),
                         placeholder = { Text("输入要屏蔽的词") },
@@ -590,9 +607,15 @@ private fun DanmakuWordsDialog(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(word, Modifier.weight(1f), fontSize = 15.sp)
-                            TextButton(onClick = {
-                                draft = draft.filter { it != word }
-                            }) { Text("删除") }
+                            TextButton(
+                                onClick = {
+                                    draft = draft.filter { it != word }
+                                },
+                                modifier = Modifier
+                                    .tvFocusHighlight(
+                                        RoundedCornerShape(50),
+                                    ),
+                            ) { Text("删除") }
                         }
                     }
                     }

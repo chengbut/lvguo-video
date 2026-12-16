@@ -6796,7 +6796,7 @@ class AppState(context: Context) {
                     },
                 )
                 // 355 防互踢：源回 alreadyLoggedIn 不开页
-                if (ModuleJson.bool(dict?.opt("alreadyLoggedIn"))) {
+                if (ModuleJson.bool(dict?.opt("alreadyLoggedIn")) || ModuleJson.bool(dict?.opt("skipLoginPage"))) {
                     message = "「${target.name}」已登录"
                     refreshAccountStatus(target.id)
                     return@launch

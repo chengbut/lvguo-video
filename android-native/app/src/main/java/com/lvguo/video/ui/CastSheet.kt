@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -167,10 +168,16 @@ fun CastSheet(
                     "投屏（DLNA）", fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = { searchTick++ }, enabled = !searching) {
+                TextButton(
+                    onClick = { searchTick++ }, enabled = !searching,
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50)),
+                ) {
                     Text("重新搜索")
                 }
-                TextButton(onClick = onDismiss) { Text("关闭") }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50)),
+                ) { Text("关闭") }
             }
             when {
                 searching -> Row(verticalAlignment = Alignment.CenterVertically) {
@@ -184,10 +191,19 @@ fun CastSheet(
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                else -> devices.forEach { device ->
+                else -> devices.forEachIndexed { index, device ->
                     Row(
                         Modifier.fillMaxWidth()
                             .heightIn(min = 48.dp)
+                            // TV 遥控：首台初始焦点 + 焦点高亮
+                            .then(
+                                if (index == 0) {
+                                    Modifier.tvInitialFocus(device.controlUrl)
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .tvFocusHighlight(RoundedCornerShape(12.dp))
                             .semantics {
                                 role = Role.Button
                                 selected =
@@ -232,12 +248,12 @@ fun CastSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedButton(
-                        modifier = Modifier.heightIn(min = 44.dp),
+                        modifier = Modifier.heightIn(min = 44.dp).tvFocusHighlight(RoundedCornerShape(50)),
                         onClick = {
                         control({ DlnaCast.seek(it, (castPositionMs - 10_000).coerceAtLeast(0)) })
                     }) { Text("-10秒") }
                     OutlinedButton(
-                        modifier = Modifier.heightIn(min = 44.dp),
+                        modifier = Modifier.heightIn(min = 44.dp).tvFocusHighlight(RoundedCornerShape(50)),
                         onClick = {
                         if (castPlaying) {
                             control({ DlnaCast.pause(it) }) { castPlaying = false }
@@ -246,12 +262,12 @@ fun CastSheet(
                         }
                     }) { Text(if (castPlaying) "暂停" else "继续") }
                     OutlinedButton(
-                        modifier = Modifier.heightIn(min = 44.dp),
+                        modifier = Modifier.heightIn(min = 44.dp).tvFocusHighlight(RoundedCornerShape(50)),
                         onClick = {
                         control({ DlnaCast.seek(it, castPositionMs + 10_000) })
                     }) { Text("+10秒") }
                     OutlinedButton(
-                        modifier = Modifier.heightIn(min = 44.dp),
+                        modifier = Modifier.heightIn(min = 44.dp).tvFocusHighlight(RoundedCornerShape(50)),
                         onClick = {
                         control({ DlnaCast.stop(it) }) {
                             active = null

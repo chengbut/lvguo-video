@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import com.lvguo.video.data.LowEndTier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +40,12 @@ object CoverLoader {
             .coerceIn(12L shl 20, 48L shl 20).toInt() // 290内存精简
     private const val DISK_LIMIT_BYTES = 120L shl 20
     private const val PREFETCH_CONCURRENCY = 6
+    // 低端档（按内存分档，init 时按 LowEndTier 定，正常档
+    // 不变）：磁盘 120->60MB（盒子存储小）、预取 24->12 张、
+    // 预取并发 6->3、下载并发 8->4、内存下限 12->8MB。
+    @Volatile private var diskLimitBytes = DISK_LIMIT_BYTES
+    @Volatile private var prefetchLimit = 24
+    @Volatile private var prefetchConcurrency = PREFETCH_CONCURRENCY
     // 单图下载/落盘封顶：封面正常几百 KB，超限多半是
     // 图床返回了原图/错误页，无界 readBytes 会 OOM。
     private const val MAX_IMAGE_BYTES = 12 shl 20
@@ -63,12 +70,25 @@ object CoverLoader {
     @Volatile
     private var diskDir: File? = null
 
-    private val downloadSemaphore = Semaphore(DOWNLOAD_CONCURRENCY)
+    @Volatile
+    private var downloadSemaphore = Semaphore(DOWNLOAD_CONCURRENCY)
     private val storesSinceTrim = AtomicInteger(0)
 
     /** App 启动时调一次：定磁盘目录 + 后台清扫超限（对齐 iOS init）。 */
     fun init(context: Context) {
         if (diskDir != null) return
+        if (LowEndTier.isLowEnd(context)) {
+            diskLimitBytes = 60L shl 20
+            prefetchLimit = 12
+            prefetchConcurrency = 3
+            downloadSemaphore = Semaphore(4)
+            val lowMemoryLimit = (Runtime.getRuntime()
+                .maxMemory() / 8)
+                .coerceIn(8L shl 20, 48L shl 20).toInt()
+            if (lowMemoryLimit < MEMORY_LIMIT_BYTES) {
+                memory.resize(lowMemoryLimit)
+            }
+        }
         diskDir = File(context.applicationContext.cacheDir, "cover-cache")
         scope.launch { trimDiskCache() }
     }
@@ -128,10 +148,10 @@ object CoverLoader {
         val pending = urls.filter { it.isNotBlank() }
             .distinct()
             .filter { memory.get(it) == null }
-            .take(24)
+            .take(prefetchLimit)
         if (pending.isEmpty()) return
         scope.launch {
-            val semaphore = Semaphore(PREFETCH_CONCURRENCY)
+            val semaphore = Semaphore(prefetchConcurrency)
             pending.forEach { url ->
                 launch {
                     semaphore.withPermit { load(url, 512) }
@@ -199,9 +219,9 @@ object CoverLoader {
         val dir = diskDir ?: return
         val files = dir.listFiles()?.filter { it.isFile } ?: return
         var total = files.sumOf { it.length() }
-        if (total <= DISK_LIMIT_BYTES) return
+        if (total <= diskLimitBytes) return
         for (file in files.sortedBy { it.lastModified() }) {
-            if (total <= DISK_LIMIT_BYTES) break
+            if (total <= diskLimitBytes) break
             val size = file.length()
             if (file.delete()) total -= size
         }

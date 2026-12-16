@@ -19,6 +19,7 @@ import java.security.MessageDigest
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.ZipFile
 import kotlin.random.Random
 
 /**
@@ -366,7 +367,58 @@ object UpdateDownloader {
         ) {
             return false
         }
+        // TV 形态额外验归档确有 LEANBACK_LAUNCHER 入口：
+        // 发布资产拷反/传错成手机包时，包名版本都对得上，
+        // 装上却丢 TV 桌面入口且不自知，必须在拉安装器前拦。
+        if (UpdateChecker.isTvFormFactor(context) &&
+            !apkHasLeanbackLauncher(file)
+        ) {
+            return false
+        }
         return true
+    }
+
+    /**
+     * 归档 AndroidManifest.xml 是否含 LEANBACK_LAUNCHER
+     * category。PackageManager 归档 API 不暴露 intent-filter，
+     * 直接读 APK 内二进制清单的字符串池：category 名以
+     * UTF-16LE 或 UTF-8 存于 string pool，任一命中即有。
+     * 读不到/解析失败一律 false（fail-closed）。
+     */
+    private fun apkHasLeanbackLauncher(file: File): Boolean =
+        runCatching {
+            ZipFile(file).use { zip ->
+                val entry = zip.getEntry("AndroidManifest.xml")
+                    ?: return@runCatching false
+                val bytes = zip.getInputStream(entry).use {
+                    it.readBytes()
+                }
+                val needle = "android.intent.category." +
+                    "LEANBACK_LAUNCHER"
+                containsBytes(
+                    bytes,
+                    needle.toByteArray(Charsets.UTF_16LE),
+                ) || containsBytes(
+                    bytes,
+                    needle.toByteArray(Charsets.UTF_8),
+                )
+            }
+        }.getOrDefault(false)
+
+    private fun containsBytes(
+        haystack: ByteArray,
+        needle: ByteArray,
+    ): Boolean {
+        if (needle.isEmpty() || needle.size > haystack.size) {
+            return false
+        }
+        outer@ for (i in 0..haystack.size - needle.size) {
+            for (j in needle.indices) {
+                if (haystack[i + j] != needle[j]) continue@outer
+            }
+            return true
+        }
+        return false
     }
 
     private fun sha256Hex(file: File): String {

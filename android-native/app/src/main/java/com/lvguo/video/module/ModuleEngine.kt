@@ -12,6 +12,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.lvguo.video.data.LowEndTier
 import org.json.JSONArray
 import org.json.JSONObject
 import org.mozilla.javascript.Context
@@ -160,6 +161,18 @@ class ModuleEngine(
     private var poolSeq = 0L
     private var createdInstances = 0
     @Volatile private var poolClosed = false
+
+    // 低端档（按内存分档，见 LowEndTier）：实例池常态/峰值
+    // 4/8 -> 2/4。每实例可能是一份 WebView（渲染进程量级），
+    // 低端盒子内存第一大头；正常档口径不变。与 AppState
+    // 准入闸（并发 4）同步口径：低端峰值上限 4 与闸同宽，
+    // 常态 2 时闸内多放的链在池内按优先级排队（可插队
+    // 语义在闸内、池内队首优先），不冷建第 3/4 个 WebView
+    // 抢内存；暖池门槛用 instanceLimit 派生，随档同步。
+    private val lowEnd = LowEndTier.isLowEnd(appContext)
+    private val instanceLimit = if (lowEnd) 2 else INSTANCE_LIMIT
+    private val burstInstanceLimit =
+        if (lowEnd) 4 else BURST_INSTANCE_LIMIT
 
 
     // MARK: - 模块导出函数（对齐 iOS ModuleProvider）
@@ -619,7 +632,7 @@ class ModuleEngine(
                 poolWaiters.none { it.priority < priority }
             if (canTakeNow()) {
                 idleInstances.removeLastOrNull()?.let { return it }
-                if (createdInstances < INSTANCE_LIMIT) {
+                if (createdInstances < instanceLimit) {
                     createdInstances++
                     return Instance()
                 }
@@ -650,13 +663,13 @@ class ModuleEngine(
                     // 下扩容只兜底闸外旁路占池（见字段注释）。
                     val burstAtMs = waiter.enqueuedAtMs + BURST_WAIT_MS
                     val poolWarmed =
-                        loadedInstanceCount.get() >= INSTANCE_LIMIT
+                        loadedInstanceCount.get() >= instanceLimit
                     if (head === waiter) {
                         idleInstances.removeLastOrNull()?.let { return it }
-                        if (createdInstances < INSTANCE_LIMIT ||
+                        if (createdInstances < instanceLimit ||
                             (poolWarmed &&
                                 priority <= PRIORITY_DETAIL &&
-                                createdInstances < BURST_INSTANCE_LIMIT &&
+                                createdInstances < burstInstanceLimit &&
                                 System.currentTimeMillis() >= burstAtMs)
                         ) {
                             createdInstances++
@@ -677,7 +690,7 @@ class ModuleEngine(
                         head === waiter &&
                         priority <= PRIORITY_DETAIL &&
                         createdInstances in
-                            INSTANCE_LIMIT until BURST_INSTANCE_LIMIT
+                            instanceLimit until burstInstanceLimit
                     ) {
                         minOf(remaining, maxOf(1L, burstAtMs - nowMs))
                     } else {
@@ -701,8 +714,8 @@ class ModuleEngine(
             // 有人排队则先回池供其复用（暖实例），不销毁后
             // 再让排队者冷建。空闲数因此恒不超过常态上限。
             if (poolClosed ||
-                (createdInstances > INSTANCE_LIMIT &&
-                    idleInstances.size >= INSTANCE_LIMIT &&
+                (createdInstances > instanceLimit &&
+                    idleInstances.size >= instanceLimit &&
                     poolWaiters.isEmpty())
             ) {
                 createdInstances--

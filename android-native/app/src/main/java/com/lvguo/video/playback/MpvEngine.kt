@@ -1,11 +1,15 @@
 package com.lvguo.video.playback
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Surface
 import com.lvguo.video.data.DiaryStore
+import com.lvguo.video.data.LowEndTier
 import dev.jdtech.mpv.MPVLib
 import java.net.URI
 import java.util.Locale
@@ -400,17 +404,26 @@ class MpvEngine private constructor(
         setOption("ytdl", "no")
         setOption("sid", "no") // 305 字幕显示已删
         setOption("cache", "yes")
-        setOption("cache-secs", "30")
-        setOption("demuxer-max-bytes", "32MiB")
-        setOption("demuxer-max-back-bytes", "8MiB")
-        setOption("demuxer-readahead-secs", "10")
+        // 低端档缓存减半（15s/16MiB，见 applyCacheProfile）；
+        // 运行时 load/play 还会按预载/当前再设一遍。
+        if (lowEndCache) {
+            setOption("cache-secs", "15")
+            setOption("demuxer-max-bytes", "16MiB")
+            setOption("demuxer-max-back-bytes", "4MiB")
+            setOption("demuxer-readahead-secs", "5")
+        } else {
+            setOption("cache-secs", "30")
+            setOption("demuxer-max-bytes", "32MiB")
+            setOption("demuxer-max-back-bytes", "8MiB")
+            setOption("demuxer-readahead-secs", "10")
+        }
         // 起播不等缓存攒够：首帧尽快，卡顿时只等 1 秒
         setOption("cache-pause-initial", "no")
         // 375 cache-pause 后等 3 秒缓存再恢复：1 秒口径是
         // 放2秒卡2秒的放大器（攒1秒播、立刻欠载）；UI 转圈另有
         // 持续门槛防闪烁（PlayerScreen bufferingShown）
         setOption("cache-pause-wait", "3")
-        setOption("stream-buffer-size", "4MiB")
+        setOption("stream-buffer-size", if (lowEndCache) "2MiB" else "4MiB")
         setOption("network-timeout", "12") // 305 死链快失败换源，原20s
         setOption("hr-seek", "no")
         // 不让 mpv 自己抢音频焦点策略/音量键，UI 层管
@@ -703,17 +716,7 @@ class MpvEngine private constructor(
         // load 前后改均生效（mpv 手册口径）。
         // 262 预载再收紧：5 秒/8MiB 只够起播，绝不与当前页
         // 抢带宽囤流；当前页 30 秒/32MiB 亦减半
-        if (request.preload) {
-            setOption("cache-secs", "5")
-            setOption("demuxer-max-bytes", "8MiB")
-            setOption("demuxer-max-back-bytes", "4MiB")
-            setOption("demuxer-readahead-secs", "5")
-        } else {
-            setOption("cache-secs", "30")
-            setOption("demuxer-max-bytes", "32MiB")
-            setOption("demuxer-max-back-bytes", "8MiB")
-            setOption("demuxer-readahead-secs", "10")
-        }
+        applyCacheProfile(request.preload)
         DiaryStore.add(
             "mpv载入：gen=$gen 主机 ${hostOf(request.url)} " +
                 "预载=${request.preload} surface=$surfaceAttached " +
@@ -917,6 +920,7 @@ class MpvEngine private constructor(
         firstFrameSeen = true
         if (propString("hwdec-current").startsWith("mediacodec")) {
             lastGoodHwdecIndex = hwdecIndex
+            persistLastGoodHwdec(hwdecIndex)
         }
         DiaryStore.add(
             "mpv首帧：gen=$loadGeneration 主机 ${hostOf(currentLoad?.url)} " +
@@ -1170,6 +1174,34 @@ class MpvEngine private constructor(
         runCatching { mpv.detachSurface() }
     }
 
+    /**
+     * 缓存档：预载 5s/8MiB 不与当前页抢带宽（两档同）；
+     * 当前页正常档 30s/32MiB，低端档 15s/16MiB
+     * （32 位盒子单引擎缓存上限减半，见 LowEndTier）。
+     */
+    private fun applyCacheProfile(preload: Boolean) {
+        when {
+            preload -> {
+                setOption("cache-secs", "5")
+                setOption("demuxer-max-bytes", "8MiB")
+                setOption("demuxer-max-back-bytes", "4MiB")
+                setOption("demuxer-readahead-secs", "5")
+            }
+            lowEndCache -> {
+                setOption("cache-secs", "15")
+                setOption("demuxer-max-bytes", "16MiB")
+                setOption("demuxer-max-back-bytes", "4MiB")
+                setOption("demuxer-readahead-secs", "5")
+            }
+            else -> {
+                setOption("cache-secs", "30")
+                setOption("demuxer-max-bytes", "32MiB")
+                setOption("demuxer-max-back-bytes", "8MiB")
+                setOption("demuxer-readahead-secs", "10")
+            }
+        }
+    }
+
     fun play() {
         if (released || parked) return
         desiredAutoplay = true
@@ -1192,10 +1224,7 @@ class MpvEngine private constructor(
         }
         // 预载页变当前页：缓存上限放宽回正常档（见 executeLoad）
         if (currentLoad?.preload == true) {
-            setOption("cache-secs", "30")
-            setOption("demuxer-max-bytes", "32MiB")
-            setOption("demuxer-max-back-bytes", "8MiB")
-            setOption("demuxer-readahead-secs", "10")
+            applyCacheProfile(preload = false)
             currentLoad = currentLoad?.copy(
                 preload = false, autoplay = true,
                 muted = desiredMuted ?: currentLoad?.muted ?: false,
@@ -1383,7 +1412,11 @@ class MpvEngine private constructor(
         runCatching { mpv.setPropertyString("vo", "null") }
         runCatching { mpv.detachSurface() }
         synchronized(poolLock) {
-            if (parkedEngines.size < 2 && this !in parkedEngines) { // 305 停放2台，feed当前+下一页各一台免冷建
+            // 305 停放2台（feed当前+下一页各一台免冷建）；
+            // 低端档停放1台，少一份常驻 native 内存。
+            if (parkedEngines.size < parkLimit() &&
+                this !in parkedEngines
+            ) {
                 parked = true
                 parkedEngines.add(this)
                 return
@@ -1416,6 +1449,141 @@ class MpvEngine private constructor(
         @Volatile private var lastGoodHwdecIndex = 0
         private val poolLock = Any()
         private val parkedEngines = ArrayDeque<MpvEngine>()
+
+        // 低端档状态（create/prewarm 时按 LowEndTier 定，
+        // 进程内不变）：预热/停放台数与缓存档共用一份。
+        @Volatile private var lowEndCache = false
+        @Volatile private var appContextRef: Context? = null
+        @Volatile private var companionStateReady = false
+
+        private fun parkLimit(): Int = if (lowEndCache) 1 else 2
+
+        // 落盘硬解档有效期：瞬时失败（驱动忙/内存紧）降的
+        // 档不能永久软解，过期后逐档上探更高档；系统指纹
+        // 变了（OTA/换固件）直接从最高档重探。探失败仍有
+        // 逐档回退兜底，成功档重新落盘刷新时间戳。
+        private const val HWDEC_PERSIST_TTL_MS =
+            30L * 24L * 60L * 60L * 1_000L
+
+        /**
+         * 首次 create/prewarm 时定低端档、读落盘的成功硬解
+         * 档、注册内存回收回调。硬解档落盘：盒子每次冷启
+         * 不再从 mediacodec 直出重演一遍回退闪断（成功档
+         * 进程内记忆的持久化版）。落盘带时间戳+系统指纹：
+         * 超 TTL 逐档上探一档、指纹变从最高档重探，防
+         * 瞬时失败把设备永久钉在软解档。
+         */
+        private fun ensureCompanionState(context: Context) {
+            if (companionStateReady) return
+            synchronized(poolLock) {
+                if (companionStateReady) return
+                val app = context.applicationContext
+                appContextRef = app
+                lowEndCache = LowEndTier.isLowEnd(app)
+                lastGoodHwdecIndex = runCatching {
+                    val prefs = app.getSharedPreferences(
+                        "mpv_engine", Context.MODE_PRIVATE,
+                    )
+                    val saved = prefs.getInt(
+                        "lastGoodHwdecIndex", 0,
+                    ).coerceIn(0, HWDEC_CHAIN.lastIndex)
+                    if (saved == 0) {
+                        0
+                    } else if (
+                        prefs.getString(
+                            "lastGoodHwdecFingerprint", null,
+                        ) != Build.FINGERPRINT
+                    ) {
+                        // 系统升级/换固件或旧版无指纹记录：
+                        // 解码能力可能已变，从最高档重探
+                        0
+                    } else if (
+                        System.currentTimeMillis() -
+                        prefs.getLong(
+                            "lastGoodHwdecAtMs", 0L,
+                        ) > HWDEC_PERSIST_TTL_MS
+                    ) {
+                        // 过期逐档上探一档，不一次跳回最高
+                        // 档重演整条回退闪断
+                        saved - 1
+                    } else {
+                        saved
+                    }
+                }.getOrDefault(0)
+                    .coerceIn(0, HWDEC_CHAIN.lastIndex)
+                runCatching {
+                    app.registerComponentCallbacks(
+                        trimCallbacks,
+                    )
+                }
+                companionStateReady = true
+            }
+        }
+
+        private fun persistLastGoodHwdec(index: Int) {
+            val app = appContextRef ?: return
+            runCatching {
+                app.getSharedPreferences(
+                    "mpv_engine", Context.MODE_PRIVATE,
+                ).edit()
+                    .putInt("lastGoodHwdecIndex", index)
+                    .putLong(
+                        "lastGoodHwdecAtMs",
+                        System.currentTimeMillis(),
+                    )
+                    .putString(
+                        "lastGoodHwdecFingerprint",
+                        Build.FINGERPRINT,
+                    )
+                    .apply()
+            }
+        }
+
+        // 内存吃紧时销毁停放引擎（此前 mpv 池无 trim 回收，
+        // 低端盒子后台被系统杀进程前先自救一份常驻内存）。
+        private val trimCallbacks = object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                if (level >=
+                    ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+                ) {
+                    destroyParkedEngines()
+                }
+            }
+
+            override fun onLowMemory() {
+                destroyParkedEngines()
+            }
+
+            override fun onConfigurationChanged(
+                newConfig: Configuration,
+            ) = Unit
+        }
+
+        private fun destroyParkedEngines() {
+            val drained = synchronized(poolLock) {
+                val copy = parkedEngines.toList()
+                parkedEngines.clear()
+                copy
+            }
+            drained.forEach { engine ->
+                engine.parked = false
+                engine.released = true
+                runCatching {
+                    engine.mpv.removeObserver(engine.observer)
+                }
+                runCatching {
+                    engine.mpv.removeLogObserver(
+                        engine.logObserver,
+                    )
+                }
+                runCatching { engine.mpv.destroy() }
+            }
+            if (drained.isNotEmpty()) {
+                DiaryStore.add(
+                    "mpv内存回收：销毁停放引擎 ${drained.size} 台",
+                )
+            }
+        }
 
         // 同类日记聚合（全局跨代/跨引擎：feed 多引擎多条流
         // 各记各的正是刷屏来源）。key -> 状态；首条立即记，
@@ -1528,14 +1696,18 @@ class MpvEngine private constructor(
             }
         }
 
-        /** 应用启动后后台预热两台引擎进池，首播+预载免 init。 */
+        /** 应用启动后后台预热引擎进池，首播+预载免 init。 */
         fun prewarm(context: Context) {
+            ensureCompanionState(context)
             Thread {
                 // 305 预热2台：feed 当前页与下一页预载各需一台，
-                // 原只预热1台，预载引擎现冷建文件载入慢一倍
-                repeat(2) {
+                // 原只预热1台，预载引擎现冷建文件载入慢一倍。
+                // 低端档预热1台（TV 无 feed 第二台纯浪费）。
+                repeat(parkLimit()) {
                     synchronized(poolLock) {
-                        if (parkedEngines.size >= 2) return@Thread
+                        if (parkedEngines.size >= parkLimit()) {
+                            return@Thread
+                        }
                     }
                     create(context, object : Listener {})?.release()
                 }
@@ -1544,6 +1716,7 @@ class MpvEngine private constructor(
 
         /** 创建失败（.so 缺失/ABI 不符）返回 null，UI 走恢复链。 */
         fun create(context: Context, listener: Listener): MpvEngine? {
+            ensureCompanionState(context)
             synchronized(poolLock) {
                 parkedEngines.removeLastOrNull()?.let { engine ->
                     engine.parked = false

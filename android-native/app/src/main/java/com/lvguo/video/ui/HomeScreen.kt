@@ -25,6 +25,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -52,11 +53,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed as lazyItemsIndexed
+import androidx.compose.foundation.lazy.staggeredgrid.LazyStaggeredGridState
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.itemsIndexed as staggeredItemsIndexed
@@ -117,7 +120,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.nativeKeyCode
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
@@ -393,19 +402,28 @@ fun DramaCard(
     blurCover: Boolean = false,
     /** 瀑布流可变比例（1.12）：封面按真实比例钳制 0.55–0.9，未到位先 2:3。 */
     variableRatio: Boolean = false,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    var coverAspect by remember(drama.id, variableRatio) {
+    val isTv = LocalIsTv.current
+    // TV 榜单固定 2:3：瀑布流可变高让 D-pad 上下焦点几何
+    // 不可预测，电视上统一行高
+    val effectiveVariableRatio = variableRatio && !isTv
+    var coverAspect by remember(drama.id, effectiveVariableRatio) {
         mutableFloatStateOf(2f / 3f)
     }
     // 对照 iOS DramaCell：VStack spacing 6、封面 2:3 圆角 14
     // （瀑布流 VariableCoverFrame 圆角 10、比例钳制 2:3–16:9）、
-    // 标题 footnote medium 13 预留两行、集数 caption2 11 secondary
-    val coverRadius = if (variableRatio) 10.dp else 14.dp
-    Column(Modifier.tvFocusHighlight(RoundedCornerShape(14.dp)).clickable { onClick() }) {
+    // 标题 footnote medium 13 预留两行、集数 caption2 11 secondary；
+    // TV 三米外看标题放大到 15、副标题 12
+    val coverRadius = if (effectiveVariableRatio) 10.dp else 14.dp
+    Column(
+        modifier.tvFocusHighlight(RoundedCornerShape(14.dp))
+            .clickable { onClick() },
+    ) {
         Box {
-            val ratioCallback = remember(variableRatio) {
-                if (variableRatio) {
+            val ratioCallback = remember(effectiveVariableRatio) {
+                if (effectiveVariableRatio) {
                     { ratio: Float ->
                         coverAspect = ratio.coerceIn(2f / 3f, 16f / 9f)
                     }
@@ -415,7 +433,9 @@ fun DramaCard(
             }
             CoverImage(drama.coverUrl, drama.title,
                 Modifier.fillMaxWidth()
-                    .aspectRatio(if (variableRatio) coverAspect else 2f / 3f)
+                    .aspectRatio(
+                        if (effectiveVariableRatio) coverAspect else 2f / 3f,
+                    )
                     .clip(RoundedCornerShape(coverRadius)),
                 blur = blurCover,
                 onBitmapRatio = ratioCallback)
@@ -428,7 +448,8 @@ fun DramaCard(
         }
         Spacer(Modifier.height(6.dp))
         Text(drama.title.ifBlank { "短剧" }, maxLines = 2, minLines = 2,
-            fontSize = 13.sp, lineHeight = 18.sp,
+            fontSize = if (isTv) 15.sp else 13.sp,
+            lineHeight = if (isTv) 20.sp else 18.sp,
             overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
         val sub = remember(drama.totalEpisodes, drama.score, drama.year) {
             listOf(
@@ -436,7 +457,9 @@ fun DramaCard(
                 drama.score, drama.year,
             ).filter { it.isNotBlank() }.joinToString(" · ")
         }
-        if (sub.isNotBlank()) Text(sub, fontSize = 11.sp, lineHeight = 14.sp,
+        if (sub.isNotBlank()) Text(
+            sub, fontSize = if (isTv) 12.sp else 11.sp,
+            lineHeight = if (isTv) 16.sp else 14.sp,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -575,11 +598,16 @@ private fun HomeSkeletonGrid(columns: Int, topPadding: androidx.compose.ui.unit.
         ),
         label = "skeletonAlpha",
     )
+    val isTv = LocalIsTv.current
     LazyVerticalGrid(
         GridCells.Fixed(columns),
         Modifier.fillMaxSize().graphicsLayer { this.alpha = alpha },
         contentPadding = PaddingValues(
-            start = 16.dp, end = 16.dp, top = topPadding, bottom = 96.dp,
+            start = if (isTv) 8.dp else 16.dp,
+            end = if (isTv) 8.dp else 16.dp,
+            top = topPadding,
+            // TV 无手机悬浮底栏，96 避让白垫改 24
+            bottom = if (isTv) 24.dp else 96.dp,
         ),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -605,6 +633,43 @@ private fun HomeSkeletonGrid(columns: Int, topPadding: androidx.compose.ui.unit.
             }
         }
     }
+}
+
+/**
+ * 网格滚动/焦点恢复缓存（进程级）：进详情/登录/播放时
+ * HomeScreen 整棵销毁，remember 的 LazyGridState 跟着丢，
+ * 返回回顶部、遥控焦点无处落。按源+分类存 state，返回
+ * 原样接回；最后打开的卡 id + 待恢复标记让焦点落回原卡。
+ * 进程被杀不恢复（冷启动回顶部可接受）。
+ */
+private object HomeGridStateCache {
+    val grids = mutableMapOf<String, LazyGridState>()
+    val rankings = mutableMapOf<String, LazyStaggeredGridState>()
+    var searchState: LazyGridState? = null
+    var rowsState: androidx.compose.foundation.lazy.LazyListState? = null
+
+    fun rows(): androidx.compose.foundation.lazy.LazyListState =
+        rowsState ?: androidx.compose.foundation.lazy.LazyListState()
+            .also { rowsState = it }
+    var lastOpenedId: String = ""
+    var restorePending: Boolean = false
+
+    fun grid(key: String): LazyGridState {
+        if (grids.size > 16 && key !in grids) {
+            grids.remove(grids.keys.first())
+        }
+        return grids.getOrPut(key) { LazyGridState() }
+    }
+
+    fun ranking(key: String): LazyStaggeredGridState {
+        if (rankings.size > 8 && key !in rankings) {
+            rankings.remove(rankings.keys.first())
+        }
+        return rankings.getOrPut(key) { LazyStaggeredGridState() }
+    }
+
+    fun search(): LazyGridState =
+        searchState ?: LazyGridState().also { searchState = it }
 }
 
 /** 首页：源名+搜索+分类+推荐流(竖滑一屏一条)/网格，对齐 iOS 2.4.1。 */
@@ -680,6 +745,9 @@ fun HomeScreen(
     searchSuggestions: List<String> = emptyList(),
     onQueryChange: (String) -> Unit = {},
     shortVideoMode: Boolean = false,
+    /** TV tvOS 行式墙：继续观看/收藏行（现有数据，不新增请求）。 */
+    historyDramas: List<UiDrama> = emptyList(),
+    favoriteDramas: List<UiDrama> = emptyList(),
     onShortVideoAction: (UiDrama, String, String, (String) -> Unit) -> Unit =
         { _, _, _, cb -> cb("") },
     // 358 评论/个人页打开上报，主界面藏下方导航栏
@@ -712,6 +780,90 @@ fun HomeScreen(
     var query by remember { mutableStateOf("") }
     val isTv = LocalIsTv.current
     val columns = gridColumns() // span lambda 非 Composable，先捕获列数
+    // TV 短视频全屏：网格选片点开进全屏上下切条（用户拍板，
+    // 不藏开关）；null = 网格态。切源/关短视频模式自动退出
+    var tvShortIndex by remember { mutableStateOf<Int?>(null) }
+    // TV 连切节流：遥控连按上下先记目标条，停按 300ms
+    // 才落定切条。中间条不进组合、不触发 FeedPage 取流/
+    // 预载窗口暴增（保护账号、降取流频次）；手机滑动
+    // 口径不动。单按也走这 300ms，换连按不打源站
+    var tvShortPendingIndex by remember {
+        mutableStateOf<Int?>(null)
+    }
+    var tvShortPauseTick by remember { mutableIntStateOf(0) }
+    var tvShortHint by remember { mutableStateOf(true) }
+    LaunchedEffect(tvShortPendingIndex) {
+        val target = tvShortPendingIndex ?: return@LaunchedEffect
+        delay(300)
+        // 停按期间目标没再变才落定；又按了键则本轮
+        // 被新目标重启（LaunchedEffect 按 key 取消重跑）
+        if (tvShortPendingIndex == target &&
+            tvShortIndex != null && items.isNotEmpty()
+        ) {
+            tvShortIndex = target.coerceIn(0, items.lastIndex)
+            tvShortPendingIndex = null
+        }
+    }
+    LaunchedEffect(shortVideoMode, sourceId) {
+        if (!shortVideoMode) {
+            tvShortIndex = null
+            tvShortPendingIndex = null
+        }
+    }
+    LaunchedEffect(sourceId) {
+        tvShortIndex = null
+        tvShortPendingIndex = null
+    }
+    val tvShortOpen = isTv && shortVideoMode &&
+        tvShortIndex != null && items.isNotEmpty() && !searching
+    // 搜后收键盘（TV）：结果上屏键盘让位，改词再展开
+    var tvSearchKeyboardOpen by remember { mutableStateOf(true) }
+    // 返回落回原卡：进详情前记 id，HomeScreen 重建时消费
+    var restoreFocusId by remember {
+        mutableStateOf(
+            if (HomeGridStateCache.restorePending) {
+                HomeGridStateCache.lastOpenedId
+            } else {
+                ""
+            },
+        )
+    }
+    LaunchedEffect(restoreFocusId) {
+        if (restoreFocusId.isNotEmpty()) {
+            delay(600)
+            restoreFocusId = ""
+            HomeGridStateCache.restorePending = false
+        }
+    }
+    fun openFromHome(drama: UiDrama) {
+        HomeGridStateCache.lastOpenedId = drama.id
+        HomeGridStateCache.restorePending = true
+        onOpenDrama(drama)
+    }
+    fun openCard(drama: UiDrama, index: Int) {
+        if (isTv && shortVideoMode) {
+            tvShortHint = true
+            tvShortPendingIndex = null
+            tvShortIndex = index
+        } else {
+            openFromHome(drama)
+        }
+    }
+    val homeGridState = remember(sourceId, selectedCategoryId) {
+        HomeGridStateCache.grid("$sourceId|$selectedCategoryId")
+    }
+    val rankingGridState = remember(sourceId, selectedRankingBoardId) {
+        HomeGridStateCache.ranking("$sourceId|$selectedRankingBoardId")
+    }
+    val searchGridState = remember { HomeGridStateCache.search() }
+    // TV tvOS 首页：默认 hero + 横向行式墙；点分类进网格浏览，
+    // 页头钮可切回行式。hero 跟随当前聚焦卡（无聚焦用首条，
+    // 数据只用模块现有列表，不合成内容）
+    var tvBrowseGrid by remember(sourceId) { mutableStateOf(false) }
+    var tvHeroDrama by remember(sourceId) {
+        mutableStateOf<UiDrama?>(null)
+    }
+    val tvRowsState = remember { HomeGridStateCache.rows() }
     // 独立搜索页（2.1）：推入式全屏，返回键先退搜索页不退首页
     BackHandler(enabled = searching) { searching = false }
     // 354 首页手势（网格下拉刷新 + 左右滑切类别）：类别/榜单
@@ -993,9 +1145,9 @@ fun HomeScreen(
         // 一行——左源名胶囊、右搜索圆钮；分类胶囊行（推荐/真人剧
         // 等）流模式不显示（切分类走网格模式/资源页），不占布局
         // 高度。网格/搜索模式恢复流内页头+分类行
-        val feedOverlay = !searching && !showRankings &&
+        val feedOverlay = tvShortOpen || (!searching && !showRankings &&
             mode == HomeMode.FEED && !isTv && hasModule &&
-            items.isNotEmpty()
+            items.isNotEmpty())
         val headerButtonSize = if (feedOverlay) 36.dp else 38.dp
         // 305 网格模式顶部改悬浮胶囊（同下方导航栏）：删源名
         // 胶囊/标志/刷新等不起作用或重复控件，分类一排进胶囊
@@ -1015,15 +1167,27 @@ fun HomeScreen(
             }
         }
         @Composable
-        fun HomeHeader() {
+        fun HomeHeader(showTitle: Boolean = true, compact: Boolean = false) {
             // iOS 悬浮页头：h16/top4、源名胶囊高 36、圆钮 36；
             // 流内页头：padding 16、圆钮 38（HomeView floatingHeader
-            // / headerRow）。搜索页有自己的页头，此行整行让位
-            Row(Modifier.fillMaxWidth().padding(
-                start = 16.dp, end = 16.dp,
-                top = if (feedOverlay) 4.dp else 16.dp, bottom = 8.dp,
-            ), verticalAlignment = Alignment.CenterVertically) {
-            if (mode == HomeMode.GRID && !feedOverlay) {
+            // / headerRow）。搜索页有自己的页头，此行整行让位。
+            // TV compact：与分类行并一行，只留圆钮不占整行高
+            Row(
+                (if (compact) Modifier else Modifier.fillMaxWidth())
+                    .padding(
+                        start = if (compact) 8.dp else 16.dp,
+                        end = if (compact) 8.dp else 16.dp,
+                        top = when {
+                            compact -> 2.dp
+                            feedOverlay -> 4.dp
+                            isTv -> 6.dp
+                            else -> 16.dp
+                        },
+                        bottom = if (compact || isTv) 2.dp else 8.dp,
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+            if (showTitle && mode == HomeMode.GRID && !feedOverlay) {
                 // 323 iOS图：左大标题源名，右圆钮
                 Text(
                     sourceName.ifBlank { "绿果视频" },
@@ -1031,7 +1195,7 @@ fun HomeScreen(
                     maxLines = 1,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
-            } else if (sourceName.isNotBlank()) {
+            } else if (showTitle && sourceName.isNotBlank()) {
                 Box(Modifier.height(36.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp, dense = true)
                     .padding(horizontal = 12.dp), contentAlignment = Alignment.Center) {
                     Text(sourceName, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
@@ -1039,7 +1203,7 @@ fun HomeScreen(
                 }
             }
             // 305 去「绿果视频」标志：源名为空时顶行左侧留空
-            Spacer(Modifier.weight(1f))
+            if (!compact) Spacer(Modifier.weight(1f))
             // feed 真全屏顶行只留源胶囊+搜索圆钮（iOS 截图口径），
             // 眼睛/刷新钮只在非 feed 页头出现
             if (!feedOverlay && showBlurButton) {
@@ -1052,6 +1216,7 @@ fun HomeScreen(
             ) {
                 // 推入独立搜索页，每次打开回到最近搜索态（对齐 iOS SearchView）
                 query = ""
+                tvSearchKeyboardOpen = true
                 onResetSearch()
                 searching = true
             }
@@ -1074,31 +1239,33 @@ fun HomeScreen(
             // 搜索回行首的 effect 在 HomeScreen 顶部。
             LazyRow(
                 state = categoryListState,
-                contentPadding = PaddingValues(horizontal = 16.dp),
+                contentPadding = PaddingValues(
+                    horizontal = if (isTv) 8.dp else 16.dp,
+                ),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                // GlassChip 已内置焦点环（线3），外层不再包
+                // tvFocusHighlight，免双环双放大
                 items(chipCategories, key = { "cat:" + it.id }) { c ->
-                    Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
-                        GlassChip(c.name, selected = !showRankings && c.id == selectedCategoryId, dense = true) {
-                            if (!showRankings && c.id == selectedCategoryId) onRefresh()
-                            else { showRankings = false; onCategory(c) }
-                        }
+                    GlassChip(c.name, selected = !showRankings && c.id == selectedCategoryId, dense = true) {
+                        // TV 点分类进网格浏览形态
+                        if (isTv) tvBrowseGrid = true
+                        if (!showRankings && c.id == selectedCategoryId) onRefresh()
+                        else { showRankings = false; onCategory(c) }
                     }
                 }
                 items(chipBoards, key = { "board:" + it.id }) { b ->
-                    Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
-                        GlassChip(
-                            b.name,
-                            selected = showRankings && b.id == selectedRankingBoardId,
-                            dense = true,
-                        ) {
-                            showRankings = true
-                            onSelectRankingBoard(b.id)
-                        }
+                    GlassChip(
+                        b.name,
+                        selected = showRankings && b.id == selectedRankingBoardId,
+                        dense = true,
+                    ) {
+                        showRankings = true
+                        onSelectRankingBoard(b.id)
                     }
                 }
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(if (isTv) 4.dp else 8.dp))
         }
         if (warning.isNotBlank()) {
             // 错误卡 + 重试（对照 iOS stationContent errorText 卡片）
@@ -1122,7 +1289,36 @@ fun HomeScreen(
         }
     Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
-        if (!searching && !feedOverlay) HomeHeader() // 305 网格模式删顶行
+        if (!searching && !feedOverlay) {
+            if (isTv) {
+                // TV 页头与分类并一行：源名 + 分类胶囊 + 搜索钮，
+                // 省一整行高给网格（1080p 多露一行海报）
+                Row(
+                    Modifier.fillMaxWidth()
+                        .padding(start = 16.dp, top = 4.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        sourceName.ifBlank { "绿果视频" },
+                        fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Box(Modifier.weight(1f)) {
+                        // 行式墙时分类行在 hero 下方，页头只留
+                        // 网格浏览时的分类胶囊
+                        if (!shortVideoMode && tvBrowseGrid) HomeChips()
+                    }
+                    GlassChip(
+                        if (tvBrowseGrid) "行式" else "网格",
+                        dense = true,
+                    ) { tvBrowseGrid = !tvBrowseGrid }
+                    HomeHeader(showTitle = false, compact = true)
+                }
+            } else {
+                HomeHeader() // 305 网格模式删顶行
+            }
+        }
         if (searching) {
             // 搜索页头：返回 + 标题（推入式，2.1）
             // iOS SearchView 页边距 16、区块 spacing 16
@@ -1142,11 +1338,21 @@ fun HomeScreen(
                 )
             }
             if (isTv) {
-                // TV 搜索（11.7）：常驻查询行 + 遥控字母键盘，不弹系统键盘
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)
-                    .glassSurface(RoundedCornerShape(16.dp), elevation = 3.dp, dense = true)
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
+                // TV 搜索（11.7）：查询行 + 遥控字母键盘，不弹
+                // 系统键盘。键盘输出大写字母，这里小写归一化
+                // 再喂联想/搜索（拼音首字母口径）；搜后收键盘，
+                // 结果网格占满屏高，点查询行/改词钮再展开
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                        .tvFocusHighlight(RoundedCornerShape(16.dp))
+                        .glassSurface(
+                            RoundedCornerShape(16.dp),
+                            elevation = 3.dp, dense = true,
+                        )
+                        .clickable { tvSearchKeyboardOpen = true }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     LvIconView(LvIcon.SEARCH, size = 20.dp,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.size(10.dp))
@@ -1158,16 +1364,32 @@ fun HomeScreen(
                         } else {
                             MaterialTheme.colorScheme.onSurface
                         },
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!tvSearchKeyboardOpen) {
+                        Text(
+                            "修改关键词", fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+                if (tvSearchKeyboardOpen) {
+                    Spacer(Modifier.height(12.dp))
+                    TvLetterKeyboard(
+                        query = query,
+                        onQueryChange = {
+                            val q = it.lowercase()
+                            query = q
+                            onQueryChange(q)
+                        },
+                        onSearch = {
+                            tvSearchKeyboardOpen = false
+                            onSearch(query.trim().lowercase())
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp),
                     )
                 }
-                Spacer(Modifier.height(12.dp))
-                TvLetterKeyboard(
-                    query = query,
-                    onQueryChange = { query = it; onQueryChange(it) },
-                    onSearch = { onSearch(query.trim()) },
-                    modifier = Modifier.fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                )
                 Spacer(Modifier.height(8.dp))
             } else {
                 // 常驻搜索框：结果滚动时不随内容滚走（2.1）
@@ -1226,8 +1448,10 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     lazyItemsIndexed(searchSuggestions, key = { i, s -> "$i:$s" }) { _, s ->
-                        Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
-                            GlassChip(s, dense = true) { query = s; onSearch(s) }
+                        GlassChip(s, dense = true) {
+                            query = s
+                            tvSearchKeyboardOpen = false
+                            onSearch(s)
                         }
                     }
                 }
@@ -1287,7 +1511,9 @@ fun HomeScreen(
                                             RoundedCornerShape(50),
                                         )
                                         .clickable {
-                                            query = h; onSearch(h)
+                                            query = h
+                                            tvSearchKeyboardOpen = false
+                                            onSearch(h)
                                         }
                                         .padding(horizontal = 10.dp),
                                     contentAlignment = Alignment.Center,
@@ -1299,6 +1525,35 @@ fun HomeScreen(
                                             .style.TextAlign.Center,
                                         modifier = Modifier.widthIn(min = 52.dp),
                                     )
+                                }
+                            }
+                        }
+                    }
+                    // 榜单热词：标题全来自模块 rankings 数据，
+                    // 宿主不合成；TV 上点热词比逐字母打字快
+                    val hotTitles = rankingItems
+                        .map { it.drama.title.trim() }
+                        .filter { it.isNotBlank() }
+                        .distinct().take(12)
+                    if (hotTitles.isNotEmpty()) {
+                        Spacer(Modifier.height(16.dp))
+                        Text(
+                            "榜单热门", fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(
+                            Modifier.fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            hotTitles.forEach { h ->
+                                GlassChip(h, dense = true) {
+                                    query = h
+                                    tvSearchKeyboardOpen = false
+                                    onSearch(h)
                                 }
                             }
                         }
@@ -1350,11 +1605,19 @@ fun HomeScreen(
                         GridCells.Adaptive(96.dp)
                     },
                     Modifier.fillMaxSize(),
+                    state = searchGridState,
                     contentPadding = PaddingValues(
-                        start = 16.dp, end = 16.dp, top = 16.dp, bottom = 96.dp,
+                        start = if (isTv) 8.dp else 16.dp,
+                        end = if (isTv) 8.dp else 16.dp,
+                        top = if (isTv) 8.dp else 16.dp,
+                        bottom = if (isTv) 24.dp else 96.dp,
                     ),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(
+                        if (isTv) 10.dp else 12.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(
+                        if (isTv) 12.dp else 14.dp,
+                    ),
                 ) {
                     if (searchError.isNotBlank()) {
                         // 已有结果时加载更多失败也要看得见、能重试（同 iOS：
@@ -1381,10 +1644,21 @@ fun HomeScreen(
                             }
                         }
                     }
-                    items(searchResults, key = { it.id }) {
-                        DramaCard(it, blurCover = blurCovers) {
-                            onOpenDrama(it)
-                        }
+                    itemsIndexed(searchResults, key = { _, it -> it.id }) {
+                        index, drama ->
+                        DramaCard(
+                            drama, blurCover = blurCovers,
+                            modifier = when {
+                                // 搜后收键盘，焦点落首卡直接选片；
+                                // 返回详情落回原卡
+                                drama.id == restoreFocusId ->
+                                    Modifier.tvInitialFocus(drama.id)
+                                isTv && index == 0 &&
+                                    restoreFocusId.isEmpty() ->
+                                    Modifier.tvInitialFocus(searchQuery)
+                                else -> Modifier
+                            },
+                        ) { openFromHome(drama) }
                     }
                     if (searchHasMore) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
@@ -1415,7 +1689,8 @@ fun HomeScreen(
             }
             return@Column
         }
-        if (!feedOverlay) if (!shortVideoMode) HomeChips() // 305 网格分类进悬浮胶囊
+        // TV 分类已并入页头行，这里只剩手机
+        if (!feedOverlay && !isTv) if (!shortVideoMode) HomeChips()
         // 354 手势容器：只包内容区（胶囊行/页头在外，横滑
         // 胶囊行与内容区横滑切类互不抢；纵向网格滚动照常，
         // 只有滚到顶的向下 overscroll 进下拉刷新）。推荐流
@@ -1516,7 +1791,432 @@ fun HomeScreen(
             Modifier.weight(1f).fillMaxWidth()
                 .then(homeGestureModifier),
         ) {
-        if (showRankings) {
+        if (tvShortOpen) {
+            // TV 短视频全屏上下切条：复用手机 feed 的 FeedPage
+            // （取流/预取/影子预载/单 loading 全同口径），竖视频
+            // pillarbox 居中不拉伸；下一条在底层预载，落定即
+            // 首帧。键位状态机：无 sheet 时上下切条、确认播停、
+            // 左右移焦到覆盖层（评论/头像/关注）、菜单开评论；
+            // 评论/作者 sheet 打开后方向键全放行归 sheet，
+            // BACK 先关 sheet（sheet 自带 BackHandler）再退全屏
+            val shortIndex = (tvShortIndex ?: 0)
+                .coerceIn(0, items.lastIndex)
+            val shortDrama = items[shortIndex]
+            val shortFocus = remember { FocusRequester() }
+            var shortRootFocused by remember { mutableStateOf(false) }
+            val sheetOpen = commentDrama != null || profileDrama != null
+            LaunchedEffect(shortIndex, items.size) {
+                onFeedPageChanged(shortIndex)
+                CoverLoader.prefetch(
+                    (shortIndex - 1..shortIndex + 3).mapNotNull {
+                        items.getOrNull(it)?.coverUrl
+                    },
+                )
+            }
+            LaunchedEffect(sheetOpen) {
+                if (!sheetOpen) {
+                    delay(60)
+                    runCatching { shortFocus.requestFocus() }
+                }
+            }
+            BackHandler(enabled = !sheetOpen) {
+                HomeGridStateCache.lastOpenedId = shortDrama.id
+                HomeGridStateCache.restorePending = true
+                restoreFocusId = shortDrama.id
+                tvShortPendingIndex = null
+                tvShortIndex = null
+            }
+            BoxWithConstraints(
+                Modifier.fillMaxSize().background(Color.Black)
+                    .focusRequester(shortFocus)
+                    .onFocusChanged { shortRootFocused = it.isFocused }
+                    .focusable()
+                    .onPreviewKeyEvent { event ->
+                        if (sheetOpen ||
+                            event.type != KeyEventType.KeyDown
+                        ) {
+                            return@onPreviewKeyEvent false
+                        }
+                        when (event.nativeKeyCode) {
+                            android.view.KeyEvent.KEYCODE_DPAD_DOWN,
+                            android.view.KeyEvent.KEYCODE_CHANNEL_DOWN,
+                            android.view.KeyEvent.KEYCODE_PAGE_DOWN -> {
+                                tvShortHint = false
+                                // 连切节流：只累计目标条，
+                                // 停按 300ms 后落定（见
+                                // tvShortPendingIndex），中间条
+                                // 不取流
+                                val base = tvShortPendingIndex
+                                    ?: shortIndex
+                                if (base < items.lastIndex) {
+                                    tvShortPendingIndex = base + 1
+                                }
+                                true
+                            }
+                            android.view.KeyEvent.KEYCODE_DPAD_UP,
+                            android.view.KeyEvent.KEYCODE_CHANNEL_UP,
+                            android.view.KeyEvent.KEYCODE_PAGE_UP -> {
+                                tvShortHint = false
+                                val base = tvShortPendingIndex
+                                    ?: shortIndex
+                                if (base > 0) {
+                                    tvShortPendingIndex = base - 1
+                                }
+                                true
+                            }
+                            android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+                            android.view.KeyEvent.KEYCODE_ENTER,
+                            android.view.KeyEvent.KEYCODE_SPACE,
+                            android.view.KeyEvent
+                                .KEYCODE_MEDIA_PLAY_PAUSE -> {
+                                // 焦点在覆盖层按钮上时确认归按钮
+                                if (shortRootFocused) {
+                                    tvShortPauseTick++
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            android.view.KeyEvent.KEYCODE_MENU -> {
+                                // 开评论即取消未落定的切条，
+                                // 免得 sheet 底下换条串评论
+                                tvShortPendingIndex = null
+                                commentDrama = shortDrama
+                                true
+                            }
+                            else -> false
+                        }
+                    },
+            ) {
+                val pageHeight = maxHeight
+                // 下一条底层预载（不抢焦点、不出声）
+                items.getOrNull(shortIndex + 1)?.let { next ->
+                    Box(
+                        Modifier.fillMaxSize()
+                            .focusProperties { canFocus = false },
+                    ) {
+                        FeedPage(
+                            drama = next,
+                            pageHeight = pageHeight,
+                            isCurrent = false,
+                            isNext = true,
+                            feedActive = feedActive,
+                            blurCover = blurCovers,
+                            variantList = FeedVariantList(
+                                feedVariants[next.id].orEmpty(),
+                            ),
+                            resolveError = feedErrors[next.id] ?: "",
+                            resolving = next.id in feedLoadingIds,
+                            onPlayFeed = onPlayFeed,
+                            onOpenDrama = { openFromHome(it) },
+                            onRetry = { onFeedRetry(next) },
+                            onProgress = { pos, dur ->
+                                onFeedProgress(next, pos, dur)
+                            },
+                            shortVideoMode = true,
+                            tvPillarbox = true,
+                        )
+                    }
+                }
+                FeedPage(
+                    drama = shortDrama,
+                    pageHeight = pageHeight,
+                    isCurrent = true,
+                    isNext = false,
+                    feedActive = feedActive,
+                    blurCover = blurCovers,
+                    variantList = FeedVariantList(
+                        feedVariants[shortDrama.id].orEmpty(),
+                    ),
+                    resolveError = feedErrors[shortDrama.id] ?: "",
+                    resolving = shortDrama.id in feedLoadingIds,
+                    onPlayFeed = onPlayFeed,
+                    onOpenDrama = { openFromHome(it) },
+                    onRetry = { onFeedRetry(shortDrama) },
+                    onFirstFrame = { onFeedFirstFrame(shortDrama.id) },
+                    onProgress = { pos, dur ->
+                        onFeedProgress(shortDrama, pos, dur)
+                    },
+                    shortVideoMode = true,
+                    tvPillarbox = true,
+                    pauseToggleTick = tvShortPauseTick,
+                )
+                val followingNow = shortOverrides[shortDrama.id]
+                    ?: shortDrama.followingAuthor
+                ShortVideoOverlay(
+                    drama = shortDrama,
+                    following = followingNow,
+                    commentCount = maxOf(
+                        shortDrama.commentCount,
+                        commentTotals[shortDrama.id] ?: 0L,
+                    ),
+                    navHidden = sheetOpen,
+                    tvMode = true,
+                    onComment = {
+                        tvShortPendingIndex = null
+                        commentDrama = shortDrama
+                    },
+                    onProfile = {
+                        tvShortPendingIndex = null
+                        profileDrama = shortDrama
+                    },
+                    onFollowAuthor = {
+                        val next = !followingNow
+                        shortOverrides = shortOverrides +
+                            (shortDrama.id to next)
+                        onShortVideoAction(
+                            shortDrama, "followAuthor",
+                            "{\"follow\":" + next + "}",
+                        ) {}
+                    },
+                )
+                if (tvShortHint) {
+                    Text(
+                        "上下键切条 · 确认暂停 · 右键到评论/关注 · 返回退出",
+                        color = Color.White.copy(alpha = 0.75f),
+                        fontSize = 14.sp,
+                        modifier = Modifier.align(Alignment.TopCenter)
+                            .padding(top = 20.dp)
+                            .background(
+                                Color.Black.copy(alpha = 0.45f),
+                                RoundedCornerShape(50),
+                            )
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+            }
+        } else if (isTv && !tvBrowseGrid && !showRankings &&
+            items.isNotEmpty() && hasModule
+        ) {
+            // TV tvOS 首页：hero 大海报（聚焦条/首条）+ 分类行
+            // + 横向行式海报墙。继续观看/收藏只在非短视频模式
+            // 出现（短剧/短视频严格区分不串行）；行数据全是
+            // 现有列表，不新增源请求、不合成分类
+            val hero = tvHeroDrama?.takeIf { h ->
+                items.any { it.id == h.id } ||
+                    historyDramas.any { it.id == h.id } ||
+                    favoriteDramas.any { it.id == h.id }
+            } ?: items.first()
+            LazyColumn(
+                state = tvRowsState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 32.dp),
+                verticalArrangement = Arrangement.spacedBy(22.dp),
+            ) {
+                item(key = "tv-hero") {
+                    Box(
+                        Modifier.fillMaxWidth().height(300.dp)
+                            .clip(RoundedCornerShape(20.dp)),
+                    ) {
+                        CoverImage(
+                            hero.coverUrl, hero.title,
+                            Modifier.fillMaxSize(),
+                            blur = blurCovers, maxPixelSize = 1080,
+                        )
+                        Box(
+                            Modifier.fillMaxSize().drawWithCache {
+                                val brush = Brush.verticalGradient(
+                                    listOf(
+                                        Color.Transparent,
+                                        Color.Black.copy(alpha = 0.88f),
+                                    ),
+                                    startY = size.height * 0.35f,
+                                    endY = size.height,
+                                )
+                                onDrawBehind { drawRect(brush) }
+                            },
+                        )
+                        Column(
+                            Modifier.align(Alignment.BottomStart)
+                                .fillMaxWidth(0.72f)
+                                .padding(start = 32.dp, bottom = 26.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                hero.title.ifBlank { "短剧" },
+                                color = Color.White, fontSize = 36.sp,
+                                lineHeight = 42.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val heroMeta = listOf(
+                                hero.score.takeIf { it.isNotBlank() }
+                                    ?.let { "评分 $it" } ?: "",
+                                hero.year,
+                                if (hero.totalEpisodes > 0) {
+                                    "共 ${hero.totalEpisodes} 集"
+                                } else {
+                                    ""
+                                },
+                                hero.author.takeIf { it.isNotBlank() }
+                                    ?.let { "@$it" } ?: "",
+                            ).filter { it.isNotBlank() }
+                                .joinToString(" · ")
+                            if (heroMeta.isNotBlank()) {
+                                Text(
+                                    heroMeta, color = Color.White
+                                        .copy(alpha = 0.85f),
+                                    fontSize = 15.sp, maxLines = 1,
+                                )
+                            }
+                            val heroDesc = hero.desc
+                                .ifBlank { hero.tags.joinToString(" · ") }
+                            if (heroDesc.isNotBlank()) {
+                                Text(
+                                    heroDesc, color = Color.White
+                                        .copy(alpha = 0.88f),
+                                    fontSize = 15.sp, lineHeight = 21.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Row(
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(12.dp),
+                            ) {
+                                Box(
+                                    Modifier.tvFocusHighlight(
+                                        RoundedCornerShape(50),
+                                    ).clip(RoundedCornerShape(50))
+                                        .background(Color.White)
+                                        .clickable {
+                                            val idx = items.indexOfFirst {
+                                                it.id == hero.id
+                                            }
+                                            if (shortVideoMode &&
+                                                idx >= 0
+                                            ) {
+                                                openCard(hero, idx)
+                                            } else {
+                                                onPlayFeed(hero, 0L)
+                                            }
+                                        }
+                                        .padding(
+                                            horizontal = 28.dp,
+                                            vertical = 12.dp,
+                                        ),
+                                ) {
+                                    Text(
+                                        "▶ 播放", color = Color.Black,
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                                Box(
+                                    Modifier.tvFocusHighlight(
+                                        RoundedCornerShape(50),
+                                    ).clip(RoundedCornerShape(50))
+                                        .background(
+                                            Color.White.copy(alpha = 0.22f),
+                                        )
+                                        .clickable { openFromHome(hero) }
+                                        .padding(
+                                            horizontal = 28.dp,
+                                            vertical = 12.dp,
+                                        ),
+                                ) {
+                                    Text(
+                                        "详情", color = Color.White,
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!shortVideoMode) {
+                    item(key = "tv-chips") { HomeChips() }
+                }
+                // 行式墙：一行一个 LazyRow，卡宽 152dp，
+                // 聚焦放大浮起并把 hero 切到聚焦条
+                fun rowItems(
+                    title: String,
+                    dramas: List<UiDrama>,
+                    open: (UiDrama, Int) -> Unit,
+                ): List<Pair<String, @Composable () -> Unit>> =
+                    if (dramas.isEmpty()) {
+                        emptyList()
+                    } else {
+                        listOf(
+                            title to {
+                                Column(
+                                    verticalArrangement =
+                                        Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Text(
+                                        title, fontSize = 20.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier
+                                            .padding(start = 8.dp),
+                                    )
+                                    LazyRow(
+                                        contentPadding = PaddingValues(
+                                            horizontal = 8.dp,
+                                            vertical = 10.dp,
+                                        ),
+                                        horizontalArrangement =
+                                            Arrangement.spacedBy(16.dp),
+                                    ) {
+                                        lazyItemsIndexed(
+                                            dramas,
+                                            key = { _, d -> d.id },
+                                        ) { index, drama ->
+                                            DramaCard(
+                                                drama,
+                                                blurCover = blurCovers,
+                                                modifier = Modifier
+                                                    .width(152.dp)
+                                                    .onFocusChanged {
+                                                        if (it.hasFocus) {
+                                                            tvHeroDrama =
+                                                                drama
+                                                        }
+                                                    }
+                                                    .then(
+                                                        if (drama.id ==
+                                                            restoreFocusId
+                                                        ) {
+                                                            Modifier
+                                                                .tvInitialFocus(
+                                                                    drama.id,
+                                                                )
+                                                        } else {
+                                                            Modifier
+                                                        },
+                                                    ),
+                                            ) { open(drama, index) }
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    }
+                val tvRows = mutableListOf<
+                    Pair<String, @Composable () -> Unit>,
+                >()
+                if (!shortVideoMode) {
+                    tvRows += rowItems("继续观看", historyDramas) {
+                        drama, _ -> openFromHome(drama)
+                    }
+                    tvRows += rowItems("收藏", favoriteDramas) {
+                        drama, _ -> openFromHome(drama)
+                    }
+                }
+                tvRows += rowItems(
+                    if (shortVideoMode) {
+                        "短视频推荐"
+                    } else {
+                        chipCategories.firstOrNull {
+                            it.id == selectedCategoryId
+                        }?.name?.let { "$it · 推荐" } ?: "推荐"
+                    },
+                    items,
+                ) { drama, index -> openCard(drama, index) }
+                items(tvRows, key = { it.first }) { row -> row.second() }
+            }
+        } else if (showRankings) {
             when {
                 rankingLoading && rankingItems.isEmpty() -> Column(
                     Modifier.fillMaxSize(),
@@ -1540,9 +2240,17 @@ fun HomeScreen(
                     })
                 else -> LazyVerticalStaggeredGrid(
                     StaggeredGridCells.Fixed(columns), Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp), // 305 避悬浮胶囊
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalItemSpacing = 18.dp) {
+                    state = rankingGridState,
+                    contentPadding = PaddingValues(
+                        start = if (isTv) 8.dp else 16.dp,
+                        end = if (isTv) 8.dp else 16.dp,
+                        top = if (isTv) 6.dp else 12.dp,
+                        bottom = if (isTv) 24.dp else 96.dp,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(
+                        if (isTv) 10.dp else 12.dp,
+                    ),
+                    verticalItemSpacing = if (isTv) 12.dp else 18.dp) {
                     staggeredItemsIndexed(rankingItems, key = { _, it -> it.drama.id }) { index, item ->
                         LaunchedEffect(index, rankingItems.size, rankingHasMore, rankingLoading) {
                             if (rankingHasMore && !rankingLoading &&
@@ -1561,8 +2269,17 @@ fun HomeScreen(
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.padding(bottom = 4.dp),
                             )
-                            DramaCard(item.drama, blurCover = blurCovers,
-                                variableRatio = true) { onOpenDrama(item.drama) }
+                            DramaCard(
+                                item.drama, blurCover = blurCovers,
+                                variableRatio = true,
+                                modifier = if (
+                                    item.drama.id == restoreFocusId
+                                ) {
+                                    Modifier.tvInitialFocus(item.drama.id)
+                                } else {
+                                    Modifier
+                                },
+                            ) { openFromHome(item.drama) }
                         }
                     }
                 }
@@ -1859,13 +2576,19 @@ fun HomeScreen(
                     GridCells.Adaptive(96.dp)
                 },
                 Modifier.fillMaxSize(),
+                state = homeGridState,
                 contentPadding = PaddingValues(
-                    start = 16.dp, end = 16.dp,
-                    top = 8.dp, // 305 避悬浮胶囊
-                    bottom = 96.dp,
+                    start = if (isTv) 8.dp else 16.dp,
+                    end = if (isTv) 8.dp else 16.dp,
+                    top = if (isTv) 4.dp else 8.dp, // 305 避悬浮胶囊
+                    bottom = if (isTv) 24.dp else 96.dp,
                 ),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(
+                    if (isTv) 10.dp else 12.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(
+                    if (isTv) 12.dp else 14.dp,
+                ),
             ) {
                 itemsIndexed(items, key = { _, it -> it.id }) { index, drama ->
                     // 分页提前量（对齐 iOS）：滚到距尾部约两行就预拉下一页
@@ -1880,9 +2603,14 @@ fun HomeScreen(
                             onLoadMore()
                         }
                     }
-                    DramaCard(drama, blurCover = blurCovers) {
-                        onOpenDrama(drama)
-                    }
+                    DramaCard(
+                        drama, blurCover = blurCovers,
+                        modifier = if (drama.id == restoreFocusId) {
+                            Modifier.tvInitialFocus(drama.id)
+                        } else {
+                            Modifier
+                        },
+                    ) { openCard(drama, index) }
                 }
                 if (hasMore) item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(Modifier.fillMaxWidth(), Alignment.Center) {
@@ -2032,6 +2760,11 @@ private fun FeedPage(
     onFirstFrame: () -> Unit = {},
     /** 357 短视频模式：去掉最下面第几集块，不串短剧元素。 */
     shortVideoMode: Boolean = false,
+    /** TV 短视频全屏：竖视频 pillarbox 居中 + 模糊衬底，
+     *  FIT 不裁切不拉伸（手机竖滑流仍 ZOOM 填满不变）。 */
+    tvPillarbox: Boolean = false,
+    /** TV 确认键播停信号：计数变化即翻转暂停态。 */
+    pauseToggleTick: Int = 0,
 ) {
     val variants = variantList.items
     val context = LocalContext.current
@@ -2166,6 +2899,9 @@ private fun FeedPage(
         }
     }
     var userPaused by remember(drama.id) { mutableStateOf(false) }
+    LaunchedEffect(pauseToggleTick) {
+        if (pauseToggleTick > 0) userPaused = !userPaused
+    }
     var lifecycleResumed by remember { mutableStateOf(true) }
     // 进度只在点「播放」/离开时读，不参与重组
     val positionMs = remember(drama.id) { mutableLongStateOf(0L) }
@@ -2561,6 +3297,18 @@ private fun FeedPage(
         Modifier.fillMaxWidth().height(pageHeight)
             .background(Color.Black)
     ) {
+        if (tvPillarbox) {
+            // tvOS 式 pillarbox：封面模糊铺满 + 深色压暗作
+            // 两侧衬底，竖视频 FIT 居中不拉伸不裁切
+            CoverImage(
+                drama.coverUrl, drama.title, Modifier.fillMaxSize(),
+                blur = true, maxPixelSize = 512,
+            )
+            Box(
+                Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.55f)),
+            )
+        }
         // 262 海报单层（旧版底层+覆盖层双份全屏解码绘制，
         // 首帧后底层仍在视频下每帧合成）：当前页首帧前覆盖
         // 层挡 surface 黑洞、首帧到即撤；非当前/无播放器页
@@ -2578,8 +3326,11 @@ private fun FeedPage(
                     engine = mpvEngine,
                     // 横版 fit 完整显示（panscan=0 留黑边，
                     // 同播放页自动档）；竖版 fill 裁切填满不变
-                    aspectMode = if (isLandscapeVideo) "fit"
-                    else "fill",
+                    aspectMode = if (tvPillarbox || isLandscapeVideo) {
+                        "fit"
+                    } else {
+                        "fill"
+                    },
                     modifier = Modifier.fillMaxSize().clickable {
                         handleSurfaceTap()
                     },
@@ -2598,7 +3349,7 @@ private fun FeedPage(
                         setResizeMode(
                             // 横版 FIT 完整显示留黑边（同播放页
                             // 自动档）；竖版 ZOOM 裁切填满不变
-                            if (isLandscapeVideo) {
+                            if (tvPillarbox || isLandscapeVideo) {
                                 AspectRatioFrameLayout.RESIZE_MODE_FIT
                             } else {
                                 AspectRatioFrameLayout.RESIZE_MODE_ZOOM
@@ -2612,7 +3363,7 @@ private fun FeedPage(
                 update = {
                     if (it.player !== player) it.player = player
                     it.setResizeMode(
-                        if (isLandscapeVideo) {
+                        if (tvPillarbox || isLandscapeVideo) {
                             AspectRatioFrameLayout.RESIZE_MODE_FIT
                         } else {
                             AspectRatioFrameLayout.RESIZE_MODE_ZOOM
@@ -2813,7 +3564,8 @@ private fun ShortRailButton(
     )
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier.clickable { onClick() }.padding(vertical = 4.dp),
+        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(16.dp))
+            .clickable { onClick() }.padding(vertical = 4.dp),
     ) {
         Box(
             Modifier.size(48.dp)
@@ -2845,6 +3597,8 @@ private fun ShortVideoOverlay(
     navHidden: Boolean = false,
     // 362 评论数以接口 total 回填为准（条目数会假 0）
     commentCount: Long = drama.commentCount,
+    /** TV 全屏形态：无底栏下沉、边距/字号放大、焦点可达。 */
+    tvMode: Boolean = false,
 ) {
     // 357：删红心/收藏/分享；头像放左下作者行（点进个人页），
     // 关注胶囊紧跟作者名保留，右侧只留评论。
@@ -2858,6 +3612,7 @@ private fun ShortVideoOverlay(
     LaunchedEffect(Unit) { entered = true }
     val sink by animateDpAsState(
         targetValue = when {
+            tvMode -> 0.dp
             navHidden -> 76.dp
             entered -> 36.dp
             else -> 0.dp
@@ -2869,7 +3624,10 @@ private fun ShortVideoOverlay(
         Column(
             Modifier.align(Alignment.BottomEnd)
                 .navigationBarsPadding()
-                .padding(end = 10.dp, bottom = 110.dp - sink),
+                .padding(
+                    end = if (tvMode) 40.dp else 10.dp,
+                    bottom = if (tvMode) 64.dp else 110.dp - sink,
+                ),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             ShortRailButton("💬", commentCount, false, onComment)
@@ -2877,7 +3635,11 @@ private fun ShortVideoOverlay(
         Column(
             Modifier.align(Alignment.BottomStart)
                 .navigationBarsPadding()
-                .padding(start = 16.dp, end = 84.dp, bottom = 96.dp - sink),
+                .padding(
+                    start = if (tvMode) 48.dp else 16.dp,
+                    end = if (tvMode) 160.dp else 84.dp,
+                    bottom = if (tvMode) 48.dp else 96.dp - sink,
+                ),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
@@ -2885,7 +3647,9 @@ private fun ShortVideoOverlay(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Box(
-                    Modifier.size(44.dp).clip(RoundedCornerShape(50))
+                    Modifier.size(if (tvMode) 52.dp else 44.dp)
+                        .tvFocusHighlight(RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(50))
                         .border(2.dp, Color.White, RoundedCornerShape(50))
                         .clickable { onProfile() },
                 ) {
@@ -2897,14 +3661,17 @@ private fun ShortVideoOverlay(
                 if (drama.author.isNotBlank()) {
                     Text(
                         "@" + drama.author, color = Color.White,
-                        fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                        fontSize = if (tvMode) 19.sp else 17.sp,
+                        fontWeight = FontWeight.Bold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
+                            .tvFocusHighlight(RoundedCornerShape(8.dp))
                             .clickable { onProfile() },
                     )
                 }
                 Box(
-                    Modifier.clip(RoundedCornerShape(50))
+                    Modifier.tvFocusHighlight(RoundedCornerShape(50))
+                        .clip(RoundedCornerShape(50))
                         .background(
                             if (following) {
                                 Color.White.copy(alpha = 0.25f)
@@ -2913,11 +3680,15 @@ private fun ShortVideoOverlay(
                             },
                         )
                         .clickable { onFollowAuthor() }
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                        .padding(
+                            horizontal = if (tvMode) 20.dp else 14.dp,
+                            vertical = if (tvMode) 9.dp else 6.dp,
+                        ),
                 ) {
                     Text(
                         if (following) "已关注" else "关注",
-                        color = Color.White, fontSize = 13.sp,
+                        color = Color.White,
+                        fontSize = if (tvMode) 15.sp else 13.sp,
                         fontWeight = FontWeight.SemiBold, maxLines = 1,
                     )
                 }
@@ -2925,7 +3696,9 @@ private fun ShortVideoOverlay(
             val caption = drama.desc.ifBlank { drama.title }
             if (caption.isNotBlank()) {
                 Text(
-                    caption, color = Color.White, fontSize = 15.sp,
+                    caption, color = Color.White,
+                    fontSize = if (tvMode) 17.sp else 15.sp,
+                    lineHeight = if (tvMode) 24.sp else 20.sp,
                     maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -2942,6 +3715,7 @@ private fun ShortSheetShell(
 ) {
     var visible by remember { mutableStateOf(true) }
     val scope = rememberCoroutineScope()
+    val isTv = LocalIsTv.current
     fun close() {
         if (!visible) return
         visible = false
@@ -2956,6 +3730,8 @@ private fun ShortSheetShell(
     Box(
         Modifier.fillMaxSize()
             .background(Color.Black.copy(alpha = 0.35f))
+            // 遮罩只吃触摸不抢遥控焦点，方向键归 sheet 内容
+            .focusProperties { canFocus = false }
             .clickable { close() },
     ) {
         AnimatedVisibility(
@@ -2965,8 +3741,15 @@ private fun ShortSheetShell(
             exit = slideOutVertically(tween(220)) { it } + fadeOut(tween(180)),
         ) {
         Column(
-            Modifier.fillMaxWidth()
-                .fillMaxHeight(if (fullScreen) 1f else 0.62f)
+            Modifier
+                .fillMaxWidth(if (isTv && !fullScreen) 0.62f else 1f)
+                .fillMaxHeight(
+                    when {
+                        fullScreen -> 1f
+                        isTv -> 0.86f
+                        else -> 0.62f
+                    },
+                )
                 .then(
                     if (fullScreen) Modifier.statusBarsPadding()
                     else Modifier,
@@ -2987,7 +3770,12 @@ private fun ShortSheetShell(
                     title, fontSize = 16.sp, fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = { close() }) { Text("关闭") }
+                TextButton(
+                    onClick = { close() },
+                    modifier = Modifier
+                        .tvFocusHighlight(RoundedCornerShape(50))
+                        .tvInitialFocus(title),
+                ) { Text("关闭") }
             }
             content()
         }
@@ -3025,6 +3813,7 @@ private fun ShortCommentSheet(
     var replyToId by remember(drama.id) { mutableStateOf("") }
     var replyToName by remember(drama.id) { mutableStateOf("") }
     val listState = rememberLazyListState()
+    val isTv = LocalIsTv.current
 
     fun retryHint(obj: org.json.JSONObject): String {
         val retryMs = obj.optLong("retryAfterMs")
@@ -3197,7 +3986,9 @@ private fun ShortCommentSheet(
                 }
             }
         }
-        if (replyToId.isNotBlank()) {
+        // TV 回复钮已隐藏（见 ShortCommentRow），回复目标行
+        // 同步不摆，免得只剩取消钮的死胡同；手机不变
+        if (!isTv && replyToId.isNotBlank()) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3213,7 +4004,10 @@ private fun ShortCommentSheet(
                 }) { Text("取消") }
             }
         }
-        Row(
+        // TV 无系统 IME 可靠通路：评论只读，发表输入行与
+        // 回复钮一并隐藏（手机端不变），焦点不陷进文本框、
+        // 也不落到点了没下文的回复钮上
+        if (!isTv) Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -3324,6 +4118,9 @@ private fun ShortCommentRow(
     onReply: (String, String) -> Unit,
 ) {
     val c = comment
+    // TV 评论只读：发表行已隐藏，回复钮同步藏（点了只会
+    // 设回复目标、无处发表，纯死胡同）；手机不变
+    val isTv = LocalIsTv.current
     // 359 评论头像保留且可点：进评论者个人页
     val commenterSec = c.optString("authorSecUid")
         .ifEmpty { c.optString("authorId") }
@@ -3347,7 +4144,9 @@ private fun ShortCommentRow(
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Box(
-                Modifier.size(36.dp).clip(RoundedCornerShape(50))
+                Modifier.size(36.dp)
+                    .tvFocusHighlight(RoundedCornerShape(50))
+                    .clip(RoundedCornerShape(50))
                     .clickable { openCommenter() },
             ) {
                 CoverImage(
@@ -3362,7 +4161,9 @@ private fun ShortCommentRow(
                     c.optString("nickname").ifEmpty { "抖音用户" },
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.clickable { openCommenter() },
+                    modifier = Modifier
+                        .tvFocusHighlight(RoundedCornerShape(6.dp))
+                        .clickable { openCommenter() },
                 )
                 if (c.optString("text").isNotBlank()) {
                     Text(c.optString("text"), fontSize = 15.sp)
@@ -3427,14 +4228,16 @@ private fun ShortCommentRow(
                                 .onSurfaceVariant,
                         )
                     }
-                    if (depth == 0) {
+                    if (depth == 0 && !isTv) {
                         val commentId = c.optString("id")
                             .ifEmpty { c.optString("commentId") }
                         Text(
                             "回复", fontSize = 12.sp,
                             color = MaterialTheme.colorScheme
                                 .onSurfaceVariant,
-                            modifier = Modifier.clickable {
+                            modifier = Modifier
+                                .tvFocusHighlight(RoundedCornerShape(6.dp))
+                                .clickable {
                                 if (commentId.isNotBlank()) {
                                     onReply(
                                         commentId,
@@ -3591,7 +4394,8 @@ private fun ShortProfileSheet(
             fontSize = 15.sp, fontWeight = FontWeight.Bold,
         )
         LazyVerticalGrid(
-            GridCells.Fixed(3), Modifier.weight(1f),
+            GridCells.Fixed(if (LocalIsTv.current) 6 else 3),
+            Modifier.weight(1f),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
             contentPadding = PaddingValues(top = 8.dp, bottom = 16.dp),
@@ -3599,6 +4403,7 @@ private fun ShortProfileSheet(
             items(works, key = { it.id.ifEmpty { it.sourceId } }) { work ->
                 Box(
                     Modifier.aspectRatio(0.75f)
+                        .tvFocusHighlight(RoundedCornerShape(6.dp))
                         .clip(RoundedCornerShape(6.dp))
                         .clickable { onOpenDrama(work) },
                 ) {

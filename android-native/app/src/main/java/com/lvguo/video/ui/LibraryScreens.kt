@@ -15,6 +15,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -33,6 +35,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -64,6 +67,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.focusGroup
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -229,7 +239,8 @@ private fun PageHeader(title: String, action: String? = null, onAction: () -> Un
             TextButton(
                 onClick = onAction,
                 modifier = Modifier.align(Alignment.CenterEnd)
-                    .offset(x = 12.dp),
+                    .offset(x = 12.dp)
+                    .tvFocusHighlight(RoundedCornerShape(50)),
             ) {
                 Text(
                     action, fontSize = 14.sp,
@@ -292,7 +303,8 @@ private fun SearchCapsule(query: String, onQueryChange: (String) -> Unit) {
 @Composable
 private fun ContinueCapsule(onClick: () -> Unit) {
     Box(
-        Modifier.clip(RoundedCornerShape(50)).clickable { onClick() }
+        Modifier.tvFocusHighlight(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(50)).clickable { onClick() }
             .background(Color.Black.copy(alpha = 0.72f))
             .padding(horizontal = 9.dp, vertical = 4.dp),
     ) {
@@ -325,12 +337,20 @@ private fun PosterBadge(
     icon: LvIcon,
     tint: Color,
     modifier: Modifier = Modifier,
+    clickable: Boolean = true,
     onClick: () -> Unit,
 ) {
     Box(
         modifier.size(28.dp).clip(CircleShape)
             .background(Color.Black.copy(alpha = 0.45f))
-            .clickable { onClick() },
+            .then(
+                if (clickable) {
+                    Modifier.tvFocusHighlight(CircleShape)
+                        .clickable { onClick() }
+                } else {
+                    Modifier
+                },
+            ),
         contentAlignment = Alignment.Center,
     ) {
         LvIconView(icon, size = 15.dp, tint = tint)
@@ -342,6 +362,7 @@ private fun PosterBadge(
  * 深胶囊、左上星标（收藏金星 / 未藏白星，点按切换）、右上删除；
  * 下方标题单行省略、看到第 X 集灰字、来源胶囊。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PosterGridCell(
     title: String,
@@ -356,11 +377,80 @@ private fun PosterGridCell(
     onDelete: () -> Unit,
     // 282 继续播放胶囊直达播放器，格子点击仍进详情
     onContinue: () -> Unit = onOpen,
+    requestInitialFocus: Boolean = false,
+    initialFocusKey: Any? = Unit,
 ) {
+    val isTv = LocalIsTv.current
+    var showTvMenu by remember { mutableStateOf(false) }
+    if (showTvMenu) {
+        // TV 格子菜单：收藏/继续播放/删除收进弹窗，格子本身
+        // 只打开详情，遥控焦点不钻 28dp 角标
+        GlassAlertDialog(
+            onDismissRequest = { showTvMenu = false },
+            title = { Text(title) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    AccountCapsule(
+                        if (favorite) "取消收藏" else "收藏",
+                        dark = false,
+                    ) {
+                        showTvMenu = false
+                        onToggleFavorite()
+                    }
+                    AccountCapsule("继续播放", dark = true) {
+                        showTvMenu = false
+                        onContinue()
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showTvMenu = false
+                    onDelete()
+                }) {
+                    Text(
+                        "删除",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTvMenu = false }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
     Column(
         Modifier.tvFocusHighlight(RoundedCornerShape(16.dp))
+            .then(
+                if (requestInitialFocus) {
+                    Modifier.tvInitialFocus(initialFocusKey)
+                } else {
+                    Modifier
+                },
+            )
+            .onPreviewKeyEvent { event ->
+                if (isTv && event.type == KeyEventType.KeyDown &&
+                    event.key == Key.Menu
+                ) {
+                    showTvMenu = true
+                    true
+                } else {
+                    false
+                }
+            }
             .clip(RoundedCornerShape(16.dp))
-            .clickable { onOpen() },
+            .then(
+                if (isTv) {
+                    Modifier.combinedClickable(
+                        onClick = { onOpen() },
+                        onLongClick = { showTvMenu = true },
+                    )
+                } else {
+                    Modifier.clickable { onOpen() }
+                },
+            ),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Box(
@@ -382,21 +472,34 @@ private fun PosterGridCell(
                     )
                 }
             }
-            PosterBadge(
-                if (favorite) LvIcon.STAR_FILL else LvIcon.STAR,
-                if (favorite) Color(0xFFFFC02E) else Color.White,
-                Modifier.align(Alignment.TopStart)
-                    .padding(start = 6.dp, top = 6.dp),
-            ) { onToggleFavorite() }
-            PosterBadge(
-                LvIcon.CLOSE, Color.White,
-                Modifier.align(Alignment.TopEnd)
-                    .padding(end = 6.dp, top = 6.dp),
-            ) { onDelete() }
-            Box(
-                Modifier.align(Alignment.BottomEnd)
-                    .padding(end = 6.dp, bottom = 6.dp),
-            ) { ContinueCapsule(onContinue) }
+            if (isTv) {
+                // TV 只留收藏状态星标（不可聚焦），删除/收藏/
+                // 继续播放走长按确认或菜单键弹窗
+                if (favorite) {
+                    PosterBadge(
+                        LvIcon.STAR_FILL, Color(0xFFFFC02E),
+                        Modifier.align(Alignment.TopStart)
+                            .padding(start = 6.dp, top = 6.dp),
+                        clickable = false,
+                    ) {}
+                }
+            } else {
+                PosterBadge(
+                    if (favorite) LvIcon.STAR_FILL else LvIcon.STAR,
+                    if (favorite) Color(0xFFFFC02E) else Color.White,
+                    Modifier.align(Alignment.TopStart)
+                        .padding(start = 6.dp, top = 6.dp),
+                ) { onToggleFavorite() }
+                PosterBadge(
+                    LvIcon.CLOSE, Color.White,
+                    Modifier.align(Alignment.TopEnd)
+                        .padding(end = 6.dp, top = 6.dp),
+                ) { onDelete() }
+                Box(
+                    Modifier.align(Alignment.BottomEnd)
+                        .padding(end = 6.dp, bottom = 6.dp),
+                ) { ContinueCapsule(onContinue) }
+            }
             if (progress != null && progress > 0f) {
                 LinearProgressIndicator(
                     progress = { progress.coerceIn(0f, 1f) },
@@ -442,12 +545,18 @@ fun HistoryScreen(
     onToggleFavorite: (UiHistoryItem) -> Unit = {},
 ) {
     var query by remember { mutableStateOf("") }
+    val isTv = LocalIsTv.current
+    // 删除/取消收藏后焦点交相邻格：记目标格 key + tick，
+    // 数据更新后邻格以新 key 请求初始焦点，不归零
+    var focusTargetKey by remember { mutableStateOf<String?>(null) }
+    var focusTick by remember { mutableStateOf(0) }
     val title = if (favoritesOnly) "收藏" else "历史"
     Column(Modifier.fillMaxSize()) {
         PageHeader(title, if (items.isNotEmpty()) "清空" else null) {
             onClearAll()
         }
-        SearchCapsule(query) { query = it }
+        // TV 页内搜索隐藏：文本框弹系统 IME，历史量方向键翻找更快
+        if (!isTv) SearchCapsule(query) { query = it }
         if (sourceName.isNotBlank() || onSyncHistory != null) {
             Row(
                 Modifier.fillMaxWidth()
@@ -465,7 +574,11 @@ fun HistoryScreen(
                     Spacer(Modifier.weight(1f))
                 }
                 if (onSyncHistory != null) {
-                    TextButton(onClick = onSyncHistory) {
+                    TextButton(
+                        onClick = onSyncHistory,
+                        modifier = Modifier
+                            .tvFocusHighlight(RoundedCornerShape(50)),
+                    ) {
                         Text("同步历史", fontSize = 13.sp)
                     }
                 }
@@ -496,10 +609,11 @@ fun HistoryScreen(
             "更早" to shown.filter { it.updatedAt < todayStart },
         ).filter { it.second.isNotEmpty() }
         LazyVerticalGrid(
-            columns = GridCells.Adaptive(96.dp),
+            columns = GridCells.Fixed(gridColumns()),
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
+                start = 16.dp, end = 16.dp, top = 8.dp,
+                bottom = if (isTv) 24.dp else 96.dp,
             ),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -531,7 +645,24 @@ fun HistoryScreen(
                             "看到第${item.episodeNumber}集"
                         else -> item.chapterTitle
                     }
+                    val cellKey = item.drama.id + "-" + item.chapterIndex
+                    val firstKey = groups.first().second.first().let {
+                        it.drama.id + "-" + it.chapterIndex
+                    }
+                    fun focusNeighborAfterRemoval() {
+                        val flat = shown
+                        val idx = flat.indexOf(item)
+                        val neighbor = flat.getOrNull(idx + 1)
+                            ?: flat.getOrNull(idx - 1)
+                        focusTargetKey = neighbor?.let {
+                            it.drama.id + "-" + it.chapterIndex
+                        }
+                        focusTick++
+                    }
                     PosterGridCell(
+                        requestInitialFocus =
+                            cellKey == (focusTargetKey ?: firstKey),
+                        initialFocusKey = focusTick,
                         title = item.drama.title,
                         coverUrl = item.drama.coverUrl,
                         status = status,
@@ -545,8 +676,16 @@ fun HistoryScreen(
                         blurCovers = blurCovers,
                         onOpen = { onOpen(item) },
                         onContinue = { onContinue(item) },
-                        onToggleFavorite = { onToggleFavorite(item) },
-                        onDelete = { onDelete(item) },
+                        onToggleFavorite = {
+                            if (favoritesOnly) {
+                                focusNeighborAfterRemoval()
+                            }
+                            onToggleFavorite(item)
+                        },
+                        onDelete = {
+                            focusNeighborAfterRemoval()
+                            onDelete(item)
+                        },
                     )
                 }
             }
@@ -578,6 +717,9 @@ fun DownloadsScreen(
     onExport: (UiDownloadItem) -> Unit = {},
 ) {
     var segment by remember { mutableStateOf(0) }
+    val isTv = LocalIsTv.current
+    var focusTargetId by remember { mutableStateOf<String?>(null) }
+    var focusTick by remember { mutableStateOf(0) }
     var pendingDelete by remember { mutableStateOf<UiDownloadItem?>(null) }
     pendingDelete?.let { item ->
         GlassAlertDialog(
@@ -586,6 +728,11 @@ fun DownloadsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     pendingDelete = null
+                    // 删除后焦点交相邻行，不归零
+                    val idx = items.indexOf(item)
+                    focusTargetId = (items.getOrNull(idx + 1)
+                        ?: items.getOrNull(idx - 1))?.id
+                    focusTick++
                     onDelete(item)
                 }) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },
@@ -649,6 +796,14 @@ fun DownloadsScreen(
                 ).forEachIndexed { index, label ->
                     Box(
                         Modifier.weight(1f).height(40.dp)
+                            .tvFocusHighlight(RoundedCornerShape(50))
+                            .then(
+                                if (index == 0) {
+                                    Modifier.tvInitialFocus()
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .clip(RoundedCornerShape(50))
                             .clickable { segment = index },
                         contentAlignment = Alignment.Center,
@@ -684,12 +839,20 @@ fun DownloadsScreen(
                 horizontalArrangement = Arrangement.End,
             ) {
                 if (canPauseAll) {
-                    TextButton(onClick = onPauseAll) {
+                    TextButton(
+                        onClick = onPauseAll,
+                        modifier = Modifier
+                            .tvFocusHighlight(RoundedCornerShape(50)),
+                    ) {
                         Text("全部暂停", fontSize = 14.sp)
                     }
                 }
                 if (canResumeAll) {
-                    TextButton(onClick = onResumeAll) {
+                    TextButton(
+                        onClick = onResumeAll,
+                        modifier = Modifier
+                            .tvFocusHighlight(RoundedCornerShape(50)),
+                    ) {
                         Text("全部继续", fontSize = 14.sp)
                     }
                 }
@@ -698,7 +861,10 @@ fun DownloadsScreen(
         if (shown.isEmpty()) {
             Column(
                 Modifier.fillMaxSize()
-                    .padding(start = 32.dp, end = 32.dp, bottom = 96.dp),
+                    .padding(
+                        start = 32.dp, end = 32.dp,
+                        bottom = if (isTv) 24.dp else 96.dp,
+                    ),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
@@ -732,7 +898,8 @@ fun DownloadsScreen(
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
+                start = 16.dp, end = 16.dp, top = 8.dp,
+                bottom = if (isTv) 24.dp else 96.dp,
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -740,10 +907,22 @@ fun DownloadsScreen(
                 Box(
                     Modifier.fillMaxWidth()
                         .tvFocusHighlight(RoundedCornerShape(28.dp))
+                        .then(
+                            if (item.id == focusTargetId) {
+                                Modifier.focusGroup()
+                                    .tvInitialFocus(focusTick)
+                            } else {
+                                Modifier
+                            },
+                        )
                         .clip(RoundedCornerShape(28.dp))
                         .background(iosCardColor())
                         .then(
-                            if (item.state == DownloadState.DONE) {
+                            // TV 整行不可点，焦点只走行内按钮，
+                            // 不与播放/删除嵌套抢焦
+                            if (!isTv &&
+                                item.state == DownloadState.DONE
+                            ) {
                                 Modifier.clickable { onPlay(item) }
                             } else {
                                 Modifier
@@ -823,20 +1002,43 @@ fun DownloadsScreen(
                         Column(horizontalAlignment = Alignment.End) {
                             when (item.state) {
                                 DownloadState.DONE -> {
-                                    TextButton(onClick = { onPlay(item) }) {
+                                    TextButton(
+                                        onClick = { onPlay(item) },
+                                        modifier = Modifier
+                                            .tvFocusHighlight(
+                                                RoundedCornerShape(50),
+                                            ),
+                                    ) {
                                         Text("播放")
                                     }
-                                    TextButton(
-                                        onClick = { onExport(item) },
-                                    ) { Text("导出") }
+                                    // 导出走系统分享，TV 无目标隐藏
+                                    if (!isTv) {
+                                        TextButton(
+                                            onClick = { onExport(item) },
+                                            modifier = Modifier
+                                                .tvFocusHighlight(
+                                                    RoundedCornerShape(50),
+                                                ),
+                                        ) { Text("导出") }
+                                    }
                                 }
                                 DownloadState.FAILED ->
-                                    TextButton(onClick = { onRetry(item) }) {
+                                    TextButton(
+                                        onClick = { onRetry(item) },
+                                        modifier = Modifier
+                                            .tvFocusHighlight(
+                                                RoundedCornerShape(50),
+                                            ),
+                                    ) {
                                         Text("重试")
                                     }
                                 DownloadState.CONVERTING -> {}
                                 else -> TextButton(
                                     onClick = { onPauseResume(item) },
+                                    modifier = Modifier
+                                        .tvFocusHighlight(
+                                            RoundedCornerShape(50),
+                                        ),
                                 ) {
                                     Text(
                                         if (item.state ==
@@ -851,6 +1053,10 @@ fun DownloadsScreen(
                             }
                             TextButton(
                                 onClick = { pendingDelete = item },
+                                modifier = Modifier
+                                    .tvFocusHighlight(
+                                        RoundedCornerShape(50),
+                                    ),
                             ) { Text("删除") }
                         }
                     }
@@ -879,6 +1085,8 @@ private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
         MineDivider()
         Row(
             Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                .tvFocusHighlight(RoundedCornerShape(12.dp))
+                .clickable { onChange(!checked) }
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -895,7 +1103,14 @@ private fun SwitchRow(title: String, desc: String = "", checked: Boolean,
                 }
             }
             Spacer(Modifier.width(12.dp))
-            Switch(checked, onChange)
+            // 开关本身不抢焦：整行获焦、确认切换；触摸点
+            // 开关仍由开关自己消费，不双触发
+            Switch(
+                checked, onChange,
+                modifier = Modifier.focusProperties {
+                    canFocus = false
+                },
+            )
         }
     }
 }
@@ -912,7 +1127,17 @@ private fun ValueRow(
         MineDivider()
         Row(
             Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                .clickable { onClick() }
+                .then(
+                    // 纯展示行（无 chevron）不挂 clickable，
+                    // 遥控不落死焦点站
+                    if (showChevron) {
+                        Modifier
+                            .tvFocusHighlight(RoundedCornerShape(12.dp))
+                            .clickable { onClick() }
+                    } else {
+                        Modifier
+                    },
+                )
                 .padding(horizontal = 20.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -968,12 +1193,16 @@ private fun ChoiceRow(
         ) {
             Box(
                 Modifier.fillMaxSize().hapticTouch()
+                    // 遮罩只收触摸关闭，不抢遥控焦点
+                    .focusProperties { canFocus = false }
                     .clickable { open = false },
                 contentAlignment = Alignment.BottomCenter,
             ) {
                 Column(
                     Modifier.fillMaxWidth()
+                        .widthIn(max = 560.dp)
                         .padding(horizontal = 16.dp, vertical = 24.dp)
+                        .focusProperties { canFocus = false }
                         .clickable(
                             interactionSource = remember {
                                 androidx.compose.foundation.interaction
@@ -1002,9 +1231,26 @@ private fun ChoiceRow(
                             horizontal = 8.dp, vertical = 4.dp,
                         ),
                     )
+                    val initialLabel = if (
+                        options.any { it.second == value }
+                    ) {
+                        value
+                    } else {
+                        options.firstOrNull()?.second
+                    }
                     options.forEach { (key, label) ->
                         Row(
                             Modifier.fillMaxWidth()
+                                .tvFocusHighlight(
+                                    RoundedCornerShape(16.dp),
+                                )
+                                .then(
+                                    if (label == initialLabel) {
+                                        Modifier.tvInitialFocus()
+                                    } else {
+                                        Modifier
+                                    },
+                                )
                                 .clip(RoundedCornerShape(16.dp))
                                 .background(
                                     if (label == value) {
@@ -1193,6 +1439,7 @@ private fun MineEntryCard(
     subtitle: String,
     expanded: Boolean,
     onToggle: () -> Unit,
+    initialFocus: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val chevronRotation by animateFloatAsState(
@@ -1215,6 +1462,13 @@ private fun MineEntryCard(
     ) {
         Row(
             Modifier.fillMaxWidth().tvFocusHighlight(RoundedCornerShape(20.dp))
+                .then(
+                    if (initialFocus) {
+                        Modifier.tvInitialFocus()
+                    } else {
+                        Modifier
+                    },
+                )
                 .clickable { onToggle() }
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1260,10 +1514,16 @@ private fun MineEntryCard(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(
-                            Modifier.glassSurface(
-                                RoundedCornerShape(50), elevation = 2.dp,
-                            ).clickable { onToggle() }
-                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                            Modifier
+                                .tvFocusHighlight(RoundedCornerShape(50))
+                                .tvInitialFocus()
+                                .glassSurface(
+                                    RoundedCornerShape(50),
+                                    elevation = 2.dp,
+                                ).clickable { onToggle() }
+                                .padding(
+                                    horizontal = 14.dp, vertical = 9.dp,
+                                ),
                         ) { Text("返回", fontSize = 15.sp) }
                         Spacer(Modifier.width(12.dp))
                         Text(
@@ -1288,7 +1548,8 @@ private fun AccountCapsule(
     onClick: () -> Unit,
 ) {
     Box(
-        Modifier.clip(RoundedCornerShape(50))
+        Modifier.tvFocusHighlight(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(50))
             .background(
                 when {
                     danger -> MaterialTheme.colorScheme.error
@@ -1360,6 +1621,10 @@ fun MineScreen(
         UiModuleItem, String, String, (String) -> Unit,
     ) -> Unit = { _, _, _, cb -> cb("") },
 ) {
+    val isTv = LocalIsTv.current
+    // 真 TV 设备判定（不受界面模式手动档影响）：界面模式
+    // 选项据此收 phone/pad，防选回手机档侧栏消失找不到路
+    val isTvDevice = rememberIsTv()
     // 330 进「我的」补刷账号资料（头像/昵称缺失时重试）
     LaunchedEffect(Unit) { onRefreshAccount() }
     var showDeleteAll by remember { mutableStateOf(false) }
@@ -1659,6 +1924,10 @@ fun MineScreen(
                         if (relationHasMore && module != null) {
                             item {
                                 TextButton(
+                                    modifier = Modifier
+                                        .tvFocusHighlight(
+                                            RoundedCornerShape(50),
+                                        ),
                                     enabled = !relationLoading,
                                     onClick = {
                                         loadRelation(
@@ -1845,7 +2114,9 @@ fun MineScreen(
                         Arrangement.spacedBy(36.dp),
                 ) {
                     Column(
-                        Modifier.clickable {
+                        Modifier
+                            .tvFocusHighlight(RoundedCornerShape(12.dp))
+                            .clickable {
                             relationKind = "following"
                             loadRelation(
                                 currentModule, "following", false,
@@ -1864,7 +2135,9 @@ fun MineScreen(
                         )
                     }
                     Column(
-                        Modifier.clickable {
+                        Modifier
+                            .tvFocusHighlight(RoundedCornerShape(12.dp))
+                            .clickable {
                             relationKind = "followers"
                             loadRelation(
                                 currentModule, "followers", false,
@@ -1999,6 +2272,7 @@ fun MineScreen(
             subtitle = "站源模块管理",
             expanded = false,
             onToggle = onOpenResources,
+            initialFocus = true,
         ) {}
         MineEntryCard(
             kind = "appearance", title = "外观",
@@ -2038,20 +2312,27 @@ fun MineScreen(
             ChoiceRow("界面模式", when (settings.displayMode) {
                 "television" -> "电视"; "phone" -> "手机"; "pad" -> "平板"
                 else -> "自动识别设备"
-            }, listOf(
-                "auto" to "自动识别设备", "television" to "电视",
-                "phone" to "手机", "pad" to "平板",
-            )) { onSettingsChange(settings.copy(displayMode = it)) }
+            }, if (isTvDevice) {
+                listOf(
+                    "auto" to "自动识别设备", "television" to "电视",
+                )
+            } else {
+                listOf(
+                    "auto" to "自动识别设备", "television" to "电视",
+                    "phone" to "手机", "pad" to "平板",
+                )
+            }) { onSettingsChange(settings.copy(displayMode = it)) }
             // 298 界面方向：只管非播放界面；播放界面横版默认
-            // 竖屏可切横屏、竖版锁竖屏，不受这里控制
-            ChoiceRow("界面方向", when (settings.screenOrientation) {
+            // 竖屏可切横屏、竖版锁竖屏，不受这里控制。
+            // TV 恒横屏，此项隐藏
+            if (!isTv) ChoiceRow("界面方向", when (settings.screenOrientation) {
                 "portrait" -> "锁定竖屏"; "landscape" -> "锁定横屏"
                 else -> "自动"
             }, listOf(
                 "auto" to "自动", "portrait" to "锁定竖屏",
                 "landscape" to "锁定横屏",
             )) { onSettingsChange(settings.copy(screenOrientation = it)) }
-            Text(
+            if (!isTv) Text(
                 "只控制非播放界面；播放时横版视频默认竖屏、可切横屏，竖版视频锁定竖屏。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2059,7 +2340,7 @@ fun MineScreen(
             )
             // 309/310 操作震动：除滑动外都震，开关默认开；
             // 强度无极滑杆，拖动时实时预览震感
-            SwitchRow(
+            if (!isTv) SwitchRow(
                 "操作震动",
                 "点按、按键等操作震动一下（滑动不震）",
                 settings.hapticFeedback,
@@ -2071,7 +2352,7 @@ fun MineScreen(
                     com.lvguo.video.data.LvHaptics.tick()
                 }
             }
-            if (settings.hapticFeedback) {
+            if (!isTv && settings.hapticFeedback) {
                 Column(
                     Modifier.padding(
                         horizontal = 20.dp, vertical = 2.dp,
@@ -2110,12 +2391,13 @@ fun MineScreen(
                             com.lvguo.video.data.LvHaptics.tick()
                         },
                         valueRange = 0f..1f,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth()
+                            .tvFocusHighlight(RoundedCornerShape(12.dp)),
                     )
                 }
             }
             // 外观三件套 + 封面模糊（对照 iOS AppearanceSettingsView 文案/顺序）
-            SwitchRow(
+            if (!isTv) SwitchRow(
                 "在主页底栏显示历史",
                 "关闭后仍可在「我的」里打开观看记录",
                 settings.historyTab,
@@ -2231,10 +2513,10 @@ fun MineScreen(
             SwitchRow("记录观看历史", "", settings.recordHistory) {
                 onSettingsChange(settings.copy(recordHistory = it))
             }
-            SwitchRow("后台播放", "退到后台继续出声", settings.backgroundPlay) {
+            if (!isTv) SwitchRow("后台播放", "退到后台继续出声", settings.backgroundPlay) {
                 onSettingsChange(settings.copy(backgroundPlay = it))
             }
-            SwitchRow("自动画中画", "仅后台播放开启时生效", settings.autoPip) {
+            if (!isTv) SwitchRow("自动画中画", "仅后台播放开启时生效", settings.autoPip) {
                 onSettingsChange(settings.copy(autoPip = it))
             }
             // 日记自动上报（对齐 iOS「我的→播放」同组位置）：默认关；
@@ -2247,7 +2529,18 @@ fun MineScreen(
                 onSettingsChange(settings.copy(diaryUploadEnabled = it))
             }
             if (settings.diaryUploadEnabled) {
-                Row(
+                if (isTv) {
+                    Text(
+                        "上报仓库与令牌请在手机上设置，电视上可直接检测连接与上报。",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        modifier = Modifier.padding(
+                            horizontal = 20.dp, vertical = 4.dp,
+                        ),
+                    )
+                }
+                if (!isTv) Row(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -2260,7 +2553,7 @@ fun MineScreen(
                         singleLine = true,
                     )
                 }
-                Row(
+                if (!isTv) Row(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -2303,11 +2596,19 @@ fun MineScreen(
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TextButton(onClick = onDiaryValidate, enabled = !diaryBusy) {
+                    TextButton(
+                        onClick = onDiaryValidate, enabled = !diaryBusy,
+                        modifier = Modifier
+                            .tvFocusHighlight(RoundedCornerShape(50)),
+                    ) {
                         Text("检测连接")
                     }
                     Spacer(Modifier.weight(1f))
-                    TextButton(onClick = onDiaryManualUpload, enabled = !diaryBusy) {
+                    TextButton(
+                        onClick = onDiaryManualUpload, enabled = !diaryBusy,
+                        modifier = Modifier
+                            .tvFocusHighlight(RoundedCornerShape(50)),
+                    ) {
                         Text("立即上报全部日记")
                     }
                 }
@@ -2320,14 +2621,14 @@ fun MineScreen(
                     )
                 }
             }
-            SectionTitle("手势与显示")
-            SwitchRow("双击快进 / 快退", "双击画面外侧快进或快退 10 秒", settings.doubleTapSeek) {
+            SectionTitle(if (isTv) "显示" else "手势与显示")
+            if (!isTv) SwitchRow("双击快进 / 快退", "双击画面外侧快进或快退 10 秒", settings.doubleTapSeek) {
                 onSettingsChange(settings.copy(doubleTapSeek = it))
             }
-            SwitchRow("滑动调节亮度 / 音量", "左半屏上下滑调亮度，右半屏调音量", settings.swipeLevels) {
+            if (!isTv) SwitchRow("滑动调节亮度 / 音量", "左半屏上下滑调亮度，右半屏调音量", settings.swipeLevels) {
                 onSettingsChange(settings.copy(swipeLevels = it))
             }
-            SwitchRow("滑动切换集数", "上下滑动切换上一集 / 下一集", settings.swipeEpisodes) {
+            if (!isTv) SwitchRow("滑动切换集数", "上下滑动切换上一集 / 下一集", settings.swipeEpisodes) {
                 onSettingsChange(settings.copy(swipeEpisodes = it))
             }
             SwitchRow("显示时钟", "", settings.showClock) {
@@ -2336,10 +2637,10 @@ fun MineScreen(
             SwitchRow("显示网速", "", settings.showSpeedMeter) {
                 onSettingsChange(settings.copy(showSpeedMeter = it))
             }
-            SwitchRow("长按倍速", "", settings.longPressBoostEnabled) {
+            if (!isTv) SwitchRow("长按倍速", "", settings.longPressBoostEnabled) {
                 onSettingsChange(settings.copy(longPressBoostEnabled = it))
             }
-            ChoiceRow(
+            if (!isTv) ChoiceRow(
                 "长按倍速倍率", "${settings.longPressSpeed}x",
                 listOf(1.5f, 2f, 2.5f, 3f, 4f)
                     .map { it.toString() to "${it}x" },
@@ -2348,12 +2649,12 @@ fun MineScreen(
                     settings.copy(longPressSpeed = it.toFloat()),
                 )
             }
-            ChoiceRow(
+            if (!isTv) ChoiceRow(
                 "长按倍速区域",
                 if (settings.boostZone == "sides") "两侧中间条" else "中央区域",
                 listOf("center" to "中央区域", "sides" to "两侧中间条"),
             ) { onSettingsChange(settings.copy(boostZone = it)) }
-            ChoiceRow(
+            if (!isTv) ChoiceRow(
                 "区域宽度",
                 "${(settings.boostZoneWidth * 100).toInt()}%",
                 listOf(0.2f, 0.26f, 0.34f, 0.42f, 0.5f, 0.6f)
@@ -2573,13 +2874,26 @@ fun MineScreen(
                     "manual" to "手动代理",
                 ),
             ) { pick ->
-                if (pick == "manual" && settings.proxyUrl.isBlank()) {
+                if (isTv && pick == "manual" &&
+                    settings.proxyUrl.isBlank()
+                ) {
+                    // TV 输不了代理地址：不切手动、不弹输入框，
+                    // 地址行有「在手机上设置」提示
+                } else if (pick == "manual" && settings.proxyUrl.isBlank()) {
                     // 没填过地址先弹输入, 保存后才切手动代理
                     proxyDraft = settings.proxyUrl
                     proxyEditTarget = ""
                 } else {
                     onSettingsChange(settings.copy(proxyMode = pick))
                 }
+            }
+            if (isTv && settings.proxyUrl.isBlank()) {
+                Text(
+                    "手动代理地址请在手机上设置，设置后电视可直接选用。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
             }
             if (settings.proxyMode == "auto") {
                 Text(
@@ -2590,12 +2904,24 @@ fun MineScreen(
                 )
             }
             if (settings.proxyMode == "manual") {
-                ValueRow(
-                    "代理地址",
-                    if (settings.proxyUrl.isBlank()) "未设置" else "已设置",
-                ) {
-                    proxyDraft = settings.proxyUrl
-                    proxyEditTarget = ""
+                if (isTv) {
+                    ValueRow(
+                        "代理地址",
+                        if (settings.proxyUrl.isBlank()) {
+                            "未设置 · 在手机上设置"
+                        } else {
+                            "已设置 · 在手机上修改"
+                        },
+                        showChevron = false,
+                    )
+                } else {
+                    ValueRow(
+                        "代理地址",
+                        if (settings.proxyUrl.isBlank()) "未设置" else "已设置",
+                    ) {
+                        proxyDraft = settings.proxyUrl
+                        proxyEditTarget = ""
+                    }
                 }
             }
             val proxyModules = modules
@@ -2629,6 +2955,11 @@ fun MineScreen(
                                             module.id,
                                 ),
                             )
+                            pick == "manual" && isTv &&
+                                settings.sourceProxyUrls[module.id]
+                                    .isNullOrBlank() -> {
+                                // TV 输不了地址，不切手动
+                            }
                             pick == "manual" &&
                                 settings.sourceProxyUrls[module.id]
                                     .isNullOrBlank() -> {
@@ -2645,10 +2976,18 @@ fun MineScreen(
                         }
                     }
                     if (mode == "manual") {
-                        ValueRow("${module.name} · 代理地址", "已设置") {
-                            proxyDraft =
-                                settings.sourceProxyUrls[module.id] ?: ""
-                            proxyEditTarget = module.id
+                        if (isTv) {
+                            ValueRow(
+                                "${module.name} · 代理地址",
+                                "已设置 · 在手机上修改",
+                                showChevron = false,
+                            )
+                        } else {
+                            ValueRow("${module.name} · 代理地址", "已设置") {
+                                proxyDraft =
+                                    settings.sourceProxyUrls[module.id] ?: ""
+                                proxyEditTarget = module.id
+                            }
                         }
                     }
                 }
@@ -2760,7 +3099,7 @@ fun MineScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        Spacer(Modifier.height(96.dp))
+        Spacer(Modifier.height(if (isTv) 24.dp else 96.dp))
     }
 }
 
@@ -2816,7 +3155,8 @@ private fun ModuleCapsuleButton(
         else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
     }
     Row(
-        Modifier.height(32.dp)
+        Modifier.height(if (LocalIsTv.current) 40.dp else 32.dp)
+            .tvFocusHighlight(RoundedCornerShape(50))
             .clip(RoundedCornerShape(50))
             .background(bg)
             .clickable(enabled = enabled && !busy) { onClick() }
@@ -2979,6 +3319,7 @@ private fun BigCapsuleRow(
     showPlus: Boolean = false,
     prominent: Boolean = false,
     enabled: Boolean = true,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
     val fg = when {
@@ -2993,7 +3334,8 @@ private fun BigCapsuleRow(
         else -> iosCardColor()
     }
     Row(
-        Modifier.fillMaxWidth().height(52.dp)
+        modifier.fillMaxWidth().height(52.dp)
+            .tvFocusHighlight(RoundedCornerShape(50))
             .clip(RoundedCornerShape(50))
             .background(bg)
             .border(
@@ -3100,7 +3442,14 @@ private fun InstalledModuleCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Switch(m.enabled, { onToggleEnabled(m, it) })
+                if (LocalIsTv.current) {
+                    ModuleCapsuleButton(
+                        text = if (m.enabled) "停用" else "启用",
+                        onClick = { onToggleEnabled(m, !m.enabled) },
+                    )
+                } else {
+                    Switch(m.enabled, { onToggleEnabled(m, it) })
+                }
             }
             Spacer(Modifier.height(6.dp))
             // 352 按钮多时自动换行，卸载不再被挤成「卸」
@@ -3191,6 +3540,12 @@ private fun InstalledModuleCard(
             if (m.hasShortVideo && !m.forcedGrid) {
                 Spacer(Modifier.height(6.dp))
                 Row(
+                    Modifier
+                        .tvFocusHighlight(RoundedCornerShape(12.dp))
+                        .clickable {
+                            onSetShortVideoMode(m, !m.shortVideoMode)
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -3202,6 +3557,9 @@ private fun InstalledModuleCard(
                     Switch(
                         checked = m.shortVideoMode,
                         onCheckedChange = { onSetShortVideoMode(m, it) },
+                        modifier = Modifier.focusProperties {
+                            canFocus = false
+                        },
                     )
                 }
             }
@@ -3240,6 +3598,7 @@ fun ResourcesScreen(
     onSyncHistory: (UiModuleItem) -> Unit = {},
     onSetShortVideoMode: (UiModuleItem, Boolean) -> Unit = { _, _ -> },
 ) {
+    val isTv = LocalIsTv.current
     var showStore by remember { mutableStateOf(false) }
     var installUrl by remember { mutableStateOf("") }
     var pendingRemoveModule by remember {
@@ -3329,7 +3688,10 @@ fun ResourcesScreen(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
                 Box(Modifier.align(Alignment.CenterStart)) {
-                    GlassChip("返回") { showStore = false }
+                    GlassChip(
+                        "返回",
+                        modifier = Modifier.tvInitialFocus(),
+                    ) { showStore = false }
                 }
                 Text(
                     "添加模块",
@@ -3344,7 +3706,7 @@ fun ResourcesScreen(
                 Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = 16.dp, end = 16.dp,
-                    top = 8.dp, bottom = 96.dp,
+                    top = 8.dp, bottom = if (isTv) 24.dp else 96.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -3402,7 +3764,13 @@ fun ResourcesScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Spacer(Modifier.height(10.dp))
-                                Button(onClick = onRefreshCatalog) {
+                                Button(
+                                    onClick = onRefreshCatalog,
+                                    modifier = Modifier
+                                        .tvFocusHighlight(
+                                            RoundedCornerShape(50),
+                                        ),
+                                ) {
                                     Text("重试")
                                 }
                             }
@@ -3468,13 +3836,15 @@ fun ResourcesScreen(
                         )
                     }
                 }
-                item {
-                    BigCapsuleRow("选择本地文件") {
-                        onInstallFromFile()
+                if (!isTv) {
+                    item {
+                        BigCapsuleRow("选择本地文件") {
+                            onInstallFromFile()
+                        }
                     }
+                    item { ModuleGroupTitle("输入下载地址") }
                 }
-                item { ModuleGroupTitle("输入下载地址") }
-                item {
+                if (!isTv) item {
                     // 352 URL 框独占一行，不再被按钮挤成窄高框
                     Column(
                         verticalArrangement =
@@ -3530,14 +3900,18 @@ fun ResourcesScreen(
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(
-                start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp,
+                start = 16.dp, end = 16.dp, top = 8.dp,
+                bottom = if (isTv) 24.dp else 96.dp,
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item {
                 // 354 顶部「添加模块」大胶囊行，点它才打开
                 // 仓库界面（进页顺带刷新一次索引）
-                BigCapsuleRow("添加模块", showPlus = true) {
+                BigCapsuleRow(
+                    "添加模块", showPlus = true,
+                    modifier = Modifier.tvInitialFocus(),
+                ) {
                     showStore = true
                     onRefreshCatalog()
                 }
@@ -3545,7 +3919,11 @@ fun ResourcesScreen(
             if (modules.isEmpty()) {
                 item {
                     Text(
-                        "还没有安装站源模块。点「添加模块」，选择本地文件或输入下载地址安装。",
+                        if (isTv) {
+                            "还没有安装站源模块。点「添加模块」从模块仓库安装。"
+                        } else {
+                            "还没有安装站源模块。点「添加模块」，选择本地文件或输入下载地址安装。"
+                        },
                         fontSize = 15.sp,
                         color = MaterialTheme.colorScheme
                             .onSurfaceVariant,

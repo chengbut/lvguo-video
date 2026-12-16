@@ -1,9 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- leanback/touchscreen 保持 required=false：国产盒子/投影
+         多不声明 leanback 特性，改 true 侧载可能被过滤；
+         无触摸盒子不被 touchscreen 过滤。wifi 同理：有线
+         盒子无 WiFi，权限推导的 uses-feature 不能挡安装。 -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.wifi" android:required="false" />
+    <!-- banner：drawable-nodpi/tv_banner.png（320x180 位图，
+         部分盒子启动器按 Bitmap 取 banner，矢量会空白）；
+         nodpi 各密度不缩放兜底，
+         同名不同密度限定符是标准资源叠加，不冲突。 -->
     <application android:banner="@drawable/tv_banner">
-        <activity android:name=".MainActivity">
+        <activity android:name=".MainActivity"
+            android:screenOrientation="landscape">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />

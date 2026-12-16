@@ -4,9 +4,11 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
@@ -17,14 +19,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.lvguo.video.BuildConfig
 
 /** TV 判定结果经 CompositionLocal 传给各屏（侧边栏/列数/overscan 共用一份）。 */
 val LocalIsTv = compositionLocalOf { false }
@@ -32,11 +38,23 @@ val LocalIsTv = compositionLocalOf { false }
 /** 平板判定（界面模式 pad 或 auto 且最小宽 ≥600dp）；列数/布局密度用。 */
 val LocalIsPad = compositionLocalOf { false }
 
-/** UiModeManager 电视模式或声明 leanback 特性即视为 TV（phone/tv 同一份代码）。 */
+/**
+ * TV 判定与 UpdateChecker.isTvFormFactor / Kernel 同口径：
+ * tv flavor、UiMode 电视模式、leanback 特性、无触摸屏
+ * 任一命中即 TV。国产盒子常不声明 leanback、UiMode 也
+ * 不是 television，但没有触摸屏；装了 TV 包更应强制 TV
+ * 界面（遥控焦点/横屏），不因设备信号缺失落回手机形态。
+ * 误判风险：phone flavor 必有触摸屏，正常手机不命中；
+ * 触摸屏特性声明异常的手机会进 TV 界面，用户可在设置
+ * 界面模式手动切回手机（resolveDisplayMode 手动档优先）。
+ */
 fun Context.isTvDevice(): Boolean {
+    if (BuildConfig.FLAVOR == "tv") return true
     val uiMode = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
     if (uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION) return true
-    return packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    val pm = packageManager
+    if (pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)) return true
+    return !pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
 }
 
 @Composable
@@ -76,13 +94,39 @@ fun rememberDisplayMode(displayMode: String): Pair<Boolean, Boolean> {
     }
 }
 
-/** 网格列数：TV 6 列，平板 5 列，手机 3 列。 */
+/**
+ * 网格列数按实际屏宽分档（TV 盒子密度不一：1080p@2.0 是
+ * 960dp、@1.5 是 1280dp，写死 6 列前者卡太小后者卡太大）。
+ * TV 内容宽还要扣 overscan 96 + 侧栏约 80，960dp 落 6 列
+ * （卡约 115dp）、1280dp 落 7 列、更宽 8 列；平板同理分档。
+ */
 @Composable
-fun gridColumns(): Int = when {
-    LocalIsTv.current -> 6
-    LocalIsPad.current -> 5
-    else -> 3
+fun gridColumns(): Int {
+    val widthDp = LocalConfiguration.current.screenWidthDp
+    return when {
+        LocalIsTv.current -> when {
+            widthDp >= 1500 -> 8
+            widthDp >= 1100 -> 7
+            widthDp >= 800 -> 6
+            else -> 5
+        }
+        LocalIsPad.current -> if (widthDp >= 900) 6 else 5
+        else -> 3
+    }
 }
+
+/**
+ * 隐藏保活页焦点封堵：切 tab 时首页常驻组合只盖指针屏障，
+ * D-pad 空间搜索仍能把焦点落进看不见的卡片、确认误触发。
+ * [blocked] 时整棵子树 canFocus=false；手机触摸不走焦点，
+ * 且调用方只在 TV 传 true，触摸路径零影响。
+ */
+fun Modifier.tvBlockFocus(blocked: Boolean): Modifier =
+    if (blocked) {
+        this.focusProperties { canFocus = false }
+    } else {
+        this
+    }
 
 /**
  * 遥控焦点高亮（11.4）：获焦时主色边框 + 轻微放大，失焦还原。
@@ -93,15 +137,33 @@ fun gridColumns(): Int = when {
 // 用 composed 而非 @Composable：调用点含 forEach 等非组合 lambda，@Composable 扩展在那里未解析。
 fun Modifier.tvFocusHighlight(shape: Shape = RoundedCornerShape(12.dp)): Modifier = composed {
     var focused by remember { mutableStateOf(false) }
-    val primary = MaterialTheme.colorScheme.primary
+    // tvOS 式焦点：放大 1.09 + 阴影浮起 + 细描边，全部
+    // 180ms 平滑动画不硬切；获焦抬 zIndex 压住邻卡。
+    // 手机触摸不产生焦点，表现与原来一致
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.09f else 1f,
+        animationSpec = tween(180),
+        label = "tvFocusScale",
+    )
+    val elevation by animateDpAsState(
+        targetValue = if (focused) 18.dp else 0.dp,
+        animationSpec = tween(180),
+        label = "tvFocusShadow",
+    )
     this
         .onFocusChanged { focused = it.hasFocus }
+        .zIndex(if (focused) 1f else 0f)
+        .shadow(elevation, shape, clip = false)
         .border(
-            width = if (focused) 3.dp else 0.dp,
-            color = if (focused) primary else Color.Transparent,
+            width = if (focused) 2.dp else 0.dp,
+            color = if (focused) {
+                Color.White.copy(alpha = 0.9f)
+            } else {
+                Color.Transparent
+            },
             shape = shape,
         )
-        .scale(if (focused) 1.05f else 1f)
+        .scale(scale)
 }
 
 /**
@@ -113,7 +175,14 @@ fun Modifier.tvInitialFocus(key: Any? = Unit): Modifier = composed {
     val isTv = LocalIsTv.current
     val requester = remember { FocusRequester() }
     LaunchedEffect(isTv, key) {
-        if (isTv) runCatching { requester.requestFocus() }
+        if (isTv) {
+            // 首帧目标可能还没进组合（网格卡/rail 项），
+            // 立即请求失败就隔一帧重试一次，不无限抢焦
+            if (runCatching { requester.requestFocus() }.isFailure) {
+                kotlinx.coroutines.delay(80)
+                runCatching { requester.requestFocus() }
+            }
+        }
     }
     this.focusRequester(requester)
 }

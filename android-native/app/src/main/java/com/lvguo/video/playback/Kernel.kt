@@ -1,7 +1,12 @@
 package com.lvguo.video.playback
 
+import android.app.UiModeManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Point
 import android.os.SystemClock
+import android.view.WindowManager
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Player
@@ -9,7 +14,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import com.lvguo.video.BuildConfig
 import com.lvguo.video.data.DiaryStore
+import com.lvguo.video.data.LowEndTier
 
 /**
  * 系统内核工厂（255 起双核按流分工、不可互换）：
@@ -30,8 +38,17 @@ object KernelPlayerFactory {
      * 不必囤满默认 50s 抢当前页带宽。prioritizeTime 让
      * 高码率流按时长而非字节数判缓冲充足。
      */
-    private fun loadControl(feed: Boolean = false): DefaultLoadControl =
-        DefaultLoadControl.Builder()
+    private fun loadControl(
+        context: Context,
+        feed: Boolean = false,
+    ): DefaultLoadControl {
+        // 低端档（按内存分档，见 LowEndTier）：全屏缓冲
+        // 20/60s -> 15/30s 并加字节上限，防高码率流 60s
+        // 缓冲在 32 位进程里吃掉上百 MB；重缓冲门槛 5s
+        // 不降（375 教训：2s 是放2秒卡2秒的放大器）。
+        // feed/影子口径不变，只加字节上限兜底。
+        val lowEnd = LowEndTier.isLowEnd(context)
+        return DefaultLoadControl.Builder()
             // 260 feed 限缓存：当前+下一条两引擎封顶 30 秒，
             // 不与当前页抢带宽囤 60 秒（全屏播放页仍 60 秒）
             // 262: feed 再收紧 8/20 秒——影子页暂停也照样
@@ -49,12 +66,111 @@ object KernelPlayerFactory {
             // 回 Media3 默认重缓冲 5s，起播仍 1s 保首帧；
             // feed 影子抢带宽口径不变 1s/2s。
             .setBufferDurationsMs(
-                if (feed) 6_000 else 20_000,
-                if (feed) 12_000 else 60_000,
+                if (feed) 6_000 else if (lowEnd) 15_000 else 20_000,
+                if (feed) 12_000 else if (lowEnd) 30_000 else 60_000,
                 1_000, if (feed) 2_000 else 5_000,
             )
-            .setPrioritizeTimeOverSizeThresholds(true)
+            .apply {
+                if (lowEnd) {
+                    // 字节上限要生效须关 prioritizeTime，
+                    // 否则时长口径优先、字节数不封顶。
+                    setTargetBufferBytes(
+                        if (feed) 16 shl 20 else 48 shl 20,
+                    )
+                    setPrioritizeTimeOverSizeThresholds(false)
+                } else {
+                    setPrioritizeTimeOverSizeThresholds(true)
+                }
+            }
             .build()
+    }
+
+    /**
+     * TV/低端档分辨率封顶：HLS master 会爬到最高 rendition，
+     * 4K/HEVC10bit 档喂给只支持 1080p 的盒子就是黑屏或
+     * 软解。按面板长边封顶 maxVideoSize（宽高同封长边：
+     * 竖版短剧 1080x1920 在 1080p 电视上不被误降档，
+     * 4K 横版长边超面板才被拦）。只对 TV 形态（tv flavor/
+     * UiMode 电视/leanback/无触摸屏，同 UpdateChecker 与
+     * TvSupport 口径）或低端档生效，手机正常档不封顶、
+     * 不回归画质。
+     *
+     * 面板长边取 Display 真实/支持模式，不取
+     * displayMetrics：4K 电视常把逻辑分辨率报成 1920x1080
+     * （密度缩放），按 metrics 封顶会把 4K 档误封掉。
+     * supportedModes 的 physical 尺寸是面板/输出真实
+     * 像素；取不到真实模式时封顶下限 3840——宁可放行
+     * 4K 也不误封，只拦超 4K 的档。手动切档越顶（单
+     * 变体 URL 无面板内轨道）靠 exceed-if-necessary
+     * 放行不报错，master 自适应仍优先面板内档。
+     */
+    private fun trackSelector(
+        context: Context,
+    ): DefaultTrackSelector? {
+        val appContext = context.applicationContext
+        val uiMode = appContext
+            .getSystemService(Context.UI_MODE_SERVICE)
+            as? UiModeManager
+        val pm = appContext.packageManager
+        val tvForm = BuildConfig.FLAVOR == "tv" ||
+            uiMode?.currentModeType ==
+            Configuration.UI_MODE_TYPE_TELEVISION ||
+            pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            !pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+        if (!tvForm && !LowEndTier.isLowEnd(appContext)) {
+            return null
+        }
+        val longEdge = panelLongEdge(appContext)
+        return DefaultTrackSelector(appContext).apply {
+            parameters = buildUponParameters()
+                .setMaxVideoSize(longEdge, longEdge)
+                // 无面板内可选轨道时（如手动切 4K 单变体）
+                // 放行越顶轨道，不因封顶无轨报错黑屏
+                .setExceedRendererCapabilitiesIfNecessary(true)
+                .build()
+        }
+    }
+
+    /** 面板长边：Display 支持模式/真实尺寸优先，取不到下限 3840。 */
+    private fun panelLongEdge(context: Context): Int {
+        val display = runCatching {
+            @Suppress("DEPRECATION")
+            (context.getSystemService(Context.WINDOW_SERVICE)
+                as? WindowManager)?.defaultDisplay
+        }.getOrNull()
+        var longEdge = 0
+        if (display != null) {
+            // 支持模式的 physical 尺寸：4K 面板逻辑报
+            // 1080p 时这里仍是 3840
+            runCatching {
+                display.supportedModes.forEach { mode ->
+                    longEdge = maxOf(
+                        longEdge,
+                        mode.physicalWidth,
+                        mode.physicalHeight,
+                    )
+                }
+            }
+            if (longEdge <= 0) {
+                runCatching {
+                    val size = Point()
+                    @Suppress("DEPRECATION")
+                    display.getRealSize(size)
+                    longEdge = maxOf(size.x, size.y)
+                }
+            }
+        }
+        if (longEdge <= 0) {
+            val metrics = context.resources.displayMetrics
+            longEdge = maxOf(
+                metrics.widthPixels, metrics.heightPixels,
+            )
+            // metrics 可能是密度缩放后的逻辑值，真实面板
+            // 只会更大：下限 3840 防 4K 误封，只拦超 4K 档
+            longEdge = maxOf(longEdge, 3840)
+        }
+        return longEdge
+    }
 
     fun build(
         context: Context,
@@ -71,7 +187,12 @@ object KernelPlayerFactory {
         DiaryStore.add("播放器创建：系统内核")
         return ExoPlayer.Builder(appContext)
             .setRenderersFactory(renderersFactory)
-            .setLoadControl(loadControl(feed))
+            .setLoadControl(loadControl(appContext, feed))
+            .apply {
+                trackSelector(appContext)?.let {
+                    setTrackSelector(it)
+                }
+            }
             .build()
             .apply {
                 if (logFirstFrame) {

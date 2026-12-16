@@ -291,6 +291,9 @@ fun DetailScreen(
         // 286 封面缩小（旧 0.24/84-120 占高挤选集），宽屏仍封顶
         val posterW = (maxWidth * 0.20f).coerceIn(72.dp, 96.dp)
         val contentMax = when {
+            // TV 大屏放宽到 1100：旧 760 在 960dp 宽电视上
+            // 只用中间一截、选集格被挤小
+            isTv -> minOf(maxWidth, 1100.dp)
             maxWidth >= 840.dp -> 760.dp
             maxWidth >= 600.dp -> 640.dp
             else -> maxWidth
@@ -309,10 +312,15 @@ fun DetailScreen(
                         TvDetailHeader(
                             drama = drama,
                             isFavorite = isFavorite,
+                            isFollowing = isFollowing,
                             blurCover = blurCover,
+                            // 头图按屏高比例收：540dp 屏约 227dp，
+                            // 选集标题行+首行格能露头，不再占六成
+                            headerHeight = (maxHeight * 0.42f)
+                                .coerceIn(240.dp, 300.dp),
                             onBack = onBack,
                             onToggleFavorite = onToggleFavorite,
-                            onShare = onShare,
+                            onToggleFollow = onToggleFollow,
                         )
                     }
                 } else {
@@ -422,12 +430,11 @@ fun DetailScreen(
                                     Spacer(Modifier.weight(1f))
                                 }
                                 Spacer(Modifier.width(8.dp))
-                                Box(Modifier.tvFocusHighlight(RoundedCornerShape(50))) {
-                                    GlassChip(
-                                        if (isFollowing) "已追剧" else "追剧",
-                                        selected = isFollowing,
-                                    ) { onToggleFollow() }
-                                }
+                                // GlassChip 已内置 tvFocusHighlight，不再外包（防双环）
+                                GlassChip(
+                                    if (isFollowing) "已追剧" else "追剧",
+                                    selected = isFollowing,
+                                ) { onToggleFollow() }
                             }
                             if (drama.tags.isNotEmpty()) {
                                 Spacer(Modifier.height(6.dp))
@@ -650,6 +657,31 @@ fun DetailScreen(
                             )
                         }
                     }
+                    // 下载全集可见入口：旧版只挂下载图标长按，
+                    // 遥控长按确认触发不了，TV 上等于不存在。
+                    // 下载模式内摆胶囊，点按即全集（手机长按保留）
+                    if (downloadMode && chapters.isNotEmpty()) {
+                        Box(
+                            Modifier.heightIn(min = 44.dp)
+                                .tvFocusHighlight(RoundedCornerShape(50))
+                                .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription = "下载全集"
+                                }
+                                .clickable {
+                                    localNotice = "已加入下载全集"
+                                    onDownloadAll()
+                                }
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                "下载全集", fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium, maxLines = 1,
+                            )
+                        }
+                    }
                     Text(
                         if (descending) "倒序" else "正序",
                         fontSize = 13.sp, color = primary,
@@ -854,7 +886,7 @@ fun DetailScreen(
         Row(
             // 266 宽屏与内容同宽居中，不拉满整屏
             Modifier.align(Alignment.BottomCenter).lvEntrance()
-                .widthIn(max = 760.dp).fillMaxWidth()
+                .widthIn(max = if (isTv) 1100.dp else 760.dp).fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
                 .tvInitialFocus(drama.id)

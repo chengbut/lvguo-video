@@ -16,8 +16,10 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -54,6 +56,11 @@ import com.lvguo.video.data.UpdateChecker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -75,6 +82,10 @@ fun LoginWebViewScreen(
     cookieHosts: List<String> = emptyList(),
     onClose: (String, String) -> Unit = { _, _ -> },
 ) {
+    // TV 登录口径与手机相反：大屏摆二维码、手机扫，零输入；
+    // 不自动切验证码 tab（见桌面模态 JS 的 lvguoTv 分支），
+    // 完成钮带初始焦点，方向键下移进 WebView
+    val isTv = LocalIsTv.current
     val effectiveUa = userAgent.ifEmpty {
         com.lvguo.video.module.HostBridge.DEFAULT_USER_AGENT
     }
@@ -168,7 +179,9 @@ fun LoginWebViewScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
-                Modifier.glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                Modifier.tvInitialFocus()
+                    .tvFocusHighlight(RoundedCornerShape(50))
+                    .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
                     .clickable { closeWithCookies() }
                     .padding(horizontal = 14.dp, vertical = 11.dp)
             ) { Text("完成", fontSize = 15.sp, fontWeight = FontWeight.Medium) }
@@ -177,7 +190,10 @@ fun LoginWebViewScreen(
                 Text("$moduleName 登录", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                 Text(
                     loadError.ifEmpty {
-                        if (desktopModalPage) {
+                        if (isTv) {
+                            "用手机扫码登录（没有二维码时方向键下移进页面选扫码），" +
+                                "登录成功后点「完成」"
+                        } else if (desktopModalPage) {
                             "登录在模块自己的页面内完成，可双指缩放；" +
                                 "登录成功后点「完成」"
                         } else {
@@ -401,6 +417,42 @@ fun LoginWebViewScreen(
                             }
                         }
                     }
+                    // TV 通用扫码放大（sso/三平台等非桌面模态
+                    // 登录页）：近方形 canvas/img 二维码放大到
+                    // 280px 大屏可扫；找不到不硬改页面结构。
+                    fun injectTvQrFix(target: WebView) {
+                        if (!isTv) return
+                        val script = """
+                            (function(){try{
+                            var n=0;
+                            var els=document.querySelectorAll(
+                            'canvas,img');
+                            for(var i=0;i<els.length;i++){
+                            var r=els[i].getBoundingClientRect();
+                            if(r.width>=60&&r.width<=420&&
+                            Math.abs(r.width-r.height)<
+                            r.width*0.4){
+                            els[i].style.setProperty(
+                            'width','280px','important');
+                            els[i].style.setProperty(
+                            'height','280px','important');
+                            els[i].style.setProperty(
+                            'min-width','280px','important');
+                            els[i].style.setProperty(
+                            'min-height','280px','important');
+                            n++;}}
+                            return 'qr'+n;
+                            }catch(e){return 'err';}})()
+                        """.trimIndent()
+                        runCatching {
+                            target.evaluateJavascript(script) { result ->
+                                DiaryStore.add(
+                                    "登录页TV二维码放大：" +
+                                        result.orEmpty().trim('"'),
+                                )
+                            }
+                        }
+                    }
                     fun injectDesktopModalFix(
                         target: WebView,
                         logResult: Boolean,
@@ -408,6 +460,7 @@ fun LoginWebViewScreen(
                         if (!desktopModalPage) return
                         val script = """
                             (function(){try{
+                            var lvguoTv=${if (isTv) 1 else 0};
                             var fix=function(){
                             var vw=window.innerWidth||0;
                             var vh=window.innerHeight||0;
@@ -529,8 +582,23 @@ fun LoginWebViewScreen(
                             bestCard.dataset.lvguoFixed='1';
                             bestCard.scrollTop=0;}
                             dlg=1;fixed++;
+                            // TV 扫码优先:不切验证码tab,放大
+                            // 二维码(canvas/img)到大屏可扫尺寸
+                            if(lvguoTv){
+                            var qrs=bestCard.querySelectorAll(
+                            'canvas,img');
+                            for(var q=0;q<qrs.length;q++){
+                            var qr=qrs[q].getBoundingClientRect();
+                            if(qr.width>=60&&qr.width<=420&&
+                            Math.abs(qr.width-qr.height)<
+                            qr.width*0.4){
+                            set(qrs[q],'width','280px');
+                            set(qrs[q],'height','280px');
+                            set(qrs[q],'min-width','280px');
+                            set(qrs[q],'min-height','280px');}}}
                             // 自动切验证码tab露出手机号框
-                            if(loginInputs.length===0){
+                            // (TV 不切:扫码 tab 才是零输入)
+                            if(loginInputs.length===0&&!lvguoTv){
                             var tabs=bestCard.querySelectorAll(
                             'div,span,a,button,li');
                             for(var t=0;t<tabs.length;t++){
@@ -795,6 +863,17 @@ fun LoginWebViewScreen(
                                     4000L,
                                 )
                             }
+                            // TV 扫码放大（二维码常晚于
+                            // onPageFinished 出现，延迟重试）
+                            if (isTv && view != null) {
+                                injectTvQrFix(view)
+                                view.postDelayed(
+                                    { injectTvQrFix(view) }, 2000L,
+                                )
+                                view.postDelayed(
+                                    { injectTvQrFix(view) }, 5000L,
+                                )
+                            }
                         }
                     }
                     // JS alert/confirm/prompt 与 window.open：
@@ -978,8 +1057,11 @@ fun SmsLoginDialog(
     onUseWebPage: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val isTv = LocalIsTv.current
     var phone by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
+    // TV 数字键盘当前输入目标：false=手机号 true=验证码
+    var editingCode by remember { mutableStateOf(false) }
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(resendAtMs) {
         while (System.currentTimeMillis() < resendAtMs) {
@@ -993,7 +1075,42 @@ fun SmsLoginDialog(
         onDismissRequest = onDismiss,
         title = { Text("$moduleName 登录") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (isTv) {
+                // TV：内嵌遥控数字键盘，不依赖盒子系统 IME；
+                // 扫码登录提为首选（大屏摆码手机扫零输入）
+                TvSmsLoginBody(
+                    phone = phone,
+                    code = code,
+                    editingCode = editingCode,
+                    busy = busy,
+                    waitSec = waitSec,
+                    error = error,
+                    notice = notice,
+                    onSelectField = { editingCode = it },
+                    onDigit = { digit ->
+                        if (editingCode) {
+                            code = (code + digit).take(8)
+                        } else {
+                            phone = (phone + digit).take(14)
+                        }
+                    },
+                    onDelete = {
+                        if (editingCode) {
+                            code = code.dropLast(1)
+                        } else {
+                            phone = phone.dropLast(1)
+                        }
+                    },
+                    onClear = {
+                        if (editingCode) code = "" else phone = ""
+                    },
+                    onSendCode = {
+                        onSendCode(phone)
+                        editingCode = true
+                    },
+                    onUseWebPage = onUseWebPage,
+                )
+            } else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
                     value = phone,
                     onValueChange = {
@@ -1059,14 +1176,107 @@ fun SmsLoginDialog(
             TextButton(
                 onClick = { onLogin(phone, code) },
                 enabled = !busy,
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50)),
             ) { Text(if (busy) "处理中…" else "登录") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) {
+            TextButton(
+                onClick = onDismiss, enabled = !busy,
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50)),
+            ) {
                 Text("取消")
             }
         },
     )
+}
+
+/**
+ * TV 短信登录体：手机号/验证码字段胶囊（方向键选字段）+
+ * 遥控数字键盘（首键初始焦点）+ 获取验证码/扫码登录。
+ * 全程不弹系统 IME；扫码为首选（emphasized）。
+ */
+@Composable
+private fun TvSmsLoginBody(
+    phone: String,
+    code: String,
+    editingCode: Boolean,
+    busy: Boolean,
+    waitSec: Long,
+    error: String,
+    notice: String,
+    onSelectField: (Boolean) -> Unit,
+    onDigit: (Char) -> Unit,
+    onDelete: () -> Unit,
+    onClear: () -> Unit,
+    onSendCode: () -> Unit,
+    onUseWebPage: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(false to "手机号", true to "验证码").forEach { (isCode, label) ->
+                val value = if (isCode) code else phone
+                val selected = editingCode == isCode
+                Box(
+                    Modifier.weight(1f).height(56.dp)
+                        .tvFocusHighlight(RoundedCornerShape(12.dp))
+                        .glassSurface(RoundedCornerShape(12.dp), elevation = 2.dp)
+                        .clickable(enabled = !busy) { onSelectField(isCode) }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        if (value.isEmpty()) {
+                            "$label（点选后用下方键盘输入）"
+                        } else {
+                            "$label $value"
+                        },
+                        fontSize = 15.sp,
+                        fontWeight = if (selected) {
+                            FontWeight.Bold
+                        } else {
+                            FontWeight.Normal
+                        },
+                        color = if (value.isEmpty()) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        TvNumericKeyboard(
+            onDigit = { if (!busy) onDigit(it) },
+            onDelete = { if (!busy) onDelete() },
+            onClear = { if (!busy) onClear() },
+            initialFocus = true,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TvKey(
+                label = if (waitSec > 0) "${waitSec}s 后重发" else "获取验证码",
+                modifier = Modifier.weight(1f),
+                keyHeight = 52.dp,
+            ) { if (!busy && waitSec == 0L) onSendCode() }
+            TvKey(
+                label = "扫码登录",
+                modifier = Modifier.weight(1f),
+                emphasized = true,
+                keyHeight = 52.dp,
+            ) { if (!busy) onUseWebPage() }
+        }
+        if (error.isNotEmpty()) {
+            Text(
+                error, fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.error,
+            )
+        } else if (notice.isNotEmpty()) {
+            Text(
+                notice, fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
 }
 
 /**
@@ -1099,7 +1309,16 @@ fun DiagnosticsScreen(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.size(44.dp).glassSurface(RoundedCornerShape(50), elevation = 2.dp).clickable { onBack() }, contentAlignment = Alignment.Center) { LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface) }
+            // TV 焦点死角修补：返回钮初始焦点+焦点环，
+            // 进诊断页遥控有落点（手机触摸不变）
+            Box(
+                Modifier.size(44.dp)
+                    .tvInitialFocus()
+                    .tvFocusHighlight(RoundedCornerShape(50))
+                    .glassSurface(RoundedCornerShape(50), elevation = 2.dp)
+                    .clickable { onBack() },
+                contentAlignment = Alignment.Center,
+            ) { LvIconView(LvIcon.CHEVRON_LEFT, size = 18.dp, tint = MaterialTheme.colorScheme.onSurface) }
             Spacer(Modifier.width(10.dp))
             Text("诊断", fontSize = 19.sp, fontWeight = FontWeight.Bold)
         }
@@ -1152,6 +1371,8 @@ fun DiagnosticsScreen(
                                 autoDownload = true,
                             )
                         },
+                        modifier = Modifier
+                            .tvFocusHighlight(RoundedCornerShape(50)),
                     ) { Text("检查更新") }
                     UpdateFlowDialog(updateFlow)
                 }
@@ -1173,10 +1394,14 @@ fun DiagnosticsScreen(
                             color = MaterialTheme.colorScheme
                                 .onSurfaceVariant,
                         )
-                        TextButton(onClick = {
-                            CrashReporter.clear(context)
-                            crashText = ""
-                        }) { Text("清除崩溃记录") }
+                        TextButton(
+                            onClick = {
+                                CrashReporter.clear(context)
+                                crashText = ""
+                            },
+                            modifier = Modifier
+                                .tvFocusHighlight(RoundedCornerShape(50)),
+                        ) { Text("清除崩溃记录") }
                     }
                 }
             }
@@ -1185,10 +1410,22 @@ fun DiagnosticsScreen(
                 Modifier.padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                OutlinedButton(onClick = onRefresh) { Text("重新统计") }
-                Button(onClick = onClearCache) { Text("清理缓存") }
+                OutlinedButton(
+                    onClick = onRefresh,
+                    modifier = Modifier
+                        .tvFocusHighlight(RoundedCornerShape(50)),
+                ) { Text("重新统计") }
+                Button(
+                    onClick = onClearCache,
+                    modifier = Modifier
+                        .tvFocusHighlight(RoundedCornerShape(50)),
+                ) { Text("清理缓存") }
                 if (onBackup != null) {
-                    OutlinedButton(onClick = onBackup) {
+                    OutlinedButton(
+                        onClick = onBackup,
+                        modifier = Modifier
+                            .tvFocusHighlight(RoundedCornerShape(50)),
+                    ) {
                         Text("导出备份")
                     }
                 }
@@ -1215,6 +1452,14 @@ fun WebPlaybackScreen(
     onClose: () -> Unit,
     onOpenOfficialApp: () -> Unit,
 ) {
+    // TV 遥控口径：初始焦点给顶栏「关闭」；顶栏可见时方向键
+    // 在顶栏按钮间移动、确认=点击；顶栏隐藏（4 秒无操作自动
+    // 隐藏或 MENU 关）后焦点归根节点，确认=JS 播停、左右=
+    // JS 快退/快进 10 秒、上下/MENU 唤出顶栏。WebView 本身
+    // 不抢初始焦点（桌面页无 TV 焦点设计，方向键进网页选不了）。
+    val isTv = LocalIsTv.current
+    var topBarVisible by remember { mutableStateOf(true) }
+    val rootFocus = remember { FocusRequester() }
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf("") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
@@ -1234,13 +1479,99 @@ fun WebPlaybackScreen(
             onClose()
         }
     }
-    Column(Modifier.fillMaxSize()) {
-        Row(
+    // TV 顶栏自动隐藏：隐藏后焦点归根节点吃播放键，
+    // 防焦点随顶栏移除而丢失、遥控失联
+    LaunchedEffect(isTv, topBarVisible, customView) {
+        if (isTv && topBarVisible && customView == null) {
+            kotlinx.coroutines.delay(4000L)
+            topBarVisible = false
+        }
+        if (isTv && !topBarVisible && customView == null) {
+            runCatching { rootFocus.requestFocus() }
+        }
+    }
+    fun webVideoJs(script: String) {
+        webViewRef?.evaluateJavascript(script, null)
+    }
+    val showTopBar = !isTv || (topBarVisible && customView == null)
+    Column(
+        Modifier.fillMaxSize()
+            .then(
+                if (isTv) {
+                    Modifier.focusRequester(rootFocus).focusable()
+                        .onPreviewKeyEvent { event ->
+                            if (event.type != KeyEventType.KeyDown) {
+                                return@onPreviewKeyEvent false
+                            }
+                            when (event.nativeKeyEvent.keyCode) {
+                                AndroidKeyEvent.KEYCODE_MENU -> {
+                                    topBarVisible = !topBarVisible
+                                    true
+                                }
+                                AndroidKeyEvent.KEYCODE_DPAD_UP,
+                                AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
+                                    if (!topBarVisible) {
+                                        topBarVisible = true
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                AndroidKeyEvent.KEYCODE_DPAD_CENTER,
+                                AndroidKeyEvent.KEYCODE_ENTER,
+                                AndroidKeyEvent.KEYCODE_SPACE,
+                                AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                                    if (!topBarVisible) {
+                                        webVideoJs(WEB_TOGGLE_JS)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                AndroidKeyEvent.KEYCODE_MEDIA_PLAY -> {
+                                    webVideoJs(WEB_PLAY_ONLY_JS)
+                                    true
+                                }
+                                AndroidKeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                                    webVideoJs(WEB_PAUSE_ONLY_JS)
+                                    true
+                                }
+                                AndroidKeyEvent.KEYCODE_DPAD_LEFT,
+                                AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> {
+                                    if (!topBarVisible) {
+                                        webVideoJs(WEB_SEEK_BACK_JS)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                AndroidKeyEvent.KEYCODE_DPAD_RIGHT,
+                                AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                                    if (!topBarVisible) {
+                                        webVideoJs(WEB_SEEK_FORWARD_JS)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                else -> false
+                            }
+                        }
+                } else {
+                    Modifier
+                }
+            ),
+    ) {
+        if (showTopBar) Row(
             Modifier.fillMaxWidth()
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TextButton(onClick = onClose) { Text("关闭") }
+            TextButton(
+                onClick = onClose,
+                modifier = Modifier.tvInitialFocus()
+                    .tvFocusHighlight(RoundedCornerShape(50)),
+            ) { Text("关闭") }
             Text(
                 title.ifEmpty { platform },
                 fontSize = 15.sp,
@@ -1248,12 +1579,18 @@ fun WebPlaybackScreen(
                 maxLines = 1,
                 modifier = Modifier.weight(1f),
             )
-            TextButton(onClick = {
-                loadError = ""
-                loading = true
-                webViewRef?.loadUrl(url)
-            }) { Text("刷新") }
-            TextButton(onClick = onOpenOfficialApp) {
+            TextButton(
+                onClick = {
+                    loadError = ""
+                    loading = true
+                    webViewRef?.loadUrl(url)
+                },
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50)),
+            ) { Text("刷新") }
+            TextButton(
+                onClick = onOpenOfficialApp,
+                modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50)),
+            ) {
                 Text("官方App")
             }
         }
@@ -1269,11 +1606,14 @@ fun WebPlaybackScreen(
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = {
-                    loadError = ""
-                    loading = true
-                    webViewRef?.loadUrl(url)
-                }) { Text("重新加载") }
+                TextButton(
+                    onClick = {
+                        loadError = ""
+                        loading = true
+                        webViewRef?.loadUrl(url)
+                    },
+                    modifier = Modifier.tvFocusHighlight(RoundedCornerShape(50)),
+                ) { Text("重新加载") }
             }
         }
         Box(Modifier.fillMaxSize()) {
@@ -1282,6 +1622,10 @@ fun WebPlaybackScreen(
                     WebView(ctx).apply {
                         webViewRef = this
                         keepScreenOn = true
+                        // 可聚焦（点按/方向键下移可进页），但
+                        // 初始焦点在顶栏，不主动 requestFocus
+                        isFocusable = true
+                        isFocusableInTouchMode = true
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.allowFileAccess = false
@@ -1457,6 +1801,37 @@ fun WebPlaybackScreen(
         }
     }
 }
+
+/** TV 键桥 JS：找当前 video 播停/快进退（多 video 取未暂停或首个）。 */
+private const val WEB_VIDEO_PICK_JS =
+    "var vs=document.querySelectorAll('video');" +
+        "var v=null;for(var i=0;i<vs.length;i++)" +
+        "{if(!vs[i].paused){v=vs[i];break;}}" +
+        "if(!v&&vs.length)v=vs[0];"
+private const val WEB_TOGGLE_JS =
+    "(function(){try{" + WEB_VIDEO_PICK_JS +
+        "if(v){if(v.paused){var p=v.play();" +
+        "if(p)p.catch(function(){});}else v.pause();}" +
+        "}catch(e){}})()"
+private const val WEB_PLAY_ONLY_JS =
+    "(function(){try{" + WEB_VIDEO_PICK_JS +
+        "if(v&&v.paused){var p=v.play();" +
+        "if(p)p.catch(function(){});}" +
+        "}catch(e){}})()"
+private const val WEB_PAUSE_ONLY_JS =
+    "(function(){try{" + WEB_VIDEO_PICK_JS +
+        "if(v&&!v.paused)v.pause();" +
+        "}catch(e){}})()"
+private const val WEB_SEEK_BACK_JS =
+    "(function(){try{" + WEB_VIDEO_PICK_JS +
+        "if(v)v.currentTime=Math.max(0,v.currentTime-10);" +
+        "}catch(e){}})()"
+private const val WEB_SEEK_FORWARD_JS =
+    "(function(){try{" + WEB_VIDEO_PICK_JS +
+        "if(v){var t=v.currentTime+10;" +
+        "if(isFinite(v.duration))t=Math.min(t,v.duration);" +
+        "v.currentTime=t;}" +
+        "}catch(e){}})()"
 
 /** 通用无感播放注入：video.play + 全屏 + 关横幅。
  *  画质档位各站菜单结构不同，只点已展开菜单里的

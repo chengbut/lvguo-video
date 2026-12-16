@@ -32,6 +32,15 @@ android {
         }
         create("tv") {
             dimension = "formFactor"
+            // TV 独立版本号（用户定：不影响手机/iOS）：TV 只
+            // 迭代自己这段，versionCode 用 10001 起的偏移段，
+            // 覆盖旧 TV 包（376）无降级问题；同 applicationId/
+            // 签名，数据保留。发布走独立 tag tv-v<versionName>，
+            // 见 ci/publish-release.sh；TV 应用内更新只跟
+            // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
+            // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
+            versionCode = 10001
+            versionName = "1.0.0"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }
@@ -51,12 +60,13 @@ android {
     }
     // 精简（2026-12-11）：native 库四 ABI 对真机无用的是
     // x86/x86_64（仅模拟器），只留 arm64-v8a + armeabi-v7a
-    // （TV 多为 32 位，不能砍 v7a）。libmpv 单 ABI native
-    // 约 26MB（未压缩），ABI splits 让 arm64 包不背 v7a 一份，
-    // universal 包保留作兜底——发布时资产名带 ABI token
-    // （lvguo-<版本>-android-phone-arm64-v8a.apk 等），
-    // UpdateChecker.pickAsset 已按 SUPPORTED_ABIS 优先选匹配包、
-    // 无匹配退 universal；旧名 universal 包照常命中，老版本不受影响。
+    // （TV 多为 32 位，不能砍 v7a）。现状（TV 版核对）：
+    // 没有 ABI splits 配置，phone 包只含 arm64、tv 包双 ABI
+    // 合一，发布资产名不带 ABI token（phone:
+    // lvguo-<手机版本>-android-phone.apk，tv:
+    // lvguo-tv-<TV版本>.apk，见 ci/publish-release.sh）。
+    // UpdateChecker.pickAsset 的 ABI token 逻辑是预留：
+    // 资产名带 ABI 时按 SUPPORTED_ABIS 选，不带按通用包。
     packaging {
         resources {
             excludes += setOf(

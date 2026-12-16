@@ -47,6 +47,7 @@ import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusGroup
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
@@ -386,6 +387,7 @@ fun GlassChip(
     small: Boolean = false,
     // 304 首页分类/榜单胶囊加实体感（见 glassSurface dense）
     dense: Boolean = false,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit = {},
 ) {
     val shape = RoundedCornerShape(50)
@@ -416,7 +418,7 @@ fun GlassChip(
         label = "chipPress",
     )
     Box(
-        Modifier.graphicsLayer {
+        modifier.graphicsLayer {
             scaleX = pressScale
             scaleY = pressScale
         }
@@ -442,6 +444,8 @@ fun GlassChip(
                 role = Role.Button
                 this.selected = selected
             }
+            // TV 焦点环内置：选季/分类/商店胶囊获焦可见
+            .tvFocusHighlight(shape)
             .clickable(
                 interactionSource = interaction,
                 indication = LocalIndication.current,
@@ -487,7 +491,7 @@ fun GlassCard(
     val pressScale by animateFloatAsState(
         if (pressed) 0.98f else 1f, LvMotion.springSnappy, label = "cardPress",
     )
-    if (onClick != null) m = m.clickable(
+    if (onClick != null) m = m.tvFocusHighlight(shape).clickable(
         interactionSource = interaction, indication = LocalIndication.current,
         role = Role.Button,
     ) { onClick() }
@@ -815,8 +819,31 @@ fun GlassAlertDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismissRequest,
-        confirmButton = confirmButton,
-        dismissButton = dismissButton,
+        // TV：按钮焦点环；默认焦点落取消/安全项（无取消时落确认），
+        // 删除/卸载类弹窗遥控误按不直接删。focusGroup 让初始
+        // 焦点请求进入按钮本身。手机触摸不受影响。
+        confirmButton = {
+            Box(
+                Modifier.focusGroup()
+                    .tvFocusHighlight(RoundedCornerShape(50))
+                    .then(
+                        if (dismissButton == null) {
+                            Modifier.tvInitialFocus()
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) { confirmButton() }
+        },
+        dismissButton = dismissButton?.let { dismiss ->
+            {
+                Box(
+                    Modifier.focusGroup()
+                        .tvFocusHighlight(RoundedCornerShape(50))
+                        .tvInitialFocus(),
+                ) { dismiss() }
+            }
+        },
         title = title,
         text = text,
         modifier = modifier.hapticTouch()
