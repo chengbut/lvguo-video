@@ -3591,8 +3591,7 @@ fun PlayerScreen(
                                                 if (repeatCount > 0 &&
                                                     repeatCount % 4 != 0
                                                 ) {
-                                                    return@onPreviewKeyEvent
-                                                        true
+                                                    return@onPreviewKeyEvent true
                                                 }
                                                 val dir = if (
                                                     event.nativeKeyEvent
