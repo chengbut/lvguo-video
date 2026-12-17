@@ -73,12 +73,12 @@
     {
       "id": "triple",
       "name": "triple",
-      "version": "1.1.8",
-      "description": "爱优腾源：vipStatus去循环引用纯字段，先认VIP",
+      "version": "1.1.9",
+      "description": "爱优腾源：embed源里直给删无用路线，优酷VIP认试看标记",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/triple.zip",
-      "sha256": "b285c69437d59d716112811aefee1d7a5f2547c7442006b06a8ace0c25b3e94a",
-      "size": 102506
+      "sha256": "5de029bf3e4a0318b113664ba4864c82fa841c8e13bd692fcc6a03337c1453e5",
+      "size": 105692
     },
     {
       "id": "adult3",
