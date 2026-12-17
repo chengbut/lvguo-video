@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 388 // 388 参考图白色胶囊选中圆 我的页精简 下载小行
-        versionName = "2.8.1"
+        versionCode = 389 // 389 追剧海报流 我的页动态尺寸 顶部inset动态留白
+        versionName = "2.8.2"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

@@ -84,7 +84,9 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -1103,7 +1105,107 @@ fun LibraryScreen(
     }
 }
 
-/** 追剧列表内容（导航追剧页与 TV 我的页追剧卡共用）。 */
+/**
+ * 追剧海报格（389 手机海报流）：海报 2:3 + 更新角标 +
+ * 集数胶囊，标题/状态在海报下；右上取消追剧角标，
+ * 点海报进详情。TV 仍走原文字行保焦点（见下）。
+ */
+@Composable
+private fun FollowPosterCell(
+    entry: com.lvguo.video.data.FollowEntry,
+    onUnfollow: () -> Unit,
+    onOpen: () -> Unit,
+) {
+    val hasUpdate = entry.latestEpisodes > entry.knownEpisodes
+    Column(
+        Modifier.clip(RoundedCornerShape(16.dp))
+            .clickable { onOpen() }
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(2f / 3f)
+                .clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+        ) {
+            if (entry.coverUrl.isNotBlank()) {
+                CoverImage(
+                    entry.coverUrl, entry.title,
+                    Modifier.fillMaxSize(), maxPixelSize = 320,
+                )
+            } else {
+                Box(Modifier.fillMaxSize(), Alignment.Center) {
+                    LvIconView(
+                        LvIcon.FOLDER, size = 40.dp,
+                        tint = MaterialTheme.colorScheme
+                            .onSurfaceVariant.copy(alpha = 0.55f),
+                    )
+                }
+            }
+            // 更新角标：红底白字「新集 +N」，一眼可见
+            if (hasUpdate) {
+                Box(
+                    Modifier.align(Alignment.TopStart)
+                        .padding(start = 6.dp, top = 6.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0xFFE5484D))
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        "新集 +${entry.latestEpisodes - entry.knownEpisodes}",
+                        fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                        color = Color.White, maxLines = 1,
+                    )
+                }
+            }
+            PosterBadge(
+                LvIcon.CLOSE, Color.White,
+                Modifier.align(Alignment.TopEnd)
+                    .padding(end = 6.dp, top = 6.dp),
+            ) { onUnfollow() }
+            // 集数胶囊右下（同收藏继续播放位）
+            if (entry.latestEpisodes > 0) {
+                Box(
+                    Modifier.align(Alignment.BottomEnd)
+                        .padding(end = 6.dp, bottom = 6.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        "共${entry.latestEpisodes}集",
+                        fontSize = 11.sp, color = Color.White,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        Text(
+            entry.title.ifBlank { "未命名" },
+            fontSize = 14.sp, lineHeight = 17.sp,
+            fontWeight = FontWeight.Medium, color = tvTitleColor(),
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            when {
+                hasUpdate ->
+                    "更新到 ${entry.latestEpisodes} 集"
+                entry.finished -> "已完结"
+                entry.latestEpisodes > 0 -> "暂无更新"
+                else -> "等待检查更新"
+            },
+            fontSize = 12.sp, lineHeight = 15.sp, maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            color = if (hasUpdate) {
+                Color(0xFFE5484D)
+            } else {
+                tvSubColor()
+            },
+        )
+    }
+}
+
+/** 追剧内容：手机海报流网格（389），TV 文字行保焦点。 */
 @Composable
 private fun FollowListContent(
     follows: List<com.lvguo.video.data.FollowEntry>,
@@ -1111,8 +1213,60 @@ private fun FollowListContent(
     onUnfollow: (String) -> Unit,
     onOpenFollow: (com.lvguo.video.data.FollowEntry) -> Unit,
 ) {
+    val isTv = LocalIsTv.current
     var followFocusTarget by remember { mutableStateOf<String?>(null) }
     var followFocusTick by remember { mutableStateOf(0) }
+    if (!isTv) {
+        // 手机海报流：列数按屏宽动态（Adaptive 按最小格宽
+        // 自动算列，小屏 3 列、大屏/平板更多），不写死
+        if (follows.isEmpty()) {
+            ValueRow(
+                "还没有追剧",
+                "在详情页点「追剧」关注，有新集会在这里提醒",
+                showChevron = false,
+            ) {}
+        } else {
+            val widthDp = LocalConfiguration.current.screenWidthDp
+            val minCell = when {
+                widthDp < 340 -> 96.dp
+                widthDp < 600 -> 108.dp
+                else -> 124.dp
+            }
+            // 外层是 verticalScroll，懒网格须给确定高度：
+            // 按列数/行数估算格高（海报2:3+标题状态行）
+            val cols = maxOf(
+                1,
+                ((widthDp - 24 + 8) / (minCell.value.toInt() + 8)),
+            )
+            val rows = (follows.size + cols - 1) / cols
+            val cellW = (widthDp - 24 - 8 * (cols - 1)) / cols
+            val gridHeight = rows * (cellW * 3 / 2 + 52) +
+                (rows - 1) * 14 + 12
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minCell),
+                modifier = Modifier.fillMaxWidth()
+                    .height(gridHeight.dp),
+                contentPadding = PaddingValues(
+                    start = 12.dp, end = 12.dp,
+                    top = 4.dp, bottom = 8.dp,
+                ),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                items(follows, key = { it.dramaId }) { entry ->
+                    FollowPosterCell(
+                        entry = entry,
+                        onUnfollow = { onUnfollow(entry.dramaId) },
+                        onOpen = { onOpenFollow(entry) },
+                    )
+                }
+            }
+        }
+        ValueRow(
+            "检查追剧更新", "立即检查全部追剧有没有新集",
+        ) { onCheckFollows() }
+        return
+    }
     if (follows.isEmpty()) {
         ValueRow(
             "还没有追剧",
@@ -1162,7 +1316,7 @@ private fun FollowListContent(
     ) { onCheckFollows() }
 }
 
-/** 386 追剧页（手机底栏「追剧」替下载位）。 */
+/** 386 追剧页（手机底栏「追剧」替下载位）；389 海报流。 */
 @Composable
 fun FollowsScreen(
     follows: List<com.lvguo.video.data.FollowEntry>,
@@ -1970,11 +2124,11 @@ private fun SectionTitle(text: String) {
 
 /** 我的页入口图标（Canvas 手绘 SF 风格线条图，圆底内居中）。 */
 @Composable
-private fun MineEntryIcon(kind: String) {
+private fun MineEntryIcon(kind: String, sizeDp: Float = 38f) {
     val tint = MaterialTheme.colorScheme.onSurface
     val isTv = LocalIsTv.current
     Box(
-        Modifier.size(if (isTv) 38.dp else 38.dp) // 387 图标圆收紧
+        Modifier.size(if (isTv) 38.dp else sizeDp.dp) // 389 动态图标圆
             .then(
                 if (isTv) {
                     Modifier.clip(CircleShape).background(
@@ -1996,7 +2150,7 @@ private fun MineEntryIcon(kind: String) {
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(if (isTv) 20.dp else 20.dp)) {
+        Canvas(Modifier.size(if (isTv) 20.dp else (sizeDp * 0.53f).dp)) {
             val w = size.width
             val h = size.height
             fun x(f: Float) = w * f
@@ -2155,6 +2309,25 @@ private fun MineEntryCard(
     content: @Composable () -> Unit,
 ) {
     val isTv = LocalIsTv.current
+    // 389 我的页卡片动态尺寸：按屏高/字体缩放调整，
+    // 小屏或大字体收紧、大屏舒展，一屏看全不截断，
+    // 不写死数值。scale 约 0.82~1.12
+    val cfg = LocalConfiguration.current
+    val fontScale = LocalDensity.current.fontScale
+    val mineScale = if (isTv) 1f else {
+        val byHeight = when {
+            cfg.screenHeightDp < 700 -> 0.84f
+            cfg.screenHeightDp < 800 -> 0.92f
+            cfg.screenHeightDp < 900 -> 1f
+            else -> 1.1f
+        }
+        val byFont = when {
+            fontScale > 1.25f -> 0.86f
+            fontScale > 1.1f -> 0.93f
+            else -> 1f
+        }
+        (byHeight * byFont).coerceIn(0.78f, 1.12f)
+    }
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
         animationSpec = tween(
@@ -2168,7 +2341,7 @@ private fun MineEntryCard(
                 // TV 横 24/竖 7：焦点行放大+光晕外扩约
                 // 19/11dp，留白够才不被滚动视口和邻卡裁边
                 horizontal = if (isTv) 24.dp else 16.dp,
-                vertical = if (isTv) 7.dp else 3.dp, // 387 精简间距
+                vertical = if (isTv) 7.dp else (4f * mineScale).dp, // 389 动态间距，大屏舒展填空白
             )
             // TV 不 clip：clip 会把焦点放大行与光晕切成
             // 平边缺角（真机反馈）；背景/描边自带圆角形，
@@ -2206,36 +2379,36 @@ private fun MineEntryCard(
                 )
                 .clickable { onToggle() }
                 .padding(
-                    horizontal = 16.dp,
-                    vertical = if (isTv) 8.dp else 8.dp, // 387 卡高收紧
+                    horizontal = if (isTv) 16.dp else (15f * mineScale).dp,
+                    vertical = if (isTv) 8.dp else (7.5f * mineScale).dp, // 389 动态卡高
                 ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (avatarUrl.isNotBlank()) {
                 CoverImage(
                     avatarUrl, title,
-                    Modifier.size(40.dp).clip(CircleShape), // 387 头像收紧
+                    Modifier.size((40f * mineScale).dp).clip(CircleShape), // 389 动态头像
                     maxPixelSize = 160,
                     placeholderIcon = LvIcon.PERSON,
                 )
             } else {
-                MineEntryIcon(kind)
+                MineEntryIcon(kind, sizeDp = 38f * mineScale)
             }
-            Spacer(Modifier.width(if (isTv) 14.dp else 12.dp))
+            Spacer(Modifier.width(if (isTv) 14.dp else (11f * mineScale).dp))
             Column(
                 Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(
-                    if (isTv) 2.dp else 3.dp,
+                    if (isTv) 2.dp else (2.5f * mineScale).dp,
                 ),
             ) {
                 Text(
                     title,
-                    fontSize = if (isTv) 15.sp else 15.sp, // 387 标题收紧
+                    fontSize = if (isTv) 15.sp else (15f * mineScale.coerceAtLeast(0.92f)).sp, // 389 动态标题
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
                     subtitle,
-                    fontSize = if (isTv) 12.sp else 12.sp, // 387 副标题收紧
+                    fontSize = if (isTv) 12.sp else (12f * mineScale.coerceAtLeast(0.92f)).sp, // 389 动态副标题
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -3316,9 +3489,9 @@ fun MineScreen(
                 ?.takeIf { it.isNotBlank() }
                 ?: lvguoAccount.ifBlank { "绿果账号" },
             subtitle = if (lvguoAccount.isBlank()) {
-                "绿果账号 · 未登录 · 点开登录/同步"
+                "绿果账号 · 未登录"
             } else {
-                "绿果账号 · 已登录 $lvguoAccount · 三端同步"
+                "绿果账号 · 三端同步"
             },
             avatarUrl = hongguoModule?.accountAvatarUrl ?: "",
             expanded = expandedSection == "绿果账号",
@@ -3703,7 +3876,7 @@ fun MineScreen(
                 else -> "暖橙"
             } + " · " + when (settings.displayMode) {
                 "television" -> "电视"; "phone" -> "手机"
-                "pad" -> "平板"; else -> "自动识别设备"
+                "pad" -> "平板"; else -> "自动"
             },
             expanded = expandedSection == "外观",
             onToggle = {
@@ -3887,7 +4060,7 @@ fun MineScreen(
         }
         MineEntryCard(
             kind = "playback", title = "播放",
-            subtitle = "倍速、静音、弹幕、跳过片头片尾、手势…",
+            subtitle = "倍速 · 弹幕 · 手势",
             expanded = expandedSection == "播放",
             onToggle = {
                 expandedSection =
@@ -4136,7 +4309,7 @@ fun MineScreen(
         MineEntryCard(
             kind = "storage",
             title = if (isTv) "存储" else "我的储存",
-            subtitle = "下载、下载目录、清理缓存、删除全部数据",
+            subtitle = "下载 · 缓存 · 数据",
             expanded = expandedSection == "存储",
             onToggle = {
                 expandedSection =
@@ -4270,7 +4443,7 @@ fun MineScreen(
         MineEntryCard(
             kind = "diagnostics",
             title = if (isTv) "诊断" else "我的系统",
-            subtitle = "代理、备份、观看记录、老板键、检查更新",
+            subtitle = "代理 · 备份 · 更新",
             expanded = expandedSection == "我的系统",
             onToggle = {
                 expandedSection =

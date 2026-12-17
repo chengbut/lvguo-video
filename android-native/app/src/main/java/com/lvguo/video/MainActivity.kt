@@ -1518,6 +1518,8 @@ fun LvguoApp(
                                     WindowInsets.statusBars
                                         .only(WindowInsetsSides.Top)
                                 )
+                                // 389 inset后呼吸间距，详情顶不贴状态栏
+                                .padding(top = 6.dp)
                                 .windowInsetsPadding(
                                     WindowInsets.displayCutout
                                         .only(WindowInsetsSides.Horizontal)
@@ -1527,6 +1529,8 @@ fun LvguoApp(
                                     WindowInsets.statusBars
                                         .only(WindowInsetsSides.Top)
                                 )
+                                // 389 inset后呼吸间距，我的/收藏/追剧顶不贴状态栏
+                                .padding(top = 6.dp)
                                 .windowInsetsPadding(
                                     (if (login != null)
                                         WindowInsets.navigationBars
