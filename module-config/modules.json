@@ -83,12 +83,12 @@
     {
       "id": "adult3",
       "name": "三站合一",
-      "version": "1.0.10",
-      "description": "三站合一 1.0.10：Pornhub + XVideos + MissAV 合并 18+ 源，默认亚洲/日本向，三站镜像轮换，MissAV 验证误判修复。首页三站合并、搜索三站一起搜、详情内播选最高画质。18+ 隔离，源保护限速退避。",
+      "version": "1.0.11",
+      "description": "三站合一 1.0.11：Pornhub + XVideos + MissAV 合并 18+ 源，默认亚洲/日本向，镜像轮换加冷门镜像。首页三站合并、搜索三站一起搜、详情内播选最高画质。18+ 隔离，源保护限速退避。",
       "adult": true,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3.zip",
-      "sha256": "dc31e19e41765716fbbdb169f275b66d3fb652a479f2d226dc180caa1b027a6a",
-      "size": 17299
+      "sha256": "91c4c4fc44b1918ad1014629972fd46512fed800e931e4e2806ea8cd6a0ab18c",
+      "size": 17313
     }
   ]
 }
