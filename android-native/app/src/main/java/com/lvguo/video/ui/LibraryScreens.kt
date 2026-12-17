@@ -3436,7 +3436,13 @@ fun MineScreen(
                         verticalAlignment =
                             Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
-                            .padding(vertical = 1.dp),
+                            .clickable {
+                                onModuleAccountLogin(
+                                    currentModule, slot.id,
+                                    slot.name,
+                                )
+                            }
+                            .padding(vertical = 6.dp),
                     ) {
                         Text(
                             slot.name, fontSize = 14.sp,

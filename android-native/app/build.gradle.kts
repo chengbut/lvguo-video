@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 404 // 404 布局爱优腾登录
-        versionName = "2.9.7"
+        versionCode = 405 // 405 爱优腾登录按钮整行可点卡住自清
+        versionName = "2.9.8"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

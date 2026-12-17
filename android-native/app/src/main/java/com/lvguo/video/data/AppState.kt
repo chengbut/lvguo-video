@@ -7569,12 +7569,13 @@ class AppState(context: Context) {
         // 379 确认期互斥：同模块登录核验/退出确认中
         // （或登录入口唤起中）再点登录/退出直接挡下，
         // 不与确认流程并发打源、不误触发退出
+        // 405 用户点登录没反应：核验/唤起标记卡住时
+        // 明确点按即清标记继续，不再挡死
         if (target.id in loginConfirmingModules ||
             target.id in accountActionRunning
         ) {
-            message = "正在核验「${accountName.ifEmpty { target.name }}」" +
-                "登录状态，请稍候…"
-            return
+            loginConfirmingModules.remove(target.id)
+            accountActionRunning.remove(target.id)
         }
         val slotLoggedIn = if (accountId.isNotEmpty()) {
             accountProfiles[target.id]?.accounts
