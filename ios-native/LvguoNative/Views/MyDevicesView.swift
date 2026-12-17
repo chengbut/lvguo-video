@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// 我的设备（153；155 新口径）：未登录不报不显示，
-/// 登录后只显示同绿果账号设备（未绑定/其他账号/
+/// 我的设备（153；156 口径）：未登录也上报（供
+/// 空间后台显示）但列表不拉，登录后只显示同绿果
+/// 账号设备（未绑定/其他账号/
 /// 旧无字段过滤，过滤在 DiaryUploader.loadDevices）。
 /// 数据来自日记仓设备注册表（按编号去重取最新、
 /// 最近在线在前）。进页先节流上报本机再拉列表，
@@ -21,7 +22,7 @@ struct MyDevicesView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("登录绿果账号后查看")
                             .font(.body.weight(.semibold))
-                        Text("未登录不上报也不显示设备；"
+                        Text("本机已上报供后台查看；"
                             + "登录后只显示同账号设备")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -146,10 +147,12 @@ struct MyDevicesView: View {
     /// 变化绕过节流），再拉列表；本机不在列表且本
     /// 轮还没补报过时，清节流补报后重拉一次
     private func load() async {
-        guard ownAccount.isLoggedIn, !loading else { return }
+        guard !loading else { return }
+        // 未登录也上报本机（156 口径），但不拉列表
+        DiaryUploader.shared.reportDeviceBinding()
+        guard ownAccount.isLoggedIn else { return }
         loading = true
         defer { loading = false }
-        DiaryUploader.shared.reportDeviceBinding()
         do {
             var list = try await DiaryUploader.shared.loadDevices()
             if !list.contains(where: { $0.isSelf }) {
