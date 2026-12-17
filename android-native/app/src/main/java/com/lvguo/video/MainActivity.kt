@@ -1260,7 +1260,9 @@ fun LvguoApp(
             Modifier.fillMaxSize().padding(
                 // overscan 覆盖登录页（完成钮不贴边被裁），
                 // 播放页与 TV 短视频全屏不垫
-                if (isTv && playRequest == null && !tvShortFullscreen) {
+                if (isTv && playRequest == null &&
+                    appState.webPlayRequest == null &&
+                    !tvShortFullscreen) {
                     // overscan 安全边距：左右 48/上下 32，
                     // 导航胶囊与内容都不贴屏边（真机反馈贴边）
                     PaddingValues(horizontal = 48.dp, vertical = 32.dp)
@@ -1595,9 +1597,8 @@ fun LvguoApp(
                         }
                     }
                     appState.webPlayRequest != null -> Box(
-                        Modifier.fillMaxSize().then(
-                            if (isTv) Modifier.tvGradientBackground() else Modifier,
-                        ),
+                        Modifier.fillMaxSize()
+                            .background(androidx.compose.ui.graphics.Color.Black),
                     ) {
                         val web = appState.webPlayRequest!!
                         WebPlaybackScreen(
