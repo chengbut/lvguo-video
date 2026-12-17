@@ -6,8 +6,8 @@
 - 国内镜像：https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip
 - 版本信息：https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-latest.json
 
-当前版本 4.0.19，sha256 `f5e21aa79cbeda1f8f30d108eb03b40d79edd58b2b536651aa50abd33c1b3573`，size 291119。
+当前版本 4.0.21，sha256 `215d9513cf84eee7a9c1ae64cfc491fb0f1171b8ec71f0216539261d414ecfa5`，size 291514。
 
-4.0.19：解除同步写回每日 60 次上限，手动同步可继续写回红果收藏/进度；源保护保留（写间隔 1.5~3.5 秒随机限速、撞风控冷却 30 分钟、单轮封顶 200 次，剩余下次同步继续）。
+4.0.21：红果更新立马跟上——无精确命中补名称联想（走风控熔断），搜索/分类缓存 90 秒、详情/联想 60 秒，刚更新的新剧搜得到且排第一；安全与速度质量并重，防封限速退避、已登录不轮换身份、完整画质阶梯（1080/720/540/480/360）不动。
 
 更新方式：替换本目录下 `lvguo.zip`（同时保留 `lvguo-<版本>.zip`）并更新 `lvguo-latest.json`，app 内置链接不用改。

@@ -1,12 +1,1 @@
-{
-  "id": "lvguo",
-  "name": "绿果视频",
-  "version": "4.0.19",
-  "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.19.zip",
-  "sha256": "f5e21aa79cbeda1f8f30d108eb03b40d79edd58b2b536651aa50abd33c1b3573",
-  "size": 291119,
-  "released_at": "2026-12-15T20:05:52.314185+00:00",
-  "note": "4.0.19 防封号加固:回推自适应降速/风控指数退避/游客身份轮换。"
-}
+{"id":"lvguo","mirror_url":"https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip","name":"绿果视频","note":"4.0.21 红果更新立马跟上+安全：无精确命中补名称联想（走风控熔断），搜索/分类缓存90秒、详情/联想60秒，刚更新的新剧搜得到且排第一；防封限速退避与完整画质阶梯不动。","released_at":"2026-12-17T09:44:00+00:00","sha256":"215d9513cf84eee7a9c1ae64cfc491fb0f1171b8ec71f0216539261d414ecfa5","size":291514,"url":"https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip","version":"4.0.21","version_url":"https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo-4.0.21.zip"}
