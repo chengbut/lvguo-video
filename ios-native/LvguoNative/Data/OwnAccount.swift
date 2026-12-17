@@ -431,8 +431,7 @@ final class OwnAccountStore: ObservableObject {
         DiaryStore.shared.add(hasToken
             ? "绿果账号：退出时钥匙串令牌删除失败"
             : "绿果账号：已退出登录（本机）")
-        // 退出即解绑设备归属（account 置空重报）
-        DiaryUploader.shared.reportDeviceBinding()
+        // 155 新口径：未登录不上报，退出不发解绑记录
     }
 
     private func acceptAuth(_ dict: [String: Any]) throws {
@@ -858,7 +857,7 @@ final class OwnAccountStore: ObservableObject {
             state.tokenIssuedAt = nil
             persist()
             DiaryStore.shared.add("绿果账号：登录已过期，已清本机令牌")
-            DiaryUploader.shared.reportDeviceBinding()
+            // 155 新口径：过期即未登录，不上报设备
             throw OwnAccountError.unauthorized
         }
     }

@@ -120,16 +120,17 @@ struct MineView: View {
                     .disabled(accountBusy)
                     .opacity(accountBusy ? 0.5 : 1)
                     // 我的设备（153，与安卓同位：资源下
-                    // 方）：全部装机一览，设备与绿果账
-                    // 号挂钩，副标题明说本机归属
-                    entry(
-                        icon: "iphone.and.arrow.forward",
-                        title: "我的设备",
-                        subtitle: ownAccount.isLoggedIn
-                            ? "已绑定绿果账号 \(ownAccount.state.username)"
-                            : "查看所有装了绿果的设备"
-                    ) {
-                        MyDevicesView()
+                    // 方；155 新口径未登录不显示入口，
+                    // 登录后只看同绿果账号设备）
+                    if ownAccount.isLoggedIn {
+                        entry(
+                            icon: "iphone.and.arrow.forward",
+                            title: "我的设备",
+                            subtitle: "已绑定绿果账号 "
+                                + ownAccount.state.username
+                        ) {
+                            MyDevicesView()
+                        }
                     }
                     entry(
                         icon: "paintpalette",

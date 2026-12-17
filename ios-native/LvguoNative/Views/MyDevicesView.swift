@@ -1,13 +1,14 @@
 import SwiftUI
 
-/// 我的设备（153，与安卓 378/381 同口径）：全部装
-/// 机一览（端/机型/系统/绿果版本/绿果账号归属/最
-/// 近在线/模块版本），数据来自日记仓设备注册表
-/// （DiaryUploader.loadDevices，按编号去重、最近
-/// 在线在前）。进页先节流上报本机再拉列表，本机
-/// 不在列表时补报后重拉一次（首装/节流未到也能
-/// 当场看见自己）。
+/// 我的设备（153；155 新口径）：未登录不报不显示，
+/// 登录后只显示同绿果账号设备（未绑定/其他账号/
+/// 旧无字段过滤，过滤在 DiaryUploader.loadDevices）。
+/// 数据来自日记仓设备注册表（按编号去重取最新、
+/// 最近在线在前）。进页先节流上报本机再拉列表，
+/// 本机不在列表时补报后重拉一次（首装/节流未到
+/// 也能当场看见自己）。
 struct MyDevicesView: View {
+    @ObservedObject private var ownAccount = OwnAccountStore.shared
     @State private var devices: [DeviceInfo] = []
     @State private var loading = false
     @State private var errorText: String?
@@ -15,7 +16,19 @@ struct MyDevicesView: View {
 
     var body: some View {
         SettingsGroupPage(title: "我的设备") {
-            if loading, devices.isEmpty {
+            if !ownAccount.isLoggedIn {
+                GlassSettingsCard {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("登录绿果账号后查看")
+                            .font(.body.weight(.semibold))
+                        Text("未登录不上报也不显示设备；"
+                            + "登录后只显示同账号设备")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(16)
+                }
+            } else if loading, devices.isEmpty {
                 GlassSettingsCard {
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small)
@@ -41,9 +54,9 @@ struct MyDevicesView: View {
             } else if devices.isEmpty {
                 GlassSettingsCard {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("还没有设备记录")
+                        Text("还没有同账号设备记录")
                             .font(.body.weight(.semibold))
-                        Text("各端更新到带设备页的版本后会自动上报；"
+                        Text("各端登录同一绿果账号后会自动上报；"
                             + "需先在诊断里开启日记上报并填令牌")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -133,7 +146,7 @@ struct MyDevicesView: View {
     /// 变化绕过节流），再拉列表；本机不在列表且本
     /// 轮还没补报过时，清节流补报后重拉一次
     private func load() async {
-        guard !loading else { return }
+        guard ownAccount.isLoggedIn, !loading else { return }
         loading = true
         defer { loading = false }
         DiaryUploader.shared.reportDeviceBinding()
@@ -169,9 +182,7 @@ struct MyDevicesView: View {
         }
         let ago = agoText(device.lastSeen)
         if !ago.isEmpty { parts.append(ago) }
-        parts.append(device.account.isEmpty
-            ? "未绑定绿果账号"
-            : "绿果账号：\(device.account)")
+        parts.append("绿果账号：\(device.account)")
         return parts.joined(separator: " · ")
     }
 

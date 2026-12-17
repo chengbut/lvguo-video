@@ -321,8 +321,9 @@ private enum DiaryUploadError: Error {
 
 /// 我的设备一行（153，三端同字段，对齐安卓
 /// Diary.kt DeviceInfo）：account 为上报时本机绿果
-/// 账号名，空 = 未登录/未绑定（旧记录无此字段同样
-/// 为空）
+/// 账号名。155 新口径：未登录不上报、不显示，登录
+/// 后只显示同账号设备；空（未绑定/旧记录无此字段）
+/// 与其他账号一律过滤
 struct DeviceInfo: Identifiable {
     var id: String
     var alias: String = ""
@@ -417,12 +418,13 @@ final class DiaryUploader {
     /// DEVICE_REPORT_DISCLOSURE 同义，仅令牌存法按
     /// iOS 写）
     static let deviceReportDisclosure =
-        "开启日记自动上报后，本机还会把设备信息节流上报到"
-        + "同一仓库的「设备注册表」（版本变化或间隔 6 小时"
-        + "才报一条）：本机随机生成的设备编号、设备别名/机型、"
-        + "端（手机/平板/电视）、系统版本、绿果版本、"
-        + "已装模块与版本、首次/最近在线时间、"
-        + "本机绿果账号名（设备与账号挂钩，未登录为空）；"
+        "登录绿果账号并开启日记自动上报后，本机还会把设备"
+        + "信息节流上报到同一仓库的「设备注册表」（版本变化"
+        + "或间隔 6 小时才报一条；未登录不上报）：本机随机"
+        + "生成的设备编号、设备别名/机型、端（手机/平板/"
+        + "电视）、系统版本、绿果版本、已装模块与版本、"
+        + "首次/最近在线时间、本机绿果账号名（设备与账号"
+        + "挂钩，「我的设备」只显示同账号设备）；"
         + "不取串号、IMEI 与位置。"
         + "令牌只存本机钥匙串；留空则不发送。"
     /// 本机上报/注册表查找单飞（MainActor 内布尔即
@@ -1083,14 +1085,16 @@ final class DiaryUploader {
             as? String ?? "") ?? 0
     }
 
-    /// 带当前绿果账号上报本机（未登录为空=解绑）：
-    /// 启动、登录/注册/退出/过期、打开设备页时调；
-    /// 模块文案为空不报（不写节流，见 launchCheck）
+    /// 带当前绿果账号上报本机（155 新口径：未登录
+    /// 不报，退出/过期也不发解绑记录）：启动、登录/
+    /// 注册、打开设备页时调；模块文案为空不报
+    /// （不写节流，见 launchCheck）
     func reportDeviceBinding() {
+        guard OwnAccountStore.shared.isLoggedIn else { return }
+        let account = OwnAccountStore.shared.state.username
+        guard !account.isEmpty else { return }
         let modulesText = deviceModulesProvider()
         guard !modulesText.isEmpty else { return }
-        let account = OwnAccountStore.shared.isLoggedIn
-            ? OwnAccountStore.shared.state.username : ""
         Task { @MainActor in
             await self.reportDevice(
                 modulesText: modulesText, account: account)
@@ -1101,6 +1105,8 @@ final class DiaryUploader {
     /// 版本变或隔 6 小时才报；绿果账号变化（登录/
     /// 退出/换号）绕过节流立即重报，列表归属不滞后
     func reportDevice(modulesText: String, account: String) async {
+        // 未登录不报（防其他调用方传空账号绕过）
+        guard !account.isEmpty else { return }
         guard sendBlockers().isEmpty else { return }
         let defaults = UserDefaults.standard
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -1154,9 +1160,7 @@ final class DiaryUploader {
             of: ">", with: "\\u003e")
         let human = "\(deviceModel) · \(deviceForm) · "
             + "绿果 \(appVersionName)(\(appVersionCode))"
-            + (account.isEmpty
-                ? " · 未绑定绿果账号"
-                : " · 绿果账号 \(account)")
+            + " · 绿果账号 \(account)"
         do {
             try await withDeviceIssue(parts: parts, token: token) {
                 number in
@@ -1180,8 +1184,16 @@ final class DiaryUploader {
         }
     }
 
-    /// 拉全部设备（按编号去重、最近在线在前）
+    /// 拉同绿果账号设备（155 新口径）：未登录不拉
+    /// 不显示直接回空；先按编号取最新记录再按账号
+    /// 过滤，未绑定/其他账号/旧无字段一律不显示
+    /// （设备换号后旧账号记录不冒充当前归属）
     func loadDevices() async throws -> [DeviceInfo] {
+        guard OwnAccountStore.shared.isLoggedIn else {
+            return []
+        }
+        let account = OwnAccountStore.shared.state.username
+        guard !account.isEmpty else { return [] }
         guard let parts = repoParts else {
             throw DeviceListError(message: "仓库格式不对")
         }
@@ -1227,9 +1239,9 @@ final class DiaryUploader {
                     if comments.count < 100 { break }
                     page += 1
                 }
-                return byId.values.sorted {
-                    $0.lastSeen > $1.lastSeen
-                }
+                return byId.values
+                    .filter { $0.account == account }
+                    .sorted { $0.lastSeen > $1.lastSeen }
             }
         } catch let error as DeviceListError {
             throw error
