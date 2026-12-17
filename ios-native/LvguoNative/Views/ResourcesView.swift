@@ -1578,10 +1578,14 @@ enum LoginQrHintsScript {
             "enlargeQr": hints.enlargeQr,
             "loginTriggerSelectors":
                 hints.loginTriggerSelectors,
+            "loginTriggerTexts": hints.loginTriggerTexts,
             "loginMethodSelectors":
                 hints.loginMethodSelectors,
             "loginMethodTexts": hints.loginMethodTexts,
             "qrSelectors": hints.qrSelectors,
+            "qrImgSelectors": hints.qrImgSelectors,
+            "qrIframeSelectors": hints.qrIframeSelectors,
+            "viewportWidth": hints.viewportWidth,
             "refreshSelectors": hints.refreshSelectors,
             "expiredTexts": hints.expiredTexts,
             "successTexts": hints.successTexts,
@@ -1668,16 +1672,33 @@ enum LoginQrHintsScript {
             var r=target.getBoundingClientRect();
             if(r.bottom<0||r.top>innerHeight)
               target.scrollIntoView({block:'center'});
+            r=target.getBoundingClientRect();
+            var cx=r.left+r.width/2,cy=r.top+r.height/2;
             // 同安卓 390：登录组件常只认 pointer/
-            // touch 序列，裸 click 点了没反应
+            // touch 序列，裸 click 点了没反应；
+            // 带真实坐标（React 组件常读 clientX）
             ['pointerdown','mousedown','touchstart',
              'pointerup','mouseup','touchend','click']
             .forEach(function(t){try{
-              var ev=t.indexOf('touch')===0
-                ?new Event(t,{bubbles:true,
-                  cancelable:true})
-                :new MouseEvent(t,{bubbles:true,
-                  cancelable:true});
+              var ev;
+              if(t.indexOf('touch')===0){
+                try{
+                  var touch=new Touch({
+                    identifier:1,target:target,
+                    clientX:cx,clientY:cy});
+                  ev=new TouchEvent(t,{bubbles:true,
+                    cancelable:true,
+                    touches:t==='touchend'?[]:[touch],
+                    changedTouches:[touch]});
+                }catch(e2){
+                  ev=new Event(t,{bubbles:true,
+                    cancelable:true});
+                }
+              }else{
+                ev=new MouseEvent(t,{bubbles:true,
+                  cancelable:true,view:window,
+                  clientX:cx,clientY:cy,button:0});
+              }
               target.dispatchEvent(ev);
             }catch(e){}});
             return true;
@@ -1708,6 +1729,31 @@ enum LoginQrHintsScript {
             }
           }
           return false;
+        }
+        function clickTriggerByText(texts){
+          // 入口文案兜底（爱奇艺顶栏「立即登录/
+          // 登录」）：只认精确文案、优先页面上部
+          // 小按钮，防点到页脚/正文里的「登录」
+          var cands=[];
+          try{document.querySelectorAll(
+            'a,button,[role="button"],span,div,li')
+            .forEach(function(el){
+              if(!visible(el))return;
+              var r=el.getBoundingClientRect();
+              if(r.width<20||r.height<14
+                 ||r.width>260||r.height>90)return;
+              var t=(el.innerText||el.textContent||'')
+                .trim();
+              if((texts||[]).indexOf(t)>=0)
+                cands.push([el,r]);
+            });}catch(e){}
+          if(!cands.length)return false;
+          cands.sort(function(a,b){
+            var topA=a[1].top<innerHeight*0.4?0:1;
+            var topB=b[1].top<innerHeight*0.4?0:1;
+            if(topA!==topB)return topA-topB;
+            return area(a[0])-area(b[0]);});
+          return clickEl(cands[0][0]);
         }
         function bodyHas(texts){
           var body=document.body
@@ -1842,6 +1888,127 @@ enum LoginQrHintsScript {
           try{el.style.setProperty(
             prop,value,'important');}catch(e){}
         }
+        var overlayDropped=false;
+        function ensureOverlay(){
+          if(overlayDropped)return null;
+          // 只显示登录界面（用户定，三平台都
+          // 这样）：整页盖不透明深色遮罩，登录
+          // 卡片钉到遮罩之上居中放大，首页/广告/
+          // 推荐等其他内容一律不露。遮罩挡点按
+          // 防误触底下页面；15 秒还没找到登录
+          // 卡/二维码则撤遮罩回落手动登录，
+          // 不把用户关在黑屏里
+          try{
+            var ov=document.getElementById(
+              'lvguo-login-only');
+            if(!ov){
+              ov=document.createElement('div');
+              ov.id='lvguo-login-only';
+              ov.textContent='正在打开扫码登录…';
+              ov.style.cssText='position:fixed;'
+                +'left:0;top:0;right:0;bottom:0;'
+                +'background:#111;color:#fff;'
+                +'display:flex;align-items:center;'
+                +'justify-content:center;'
+                +'font-size:15px;'
+                +'z-index:2147483646;';
+              (document.body
+                ||document.documentElement)
+                .appendChild(ov);
+            }
+            return ov;
+          }catch(e){return null;}
+        }
+        function dropOverlay(){
+          overlayDropped=true;
+          try{
+            var ov=document.getElementById(
+              'lvguo-login-only');
+            if(ov)ov.remove();
+          }catch(e){}
+        }
+        function pinCard(card){
+          // 登录卡钉屏中央铺满可用宽度（遮罩之
+          // 上），祖先 transform/overflow 清掉
+          // 防裁剪；每轮幂等重钉
+          var anc=card.parentElement;
+          while(anc
+                &&anc!==document.documentElement){
+            setImportant(anc,'transform','none');
+            setImportant(anc,'overflow','visible');
+            anc=anc.parentElement;
+          }
+          if(document.body){
+            setImportant(
+              document.body,'background','#111');
+            setImportant(
+              document.body,'overflow','hidden');
+          }
+          setImportant(card,'position','fixed');
+          setImportant(card,'left','50%');
+          setImportant(card,'top','50%');
+          setImportant(card,'transform',
+            'translate(-50%,-50%)');
+          setImportant(card,'width',
+            'min(94vw,440px)');
+          setImportant(card,'max-width','94vw');
+          setImportant(card,'max-height','94vh');
+          setImportant(card,'overflow-y','auto');
+          setImportant(card,'overflow-x','hidden');
+          setImportant(card,'margin','0');
+          setImportant(card,'background','#fff');
+          setImportant(card,'z-index','2147483647');
+          setImportant(card,'box-sizing',
+            'border-box');
+          setImportant(card,'visibility','visible');
+          setImportant(card,'opacity','1');
+        }
+        function findLoginCard(){
+          // 二维码还没调出时先定位登录框本身
+          // （含扫码/短信/密码 tab 的最小容器），
+          // 钉到遮罩上只露登录界面；文案太长
+          // 的是整页容器不认
+          var best=null,bestArea=Infinity;
+          try{
+            document.querySelectorAll(
+              'div,section,form')
+            .forEach(function(el){
+              if(el.id==='lvguo-login-only')return;
+              if(!visible(el))return;
+              var r=el.getBoundingClientRect();
+              if(r.width<220||r.height<180
+                 ||r.width>900)return;
+              var txt=el.innerText||'';
+              if(txt.length>1200)return;
+              if(!/扫码登录|短信登录|密码登录|微信扫码|QQ扫码|扫码/.test(txt))
+                return;
+              if(txt.indexOf('登录')<0)return;
+              var a=r.width*r.height;
+              if(a<bestArea){bestArea=a;best=el;}
+            });
+          }catch(e){}
+          return best;
+        }
+        function applyViewport(){
+          // 源给桌面视口宽（爱奇艺/腾讯 1280）：
+          // 桌面布局下顶栏登录按钮/扫码 tab 才
+          // 存在；二维码调出后 enlarge 切设备宽
+          if(!H.viewportWidth)return;
+          try{
+            var meta=document.querySelector(
+              'meta[name="viewport"]');
+            if(!meta){
+              meta=document.createElement('meta');
+              meta.name='viewport';
+              (document.head
+                ||document.documentElement)
+                .appendChild(meta);
+            }
+            var want='width='+H.viewportWidth;
+            if(meta.getAttribute('content')!==want)
+              meta.setAttribute('content',want);
+          }catch(e){}
+        }
         function enlarge(el){
           // 同安卓 390 呈现：桌面站整页缩小、
           // 登录框缩角落——viewport 拉回设备宽、
@@ -1881,35 +2048,7 @@ enum LoginQrHintsScript {
               node=node.parentElement;
             }
             if(!card)card=el.parentElement||el;
-            var anc=card.parentElement;
-            while(anc
-                  &&anc!==document.documentElement){
-              setImportant(anc,'transform','none');
-              setImportant(anc,'overflow','visible');
-              anc=anc.parentElement;
-            }
-            if(document.body){
-              setImportant(
-                document.body,'background','#111');
-              setImportant(
-                document.body,'overflow','hidden');
-            }
-            setImportant(card,'position','fixed');
-            setImportant(card,'left','50%');
-            setImportant(card,'top','50%');
-            setImportant(card,'transform',
-              'translate(-50%,-50%)');
-            setImportant(card,'width',
-              'min(94vw,440px)');
-            setImportant(card,'max-width','94vw');
-            setImportant(card,'max-height','94vh');
-            setImportant(card,'overflow-y','auto');
-            setImportant(card,'overflow-x','hidden');
-            setImportant(card,'margin','0');
-            setImportant(card,'background','#fff');
-            setImportant(card,'z-index','2147483647');
-            setImportant(card,'box-sizing',
-              'border-box');
+            pinCard(card);
             var target=el;
             if(el.tagName!=='IMG'
                &&el.tagName!=='CANVAS'
@@ -1967,8 +2106,12 @@ enum LoginQrHintsScript {
         function tick(){
           tickCount++;
           applyLoginCss();
+          ensureOverlay();
+          if(!qrSeen)applyViewport();
           var now=Date.now();
           var qr=findFirst(H.qrSelectors,true)
+            ||findFirst(H.qrImgSelectors,true)
+            ||findFirst(H.qrIframeSelectors,true)
             ||genericQr();
           var qrVisible=false;
           if(qr){
@@ -2017,6 +2160,13 @@ enum LoginQrHintsScript {
             }
           }
           if(qrVisible)return;
+          // 二维码未出但登录框已开：先把登录框
+          // 钉到遮罩上（只露登录界面）；15 秒
+          // 两样都没有撤遮罩回落手动，不黑屏
+          var card=findLoginCard();
+          if(card)pinCard(card);
+          else if(!qrSeen
+                  &&now-startedAt>15000)dropOverlay();
           // 切扫码优先于点入口：弹窗已开时再点
           // 入口可能把弹窗关掉；二维码已可见时
           // 上面已 return，toggle 钮不会被切回去
@@ -2027,16 +2177,41 @@ enum LoginQrHintsScript {
             if(method&&clickEl(method)){
               methodAttempts++;
               lastMethodAt=now;
+              report({event:'methodClick',
+                qrVisible:false});
               return;
             }
           }
-          if(triggerAttempts<4
+          if(triggerAttempts<6
              &&now-lastTriggerAt>4000){
+            // 选择器点了两次弹窗还没开，改走
+            // 文案兜底（选择器可能点到假入口）
+            if(triggerAttempts>=2
+               &&clickTriggerByText(
+                   H.loginTriggerTexts)){
+              triggerAttempts++;
+              lastTriggerAt=now;
+              report({event:'triggerTextClick',
+                qrVisible:false});
+              return;
+            }
             var trigger=findFirst(
               H.loginTriggerSelectors,false);
             if(trigger&&clickEl(trigger)){
               triggerAttempts++;
               lastTriggerAt=now;
+              report({event:'triggerClick',
+                qrVisible:false});
+              return;
+            }
+            // 入口选择器全 miss：文案兜底
+            // （爱奇艺顶栏「立即登录/登录」）
+            if(clickTriggerByText(
+                 H.loginTriggerTexts)){
+              triggerAttempts++;
+              lastTriggerAt=now;
+              report({event:'triggerTextClick',
+                qrVisible:false});
               return;
             }
           }
@@ -2126,7 +2301,7 @@ struct ModuleLoginWebView: UIViewRepresentable {
                     context.coordinator,
                     name: "lvguoQrHints")
                 DiaryStore.shared.add(
-                    "登录二维码提示生效：平台 \(hints.platform.isEmpty ? session.accountId : hints.platform)，入口选择器 \(hints.loginTriggerSelectors.count)，扫码选择器 \(hints.loginMethodSelectors.count)，二维码选择器 \(hints.qrSelectors.count)，整组证据 \(hints.requiredCookieGroups.count) 组，登录弹窗样式 \(hints.loginCss.isEmpty ? "无" : "有")，只观察不探活")
+                    "登录二维码提示生效：平台 \(hints.platform.isEmpty ? session.accountId : hints.platform)，入口选择器 \(hints.loginTriggerSelectors.count)，入口文案 \(hints.loginTriggerTexts.count)，扫码选择器 \(hints.loginMethodSelectors.count)，二维码选择器 \(hints.qrSelectors.count)，视口宽 \(hints.viewportWidth)，整组证据 \(hints.requiredCookieGroups.count) 组，登录弹窗样式 \(hints.loginCss.isEmpty ? "无" : "有")，只显示登录界面，只观察不探活")
             }
         }
         let webView = WKWebView(
@@ -2425,6 +2600,12 @@ struct ModuleLoginWebView: UIViewRepresentable {
             }
             if event == "successText", qrSeen {
                 successTextSeen = true
+            }
+            if event == "triggerClick"
+                || event == "triggerTextClick"
+                || event == "methodClick" {
+                DiaryStore.shared.add(
+                    "登录自动点按：\(event)（\(host)）")
             }
             if event == "expired", !loggedExpired {
                 loggedExpired = true

@@ -746,10 +746,26 @@ struct LoginQrHints: Equatable {
     var scanApp: String = ""
     var enlargeQr: Bool = false
     var loginTriggerSelectors: [String] = []
+    /// 入口选择器全 miss 时按文案找可点元素兜底
+    /// （三平台 1.0.8 爱奇艺 loginTriggerTexts：
+    /// 顶栏「立即登录/登录」，此前宿主没透传，
+    /// 选择器对不上时弹窗永远打不开、二维码不出）
+    var loginTriggerTexts: [String] = []
     var loginMethodSelectors: [String] = []
     /// 选择器全 miss 时按文案找可点元素兜底
     var loginMethodTexts: [String] = []
     var qrSelectors: [String] = []
+    /// 二维码图/iframe 专用选择器（1.0.6 起源
+    /// 已给，此前宿主没解析）：qrSelectors 全
+    /// miss 时兜底（腾讯 ptlogin iframe、爱奇艺
+    /// _qrImage_ 图）
+    var qrImgSelectors: [String] = []
+    var qrIframeSelectors: [String] = []
+    /// 桌面视口宽（qrHints.viewport.width，钳
+    /// 800–1600，0=不设）：桌面站按此宽布局，
+    /// 顶栏登录按钮/扫码 tab 才存在；二维码
+    /// 调出后放大逻辑切回设备宽钉卡片
+    var viewportWidth: Int = 0
     var refreshSelectors: [String] = []
     var expiredTexts: [String] = []
     var successTexts: [String] = []
@@ -783,6 +799,7 @@ struct LoginQrHints: Equatable {
     var isEmpty: Bool {
         qrSelectors.isEmpty
             && loginTriggerSelectors.isEmpty
+            && loginTriggerTexts.isEmpty
             && loginMethodSelectors.isEmpty
             && loginMethodTexts.isEmpty
             && loginCss.isEmpty
@@ -919,11 +936,25 @@ struct LoginQrHints: Equatable {
         hints.enlargeQr = (dict["enlargeQr"] as? Bool) ?? true
         hints.loginTriggerSelectors = selectors(
             dict["loginTriggerSelectors"])
+        hints.loginTriggerTexts = texts(
+            dict["loginTriggerTexts"])
         hints.loginMethodSelectors = selectors(
             dict["loginMethodSelectors"])
         hints.loginMethodTexts = texts(
             dict["loginMethodTexts"])
         hints.qrSelectors = selectors(dict["qrSelectors"])
+        hints.qrImgSelectors = selectors(
+            dict["qrImgSelectors"])
+        hints.qrIframeSelectors = selectors(
+            dict["qrIframeSelectors"])
+        if let viewport = dict["viewport"]
+            as? [String: Any] {
+            let width = JSON.dictInt(viewport["width"])
+            if width > 0 {
+                hints.viewportWidth = min(
+                    max(width, 800), 1600)
+            }
+        }
         hints.refreshSelectors = selectors(
             dict["refreshSelectors"])
         hints.expiredTexts = texts(dict["expiredTexts"])
