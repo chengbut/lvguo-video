@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 428 // 428 cookie防污染试看拦截同步冷却
-        versionName = "2.9.31"
+        versionCode = 429 // 429 接源会员能力先认VIP本地播放洗cookie同步收敛下载修复
+        versionName = "2.9.32"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

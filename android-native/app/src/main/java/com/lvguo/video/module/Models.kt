@@ -393,7 +393,13 @@ data class ExternalPlayback(
             if (!triggered) return null
             // 合并字典：外层打底、内层覆盖非空值
             val d = JSONObject()
-            for (src in listOf(media, inner)) {
+            // 429 playbackInfo/localPlayback/
+            // officialPlayback先铺底，webPlayback覆盖
+            val playbackInfo = listOf(
+                "playbackInfo", "localPlayback",
+                "officialPlayback",
+            ).firstNotNullOfOrNull { media.optJSONObject(it) }
+            for (src in listOf(playbackInfo, media, inner)) {
                 if (src == null) continue
                 val keys = src.keys()
                 while (keys.hasNext()) {
@@ -1202,6 +1208,12 @@ data class WebPlayback(
     val fallbackUrl: String = "",
     val route: String = "",
     val borderless: Boolean = false,
+    /** 429 源1.1.7 playbackInfo会员字段不丢。 */
+    val vipKnown: Boolean = false,
+    val isVip: Boolean = false,
+    val vipLabel: String = "",
+    val memberPlayback: Boolean = false,
+    val originalPage: Boolean = false,
 ) {
     companion object {
         fun parse(media: JSONObject): WebPlayback? {
@@ -1218,7 +1230,13 @@ data class WebPlayback(
                 kind != "web" && kind != "webplayback"
             ) return null
             val d = JSONObject()
-            for (src in listOf(media, inner)) {
+            // 429 playbackInfo/localPlayback/
+            // officialPlayback先铺底，webPlayback覆盖
+            val playbackInfo = listOf(
+                "playbackInfo", "localPlayback",
+                "officialPlayback",
+            ).firstNotNullOfOrNull { media.optJSONObject(it) }
+            for (src in listOf(playbackInfo, media, inner)) {
                 if (src == null) continue
                 val keys = src.keys()
                 while (keys.hasNext()) {
@@ -1271,11 +1289,30 @@ data class WebPlayback(
                     (it.startsWith("http://") ||
                         it.startsWith("https://")) && it != url
                 } ?: "",
-                route = first(listOf("route")).lowercase()
-                    .takeIf {
-                        it in setOf("embed", "lite", "page")
-                    } ?: "",
+                route = first(listOf("route", "mode"))
+                    .lowercase().let {
+                        when {
+                            it in setOf(
+                                "embed", "lite", "page",
+                            ) -> it
+                            "original" in it || "page" in it ->
+                                "page"
+                            else -> ""
+                        }
+                    },
                 borderless = ModuleJson.bool(d.opt("borderless")),
+                vipKnown = ModuleAccountSlot.parseVip(d)[0]
+                    as Boolean,
+                isVip = ModuleAccountSlot.parseVip(d)[1]
+                    as Boolean,
+                vipLabel = ModuleAccountSlot.parseVip(d)[2]
+                    as String,
+                memberPlayback = ModuleJson.bool(
+                    d.opt("memberPlayback"),
+                ),
+                originalPage = ModuleJson.bool(
+                    d.opt("originalPage"),
+                ) || first(listOf("route")) == "page",
             )
         }
     }

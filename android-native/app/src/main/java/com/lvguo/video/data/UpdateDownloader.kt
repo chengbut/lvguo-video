@@ -77,21 +77,21 @@ object UpdateDownloader {
     private const val BUFFER_BYTES = 256 * 1024
     private const val MAX_RETRIES_PER_ROUTE = 2
     private const val RETRY_AFTER_CAP_MS = 30_000L
-    private const val PROBE_TIMEOUT_MS = 2_500L
+    private const val PROBE_TIMEOUT_MS = 4_000L
     // 427 用户网速不慢、慢在链路：探活只读 128KiB
     // 估吞吐（旧 512KiB×6 线白下 3MiB 还抢带宽），
     // 12 连接破镜像单连接限速。
-    private const val PROBE_BYTES = 128L * 1024
-    private const val PARALLEL_WORKERS = 12
+    private const val PROBE_BYTES = 512L * 1024
+    private const val PARALLEL_WORKERS = 8
     private const val PARALLEL_MIN_BYTES = 8L * 1024 * 1024
     // 281 尾部优化：小块队列谁空闲谁领下一块，尾部
     // 最慢只拖一块。427 块放大到 2MiB：旧 1MiB×40 块
     // 每块重走镜像跳转+TLS 建连且 disconnect 不复用，
     // 建连开销吃掉大半时间；2MiB 减半建连、尾部仍小，
     // 慢连接窗口吞吐过低立即断开换线路续传（抢占）。
-    private const val PARALLEL_CHUNK_BYTES = 2L * 1024 * 1024
+    private const val PARALLEL_CHUNK_BYTES = 1L * 1024 * 1024
     private const val SEG_STALL_WINDOW_MS = 4_000L
-    private const val SEG_STALL_MIN_BYTES = 256L * 1024
+    private const val SEG_STALL_MIN_BYTES = 128L * 1024
     // 卡顿窗口：10 秒内新到字节不足此数即换线路
     private const val STALL_WINDOW_MS = 10_000L
     private const val STALL_MIN_BYTES = 192L * 1024
@@ -1059,9 +1059,15 @@ object UpdateDownloader {
             }
         }
         val best = scored.minOf { ranked.scores[it] ?: Long.MAX_VALUE }
-        val pool = scored.filter {
-            (ranked.scores[it] ?: Long.MAX_VALUE) <= best * 4
+        // 429 191秒根因：12连压一条镜像+门槛翻倍
+        // 全体自断。池放宽8倍、单线封顶4、至少摊
+        // 3线，判错只伤1/3（恢复旧链路鲁棒性）。
+        var pool = scored.filter {
+            (ranked.scores[it] ?: Long.MAX_VALUE) <= best * 8
         }.take(3)
+        if (pool.size < 3) {
+            pool = (pool + ranked.routes).distinct().take(3)
+        }
         if (pool.size == 1) return List(PARALLEL_WORKERS) { pool[0] }
         val weights = pool.map {
             1.0 / (ranked.scores[it] ?: best).toDouble()
@@ -1071,7 +1077,7 @@ object UpdateDownloader {
             PARALLEL_WORKERS * weights[i] / totalWeight
         }
         val slots = IntArray(pool.size) { i ->
-            exacts[i].toInt().coerceIn(1, 8)
+            exacts[i].toInt().coerceIn(1, 4)
         }
         var left = PARALLEL_WORKERS - slots.sum()
         val remainders = pool.indices.map { i ->
@@ -1087,7 +1093,7 @@ object UpdateDownloader {
         var cursor = 0
         while (left > 0) {
             val i = remainders[cursor % remainders.size].first
-            if (slots[i] < 8) {
+            if (slots[i] < 4) {
                 slots[i]++
                 left--
             }
@@ -1122,10 +1128,13 @@ object UpdateDownloader {
             if (have == segLen) return true
             // 首试用本 worker 的加权线路，失败再轮换其余
             // 线路（含直连兜底），不预先把块钉死在慢线。
+            // 429 重试只在探活前3线轮换，不推坏线/直连
+            val retryPool = (listOf(preferred) +
+                routes.take(3)).distinct()
             val route = if (attempt == 0) {
                 preferred
             } else {
-                routes[(index + attempt) % routes.size]
+                retryPool[(index + attempt) % retryPool.size]
             }
             var conn: HttpURLConnection? = null
             var consumed = false
@@ -1139,6 +1148,11 @@ object UpdateDownloader {
                 conn = opened
                 if (code != HttpURLConnection.HTTP_PARTIAL) {
                     attempt++
+                    if (code == 403 || code == 429) {
+                        runCatching {
+                            Thread.sleep(1_000L * attempt)
+                        }
+                    }
                     continue
                 }
                 val range = parseContentRange(
@@ -1194,7 +1208,10 @@ object UpdateDownloader {
                 consumed = !stalled && seg.length() == segLen
                 if (seg.length() == segLen) return true
                 attempt++
-                if (stalled) continue
+                if (stalled) {
+                    runCatching { Thread.sleep(400L) }
+                    continue
+                }
             } catch (e: Exception) {
                 if (isCancelled()) return false
                 attempt++

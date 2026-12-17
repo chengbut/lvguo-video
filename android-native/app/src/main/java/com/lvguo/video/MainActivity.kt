@@ -1691,6 +1691,7 @@ fun LvguoApp(
                         androidx.compose.runtime.key(
                             web.webPlayUrl,
                             appState.webPlayChapter,
+                            appState.webPlayReloadNonce,
                         ) {
                         WebPlaybackScreen(
                             title = appState.webPlayTitle,

@@ -661,6 +661,13 @@ class SessionSyncCoordinator(
             val platform = record.optString("platform")
                 .ifEmpty { record.optString("accountId") }
             if (platform.isEmpty()) continue
+            if (!freshTimestamp &&
+                record.optLong("updatedAt") <=
+                (conflictRecordAt["$moduleId:$platform"]
+                    ?: 0L)
+            ) {
+                continue
+            }
             val (ciphertext, nonce) = SessionSyncCrypto
                 .encrypt(key, moduleId, platform, record)
             if (ciphertext.length > 256 * 1024) continue
@@ -679,7 +686,11 @@ class SessionSyncCoordinator(
                 )
             when (putEnvelope(platform, body)) {
                 in 200..299 -> pushed++
-                409 -> conflict = true
+                409 -> {
+                    conflict = true
+                    conflictRecordAt["$moduleId:$platform"] =
+                        record.optLong("updatedAt")
+                }
                 else -> Unit
             }
         }
@@ -1070,6 +1081,10 @@ class SessionSyncCoordinator(
     companion object {
         // 428 409 冲突冷却按模块共享，防空转
         private val lastConflictAtByModule =
+            java.util.concurrent.ConcurrentHashMap<String, Long>()
+        // 429 冲突收敛：记下被409挡的记录updatedAt，
+        // 同一未变记录不再重推（冷却只是延时必复发）
+        private val conflictRecordAt =
             java.util.concurrent.ConcurrentHashMap<String, Long>()
         private val pullQueue =
             ConcurrentLinkedQueue<PullRequest>()

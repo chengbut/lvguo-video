@@ -73,6 +73,14 @@ data class ModuleManifest(
     val hasMultiAccount: Boolean
         get() = "multiAccount" in capabilities ||
             accountSlots.size > 1
+    /** 429 爱优腾1.1.7先认VIP：vipStatus只读源缓存。 */
+    val hasVipStatus: Boolean
+        get() = "vipStatus" in capabilities ||
+            "memberStatus" in capabilities
+    val hasMemberPlayback: Boolean
+        get() = "memberPlayback" in capabilities ||
+            "originalPagePlayback" in capabilities ||
+            "officialPlaybackInfo" in capabilities
     val hasLoginEntry: Boolean get() = loginEntry.isNotEmpty()
     val hasHistorySyncEntry: Boolean get() = historySyncEntry.isNotEmpty()
 
@@ -135,6 +143,12 @@ data class ModuleManifest(
             "shortVideoMode", "comments",
             // 369 爱优腾源：官方App外部播放 + 多账号
             "externalPlayback", "multiAccount", "webPlayback",
+            // 429 爱优腾1.1.7全能力认下并消费，不再忽略
+            "webNativeHints", "qrLoginHints", "sessionSync",
+            "sharedDeviceSlot", "longLogin", "librarySync",
+            "loginVerify", "vipStatus", "memberStatus",
+            "fixedDeviceFingerprint", "officialPlaybackInfo",
+            "antiRisk", "originalPagePlayback", "memberPlayback",
         )
 
         private val ID_PATTERN = Regex("^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -211,8 +225,121 @@ data class ModuleAccountSlot(
     /** 该平台 cookie 域（manifest accounts[].hosts/
      *  cookieDomains，退出/登录只清本平台域）。 */
     val hosts: List<String> = emptyList(),
+    /** 429 会员认领：known=false源未确认不猜；isVip只认真信号。 */
+    val vipKnown: Boolean = false,
+    val isVip: Boolean = false,
+    val vipLabel: String = "",
+    val vipExpiresAt: Long = 0L,
 ) {
     companion object {
+        /** 429 会员字段统一解析：vip/member/vipStatus/
+         *  memberStatus 对象或平铺 isVip/isMember/vipLabel/
+         *  vipTier。unknown/非会员/过期一律不认VIP不猜；
+         *  known只在源明确表态时真。返回
+         *  (known,isVip,label,expiresAtMs)。 */
+        fun parseVip(entry: JSONObject):
+            List<Any> {
+            val objs = listOfNotNull(
+                entry.optJSONObject("vip"),
+                entry.optJSONObject("member"),
+                entry.optJSONObject("vipStatus"),
+                entry.optJSONObject("memberStatus"),
+                entry,
+            )
+            var known = false
+            var isVip = false
+            var label = ""
+            var expires = 0L
+            for (o in objs) {
+                if (label.isEmpty()) {
+                    label = listOf(
+                        "vipLabel", "label", "tier",
+                        "vipTier", "memberTier", "level",
+                        "vipLevel", "type",
+                    ).firstNotNullOfOrNull { k ->
+                        ModuleJson.str(o.opt(k)).trim()
+                            .takeIf { it.isNotBlank() }
+                    } ?: ""
+                }
+                if (expires == 0L) {
+                    for (k in listOf(
+                        "expiresAt", "vipExpiresAt",
+                        "expireAt", "endTime", "vipEndTime",
+                    )) {
+                        val v = o.opt(k)
+                        val n = when (v) {
+                            is Number -> v.toLong()
+                            is String -> v.toLongOrNull() ?: 0L
+                            else -> 0L
+                        }
+                        if (n > 0) {
+                            expires = if (n < 10_000_000_000L) {
+                                n * 1000L
+                            } else n
+                            break
+                        }
+                    }
+                }
+                for (k in listOf(
+                    "known", "vipKnown", "recognized",
+                    "vipRecognized",
+                )) {
+                    if (o.has(k) && ModuleJson.bool(o.opt(k))) {
+                        known = true
+                    }
+                }
+                for (k in listOf(
+                    "isVip", "isMember", "vip", "member",
+                    "is_vip",
+                )) {
+                    val v = o.opt(k)
+                    if (v is Boolean) {
+                        known = true
+                        if (v) isVip = true
+                    }
+                }
+                val st = listOf(
+                    "status", "state", "vipStatus",
+                    "memberStatus",
+                ).firstNotNullOfOrNull { k ->
+                    (o.opt(k) as? String)?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                }?.lowercase() ?: ""
+                if (st.isNotEmpty() && st != "unknown") {
+                    known = true
+                    if (st in setOf(
+                            "vip", "svip", "member", "active",
+                            "gold", "platinum", "premium",
+                        ) || "vip" in st && "non" !in st &&
+                        "not" !in st
+                    ) isVip = true
+                }
+            }
+            val low = label.lowercase()
+            if (low.isNotEmpty() && low != "unknown" &&
+                "未知" !in label
+            ) {
+                known = true
+                if (("vip" in low || "svip" in low ||
+                        "会员" in label || "黄金" in label ||
+                        "白金" in label) &&
+                    "非会员" !in label && "未开通" !in label &&
+                    "过期" !in label && "expired" !in low
+                ) isVip = true
+            }
+            if (expires > 0 &&
+                expires < System.currentTimeMillis()
+            ) {
+                known = true
+                isVip = false
+            }
+            if (!known) {
+                isVip = false
+                label = ""
+            }
+            return listOf(known, isVip, label, expires)
+        }
+
         fun parseList(value: Any?): List<ModuleAccountSlot> {
             val arr = value as? org.json.JSONArray ?: return emptyList()
             val seen = HashSet<String>()
@@ -286,6 +413,7 @@ data class ModuleAccountSlot(
                                 ) -> rawAvatar
                                 else -> ""
                             }
+                            val vip = parseVip(entry)
                             ModuleAccountSlot(
                                 id = id,
                                 name = listOf(
@@ -323,6 +451,14 @@ data class ModuleAccountSlot(
                                     entry.opt("hosts")
                                         ?: entry.opt("cookieDomains"),
                                 ).take(64),
+                                vipKnown = loggedIn &&
+                                    vip[0] as Boolean,
+                                isVip = loggedIn &&
+                                    vip[1] as Boolean,
+                                vipLabel = if (loggedIn) {
+                                    vip[2] as String
+                                } else "",
+                                vipExpiresAt = vip[3] as Long,
                             )
                         }
                     }

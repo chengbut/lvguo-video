@@ -374,6 +374,47 @@ class AppState(context: Context) {
                         }
                     }
                 }
+                // 429 存量污染按名洗：428只滤域，异家
+                // cookie名已在正确域内自循环（腾讯页混
+                // P00001/P00003/cna）。注入跳过异家名，
+                // 并过期清掉WebView里已存的异家名。
+                val foreignNames = when (platform) {
+                    "tencent" -> setOf(
+                        "P00001", "P00003", "authcookie",
+                        "cna", "P_sck", "P_gck", "P_pck_rm",
+                        "disrd",
+                    )
+                    "iqiyi" -> setOf(
+                        "main_login", "vqq_vuserid",
+                        "vqq_access_token", "vqq_vusession",
+                        "cna", "P_sck", "P_gck", "P_pck_rm",
+                        "disrd",
+                    )
+                    "youku" -> setOf(
+                        "main_login", "vqq_vuserid",
+                        "vqq_access_token", "vqq_vusession",
+                        "P00001", "P00003", "authcookie",
+                    )
+                    else -> emptySet()
+                }
+                if (foreignNames.isNotEmpty()) {
+                    val existing = manager.getCookie(
+                        "https://$root/",
+                    ).orEmpty()
+                    for (part in existing.split(";")) {
+                        val name = part.trim()
+                            .substringBefore("=").trim()
+                        if (name in foreignNames) {
+                            manager.setCookie(
+                                "https://$root/",
+                                name + "=; Domain=." + root +
+                                    "; Path=/; Secure" +
+                                    "; Max-Age=0",
+                            )
+                            count++
+                        }
+                    }
+                }
                 val seenNames = HashSet<String>()
                 for (pair in cookie.split(";")) {
                     run {
@@ -381,6 +422,9 @@ class AppState(context: Context) {
                         val pairName = kv.substringBefore("=")
                             .trim()
                         if (!seenNames.add(pairName)) {
+                            return@run
+                        }
+                        if (pairName in foreignNames) {
                             return@run
                         }
                         if (!overwrite &&
@@ -803,6 +847,13 @@ class AppState(context: Context) {
     /** 376 网页播放请求（三平台绿果内官方网页）：
      *  MainActivity 消费后全屏 WebView 打开，不进播放器。 */
     var webPlayRequest by mutableStateOf<UiVariant?>(null)
+    /** 429 网页恢复重开计数（key含此值重建WebView）。 */
+    var webPlayReloadNonce by mutableStateOf(0)
+        private set
+    private val webRecoveredKeys =
+        java.util.Collections.synchronizedSet(
+            mutableSetOf<String>(),
+        )
     var webPlayTitle by mutableStateOf("")
         private set
     private var webPlayModuleId = ""
@@ -873,13 +924,53 @@ class AppState(context: Context) {
     /** 当前网页播放平台槽位是否已认已登录（VIP 认领）。
      *  槽位无缓存/未登录都算未认：试看流时长与试看页
      *  时长天然吻合，不能靠时长吻合冒充正片放行。 */
-    private fun webVipRecognized(): Boolean =
-        accountProfiles[webPlayModuleId]?.accounts
+    private fun webVipRecognized(): Boolean {
+        // 429 登录不等于VIP：只认源vipStatus真信号，
+        // 未知/非会员都不放行试看冒充正片
+        val slot = accountProfiles[webPlayModuleId]?.accounts
             ?.firstOrNull {
                 it.id == (webPlayRequest?.webAccountId
                     ?.ifEmpty { webPlayAccountId }
                     ?: webPlayAccountId)
-            }?.loggedIn == true
+            } ?: return false
+        return slot.loggedIn && slot.vipKnown && slot.isVip
+    }
+
+    /** 429 页面没认VIP恢复：试看/广告被滤后只恢复
+     *  一次——洗异家cookie名+重注入本平台会话+
+     *  先认VIP+重开原页，让官方重新鉴权生成主流。
+     *  同集只一次防风控，不探活不轮换身份。 */
+    private fun recoverWebVipOnce(key: String) {
+        if (!webRecoveredKeys.add(key)) return
+        val moduleId = webPlayModuleId
+        val accountId = webPlayRequest?.webAccountId
+            ?.ifEmpty { webPlayAccountId }
+            ?: webPlayAccountId
+        if (moduleId.isEmpty() || accountId.isEmpty()) return
+        DiaryStore.add(
+            "网页未认VIP恢复一次：平台=$accountId 集=" +
+                (webPlayChapter + 1),
+        )
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                injectImportedCookies(
+                    moduleId, webPlayCookieDomains,
+                    overwrite = true,
+                    onlyPlatform = accountId,
+                )
+                fetchVipStatusBlocking(moduleId, accountId)
+            }
+            if (webPlayRequest != null &&
+                capturedForKey == key
+            ) {
+                capturedCandidates.clear()
+                capturedDurations.clear()
+                capturedWebDurationMs = 0L
+                capturedWebPositionMs = 0L
+                webPlayReloadNonce++
+            }
+        }
+    }
 
     fun onWebStreamCaptured(
         streamUrl: String,
@@ -1289,6 +1380,7 @@ class AppState(context: Context) {
                     "截流滤VIP试看 时长=" +
                         durationSec.toInt() + "秒",
                 )
+                recoverWebVipOnce(key)
                 return@launch
             }
             if (effectiveUrl.isEmpty()) return@launch
@@ -2236,6 +2328,9 @@ class AppState(context: Context) {
     private var publishHistoryJob: Job? = null
     private val historySyncRunning =
         java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** 429 官方历史限频：同模块60秒一轮防空转刷屏。 */
+    private val historySyncAt =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
     // 327 模块声明 history 却回未知操作（旧版模块）时
     // 按模块版本 latch 禁用，更新模块后自动解除。
     private val historyUnknownLatch =
@@ -5999,6 +6094,10 @@ class AppState(context: Context) {
         // 376 网页播放优先（用户改口径）：绿果内官方
         // 网页无感播放，不拉起官方 App；external 只兜底
         plan.web?.let { web ->
+            // 429 播放前先认VIP（只读源缓存串行单平台）
+            val vipSlot = fetchVipStatusBlocking(
+                engine.manifest.id, web.accountId,
+            )
             DiaryStore.add(
                 "网页播放：《${drama.title}》第${chapterIndex + 1}集" +
                     " 平台=${web.platformName.ifEmpty { web.platform }}" +
@@ -6007,7 +6106,10 @@ class AppState(context: Context) {
                     " fillCss=${web.nativeHints?.fillCss?.length ?: 0}" +
                     " inject=${web.nativeHints?.injectScript?.length ?: 0}" +
                     " route=${web.route}" +
-                    " hide=${web.nativeHints?.hideSelectors?.size ?: 0}",
+                    " hide=${web.nativeHints?.hideSelectors?.size ?: 0}" +
+                    " vipKnown=${vipSlot?.vipKnown}" +
+                    " isVip=${vipSlot?.isVip}" +
+                    " vipLabel=${vipSlot?.vipLabel}",
             )
             return listOf(
                 UiVariant(
@@ -10038,6 +10140,19 @@ class AppState(context: Context) {
                     },
                     name = slot.name.ifBlank { oldSlot.name },
                     hosts = slot.hosts.ifEmpty { oldSlot.hosts },
+                    // 429 新槽位未表态会员保留旧认领，
+                    // 退出清会员不复活
+                    vipKnown = slot.loggedIn &&
+                        (slot.vipKnown || oldSlot.vipKnown),
+                    isVip = slot.loggedIn && if (slot.vipKnown) {
+                        slot.isVip
+                    } else oldSlot.isVip,
+                    vipLabel = if (slot.loggedIn) {
+                        slot.vipLabel.ifBlank { oldSlot.vipLabel }
+                    } else "",
+                    vipExpiresAt = if (slot.vipExpiresAt > 0) {
+                        slot.vipExpiresAt
+                    } else oldSlot.vipExpiresAt,
                 )
             } else {
                 merged.add(slot)
@@ -10670,6 +10785,9 @@ class AppState(context: Context) {
                     loggedIn = false,
                     accountName = "",
                     avatarUrl = "",
+                    vipKnown = false,
+                    isVip = false,
+                    vipLabel = "",
                 )
             } else {
                 slot
@@ -10707,6 +10825,81 @@ class AppState(context: Context) {
                 refreshAccountStatus(module.id)
             }
         }
+    }
+
+    /** 429 先认VIP：调源vipStatus只读缓存（源不探活
+     *  不打会员接口），串行单平台。结果合并进槽位并
+     *  记日记；失败/未知不猜、不拦播放。后台线程调用。 */
+    private fun fetchVipStatusBlocking(
+        moduleId: String,
+        accountId: String,
+    ): ModuleAccountSlot? {
+        val manifest = manifestFor(moduleId) ?: return null
+        if (!manifest.hasVipStatus || accountId.isEmpty()) {
+            return null
+        }
+        return runCatching {
+            val engine = moduleStore.engineFor(moduleId)
+                ?: return@runCatching null
+            val payload = JSONObject()
+                .put("accountId", accountId)
+                .put("platform", accountId)
+            val data = unwrapAccountEnvelope(
+                engine.accountEntry("vipStatus", payload),
+            ) as? JSONObject ?: return@runCatching null
+            // 响应形状容忍：顶层平铺/嵌套vip/account/
+            // accounts列表找本平台
+            val fromList = ModuleAccountSlot.parseList(
+                data.opt("accounts") ?: data.opt("platforms"),
+            ).firstOrNull { it.id == accountId }
+            val vip = ModuleAccountSlot.parseVip(data)
+            val known = (vip[0] as Boolean) ||
+                fromList?.vipKnown == true
+            val isVip = (vip[1] as Boolean) ||
+                fromList?.isVip == true
+            val label = (vip[2] as String)
+                .ifBlank { fromList?.vipLabel ?: "" }
+            val expires = (vip[3] as Long).takeIf { it > 0 }
+                ?: fromList?.vipExpiresAt ?: 0L
+            DiaryStore.add(
+                "先认VIP：模块 $moduleId 平台=$accountId" +
+                    " known=$known isVip=$isVip" +
+                    " label=${label.ifBlank { "未知" }}",
+            )
+            val old = accountProfiles[moduleId]
+            val base = old?.accounts
+                ?.firstOrNull { it.id == accountId }
+                ?: fromList
+                ?: ModuleAccountSlot(
+                    id = accountId, name = accountId,
+                    loggedIn = true,
+                )
+            val updated = base.copy(
+                vipKnown = known,
+                isVip = known && isVip,
+                vipLabel = if (known) label else "",
+                vipExpiresAt = expires,
+            )
+            if (old != null) {
+                val accounts = if (old.accounts.any {
+                        it.id == accountId
+                    }) {
+                    old.accounts.map {
+                        if (it.id == accountId) updated else it
+                    }
+                } else {
+                    old.accounts + updated
+                }
+                accountProfiles[moduleId] =
+                    old.copy(accounts = accounts)
+            }
+            updated
+        }.onFailure { e ->
+            DiaryStore.add(
+                "先认VIP失败：模块 $moduleId 平台=$accountId" +
+                    "（${e.message}）",
+            )
+        }.getOrNull()
     }
 
     private fun refreshAccountStatus(moduleId: String) {
@@ -10785,6 +10978,34 @@ class AppState(context: Context) {
                                     "头像=${profile.avatarUrl.isNotBlank()}",
                             )
                         }
+                    }
+                    // 429 status后串行先认VIP（只读源缓存，
+                    // 已登录槽位逐家，不扇出不探活）
+                    if (manifest?.hasVipStatus == true) {
+                        var accounts = profile.accounts
+                        for (slot in accounts.filter {
+                            it.loggedIn
+                        }) {
+                            val vipSlot = fetchVipStatusBlocking(
+                                moduleId, slot.id,
+                            ) ?: continue
+                            accounts = accounts.map {
+                                if (it.id == slot.id) {
+                                    it.copy(
+                                        vipKnown =
+                                            vipSlot.vipKnown,
+                                        isVip = vipSlot.isVip,
+                                        vipLabel =
+                                            vipSlot.vipLabel,
+                                        vipExpiresAt =
+                                            vipSlot.vipExpiresAt,
+                                    )
+                                } else it
+                            }
+                        }
+                        profile = profile.copy(
+                            accounts = accounts,
+                        )
                     }
                     profile
                 }
@@ -10955,6 +11176,16 @@ class AppState(context: Context) {
             })
             return
         }
+        val nowSync = System.currentTimeMillis()
+        if (nowSync - (historySyncAt[module.id] ?: 0L) <
+            60_000L
+        ) {
+            DiaryStore.add(
+                "历史同步限频跳过：模块 ${module.id}",
+            )
+            return
+        }
+        historySyncAt[module.id] = nowSync
         if (!historySyncRunning.add(module.id)) {
             message = prefix + "「${module.name}」历史正在同步…"
             return
@@ -11216,7 +11447,7 @@ class AppState(context: Context) {
         historyPushJobs[moduleId] = scope.launch {
             // TV 防抖拉长：旧 5s 与播放进度周期相等等于
             // 播放中每 5s 向源 pushHistory 占池；TV 60s
-            delay(if (tvDevice) 60_000 else 5_000)
+            delay(60_000)
             withContext(Dispatchers.IO) {
                 pushHistoryBlocking(moduleId)
             }
