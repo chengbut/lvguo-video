@@ -73,12 +73,12 @@
     {
       "id": "triple",
       "name": "triple",
-      "version": "1.1.5",
-      "description": "爱优腾源：三槽位官方历史收藏追剧双向对账，老记录全量拉，只单个删除",
+      "version": "1.1.6",
+      "description": "爱优腾源：先认VIP固定指纹强防风控，官方播放信息宿主本地播",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/triple.zip",
-      "sha256": "7b7e561a74384db96669891b5d5f6bb3e756d76aafc661cbb8f346c66ea77697",
-      "size": 95385
+      "sha256": "b04930827cd7fa130efe444654545ffac3b42a8a28d5b21ee0aa5df303e76c41",
+      "size": 100952
     },
     {
       "id": "adult3",
