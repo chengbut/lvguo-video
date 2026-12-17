@@ -47,11 +47,8 @@ struct FollowDramaItem: Identifiable, Equatable {
     /// 跨源同剧合并键：标题去空白小写；无标题
     /// 不合并（各自成条，免把无名条目并成一坨）
     var mergeKey: String {
-        let normalized = title
-            .components(separatedBy: .whitespacesAndNewlines)
-            .joined()
-            .lowercased()
-        return normalized.isEmpty ? id : "title:\(normalized)"
+        let key = OwnAccountStore.followTitleKey(title)
+        return key.isEmpty ? id : key
     }
 
     /// 把另一源的同剧条目并入：更新态取或、集数
@@ -121,6 +118,7 @@ final class FollowBadgeStore: ObservableObject {
 /// 对全部源 followSeen 清角标。
 struct FollowView: View {
     @EnvironmentObject private var moduleStore: ModuleStore
+    @EnvironmentObject private var historyStore: HistoryStore
     @EnvironmentObject private var appearance: AppearanceStore
     @State private var items: [FollowDramaItem] = []
     @State private var loading = true
@@ -317,6 +315,7 @@ struct FollowView: View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 CoverFrame(coverURL: item.coverURL, cornerRadius: 10)
+                    .coverBlur(source: item.source, explore: false)
                 if item.totalEpisodes > 0 || item.latestEpisode > 0 {
                     Text("\(max(item.latestEpisode, item.totalEpisodes))集")
                         .font(.caption2.weight(.semibold))
@@ -327,7 +326,6 @@ struct FollowView: View {
                         .frame(maxWidth: .infinity,
                                alignment: .topLeading)
                 }
-                    .coverBlur(source: item.source, explore: false)
                 if item.hasUpdate {
                     Text(item.updateBadge.isEmpty
                         ? "更新\(item.newEpisodeCount)集" : item.updateBadge)
@@ -475,7 +473,45 @@ struct FollowView: View {
                     merged.append(entry)
                 }
             }
+            // 追剧自有账号合并（159）：先增量拉，
+            // 远端有、本机源没有的并入显示；墓碑
+            // 命中的不显示；本机合并结果推上去
+            await OwnAccountStore.shared.pullIncremental(
+                historyStore: historyStore)
+            let tombKeys = OwnAccountStore.shared
+                .followTombstoneKeys()
+            merged.removeAll { tombKeys.contains($0.mergeKey) }
+            let knownKeys = Set(merged.map(\.mergeKey))
+            for record in OwnAccountStore.shared
+                .syncedFollowRecords()
+            where !knownKeys.contains(
+                OwnAccountStore.followTitleKey(record.title)) {
+                var item = FollowDramaItem()
+                item.source = record.source
+                item.sourceName = moduleStore.modules
+                    .first { $0.id == record.source }?.name
+                    ?? record.source
+                item.sourceId = record.dramaId
+                item.title = record.title
+                item.coverURL = record.cover
+                item.episode = Int(record.positionMs)
+                item.latestEpisode = Int(record.durationMs)
+                item.totalEpisodes = Int(record.durationMs)
+                merged.append(item)
+            }
             items = merged
+            for item in merged {
+                OwnAccountStore.shared.pushFollow(
+                    source: item.source,
+                    sourceId: item.sourceId,
+                    title: item.title, cover: item.coverURL,
+                    knownEpisodes: item.episode,
+                    latestEpisodes: max(
+                        item.latestEpisode, item.totalEpisodes),
+                    alternates: item.alternates.map {
+                        "\($0.source):\($0.sourceId)"
+                    })
+            }
             // 角标按合并后有更新的剧数算：同剧多源
             // 更新只算一部，不重复计数
             FollowBadgeStore.shared.updateCount =
@@ -544,6 +580,8 @@ struct FollowView: View {
                 }
             }
             if allSucceeded {
+                OwnAccountStore.shared
+                    .pushFollowTombstone(title: item.title)
                 items.removeAll { $0.id == item.id }
                 if item.hasUpdate {
                     FollowBadgeStore.shared.updateCount = max(

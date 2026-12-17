@@ -6,6 +6,8 @@ import SwiftUI
 /// 时在 installResolvers 里注入站源 resolveMedia）。
 struct DownloadsView: View {
     @EnvironmentObject private var downloads: DownloadManager
+    @EnvironmentObject private var historyStore: HistoryStore
+    @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var appearance: AppearanceStore
 
     @State private var playRequest: PlaybackRequest?
@@ -319,6 +321,53 @@ struct DownloadsView: View {
         // 走在线地址（对齐 Flutter 本地失败的在线回退）
         let session = PlaybackSession()
         session.displayTitle = job.title
+        session.index = job.episodeIndex
+        // 下载播放写历史（159）：dramaJSON 有源/id
+        // 才记，开始/暂停/退出/切集经 PlayerPage
+        // 立即推、播放中 10 秒推
+        if let data = job.dramaJSON.data(using: .utf8),
+           let dict = (try? JSONSerialization.jsonObject(
+               with: data)) as? [String: Any] {
+            let source = JSON.dictString(dict["source"])
+                .isEmpty ? job.moduleId
+                : JSON.dictString(dict["source"])
+            let sourceId = JSON.dictString(dict["sourceId"])
+            if !source.isEmpty, !sourceId.isEmpty {
+                let makeEntry: (Double, Double)
+                    -> StationHistoryEntry = { position, duration in
+                    var entry = StationHistoryEntry()
+                    entry.dramaId = "\(source):\(sourceId)"
+                    entry.source = source
+                    entry.sourceId = sourceId
+                    entry.title = job.title
+                    entry.coverURL = JSON.dictString(dict["cover"])
+                    entry.totalEpisodes = job.episodeTotal
+                    entry.episodeIndex = job.episodeIndex
+                    entry.episodeLabel = "\(job.episodeIndex + 1)"
+                    entry.position = position
+                    entry.duration = duration
+                    entry.updatedAt = Date()
+                    return entry
+                }
+                session.onProgress = { [historyStore, settings]
+                    _, position, duration in
+                    Task { @MainActor in
+                        guard settings.recordHistory else { return }
+                        historyStore.record(
+                            makeEntry(position, duration))
+                    }
+                }
+                session.onImmediateProgress = { [historyStore, settings]
+                    _, position, duration in
+                    Task { @MainActor in
+                        guard settings.recordHistory else { return }
+                        historyStore.record(
+                            makeEntry(position, duration),
+                            immediate: true)
+                    }
+                }
+            }
+        }
         session.onlineFallback = { [downloads] _ in
             await downloads.fallbackRequest(for: job)
         }

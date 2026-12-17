@@ -456,6 +456,17 @@ struct StationHistoryEntry: Identifiable {
     /// 回推时原样带上，模块靠它写回云端（缺了全被
     /// skipped，日记 294 抖音 pushed=0 skipped=300）
     var videoId: String = ""
+    /// 最远进度（159 定版）：实际连续看约 30 秒才
+    /// 推进，拖进度/跳集不算；与最后观看
+    /// （episodeIndex/position，决定继续播放）分开
+    var furthestEpisodeIndex: Int = 0
+    var furthestPosition: Double = 0
+    /// 是否真播放过（播放开始即建记录）：只收藏
+    /// 未看的空壳为 false，同步不发 history
+    var hasPlaybackRecord: Bool = false
+    /// 自有账号已同步标记（159 冲突自有优先）：
+    /// 模块官方同步不许覆盖这类条目的观看/收藏
+    var ownSynced: Bool = false
 
     var id: String { dramaId }
     var finished: Bool { duration > 1 && position >= duration - 1 }
@@ -479,6 +490,10 @@ struct StationHistoryEntry: Identifiable {
             "updatedAt": AppData.isoString(updatedAt),
             "favorite": favorite,
             "videoId": videoId,
+            "furthestEpisodeIndex": furthestEpisodeIndex,
+            "furthestPosition": furthestPosition,
+            "hasPlaybackRecord": hasPlaybackRecord,
+            "ownSynced": ownSynced,
         ]
         if let favoriteUpdatedAt {
             dict["favoriteUpdatedAt"] = AppData.isoString(favoriteUpdatedAt)
@@ -537,6 +552,14 @@ struct StationHistoryEntry: Identifiable {
         entry.favorite = JSON.dictBool(dict["favorite"])
         entry.favoriteUpdatedAt = AppData.parseISODate(dict["favoriteUpdatedAt"])
         entry.videoId = JSON.dictString(dict["videoId"])
+        entry.furthestEpisodeIndex =
+            JSON.dictInt(dict["furthestEpisodeIndex"])
+        entry.furthestPosition =
+            (dict["furthestPosition"] as? NSNumber)?.doubleValue ?? 0
+        entry.hasPlaybackRecord =
+            JSON.dictBool(dict["hasPlaybackRecord"])
+            || entry.position > 0 || entry.duration > 0
+        entry.ownSynced = JSON.dictBool(dict["ownSynced"])
         entry.updatedAt = AppData.parseISODate(dict["updatedAt"]) ?? Date(timeIntervalSince1970: 0)
         return entry
     }
@@ -784,26 +807,79 @@ final class HistoryStore: ObservableObject {
     /// 进度回写后回调（播放上报）：App 装配处接模块
     /// pushHistory 防抖推送，与安卓 scheduleHistoryPush
     /// 同口径（5 秒防抖、只推所属源）
-    var onRecord: ((String) -> Void)?
+    /// 进度回写回调：immediate=true 为播放开始/
+    /// 暂停/退出/切集（立即推），false 为播放中
+    /// 周期回写（自有账号 10 秒节流推）
+    var onRecord: ((StationHistoryEntry, Bool) -> Void)?
+    /// 删除回调（墓碑立即推自有账号）
+    var onDelete: (([String]) -> Void)?
+    /// 收藏变化回调（立即推自有账号）
+    var onFavoriteChange: ((StationHistoryEntry) -> Void)?
 
-    func record(_ entry: StationHistoryEntry) {
-        guard entry.position >= 0.1 || entry.duration > 0 else { return }
+    /// 实际观看采样（最远进度判定）：同集位置
+    /// 连续小步前进才累计，seek 跳跃/切集清零
+    private var watchSample: (
+        dramaId: String, episodeIndex: Int,
+        position: Double, at: Date, segment: Double
+    )?
+
+    func record(
+        _ entry: StationHistoryEntry, immediate: Bool = false
+    ) {
+        // 播放开始即建记录（159）：零进度也收，
+        // hasPlaybackRecord 与只收藏空壳区分
+        guard !entry.dramaId.isEmpty else { return }
         var entry = entry
-        // 收藏保留（修复轮 27）：进度回写整条替换时，
-        // 收藏标记从旧条目继承，不许被新条目冲掉
-        if let old = entries.first(where: { $0.dramaId == entry.dramaId }) {
+        entry.hasPlaybackRecord = true
+        let old = entries.first { $0.dramaId == entry.dramaId }
+        if let old {
             if old.favorite { entry.favorite = true }
             if entry.favoriteUpdatedAt == nil {
                 entry.favoriteUpdatedAt = old.favoriteUpdatedAt
             }
             if entry.videoId.isEmpty { entry.videoId = old.videoId }
+            entry.ownSynced = entry.ownSynced || old.ownSynced
+            entry.furthestEpisodeIndex = old.furthestEpisodeIndex
+            entry.furthestPosition = old.furthestPosition
+            if entry.totalEpisodes <= 0 {
+                entry.totalEpisodes = old.totalEpisodes
+            }
+        }
+        // 最远进度：实际连续看约 30 秒才推进。
+        // 采样间隔内位置前进 0–间隔*4+2 秒算真看
+        // （倍速上限内），跳跃/回退/切集不累计
+        let now = Date()
+        var segment = 0.0
+        if let sample = watchSample,
+           sample.dramaId == entry.dramaId,
+           sample.episodeIndex == entry.episodeIndex {
+            let elapsed = now.timeIntervalSince(sample.at)
+            let delta = entry.position - sample.position
+            if elapsed > 0, elapsed < 30,
+               delta > 0, delta <= elapsed * 4 + 2 {
+                segment = sample.segment + delta
+            }
+        }
+        watchSample = (
+            entry.dramaId, entry.episodeIndex,
+            entry.position, now, segment)
+        if segment >= 30 {
+            // 本段已真看满 30 秒：最远跟随当前
+            // （只进不退，集号优先比位置）
+            if entry.episodeIndex > entry.furthestEpisodeIndex
+                || (entry.episodeIndex
+                        == entry.furthestEpisodeIndex
+                    && entry.position > entry.furthestPosition) {
+                entry.furthestEpisodeIndex = entry.episodeIndex
+                entry.furthestPosition = entry.position
+            }
         }
         var next = entries.filter { $0.dramaId != entry.dramaId }
         next.insert(entry, at: 0)
         entries = Array(next.prefix(Self.limit))
         save()
         if !entry.source.isEmpty {
-            onRecord?(entry.source)
+            onRecord?(entry, immediate)
         }
     }
 
@@ -855,7 +931,10 @@ final class HistoryStore: ObservableObject {
     /// 时保留本机旧条目的收藏标记。返回（并入条数，
     /// 其中模块明确标收藏的条数）
     @discardableResult
-    func mergeSynced(_ synced: [StationHistoryEntry]) -> (merged: Int, favorites: Int) {
+    func mergeSynced(
+        _ synced: [StationHistoryEntry],
+        fromOwnAccount: Bool = false
+    ) -> (merged: Int, favorites: Int) {
         var merged = 0
         var favoriteCount = 0
         // 线性合并（批次 C）：原先每条同步记录都对 next
@@ -873,6 +952,7 @@ final class HistoryStore: ObservableObject {
         for var entry in synced {
             guard !entry.dramaId.isEmpty else { continue }
             entry.normalizeSourceId()
+            if fromOwnAccount { entry.ownSynced = true }
             let old = oldById[entry.dramaId]
             // 本地更新的进度不被旧同步覆盖（进度取
             // 新，与安卓同口径）；同步条目没给时间
@@ -881,6 +961,33 @@ final class HistoryStore: ObservableObject {
             if let old,
                entry.updatedAt.timeIntervalSince1970 > 0,
                old.updatedAt > entry.updatedAt {
+                continue
+            }
+            // 冲突自有账号优先（159）：自有已同步
+            // 条目不被源官方同步覆盖观看/收藏，
+            // 只补缺失的标题/封面/总集数/videoId
+            if let old, old.ownSynced, !fromOwnAccount {
+                var filled = old
+                if filled.title.isEmpty { filled.title = entry.title }
+                if filled.coverURL.isEmpty {
+                    filled.coverURL = entry.coverURL
+                }
+                if filled.totalEpisodes <= 0 {
+                    filled.totalEpisodes = entry.totalEpisodes
+                }
+                if filled.videoId.isEmpty {
+                    filled.videoId = entry.videoId
+                }
+                if filled.title != old.title
+                    || filled.coverURL != old.coverURL
+                    || filled.totalEpisodes != old.totalEpisodes
+                    || filled.videoId != old.videoId {
+                    if syncedById[filled.dramaId] == nil {
+                        syncedOrder.append(filled.dramaId)
+                    }
+                    syncedById[filled.dramaId] = filled
+                    merged += 1
+                }
                 continue
             }
             // 远程字段为空/零时保留本地旧值：只收藏
@@ -913,6 +1020,21 @@ final class HistoryStore: ObservableObject {
                 if !entry.favoriteFromModule {
                     entry.favorite = old.favorite
                 }
+                entry.ownSynced = entry.ownSynced || old.ownSynced
+                // 最远进度只进不退（跨设备取更远）
+                if old.furthestEpisodeIndex
+                        > entry.furthestEpisodeIndex
+                    || (old.furthestEpisodeIndex
+                            == entry.furthestEpisodeIndex
+                        && old.furthestPosition
+                            > entry.furthestPosition) {
+                    entry.furthestEpisodeIndex =
+                        old.furthestEpisodeIndex
+                    entry.furthestPosition = old.furthestPosition
+                }
+                entry.hasPlaybackRecord =
+                    entry.hasPlaybackRecord
+                    || old.hasPlaybackRecord
                 // 时间相同且关键字段一致视为无变化跳
                 // 过：重复同步不置顶、计数不虚高（幂等）
                 if entry.updatedAt == old.updatedAt,
@@ -994,6 +1116,7 @@ final class HistoryStore: ObservableObject {
         entries[index].updatedAt = Date()
         entries[index].favoriteUpdatedAt = entries[index].updatedAt
         save()
+        onFavoriteChange?(entries[index])
     }
 
     /// 收藏一部还没看过的剧（修复轮 27）：详情页星标
@@ -1012,6 +1135,7 @@ final class HistoryStore: ObservableObject {
         entries.insert(entry, at: 0)
         entries = Self.capped(entries, protectedIds: [entry.dramaId])
         save()
+        onFavoriteChange?(entry)
     }
 
     func remove(dramaId: String) {
@@ -1020,6 +1144,7 @@ final class HistoryStore: ObservableObject {
         OwnSyncCoordinator.shared.noteDeleted(
             dramaIds: [dramaId],
             dataDirectory: dataDirectory)
+        onDelete?([dramaId])
     }
 
     /// 批量删除：一次落盘 + 一次墓碑落盘，不逐
@@ -1037,6 +1162,7 @@ final class HistoryStore: ObservableObject {
             OwnSyncCoordinator.shared.noteDeleted(
                 dramaIds: Array(dramaIds),
                 dataDirectory: dataDirectory)
+            onDelete?(Array(dramaIds))
         }
     }
 
@@ -1059,10 +1185,12 @@ final class HistoryStore: ObservableObject {
             let changed = entries[index].favorite != favorite
             entries[index].favorite = favorite
             entries[index].favoriteUpdatedAt = date
+            entries[index].ownSynced = true
             save()
             return changed
         }
         guard favorite, var entry = template else { return false }
+        entry.ownSynced = true
         entry.favorite = true
         entry.favoriteUpdatedAt = date
         entry.updatedAt = date
@@ -1070,6 +1198,37 @@ final class HistoryStore: ObservableObject {
         entries = Self.capped(entries, protectedIds: [dramaId])
         save()
         return true
+    }
+
+    /// 应用远端最远进度（自有同步 progress 记录）：
+    /// 只进不退，不动最后观看（继续播放）与时间
+    func applyFurthest(
+        dramaId: String, episodeIndex: Int, position: Double,
+        template: StationHistoryEntry?
+    ) {
+        if let index = entries.firstIndex(
+            where: { $0.dramaId == dramaId }) {
+            let old = entries[index]
+            guard episodeIndex > old.furthestEpisodeIndex
+                || (episodeIndex == old.furthestEpisodeIndex
+                    && position > old.furthestPosition)
+            else { return }
+            entries[index].furthestEpisodeIndex = episodeIndex
+            entries[index].furthestPosition = position
+            entries[index].ownSynced = true
+            save()
+            return
+        }
+        guard var entry = template else { return }
+        entry.furthestEpisodeIndex = episodeIndex
+        entry.furthestPosition = position
+        entry.episodeIndex = episodeIndex
+        entry.position = position
+        entry.hasPlaybackRecord = true
+        entry.ownSynced = true
+        entries.insert(entry, at: 0)
+        entries = Self.capped(entries, protectedIds: [dramaId])
+        save()
     }
 
     /// 绿果账号推送成功后给旧条目补收藏时间戳
@@ -1100,6 +1259,7 @@ final class HistoryStore: ObservableObject {
             OwnSyncCoordinator.shared.noteDeleted(
                 dramaIds: removedIds,
                 dataDirectory: dataDirectory)
+            onDelete?(removedIds)
         }
     }
 

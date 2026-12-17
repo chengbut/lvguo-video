@@ -41,31 +41,26 @@ struct LiquidGlassCard: ViewModifier {
     var cornerRadius: CGFloat = 20
 
     func body(content: Content) -> some View {
-        content
-            .background(
-                (scheme == .dark
-                    ? Color.white.opacity(0.08)
-                    : Color.white.opacity(0.72)),
-                in: RoundedRectangle(cornerRadius: cornerRadius)
-            )
-            .glassEffect(
-                .regular.tint(
-                    scheme == .dark
-                        ? Color.white.opacity(0.06)
-                        : Color.white.opacity(0.35)),
-                in: RoundedRectangle(cornerRadius: cornerRadius)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius)
-                    .stroke(
-                        scheme == .dark
-                            ? Color.white.opacity(0.22)
-                            : Color.white.opacity(0.9),
-                        lineWidth: 1)
-            )
+        // 显式定型拆链：background(in:)/glassEffect
+        // 泛型重载叠三元色推断曾致 type-check 超时
+        let dark: Bool = scheme == .dark
+        let shape = RoundedRectangle(cornerRadius: cornerRadius)
+        let fill: Color = dark
+            ? Color.white.opacity(0.08)
+            : Color.white.opacity(0.72)
+        let tint: Color = dark
+            ? Color.white.opacity(0.06)
+            : Color.white.opacity(0.35)
+        let edge: Color = dark
+            ? Color.white.opacity(0.22)
+            : Color.white.opacity(0.9)
+        let shadowOpacity: Double = dark ? 0.35 : 0.10
+        return content
+            .background { shape.fill(fill) }
+            .glassEffect(.regular.tint(tint), in: shape)
+            .overlay { shape.stroke(edge, lineWidth: 1) }
             .shadow(
-                color: Color.black.opacity(
-                    scheme == .dark ? 0.35 : 0.10),
+                color: Color.black.opacity(shadowOpacity),
                 radius: 14, y: 5)
     }
 }

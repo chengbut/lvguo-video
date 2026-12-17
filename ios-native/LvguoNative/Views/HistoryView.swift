@@ -210,6 +210,11 @@ struct HistoryView: View {
             stationGrid
         }
         .onAppear {
+            // 打开历史增量拉（159，自带节流）
+            Task { @MainActor in
+                await OwnAccountStore.shared.pullIncremental(
+                    historyStore: historyStore)
+            }
             // 历史封面预取（修复轮 15，F4；批次 B 收窄）：
             // 只预取当前源（锁定模式再只取收藏）的封面，
             // 不再把其他源的封面也全量拉一遍
@@ -377,6 +382,15 @@ struct HistoryView: View {
         resumingStationId = entry.dramaId
         Task {
             defer { resumingStationId = nil }
+            // 继续播放前增量拉（159）：拉完重读条目，
+            // 最后观看决定续播集/位置
+            await OwnAccountStore.shared.pullIncremental(
+                historyStore: historyStore, force: true)
+            var entry = entry
+            if let fresh = historyStore.entry(
+                forDramaId: entry.dramaId) {
+                entry = fresh
+            }
             guard let detail = try? await provider.detail(
                 sourceId: entry.resolvedSourceId
             ), !detail.chapters.isEmpty else {

@@ -2815,6 +2815,8 @@ final class PlaybackEngine: ObservableObject {
 
     /// 进度回调（约每 5 秒一次 + 暂停/结束时）：供历史记录用
     var onProgress: ((Double, Double) -> Void)?
+    /// 暂停立即回调（159 暂停立即推）
+    var onPaused: ((Double, Double) -> Void)?
     /// 播放结束回调：供自动连播用
     var onEnded: (() -> Void)?
     /// 到达片尾阈值回调（skipOutroSeconds > 0 时）：提前切下一集
@@ -7679,11 +7681,11 @@ final class PlaybackEngine: ObservableObject {
         if activeKernel == .software {
             softwareControl?.kernelPause()
             isPlaying = false
-            onProgress?(currentTime, duration)
+            onPaused?(currentTime, duration)
             return
         }
         player.pause()
-        onProgress?(currentTime, duration)
+        onPaused?(currentTime, duration)
     }
 
     /// 软件内核 seek 串行化状态（优化轮 ㉔）：队列

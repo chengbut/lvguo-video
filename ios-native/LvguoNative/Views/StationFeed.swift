@@ -331,6 +331,28 @@ enum StationPlaybackFactory {
                 historyStore.record(entry)
             }
         }
+        session.onImmediateProgress = { session, position, duration in
+            var entry = StationHistoryEntry()
+            entry.dramaId = drama.id
+            entry.source = drama.source.isEmpty
+                ? provider.manifest.id : drama.source
+            entry.sourceId = drama.sourceId
+            entry.title = drama.title
+            entry.coverURL = drama.coverURL
+            entry.totalEpisodes = drama.totalEpisodes
+            entry.episodeIndex = session.index
+            entry.episodeLabel = chapters.indices.contains(session.index)
+                ? chapters[session.index].episodeLabel
+                : "\(session.index + 1)"
+            entry.position = position
+            entry.duration = duration
+            entry.updatedAt = Date()
+            entry.normalizeSourceId()
+            Task { @MainActor in
+                guard settings.recordHistory else { return }
+                historyStore.record(entry, immediate: true)
+            }
+        }
         session.onNext = { session in
             let next = session.index + 1
             guard chapters.indices.contains(next) else { return nil }
@@ -1744,6 +1766,15 @@ final class FeedShadowBox: ObservableObject {
             // 调不许落历史——接管后才算正式播放
             guard let self, !self.shadowEngaged else { return }
             session.onProgress?(session, position, duration)
+        }
+        // 暂停立即推（159，影子守卫同上）
+        engine.onPaused = { [weak self] position, duration in
+            guard let self, !self.shadowEngaged else { return }
+            if let immediate = session.onImmediateProgress {
+                immediate(session, position, duration)
+            } else {
+                session.onProgress?(session, position, duration)
+            }
         }
         engine.onEnded = { [weak self] in
             // 影子隔离（2.2.6 线 1）：待命条目不许在影

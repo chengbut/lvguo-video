@@ -996,6 +996,10 @@ final class PlaybackSession {
     /// 选集面板的条目标签（与 index 同序）
     var episodeLabels: [String] = []
     var onProgress: ((PlaybackSession, Double, Double) -> Void)?
+    /// 立即落历史+推（159）：播放开始/暂停/退出/
+    /// 切集走这里，未注入时回落 onProgress
+    var onImmediateProgress:
+        ((PlaybackSession, Double, Double) -> Void)?
     var onNext: ((PlaybackSession) async -> PlaybackRequest?)?
     var onPrevious: ((PlaybackSession) async -> PlaybackRequest?)?
     var onSelectEpisode: ((PlaybackSession, Int) async -> PlaybackRequest?)?
@@ -1961,6 +1965,9 @@ struct PlayerPage: View {
             scheduleDeferredResumeCheck()
         }
         .onDisappear {
+            // 退出立即落历史+推（159；小窗续播时
+            // 周期推还会继续，不冲突）
+            saveProgressNow()
             isOnScreen = false
             // 离场后仍有播放页在屏 = 本页被新播放页替
             // 代：不启动、不托管小窗（浮窗会盖住新播
@@ -2448,6 +2455,16 @@ struct PlayerPage: View {
             UIApplication.shared.isIdleTimerDisabled = true
         }
         wireEngine()
+        // 播放开始建记录+立即推（159）：起始位置
+        // 即最后观看，零进度也建
+        if let session {
+            let startPos = effectiveRequest(request).startPosition
+            if let immediate = session.onImmediateProgress {
+                immediate(session, startPos, 0)
+            } else {
+                session.onProgress?(session, startPos, 0)
+            }
+        }
         // 灵动岛 / 锁屏正在播放（修复轮 29）：挂引擎
         // 并起活动，标题用会话剧名（无会话时用请求
         // 标题，文件播放同理）
@@ -2928,8 +2945,17 @@ struct PlayerPage: View {
             engine.onProgress = { position, duration in
                 session.onProgress?(session, position, duration)
             }
+            engine.onPaused = { position, duration in
+                if let immediate = session.onImmediateProgress {
+                    immediate(session, position, duration)
+                } else {
+                    session.onProgress?(session, position, duration)
+                }
+            }
         }
         engine.onEnded = {
+            // 播完立即推终局进度（159）
+            saveProgressNow()
             if sleepOption == .episodeEnd {
                 engine.pause()
                 return
@@ -2985,9 +3011,14 @@ struct PlayerPage: View {
     }
 
     private func saveProgressNow() {
-        guard engine.duration > 0 || engine.currentTime > 0,
-              let session else { return }
-        session.onProgress?(session, engine.currentTime, engine.duration)
+        guard let session else { return }
+        // 零进度也落（播放开始建记录，159）
+        if let immediate = session.onImmediateProgress {
+            immediate(session, engine.currentTime, engine.duration)
+        } else {
+            session.onProgress?(
+                session, engine.currentTime, engine.duration)
+        }
     }
 
     // MARK: 切集 / 选集 / 清晰度
@@ -3339,6 +3370,16 @@ struct PlayerPage: View {
         dragSeekTarget = nil
         episodeHint = nil
         engine.load(effectiveRequest(next), autoplay: true, isSwitch: true)
+        // 切集新集开始建记录+立即推（159；旧集已在
+        // 切集前 saveProgressNow 立即推）
+        if let session {
+            let startPos = effectiveRequest(next).startPosition
+            if let immediate = session.onImmediateProgress {
+                immediate(session, startPos, 0)
+            } else {
+                session.onProgress?(session, startPos, 0)
+            }
+        }
         loadDanmaku()
         // 自动连播不弹出控件：用户正沉浸观看、控件已
         // 隐藏时，旧版每切一集整套 chrome 弹出来停

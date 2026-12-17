@@ -325,6 +325,16 @@ struct DramaDetailView: View {
             followLoadFailed = false
             if followed {
                 applyFavorite(drama: favoriteDrama, target: true)
+                OwnAccountStore.shared.pushFollow(
+                    source: provider.manifest.id,
+                    sourceId: drama.sourceId,
+                    title: drama.title, cover: drama.coverURL,
+                    knownEpisodes: episode,
+                    latestEpisodes: drama.totalEpisodes,
+                    alternates: [])
+            } else {
+                OwnAccountStore.shared
+                    .pushFollowTombstone(title: drama.title)
             }
         }
     }
@@ -413,7 +423,13 @@ struct DramaDetailView: View {
                 bottomCapsule
             }
         }
-        .task { await loadDetail() }
+        .task {
+            // 打开详情增量拉（159）：继续播放集数/
+            // 进度以自有账号最新为准
+            await OwnAccountStore.shared.pullIncremental(
+                historyStore: historyStore)
+            await loadDetail()
+        }
         .task(id: activeItem.sourceId) { await loadFollowState() }
         // 封面分档（cover 能力）：进页异步问模块要封
         // 面地址（ai2048 走 image/proxy 解密图、taiav
@@ -1236,12 +1252,23 @@ struct DramaDetailView: View {
             Button {
                 // 点按必有反馈：无续播集也给提示，
                 // 不再静默 return（继续播放无反应）
-                guard let index = resume,
-                      chapters.indices.contains(index) else {
+                guard resume != nil, !chapters.isEmpty else {
                     showMessage("选集还没加载好，请稍候")
                     return
                 }
-                play(chapter: chapters[index], index: index)
+                // 继续播放前增量拉（159，force 穿节流，
+                // 5 秒超时失败照常播）：拉完按最新
+                // 最后观看重算续播集
+                Task { @MainActor in
+                    await OwnAccountStore.shared.pullIncremental(
+                        historyStore: historyStore, force: true)
+                    guard let index = resumeIndex,
+                          chapters.indices.contains(index) else {
+                        showMessage("选集还没加载好，请稍候")
+                        return
+                    }
+                    play(chapter: chapters[index], index: index)
+                }
             } label: {
                 HStack(spacing: 6) {
                     if resolvingIndex != nil {
@@ -1601,6 +1628,11 @@ struct DramaDetailView: View {
             let entry = makeEntry(index: session.index, position: position, duration: duration)
             historyStore.record(entry)
         }
+        session.onImmediateProgress = { [self] session, position, duration in
+            guard settings.recordHistory else { return }
+            let entry = makeEntry(index: session.index, position: position, duration: duration)
+            historyStore.record(entry, immediate: true)
+        }
         session.onNext = { [self] session in
             let next = session.index + 1
             guard sessionChapters.indices.contains(next) else { return nil }
@@ -1858,8 +1890,18 @@ struct DramaDetailView: View {
                                    startPosition: startPosition)
                         return
                     }
-                    historyStore.record(makeEntry(
-                        index: index, position: 0, duration: 0))
+                    if settings.recordHistory {
+                        let old = historyStore.entry(
+                            forDramaId: displayDrama.id)
+                        let sameEpisode = old?.episodeIndex == index
+                        historyStore.record(makeEntry(
+                            index: index,
+                            position: sameEpisode
+                                ? (old?.position ?? 0) : 0,
+                            duration: sameEpisode
+                                ? (old?.duration ?? 0) : 0),
+                            immediate: true)
+                    }
                     DiaryStore.shared.add(
                         "内嵌网页播放：《\(displayDrama.title)》"
                             + "第 \(chapter.episodeLabel) 集"

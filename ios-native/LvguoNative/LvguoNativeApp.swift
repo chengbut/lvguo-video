@@ -57,7 +57,18 @@ struct LvguoNativeApp: App {
         // 径）：进度回写后 5 秒防抖，把刚记录的
         // 一条回推模块；无历史能力/未登录静默不推，
         // 不打扰播放
-        history.onRecord = { [weak modules, weak history] source in
+        // 自有账号单条推节流（159）：播放中 10 秒
+        // 一推，开始/暂停/退出/切集立即推
+        var lastOwnPushAt: [String: Date] = [:]
+        history.onRecord = { [weak modules, weak history] entry, immediate in
+            let source = entry.source
+            if immediate
+                || Date().timeIntervalSince(
+                    lastOwnPushAt[entry.dramaId] ?? .distantPast)
+                    >= 10 {
+                lastOwnPushAt[entry.dramaId] = Date()
+                OwnAccountStore.shared.pushEntry(entry)
+            }
             guard let modules, let history,
                   let module = modules.modules
                       .first(where: { $0.id == source }),
@@ -85,6 +96,13 @@ struct LvguoNativeApp: App {
                 guard !items.isEmpty else { return }
                 _ = await provider.pushHistory(items: items)
             }
+        }
+        history.onDelete = { dramaIds in
+            OwnAccountStore.shared.pushTombstones(
+                dramaIds: dramaIds)
+        }
+        history.onFavoriteChange = { entry in
+            OwnAccountStore.shared.pushFavorite(entry)
         }
         _historyStore = StateObject(wrappedValue: history)
         _settingsStore = StateObject(wrappedValue: SettingsStore(dataDirectory: dataDirectory))
@@ -138,6 +156,12 @@ struct LvguoNativeApp: App {
                         // init 只配了 category，激活在此补调；
                         // 已激活或仍在后台时内部直接返回
                         PlaybackEngine.retryAudioSessionActivationIfNeeded()
+                        // 回前台增量拉（159，自带节流）
+                        Task { @MainActor in
+                            await OwnAccountStore.shared
+                                .pullIncremental(
+                                    historyStore: historyStore)
+                        }
                     } else if newPhase == .background {
                         // 退后台兜底（批次 D）：writeJSON 已改
                         // 后台合并落盘，进程可能在队列排空前
