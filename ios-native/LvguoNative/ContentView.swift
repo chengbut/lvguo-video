@@ -13,6 +13,7 @@ final class TabSelectionStore: ObservableObject {
     static let follow = 3
     static let downloads = 3
     static let mine = 4
+    static let search = 5
 
     /// 初始页签由 App 在启动时按「打开应用时显示
     /// 收藏页」开关传入（2.2.21）：StateObject 在
@@ -65,30 +66,40 @@ struct ContentView: View {
     }
 
     var body: some View {
+        // 官方 Tab 声明（161）：iOS 26 液态玻璃
+        // 底栏选中胶囊 + 独立搜索圆钮（role:.search
+        // 系统单独成圆）+ 下滑收回/上滑弹回
+        // （tabBarMinimizeBehavior .onScrollDown）。
+        // 页签值与原 tag 完全一致，功能不变
         TabView(selection: $tabSelection.selected) {
-            // 冷启动种子：当前源 + 展示模式传给 HomeView
-            // init 同步读缓存，首帧即推荐流/网格内容，
-            // 不等 .task、不闪空态骨架
-            HomeView(
-                seedModuleId: moduleStore.currentModule != nil
-                    ? moduleStore.currentSourceId : "",
-                seedMode: seedStationMode
-            )
-                .tabItem { Label("首页", systemImage: "house.fill") }
-                .tag(TabSelectionStore.home)
-            // 收藏+历史合并（默认收藏，页内分段切历史）
-            HistoryView(merged: true)
-                .tabItem { Label("收藏", systemImage: "star.fill") }
-                .tag(TabSelectionStore.favorites)
-            // 追剧替下载位（下载入口挪进我的账号框）
-            FollowView()
-                .tabItem { Label("追剧", systemImage: "heart.fill") }
-                .badge(followBadge.updateCount)
-                .tag(TabSelectionStore.follow)
-            MineView()
-                .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
-                .tag(TabSelectionStore.mine)
+            Tab("首页", systemImage: "house.fill",
+                value: TabSelectionStore.home) {
+                HomeView(
+                    seedModuleId: moduleStore.currentModule != nil
+                        ? moduleStore.currentSourceId : "",
+                    seedMode: seedStationMode
+                )
+            }
+            Tab("收藏", systemImage: "star.fill",
+                value: TabSelectionStore.favorites) {
+                HistoryView(merged: true)
+            }
+            Tab("追剧", systemImage: "heart.fill",
+                value: TabSelectionStore.follow) {
+                FollowView()
+            }
+            .badge(followBadge.updateCount)
+            Tab("我的", systemImage: "person.crop.circle.fill",
+                value: TabSelectionStore.mine) {
+                MineView()
+            }
+            Tab(value: TabSelectionStore.search, role: .search) {
+                NavigationStack {
+                    SearchView()
+                }
+            }
         }
+        .tabBarMinimizeBehavior(.onScrollDown)
         .environmentObject(tabSelection)
         .nativeSwipeBack()
         // 底部导航栏左右滑切换相邻页签（用户定）：

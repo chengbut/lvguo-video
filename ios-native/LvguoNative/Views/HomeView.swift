@@ -104,6 +104,11 @@ struct HomeView: View {
     /// 到新批官方顺序（同分类合并逻辑只并尾不换批，
     /// 不够表达用户主动刷新）
     @State private var feedRefreshGeneration = 0
+    /// 大海报轮播（161 参考布局）：当前页 + 进
+    /// 详情 zoom 共享动效命名空间（官方
+    /// matchedTransitionSource/navigationTransition）
+    @State private var heroIndex = 0
+    @Namespace private var heroNamespace
 
     /// 冷启动种子（推荐流首开不转圈）：init 同步读落
     /// 盘缓存作首帧状态——旧版首帧 items 空、loading
@@ -231,15 +236,20 @@ struct HomeView: View {
                             .padding(.horizontal, 16)
                             .padding(.top, 8)
                             .padding(.bottom, 8)
+                        ScrollViewReader { scrollProxy in
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
-                                stationContent(provider: provider)
+                                stationContent(
+                                    provider: provider,
+                                    scrollProxy: scrollProxy
+                                )
                             }
                             .padding(.horizontal, 16)
                             .padding(.bottom, 16)
                             .animation(
                                 GlassAnim.fade, value: homeContentState
                             )
+                        }
                         }
                         // 下拉刷新（抖音 1.0.15 换批）：只
                         // 有用户下拉才传 refresh+seen，首
@@ -596,8 +606,126 @@ struct HomeView: View {
         Set(items.suffix(12).map(\.id))
     }
 
+
+    /// 大海报轮播（161 参考布局）：官方 TabView
+    /// page 样式横滑翻页，指示点玻璃胶囊、源胶囊、
+    /// 年份/类型/时长/评分胶囊、简介压图；点海报
+    /// 进详情走官方 zoom 共享动效。取当前分类前
+    /// 5 条，网格内容与功能原样保留在下方
     @ViewBuilder
-    private func stationContent(provider: ModuleProvider?) -> some View {
+    private func heroCarousel(provider: ModuleProvider) -> some View {
+        let heroItems = Array(items.prefix(5))
+        if heroItems.count >= 2 {
+            ZStack(alignment: .bottom) {
+                TabView(selection: $heroIndex) {
+                    ForEach(
+                        Array(heroItems.enumerated()),
+                        id: \.element.id
+                    ) { index, item in
+                        NavigationLink {
+                            DramaDetailView(
+                                provider: provider, item: item,
+                                zoomNamespace: heroNamespace,
+                                zoomSourceID: "hero-" + item.id
+                            )
+                        } label: {
+                            ZStack(alignment: .bottomLeading) {
+                                Color.clear
+                                    .overlay {
+                                        CoverImageView(
+                                            url: CoverURL.make(
+                                                item.coverURL),
+                                            maxPixelSize: 720
+                                        )
+                                        .frame(
+                                            maxWidth: .infinity,
+                                            maxHeight: .infinity
+                                        )
+                                        .clipped()
+                                    }
+                                    .coverBlur(
+                                        source: provider.manifest.id,
+                                        explore: true
+                                    )
+                                LinearGradient(
+                                    colors: [
+                                        .clear,
+                                        Color.black.opacity(0.72),
+                                    ],
+                                    startPoint: .center,
+                                    endPoint: .bottom
+                                )
+                                VStack(
+                                    alignment: .leading,
+                                    spacing: 8
+                                ) {
+                                    Text(item.title)
+                                        .font(.title3.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(2)
+                                    DramaMetaChips(
+                                        item: item,
+                                        sourceName: currentSourceName,
+                                        onDark: true
+                                    )
+                                    if !item.desc.isEmpty {
+                                        Text(item.desc)
+                                            .font(.caption)
+                                            .foregroundStyle(
+                                                .white.opacity(0.88))
+                                            .lineLimit(2)
+                                    }
+                                }
+                                .padding(16)
+                                .padding(.bottom, 18)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 420)
+                            .clipShape(
+                                RoundedRectangle(cornerRadius: 24))
+                            .matchedTransitionSource(
+                                id: "hero-" + item.id,
+                                in: heroNamespace
+                            )
+                            .contentShape(
+                                RoundedRectangle(cornerRadius: 24))
+                        }
+                        .buttonStyle(.plain)
+                        .tag(index)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .never))
+                .frame(height: 420)
+                // 指示点：玻璃胶囊托底，当前页拉长
+                HStack(spacing: 6) {
+                    ForEach(heroItems.indices, id: \.self) { index in
+                        Capsule()
+                            .fill(Color.white.opacity(
+                                index == heroIndex ? 0.95 : 0.45))
+                            .frame(
+                                width: index == heroIndex ? 18 : 7,
+                                height: 7
+                            )
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 24)
+                .glassEffect(.clear, in: Capsule())
+                .padding(.bottom, 10)
+                .allowsHitTesting(false)
+                .animation(GlassAnim.select, value: heroIndex)
+            }
+            .onChange(of: items.first?.id) { _, _ in
+                heroIndex = 0
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func stationContent(
+        provider: ModuleProvider?,
+        scrollProxy: ScrollViewProxy? = nil
+    ) -> some View {
         if store.currentModule == nil {
             // 空状态统一到 ContentUnavailableView（修复轮 15，UI-2）
             ContentUnavailableView(
@@ -609,6 +737,34 @@ struct HomeView: View {
             .padding(.vertical, 24)
         } else {
             if !categories.isEmpty {
+              // 分类行（161 参考布局）：当前分类名 +
+              // 查看全部（滚到下方完整网格，功能不变）
+              HStack {
+                Text(categories.first {
+                    $0.id == selectedCategory
+                }?.name ?? "分类")
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    Haptics.selection()
+                    withAnimation(GlassAnim.select) {
+                        scrollProxy?.scrollTo(
+                            "homeGrid", anchor: .top)
+                    }
+                } label: {
+                    HStack(spacing: 2) {
+                        Text("查看全部")
+                        Image(systemName: "chevron.right")
+                    }
+                    .font(.subheadline)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular, in: Capsule())
+              }
               ScrollViewReader { chipProxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     // 分类多时懒加载横排，只建可见胶囊
@@ -683,6 +839,7 @@ struct HomeView: View {
                 .padding(.vertical, 24)
                 .transition(.opacity)
             } else if let provider {
+                heroCarousel(provider: provider)
                 LazyVGrid(
                     columns: [GridItem(.adaptive(minimum: 104), spacing: 12)],
                     spacing: 14
@@ -693,13 +850,22 @@ struct HomeView: View {
                     // 改认尾部 12 条 id 集合，非尾格出现零状态写
                     ForEach(items) { item in
                         NavigationLink {
-                            DramaDetailView(provider: provider, item: item)
+                            DramaDetailView(
+                                provider: provider, item: item,
+                                zoomNamespace: heroNamespace,
+                                zoomSourceID: "grid-" + item.id
+                            )
                         } label: {
                             DramaCell(
                                 item: item, moduleId: provider.manifest.id
                             )
+                            .matchedTransitionSource(
+                                id: "grid-" + item.id,
+                                in: heroNamespace
+                            )
                         }
                         .buttonStyle(.plain)
+                        .referenceScrollTransition()
                         // 分页提前量（修复轮 15，F4）：滚到
                         // 距尾部约两行时就预拉下一页，不等
                         // 滚到底再点「加载更多」
@@ -732,6 +898,7 @@ struct HomeView: View {
                             handleCategorySwipe(value.translation)
                         }
                 )
+                .id("homeGrid")
                 if hasMore {
                     if loadingMore {
                         // 加载中只显一排骨架格续上网格，

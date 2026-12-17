@@ -114,6 +114,13 @@ struct DramaItem: Identifiable, Equatable {
     var coverURL: String = ""
     var totalEpisodes: Int = 0
     var actors: [String] = []
+    /// 参考布局元信息（161）：源给才呈现，宿主不合成。
+    /// 年份/类型/时长/评分/标签胶囊与资料卡共用
+    var year: String = ""
+    var typeName: String = ""
+    var durationText: String = ""
+    var ratingText: String = ""
+    var tags: [String] = []
     /// 列表条目内嵌的当前集（抖音 1.0.8 chapter /
     /// previewChapter，带瘦身播放梯子 video.bit_rate）：
     /// 原始 JSON 保留，推荐流首播直接 resolveMedia，
@@ -204,6 +211,45 @@ struct DramaItem: Identifiable, Equatable {
                 }
             }
             if !item.actors.isEmpty { break }
+        }
+        for key in ["year", "releaseYear", "publishYear"] {
+            item.year = JSON.dictString(dict[key])
+            if !item.year.isEmpty { break }
+        }
+        for key in ["typeName", "type", "categoryName",
+                    "genre", "kind"] {
+            item.typeName = JSON.dictString(dict[key])
+            if !item.typeName.isEmpty { break }
+        }
+        for key in ["durationText", "duration", "runtime",
+                    "length"] {
+            item.durationText = JSON.dictString(dict[key])
+            if !item.durationText.isEmpty { break }
+        }
+        for key in ["ratingText", "rating", "score",
+                    "doubanScore"] {
+            item.ratingText = JSON.dictString(dict[key])
+            if !item.ratingText.isEmpty,
+               item.ratingText != "0",
+               item.ratingText != "0.0" { break }
+            item.ratingText = ""
+        }
+        for key in ["tags", "tagList", "labels"] {
+            if let list = dict[key] as? [Any] {
+                item.tags = list.map { JSON.dictString($0) }
+                    .filter { !$0.isEmpty }
+            } else {
+                let text = JSON.dictString(dict[key])
+                if !text.isEmpty {
+                    item.tags = text
+                        .split(whereSeparator: {
+                            ",，/、| ".contains($0)
+                        })
+                        .map(String.init)
+                        .filter { !$0.isEmpty }
+                }
+            }
+            if !item.tags.isEmpty { break }
         }
         item.author = JSON.dictString(dict["author"])
         if item.author.isEmpty {

@@ -51,6 +51,12 @@ struct DramaDetailView: View {
     /// 全屏呈现时的关闭动作（短视频详情自带
     /// 关闭钮，导航栏透明隐藏）
     var onClose: (() -> Void)? = nil
+    /// 进详情 zoom 共享动效（161）：首页海报/
+    /// 网格传入命名空间与源 id，其余入口为空
+    var zoomNamespace: Namespace.ID? = nil
+    var zoomSourceID: String? = nil
+
+    @Environment(\.dismiss) private var dismiss
 
     @EnvironmentObject private var historyStore: HistoryStore
     @EnvironmentObject private var appearance: AppearanceStore
@@ -134,6 +140,11 @@ struct DramaDetailView: View {
     /// index 时，旧任务迟到收尾会清掉同集新一
     /// 次的在途标记，token 对号才清
     @State private var resolvingToken = 0
+    /// 剧情展开（161 参考布局）
+    @State private var descExpanded = false
+    /// 选集全部/正序倒序（161 参考布局）
+    @State private var showAllEpisodes = false
+    @State private var episodeReversed = false
 
     /// 本页当前条目（切季后为所选季的条目）
     private var activeItem: DramaItem { currentItem ?? item }
@@ -160,6 +171,18 @@ struct DramaDetailView: View {
         if merged.totalEpisodes <= 0 { merged.totalEpisodes = activeItem.totalEpisodes }
         if merged.desc.isEmpty { merged.desc = activeItem.desc }
         if merged.sourceId.isEmpty { merged.sourceId = activeItem.sourceId }
+        if merged.year.isEmpty { merged.year = activeItem.year }
+        if merged.typeName.isEmpty {
+            merged.typeName = activeItem.typeName
+        }
+        if merged.durationText.isEmpty {
+            merged.durationText = activeItem.durationText
+        }
+        if merged.ratingText.isEmpty {
+            merged.ratingText = activeItem.ratingText
+        }
+        if merged.tags.isEmpty { merged.tags = activeItem.tags }
+        if merged.actors.isEmpty { merged.actors = activeItem.actors }
         return merged
     }
 
@@ -350,7 +373,13 @@ struct DramaDetailView: View {
             ? EpisodeDerived() : makeEpisodeDerived()
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                // 沉浸大图头（161 参考布局）：整宽出血，
+                // 其余内容左右留白
                 header(drama: drama)
+                VStack(alignment: .leading, spacing: 16) {
+                if !shortVideoDetail {
+                    operationRow(drama: drama)
+                }
                 if !shortVideoDetail,
                    seasons.count >= 2
                     || derived.chapterSeasons.count > 1 {
@@ -377,42 +406,109 @@ struct DramaDetailView: View {
                     episodeList(derived)
                         .id(activeItem.id)
                 }
+                if !shortVideoDetail {
+                    castRow(drama: drama)
+                    infoCard(drama: drama)
+                }
+                }
+                .padding(.horizontal, 16)
             }
-            .padding()
-            // 短视频详情关闭钮悬浮占位，头部卡不被压
-            .padding(.top, shortVideoDetail ? 36 : 0)
+            .padding(.bottom, 16)
         }
+        // 整页封面模糊染色背景（161 参考布局）
+        .background {
+            BlurredCoverBackground(
+                coverURL: resolvedCoverURL ?? drama.coverURL,
+                source: provider.manifest.id
+            )
+        }
+        .zoomDestination(
+            namespace: zoomNamespace, sourceID: zoomSourceID
+        )
         .navigationTitle(shortVideoDetail ? "" : drama.title)
         .navigationBarTitleDisplayMode(.inline)
         // 短视频详情导航透明：隐藏导航栏与底，
         // 关闭走自带悬浮钮（见 overlay）
-        .toolbar(
-            shortVideoDetail ? .hidden : .automatic,
-            for: .navigationBar)
-        .toolbarBackground(
-            shortVideoDetail ? .hidden : .automatic,
-            for: .navigationBar)
-        .overlay(alignment: .topLeading) {
-            if shortVideoDetail, let onClose {
-                Button {
-                    Haptics.tap()
-                    onClose()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 34, height: 34)
-                        .background(
-                            .primary.opacity(0.08), in: Circle())
-                        // 视觉圆 34，命中框扩到 44
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+        // 沉浸详情（161）：导航栏隐藏，返回/更多
+        // 走自带玻璃圆钮（见 overlay）；左滑返回
+        // 手势不变
+        .toolbar(.hidden, for: .navigationBar)
+        .toolbarBackground(.hidden, for: .navigationBar)
+        .overlay(alignment: .top) {
+            HStack {
+                if shortVideoDetail, let onClose {
+                    Button {
+                        Haptics.tap()
+                        onClose()
+                    } label: {
+                        GlassCircleLabel(
+                            systemImage: "xmark", onDark: true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭详情")
+                } else if !shortVideoDetail {
+                    Button {
+                        Haptics.tap()
+                        dismiss()
+                    } label: {
+                        GlassCircleLabel(
+                            systemImage: "chevron.left",
+                            onDark: true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("返回")
                 }
-                .buttonStyle(.plain)
-                .padding(.leading, 11)
-                .padding(.top, 3)
-                .accessibilityLabel("关闭详情")
+                Spacer()
+                if !shortVideoDetail {
+                    Menu {
+                        Button {
+                            toggleFavorite()
+                        } label: {
+                            Label(
+                                isFavorite ? "取消收藏" : "收藏",
+                                systemImage: isFavorite
+                                    ? "star.fill" : "star")
+                        }
+                        if provider.supportsFollow {
+                            Button {
+                                if followLoadFailed,
+                                   followState == nil {
+                                    Task {
+                                        await loadFollowState()
+                                    }
+                                } else {
+                                    toggleFollow()
+                                }
+                            } label: {
+                                Label(
+                                    (followState ?? isFavorite)
+                                        ? "取消追剧" : "追剧",
+                                    systemImage: "heart")
+                            }
+                        }
+                        Button {
+                            downloadMode.toggle()
+                            if downloadMode {
+                                showMessage(
+                                    "下载模式：点一集就下载这一集")
+                            } else {
+                                message = nil
+                            }
+                        } label: {
+                            Label(
+                                downloadMode
+                                    ? "完成下载选集" : "下载选集",
+                                systemImage: "arrow.down.circle")
+                        }
+                    } label: {
+                        GlassCircleLabel(
+                            systemImage: "ellipsis", onDark: true)
+                    }
+                    .accessibilityLabel("更多")
+                }
             }
+            .padding(.horizontal, 12)
+            .padding(.top, 4)
         }
         // 全屏 push（对齐 Flutter：详情页在壳外全屏呈现）：
         // 隐藏底部 tab bar，否则详情页底部胶囊会与 tab bar
@@ -600,129 +696,314 @@ struct DramaDetailView: View {
         return summary
     }
 
+    /// 沉浸大图头（161 参考布局）：封面整宽出血
+    /// 压暗，标题/元信息胶囊/简介压图，播放大
+    /// 胶囊在图内底部；收藏/追剧/下载移操作行，
+    /// 作用与原按钮完全一致
     private func header(drama displayDrama: DramaItem) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 14)
-                    .fill(.quaternary)
-                // 模块 coverAddress 解析到的地址优先，
-                // 没有就用条目内联 cover（回退口径）
-                let coverText = resolvedCoverURL
-                    ?? displayDrama.coverURL
-                if coverText.isEmpty {
-                    Image(systemName: "play.rectangle.on.rectangle")
-                        .foregroundStyle(.secondary)
-                } else {
-                    // 自建封面加载器（修复轮 15，F1）：
-                    // 内存/磁盘缓存 + 按显示尺寸降采样
-                    CoverImageView(url: CoverURL.make(coverText))
+        let coverText = resolvedCoverURL ?? displayDrama.coverURL
+        let paidCount = chapters.filter {
+            !$0.paidBadge.isEmpty
+        }.count
+        return ZStack(alignment: .bottomLeading) {
+            Color.clear
+                .overlay {
+                    if coverText.isEmpty {
+                        ZStack {
+                            Rectangle().fill(.quaternary)
+                            Image(
+                                systemName:
+                                    "play.rectangle.on.rectangle"
+                            )
+                            .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        CoverImageView(
+                            url: CoverURL.make(coverText),
+                            maxPixelSize: 720
+                        )
+                        .frame(
+                            maxWidth: .infinity,
+                            maxHeight: .infinity
+                        )
+                        .clipped()
+                    }
                 }
-            }
-            .frame(width: 100, height: 150)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .coverBlur(source: provider.manifest.id, explore: false)
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .top, spacing: 8) {
-                    Text(displayDrama.title)
-                        .font(.headline)
-                    Spacer(minLength: 0)
-                    if !shortVideoDetail {
-                    // 收藏星标（修复轮 27）：点亮进历史页
-                    // 的收藏；还没看过也能先收藏（建一条
-                    // 无进度的历史条目承载标记）
-                    Button {
-                        toggleFavorite()
-                    } label: {
-                        Image(systemName: isFavorite
-                            ? "star.fill" : "star")
-                            .font(.body)
-                            .foregroundStyle(isFavorite
-                                ? appearance.themeColor.seed : .secondary)
-                            // 命中区补到 44（旧版只有图标
-                            // 本身约 17pt，贴标题极难中）
-                            .frame(minWidth: 44, minHeight: 44)
+                .coverBlur(
+                    source: provider.manifest.id, explore: false
+                )
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(0.28),
+                    .clear,
+                    Color.black.opacity(0.78),
+                ],
+                startPoint: .top, endPoint: .bottom
+            )
+            VStack(alignment: .leading, spacing: 10) {
+                Text(displayDrama.title)
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(3)
+                DramaMetaChips(
+                    item: displayDrama,
+                    sourceName: provider.manifest.name,
+                    onDark: true
+                )
+                if !shortVideoDetail, paidCount > 0 {
+                    let hasVIP = chapters.contains {
+                        $0.paidBadge == "VIP"
+                    }
+                    MetaChip(
+                        text: hasVIP
+                            ? "含 VIP 集 \(paidCount) 集"
+                            : "含付费集 \(paidCount) 集",
+                        systemImage: "crown.fill",
+                        onDark: true
+                    )
+                }
+                if !displayDrama.desc.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(displayDrama.desc)
+                            .font(.caption)
+                            .foregroundStyle(
+                                .white.opacity(0.9))
+                            .lineLimit(descExpanded ? nil : 3)
+                        Button {
+                            Haptics.selection()
+                            withAnimation(GlassAnim.fade) {
+                                descExpanded.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 2) {
+                                Text(descExpanded
+                                    ? "收起剧情" : "展开剧情")
+                                Image(systemName: descExpanded
+                                    ? "chevron.up"
+                                    : "chevron.down")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                // 播放大胶囊：与底部悬浮条主按钮同
+                // 动作（playMain），选集未到先不占位
+                if !chapters.isEmpty {
+                    Button {
+                        playMain()
+                    } label: {
+                        HStack(spacing: 8) {
+                            if resolvingIndex != nil {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: "play.fill")
+                            }
+                            Text(mainPlayTitle(
+                                resumeIndex: resumeIndex))
+                                .font(.headline)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(
+                            maxWidth: .infinity, minHeight: 52)
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(isFavorite ? "取消收藏" : "收藏")
-                    }
+                    .glassEffect(
+                        .regular.tint(
+                            appearance.themeColor.seed
+                                .opacity(0.45)
+                        ).interactive(),
+                        in: Capsule()
+                    )
                 }
-                if !shortVideoDetail, displayDrama.totalEpisodes > 0 {
-                    Text("共 \(displayDrama.totalEpisodes) 集")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                // 付费信息标识：选集里有 VIP/付费集时
-                // 头部一并标明集数（只标识不绕过）
-                let paidCount = chapters.filter { !$0.paidBadge.isEmpty }.count
-                if !shortVideoDetail, paidCount > 0 {
-                    let hasVIP = chapters.contains { $0.paidBadge == "VIP" }
-                    Text(hasVIP ? "含 VIP 集 \(paidCount) 集" : "含付费集 \(paidCount) 集")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .glassEffect(
-                            .regular.tint(.orange.opacity(0.4)),
-                            in: Capsule()
+            }
+            .padding(16)
+            .padding(.top, 56)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(minHeight: 460)
+        .clipped()
+    }
+
+    /// 操作行（161 参考布局）：收藏/追剧/下载
+    /// 选集玻璃圆钮+文字，动作与原头部按钮一致
+    private func operationRow(drama: DramaItem) -> some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    toggleFavorite()
+                } label: {
+                    VStack(spacing: 4) {
+                        GlassCircleLabel(
+                            systemImage: isFavorite
+                                ? "star.fill" : "star",
+                            tinted: isFavorite
                         )
+                        Text(isFavorite ? "已收藏" : "收藏")
+                            .font(.caption)
+                    }
+                    .frame(minWidth: 64, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
-                if !shortVideoDetail, provider.supportsFollow {
+                .buttonStyle(.plain)
+                if provider.supportsFollow {
                     Button {
-                        // 状态没查到时点按先重试查询，
-                        // 不拿未知态当未追剧去 toggle
                         if followLoadFailed, followState == nil {
                             Task { await loadFollowState() }
                         } else {
                             toggleFollow()
                         }
                     } label: {
-                        Group {
+                        VStack(spacing: 4) {
                             if followBusy || followLoadBusy {
-                                // busy 转圈：旧版只有 disabled
-                                // 变灰，看不出在处理
-                                HStack(spacing: 6) {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                    Text("处理中…")
-                                }
-                            } else if followLoadFailed,
-                                      followState == nil {
-                                Label(
-                                    "追剧状态加载失败，点按重试",
-                                    systemImage: "arrow.clockwise")
+                                ProgressView()
+                                    .frame(width: 44, height: 44)
                             } else {
-                                Label(
-                                    (followState ?? isFavorite)
-                                        ? "已追剧" : "追剧",
-                                    systemImage: (followState ?? isFavorite)
-                                        ? "heart.fill" : "heart"
+                                GlassCircleLabel(
+                                    systemImage:
+                                        (followState ?? isFavorite)
+                                        ? "heart.fill" : "heart",
+                                    tinted:
+                                        followState ?? isFavorite
+                                )
+                            }
+                            Text(followLoadFailed
+                                    && followState == nil
+                                ? "追剧重试"
+                                : ((followState ?? isFavorite)
+                                    ? "已追剧" : "追剧"))
+                                .font(.caption)
+                                .lineLimit(1)
+                        }
+                        .frame(minWidth: 64, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(followBusy || followLoadBusy)
+                }
+                Button {
+                    downloadMode.toggle()
+                    if downloadMode {
+                        showMessage("下载模式：点一集就下载这一集")
+                    } else {
+                        message = nil
+                    }
+                } label: {
+                    VStack(spacing: 4) {
+                        GlassCircleLabel(
+                            systemImage: downloadMode
+                                ? "checkmark"
+                                : "arrow.down.circle",
+                            tinted: downloadMode
+                        )
+                        Text(downloadMode ? "完成" : "下载选集")
+                            .font(.caption)
+                    }
+                    .frame(minWidth: 64, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    /// 演职行（161 参考布局）：源给演员才显示，
+    /// 横滑玻璃胶囊；纯呈现不合成
+    @ViewBuilder
+    private func castRow(drama: DramaItem) -> some View {
+        if !drama.actors.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("演职人员")
+                    .font(.subheadline.weight(.semibold))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    GlassEffectContainer(spacing: 8) {
+                        HStack(spacing: 8) {
+                            ForEach(drama.actors, id: \.self) {
+                                actor in
+                                MetaChip(
+                                    text: actor,
+                                    systemImage: "person.crop.circle"
                                 )
                             }
                         }
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .contentShape(Capsule())
+                        .padding(.vertical, 2)
                     }
-                    .buttonStyle(.glass)
-                    .disabled(followBusy || followLoadBusy)
-                }
-                if !displayDrama.desc.isEmpty {
-                    Text(displayDrama.desc)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(5)
                 }
             }
-            Spacer(minLength: 0)
         }
-        .padding(14)
-        // 修复轮 27：头部卡底色改跟随主题色（旧版写死绿）
-        .glassEffect(
-            .regular.tint(appearance.themeColor.seed.opacity(0.08)),
-            in: RoundedRectangle(cornerRadius: 20)
-        )
+    }
+
+    /// 资料卡（161 参考布局）：双列标签胶囊，
+    /// 年份/类型/时长/评分/集数/来源 + 标签行；
+    /// 源没给的项不出现
+    @ViewBuilder
+    private func infoCard(drama: DramaItem) -> some View {
+        let rows: [(String, String)] = [
+            ("年份", drama.year),
+            ("类型", drama.typeName),
+            ("时长", drama.durationText),
+            ("评分", drama.ratingText),
+            ("集数", drama.totalEpisodes > 0
+                ? "共 \(drama.totalEpisodes) 集" : ""),
+            ("来源", provider.manifest.name),
+        ].filter { !$0.1.isEmpty }
+        if !rows.isEmpty || !drama.tags.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("资料")
+                    .font(.subheadline.weight(.semibold))
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), spacing: 10),
+                        GridItem(.flexible(), spacing: 10),
+                    ],
+                    spacing: 10
+                ) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        HStack(spacing: 6) {
+                            Text(row.0)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(row.1)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 40)
+                        .glassEffect(
+                            .regular,
+                            in: RoundedRectangle(cornerRadius: 14)
+                        )
+                    }
+                }
+                if !drama.tags.isEmpty {
+                    ScrollView(
+                        .horizontal, showsIndicators: false
+                    ) {
+                        GlassEffectContainer(spacing: 6) {
+                            HStack(spacing: 6) {
+                                ForEach(drama.tags, id: \.self) {
+                                    tag in
+                                    MetaChip(
+                                        text: tag,
+                                        systemImage: "tag")
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .liquidGlassCard()
+        }
     }
 
     /// 章节季标签（对齐安卓 chapterSeasonOf）：读模块
@@ -1221,54 +1502,64 @@ struct DramaDetailView: View {
         }
     }
 
+    /// 主播放动作：头部大胶囊与底部悬浮条共用，
+    /// 逻辑与原底部主按钮一字不改
+    private func playMain() {
+        guard resumeIndex != nil, !chapters.isEmpty else {
+            showMessage("选集还没加载好，请稍候")
+            return
+        }
+        Task { @MainActor in
+            await OwnAccountStore.shared.pullIncremental(
+                historyStore: historyStore, force: true)
+            guard let index = resumeIndex,
+                  chapters.indices.contains(index) else {
+                showMessage("选集还没加载好，请稍候")
+                return
+            }
+            play(chapter: chapters[index], index: index)
+        }
+    }
+
+    /// 底部悬浮玻璃信息条（161 参考布局）：
+    /// 下载圆钮 + 标题/集数信息 + 播放胶囊，
+    /// 整条官方玻璃；动作与原双胶囊一致
     private var bottomCapsuleContent: some View {
-        // 续播下标与标题只算一次：旧版按钮动作、标题
-        // 各算一遍 resumeIndex（历史查找 + 选集扫描）
         let resume = resumeIndex
         let playTitle = mainPlayTitle(resumeIndex: resume)
+        let drama = displayDrama
         return HStack(spacing: 10) {
             if !shortVideoDetail {
-            Button {
-                downloadMode.toggle()
-                if downloadMode {
-                    showMessage("下载模式：点一集就下载这一集")
-                } else {
-                    message = nil
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: downloadMode ? "checkmark" : "arrow.down.circle")
-                    Text(downloadMode ? "完成" : "下载选集")
-                        .font(.subheadline.weight(.medium))
-                }
-                .padding(.horizontal, 14)
-                .frame(minHeight: 44)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .glassEffect(.regular, in: Capsule())
-            }
-
-            Button {
-                // 点按必有反馈：无续播集也给提示，
-                // 不再静默 return（继续播放无反应）
-                guard resume != nil, !chapters.isEmpty else {
-                    showMessage("选集还没加载好，请稍候")
-                    return
-                }
-                // 继续播放前增量拉（159，force 穿节流，
-                // 5 秒超时失败照常播）：拉完按最新
-                // 最后观看重算续播集
-                Task { @MainActor in
-                    await OwnAccountStore.shared.pullIncremental(
-                        historyStore: historyStore, force: true)
-                    guard let index = resumeIndex,
-                          chapters.indices.contains(index) else {
-                        showMessage("选集还没加载好，请稍候")
-                        return
+                Button {
+                    downloadMode.toggle()
+                    if downloadMode {
+                        showMessage("下载模式：点一集就下载这一集")
+                    } else {
+                        message = nil
                     }
-                    play(chapter: chapters[index], index: index)
+                } label: {
+                    GlassCircleLabel(
+                        systemImage: downloadMode
+                            ? "checkmark" : "arrow.down.circle",
+                        tinted: downloadMode
+                    )
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    downloadMode ? "完成下载选集" : "下载选集")
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(drama.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Text(playTitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                playMain()
             } label: {
                 HStack(spacing: 6) {
                     if resolvingIndex != nil {
@@ -1277,26 +1568,27 @@ struct DramaDetailView: View {
                     } else {
                         Image(systemName: "play.fill")
                     }
-                    Text(playTitle)
+                    Text("播放")
                         .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
                 }
-                .frame(maxWidth: .infinity, minHeight: 44)
-                // 整块胶囊都是命中区：旧版只有文字
-                // 周边一圈可点，贴底点按容易落空
+                .padding(.horizontal, 18)
+                .frame(minHeight: 44)
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            // 修复轮 27：继续播放按钮改跟随主题色（旧版写死绿）
             .glassEffect(
-                .regular.tint(appearance.themeColor.seed.opacity(0.30)),
+                .regular.tint(
+                    appearance.themeColor.seed.opacity(0.30)
+                ).interactive(),
                 in: Capsule()
             )
-            // 不再 disabled：取址在途时点按要能进
-            // play() 拿到「正在打开」提示，disabled
-            // 是完全无反应的死按钮（防连点在
-            // play() 内守卫）
+            .accessibilityLabel(playTitle)
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .glassEffect(
+            .regular, in: RoundedRectangle(cornerRadius: 24)
+        )
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
     }
@@ -1326,9 +1618,60 @@ struct DramaDetailView: View {
         _ derived: EpisodeDerived
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(downloadMode ? "点选要下载的集数（\(chapters.count)）" : "选集（\(chapters.count)）")
-                .font(.subheadline.weight(.semibold))
-            if derived.groupLabels.count > 1 {
+            // 选集行（161 参考布局）：标题 + 集数
+            // 胶囊 + 全部选集 + 正序/倒序胶囊；
+            // 季数胶囊在上方选季行（原功能）
+            HStack(spacing: 8) {
+                Text(downloadMode ? "点选要下载的集数" : "选集")
+                    .font(.subheadline.weight(.semibold))
+                MetaChip(
+                    text: "共 \(chapters.count) 集",
+                    systemImage: "list.number")
+                Spacer(minLength: 0)
+                Button {
+                    Haptics.selection()
+                    withAnimation(GlassAnim.select) {
+                        showAllEpisodes.toggle()
+                    }
+                } label: {
+                    Text(showAllEpisodes ? "分页选集" : "全部选集")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(
+                    showAllEpisodes
+                        ? .regular.tint(.white.opacity(0.35))
+                        : .regular,
+                    in: Capsule()
+                )
+                Button {
+                    Haptics.selection()
+                    withAnimation(GlassAnim.select) {
+                        episodeReversed.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: episodeReversed
+                            ? "arrow.down" : "arrow.up")
+                        Text(episodeReversed ? "倒序" : "正序")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 44)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(
+                    episodeReversed
+                        ? .regular.tint(.white.opacity(0.35))
+                        : .regular,
+                    in: Capsule()
+                )
+            }
+            if !showAllEpisodes, derived.groupLabels.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 8) {
                         ForEach(
@@ -1360,12 +1703,17 @@ struct DramaDetailView: View {
                     .padding(.vertical, 2)
                 }
             }
-            let visible = derived.visibleIndices
-            let start = min(
+            let ordered = episodeReversed
+                ? Array(derived.visibleIndices.reversed())
+                : derived.visibleIndices
+            let visible = ordered
+            let start = showAllEpisodes ? 0 : min(
                 selectedGroup,
                 max(0, derived.groupLabels.count - 1)
             ) * Self.groupSize
-            let end = min(visible.count, start + Self.groupSize)
+            let end = showAllEpisodes
+                ? visible.count
+                : min(visible.count, start + Self.groupSize)
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: 76), spacing: 10)],
                 spacing: 10
@@ -1399,6 +1747,7 @@ struct DramaDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 12))
+                    .referenceScrollTransition()
                     // VIP/付费徽标挂右上角小标，不遮集号
                     // （只标识不绕过，点集行为不变）
                     .overlay(alignment: .topTrailing) {
