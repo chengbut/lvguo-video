@@ -345,7 +345,13 @@ class AppState(context: Context) {
                     it.contains(".") &&
                         (it == root || it.endsWith("." + root))
                 }
+                // cookie 防污染：只注入本平台根域下 host，
+                // slotHosts 混入别家域时绝不把本家 cookie
+                // 写到别家域（日记 iqiyi/youku 名出现在
+                // 腾讯页）；Domain=.根域 一次覆盖全部子域，
+                // 不再逐 host 重复 set（516 条循环注入）
                 val targets = (hosts + root + extra).distinct()
+                    .filter { it == root || it.endsWith("." + root) }
                 // 不覆盖模式：先读 WebView 现有 cookie 名
                 // （只记名不记值），已有同名跳过不盖新令牌
                 val existingNames = HashSet<String>()
@@ -368,13 +374,18 @@ class AppState(context: Context) {
                         }
                     }
                 }
-                for (host in targets) {
-                    for (pair in cookie.split(";")) {
+                val seenNames = HashSet<String>()
+                for (pair in cookie.split(";")) {
+                    run {
                         val kv = pair.trim()
+                        val pairName = kv.substringBefore("=")
+                            .trim()
+                        if (!seenNames.add(pairName)) {
+                            return@run
+                        }
                         if (!overwrite &&
-                            kv.substringBefore("=")
-                                .trim() in existingNames
-                        ) continue
+                            pairName in existingNames
+                        ) return@run
                         if (kv.contains("=") &&
                             !kv.startsWith("Domain=", true) &&
                             !kv.startsWith("Path=", true) &&
@@ -385,7 +396,7 @@ class AppState(context: Context) {
                             !kv.startsWith("SameSite=", true)
                         ) {
                             manager.setCookie(
-                                "https://$host/",
+                                "https://$root/",
                                 kv + "; Domain=." + root +
                                     // 长久登录：注入带 180 天持久过期，
                                     // 进程被杀/重启不丢会话 cookie
@@ -859,6 +870,17 @@ class AppState(context: Context) {
             mutableMapOf<String, Double>(),
         )
 
+    /** 当前网页播放平台槽位是否已认已登录（VIP 认领）。
+     *  槽位无缓存/未登录都算未认：试看流时长与试看页
+     *  时长天然吻合，不能靠时长吻合冒充正片放行。 */
+    private fun webVipRecognized(): Boolean =
+        accountProfiles[webPlayModuleId]?.accounts
+            ?.firstOrNull {
+                it.id == (webPlayRequest?.webAccountId
+                    ?.ifEmpty { webPlayAccountId }
+                    ?: webPlayAccountId)
+            }?.loggedIn == true
+
     fun onWebStreamCaptured(
         streamUrl: String,
         headers: Map<String, String>,
@@ -927,7 +949,13 @@ class AppState(context: Context) {
         // 时长与进度分开记：旧版进度不涨就不记时长，
         // 截流早期 pos=0 时正片时长永远记不上，后面
         // 时长吻合校验与续播点全失效。
-        if (webDurationMs > 100_000L) {
+        // VIP 集未认会员时 <10 分钟网页时长是试看时长，
+        // 不记作正片时长——否则试看流靠时长吻合进本地
+        // 播放器、整集主流反被时长不吻合拒掉
+        val trialDuration = webDurationMs in 100_001L..599_999L &&
+            isVipChapter(drama.id, webPlayChapter) &&
+            !webVipRecognized()
+        if (webDurationMs > 100_000L && !trialDuration) {
             capturedWebDurationMs = webDurationMs
             if (webPositionMs > capturedWebPositionMs) {
                 capturedWebPositionMs = webPositionMs
@@ -1247,7 +1275,8 @@ class AppState(context: Context) {
             // 章节 vip 标记缺失时靠发布前短流确认兜底
             if (isVipChapter(drama.id, webPlayChapter) &&
                 durationSec < 600.0 &&
-                !(capturedWebDurationMs > 100_000L &&
+                !(webVipRecognized() &&
+                    capturedWebDurationMs > 100_000L &&
                     kotlin.math.abs(
                         durationSec -
                             capturedWebDurationMs / 1000.0,
@@ -1392,7 +1421,10 @@ class AppState(context: Context) {
                         capturedWebDurationMs / 1000.0
                     val shortConfirmed =
                         poolMaxDur >= 600.0 ||
-                            (webSecNow > 100.0 &&
+                            ((webVipRecognized() ||
+                                !isVipChapter(
+                                    drama.id, webPlayChapter,
+                                )) && webSecNow > 100.0 &&
                                 kotlin.math.abs(
                                     poolMaxDur - webSecNow,
                                 ) <= webSecNow * 0.2)
@@ -1449,7 +1481,10 @@ class AppState(context: Context) {
                     val webSecPub =
                         capturedWebDurationMs / 1000.0
                     val durationOk = maxDur >= 600.0 ||
-                        (webSecPub > 100.0 &&
+                        ((webVipRecognized() ||
+                            !isVipChapter(
+                                drama.id, webPlayChapter,
+                            )) && webSecPub > 100.0 &&
                             kotlin.math.abs(
                                 maxDur - webSecPub,
                             ) <= webSecPub * 0.2)
@@ -1579,10 +1614,23 @@ class AppState(context: Context) {
                     android.webkit.CookieManager.getInstance()
                 val pairs = LinkedHashMap<String, String>()
                 // 426 只读当前平台域，三家 cookie 不交叉
+                // cookie 防污染：只读当前平台根域，源给的
+                // cookieDomains 含三家时不把别家 cookie
+                // 读回冒充本家回传（交叉污染源头）
+                val readRoot = when (accountId) {
+                    "tencent" -> "qq.com"
+                    "iqiyi" -> "iqiyi.com"
+                    "youku" -> "youku.com"
+                    else -> ""
+                }
                 val hosts = domains.map {
                     it.removePrefix("*.").removePrefix(".")
                         .substringBefore("/").lowercase()
-                }.filter { it.contains(".") }.distinct()
+                }.filter {
+                    it.contains(".") && (readRoot.isEmpty() ||
+                        it == readRoot ||
+                        it.endsWith("." + readRoot))
+                }.distinct()
                 for (host in hosts) {
                     val raw = manager.getCookie(
                         "https://$host/",
@@ -1685,6 +1733,9 @@ class AppState(context: Context) {
             } else {
                 variant
             }
+            // 先认 VIP：播放前刷新账号状态，槽位缓存
+            // 过期/为空时截流门控误判未认或漏放试看
+            refreshAccountStatus(moduleId)
             scope.launch {
                 withContext(Dispatchers.IO) {
                     injectImportedCookies(
