@@ -433,18 +433,36 @@ class SessionSyncCoordinator(
     private val localVersions: () -> Map<String, Pair<Long, Long>>,
     private val onImported: (JSONObject?) -> Unit,
 ) {
-    /** shouldExport 后：export→逐平台加密→PUT（含墓碑）。 */
-    fun pushExported(): Boolean {
+    /** 最近一次拉取是否撞上异钥密文（本机密钥解不开
+     *  服务端记录）：调用方据此提示在已登录端重新
+     *  登录绿果账号对齐密钥，不再静默失败。 */
+    var lastKeyMismatch = false
+        private set
+
+    /**
+     * shouldExport 后：export→逐平台加密→PUT（含墓碑）。
+     * @param freshTimestamp 换钥重推时信封 updatedAt
+     *  刷新为当前时刻：记录本身没变、只是换了共用
+     *  密钥重新加密，旧 updatedAt 会被服务端已有
+     *  记录 409 挡下，其他端永远拉不到本机好会话。
+     */
+    fun pushExported(freshTimestamp: Boolean = false): Boolean {
         if (!isLvguoLoggedIn()) return false
         // 密钥信封没对齐（旧版升级后还没密码重新登录
-        // 绿果账号/配对登录无密码）时不推送：本机密钥
-        // 可能与三端共用密钥不同，推上去会用解不开的
-        // 密文覆盖好会话。本地登录不受影响，密码重新
-        // 登录后自动补（对齐 iOS envelopeReady 门控）
-        if (!keyStore.envelopeReady()) {
+        // 绿果账号/配对登录无密码）时先自愈核验：服务
+        // 端已有记录的 alg 密钥指纹与本机一致，证明本
+        // 机密钥就是加密存量记录的共用密钥（只是信封
+        // 同步标记没落），标记对齐后正常推送，不让已
+        // 登录端的好会话被门控永久挡住。无存量记录或
+        // 指纹不一致才暂停推送，防异钥密文覆盖好会话，
+        // 密码重新登录后自动补（对齐 iOS 门控口径）
+        if (!keyStore.envelopeReady() &&
+            !selfHealEnvelopeReady()
+        ) {
             DiaryStore.add(
                 "会话同步推送：密钥信封未同步" +
-                    "（需重新登录绿果账号），本次不推送",
+                    "（需在本机重新登录绿果账号对齐" +
+                    "密钥），本次不推送",
             )
             return false
         }
@@ -465,7 +483,14 @@ class SessionSyncCoordinator(
                 .put("nonce", nonce)
                 .put("alg", SessionSyncCrypto.alg(key))
                 .put("version", record.optLong("sessionVersion"))
-                .put("updatedAt", record.optLong("updatedAt"))
+                .put(
+                    "updatedAt",
+                    if (freshTimestamp) {
+                        System.currentTimeMillis()
+                    } else {
+                        record.optLong("updatedAt")
+                    },
+                )
             when (putEnvelope(platform, body)) {
                 in 200..299 -> pushed++
                 409 -> conflict = true
@@ -481,13 +506,42 @@ class SessionSyncCoordinator(
         return pushed > 0
     }
 
+    /**
+     * 信封标记自愈：服务端存量记录 alg 里的密钥指纹
+     * 与本机密钥一致，即本机密钥是共用密钥，补标记
+     * 放行推送。指纹只是 SHA-256 前 8 字节，不泄钥。
+     */
+    private fun selfHealEnvelopeReady(): Boolean {
+        val key = keyStore.read() ?: return false
+        val metadata = getMetadata() ?: return false
+        val mine = SessionSyncCrypto.alg(key)
+        for (i in 0 until metadata.length()) {
+            val platform = metadata.optJSONObject(i)
+                ?.optString("platform").orEmpty()
+            if (platform.isEmpty()) continue
+            val envelope = getEnvelope(platform) ?: continue
+            if (envelope.optString("alg") == mine) {
+                keyStore.markEnvelopeSynced(key)
+                DiaryStore.add(
+                    "会话同步：本机密钥与服务端存量" +
+                        "记录指纹一致，信封标记自愈" +
+                        "后推送",
+                )
+                return true
+            }
+        }
+        return false
+    }
+
     /** 启动/前台/绿果登录后：元数据比本地新才拉密文。 */
     fun pullAndImport(): Boolean {
         if (!isLvguoLoggedIn()) return false
+        lastKeyMismatch = false
         val metadata = getMetadata() ?: return false
         val key = keyStore.read() ?: return false
         val local = localVersions()
         val toImport = JSONArray()
+        var undecryptable = 0
         for (i in 0 until metadata.length()) {
             val meta = metadata.optJSONObject(i) ?: continue
             val platform = meta.optString("platform")
@@ -496,7 +550,14 @@ class SessionSyncCoordinator(
             val remoteVersion = meta.optLong("version")
             val (localVersion, localUpdated) =
                 local[platform] ?: (0L to 0L)
-            val newer = remoteVersion > localVersion ||
+            // 服务端元数据只回 platform/updatedAt、不回
+            // version 时 remoteVersion=0 是「未知」不是
+            // 「比本地旧」：此前本地 version>0 就整条跳
+            // 过，TV 本地有过登录尝试 version 已涨时永
+            // 远拉不到安卓同步过来的会话。未知就拉密文
+            // 解密交源 import 裁决，裁决幂等不回滚
+            val newer = remoteVersion == 0L ||
+                remoteVersion > localVersion ||
                 (remoteVersion == localVersion &&
                     remoteUpdated > localUpdated)
             if (!newer && localVersion > 0L) continue
@@ -505,8 +566,27 @@ class SessionSyncCoordinator(
                 key, moduleId, platform,
                 envelope.optString("ciphertext"),
                 envelope.optString("nonce"),
-            ) ?: continue
+            )
+            if (record == null) {
+                // 异钥密文不再静默吞：落日记并标记，界
+                // 面提示去已登录端重新登录绿果账号对齐
+                undecryptable++
+                lastKeyMismatch = true
+                DiaryStore.add(
+                    "会话同步拉取：$platform 记录本机" +
+                        "密钥解不开（服务端 " +
+                        envelope.optString("alg") +
+                        "，本机 " +
+                        SessionSyncCrypto.alg(key) +
+                        "），需在已登录端重新登录" +
+                        "绿果账号对齐密钥后自动免登",
+                )
+                continue
+            }
             toImport.put(record)
+        }
+        if (undecryptable > 0 && toImport.length() == 0) {
+            return false
         }
         if (toImport.length() == 0) return false
         val result = importRecords(toImport)

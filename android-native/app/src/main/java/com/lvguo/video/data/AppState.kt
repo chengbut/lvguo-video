@@ -367,22 +367,37 @@ class AppState(context: Context) {
     fun pullSessionSync() {
         if (!lvguoSync.isLoggedIn) return
         scope.launch(Dispatchers.IO) {
+            var keyMismatch = false
             for (module in modules) {
                 if (!hasAccountCapability(manifestFor(module.id))) {
                     continue
                 }
                 runCatching {
-                    sessionSyncFor(module.id).pullAndImport()
+                    val coordinator = sessionSyncFor(module.id)
+                    coordinator.pullAndImport()
+                    if (coordinator.lastKeyMismatch) {
+                        keyMismatch = true
+                    }
                 }
                 // 长久登录：无更新记录时 import 不触发注入，
                 // 启动仍把本机已有会话注入 WebView 免登
                 injectImportedCookies(module.id)
             }
+            // 服务端会话是另一把密钥加密、本机解不开时
+            // 不再静默装没同步：明说去已登录端重新登录
+            // 绿果账号对齐密钥，之后本机自动免登
+            if (keyMismatch) {
+                message = "账号同步密钥未对齐：请在已登录" +
+                    "爱优腾的安卓端重新登录一次绿果账号，" +
+                    "本机将自动同步免登"
+            }
             // 密钥信封采纳换了密钥（重新登录自动同密
             // 钥）：本机旧密钥推过的会话密文其他端解不
             // 开，拉取 import 后用新密钥把本地记录重推
-            // 一遍（updatedAt 旧于服务端会被 409 挡下，
-            // 不覆盖更新的会话；对齐 iOS reexportAll）
+            // 一遍。信封 updatedAt 刷新为当前时刻，否
+            // 则旧时间戳被服务端已有记录 409 挡下、其
+            // 他端永远拉不到本机已登录会话（对齐 iOS
+            // reexportAll 的换钥重推目的）
             val keyStore = SessionSyncKeyStore(
                 appContext, lvguoSync.username,
             )
@@ -397,7 +412,8 @@ class AppState(context: Context) {
                         continue
                     }
                     runCatching {
-                        sessionSyncFor(module.id).pushExported()
+                        sessionSyncFor(module.id)
+                            .pushExported(freshTimestamp = true)
                     }
                 }
             }
@@ -678,6 +694,166 @@ class AppState(context: Context) {
         if (chapterIndex == webPlayChapter) return
         beginPlay(drama, chapterIndex)
     }
+    /** 截流进原生播放器：官方页主流上报后验时长滤贴片
+     *  广告（<100 秒拒），收集画质变体后切系统/内置
+     *  播放器（暂停/拖进度/倍速/画质/选集全可用），
+     *  不再停在网页控件。VIP 会话已注入，截到的是
+     *  会员主流免广告；验不过留网页兜底不黑屏。 */
+    var capturedStreamNonce by mutableStateOf(0)
+        private set
+    private val capturedCandidates =
+        java.util.Collections.synchronizedList(
+            mutableListOf<UiVariant>(),
+        )
+    private var capturedPublishJob:
+        kotlinx.coroutines.Job? = null
+    private var capturedForKey = ""
+    private val capturedPublishedAt =
+        java.util.Collections.synchronizedMap(
+            mutableMapOf<String, Long>(),
+        )
+
+    fun onWebStreamCaptured(
+        streamUrl: String,
+        headers: Map<String, String>,
+    ) {
+        val drama = webPlayDrama ?: return
+        if (webPlayRequest == null) return
+        // 同址 3 分钟内已切过原生又回来=原生播不好，
+        // 留网页兜底不循环横跳
+        val publishedAt = capturedPublishedAt[streamUrl]
+        if (publishedAt != null &&
+            System.currentTimeMillis() - publishedAt < 180_000L
+        ) {
+            return
+        }
+        val key = drama.id + "#" + webPlayChapter
+        if (capturedForKey != key) {
+            capturedForKey = key
+            capturedCandidates.clear()
+        }
+        scope.launch(Dispatchers.IO) {
+            val hdrs = headers.toMutableMap()
+            runCatching {
+                val cookie = android.webkit.CookieManager
+                    .getInstance().getCookie(streamUrl)
+                if (!cookie.isNullOrEmpty()) {
+                    hdrs.putIfAbsent("Cookie", cookie)
+                }
+            }
+            hdrs.putIfAbsent(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                    "AppleWebKit/537.36 Chrome/120 Safari/537.36",
+            )
+            // m3u8 验总时长滤贴片；mp4 无法预验直接收
+            // （广告 mp4 已在截流侧按域名/路径排除）
+            var durationSec = -1.0
+            var bandwidth = 0L
+            if (".m3u8" in streamUrl.lowercase()) {
+                runCatching {
+                    val conn = java.net.URL(streamUrl)
+                        .openConnection()
+                        as java.net.HttpURLConnection
+                    conn.connectTimeout = 6_000
+                    conn.readTimeout = 6_000
+                    hdrs.forEach { (k, v) ->
+                        conn.setRequestProperty(k, v)
+                    }
+                    val text = conn.inputStream
+                        .bufferedReader().readText()
+                        .take(2_000_000)
+                    durationSec = Regex(
+                        "#EXTINF:([0-9.]+)",
+                    ).findAll(text).sumOf {
+                        it.groupValues[1].toDoubleOrNull()
+                            ?: 0.0
+                    }
+                    bandwidth = Regex(
+                        "BANDWIDTH=(\\d+)",
+                    ).findAll(text).maxOfOrNull {
+                        it.groupValues[1].toLongOrNull() ?: 0L
+                    } ?: 0L
+                }
+                if (durationSec in 0.0..100.0) {
+                    DiaryStore.add(
+                        "截流滤贴片 时长=" +
+                            durationSec.toInt() + "秒",
+                    )
+                    return@launch
+                }
+            }
+            val quality = when {
+                bandwidth >= 8_000_000 -> 2160
+                bandwidth >= 4_000_000 -> 1080
+                bandwidth >= 1_500_000 -> 720
+                bandwidth > 0 -> 480
+                else -> 1080
+            }
+            val variant = UiVariant(
+                id = "captured-" + streamUrl.hashCode(),
+                label = quality.toString() + "P",
+                url = streamUrl,
+                headers = hdrs,
+                quality = quality,
+            )
+            synchronized(capturedCandidates) {
+                if (capturedCandidates.none {
+                        it.url == streamUrl
+                    }
+                ) {
+                    capturedCandidates.add(variant)
+                }
+            }
+            DiaryStore.add(
+                "截流主流 画质=" + quality +
+                    " 时长=" + durationSec.toInt(),
+            )
+            // 等 1.2 秒收集同集其他画质再切原生，
+            // 画质面板有得选；迟到候选不串集
+            capturedPublishJob?.cancel()
+            capturedPublishJob = scope.launch {
+                kotlinx.coroutines.delay(1_200L)
+                if (capturedForKey != key ||
+                    webPlayRequest == null
+                ) {
+                    return@launch
+                }
+                val variants = synchronized(
+                    capturedCandidates,
+                ) {
+                    // 有 m3u8 主流时丢 mp4（可能是分片）
+                    val pool = if (capturedCandidates.any {
+                            ".m3u8" in it.url.lowercase()
+                        }
+                    ) {
+                        capturedCandidates.filter {
+                            ".m3u8" in it.url.lowercase()
+                        }
+                    } else {
+                        capturedCandidates.toList()
+                    }
+                    pool.sortedByDescending {
+                        it.quality
+                    }.mapIndexed { i, v ->
+                        v.copy(isDefault = i == 0)
+                    }
+                }
+                if (variants.isEmpty()) return@launch
+                playVariants = variants
+                playVariantsChapter =
+                    webPlayChapter.coerceAtLeast(0)
+                variants.forEach {
+                    capturedPublishedAt[it.url] =
+                        System.currentTimeMillis()
+                }
+                webPlayRequest = null
+                capturedStreamNonce++
+                onWebPlaybackSessionRefreshed()
+            }
+        }
+    }
+
     private var lastWebSessionPushMs = 0L
 
     /** 网页播放中/退出时 cookie 可能已被官方刷新：flush 落盘 +

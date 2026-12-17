@@ -595,6 +595,24 @@ fun LvguoApp(
         }
     }
     var playRequest by remember { mutableStateOf<PlayRequest?>(null) }
+    // 截流切原生播放器：主流验过后开 PlayerScreen
+    // （系统核优先/内置兜底，控件全可用）
+    LaunchedEffect(appState.capturedStreamNonce) {
+        if (appState.capturedStreamNonce > 0) {
+            val d = appState.webPlayDrama
+            if (d != null) {
+                playRequest = PlayRequest(
+                    drama = d,
+                    chapters = appState.webPlayEpisodes(),
+                    chapterIndex = appState.webPlayChapter
+                        .coerceAtLeast(0),
+                    variants = appState.playVariants,
+                    variantsChapterIndex =
+                        appState.playVariantsChapter,
+                )
+            }
+        }
+    }
     var showResources by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
     // 首页是否正处 feed 真全屏（HomeScreen 内部 searching/榜单/
@@ -1626,6 +1644,9 @@ fun LvguoApp(
                                 appState.webPlayChapter,
                             onSelectEpisode = { idx ->
                                 appState.selectWebEpisode(idx)
+                            },
+                            onStreamCaptured = { u, h ->
+                                appState.onWebStreamCaptured(u, h)
                             },
                         )
                     }

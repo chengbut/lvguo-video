@@ -184,17 +184,19 @@ fun Modifier.tvContentExitUpToTab(
  */
 // (外扩 dp, 描边 dp, alpha)：由外向内渐强。静态数组，
 // draw 阶段零分配（旧版每帧建 list/Triple 并算 luminance）
+// 焦点强调收一档（用户：别太夸张）：光晕外扩/描边/
+// alpha 全降，仍三米可见但不抢画面
 private val tvGlowRings = arrayOf(
-    floatArrayOf(7f, 7f, 0.16f),
-    floatArrayOf(4.5f, 5f, 0.30f),
-    floatArrayOf(2f, 3.5f, 0.55f),
+    floatArrayOf(5f, 5f, 0.10f),
+    floatArrayOf(3.5f, 4f, 0.20f),
+    floatArrayOf(1.5f, 2.5f, 0.38f),
 )
 
 private fun Modifier.tvFocusGlow(shape: Shape, color: Color): Modifier {
     val contrast = if (color.luminance() > 0.5f) {
-        Color.Black.copy(alpha = 0.80f)
+        Color.Black.copy(alpha = 0.55f)
     } else {
-        Color.White.copy(alpha = 0.80f)
+        Color.White.copy(alpha = 0.55f)
     }
     return drawBehind {
         for (ring in tvGlowRings) {
@@ -243,11 +245,15 @@ fun Modifier.tvFocusHighlight(
     // 选中态传黑框，焦点与选中一眼分开（默认白框不变）
     focusedBorderColor: Color = Color.White,
     focusedScale: Float = 1.09f,
-    // 焦点强可见：4.5dp 纯色粗框 + 光晕双环（见
-    // tvFocusGlow），3.5dp 细框真机三米外看不清
-    focusedBorderWidth: androidx.compose.ui.unit.Dp = 4.5.dp,
+    // 焦点框收一档：默认 3.5dp（原 4.5），显式传参
+    // （导航 5dp 等）统一打八折，见下方 effective
+    focusedBorderWidth: androidx.compose.ui.unit.Dp = 3.5.dp,
 ): Modifier = composed {
     val isTv = LocalIsTv.current
+    // 放大收一档：增量打七折（1.09→1.063、导航
+    // 1.15→1.105），跟手可见但不夸张
+    val effectiveScale = 1f + (focusedScale - 1f) * 0.7f
+    val effectiveBorderWidth = focusedBorderWidth * 0.8f
     var focused by remember { mutableStateOf(false) }
     // TV 低端 GPU：焦点只做 graphicsLayer 缩放（动画值在
     // layer 块读，不逐帧重组/重排）+ 常驻 2dp 描边换色。
@@ -255,7 +261,7 @@ fun Modifier.tvFocusHighlight(
     // 主因；浮起感靠放大+zIndex+亮描边。120ms 跟手。
     // 手机触摸不产生焦点，表现与原来一致
     val scale = animateFloatAsState(
-        targetValue = if (focused) focusedScale else 1f,
+        targetValue = if (focused) effectiveScale else 1f,
         // 130ms 明显放大动画（用户要求看得清放大过程）；
         // 只走 graphicsLayer 不重组/重排，连按时新动画
         // 直接接管当前值，不叠帧
@@ -291,9 +297,9 @@ fun Modifier.tvFocusHighlight(
             },
         )
         .border(
-            // TV 常驻粗框只换色不改布局（获焦 4.5dp 强
-            // 可见，失焦同宽透明）；手机保持 0 不回归
-            width = if (isTv) focusedBorderWidth else 0.dp,
+            // TV 常驻框只换色不改布局（获焦显框，
+            // 失焦同宽透明）；手机保持 0 不回归
+            width = if (isTv) effectiveBorderWidth else 0.dp,
             color = if (focused) {
                 focusedBorderColor
             } else {
@@ -322,7 +328,7 @@ fun Modifier.tvCoverFocus(
     val isTv = LocalIsTv.current
     val focused = focusedState.value
     val scale = animateFloatAsState(
-        targetValue = if (isTv && focused) 1.10f else 1f,
+        targetValue = if (isTv && focused) 1.07f else 1f,
         animationSpec = tween(120),
         label = "tvCoverScale",
     )
@@ -353,8 +359,8 @@ fun Modifier.tvCoverFocus(
             },
         )
         .border(
-            // 5dp 纯白粗框 + 光晕双环：三米外一眼定位
-            width = 5.dp,
+            // 3.5dp 白框 + 收档光晕：可见不夸张
+            width = 3.5.dp,
             color = if (focused) {
                 Color.White
             } else {

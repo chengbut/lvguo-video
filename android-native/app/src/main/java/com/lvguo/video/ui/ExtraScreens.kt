@@ -3113,6 +3113,7 @@ fun WebPlaybackScreen(
     episodes: List<UiChapter> = emptyList(),
     currentEpisode: Int = -1,
     onSelectEpisode: (Int) -> Unit = {},
+    onStreamCaptured: (String, Map<String, String>) -> Unit = { _, _ -> },
 ) {
     // TV 遥控口径：初始焦点给顶栏「关闭」；顶栏可见时方向键
     // 在顶栏按钮间移动、确认=点击；顶栏隐藏（4 秒无操作自动
@@ -3140,6 +3141,7 @@ fun WebPlaybackScreen(
     // 419 embed 路线放贴片广告信号：分享播放器不认
     // VIP 免广告时切原播放页（主站会话/VIP 生效处）
     var adSeen by remember(url) { mutableStateOf(false) }
+    val capturedStreams = remember(url) { java.util.Collections.synchronizedSet(mutableSetOf<String>()) }
     // TV 原生底栏：进度/播停/快进退/画质/选集/全屏，
     // 官方控件遥控够不着，宿主补齐正常播放控件
     var showEpisodes by remember { mutableStateOf(false) }
@@ -3903,6 +3905,43 @@ fun WebPlaybackScreen(
                                         val host = request.url
                                             ?.host?.lowercase()
                                             ?: return null
+                                        // 截流进原生播放器：官方页
+                                        // 请求的 m3u8/mp4 主流上报
+                                        // 宿主（广告域名/路径排除，
+                                        // 时长在宿主侧再验滤贴片）
+                                        val reqUrl = request.url
+                                            .toString()
+                                        val lowerUrl =
+                                            reqUrl.lowercase()
+                                        val isStream =
+                                            (".m3u8" in lowerUrl ||
+                                                ".mp4" in lowerUrl) &&
+                                                !isWebAdHost(host) &&
+                                                "/ad/" !in lowerUrl &&
+                                                "advert" !in lowerUrl &&
+                                                "/ads/" !in lowerUrl
+                                        if (isStream &&
+                                            capturedStreams.add(
+                                                reqUrl.substringBefore("?")
+                                                    .takeLast(120),
+                                            )
+                                        ) {
+                                            val hdrs =
+                                                (request.requestHeaders
+                                                    ?: emptyMap())
+                                                    .toMutableMap()
+                                            hdrs.putIfAbsent(
+                                                "Referer", currentUrl,
+                                            )
+                                            android.os.Handler(
+                                                android.os.Looper
+                                                    .getMainLooper(),
+                                            ).post {
+                                                onStreamCaptured(
+                                                    reqUrl, hdrs,
+                                                )
+                                            }
+                                        }
                                         if (!isWebAdHost(host)) {
                                             return null
                                         }

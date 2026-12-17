@@ -57,6 +57,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -627,6 +628,22 @@ fun HistoryScreen(
     // 首行卡上键交清空、清空下键回首卡的显式映射
     val clearFocusRequester = remember { FocusRequester() }
     val firstCardFocusRequester = remember { FocusRequester() }
+    // 空态入口（同步/清空/空态钮三选一挂载）与丢焦自愈：
+    // 进页靠顶栏获焦切页时初始焦点被抢焦闸抑制、只等
+    // 下键空间搜索猜落点，猜不中就整页无焦点控制不了；
+    // 根节点 focusGroup enter 显式映射入口，下键必进。
+    // 删除/清空/切源过滤让获焦节点卸载时焦点落空，
+    // shown 变化后短窗内自愈回入口（见下方 effect）
+    val emptyEntryFocusRequester = remember { FocusRequester() }
+    // 根组 requester：丢焦自愈请求整组，走 enter 映射
+    val rootFocusRequester = remember { FocusRequester() }
+    // 首卡是否在组合内（滚远回收后不在）：enter 映射
+    // 指向未挂载 requester 会落空，此时交 Default
+    // 空间搜索落可见卡
+    var firstCardMounted by remember { mutableStateOf(false) }
+    var pageHasFocus by remember { mutableStateOf(false) }
+    var pageEverHadFocus by remember { mutableStateOf(false) }
+    var pageFocusLostAtMs by remember { mutableStateOf(0L) }
     val title = if (favoritesOnly) "收藏" else "历史"
     // shown 前移：标题行同步/清空的初始焦点与下键映射
     // 要按空/非空决定，不能等网格段才算
@@ -649,7 +666,64 @@ fun HistoryScreen(
     val emptyFocusOnSync = shown.isEmpty() && onSyncHistory != null
     val emptyFocusOnClear = shown.isEmpty() &&
         onSyncHistory == null && items.isNotEmpty()
-    Column(Modifier.fillMaxSize()) {
+    // 丢焦自愈：获焦格被删/清空/过滤掉后焦点落空，
+    // shown 变化触发；只在丢焦发生在最近 1.5s 内才
+    // 拉回（用户已移去顶栏久坐时同步刷新不抢焦），
+    // 顶栏抢焦闸抑制期（焦点在导航栏）也不拉
+    val shownKeys = shown.joinToString(",") {
+        it.source + "|" + it.drama.id + "|" + it.chapterIndex
+    }
+    LaunchedEffect(isTv, shownKeys) {
+        if (!isTv || !pageEverHadFocus) return@LaunchedEffect
+        kotlinx.coroutines.delay(300)
+        if (pageHasFocus || TvNavFocusGate.isSuppressed()) {
+            return@LaunchedEffect
+        }
+        if (System.currentTimeMillis() - pageFocusLostAtMs > 1500L) {
+            return@LaunchedEffect
+        }
+        val target = rootFocusRequester
+        var attempt = 0
+        while (attempt < 5 && !pageHasFocus &&
+            !TvNavFocusGate.isSuppressed()
+        ) {
+            runCatching { target.requestFocus() }
+            attempt++
+            if (!pageHasFocus && attempt < 5) {
+                kotlinx.coroutines.delay(120)
+            }
+        }
+    }
+    Column(
+        Modifier.fillMaxSize().then(
+            if (isTv) {
+                Modifier.focusGroup()
+                    .focusRequester(rootFocusRequester)
+                    .focusProperties {
+                        enter = {
+                            when {
+                                shown.isEmpty() ->
+                                    emptyEntryFocusRequester
+                                firstCardMounted ->
+                                    firstCardFocusRequester
+                                else -> FocusRequester.Default
+                            }
+                        }
+                    }
+                    .onFocusChanged {
+                        pageHasFocus = it.hasFocus
+                        if (it.hasFocus) {
+                            pageEverHadFocus = true
+                        } else if (pageEverHadFocus) {
+                            pageFocusLostAtMs =
+                                System.currentTimeMillis()
+                        }
+                    }
+            } else {
+                Modifier
+            },
+        ),
+    ) {
         if (isTv) {
             // TV 标题左对齐正常位置，当前源弱化并入标题行，
             // 同步/清空收右侧，不再单独一行突兀文字
@@ -681,9 +755,13 @@ fun HistoryScreen(
                                 // 空列表（进页即空/清空后）
                                 // 焦点交同步，不丢焦
                                 if (emptyFocusOnSync) {
-                                    Modifier.tvInitialFocus(
-                                        shown.isEmpty(),
-                                    )
+                                    Modifier
+                                        .focusRequester(
+                                            emptyEntryFocusRequester,
+                                        )
+                                        .tvInitialFocus(
+                                            shown.isEmpty(),
+                                        )
                                 } else {
                                     Modifier
                                 },
@@ -713,9 +791,13 @@ fun HistoryScreen(
                             .focusRequester(clearFocusRequester)
                             .then(
                                 if (emptyFocusOnClear) {
-                                    Modifier.tvInitialFocus(
-                                        shown.isEmpty(),
-                                    )
+                                    Modifier
+                                        .focusRequester(
+                                            emptyEntryFocusRequester,
+                                        )
+                                        .tvInitialFocus(
+                                            shown.isEmpty(),
+                                        )
                                 } else {
                                     Modifier
                                 },
@@ -786,19 +868,7 @@ fun HistoryScreen(
                 items.isEmpty() -> "暂无记录"
                 else -> null
             }
-            Box(
-                Modifier.fillMaxSize().then(
-                    if (isTv && !emptyFocusOnSync &&
-                        !emptyFocusOnClear &&
-                        emptyActionLabel != null
-                    ) {
-                        Modifier.focusGroup()
-                            .tvInitialFocus(shown.isEmpty())
-                    } else {
-                        Modifier
-                    },
-                ),
-            ) {
+            Box(Modifier.fillMaxSize()) {
                 EmptyState(
                     when {
                         keyword.isNotEmpty() -> "没有匹配的观看记录"
@@ -810,6 +880,22 @@ fun HistoryScreen(
                         null
                     } else {
                         { onSyncHistory?.invoke() }
+                    },
+                    // 入口/初始焦点挂动作钮本体：旧版挂在
+                    // 不可聚焦的 Box focusGroup 上，请求
+                    // 落空、空历史整页无焦点
+                    actionModifier = if (isTv &&
+                        !emptyFocusOnSync &&
+                        !emptyFocusOnClear &&
+                        emptyActionLabel != null
+                    ) {
+                        Modifier
+                            .focusRequester(
+                                emptyEntryFocusRequester,
+                            )
+                            .tvInitialFocus(shown.isEmpty())
+                    } else {
+                        Modifier
                     },
                 )
             }
@@ -855,7 +941,10 @@ fun HistoryScreen(
                 }
                 items(
                     groupItems,
-                    key = { it.drama.id + "-" + it.chapterIndex },
+                    key = {
+                        it.source + "-" + it.drama.id +
+                            "-" + it.chapterIndex
+                    },
                 ) { item ->
                     val baseStatus = when {
                         item.finished &&
@@ -882,9 +971,11 @@ fun HistoryScreen(
                     } else {
                         baseStatus
                     }
-                    val cellKey = item.drama.id + "-" + item.chapterIndex
+                    val cellKey = item.source + "-" +
+                        item.drama.id + "-" + item.chapterIndex
                     val firstKey = groups.first().second.first().let {
-                        it.drama.id + "-" + it.chapterIndex
+                        it.source + "-" + it.drama.id +
+                            "-" + it.chapterIndex
                     }
                     fun focusNeighborAfterRemoval() {
                         val flat = shown
@@ -892,9 +983,18 @@ fun HistoryScreen(
                         val neighbor = flat.getOrNull(idx + 1)
                             ?: flat.getOrNull(idx - 1)
                         focusTargetKey = neighbor?.let {
-                            it.drama.id + "-" + it.chapterIndex
+                            it.source + "-" + it.drama.id +
+                                "-" + it.chapterIndex
                         }
                         focusTick++
+                    }
+                    if (cellKey == firstKey) {
+                        DisposableEffect(cellKey) {
+                            firstCardMounted = true
+                            onDispose {
+                                firstCardMounted = false
+                            }
+                        }
                     }
                     val isFirstRow = groupTitle ==
                         groups.first().first &&
