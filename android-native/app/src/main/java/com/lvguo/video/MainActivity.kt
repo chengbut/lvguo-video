@@ -1647,9 +1647,9 @@ fun LvguoApp(
                             onSelectEpisode = { idx ->
                                 appState.selectWebEpisode(idx)
                             },
-                            onStreamCaptured = { u, h, pos, dur ->
+                            onStreamCaptured = { u, h, pos, dur, pl ->
                                 appState.onWebStreamCaptured(
-                                    u, h, pos, dur,
+                                    u, h, pos, dur, pl,
                                 )
                             },
                         )

@@ -724,12 +724,14 @@ class AppState(context: Context) {
         headers: Map<String, String>,
         webPositionMs: Long = 0L,
         webDurationMs: Long = 0L,
+        playlistText: String = "",
     ) {
         val drama = webPlayDrama ?: return
         if (webPlayRequest == null) return
         // 同址 3 分钟内已切过原生又回来=原生播不好，
         // 留网页兜底不循环横跳
-        val publishedAt = capturedPublishedAt[streamUrl]
+        val publishedAt = if (streamUrl.isEmpty()) null
+            else capturedPublishedAt[streamUrl]
         if (publishedAt != null &&
             System.currentTimeMillis() - publishedAt < 180_000L
         ) {
@@ -784,8 +786,31 @@ class AppState(context: Context) {
             var durationSec = -1.0
             var bandwidth = 0L
             var height = 0
-            if (lowerPath.endsWith(".m3u8") ||
-                lowerPath.endsWith(".mpd")
+            var effectiveUrl = streamUrl
+            // 421 爱奇艺内嵌清单文本：落缓存文件原生播，
+            // EXTINF 总时长验正片，分片绝对地址直连
+            if (playlistText.contains("#EXTM3U")) {
+                val extinf = Regex("#EXTINF:([0-9.]+)")
+                    .findAll(playlistText).sumOf {
+                        it.groupValues[1].toDoubleOrNull() ?: 0.0
+                    }
+                if (extinf > 100.0) {
+                    // 走 UiVariant.playlistText 内存供给，
+                    // 不落盘；url 作相对分片解析基准
+                    effectiveUrl = streamUrl.ifEmpty {
+                        headers["Referer"]
+                            ?: "https://www.iqiyi.com/"
+                    }
+                    durationSec = extinf
+                }
+            }
+            val segments = lowerPath.split("/")
+            val isManifestPath =
+                lowerPath.endsWith(".m3u8") ||
+                    lowerPath.endsWith(".mpd") ||
+                    "m3u8" in segments || "mpd" in segments
+            if (durationSec <= 0 && isManifestPath &&
+                streamUrl.isNotEmpty()
             ) {
                 runCatching {
                     val conn = java.net.URL(streamUrl)
@@ -810,7 +835,9 @@ class AppState(context: Context) {
                             }
                             String(buf, 0, total)
                         }
-                    if (lowerPath.endsWith(".m3u8")) {
+                    if (!lowerPath.endsWith(".mpd") &&
+                        "mpd" !in segments
+                    ) {
                         val extinf = Regex(
                             "#EXTINF:([0-9.]+)",
                         ).findAll(text).sumOf {
@@ -826,6 +853,49 @@ class AppState(context: Context) {
                             it.groupValues[1]
                                 .toIntOrNull() ?: 0
                         } ?: 0
+                        // 421 master 下钻最高变体验总时长：
+                        // 未知时长不再放行，广告 master
+                        // 变体时长短会被滤掉
+                        if (durationSec <= 0) {
+                            val variantLines = text.lines()
+                                .map { it.trim() }
+                                .filter {
+                                    it.isNotEmpty() &&
+                                        !it.startsWith("#")
+                                }
+                            val variantUrl = variantLines
+                                .lastOrNull()
+                            if (variantUrl != null) {
+                                runCatching {
+                                    val resolved = java.net.URI(
+                                        streamUrl,
+                                    ).resolve(variantUrl)
+                                        .toString()
+                                    val vc = java.net.URL(resolved)
+                                        .openConnection()
+                                        as java.net
+                                            .HttpURLConnection
+                                    vc.connectTimeout = 6_000
+                                    vc.readTimeout = 6_000
+                                    hdrs.forEach { (k, v) ->
+                                        vc.setRequestProperty(k, v)
+                                    }
+                                    val vtext = vc.inputStream
+                                        .bufferedReader()
+                                        .use { it.readText() }
+                                    val vdur = Regex(
+                                        "#EXTINF:([0-9.]+)",
+                                    ).findAll(vtext).sumOf {
+                                        it.groupValues[1]
+                                            .toDoubleOrNull()
+                                            ?: 0.0
+                                    }
+                                    if (vdur > 0) {
+                                        durationSec = vdur
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         val dur = Regex(
                             "mediaPresentationDuration=" +
@@ -858,7 +928,9 @@ class AppState(context: Context) {
                         it.groupValues[1].toLongOrNull() ?: 0L
                     } ?: 0L
                 }
-            } else if (lowerPath.endsWith(".mp4")) {
+            } else if (durationSec <= 0 &&
+                lowerPath.endsWith(".mp4")
+            ) {
                 runCatching {
                     val retriever =
                         android.media.MediaMetadataRetriever()
@@ -885,13 +957,30 @@ class AppState(context: Context) {
                     }
                 }
             }
-            if (durationSec in 0.0..100.0) {
+            // 421 验流收紧：未知时长改拒（旧 fail-open
+            // 广告 master 可误切）；与网页正片时长差
+            // 超 20% 也拒，防截到别的视频/广告
+            if (durationSec <= 100.0) {
                 DiaryStore.add(
-                    "截流滤贴片/分片 时长=" +
+                    "截流滤贴片/未知 时长=" +
                         durationSec.toInt() + "秒",
                 )
                 return@launch
             }
+            if (capturedWebDurationMs > 100_000L) {
+                val webSec = capturedWebDurationMs / 1000.0
+                if (kotlin.math.abs(durationSec - webSec) >
+                    webSec * 0.2
+                ) {
+                    DiaryStore.add(
+                        "截流时长不吻合 流=" +
+                            durationSec.toInt() + " 网页=" +
+                            webSec.toInt(),
+                    )
+                    return@launch
+                }
+            }
+            if (effectiveUrl.isEmpty()) return@launch
             val quality = when {
                 height >= 1800 -> 2160
                 height >= 1260 -> 1440
@@ -905,12 +994,25 @@ class AppState(context: Context) {
                 bandwidth > 0 -> 480
                 else -> 1080
             }
+            val probe = when {
+                playlistText.contains("#EXTM3U") -> "HLS"
+                lowerPath.endsWith(".mpd") ||
+                    "mpd" in segments -> "DASH"
+                lowerPath.endsWith(".mp4") -> "MP4"
+                else -> "HLS"
+            }
             val variant = UiVariant(
-                id = "captured-" + streamUrl.hashCode(),
+                id = "captured-" + effectiveUrl.hashCode(),
                 label = quality.toString() + "P",
-                url = streamUrl,
+                url = effectiveUrl,
                 headers = hdrs,
                 quality = quality,
+                probeContainer = probe,
+                playlistText = if (durationSec > 100.0) {
+                    playlistText
+                } else {
+                    ""
+                },
             )
             synchronized(capturedCandidates) {
                 if (capturedCandidates.none {
@@ -928,7 +1030,7 @@ class AppState(context: Context) {
             // 画质面板有得选；迟到候选不串集
             capturedPublishJob?.cancel()
             capturedPublishJob = scope.launch {
-                kotlinx.coroutines.delay(1_200L)
+                kotlinx.coroutines.delay(2_500L)
                 if (capturedForKey != key ||
                     webPlayRequest == null
                 ) {
@@ -944,8 +1046,10 @@ class AppState(context: Context) {
                             java.net.URI(v.url).path
                                 ?.lowercase().orEmpty()
                         }.getOrDefault("")
+                        val segs = path.split("/")
                         return path.endsWith(".m3u8") ||
-                            path.endsWith(".mpd")
+                            path.endsWith(".mpd") ||
+                            "m3u8" in segs || "mpd" in segs
                     }
                     val pool = if (capturedCandidates.any {
                             isManifest(it)

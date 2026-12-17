@@ -3114,8 +3114,8 @@ fun WebPlaybackScreen(
     currentEpisode: Int = -1,
     onSelectEpisode: (Int) -> Unit = {},
     onStreamCaptured: (
-        String, Map<String, String>, Long, Long,
-    ) -> Unit = { _, _, _, _ -> },
+        String, Map<String, String>, Long, Long, String,
+    ) -> Unit = { _, _, _, _, _ -> },
 ) {
     // TV 遥控口径：初始焦点给顶栏「关闭」；顶栏可见时方向键
     // 在顶栏按钮间移动、确认=点击；顶栏隐藏（4 秒无操作自动
@@ -3167,7 +3167,7 @@ fun WebPlaybackScreen(
     // hints 经 org.json 编码嵌入 JS（防选择器注入）；重注入脚本
     // 优先调已装 JS 的 kick(true) 复位重试，不整页重载
     val injectJs = remember(hints, effectiveBorderless) {
-        buildWebNativeInjectJs(
+        WEB_STREAM_HOOK_JS + "\n;" + buildWebNativeInjectJs(
             if (effectiveBorderless && hints != null) {
                 hints.copy(
                     hideSelectors = emptyList(),
@@ -3209,13 +3209,60 @@ fun WebPlaybackScreen(
         }
     }
     val eventSink = remember { WebPlaybackEventSink() }
-    eventSink.handler = { kind ->
+    eventSink.handler = handler@{ kind ->
         // 进度回报（底栏进度条/时间/播停态）
         if (kind.startsWith("time:")) {
             val parts = kind.split(":")
             posSec = parts.getOrNull(1)?.toIntOrNull() ?: posSec
             durSec = parts.getOrNull(2)?.toIntOrNull() ?: durSec
             pausedUi = parts.getOrNull(3) == "1"
+        }
+        if (kind.startsWith("stream:")) {
+            // 421 JS hook 从 API JSON 抽出的主流/内嵌清单
+            runCatching {
+                val obj = org.json.JSONObject(
+                    kind.removePrefix("stream:"),
+                )
+                val streamUrl = obj.optString("url")
+                val playlist = obj.optString("playlist")
+                // 421 桥 stream 白名单：来源页须三家域，
+                // 流地址 https 且非广告域，清单限长，
+                // 防任意 frame 伪造 stream 事件灌假流
+                val baseHost = runCatching {
+                    Uri.parse(obj.optString("base")).host
+                        ?.lowercase()
+                }.getOrNull().orEmpty()
+                val baseOk = listOf(
+                    "qq.com", "iqiyi.com", "youku.com",
+                ).any { baseHost == it || baseHost.endsWith(".$it") }
+                val urlOk = streamUrl.isEmpty() ||
+                    (streamUrl.startsWith("https://") &&
+                        streamUrl.length < 4096 &&
+                        !isWebAdHost(
+                            runCatching {
+                                Uri.parse(streamUrl).host
+                                    ?.lowercase()
+                            }.getOrNull().orEmpty(),
+                        ))
+                if (baseOk && urlOk &&
+                    playlist.length <= 700_000 &&
+                    (streamUrl.isNotEmpty() ||
+                        playlist.contains("#EXTM3U"))
+                ) {
+                    DiaryStore.add(
+                        "截流JS抽主流 平台=" + platform +
+                            " 清单文本=" +
+                            if (playlist.isEmpty()) "无" else "有",
+                    )
+                    onStreamCaptured(
+                        streamUrl,
+                        mapOf("Referer" to currentUrl),
+                        posSec * 1000L, durSec * 1000L,
+                        playlist,
+                    )
+                }
+            }
+            return@handler
         }
         when (kind) {
             // playing 只认真实 playing 事件：卡死兜底据此判定
@@ -3271,6 +3318,9 @@ fun WebPlaybackScreen(
         lastStartedUrl = ""
         loadStartMs = System.currentTimeMillis()
         playingLogged = false
+        // 421 回退/重载清截流去重集：原页主流与 embed
+        // 同 path 时不被旧集吞掉永不进原生播放器
+        capturedStreams.clear()
     }
     fun reloadPage() {
         resetForLoad()
@@ -3924,23 +3974,57 @@ fun WebPlaybackScreen(
                                         val lowerPath = request.url
                                             ?.path?.lowercase()
                                             .orEmpty()
-                                        val isStream =
-                                            (lowerPath.endsWith(
+                                        // 421 分类器：优酷清单
+                                        // /playlist/m3u8 无点扩展
+                                        // 名、腾讯/爱奇艺主流藏
+                                        // API JSON（JS hook 抽），
+                                        // 只看扩展名结构上截不到。
+                                        // 段名 m3u8/mpd 也认清单；
+                                        // API 只记日记触发定位；
+                                        // .ts/.m4s 分片只计数。
+                                        val segments = lowerPath
+                                            .split("/")
+                                        val isManifest =
+                                            lowerPath.endsWith(
                                                 ".m3u8",
                                             ) || lowerPath.endsWith(
                                                 ".mpd",
-                                            ) || lowerPath.endsWith(
-                                                ".mp4",
-                                            )) &&
+                                            ) || "m3u8" in segments ||
+                                                "mpd" in segments
+                                        val isStream =
+                                            (isManifest ||
+                                                lowerPath.endsWith(
+                                                    ".mp4",
+                                                )) &&
                                                 !isWebAdHost(host) &&
                                                 "/ad/" !in lowerUrl &&
                                                 "advert" !in lowerUrl &&
                                                 "/ads/" !in lowerUrl
-                                        if (isStream &&
-                                            capturedStreams.size < 32 &&
+                                        if (!isStream &&
+                                            (lowerPath.contains(
+                                                "getvinfo",
+                                            ) || lowerPath.contains(
+                                                "dash",
+                                            ) || lowerPath.contains(
+                                                "ups",
+                                            ) || lowerPath.contains(
+                                                "playlist",
+                                            )) &&
                                             capturedStreams.add(
-                                                reqUrl.hashCode()
-                                                    .toString(),
+                                                "api:" + host +
+                                                    lowerPath,
+                                            )
+                                        ) {
+                                            DiaryStore.add(
+                                                "截流API 主机=" +
+                                                    host + " 路径=" +
+                                                    lowerPath.take(80),
+                                            )
+                                        }
+                                        if (isStream &&
+                                            capturedStreams.size < 64 &&
+                                            capturedStreams.add(
+                                                host + lowerPath,
                                             )
                                         ) {
                                             val hdrs =
@@ -3973,7 +4057,7 @@ fun WebPlaybackScreen(
                                                 onStreamCaptured(
                                                     reqUrl, hdrs,
                                                     webPosMs,
-                                                    webDurMs,
+                                                    webDurMs, "",
                                                 )
                                             }
                                         }
@@ -4159,6 +4243,35 @@ fun WebPlaybackScreen(
                                             ",",
                                         ).ifEmpty { "无" },
                                 )
+                            }
+                            // 421 document-start 进每
+                            // frame（含跨域 iframe）装
+                            // hook，赶在官方 JS 发取流
+                            // 请求前；不支持则 injectJs
+                            // 兜底（主 frame）
+                            runCatching {
+                                if (androidx.webkit
+                                        .WebViewFeature
+                                        .isFeatureSupported(
+                                            androidx.webkit
+                                                .WebViewFeature
+                                                .DOCUMENT_START_SCRIPT,
+                                        )
+                                ) {
+                                    androidx.webkit
+                                        .WebViewCompat
+                                        .addDocumentStartJavaScript(
+                                            this,
+                                            WEB_STREAM_HOOK_JS,
+                                            // 421 origin 收窄三家域，
+                                            // 不进任意跨域 frame
+                                            setOf(
+                                                "https://*.qq.com",
+                                                "https://*.iqiyi.com",
+                                                "https://*.youku.com",
+                                            ),
+                                        )
+                                }
                             }
                             loadUrl(currentUrl)
                         }
@@ -4688,6 +4801,228 @@ private fun buildWebNativeInjectJs(
  * 节流补刀，播放稳定或超时全停，不拖垮低端 TV。
  * preconnect 只注入 link 预连接（不带 cookie、不打接口）。
  */
+
+/**
+ * 421 document-start hook（每 frame，含跨域 iframe）：
+ * fetch/XHR 只读官方已发响应抽主流（优酷 m3u8_url、
+ * 腾讯 ul+fn+vkey、爱奇艺内嵌 #EXTM3U 清单文本），
+ * 不重发取流接口防风控；广告守护递归静音本 frame
+ * 全部 video/audio，事件重静音，哨兵不随 stopAll 停。
+ */
+private const val WEB_STREAM_HOOK_JS = """
+(function(){
+try{
+if(window.__lvguoStreamHook)return;
+window.__lvguoStreamHook=true;
+var seen={},adMuted=false,adGone=0,mseDone=false,adStart=0,muteCool=0;
+function notify(k){try{var b=window.lvguoWebBridge;
+if(b&&b.onEvent)b.onEvent(k);}catch(e){}}
+function report(url,playlist){
+  try{
+    var key=(url||'')+'|'+(playlist?playlist.length:0);
+    if(seen[key])return;seen[key]=1;
+    notify('stream:'+JSON.stringify(
+      {url:url||'',playlist:playlist||'',
+       base:String(location.href||'').slice(0,512)}));
+  }catch(e){}
+}
+function clean(t){
+  return String(t||'').replace(/\\\//g,'/')
+    .replace(/\\u0026/g,'&').replace(/&amp;/g,'&');
+}
+function scan(raw){
+  try{
+    if(!raw||typeof raw!=='string')return;
+    var t=clean(raw.length>3000000?raw.slice(0,3000000):raw);
+    var mi=t.indexOf('#EXTM3U');
+    if(mi>=0){
+      var end=t.indexOf('#EXT-X-ENDLIST',mi);
+      var pl=end>mi?t.slice(mi,end+15):t.slice(mi,mi+600000);
+      if(pl.indexOf('#EXTINF')>=0)report('',pl);
+    }
+    var re=/https?:\/\/[^\s"'<>\\]+/g,m,count=0;
+    while((m=re.exec(t))&&count<80){
+      var u=m[0].replace(/[),.;]+$/,'');
+      var low=u.toLowerCase(),path=low.split('?')[0];
+      if(path.indexOf('.m3u8')>=0||path.indexOf('.mpd')>=0||
+        path.indexOf('.mp4')>=0||
+        /\/(m3u8|mpd)(\/|$)/.test(path)){
+        if(low.indexOf('/ad/')<0&&low.indexOf('advert')<0){
+          report(u,'');count++;
+        }
+      }
+    }
+    // 腾讯 getvinfo：ul/fn/vkey 逐档同序配对拼主流，
+    // 多档时不拿第一档 ul 配别档 fn/vkey 拼错流
+    var uls=[],fns=[],vks=[],mm;
+    var reUl=/\"ul\"\s*:\s*\"([^\"]+)\"/g;
+    while((mm=reUl.exec(t))&&uls.length<16)uls.push(mm[1]);
+    var reFn=/\"fn\"\s*:\s*\"([^\"]+\.(?:mp4|m3u8))\"/g;
+    while((mm=reFn.exec(t))&&fns.length<16)fns.push(mm[1]);
+    var reVk=/\"(?:vkey|fvkey)\"\s*:\s*\"([^\"]+)\"/g;
+    while((mm=reVk.exec(t))&&vks.length<16)vks.push(mm[1]);
+    for(var ti=0;ti<uls.length&&ti<fns.length;ti++){
+      var base=clean(uls[ti]),file=clean(fns[ti]);
+      var joined=base.replace(/\/?$/,'/')+
+        file.replace(/^\//,'');
+      if(vks[ti])joined+=(joined.indexOf('?')>=0?'&':'?')+
+        'vkey='+clean(vks[ti]);
+      report(joined,'');
+    }
+  }catch(e){}
+}
+function relevant(u){
+  var low=String(u||'').toLowerCase();
+  // 分片/图片大响应不 clone 扫描，防拖垮播放与内存
+  if(/\.(ts|m4s|m4a|aac|jpg|jpeg|png|webp|gif|woff2?)(\?|$)/.test(low))return false;
+  return /getvinfo|dash|ups|playlist|m3u8|vod|play|video|stream/.test(low);
+}
+try{
+  var origFetch=window.fetch;
+  if(origFetch){
+    window.fetch=function(){
+      var args=arguments;
+      var url=args[0]&&(args[0].url||args[0]);
+      var pr=origFetch.apply(this,args);
+      try{
+        if(relevant(url)&&pr&&pr.then){
+          pr.then(function(resp){
+            try{
+              var ct=(resp.headers&&resp.headers.get(
+                'content-type'))||'';
+              var cl=parseInt((resp.headers&&resp.headers.get(
+                'content-length'))||'0',10);
+              // 只 clone 小文本/JSON/清单，分片与大响应跳过
+              if(cl>3000000)return;
+              if(/video\/|audio\/|octet-stream|mp2t|image\//.test(ct))return;
+              if(/json|text|mpegurl|dash/.test(ct)||relevant(url)){
+                resp.clone().text().then(scan).catch(function(){});
+              }
+            }catch(e){}
+          }).catch(function(){});
+        }
+      }catch(e){}
+      return pr;
+    };
+  }
+}catch(e){}
+try{
+  var XO=XMLHttpRequest.prototype.open;
+  var XS=XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open=function(m,u){
+    this.__lvguoUrl=u;return XO.apply(this,arguments);
+  };
+  XMLHttpRequest.prototype.send=function(){
+    try{
+      var xhr=this;
+      xhr.addEventListener('load',function(){
+        try{
+          if(!relevant(xhr.__lvguoUrl))return;
+          if(!xhr.responseType||xhr.responseType==='text'){
+            scan(xhr.responseText);
+          }else if(xhr.responseType==='json'&&xhr.response){
+            try{scan(JSON.stringify(xhr.response));}catch(e){}
+          }
+        }catch(e){}
+      });
+    }catch(e){}
+    return XS.apply(this,arguments);
+  };
+}catch(e){}
+try{
+  if(window.MediaSource&&MediaSource.prototype.addSourceBuffer){
+    var ASB=MediaSource.prototype.addSourceBuffer;
+    MediaSource.prototype.addSourceBuffer=function(mime){
+      if(!mseDone){mseDone=true;
+        notify('diag:MSE mime='+String(mime).slice(0,80));}
+      return ASB.apply(this,arguments);
+    };
+  }
+}catch(e){}
+try{
+  if(window.PerformanceObserver){
+    var po=new PerformanceObserver(function(list){
+      var es=list.getEntries();
+      for(var i=0;i<es.length;i++)scan(es[i].name);
+    });
+    po.observe({entryTypes:['resource']});
+  }
+}catch(e){}
+function adHere(){
+  try{
+    var els=document.querySelectorAll(
+      '[class*="txp_ad"],[class*="ad-container"],'+
+      '[class*="preroll"],[class*="iqp-ad"],'+
+      '[class*="player-ad"],[class*="video-ad"]');
+    var adVis=false;
+    for(var i=0;i<els.length;i++){
+      var r=els[i].getBoundingClientRect();
+      if(r.width>40&&r.height>20){adVis=true;break;}
+    }
+    var tx=(document.body&&document.body.innerText)||'';
+    if(/(跳过广告|剩余\s*\d+\s*秒|秒后跳过)/.test(tx))return 2;
+    if(adVis)return 1;
+  }catch(e){}
+  return 0;
+}
+function muteFrame(m,level){
+  try{
+    var vs=document.querySelectorAll('video,audio');
+    for(var i=0;i<vs.length;i++){
+      // 长正片豁免：无广告倒计时文案时不静音 >300 秒
+      // 正片，防 ad 容器误判把正片永久静音
+      if(m&&level<2&&vs[i].duration>300)continue;
+      vs[i].muted=m;
+      if(m)vs[i].volume=0;
+      else if(vs[i].volume===0)vs[i].volume=1;
+      if(m&&!vs[i].__lvguoMuteBound){
+        vs[i].__lvguoMuteBound=true;
+        var remute=function(){
+          if(adMuted){this.muted=true;this.volume=0;}
+        };
+        vs[i].addEventListener('play',remute);
+        vs[i].addEventListener('volumechange',remute);
+        vs[i].addEventListener('playing',remute);
+      }
+    }
+    var fr=document.querySelectorAll('iframe');
+    for(var j=0;j<fr.length;j++){
+      try{
+        var fd=fr[j].contentDocument;
+        if(fd){
+          var fvs=fd.querySelectorAll('video,audio');
+          for(var k=0;k<fvs.length;k++){
+            fvs[k].muted=m;
+            if(m)fvs[k].volume=0;
+          }
+        }
+      }catch(e){}
+    }
+  }catch(e){}
+}
+setInterval(function(){
+  try{
+    var lv=adHere(),now=Date.now();
+    if(lv&&now>=muteCool){
+      if(!adMuted){adMuted=true;adStart=now;}
+      // 静音上限 90 秒：误判/广告容器常驻不永久静音，
+      // 到上限放声并冷却 60 秒再判
+      if(now-adStart>90000){
+        adMuted=false;muteCool=now+60000;muteFrame(false);
+        return;
+      }
+      adGone=0;muteFrame(true,lv);
+    }else if(adMuted){
+      adGone++;
+      muteFrame(true,2);
+      if(adGone>=4){adMuted=false;muteFrame(false);}
+    }
+  }catch(e){}
+},300);
+}catch(e){}
+})();
+"""
+
 private const val WEB_NATIVE_JS_TEMPLATE = """
 (function(){
 try{
@@ -4756,7 +5091,7 @@ var state={played:false,notified:false,playClicks:0,
   qualityTimer:null,fsTried:false,ticks:0,stable:0,
   deadline:Date.now()+30000,poll:null,observer:null,
   lastObs:0,obsTimer:null,container:null,video:null,
-  adSince:0,adMuted:false,adActive:false,diagDone:false,adDiagDone:false,iframeDiagDone:false,srcDiagDone:false};
+  adSince:0,adMuted:false,adActive:false,adGone:0,diagDone:false,adDiagDone:false,iframeDiagDone:false,srcDiagDone:false};
 function injectCss(){
   try{
     var css='';
@@ -5247,9 +5582,30 @@ function adInfo(){
   return {ad:!!(adEl||skip),skip:skip};
 }
 function muteAll(m){
+  // 421 递归静音 video/audio+同源 iframe；跨域靠
+  // document-start hook 每 frame 守护。广告期每 tick
+  // 无条件调用，播放器写回 muted=false 也压回去。
   try{
-    var vs=document.querySelectorAll('video');
-    for(var i=0;i<vs.length;i++)vs[i].muted=m;
+    var vs=document.querySelectorAll('video,audio');
+    for(var i=0;i<vs.length;i++){
+      vs[i].muted=m;
+      if(m)vs[i].volume=0;
+      else if(vs[i].volume===0)vs[i].volume=1;
+    }
+    var fr=document.querySelectorAll('iframe');
+    for(var j=0;j<fr.length;j++){
+      try{
+        var fd=fr[j].contentDocument;
+        if(fd){
+          var fvs=fd.querySelectorAll('video,audio');
+          for(var k=0;k<fvs.length;k++){
+            fvs[k].muted=m;
+            if(m)fvs[k].volume=0;
+            else if(fvs[k].volume===0)fvs[k].volume=1;
+          }
+        }
+      }catch(e){}
+    }
   }catch(e){}
 }
 function fillIframe(){
@@ -5313,7 +5669,7 @@ function tick(){
     if(ai.ad){
       state.adActive=true;
       if(!state.adSince)state.adSince=Date.now();
-      if(!state.adMuted){state.adMuted=true;muteAll(true);}
+      state.adMuted=true;state.adGone=0;muteAll(true);
       // 419 广告期也要出画面铺满：此前广告分支直接
       // return，fillPlayer 从没跑，广告视频缩在页面
       // 布局里只剩黑屏+进度。先铺满再等跳过/结束
@@ -5340,11 +5696,20 @@ function tick(){
       }
       return;
     }
-    state.adActive=false;
+    // 421 恢复防抖：检测闪烁不立刻放声，连续 4 tick
+    // 无广告才恢复；中插广告 hook 哨兵继续静音
     if(state.adMuted){
-      state.adMuted=false;state.adSince=0;muteAll(false);
+      state.adGone=(state.adGone||0)+1;
+      muteAll(true);
+      if(state.adGone<4){
+        fillPlayer(v);
+        return;
+      }
+      state.adMuted=false;state.adSince=0;state.adGone=0;
+      muteAll(false);
       notify('diag:广告结束 已恢复声音播正片');
     }
+    state.adActive=false;
     var box=fillPlayer(v);
     if(!state.played||state.ticks%3===0)hideGeneric(v);
     if(v.paused){
@@ -5453,7 +5818,8 @@ window.__lvguoKick=function(reset){
       state.qualityTries=0;state.qualityDone=false;
       state.fsTried=false;state.playClicks=0;
       state.closeClicks=0;state.stable=0;
-      state.notified=false;
+      state.notified=false;state.adActive=false;
+      state.adSince=0;state.adGone=0;
     }
     injectCss();preconnect();start();tick();
   }catch(e){}
