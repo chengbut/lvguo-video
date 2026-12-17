@@ -292,6 +292,11 @@ struct ModuleManifest: Equatable {
         "fixedDeviceFingerprint",
         "officialPlaybackInfo", "originalPagePlayback",
         "memberPlayback", "antiRisk",
+        // 爱优腾 1.1.9 声明、189 宿主已消费：
+        // embedPlayback（embed 主路线认 VIP）、
+        // trialMarking（试看标记过滤）；登记后
+        // 不再记未知能力日记（#484 实证刷屏）
+        "embedPlayback", "trialMarking",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动

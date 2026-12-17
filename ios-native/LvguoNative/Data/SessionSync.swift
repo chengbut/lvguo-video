@@ -49,6 +49,19 @@ final class SessionSyncCoordinator: ObservableObject {
     /// 自证，alignAndPull/拉取须定期向服务端核
     /// keyId；核过 10 分钟内不重复打
     private var serverVerifiedAt: [String: Date] = [:]
+    /// 自动对齐核验节流（190）：本机有密钥但
+    /// 对齐标记丢失时向服务端核 keyId，30 秒
+    /// 内不重复打
+    private var lastAutoAlignCheckAt: Date = .distantPast
+    /// 导出推送节流（190）：#484 实证状态刷新
+    /// 反复触发 export、409 又强制拉取，几秒
+    /// 一循环刷服务端/日记。全 active 记录
+    /// 20 秒内合并一轮，墓碑不节流
+    private var lastExportAttemptAt: [String: Date] = [:]
+    private var exportTrailingScheduled: Set<String> = []
+    /// 409 触发拉取节流（190）：服务端已有更新
+    /// 时 60 秒内只强制拉一次，不成环
+    private var lastStalePullAt: Date = .distantPast
 
     /// 绿果账号切换/退出（181）：清节流与提示，
     /// 新账号立刻能拉，不被旧账号 60 秒节流挡，
@@ -177,6 +190,48 @@ final class SessionSyncCoordinator: ObservableObject {
                 clearDirty(module.id)
             }
         }
+    }
+
+    /// 尾随补推（190）：节流合并的导出到点
+    /// flushDirty 一次，同模块只排一轮
+    private func scheduleTrailingExport(moduleId: String) {
+        guard !exportTrailingScheduled.contains(moduleId)
+        else { return }
+        exportTrailingScheduled.insert(moduleId)
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 21_000_000_000)
+            self.exportTrailingScheduled.remove(moduleId)
+            await self.flushDirty()
+        }
+    }
+
+    /// 自动对齐（190）：本机已有同步密钥且与
+    /// 服务端信封 keyId 一致，说明就是三端共
+    /// 用那把，只是对齐标记丢失——直接补标记
+    /// 恢复免登，不用输密码。密钥不一致/服务
+    /// 端无信封/连不上不自动动，等密码对齐。
+    /// 30 秒节流，防拉取/推送连环打服务端
+    private func autoAlignIfServerKeyMatches() async -> Bool {
+        if envelopeReady() { return true }
+        guard OwnAccountStore.shared.isLoggedIn,
+              let keyData = localKeyData(create: false)
+        else { return false }
+        guard Date().timeIntervalSince(
+            lastAutoAlignCheckAt) >= 30 else { return false }
+        lastAutoAlignCheckAt = Date()
+        guard await serverKeyState() == .match else {
+            return false
+        }
+        let username = OwnAccountStore.shared.state.username
+        guard !username.isEmpty,
+              localKeyData(create: false) == keyData
+        else { return false }
+        markEnvelopeSynced(
+            username: username, keyData: keyData)
+        DiaryStore.shared.add(
+            "会话同步：本机密钥与服务端信封一致，已自动对齐恢复免登")
+        return true
     }
 
     /// 已缓存的平台 cookie 域名（退出清 cookie 共用；
@@ -461,7 +516,12 @@ final class SessionSyncCoordinator: ObservableObject {
         }
         exportInFlight.insert(manifest.id)
         defer { exportInFlight.remove(manifest.id) }
-        guard envelopeReady() else {
+        // 自动对齐（190）：本机钥匙串里已有三端
+        // 共用密钥、只是对齐标记丢失（重装/清
+        // 数据）时，向服务端核 keyId 一致即自动
+        // 对齐推送，不再卡等输密码；核不上才停
+        if !envelopeReady(),
+           !(await autoAlignIfServerKeyMatches()) {
             markDirty(manifest.id)
             DiaryStore.shared.add(
                 "会话同步推送：密钥信封未同步（需重新登录绿果账号），本次不推送")
@@ -501,6 +561,21 @@ final class SessionSyncCoordinator: ObservableObject {
                     slotId: platform)
             }
         }
+        // 推送节流（190）：全 active 且 20 秒内
+        // 刚推过就合并到尾随一轮（dirty 记账、
+        // 到点补推），状态刷新连环触发不再几秒
+        // 一 PUT；含墓碑/失效立刻推，防复活优先
+        let allActive = records.allSatisfy {
+            JSON.dictString($0["state"]) == "active"
+        }
+        if !force, allActive,
+           let last = lastExportAttemptAt[manifest.id],
+           Date().timeIntervalSince(last) < 20 {
+            markDirty(manifest.id)
+            scheduleTrailingExport(moduleId: manifest.id)
+            return false
+        }
+        lastExportAttemptAt[manifest.id] = Date()
         var pushed = 0
         var stale = 0
         var failed = 0
@@ -554,6 +629,15 @@ final class SessionSyncCoordinator: ObservableObject {
                 }
             } else if status == 409 {
                 stale += 1
+                // 409 记指纹（190）：服务端已有更新，
+                // 这条本地记录原样不再重复 PUT 成环；
+                // 记录真变化（新登录/cookie 刷新）指
+                // 纹变了照常再推
+                if !fingerprint.isEmpty {
+                    var prints = pushedFingerprints
+                    prints[printKey] = fingerprint
+                    pushedFingerprints = prints
+                }
             } else {
                 failed += 1
                 markDirty(manifest.id)
@@ -568,7 +652,9 @@ final class SessionSyncCoordinator: ObservableObject {
         }
         DiaryStore.shared.add(
             "会话同步推送：模块 \(manifest.id) 记录 \(records.count) 条，成功 \(pushed) 条，服务端已有更新 \(stale) 条")
-        if stale > 0 {
+        if stale > 0,
+           Date().timeIntervalSince(lastStalePullAt) >= 60 {
+            lastStalePullAt = Date()
             await pullNow(force: true)
         }
         if failed == 0 { syncNotice = nil }
@@ -816,6 +902,12 @@ final class SessionSyncCoordinator: ObservableObject {
             DiaryStore.shared.add(
                 "会话同步自愈：服务端缺失已推送会话，已清指纹待补推")
         }
+        // 自动对齐（190）：拉取前先核本机密钥与
+        // 服务端信封 keyId，一致即补标记，本轮
+        // 直接解密采纳恢复免登，不等输密码
+        if !envelopeReady() {
+            _ = await autoAlignIfServerKeyMatches()
+        }
         if metas.isEmpty {
             // 无远端会话但信封未对齐：仍提示对齐，
             // 否则本机登录爱优腾后推送被门控静默挡
@@ -868,17 +960,38 @@ final class SessionSyncCoordinator: ObservableObject {
                     DiaryStore.shared.add(
                         "会话同步拉取：模块 \(provider.manifest.id) 平台 \(platform) 本机状态已丢失，绕过 seen 重拉")
                 }
-                guard let blob = await get(
-                    path: "sessions/\(platform)"),
-                    let record = decrypt(
-                        blob: blob,
+                let blob = await get(
+                    path: "sessions/\(platform)")
+                let record = blob.flatMap {
+                    decrypt(
+                        blob: $0,
                         moduleId: provider.manifest.id,
-                        platform: platform) else {
+                        platform: platform)
+                }
+                guard let record else {
                     // 解密失败：保留本地会话，不记账、
                     // 不清登录。待对齐卡只在真没对齐
-                    // 时出现，对齐了还解不开不拿卡糊弄
+                    // 时出现，对齐了还解不开不拿卡糊弄。
+                    // 密文 alg 带加密密钥指纹（190 分
+                    // 类）：指纹与本机不同=其他端旧密
+                    // 钥密文，指纹相同还解不开=密文损
+                    // 坏，都不误报未对齐、不清标记
                     decryptFailures += 1
-                    if !envelopeReady() {
+                    let blobKey = Self.blobKeyFingerprint(blob)
+                    let localKey = localKeyData(create: false)
+                        .map(Self.keyFingerprint(data:)) ?? ""
+                    if envelopeReady(), !blobKey.isEmpty,
+                       blobKey != localKey {
+                        syncNotice =
+                            "远端爱优腾会话为旧密钥密文，已保留本地登录；已登录端刷新后自动恢复"
+                        DiaryStore.shared.add(
+                            "会话同步拉取：模块 \(provider.manifest.id) 平台 \(platform) 密文为其他端旧密钥所加密，已保留本地会话")
+                    } else if envelopeReady(),
+                              !blobKey.isEmpty,
+                              blobKey == localKey {
+                        DiaryStore.shared.add(
+                            "会话同步拉取：模块 \(provider.manifest.id) 平台 \(platform) 密文密钥一致但解不开（疑密文损坏），已保留本地会话")
+                    } else if !envelopeReady() {
                         needsKeyAlignment = true
                         DiaryStore.shared.add(
                             "会话同步拉取：模块 \(provider.manifest.id) 平台 \(platform) 密文解不开（密钥未对齐），已保留本地会话")
@@ -961,9 +1074,17 @@ final class SessionSyncCoordinator: ObservableObject {
             records = fresh
             localRecordsCache[moduleId] = (Date(), fresh)
         }
+        // 本地有该平台记录即算状态在（190）：
+        // #484 实证本地记录 updatedAt 旧于服务
+        // 端信封、源 import 未采纳（裁决已定），
+        // 旧判据按 updatedAt 比对恒假，seen 被
+        // 绕过几秒重拉一次成环。真状态丢失是本
+        // 地无该平台记录，那时才绕过 seen 重拉
+        _ = updatedAt
         return records.contains {
             JSON.dictString($0["platform"]) == platform
-                && JSON.dictInt64($0["updatedAt"]) >= updatedAt
+                && JSON.dictString($0["state"]) != "none"
+                && !JSON.dictString($0["state"]).isEmpty
         }
     }
 
@@ -2076,6 +2197,22 @@ final class SessionSyncCoordinator: ObservableObject {
     ) -> String {
         SHA256.hash(data: data).prefix(8)
             .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 密文 alg 里的加密密钥指纹（encrypt 写
+    /// "AES-256-GCM;key=<指纹>"）：解密失败时
+    /// 据此分清旧密钥密文与未对齐，旧端密文
+    /// 没带指纹回空串走原判定
+    private nonisolated static func blobKeyFingerprint(
+        _ blob: [String: Any]?
+    ) -> String {
+        guard let blob else { return "" }
+        let alg = JSON.dictString(blob["alg"])
+        guard let range = alg.range(of: "key=") else {
+            return ""
+        }
+        return String(alg[range.upperBound...])
+            .trimmingCharacters(in: .whitespaces)
     }
 
     /// 独立随机同步密钥：首次用时生成 32 字节存
