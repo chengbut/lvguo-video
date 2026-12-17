@@ -581,7 +581,7 @@ fun LvguoApp(
         object : NestedScrollConnection {
             var acc = 0f
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput) {
+                if (source == NestedScrollSource.Drag) {
                     acc += available.y
                     if (acc < -90f) { navHidden = true; acc = 0f }
                     else if (acc > 60f) { navHidden = false; acc = 0f }
