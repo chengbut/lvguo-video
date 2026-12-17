@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 390 // 390 三平台腾讯播放小窗/卡70/自动播放 三家扫码放大 登录假阳性
-        versionName = "2.8.3"
+        versionCode = 391 // 391 合并390三平台/追剧/同步 TV1.0.21不覆盖
+        versionName = "2.8.4"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

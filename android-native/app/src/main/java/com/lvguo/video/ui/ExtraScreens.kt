@@ -417,6 +417,212 @@ return 'qr'+n;
 }catch(e){return 'err';}})()
 """
 
+
+/**
+ * 手机三平台扫码呈现 JS（390）：桌面站首页在手机上整页
+ * 缩小、登录框缩角落、二维码空白、VIP/广告浮层盖屏
+ * （腾讯/爱奇艺/优酷真机截图）。按 qrHints 点登录/切扫码
+ * 由轮询 JS 负责，本脚本只做呈现：藏广告浮层、关横幅、
+ * 登录卡片钉屏中央铺满可用宽度、二维码放大居中、空白
+ * 二维码点刷新/重载 iframe。只观察 DOM，不探活不打接口。
+ */
+private const val PHONE_QR_PRESENT_JS = """
+(function(){try{
+var H=__QR_HINTS__;
+function set(el,p,v){try{el.style.setProperty(p,v,'important');}catch(e){}}
+function shown(el){try{var cs=getComputedStyle(el);
+return cs.display!=='none'&&cs.visibility!=='hidden'&&
+parseFloat(cs.opacity||'1')>0.05;}catch(e){return true;}}
+function clickEl(el){try{
+['pointerdown','mousedown','pointerup','mouseup','click']
+.forEach(function(t){try{el.dispatchEvent(
+new MouseEvent(t,{bubbles:true,cancelable:true}));}catch(e){}});
+}catch(e){try{el.click();}catch(e2){}}}
+function closeBanners(){
+var texts=['知道了','我知道了','跳过','暂不','以后再说','关闭广告'];
+var els=document.querySelectorAll('div,span,a,button');
+for(var i=0;i<els.length;i++){
+var t=(els[i].innerText||'').trim();
+if(texts.indexOf(t)<0)continue;
+var r=els[i].getBoundingClientRect();
+if(r.width<16||r.height<12||r.width>240||r.height>90)continue;
+if(shown(els[i]))clickEl(els[i]);}}
+function findQr(){
+var i,j,els;
+// 390 源 qrImgSelectors 优先（腾讯 #qrlogin_img 在
+// ptlogin2 iframe 内，顶层取不到时退 qrSelectors 的 iframe）
+if(H&&H.qrImgSelectors){
+for(i=0;i<H.qrImgSelectors.length;i++){
+try{els=document.querySelectorAll(H.qrImgSelectors[i]);}
+catch(e){continue;}
+for(j=0;j<els.length;j++){
+var r0=els[j].getBoundingClientRect();
+if(shown(els[j])&&r0.width>=30)return els[j];}}}
+if(H&&H.qrSelectors){
+for(i=0;i<H.qrSelectors.length;i++){
+try{els=document.querySelectorAll(H.qrSelectors[i]);}
+catch(e){continue;}
+for(j=0;j<els.length;j++){
+var r=els[j].getBoundingClientRect();
+if(shown(els[j])&&(r.width>=30||els[j].tagName==='IFRAME'))
+return els[j];}}}
+els=document.querySelectorAll('canvas,img,iframe');
+var best=null,bestScore=-1;
+for(i=0;i<els.length;i++){
+var el=els[i],rr=el.getBoundingClientRect();
+if(rr.width<50||rr.height<50||!shown(el))continue;
+if(Math.abs(rr.width-rr.height)>Math.max(rr.width,rr.height)*0.4)
+continue;
+var hint=((el.className&&el.className.baseVal!==undefined)?
+el.className.baseVal:(el.className||''))+' '+(el.id||'')+' '+
+(el.getAttribute('src')||'')+' '+
+((el.parentElement&&el.parentElement.className)||'');
+if(!/qr|qrcode|二维码|scan|ptlogin|qrconnect/i.test(hint))continue;
+var sc=rr.width*rr.height;
+if(sc>bestScore){bestScore=sc;best=el;}}
+return best;}
+function isAnc(a,el){var n=el;while(n){if(n===a)return true;
+n=n.parentElement;}return false;}
+function hideAds(qr){
+var sels=['[class*="vip"]','[class*="VIP"]','[class*="advert"]',
+'[class*="ad-pop"]','[class*="pop-ad"]','[class*="banner"]',
+'[class*="guide"]','[class*="download-app"]',
+'[class*="app-download"]','[class*="open-app"]',
+'[id*="banner"]','[class*="toast"]'];
+try{
+var els=document.querySelectorAll(sels.join(','));
+for(var i=0;i<els.length;i++){
+var el=els[i];
+if(qr&&(isAnc(el,qr)||isAnc(qr,el)))continue;
+var cs=getComputedStyle(el);
+if(cs.position==='fixed'||cs.position==='absolute'||
+parseInt(cs.zIndex||'0',10)>=100){
+set(el,'display','none');}}
+}catch(e){}}
+function refreshBlank(qr){
+var now=Date.now();
+if(now-(window.__lvguoQrBlankAt||0)<6000)return;
+var blank=false;
+try{
+if(qr.tagName==='IMG'&&qr.complete&&qr.naturalWidth===0)
+blank=true;
+if(qr.tagName==='CANVAS'&&(qr.width<40||qr.height<40))
+blank=true;
+if(qr.tagName==='IFRAME'){
+try{var d=qr.contentDocument;
+if(d&&d.body&&!(d.body.innerText||'').trim()&&
+!d.querySelector('canvas,img'))blank=true;
+}catch(cx){}}
+}catch(e){}
+if(!blank)return;
+window.__lvguoQrBlankAt=now;
+var clicked=false;
+if(H&&H.refreshSelectors){
+for(var i=0;i<H.refreshSelectors.length&&!clicked;i++){
+try{var els=document.querySelectorAll(H.refreshSelectors[i]);
+for(var j=0;j<els.length;j++){
+if(shown(els[j])){clickEl(els[j]);clicked=true;break;}}
+}catch(e){}}}
+if(!clicked){
+var btns=document.querySelectorAll('div,span,a,button');
+for(var k=0;k<btns.length;k++){
+var t=(btns[k].innerText||'').trim();
+if(t==='点击刷新'||t==='刷新二维码'||t==='重新获取'){
+clickEl(btns[k]);clicked=true;break;}}}
+if(!clicked&&qr.tagName==='IFRAME'&&qr.src){
+try{var src=qr.src;qr.src='about:blank';
+setTimeout(function(){try{qr.src=src;}catch(e){}},300);
+}catch(e){}}
+if(!clicked&&qr.tagName==='IMG'&&qr.src){
+try{var s2=qr.src;
+qr.src=s2+(s2.indexOf('?')>=0?'&':'?')+'_lv='+now;
+}catch(e){}}}
+function present(){
+try{
+if(H&&H.loginCss&&!document.getElementById('lvguo-login-css')){
+var st=document.createElement('style');
+st.id='lvguo-login-css';st.textContent=H.loginCss;
+(document.head||document.documentElement).appendChild(st);}
+}catch(e){}
+try{
+var meta=document.querySelector('meta[name="viewport"]');
+if(!meta){meta=document.createElement('meta');
+meta.name='viewport';
+(document.head||document.documentElement).appendChild(meta);}
+meta.setAttribute('content',
+'width=device-width,initial-scale=1,maximum-scale=1');
+}catch(e){}
+closeBanners();
+var qr=findQr();
+hideAds(qr);
+if(!qr)return 'noqr';
+var vw=window.innerWidth||360;
+var vh=window.innerHeight||640;
+var card=null,el=qr.parentElement,depth=0;
+while(el&&el!==document.body&&
+el!==document.documentElement&&depth<14){
+depth++;
+var r=el.getBoundingClientRect();
+var txt=el.innerText||'';
+if(r.width>=200&&r.height>=180&&
+/扫码|登录|二维码|微信|QQ/.test(txt))card=el;
+el=el.parentElement;}
+if(!card)card=qr.parentElement||qr;
+var n=card.parentElement;
+while(n&&n!==document.documentElement){
+set(n,'transform','none');
+set(n,'overflow','visible');
+n=n.parentElement;}
+set(document.body,'background','#111');
+set(document.body,'overflow','hidden');
+set(card,'position','fixed');
+set(card,'left','50%');set(card,'top','50%');
+set(card,'transform','translate(-50%,-50%)');
+set(card,'width','min(94vw,440px)');
+set(card,'max-width','94vw');
+set(card,'max-height','94vh');
+set(card,'overflow-y','auto');
+set(card,'overflow-x','hidden');
+set(card,'margin','0');
+set(card,'background','#fff');
+set(card,'z-index','2147483647');
+set(card,'box-sizing','border-box');
+var size=Math.min(Math.round(vw*0.72),320);
+var target=qr;
+if(qr.tagName!=='IMG'&&qr.tagName!=='CANVAS'&&
+qr.tagName!=='IFRAME'){
+var inner=qr.querySelector('canvas,img,iframe');
+if(inner)target=inner;}
+set(target,'width',size+'px');
+set(target,'height',size+'px');
+set(target,'min-width',size+'px');
+set(target,'min-height',size+'px');
+set(target,'display','block');
+set(target,'margin','12px auto');
+set(target,'object-fit','contain');
+set(target,'background','#fff');
+refreshBlank(target);
+return 'qr'+size;}
+if(!window.__lvguoPhoneQr){
+window.__lvguoPhoneQr=1;
+var ticks=0;
+var timer=setInterval(function(){
+try{present();}catch(e){}
+if(++ticks>=50)clearInterval(timer);
+},800);
+try{
+var pending=false;
+new MutationObserver(function(){
+if(pending)return;pending=true;
+setTimeout(function(){pending=false;
+try{present();}catch(e){}},250);
+}).observe(document.documentElement,
+{childList:true,subtree:true});
+}catch(e){}}
+return present();
+}catch(e){return 'err';}})()
+"""
+
 /**
  * 二维码位图采样解码（调用方须在 IO 线程）：先 bounds
  * 探尺寸，再按 2 的幂采样到长边 ≤512 才真解码。覆盖层
@@ -670,8 +876,8 @@ fun LoginWebViewScreen(
     // 轮询 JS 注入 hints JSON（org.json 编码+U+2028/29
     // 转义防注入，同网页原生化口径）；无 hints 注 null
     // 走通用提取
-    val tvQrPollJs = remember(qrHints) {
-        val hintsJson = qrHints?.let { h ->
+    val qrHintsJson = remember(qrHints) {
+        qrHints?.let { h ->
             fun arr(list: List<String>) =
                 org.json.JSONArray(list)
             org.json.JSONObject()
@@ -694,12 +900,58 @@ fun LoginWebViewScreen(
                 )
                 .put("expiredTexts", arr(h.expiredTexts))
                 .put("successTexts", arr(h.successTexts))
+                .put(
+                    "qrIframeSelectors",
+                    arr(h.qrIframeSelectors),
+                )
+                .put("qrImgSelectors", arr(h.qrImgSelectors))
                 .put("loginCss", h.loginCss)
                 .toString()
                 .replace("\u2028", "\\u2028")
                 .replace("\u2029", "\\u2029")
         } ?: "null"
-        TV_QR_POLL_JS.replace("__QR_HINTS__", hintsJson)
+    }
+    val tvQrPollJs = remember(qrHintsJson) {
+        TV_QR_POLL_JS.replace("__QR_HINTS__", qrHintsJson)
+    }
+    // 390 手机三平台扫码呈现脚本（同 hints JSON）
+    val phoneQrPresentJs = remember(qrHintsJson) {
+        PHONE_QR_PRESENT_JS.replace("__QR_HINTS__", qrHintsJson)
+    }
+    // 390/triple 1.0.7 整组证据：requiredCookieGroups
+    // 任一整组关键 cookie 非空值齐全才算登录成功；
+    // 单个/设备 cookie 不关页。源没给整组（旧版）回
+    // true 走旧口径，最终核验仍在数据层。只读本地
+    // cookie，不探活不打接口。
+    fun cookieEvidenceOk(): Boolean {
+        val groups = qrHints?.requiredCookieGroups
+            .orEmpty().filter { it.isNotEmpty() }
+        if (groups.isEmpty() || cookieHosts.isEmpty()) {
+            return true
+        }
+        val manager = CookieManager.getInstance()
+        val names = HashSet<String>()
+        for (host in cookieHosts) {
+            val bare = host.removePrefix("*.")
+            for (candidate in
+                listOf(bare, "www.$bare", "sso.$bare")) {
+                val header = manager.getCookie(
+                    "https://$candidate/",
+                ) ?: continue
+                for (part in header.split(";")) {
+                    val kv = part.trim()
+                    val eq = kv.indexOf('=')
+                    if (eq > 0 &&
+                        kv.substring(eq + 1).isNotBlank()
+                    ) {
+                        names.add(kv.substring(0, eq))
+                    }
+                }
+            }
+        }
+        return groups.any { group ->
+            group.all { it in names }
+        }
     }
     fun closeWithCookies() {
         if (tvClosed) return
@@ -1025,6 +1277,53 @@ fun LoginWebViewScreen(
             }
         }
     }
+    // 390 手机三平台扫码：轮询点登录/切扫码（同 TV 轮询
+    // JS，只观察 DOM 不探活）+ 呈现脚本放大居中二维码、
+    // 藏广告浮层；检测到已登录自动关页走核验，不让用户
+    // 在桌面整页里双指缩放找二维码。45 秒上限防耗电。
+    LaunchedEffect(isTv, effectiveUrl, qrHints) {
+        if (isTv || qrHints == null) return@LaunchedEffect
+        var loggedHint = ""
+        var loggedSeen = 0
+        repeat(38) {
+            kotlinx.coroutines.delay(1200L)
+            if (tvClosed) return@LaunchedEffect
+            val webView = loginWebViewRef ?: return@repeat
+            webView.evaluateJavascript(phoneQrPresentJs) { result ->
+                val state = result.orEmpty().trim('"')
+                if (state.startsWith("qr") && state != loggedHint) {
+                    loggedHint = state
+                    DiaryStore.add("登录页手机二维码已放大居中：$state")
+                }
+            }
+            webView.evaluateJavascript(tvQrPollJs) { result ->
+                if (tvClosed) return@evaluateJavascript
+                val raw = runCatching {
+                    org.json.JSONTokener(result ?: "null")
+                        .nextValue() as? String
+                }.getOrNull() ?: return@evaluateJavascript
+                val obj = runCatching {
+                    org.json.JSONObject(raw)
+                }.getOrNull() ?: return@evaluateJavascript
+                if (obj.optString("state") == "loggedin") {
+                    // 390 整组 cookie 证据齐全才关页；页面
+                    // 标记连续 3 轮（cookie 域导出不到时）
+                    // 也关页交数据层终局核验，不假报成功
+                    loggedSeen++
+                    if (cookieEvidenceOk() ||
+                        loggedSeen >= 3
+                    ) {
+                        DiaryStore.add(
+                            "登录页手机检测到已登录，关页核验",
+                        )
+                        closeWithCookies()
+                    }
+                } else {
+                    loggedSeen = 0
+                }
+            }
+        }
+    }
     // 332 桌面登录页同 iOS 默认缩放/滚动:键盘不收缩
     // WebView(imePadding 双重收缩会把 fixed 登录模态
     // 顶部手机号行裁出屏外),移动页保持 imePadding。
@@ -1076,6 +1375,9 @@ fun LoginWebViewScreen(
                         } else if (isTv) {
                             "用手机扫下方二维码登录，成功后自动核验；" +
                                 "点「取消」不算登录"
+                        } else if (qrHints != null) {
+                            "扫码登录：二维码会自动放大居中，" +
+                                "扫完成功会自动核验"
                         } else if (desktopModalPage) {
                             "登录在模块自己的页面内完成，可双指缩放；" +
                                 "登录成功后点「完成」"
@@ -1167,7 +1469,13 @@ fun LoginWebViewScreen(
                     settings.allowContentAccess = false
                     // 登录地址带一次性票据，每次都是新地址；不走
                     // 缓存，免得上次 403/错误页被缓存顶回来
-                    settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                    // 390 三平台扫码页静态资源走默认缓存
+                    // 提速（票据页仍 NO_CACHE 防错误页顶回）
+                    settings.cacheMode = if (qrHints != null) {
+                        WebSettings.LOAD_DEFAULT
+                    } else {
+                        WebSettings.LOAD_NO_CACHE
+                    }
                     settings.mixedContentMode =
                         WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     // 登录页多为移动端宽视口页面：不开 wide viewport
@@ -1645,6 +1953,32 @@ fun LoginWebViewScreen(
                             return handleExternalScheme(uri)
                         }
 
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): WebResourceResponse? {
+                            // 390 登录页拦广告/统计域名提速，
+                            // 主框架与登录链路域名不在清单内
+                            if (request == null ||
+                                request.isForMainFrame
+                            ) {
+                                return null
+                            }
+                            val host = request.url?.host
+                                ?.lowercase() ?: return null
+                            if (!isWebAdHost(host)) return null
+                            return WebResourceResponse(
+                                "text/plain", "utf-8",
+                                java.io.ByteArrayInputStream(
+                                    ByteArray(0),
+                                ),
+                            ).apply {
+                                setStatusCodeAndReasonPhrase(
+                                    204, "No Content",
+                                )
+                            }
+                        }
+
                         override fun onReceivedError(
                             view: WebView?,
                             request: WebResourceRequest?,
@@ -1724,6 +2058,16 @@ fun LoginWebViewScreen(
                             // 261: 新一轮加载清旧错误横幅，自动
                             // 重试成功后不残留「正在自动重试」
                             if (!httpErrorPending) loadError = ""
+                            // 390 手机扫码页一开始就注入呈现
+                            // 脚本藏浮层/钉卡片，不等全页加载
+                            if (!isTv && qrHints != null &&
+                                view != null &&
+                                loginWebViewRef === view
+                            ) {
+                                view.evaluateJavascript(
+                                    phoneQrPresentJs, null,
+                                )
+                            }
                         }
 
                         override fun onReceivedSslError(
@@ -1786,6 +2130,26 @@ fun LoginWebViewScreen(
                                         )
                                     },
                                     4000L,
+                                )
+                            }
+                            if (!isTv && qrHints != null &&
+                                view != null
+                            ) {
+                                view.evaluateJavascript(
+                                    phoneQrPresentJs, null,
+                                )
+                                view.postDelayed(
+                                    {
+                                        if (loginWebViewRef ===
+                                            view
+                                        ) {
+                                            view.evaluateJavascript(
+                                                phoneQrPresentJs,
+                                                null,
+                                            )
+                                        }
+                                    },
+                                    1500L,
                                 )
                             }
                             // TV 扫码放大（二维码常晚于
@@ -2545,6 +2909,11 @@ fun WebPlaybackScreen(
     var stallNonce by remember { mutableIntStateOf(0) }
     var autoReinjected by remember { mutableStateOf(false) }
     var lastStartedUrl by remember { mutableStateOf("") }
+    // 390 网页播放耗时日记：定位腾讯加载慢卡在哪一段
+    var loadStartMs by remember {
+        mutableStateOf(System.currentTimeMillis())
+    }
+    var playingLogged by remember { mutableStateOf(false) }
     // 1.0.4 无边框主路线（embed/lite）失败/超时回退原页一次
     var currentUrl by remember(url) { mutableStateOf(url) }
     var fellBack by remember(url) { mutableStateOf(false) }
@@ -2584,7 +2953,22 @@ fun WebPlaybackScreen(
                 playing = true
                 loading = false
                 stalled = false
+                // 390 播放开始即藏顶栏，只剩视频画面
+                topBarVisible = false
+                if (!playingLogged) {
+                    playingLogged = true
+                    DiaryStore.add(
+                        "网页播放已开始：平台=" + platform +
+                            " route=" +
+                            route.ifEmpty { hints?.route ?: "" } +
+                            " 耗时=" +
+                            (System.currentTimeMillis() -
+                                loadStartMs) + "ms",
+                    )
+                }
             }
+            // 390 点画面唤回顶栏（关闭/刷新/官方App）
+            "tap" -> topBarVisible = true
             // ready（canplay）只撤转圈：自动播放被拦停在首帧
             // 时 canplay 照样来，置 playing 会让 25 秒可重试
             // 小条永不出现；也不清 stalled，已出小条不撤
@@ -2602,6 +2986,8 @@ fun WebPlaybackScreen(
         stalled = false
         autoReinjected = false
         lastStartedUrl = ""
+        loadStartMs = System.currentTimeMillis()
+        playingLogged = false
     }
     fun reloadPage() {
         resetForLoad()
@@ -2656,10 +3042,10 @@ fun WebPlaybackScreen(
             onClose()
         }
     }
-    // TV 顶栏自动隐藏：隐藏后焦点归根节点吃播放键，防焦点随
-    // 顶栏/卡死小条移除而丢失、遥控失联
+    // 390 顶栏自动隐藏（手机+TV）：播放画面只剩视频，
+    // 点画面或点顶部条唤回；TV 隐藏后焦点归根节点吃播放键
     LaunchedEffect(isTv, topBarVisible, customView, stalled) {
-        if (isTv && topBarVisible && customView == null) {
+        if (topBarVisible && customView == null) {
             kotlinx.coroutines.delay(4000L)
             topBarVisible = false
         }
@@ -2669,21 +3055,79 @@ fun WebPlaybackScreen(
             runCatching { rootFocus.requestFocus() }
         }
     }
-    // 卡死兜底：25 秒未回报 playing 显示可重试小条（不盖页面），
-    // 并自动重注入一次；之后只等用户点重试，不整页重载循环
+    // 390 预热：只做 DNS 解析预热主路线与 hints origin
+    // （不发 HTTP、不带 cookie、不探活，防封口径不变），
+    // WebView 真加载时省一截解析等待
+    LaunchedEffect(url, hints) {
+        val hosts = buildSet {
+            runCatching { Uri.parse(url).host }
+                .getOrNull()?.let { add(it) }
+            runCatching { Uri.parse(fallbackUrl).host }
+                .getOrNull()?.let { add(it) }
+            hints?.preconnectOrigins.orEmpty().forEach { origin ->
+                runCatching { Uri.parse(origin).host }
+                    .getOrNull()?.let { add(it) }
+            }
+            hints?.preloadUrls.orEmpty().forEach { origin ->
+                runCatching { Uri.parse(origin).host }
+                    .getOrNull()?.let { add(it) }
+            }
+        }
+        if (hosts.isNotEmpty()) {
+            Thread {
+                hosts.forEach { host ->
+                    runCatching {
+                        java.net.InetAddress
+                            .getAllByName(host)
+                    }
+                }
+            }.apply { isDaemon = true }.start()
+        }
+    }
+    // 390 卡死快速兜底（真机腾讯卡 70% 黑屏长等）：
+    // 无边框主路线 9 秒未 playing 直接切原页 fallback，
+    // 不等 25 秒；原页 16 秒未播出可重试小条+自动重注入
+    // 一次。进度卡在高位（>=50）同样按超时处理。
     LaunchedEffect(stallNonce, webViewEpoch) {
-        kotlinx.coroutines.delay(25_000L)
-        if (!playing && !renderGone) {
-            // 主路线超时未播放：先切原页，再不行才出小条
-            if (switchToFallback("超时")) return@LaunchedEffect
-            stalled = true
-            if (!autoReinjected) {
-                autoReinjected = true
-                webViewRef?.evaluateJavascript(reinjectJs, null)
+        val startedAt = System.currentTimeMillis()
+        var lastProgress = -1
+        var progressStuckSince = startedAt
+        while (true) {
+            kotlinx.coroutines.delay(1000L)
+            if (playing || renderGone) return@LaunchedEffect
+            val now = System.currentTimeMillis()
+            if (loadProgress != lastProgress) {
+                lastProgress = loadProgress
+                progressStuckSince = now
+            }
+            val elapsed = now - startedAt
+            val progressStuck = loadProgress >= 50 &&
+                now - progressStuckSince >= 6000L
+            if (!fellBack && fallbackUrl.isNotEmpty() &&
+                (elapsed >= 9000L || progressStuck)
+            ) {
+                DiaryStore.add(
+                    "网页播放主路线未播：平台=" + platform +
+                        " 进度=" + loadProgress +
+                        "% 耗时=" + elapsed + "ms，切 fallback",
+                )
+                if (switchToFallback("超时")) {
+                    return@LaunchedEffect
+                }
+            }
+            if (elapsed >= 16000L) {
+                stalled = true
+                if (!autoReinjected) {
+                    autoReinjected = true
+                    webViewRef?.evaluateJavascript(
+                        reinjectJs, null,
+                    )
+                }
+                return@LaunchedEffect
             }
         }
     }
-    val showTopBar = !isTv || (topBarVisible && customView == null)
+    val showTopBar = topBarVisible && customView == null
     Column(
         Modifier.fillMaxSize()
             .then(
@@ -2976,10 +3420,10 @@ fun WebPlaybackScreen(
                                         // DOM 渐成型时补注入一次
                                         // （JS 内 guard，重复调用
                                         // 只 tick 不复位）
-                                        if (newProgress >= 20 &&
+                                        if (newProgress >= 5 &&
                                             !playing &&
                                             newProgress -
-                                            lastProgressInject >= 30
+                                            lastProgressInject >= 15
                                         ) {
                                             lastProgressInject =
                                                 newProgress
@@ -3323,14 +3767,13 @@ fun WebPlaybackScreen(
                     modifier = Modifier.fillMaxSize(),
                 )
             }
-            // 加载进度条（顶部细条，不盖页面）
-            if (loading && !playing &&
-                loadProgress in 1..99
-            ) {
-                androidx.compose.material3.LinearProgressIndicator(
-                    progress = { loadProgress / 100f },
-                    modifier = Modifier.fillMaxWidth()
-                        .align(Alignment.TopCenter),
+            // 390 只留单圈小卡（进度写在小卡文案里），
+            // 不再进度条+转圈双指示
+            if (!showTopBar) {
+                Box(
+                    Modifier.fillMaxWidth().height(28.dp)
+                        .align(Alignment.TopCenter)
+                        .clickable { topBarVisible = true },
                 )
             }
             // 单圈加载小卡（左下角，页面可见可操作；bridge
@@ -3640,6 +4083,14 @@ function safeSels(list){
   }
   return out;
 }
+// 390 源 fillCss document-start 注入（腾讯 txp 铺满，
+ // 防视频缩右下角）；已清洗纯样式，id 防重复
+try{
+if(H.fillCss&&!document.getElementById('lvguo-fill-css')){
+var fst=document.createElement('style');
+fst.id='lvguo-fill-css';fst.textContent=H.fillCss;
+(document.head||document.documentElement).appendChild(fst);}
+}catch(e){}
 var hideSels=safeSels(H.hide);
 var playSels=safeSels(H.play);
 var qualitySels=safeSels(H.quality);
@@ -3691,6 +4142,15 @@ function injectCss(){
     var vs=videoSels.length?videoSels.join(',')+',video':'video';
     css+=vs+'{width:100% !important;height:100% !important;'+
       'object-fit:contain !important;background:#000 !important;}';
+    // 390 腾讯 txp 小窗：内层容器/iframe 按原始尺寸钉死
+    // 缩在右下角，全部强制铺满并清 max 限制
+    css+='.txp_video_container,.txp_video,.txp_player,'+
+      '.main-player-wrapper,.main-player-container,'+
+      '.container-player,#player,iframe'+
+      '{width:100% !important;height:100% !important;'+
+      'max-width:none !important;max-height:none !important;'+
+      'margin:0 !important;}';
+    css+='iframe{border:0 !important;}';
     // 源 1.0.7 fillCss 最后叠加（腾讯 embed 铺满），
     // 已在宿主清洗，仍只作 style 文本注入
     if(H.fillCss)css+=H.fillCss;
@@ -3744,7 +4204,7 @@ function tryClick(sels){
       var els=document.querySelectorAll(sels[i]);
       for(var j=0;j<els.length&&j<4;j++){
         if(visible(els[j])&&!disabledEl(els[j])){
-          els[j].click();return true;
+          clickEl(els[j]);return true;
         }
       }
     }catch(e){}
@@ -3771,7 +4231,53 @@ function pickVideo(){
     var a=r.width*r.height+(els[i].readyState>=2?1:0);
     if(a>bestArea){bestArea=a;best=els[i];}
   }
-  return best;
+  if(best)return best;
+  // 390 video 藏同源 iframe 里（腾讯 txp）：进去找，
+  // 跨域取不到就放大 iframe 本身（fillPlayer 处理）
+  var frames=document.querySelectorAll('iframe');
+  for(i=0;i<frames.length;i++){
+    try{
+      var fd=frames[i].contentDocument;
+      if(!fd)continue;
+      var fv=fd.querySelector('video');
+      if(fv)return fv;
+    }catch(e){}
+  }
+  return null;
+}
+function clickEl(el){
+  try{
+    var types=['pointerdown','mousedown','touchstart',
+      'pointerup','mouseup','touchend','click'];
+    for(var i=0;i<types.length;i++){
+      try{
+        var ev;
+        if(types[i].indexOf('touch')===0){
+          ev=new Event(types[i],
+            {bubbles:true,cancelable:true});
+        }else{
+          ev=new MouseEvent(types[i],
+            {bubbles:true,cancelable:true});
+        }
+        el.dispatchEvent(ev);
+      }catch(e){}
+    }
+  }catch(e){try{el.click();}catch(e2){}}
+}
+function closeBannerText(){
+  var texts=['知道了','我知道了','跳过广告','跳过','暂不',
+    '以后再说','关闭广告'];
+  try{
+    var els=document.querySelectorAll('div,span,a,button');
+    for(var i=0;i<els.length;i++){
+      var t=(els[i].innerText||'').trim();
+      if(texts.indexOf(t)<0)continue;
+      var r=els[i].getBoundingClientRect();
+      if(r.width<16||r.height<12||r.width>260||
+        r.height>100)continue;
+      if(visible(els[i]))clickEl(els[i]);
+    }
+  }catch(e){}
 }
 function isAncestorOfVideo(el,v){
   var n=v;
@@ -3821,6 +4327,52 @@ function fillPlayer(v){
     }
   }
   if(!box)box=v.parentElement||v;
+  // 390 小窗展开：video 到 box 的中间层与 box 的祖先
+  // 全部清 mini/小窗类名与尺寸钉死，中间层铺满，
+  // 祖先清 transform/max 限制，防缩在右下角
+  try{
+    var chain=[],cn=v;
+    while(cn&&cn!==document.body&&
+      cn!==document.documentElement){
+      chain.push(cn);
+      if(cn===box)break;
+      cn=cn.parentElement;
+    }
+    for(var ci=0;ci<chain.length;ci++){
+      var ce=chain[ci];
+      try{
+        if(ce.className&&typeof ce.className==='string'&&
+          /mini|small|float|pip|corner/i.test(ce.className)){
+          ce.className=ce.className.replace(
+            /\S*(mini|small|float|pip|corner)\S*/gi,'');
+        }
+      }catch(e){}
+      if(ce!==v){
+        ce.style.setProperty('width','100%','important');
+        ce.style.setProperty('height','100%','important');
+        ce.style.setProperty('max-width','none','important');
+        ce.style.setProperty('max-height','none','important');
+        ce.style.setProperty('margin','0','important');
+        ce.style.setProperty('transform','none','important');
+      }
+    }
+    var anc=box.parentElement;
+    while(anc&&anc!==document.documentElement){
+      anc.style.setProperty('transform','none','important');
+      anc.style.setProperty('max-width','none','important');
+      anc=anc.parentElement;
+    }
+    var frames2=document.querySelectorAll('iframe');
+    for(var fi=0;fi<frames2.length;fi++){
+      var fr=frames2[fi].getBoundingClientRect();
+      if(fr.width>40&&fr.height>40){
+        frames2[fi].style.setProperty(
+          'width','100%','important');
+        frames2[fi].style.setProperty(
+          'height','100%','important');
+      }
+    }
+  }catch(e){}
   if(state.container!==box){
     state.container=box;
     try{
@@ -3838,6 +4390,8 @@ function fillPlayer(v){
     v.style.setProperty('height','100%','important');
     v.style.setProperty('object-fit','contain','important');
     v.style.setProperty('background','#000','important');
+    // 尺寸变了通知播放器重排（txp 按容器尺寸算画面）
+    window.dispatchEvent(new Event('resize'));
   }catch(e){}
   return box;
 }
@@ -3858,17 +4412,29 @@ function genericPlayClick(box){
   if(!box||state.playClicks>=6)return false;
   try{
     var els=box.querySelectorAll(
-      '[class*="play"],[class*="Play"],button');
+      '[class*="play"],[class*="Play"],'+
+      '[class*="poster"],[class*="preplay"],button');
     for(var i=0;i<els.length;i++){
       var el=els[i];
       if(!visible(el)||disabledEl(el))continue;
       var t=((el.className||'')+' '+
         (el.textContent||'')).trim();
-      if(!/play|播放/i.test(t))continue;
+      if(!/play|poster|preplay|播放/i.test(t))continue;
       if(/pause|playing|replay|playlist|暂停/i.test(t))continue;
       var r=el.getBoundingClientRect();
-      if(r.width<40||r.height<40)continue;
-      state.playClicks++;el.click();return true;
+      if(r.width<24||r.height<24)continue;
+      state.playClicks++;clickEl(el);return true;
+    }
+    // 390 还没播：点播放器中央（腾讯大播放钮/封面层
+    // 常只认中央点按，JS click 免手势靠宿主设置）
+    var br=box.getBoundingClientRect();
+    if(br.width>80&&br.height>60){
+      var cx=br.left+br.width/2,cy=br.top+br.height/2;
+      var hit=document.elementFromPoint(cx,cy);
+      if(hit&&hit!==box){
+        state.playClicks++;clickEl(hit);return true;
+      }
+      state.playClicks++;clickEl(box);return true;
     }
   }catch(e){}
   return false;
@@ -3972,6 +4538,7 @@ function tick(){
   try{
     state.ticks++;
     injectCss();
+    closeBannerText();
     if(closeSels.length&&state.closeClicks<8){
       if(tryClick(closeSels))state.closeClicks++;
       else state.closeClicks+=0.34;
@@ -4015,7 +4582,13 @@ function tick(){
 }
 function start(){
   if(!state.poll){
-    state.poll=setInterval(tick,600);
+    state.poll=setInterval(tick,400);
+  }
+  if(!window.__lvguoTapBound){
+    window.__lvguoTapBound=true;
+    document.addEventListener('click',function(){
+      notify('tap');
+    },true);
   }
   if(!state.observer&&window.MutationObserver&&
     document.documentElement){
