@@ -4002,6 +4002,22 @@ fun WebPlaybackScreen(
                                         return true
                                     }
                                 }
+                            // 410 诊断：播放页打开时该站
+                            // cookie 条数（只记条数不记值），
+                            // 0 条即会话没注入、必放广告
+                            runCatching {
+                                val c = CookieManager
+                                    .getInstance()
+                                    .getCookie(currentUrl)
+                                DiaryStore.add(
+                                    "网页播放打开 平台=" +
+                                        platform + " cookie条数=" +
+                                        (c?.split(";")
+                                            ?.count {
+                                                it.contains("=")
+                                            } ?: 0),
+                                )
+                            }
                             loadUrl(currentUrl)
                         }
                     },

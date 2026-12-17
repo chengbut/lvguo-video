@@ -265,11 +265,36 @@ class AppState(context: Context) {
                 }.map { it.removePrefix("*.").removePrefix(".") }
                     .filter { it.contains(".") }.distinct()
                 if (hosts.isEmpty()) continue
-                for (host in hosts) {
+                // 410 VIP免广告根因：此前只 setCookie 到具体
+                // host 生成 host-only cookie，播放页鉴权子域
+                // （腾讯 access/video、爱奇艺/优酷各子域）
+                // 拿不到登录态，官方按未登录放贴片广告。
+                // 改带 Domain=.根域 Path=/ 注入，整站子域
+                // 都带会话；只注入已有 cookie，不探活。
+                val root = when (platform) {
+                    "tencent" -> "qq.com"
+                    "iqiyi" -> "iqiyi.com"
+                    "youku" -> "youku.com"
+                    else -> hosts.firstOrNull() ?: ""
+                }
+                val targets = (hosts + root).distinct()
+                for (host in targets) {
                     for (pair in cookie.split(";")) {
                         val kv = pair.trim()
-                        if (kv.contains("=")) {
-                            manager.setCookie("https://$host/", kv)
+                        if (kv.contains("=") &&
+                            !kv.startsWith("Domain=", true) &&
+                            !kv.startsWith("Path=", true) &&
+                            !kv.startsWith("Expires=", true) &&
+                            !kv.startsWith("Max-Age=", true) &&
+                            !kv.equals("Secure", true) &&
+                            !kv.equals("HttpOnly", true) &&
+                            !kv.startsWith("SameSite=", true)
+                        ) {
+                            manager.setCookie(
+                                "https://$host/",
+                                kv + "; Domain=." + root +
+                                    "; Path=/; Secure",
+                            )
                             count++
                         }
                     }
@@ -590,8 +615,24 @@ class AppState(context: Context) {
         variant: UiVariant,
     ) {
         if (variant.isWeb) {
-            webPlayTitle = drama.title
-            webPlayRequest = variant
+            // 410 播放前重新注入源会话 cookie 再打开网页：
+            // 此前只在会话 import 时注入一次，注入失败/
+            // cookie 被清后播放页永远未登录态（VIP 也放
+            // 广告）。exportSession 只读本机源存储不打
+            // 官方接口，不探活不触发风控。注入在 IO，
+            // 完成后回主线程发布，迟到结果不串剧。
+            val moduleId = drama.source.ifEmpty {
+                moduleStore.currentSourceId
+            }
+            scope.launch {
+                withContext(Dispatchers.IO) {
+                    injectImportedCookies(moduleId)
+                }
+                if (playDramaId == drama.id) {
+                    webPlayTitle = drama.title
+                    webPlayRequest = variant
+                }
+            }
         } else {
             externalPlayTitle = drama.title
             externalPlayRequest = variant
