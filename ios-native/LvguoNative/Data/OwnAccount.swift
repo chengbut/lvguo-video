@@ -914,7 +914,7 @@ final class OwnAccountStore: ObservableObject {
 
     /// 追剧标题合并键（与安卓 FollowStore.titleKey
     /// 同口径：去空白标点小写、季数统一 #sN）
-    static func followTitleKey(_ title: String) -> String {
+    nonisolated static func followTitleKey(_ title: String) -> String {
         var text = title.lowercased()
         let cn: [Character: Int] = [
             "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
