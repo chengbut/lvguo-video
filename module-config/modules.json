@@ -73,12 +73,12 @@
     {
       "id": "triple",
       "name": "triple",
-      "version": "1.0.9",
-      "description": "三平台源：腾讯/爱奇艺/优酷整合，选集全拉，爱奇艺扫码注入脚本+诊断，官方无边框播放，防封第一",
+      "version": "1.1.0",
+      "description": "三平台源：腾讯/爱奇艺/优酷整合，三端会话同步共用一个设备位跟着绿果账号走，契约在源宿主只提供接口，防风控第一",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/triple.zip",
-      "sha256": "e82da8ebca11ceb9229f0a8f31d33d1fe5355b061d7de9434a3a62ecb92e5b51",
-      "size": 60369
+      "sha256": "16714e11f9270b54e626eacc52202f8d0030582ea9640be0c04ea0a5db34526c",
+      "size": 65134
     }
   ]
 }
