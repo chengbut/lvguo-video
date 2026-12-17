@@ -934,7 +934,7 @@ fun LvguoApp(
             // 官方网页/App
             if (appState.isExternalOrWebSource(d)) {
                 appState.beginPlay(d, index)
-                appState.showMessage("正在打开官方网页…")
+                // 411 直接进画面，不弹打开网页提示
                 return
             }
             appState.beginPlay(d, index)

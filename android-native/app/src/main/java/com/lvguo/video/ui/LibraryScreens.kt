@@ -3377,7 +3377,11 @@ fun MineScreen(
                     }
                 }
             }
-            if (currentModule != null) {
+            // 411 多账号源去掉整行刷新同步，刷新/同步
+            // 历史分到三平台各自一行（下方槽位行）
+            if (currentModule != null &&
+                !currentModule.hasMultiAccount
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         currentModule.name,
@@ -3441,37 +3445,74 @@ fun MineScreen(
                         verticalAlignment =
                             Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
-                            .clickable {
-                                onModuleAccountLogin(
-                                    currentModule, slot.id,
-                                    slot.name,
-                                )
-                            }
                             .padding(vertical = 6.dp),
                     ) {
-                        Text(
-                            slot.name, fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        // 411 每平台头像+昵称
+                        if (slot.avatarUrl.isNotBlank()) {
+                            CoverImage(
+                                slot.avatarUrl,
+                                slot.accountName
+                                    .ifBlank { slot.name },
+                                Modifier.size(36.dp)
+                                    .clip(CircleShape),
+                                maxPixelSize = 120,
+                                placeholderIcon = LvIcon.PERSON,
+                            )
+                        } else {
+                            Box(
+                                Modifier.size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        MaterialTheme.colorScheme
+                                            .surfaceVariant,
+                                    ),
+                                contentAlignment =
+                                    Alignment.Center,
+                            ) {
+                                LvIconView(
+                                    LvIcon.PERSON, size = 18.dp,
+                                    tint = MaterialTheme
+                                        .colorScheme
+                                        .onSurfaceVariant,
+                                )
+                            }
+                        }
                         Spacer(Modifier.width(8.dp))
-                        Text(
-                            when {
-                                slot.loggedIn &&
-                                    slot.accountName
-                                        .isNotBlank() ->
-                                    "已登录（${slot.accountName}）"
-                                slot.loggedIn -> "已登录"
-                                else -> "未登录"
-                            },
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                slot.name, fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow =
+                                    TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                when {
+                                    slot.loggedIn &&
+                                        slot.accountName
+                                            .isNotBlank() ->
+                                        slot.accountName
+                                    slot.loggedIn -> "已登录"
+                                    else -> "未登录"
+                                },
+                                fontSize = 12.sp,
+                                color = MaterialTheme
+                                    .colorScheme
+                                    .onSurfaceVariant,
+                                maxLines = 1,
+                                overflow =
+                                    TextOverflow.Ellipsis,
+                            )
+                        }
+                        // 411 三平台各自刷新同步+同步历史
+                        AccountCapsule("刷新同步", dark = false) {
+                            onRefreshSync()
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        AccountCapsule("同步历史", dark = false) {
+                            onSyncHistory(currentModule)
+                        }
+                        Spacer(Modifier.width(6.dp))
                         // 379 compact 档：手机 28dp 压行高、
                         // TV 34dp 保焦点目标；退出红字口径不变
                         GlassChip(
@@ -4072,7 +4113,7 @@ fun MineScreen(
         }
         MineEntryCard(
             kind = "playback", title = "播放",
-            subtitle = "倍速 · 弹幕 · 手势",
+            subtitle = "播放设置、弹幕、倍速与手势",
             expanded = expandedSection == "播放",
             onToggle = {
                 expandedSection =
@@ -4321,7 +4362,7 @@ fun MineScreen(
         MineEntryCard(
             kind = "storage",
             title = if (isTv) "存储" else "我的储存",
-            subtitle = "下载 · 缓存 · 数据",
+            subtitle = "储存空间、下载设置、清理缓存",
             expanded = expandedSection == "存储",
             onToggle = {
                 expandedSection =
@@ -4455,7 +4496,7 @@ fun MineScreen(
         MineEntryCard(
             kind = "diagnostics",
             title = if (isTv) "诊断" else "我的系统",
-            subtitle = "代理 · 备份 · 更新",
+            subtitle = "代理、诊断、备份与更新",
             expanded = expandedSection == "我的系统",
             onToggle = {
                 expandedSection =

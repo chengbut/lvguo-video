@@ -3713,7 +3713,12 @@ class AppState(context: Context) {
         // 333 选集 5 分钟内新鲜：免重拉，详情秒开且
         // 不与续播预热抢实例池
         val fetchedAt = detailFetchedAt[drama.id] ?: 0L
-        if (detailChapters.isNotEmpty() &&
+        // 411 选集明显少于已知总集数不吃新鲜缓存，
+        // 强制重拉（源补齐后立即恢复齐全选集）
+        val episodesShort = drama.totalEpisodes > 0 &&
+            detailChapters.isNotEmpty() &&
+            detailChapters.size < drama.totalEpisodes
+        if (detailChapters.isNotEmpty() && !episodesShort &&
             System.currentTimeMillis() - fetchedAt < 300_000L
         ) {
             detailLoading = false
@@ -6035,9 +6040,28 @@ class AppState(context: Context) {
                 updatedAt = entry.updatedAt,
                 favorite = entry.favorite,
                 source = entry.source,
-                sourceName = moduleStore.modules
-                    .firstOrNull { it.id == entry.source }?.name
-                    ?: entry.source,
+                // 411 历史/收藏三平台区分：爱优腾条目
+                // sourceId 带平台前缀，胶囊标平台名
+                sourceName = run {
+                    val base = moduleStore.modules
+                        .firstOrNull { it.id == entry.source }
+                        ?.name ?: entry.source
+                    val platform = entry.resolvedSourceId
+                        .substringBefore(':', "")
+                    val platformName = when (platform) {
+                        "tencent" -> "腾讯视频"
+                        "iqiyi" -> "爱奇艺"
+                        "youku" -> "优酷"
+                        else -> ""
+                    }
+                    if (platformName.isNotEmpty() &&
+                        base == "爱优腾"
+                    ) {
+                        "爱优腾 · $platformName"
+                    } else {
+                        base
+                    }
+                },
                 episodeNumber = entry.episodeNumber,
                 totalEpisodes = entry.totalEpisodes,
                 finished = entry.finished,
@@ -8281,6 +8305,7 @@ class AppState(context: Context) {
                                     slot.copy(
                                         loggedIn = false,
                                         accountName = "",
+                                        avatarUrl = "",
                                     )
                                 } else {
                                     slot
@@ -8657,7 +8682,15 @@ class AppState(context: Context) {
         for (slot in new) {
             val index = merged.indexOfFirst { it.id == slot.id }
             if (index >= 0) {
-                merged[index] = slot
+                // 411 新槽位昵称/头像为空保留旧值，不闪没
+                val oldSlot = merged[index]
+                merged[index] = slot.copy(
+                    accountName = slot.accountName
+                        .ifBlank { oldSlot.accountName },
+                    avatarUrl = slot.avatarUrl
+                        .ifBlank { oldSlot.avatarUrl },
+                    hosts = slot.hosts.ifEmpty { oldSlot.hosts },
+                )
             } else {
                 merged.add(slot)
             }

@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 410 // 410 爱优腾VIP会话根域注入免广告
-        versionName = "2.9.13"
+        versionCode = 411 // 411 爱优腾三平台同步头像昵称我的页对齐苹果选集重拉
+        versionName = "2.9.14"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

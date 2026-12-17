@@ -206,6 +206,8 @@ data class ModuleAccountSlot(
     val name: String = "",
     val loggedIn: Boolean = false,
     val accountName: String = "",
+    /** 411 该平台头像（源 status.accounts[].avatar）。 */
+    val avatarUrl: String = "",
     /** 该平台 cookie 域（manifest accounts[].hosts/
      *  cookieDomains，退出/登录只清本平台域）。 */
     val hosts: List<String> = emptyList(),
@@ -246,6 +248,13 @@ data class ModuleAccountSlot(
                                 accountName = listOf(
                                     "accountName", "nickname",
                                     "userName",
+                                ).firstNotNullOfOrNull { key ->
+                                    ModuleJson.str(entry.opt(key))
+                                        .takeIf { it.isNotBlank() }
+                                } ?: "",
+                                avatarUrl = listOf(
+                                    "avatar", "avatarUrl",
+                                    "avatarURL", "headImg",
                                 ).firstNotNullOfOrNull { key ->
                                     ModuleJson.str(entry.opt(key))
                                         .takeIf { it.isNotBlank() }
