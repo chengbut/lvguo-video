@@ -1795,6 +1795,59 @@ class AppState(context: Context) {
         return mf.hasWebPlayback || mf.hasExternalPlayback
     }
 
+    /** 431 原页反推嵌入播放页（源 1.1.4 公式）：
+     *  腾讯 txp iframe、优酷 player embed、爱奇艺 m 站
+     *  lite；已是 embed/lite 或反推不出保持原样。 */
+    private fun embedVariantOf(variant: UiVariant): UiVariant {
+        if (variant.webRoute in setOf("embed", "lite")) {
+            return variant
+        }
+        val platform = variant.webPlatform
+            .ifEmpty { variant.webAccountId }
+        val pageUrl = variant.webFallbackUrl
+            .ifEmpty { variant.webPlayUrl }
+        val embed = when (platform) {
+            "tencent" -> (Regex(
+                "/cover/[A-Za-z0-9]+/([A-Za-z0-9]+)\\.html",
+            ).find(pageUrl)?.groupValues?.get(1)
+                ?: Regex("[?&]vid=([A-Za-z0-9]+)")
+                    .find(pageUrl)?.groupValues?.get(1))
+                ?.let {
+                    "https://v.qq.com/txp/iframe/" +
+                        "player.html?vid=" + it +
+                        "&autoplay=true&show1080p=1"
+                }
+            "youku" -> Regex(
+                "v_show/id_([A-Za-z0-9%=_-]+?)" +
+                    "(?:\\.html|\\?|#|$)",
+            ).find(pageUrl)?.groupValues?.get(1)?.let {
+                "https://player.youku.com/embed/" + it +
+                    "?autoplay=true"
+            }
+            "iqiyi" -> Regex(
+                "iqiyi\\.com/(v_[A-Za-z0-9]+)\\.html",
+            ).find(pageUrl)?.groupValues?.get(1)?.let {
+                "https://m.iqiyi.com/" + it + ".html"
+            }
+            else -> null
+        } ?: return variant
+        val route = if (platform == "iqiyi") {
+            "lite"
+        } else {
+            "embed"
+        }
+        DiaryStore.add(
+            "431 embed嵌入页先保证能播 平台=" + platform +
+                " route=" + route,
+        )
+        return variant.copy(
+            webPlayUrl = embed,
+            webFallbackUrl = pageUrl,
+            webRoute = route,
+            webBorderless = route == "embed",
+        )
+    }
+
     /** 外部/网页变体统一发布：网页优先，外部兜底。 */
     private fun publishExternalOrWeb(
         drama: UiDrama,
@@ -1811,27 +1864,12 @@ class AppState(context: Context) {
             val moduleId = drama.source.ifEmpty {
                 moduleStore.currentSourceId
             }
-            // 426 先认 VIP 不走 embed：embed/lite 不认
-            // 会员免广告（仙逆171 广告15秒），有原播放页
-            // 直接原页取源进本地播放器，embed 不作兜底
-            val effective = if (
-                variant.webFallbackUrl.isNotEmpty() &&
-                variant.webRoute in setOf("embed", "lite")
-            ) {
-                DiaryStore.add(
-                    "426 VIP原页取源 平台=" +
-                        variant.webPlatform +
-                        " 跳过" + variant.webRoute,
-                )
-                variant.copy(
-                    webPlayUrl = variant.webFallbackUrl,
-                    webFallbackUrl = "",
-                    webRoute = "page",
-                    webBorderless = false,
-                )
-            } else {
-                variant
-            }
+            // 431 嵌入播放页先保证能播（主人拍板）：恢复
+            // TV 1.0.38 能播的 embed 路线。源 1.1.7+ 只给
+            // 原页，宿主按 1.1.4 同款公式从原页反推
+            // embed/lite（纯字符串零请求），原页留作
+            // fallback；截流只作增强，不挡 embed 画面。
+            val effective = embedVariantOf(variant)
             // 先认 VIP：播放前刷新账号状态，槽位缓存
             // 过期/为空时截流门控误判未认或漏放试看
             refreshAccountStatus(moduleId)

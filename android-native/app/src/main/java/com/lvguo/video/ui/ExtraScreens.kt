@@ -3144,23 +3144,18 @@ fun WebPlaybackScreen(
     // 官方控件遥控够不着，宿主补齐正常播放控件
     var posSec by remember { mutableIntStateOf(0) }
     var durSec by remember { mutableIntStateOf(0) }
-    // 1.0.4 无边框主路线（embed/lite）失败/超时回退原页一次
-    // 426 先认 VIP 不走 embed（手机+TV）：embed 分享
-    // 播放器不认会员免广告/黑屏，有原页直接开原播放
-    // 页，官方认会员后生成签名源截流进本地播放器；
-    // 原页不按无边框处理，藏 chrome+铺满照常注入
-    val directOriginal =
-        fallbackUrl.isNotEmpty() && fallbackUrl != url &&
-            route in setOf("embed", "lite")
+    // 431 嵌入播放页先保证能播：embed/lite 是主路线
+    // 直接开（TV 1.0.38 实证出画面），不再对调原页；
+    // 原页只作失败/超时兜底切一次。embed 铺满藏边框
     var currentUrl by remember(url) {
-        mutableStateOf(if (directOriginal) fallbackUrl else url)
+        mutableStateOf(url)
     }
     var fellBack by remember(url) {
-        mutableStateOf(directOriginal)
+        mutableStateOf(false)
     }
-    val effectiveBorderless = !directOriginal &&
-        (borderless || hints?.borderless == true ||
-            route == "embed" || hints?.route == "embed")
+    val effectiveBorderless =
+        borderless || hints?.borderless == true ||
+            route == "embed" || hints?.route == "embed"
     var customView by remember {
         mutableStateOf<android.view.View?>(null)
     }
@@ -3376,21 +3371,25 @@ fun WebPlaybackScreen(
         stallNonce++
         webVideoJs(reinjectJs)
     }
-    // 419 广告回退原页：embed 分享播放器放贴片广告
-    // （VIP 会话未被认免广告）时不等广告播完，立即
-    // 切原播放页主站路线；原页再放广告只切一次，
-    // 广告期静音铺满等结束，不循环切换
+    // 431 广告期不切原页：embed 广告由原生遮罩盖住
+    // +JS 静音等正片（playing 只认正片，遮罩广告期
+    // 不撤），切原页只会再看一轮广告。广告超 45 秒
+    // 仍无正片才回退原页一次，不循环切换
     LaunchedEffect(adSeen) {
-        if (adSeen && !fellBack && route == "embed" &&
+        if (adSeen && !fellBack &&
+            route in setOf("embed", "lite") &&
             fallbackUrl.isNotEmpty() &&
             fallbackUrl != currentUrl
         ) {
-            DiaryStore.add(
-                "网页播放广告回退原页 平台=" + platform +
-                    " route=" +
-                    route.ifEmpty { hints?.route ?: "" },
-            )
-            switchToFallback("广告")
+            kotlinx.coroutines.delay(45_000L)
+            if (!playing && !fellBack) {
+                DiaryStore.add(
+                    "网页播放广告超45秒回退原页 平台=" +
+                        platform + " route=" +
+                        route.ifEmpty { hints?.route ?: "" },
+                )
+                switchToFallback("广告超时")
+            }
         }
     }
     BackHandler {
@@ -3466,8 +3465,17 @@ fun WebPlaybackScreen(
             val elapsed = now - startedAt
             val progressStuck = loadProgress >= 50 &&
                 now - progressStuckSince >= 6000L
-            if (!fellBack && fallbackUrl.isNotEmpty() &&
-                (elapsed >= 9000L || progressStuck)
+            // 431 广告期不是卡死：遮罩静音等正片，
+            // 不按超时切原页；embed 出画面给足 20 秒
+            val stallLimit =
+                if (route in setOf("embed", "lite")) {
+                    20_000L
+                } else {
+                    9_000L
+                }
+            if (!adSeen && !fellBack &&
+                fallbackUrl.isNotEmpty() &&
+                (elapsed >= stallLimit || progressStuck)
             ) {
                 DiaryStore.add(
                     "网页播放主路线未播：平台=" + platform +
@@ -3478,7 +3486,7 @@ fun WebPlaybackScreen(
                     return@LaunchedEffect
                 }
             }
-            if (elapsed >= 16000L) {
+            if (elapsed >= 16000L && !adSeen) {
                 stalled = true
                 if (!autoReinjected) {
                     autoReinjected = true
