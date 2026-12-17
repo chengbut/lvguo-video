@@ -73,12 +73,12 @@
     {
       "id": "triple",
       "name": "triple",
-      "version": "1.1.4",
-      "description": "爱优腾源：选集只出官方真实集数不硬补，出画面铺满提示补齐，长久登录三端同步",
+      "version": "1.1.5",
+      "description": "爱优腾源：三槽位官方历史收藏追剧双向对账，老记录全量拉，只单个删除",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/triple.zip",
-      "sha256": "8adcbf55d88c858ef50a2ecc1ccd3e17e46b7339cebb3c50719192a7b36ece8f",
-      "size": 78426
+      "sha256": "7b7e561a74384db96669891b5d5f6bb3e756d76aafc661cbb8f346c66ea77697",
+      "size": 95385
     },
     {
       "id": "adult3",
