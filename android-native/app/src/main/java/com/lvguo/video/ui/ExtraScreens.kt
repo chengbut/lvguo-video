@@ -3169,6 +3169,24 @@ fun WebPlaybackScreen(
             },
         ) + "\n;" + (hints?.injectScript ?: "")
     }
+    // 1.1.4 播放诊断回报：8 秒后读源 __triplePlayDiag
+    // 进日记（videoWidth>0 且 rect=0=CSS 遮挡；=0=官方
+    // 未出画面/权益，走 fallback 原页），只观察不探活
+    androidx.compose.runtime.LaunchedEffect(currentUrl) {
+        kotlinx.coroutines.delay(8_000L)
+        webViewRef?.evaluateJavascript(
+            "JSON.stringify(window.__triplePlayDiag||null)",
+        ) { result ->
+            val diag = result?.trim()?.trim('"')
+                ?.replace("\\"", "\"").orEmpty()
+            if (diag.isNotEmpty() && diag != "null") {
+                DiaryStore.add(
+                    "网页播放出画面诊断 平台=" + platform +
+                        " " + diag.take(300),
+                )
+            }
+        }
+    }
     val reinjectJs = remember(injectJs) {
         "if(window.__lvguoKick){window.__lvguoKick(true);}" +
             "else{" + injectJs + "}"

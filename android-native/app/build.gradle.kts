@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 412 // 412 爱优腾播放出画面铺满控件
-        versionName = "2.9.15"
+        versionCode = 413 // 413 爱优腾播放出画面铺满控件合并TV
+        versionName = "2.9.16"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10032
-            versionName = "1.0.31"
+            versionCode = 10033
+            versionName = "1.0.32"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }
