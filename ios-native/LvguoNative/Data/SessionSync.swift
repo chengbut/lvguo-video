@@ -549,26 +549,21 @@ final class SessionSyncCoordinator {
 
     /// PBKDF2 放后台线程跑（60 万轮不卡登录界面）
     private nonisolated static func deriveWrapKey(
-        password: String, salt: Data, iterations: Int
+        password passphrase: String, salt: Data, iterations: Int
     ) async -> Data? {
         await Task.detached(priority: .userInitiated) {
-            var derived = Data(count: 32)
-            let passwordBytes: [Int8] = Array(password.utf8).map { Int8(bitPattern: $0) }
-            let status = derived.withUnsafeMutableBytes {
-                (derivedPointer: UnsafeMutableBufferPointer<UInt8>) in
-                salt.withUnsafeBytes {
-                    (saltPointer: UnsafeBufferPointer<UInt8>) in
-                    CCKeyDerivationPBKDF(
-                        CCPBKDFAlgorithm(kCCPBKDF2),
-                        passwordBytes, passwordBytes.count,
-                        saltPointer.baseAddress, salt.count,
-                        CCPseudoRandomAlgorithm(
-                            kCCPRFHmacAlgSHA256),
-                        UInt32(iterations),
-                        derivedPointer.baseAddress, derived.count)
-                }
-            }
-            return status == kCCSuccess ? derived : nil
+            var derived = [UInt8](repeating: 0, count: 32)
+            let passphraseBytes: [Int8] =
+                Array(passphrase.utf8).map { Int8(bitPattern: $0) }
+            let saltBytes: [UInt8] = Array(salt)
+            let status: Int32 = CCKeyDerivationPBKDF(
+                CCPBKDFAlgorithm(kCCPBKDF2),
+                passphraseBytes, passphraseBytes.count,
+                saltBytes, saltBytes.count,
+                CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                UInt32(iterations),
+                &derived, derived.count)
+            return status == kCCSuccess ? Data(derived) : nil
         }.value
     }
 
