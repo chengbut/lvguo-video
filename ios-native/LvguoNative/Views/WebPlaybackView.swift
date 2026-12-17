@@ -36,13 +36,62 @@ enum ModuleWebDataStore {
         return store
     }
 
-    /// 退出登录整库清空（cookie/缓存/本地存储全清）
+    /// 退出登录整库清空（cookie/缓存/本地存储全清）。
+    /// 只许单账号源/卸载用：爱优腾三平台共用一个
+    /// 模块库，退一家走 clear(moduleId:cookieDomains:)
+    /// 只清本平台，整库清会把另两家一起踢掉
     static func clear(moduleId: String) {
         let store = store(for: moduleId)
         store.removeData(
             ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
             modifiedSince: .distantPast
         ) {}
+    }
+
+    /// 按平台退出只清本平台（cookie 隔离）：只删
+    /// 域名命中 cookieDomains（等于/子域）的
+    /// cookie 与同域网站数据记录，另两家会话不动。
+    /// cookieDomains 为空不猜、不整库清（宁可留
+    /// 会话也不能误踢其他平台），调用方须传本
+    /// 平台声明域名
+    static func clear(
+        moduleId: String, cookieDomains: [String]
+    ) {
+        let normalized = cookieDomains.map {
+            $0.lowercased().trimmingCharacters(
+                in: CharacterSet(charactersIn: "."))
+        }.filter { !$0.isEmpty }
+        guard !normalized.isEmpty else { return }
+        func inScope(_ domain: String) -> Bool {
+            let domain = domain.lowercased()
+                .trimmingCharacters(
+                    in: CharacterSet(charactersIn: "."))
+            return normalized.contains {
+                domain == $0
+                    || domain.hasSuffix("." + $0)
+            }
+        }
+        let store = store(for: moduleId)
+        Task { @MainActor in
+            for cookie in await store.httpCookieStore
+                .allCookies()
+            where inScope(cookie.domain) {
+                await store.httpCookieStore
+                    .deleteCookie(cookie)
+            }
+            let records = await store.dataRecords(
+                ofTypes: WKWebsiteDataStore
+                    .allWebsiteDataTypes())
+            let mine = records.filter {
+                inScope($0.displayName)
+            }
+            if !mine.isEmpty {
+                await store.removeData(
+                    ofTypes: WKWebsiteDataStore
+                        .allWebsiteDataTypes(),
+                    for: mine)
+            }
+        }
     }
 }
 
@@ -101,7 +150,24 @@ struct WebPlaybackTarget: Identifiable {
     /// 登录中途不许被切走）、调用方已接回调才装
     var captureEnabled: Bool {
         ["tencent", "iqiyi", "youku"].contains(accountId)
+            && !needsRelogin
             && onCaptured != nil
+    }
+
+    /// 生效 UA：deviceFingerprint UA 优先（固定
+    /// 身份三端共用一个网页终端位，字段经
+    /// effectiveHints 可达且已过平台门控，串平台
+    /// hints 整段不认自然不取）；无指纹用源显式
+    /// UA（解析侧已用指纹 UA 补空），再无回默认
+    var effectiveUserAgent: String {
+        let hints = effectiveHints
+        let fingerprintUA = hints?.deviceFingerprint?
+            .userAgent ?? hints?
+            .sessionWarmDeviceFingerprint?.userAgent ?? ""
+        if !fingerprintUA.isEmpty { return fingerprintUA }
+        return userAgent.isEmpty
+            ? ModuleHostBridge.defaultUserAgent
+            : userAgent
     }
 
     /// 生效 hints：平台与账号槽位对不上时整段不认
@@ -191,6 +257,19 @@ struct WebPlaybackTarget: Identifiable {
            hints.sessionWarmAccountId != accountId {
             hints.sessionWarmEnabled = false
         }
+        // sessionWarm cookie 域名串平台过滤：声明
+        // 里混了别家域名只留本平台的，全串则整段
+        // 关 warm，注入不许把别家会话带进来
+        if hints.sessionWarmEnabled {
+            hints.sessionWarmCookieDomains =
+                WebStreamCapture.scopedCookieDomains(
+                    hints.sessionWarmCookieDomains,
+                    accountId: accountId,
+                    declaredOnly: true)
+            if hints.sessionWarmCookieDomains.isEmpty {
+                hints.sessionWarmEnabled = false
+            }
+        }
         if borderless || hints.borderless {
             hints.hideSelectors = []
             hints.hideChrome = false
@@ -209,6 +288,11 @@ struct WebPlaybackTarget: Identifiable {
             hints.hideChrome = false
             hints.lockScroll = false
             hints.fullscreen = false
+            // injectScript 多为铺满/藏边框类，无法
+            // 在宿主侧分类，需重登整段不执行，防
+            // 盖住登录入口/付费墙（重登后下次进
+            // 页再执行）
+            hints.injectScript = ""
         }
         return hints
     }
@@ -916,6 +1000,58 @@ enum WebNativeHintsScript {
         return template.replacingOccurrences(
             of: "__HINTS_JSON__", with: json)
     }
+
+    /// nativeHints.injectScript 执行包装（新口
+    /// 径）：脚本清洗在解析侧（限长/拒网络/存
+    /// 储/cookie/动态执行），本文件执行前再门
+    /// 控——只三平台账号槽位、只目标/回退主机
+    /// （及子域）、只主框架、每页一次；需重登
+    /// 时 effectiveHints 已清空整段不执行（铺
+    /// 满类脚本会盖登录入口）。任一门控不过回
+    /// nil 不注入。字段/清洗/解析在 ModuleModels
+    /// （WebNativeHints.injectScript）
+    static func injectScriptSource(
+        target: WebPlaybackTarget,
+        hints: WebNativeHints
+    ) -> String? {
+        let script = hints.injectScript
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        guard !script.isEmpty, script.count <= 32768,
+              !target.needsRelogin,
+              ["tencent", "iqiyi", "youku"]
+                  .contains(target.accountId),
+              hints.platform.isEmpty
+                  || hints.platform == target.accountId
+        else { return nil }
+        var hosts = Set<String>()
+        if let host = target.url.host {
+            hosts.insert(host.lowercased())
+        }
+        if let host = target.fallbackURL?.host {
+            hosts.insert(host.lowercased())
+        }
+        guard !hosts.isEmpty,
+              let data = try? JSONSerialization.data(
+                  withJSONObject: Array(hosts).sorted()),
+              let hostsJSON = String(
+                  data: data, encoding: .utf8)
+        else { return nil }
+        return """
+        (function(){try{
+        if(window.__lvguoHintsInject)return;
+        if(window.top!==window)return;
+        var host=(location.hostname||'').toLowerCase();
+        var allowed=\(hostsJSON).some(function(d){
+          return host===d||host.endsWith('.'+d);});
+        if(!allowed)return;
+        window.__lvguoHintsInject=1;
+        try{
+        \(script)
+        }catch(e){}
+        }catch(e){}})();
+        """
+    }
 }
 
 /// 爱优腾截流进原生播放器（179，用户定：改播放器
@@ -944,12 +1080,90 @@ enum WebStreamCapture {
         "talkingdata.com",
     ]
 
-    static func hostInScope(_ host: String?) -> Bool {
+    /// 单平台域名（cookie 隔离）：三平台共用一
+    /// 个模块库/截流通道，作用域必须按当前账号
+    /// 槽位收窄——旧版三家域全放行，腾讯页里混
+    /// 进爱奇艺 frame 也能截流/带 cookie 串台
+    static func domains(for accountId: String) -> [String] {
+        switch accountId {
+        case "tencent": return ["qq.com"]
+        case "iqiyi": return ["iqiyi.com", "qiyi.com"]
+        case "youku": return ["youku.com"]
+        default: return []
+        }
+    }
+
+    static func hostInScope(
+        _ host: String?, accountId: String
+    ) -> Bool {
         guard let host = host?.lowercased(),
               !host.isEmpty else { return false }
-        return platformDomains.contains {
+        return domains(for: accountId).contains {
             host == $0 || host.hasSuffix("." + $0)
         }
+    }
+
+    /// 源声明 cookieDomains 与本平台域求交：声明
+    /// 里混了别家域名一律剔除（源串了不认）。
+    /// declaredOnly=false 且求交为空时回落本平台
+    /// 域（源没声明/全串时仍有本平台口径）；
+    /// declaredOnly=true 时空就是空，调用方关功能
+    static func scopedCookieDomains(
+        _ declared: [String], accountId: String,
+        declaredOnly: Bool = false
+    ) -> [String] {
+        let mine = domains(for: accountId)
+        guard !mine.isEmpty else { return [] }
+        var seen = Set<String>()
+        let scoped = declared.compactMap {
+            raw -> String? in
+            let domain = raw.lowercased()
+                .trimmingCharacters(
+                    in: CharacterSet(charactersIn: "."))
+            guard !domain.isEmpty,
+                  mine.contains(where: {
+                      domain == $0
+                          || domain.hasSuffix("." + $0)
+                  }),
+                  seen.insert(domain).inserted
+            else { return nil }
+            return domain
+        }
+        if scoped.isEmpty, !declaredOnly {
+            return mine
+        }
+        return scoped
+    }
+
+    /// 试看标记（URL/清单文本）：命中即试看流，
+    /// 绝不切本地、不验流发请求，继续等正片。
+    /// 宁可误伤文件名带 preview 的正片留网页
+    /// （fail-closed），不许试看抢切进本地
+    static func hasTrialMarker(
+        url: URL?, playlist: String
+    ) -> Bool {
+        let markers = [
+            "trial", "preview", "试看", "shikan",
+            "trywatch", "try_see", "trysee",
+            "freeview", "free_view",
+        ]
+        if let url {
+            let text = url.absoluteString.lowercased()
+            if markers.contains(where: text.contains) {
+                return true
+            }
+        }
+        if !playlist.isEmpty {
+            // 清单只扫头尾各 64K：标记多在注释/
+            // 首尾分片名，全扫 700K 浪费
+            let head = playlist.prefix(65536)
+            let tail = playlist.suffix(65536)
+            let text = (head + tail).lowercased()
+            if markers.contains(where: text.contains) {
+                return true
+            }
+        }
+        return false
     }
 
     static func isAdHost(_ host: String) -> Bool {
@@ -1011,21 +1225,41 @@ enum WebStreamCapture {
     /// 模块 cookie 库里与流地址域名匹配的 cookie
     /// 串（VIP 会话随主流带进原生播放器）：只读
     /// 本机持久化库、不向平台发请求；串只进请求
-    /// 头内存，不落盘不进日记
+    /// 头内存，不落盘不进日记。双重收窄（cookie
+    /// 隔离）：cookie 域既要匹配流域名，又要落
+    /// 在本平台 cookieDomains∩平台域内——三平
+    /// 台共用一个库，只按流域名匹配时源声明串
+    /// 了/流域名在别家域下都会把别家会话带出去。
+    /// 流域名不在本平台域（CDN）自然回空，靠签
+    /// 名 URL 播，不硬带会话
     static func cookieHeader(
-        moduleId: String, url: URL
+        moduleId: String, url: URL,
+        accountId: String, cookieDomains: [String]
     ) async -> String {
-        guard let host = url.host?.lowercased()
+        guard let host = url.host?.lowercased(),
+              hostInScope(host, accountId: accountId)
         else { return "" }
+        // 源声明了 cookieDomains 就只认求交结果：
+        // 声明全是别家域名 = 串平台，整串不带，
+        // 不回落本平台域硬带会话；未声明才回落
+        let scoped = scopedCookieDomains(
+            cookieDomains, accountId: accountId,
+            declaredOnly: !cookieDomains.isEmpty)
+        guard !scoped.isEmpty else { return "" }
         let store = ModuleWebDataStore.store(
             for: moduleId).httpCookieStore
         var pairs: [String] = []
+        var seen = Set<String>()
         for cookie in await store.allCookies() {
             let domain = cookie.domain.lowercased()
                 .trimmingCharacters(
                     in: CharacterSet(charactersIn: "."))
             guard host == domain
-                    || host.hasSuffix("." + domain)
+                    || host.hasSuffix("." + domain),
+                  scoped.contains(where: {
+                      domain == $0
+                          || domain.hasSuffix("." + $0)
+                  })
             else { continue }
             if cookie.isSecure,
                url.scheme?.lowercased() != "https" {
@@ -1039,6 +1273,19 @@ enum WebStreamCapture {
                !url.path.hasPrefix(cookie.path) {
                 continue
             }
+            // 头注入防线：名/值带分号换行的一律
+            // 不拼进请求头；同名同域去重
+            guard !cookie.name.isEmpty,
+                  !cookie.name.contains(where: {
+                      $0 == ";" || $0 == "=" || $0 == " "
+                          || $0 == "\r" || $0 == "\n"
+                  }),
+                  !cookie.value.contains(where: {
+                      $0 == ";" || $0 == "\r" || $0 == "\n"
+                  }),
+                  seen.insert(
+                      domain + "|" + cookie.name).inserted
+            else { continue }
             pairs.append("\(cookie.name)=\(cookie.value)")
         }
         return pairs.joined(separator: "; ")
@@ -1106,6 +1353,12 @@ enum WebStreamVerifier {
         // 爱奇艺内嵌清单文本：EXTINF 总时长验正片，
         // 变体 url 作相对分片解析基准（官方页地址）
         if playlistText.contains("#EXTM3U") {
+            // 清单文本试看标记绝不切本地（桥入口
+            // 查过原始文本，转义还原前再查一遍，
+            // 防标记藏在转义层里漏过）
+            guard !WebStreamCapture.hasTrialMarker(
+                url: url, playlist: playlistText)
+            else { return nil }
             // JSON 转义还原（185 爱奇艺）：清单在
             // JSON 里换行是字面 \n，不还原整表
             // 是一行注释、切本地必黑屏横跳
@@ -1225,7 +1478,13 @@ enum WebStreamVerifier {
         url: URL, headers: [String: String], depth: Int
     ) async -> Parsed? {
         guard let text = await fetchText(url, headers: headers),
-              text.contains("#EXTM3U") else { return nil }
+              text.contains("#EXTM3U"),
+              // 拉回的清单/最高档变体地址带试看
+              // 标记绝不切本地（桥入口只查得到
+              // 原始地址，变体地址在这里才露面）
+              !WebStreamCapture.hasTrialMarker(
+                  url: url, playlist: text)
+        else { return nil }
         var parsed = Parsed(
             duration: extinfSum(text),
             height: maxResolutionHeight(text),
@@ -1474,16 +1733,48 @@ enum WebStreamVerifier {
 /// video/audio（长正片豁免、90 秒上限、事件
 /// 重静音），VIP 主流无广告时哨兵不触发
 enum WebStreamCaptureScript {
-    static let source = #"""
+    /// 按当前平台生成 hook（cookie/截流隔离）：
+    /// 只进本平台域 frame，别家 frame 不装 hook、
+    /// 不回报流；原生桥再按账号槽位复验
+    static func source(accountId: String) -> String {
+        let domains = WebStreamCapture.domains(
+            for: accountId)
+        let list = domains.map { "'\($0)'" }
+            .joined(separator: ",")
+        return template.replacingOccurrences(
+            of: "__PLATFORM_DOMAINS__", with: list)
+    }
+
+    private static let template = #"""
 (function(){
 try{
 if(window.__lvguoStreamHook)return;
 var host0=(location.hostname||'').toLowerCase();
-var inScope=['qq.com','iqiyi.com','qiyi.com','youku.com'].some(function(d){
+var inScope=[__PLATFORM_DOMAINS__].some(function(d){
   return host0===d||host0.endsWith('.'+d);});
 if(!inScope)return;
 window.__lvguoStreamHook=true;
 var seen={},adMuted=false,adGone=0,adStart=0,muteCool=0;
+function trialHere(){
+  // 试看标记只看播放器容器内文案（全页扫会
+  // 被简介/评论里的「试看」误伤正片）；命中
+  // 宿主按试看处理：短流不切本地、不写历史，
+  // 继续等正片。只回布尔，不回页面内容
+  try{
+    var scopes=document.querySelectorAll(
+      '[class*="player"],[class*="txp"],'+
+      '[id*="player"],[class*="pay"],'+
+      '[class*="vip"],[class*="trial"]');
+    for(var j=0;j<scopes.length&&j<24;j++){
+      var tx=(scopes[j].innerText||'').slice(0,800);
+      if(/(试看|开通.{0,8}看全集|登录.{0,8}看全集|会员.{0,8}看全集)/
+          .test(tx))return true;
+      var cls=String(scopes[j].className||'');
+      if(/trial|preview/i.test(cls))return true;
+    }
+  }catch(e){}
+  return false;
+}
 function posDur(){
   var pos=0,dur=0;
   try{
@@ -1494,7 +1785,7 @@ function posDur(){
         dur=d;pos=vs[i].currentTime||0;}
     }
   }catch(e){}
-  return {pos:pos,dur:dur};
+  return {pos:pos,dur:dur,trial:trialHere()};
 }
 function hashText(t){
   var h=5381;
@@ -1514,7 +1805,7 @@ function report(url,playlist){
     window.webkit.messageHandlers.lvguoStream.postMessage(
       {url:url||'',playlist:playlist||'',
        base:String(location.href||'').slice(0,512),
-       pos:pd.pos,dur:pd.dur});
+       pos:pd.pos,dur:pd.dur,trial:!!pd.trial});
   }catch(e){}
 }
 function clean(t){
@@ -1847,6 +2138,7 @@ setInterval(function(){
       lastTimePos=pd.pos;
       window.webkit.messageHandlers.lvguoStream.postMessage(
         {event:'time',pos:pd.pos,dur:pd.dur,
+         trial:!!pd.trial,
          base:String(location.href||'').slice(0,512)});
     }
   }catch(e){}
@@ -1897,6 +2189,23 @@ function bestVideo(){
   }
   return best;
 }
+function trialHere(){
+  try{
+    var scopes=document.querySelectorAll(
+      '[class*="player"],[class*="txp"],'+
+      '[id*="player"],[class*="pay"],'+
+      '[class*="vip"],[class*="trial"]');
+    for(var j=0;j<scopes.length&&j<24;j++){
+      var tx=(scopes[j].innerText||'').slice(0,800);
+      if(/(试看|开通.{0,8}看全集|登录.{0,8}看全集|会员.{0,8}看全集)/
+          .test(tx))return true;
+      if(/trial|preview/i.test(
+          String(scopes[j].className||'')))
+        return true;
+    }
+  }catch(e){}
+  return false;
+}
 function send(event,force){
   try{
     var v=bestVideo();
@@ -1908,7 +2217,8 @@ function send(event,force){
     lastSent=now;lastPos=v.currentTime||0;
     window.webkit.messageHandlers.lvguoProgress
       .postMessage({event:event,
-        pos:v.currentTime||0,dur:v.duration||0});
+        pos:v.currentTime||0,dur:v.duration||0,
+        trial:trialHere()});
   }catch(e){}
 }
 document.addEventListener('playing',function(){
@@ -2390,6 +2700,24 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                         injectionTime: .atDocumentStart,
                         forMainFrameOnly: true))
             }
+            // nativeHints.injectScript（新口径）：
+            // 门控在 injectScriptSource（域名/主
+            // 框架/每页一次/需重登不执行），只主
+            // 框架 documentStart 注入；日记只记
+            // 长度不记脚本内容
+            if let inject = WebNativeHintsScript
+                .injectScriptSource(
+                    target: target, hints: hints) {
+                configuration.userContentController
+                    .addUserScript(WKUserScript(
+                        source: inject,
+                        injectionTime: .atDocumentStart,
+                        forMainFrameOnly: true))
+                DiaryStore.shared.add(
+                    "nativeHints injectScript已装 平台="
+                        + target.accountId
+                        + " 长\(hints.injectScript.count)")
+            }
             // preloadUrls 只 TLS 预热不打接口；
             // sessionWarm 靠与登录共用的持久化
             // cookie 库天然满足（只注入不探活，
@@ -2422,14 +2750,15 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // 截流 hook：document-start 进每 frame
             // （含跨域 iframe，腾讯 txp/优酷播放器
             // 常在子 frame 发取流请求），赶在官方
-            // JS 发请求前装好；JS 侧按三家域收窄，
-            // 原生桥再验 frame origin
+            // JS 发请求前装好；JS 侧只进本平台域，
+            // 原生桥再按账号槽位验 frame origin
             configuration.userContentController
                 .add(context.coordinator,
                      name: "lvguoStream")
             configuration.userContentController
                 .addUserScript(WKUserScript(
-                    source: WebStreamCaptureScript.source,
+                    source: WebStreamCaptureScript.source(
+                        accountId: target.accountId),
                     injectionTime: .atDocumentStart,
                     forMainFrameOnly: false))
             DiaryStore.shared.add(
@@ -2449,10 +2778,9 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 forMainFrameOnly: false))
         let webView = WKWebView(
             frame: .zero, configuration: configuration)
-        // UA 与登录/模块取流一致，会话指纹不分叉
-        webView.customUserAgent = target.userAgent.isEmpty
-            ? ModuleHostBridge.defaultUserAgent
-            : target.userAgent
+        // UA 与登录/模块取流一致，会话指纹不分叉；
+        // deviceFingerprint UA 可达时优先（固定身份）
+        webView.customUserAgent = target.effectiveUserAgent
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         // 锁滚动只认 hints.lockScroll 且非需重登
@@ -2512,6 +2840,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 forName: "lvguoProgress")
         // 关页补报最后进度（181）：JS pause 回报
         // 可能赶不上拆除，宿主存的最后位置兜底
+        coordinator.markDismantled()
         coordinator.flushProgress()
         uiView.stopLoading()
         // 关页即停声（含跨域 iframe，181）：主
@@ -2563,6 +2892,15 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         private var captureWebDuration = 0.0
         private var captureRejectLogged = false
         private var captureFirstAt: Date?
+        /// 试看状态：页内试看标记/试看时长（秒）。
+        /// 试看流绝不切本地、不写历史，继续等正
+        /// 片；正片时长确认后清掉
+        private var trialPageSeen = false
+        private var trialWebDuration = 0.0
+        private var trialLogged = false
+        /// 已拆除标记：切原生后网页页没被撤下 =
+        /// 调用方没接管，超时回网页播放不黑屏
+        private var dismantled = false
         /// 网页进度回写节流（181）：位置变化
         /// >=4 秒或距上次 >=10 秒才回调落历史
         private var lastProgressPos = -1.0
@@ -2598,6 +2936,98 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 <= max(reference * 0.25, 120)
         }
 
+        /// 试看时长上限（秒）：三家试看多在
+        /// 209–360 秒，取 420 封顶。无可信预期
+        /// 时长时 <=420 一律按试看嫌疑处理（不
+        /// 切本地、不写历史、等正片），真短集留
+        /// 网页播也不误切
+        static let trialDurationCap = 420.0
+        /// 无预期时可直接认正片的时长下限：试看
+        /// 很少给到 15 分钟；420–900 之间要网页
+        /// 正片时长佐证+延长观察才切
+        static let fullDurationFloor = 900.0
+
+        /// 可信预期时长：<=420 的预期多半是被试
+        /// 看污染的历史时长（试看 209 写进历史
+        /// 后又被当预期，试看与它吻合、正片反被
+        /// 拒），不作参考按未知处理
+        static func effectiveExpected(
+            _ target: WebPlaybackTarget?
+        ) -> Double {
+            guard let expected = target?.expectedDuration,
+                  expected > trialDurationCap
+            else { return 0 }
+            return expected
+        }
+
+        func markDismantled() {
+            dismantled = true
+        }
+
+        /// 候选可否切本地（试看过滤总闸，入池与
+        /// 发布双查）：标记流已在桥入口拒掉，这里
+        /// 查时长口径——有可信预期须吻合；无预期
+        /// 短流不切、中长流须网页正片时长佐证且
+        /// 页内无试看标记；与已知试看时长吻合的
+        /// 一律不切。返回 false = 继续等正片
+        private func publishable(
+            _ candidate: CapturedStreamCandidate,
+            target: WebPlaybackTarget
+        ) -> Bool {
+            let dur = candidate.duration
+            guard dur > 100 else { return false }
+            // 页内试看标记在场：与已知试看时长吻合
+            // 的流任何长度都不切；中短流（<900）除非
+            // 明显长于已知试看时长（正片到了）也不切
+            // ——有预期时长时短集试看与预期容差内
+            // 吻合旧版会抢切，试看绝不切本地
+            if trialPageSeen {
+                if trialWebDuration > 100,
+                   Self.durationMatches(
+                       dur, reference: trialWebDuration) {
+                    return false
+                }
+                if dur < Self.fullDurationFloor,
+                   !(trialWebDuration > 100
+                     && dur > trialWebDuration * 1.5) {
+                    return false
+                }
+            }
+            let expected = Self.effectiveExpected(target)
+            if expected > 0 {
+                return Self.durationMatches(
+                    dur, reference: expected)
+            }
+            if dur <= Self.trialDurationCap {
+                return false
+            }
+            if trialWebDuration > 100,
+               dur < Self.fullDurationFloor,
+               Self.durationMatches(
+                   dur, reference: trialWebDuration) {
+                return false
+            }
+            // 明显长于已知试看时长 = 正片到了，
+            // 不再等网页时长佐证（网页还停在试
+            // 看画面时正片流先到）
+            if trialWebDuration > 100,
+               dur > trialWebDuration * 1.5 {
+                return true
+            }
+            if dur >= Self.fullDurationFloor {
+                return true
+            }
+            // 420–900 无预期：页内有试看标记不切；
+            // 网页正片时长须已确认且与流吻合
+            // （网页时长本身过了试看过滤才进
+            // captureWebDuration），无佐证不抢切
+            if trialPageSeen { return false }
+            return captureWebDuration
+                > Self.trialDurationCap
+                && Self.durationMatches(
+                    dur, reference: captureWebDuration)
+        }
+
         /// 网页正片进度（181）：位置允许减小
         /// （用户在网页里回拖/重播，旧版只增不
         /// 减，续播点永远钉在最远处）；时长与
@@ -2605,7 +3035,8 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         /// 不进续播点也不写历史。节流后回调
         /// onWebProgress 落历史
         func noteWebProgress(
-            pos: Double, dur: Double, force: Bool
+            pos: Double, dur: Double, force: Bool,
+            trial: Bool = false
         ) {
             // 页内回报净化（181 合并核验）：inf/NaN
             // 时长旧守门放行（inf>100 且 pos<=inf），
@@ -2614,10 +3045,45 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             let dur = sanitizedSeconds(dur)
             guard dur > 100, pos <= dur + 5
             else { return }
-            if let target, target.expectedDuration > 100,
-               !Self.durationMatches(
-                   dur, reference: target.expectedDuration) {
+            let expected = Self.effectiveExpected(target)
+            // 试看过滤（不错写历史）：与可信预期
+            // 差大、页内试看标记且时长不够正片、
+            // 无预期时短时长（试看 209 秒旧版直接
+            // 当正片写历史+当截流佐证抢切）一律
+            // 只记试看时长，不进续播点/历史
+            let trialSuspect: Bool
+            if trial, dur < Self.fullDurationFloor {
+                // 页内试看标记 + 中短时长：即使与
+                // 预期容差内吻合也按试看（短集试看
+                // 不写历史、不作截流佐证）
+                trialSuspect = true
+            } else if expected > 0 {
+                trialSuspect = !Self.durationMatches(
+                    dur, reference: expected)
+            } else if trial {
+                trialSuspect = dur < Self.fullDurationFloor
+            } else {
+                trialSuspect = dur <= Self.trialDurationCap
+            }
+            if trialSuspect {
+                if trial { trialPageSeen = true }
+                trialWebDuration = max(
+                    trialWebDuration, dur)
+                if !trialLogged {
+                    trialLogged = true
+                    DiaryStore.shared.add(
+                        "网页试看时长\(safeSecondsInt(dur))秒"
+                            + "不写历史不作截流佐证，"
+                            + "等正片 平台="
+                            + (target?.accountId ?? ""))
+                }
                 return
+            }
+            // 正片时长确认：清试看状态，后续候选
+            // 按正片口径判定
+            if dur > Self.trialDurationCap {
+                trialPageSeen = false
+                trialWebDuration = 0
             }
             // 页内换集嫌疑（181）：时长大变且位置
             // 回到开头，清截流池按新集重新截，
@@ -2649,7 +3115,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
 
         /// 关页补报最后已知进度（181）
         func flushProgress() {
-            guard captureWebDuration > 100,
+            // captureWebDuration 只存过试看过滤的
+            // 正片时长；再卡一道上限，试看进度
+            // 关页也不补写历史
+            guard captureWebDuration
+                    > Self.trialDurationCap,
                   captureWebPosition > 0,
                   let onWebProgress = target?.onWebProgress
             else { return }
@@ -2699,7 +3169,9 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 noteWebProgress(
                     pos: pos, dur: dur,
                     force: event == "pause"
-                        || event == "ended")
+                        || event == "ended",
+                    trial: (body["trial"] as? Bool)
+                        ?? false)
                 return
             }
             guard message.name == "lvguoNativeHints",
@@ -2736,6 +3208,13 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             captureSeen = []
             captureFirstAt = nil
             captureRejectLogged = false
+            // 发布标记一并清（旧版不清：切过原生
+            // 又回网页/刷新后截流永久关闭）；试看
+            // 状态按新页重新判定
+            capturePublished = false
+            trialPageSeen = false
+            trialWebDuration = 0
+            trialLogged = false
             // 网页进度不清（181）：刷新/回退原页
             // 还是同一集，清掉后截流续播点退回
             // 历史旧点；换集由 noteWebProgress
@@ -2757,10 +3236,16 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             let frameHost = message.frameInfo.request.url?
                 .host
                 ?? message.frameInfo.securityOrigin.host
-            guard WebStreamCapture.hostInScope(frameHost),
+            // origin 按当前平台收窄（cookie/截流
+            // 隔离）：别家 frame/base 一律不认，
+            // 旧版三家域全放行可串台截流
+            guard WebStreamCapture.hostInScope(
+                      frameHost,
+                      accountId: target.accountId),
                   let base = body["base"] as? String,
                   WebStreamCapture.hostInScope(
-                      URL(string: base)?.host)
+                      URL(string: base)?.host,
+                      accountId: target.accountId)
             else { return }
             let pos = (body["pos"] as? NSNumber)?
                 .doubleValue ?? 0
@@ -2768,8 +3253,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 .doubleValue ?? 0
             // 进度统一走 noteWebProgress（181）：
             // 允许回拖减小、预期时长过滤、回写
-            // 历史；旧版只增不减钉死最远点
-            noteWebProgress(pos: pos, dur: dur, force: false)
+            // 历史；旧版只增不减钉死最远点。试看
+            // 标记一并传，试看进度不写历史
+            noteWebProgress(
+                pos: pos, dur: dur, force: false,
+                trial: (body["trial"] as? Bool) ?? false)
             if (body["event"] as? String) == "time" {
                 return
             }
@@ -2797,6 +3285,21 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             guard streamURL != nil
                     || playlist.contains("#EXTM3U")
             else { return }
+            // 试看标记流绝不切本地：不入池、不验
+            // 流发请求（防风控），继续等正片流；
+            // 同址去重不占位，正片换址照常进来
+            if WebStreamCapture.hasTrialMarker(
+                url: streamURL, playlist: playlist) {
+                trialPageSeen = true
+                if !trialLogged {
+                    trialLogged = true
+                    DiaryStore.shared.add(
+                        "截流命中试看标记流，不切本地"
+                            + "等正片 平台="
+                            + target.accountId)
+                }
+                return
+            }
             // 去重键带清单内容哈希（181）：同长
             // 不同档/不同集清单不互吞
             let playlistHash = playlist.isEmpty ? ""
@@ -2822,21 +3325,31 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 return
             }
             let referer = webView?.url ?? target.url
-            let userAgent = target.userAgent.isEmpty
-                ? ModuleHostBridge.defaultUserAgent
-                : target.userAgent
+            // 验流/本地播放请求头 UA 与网页同一
+            // 指纹 UA，会话指纹不分叉
+            let userAgent = target.effectiveUserAgent
             let moduleId = target.moduleId
             Task { [weak self] in
                 var headers = [
                     "Referer": referer.absoluteString,
                     "User-Agent": userAgent,
                 ]
-                let cookie = await WebStreamCapture
-                    .cookieHeader(
-                        moduleId: moduleId,
-                        url: streamURL ?? referer)
-                if !cookie.isEmpty {
-                    headers["Cookie"] = cookie
+                // Cookie 只带给流域名本身（cookie
+                // 隔离）：内嵌清单无流域名时不带——
+                // 旧版按 referer 取 cookie 塞进清单
+                // 变体头，引擎拉分片时把会话发给任
+                // 意 CDN 域。清单靠签名分片播
+                if let streamURL {
+                    let cookie = await WebStreamCapture
+                        .cookieHeader(
+                            moduleId: moduleId,
+                            url: streamURL,
+                            accountId: target.accountId,
+                            cookieDomains:
+                                target.cookieDomains)
+                    if !cookie.isEmpty {
+                        headers["Cookie"] = cookie
+                    }
                 }
                 let candidate = await WebStreamVerifier
                     .verify(
@@ -2871,37 +3384,79 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             }
             // 预期时长判定（181）：计划/历史/文案
             // 给的本集时长与流差太远 = 认错正片
-            // （合集/下一集预加载/长预告），拒；
-            // 旧版只看 >100 秒，长视频全放行
-            if target.expectedDuration > 100,
+            // （合集/下一集预加载/长预告/试看），
+            // 拒；旧版只看 >100 秒，长视频全放行。
+            // 预期 <=420 视为被试看污染的历史不
+            // 作参考（effectiveExpected）
+            let expected = Self.effectiveExpected(target)
+            if expected > 0,
                !Self.durationMatches(
                    candidate.duration,
-                   reference: target.expectedDuration) {
-                if !captureRejectLogged {
-                    captureRejectLogged = true
+                   reference: expected) {
+                if !trialLogged {
+                    trialLogged = true
                     DiaryStore.shared.add(
                         "截流时长与预期不吻合 流="
                             + "\(safeSecondsInt(candidate.duration))秒"
                             + " 预期="
-                            + "\(safeSecondsInt(target.expectedDuration))秒"
-                            + "，留网页播放")
+                            + "\(safeSecondsInt(expected))秒"
+                            + "，不切本地等正片")
                 }
                 return
             }
-            if captureWebDuration > 100,
+            // 无可信预期时短流按试看拒（试看 209
+            // 秒旧版与网页试看时长互证抢切本地，
+            // 进本地后播完试看就卡死无下一集）
+            if expected == 0,
+               candidate.duration
+                   <= Self.trialDurationCap {
+                if !trialLogged {
+                    trialLogged = true
+                    DiaryStore.shared.add(
+                        "截流短流\(safeSecondsInt(candidate.duration))秒"
+                            + "无预期时长佐证，按试看"
+                            + "不切本地等正片 平台="
+                            + target.accountId)
+                }
+                return
+            }
+            // 与已知试看时长吻合任何长度不入池
+            // （长试看 >900 旧版入池后发布总闸
+            // dur>=900 直接放行抢切）
+            if trialWebDuration > 100,
+               Self.durationMatches(
+                   candidate.duration,
+                   reference: trialWebDuration) {
+                return
+            }
+            // 网页正片时长不吻合拒（截到别的视
+            // 频）；但流明显长于网页时长时网页
+            // 多半是未标记的长试看，正片流不许
+            // 被它反杀，降级网页时长为试看记录
+            if captureWebDuration
+                   > Self.trialDurationCap,
                !Self.durationMatches(
                    candidate.duration,
                    reference: captureWebDuration) {
-                if !captureRejectLogged {
-                    captureRejectLogged = true
-                    DiaryStore.shared.add(
-                        "截流时长不吻合 流="
-                            + "\(safeSecondsInt(candidate.duration))秒"
-                            + " 网页="
-                            + "\(safeSecondsInt(captureWebDuration))秒"
-                            + "，留网页播放")
+                if candidate.duration
+                    > captureWebDuration * 1.4 {
+                    trialWebDuration = max(
+                        trialWebDuration,
+                        captureWebDuration)
+                    captureWebDuration = 0
+                    captureWebPosition = 0
+                } else {
+                    if !captureRejectLogged {
+                        captureRejectLogged = true
+                        DiaryStore.shared.add(
+                            "截流时长不吻合 流="
+                                + "\(safeSecondsInt(candidate.duration))秒"
+                                + " 网页="
+                                + "\(safeSecondsInt(captureWebDuration))秒"
+                                + "，留网页播放")
+                    }
+                    return
                 }
-                return
             }
             let duplicate = capturedCandidates.contains {
                 $0.variant.url == candidate.variant.url
@@ -2941,9 +3496,20 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             let hasHigh = capturedCandidates.contains {
                 $0.isManifest && $0.variant.quality >= 1080
             }
-            let delay = hasHigh
+            var delay = hasHigh
                 ? min(1.5, max(0.3, 8 - elapsed))
                 : min(4.0, max(0.3, 8 - elapsed))
+            // 无可信预期且池里只有中长流（420–
+            // 900）：延长观察到首候选后 15 秒，
+            // 给正片流/网页正片时长确认留窗口，
+            // 防试看后段/长试看抢切；发布时再过
+            // publishable 总闸
+            if Self.effectiveExpected(target) == 0,
+               !capturedCandidates.contains(where: {
+                   $0.duration >= Self.fullDurationFloor
+               }) {
+                delay = max(delay, 15 - elapsed)
+            }
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + delay
             ) { [weak self] in
@@ -2964,13 +3530,11 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             guard !capturePublished,
                   let onCaptured = target.onCaptured
             else { return }
+            // 发布再过试看总闸（入池后试看标记/
+            // 网页时长可能才到）：不过闸的不切，
+            // 池里留着等正片/佐证，不误切不错杀
             var pool = capturedCandidates.filter {
-                Self.durationMatches(
-                    $0.duration,
-                    reference: target.expectedDuration)
-                    && Self.durationMatches(
-                        $0.duration,
-                        reference: captureWebDuration)
+                publishable($0, target: target)
             }
             if pool.contains(where: { $0.isManifest }) {
                 pool = pool.filter { $0.isManifest }
@@ -3009,7 +3573,34 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 }
             }
             pool = deduped
-            guard let best = pool.first else { return }
+            guard let best = pool.first,
+                  best.variant.url != nil
+                      || !(best.variant.playlistText
+                          ?? "").isEmpty
+            else {
+                // 候选都在等佐证/正片：60 秒内每
+                // 5 秒复查一次（网页正片时长确认
+                // 后即可切），超时留网页播放不横跳
+                if !capturedCandidates.isEmpty,
+                   let firstAt = captureFirstAt,
+                   Date().timeIntervalSince(firstAt)
+                       < 60 {
+                    capturePublishToken += 1
+                    let token = capturePublishToken
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 5
+                    ) { [weak self] in
+                        guard let self,
+                              token
+                                  == self.capturePublishToken,
+                              !self.capturePublished
+                        else { return }
+                        self.publishCaptured(
+                            target: target)
+                    }
+                }
+                return
+            }
             capturePublished = true
             // 续播点净化（181 合并核验）：>1 秒才
             // 续播（片头零点不跳），非有限/超时长
@@ -3062,6 +3653,33 @@ private struct WebPlaybackWebView: UIViewRepresentable {
                 stopAllMedia(in: webView)
             }
             onCaptured(request)
+            // 失败回网页：调用方正常接管会先撤下
+            // 网页页（dismantle）；6 秒后网页页还
+            // 在 = 原生页没接上（呈现被守卫吞掉
+            // 等），恢复网页播放并重开截流，不留
+            // 停声黑屏。选集/连播由调用方 session
+            // 承接（详情/历史 makeCapturedSession
+            // + resolveCapturedEpisode 已接）
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 6
+            ) { [weak self] in
+                guard let self, !self.dismantled,
+                      self.capturePublished,
+                      let webView = self.webView
+                else { return }
+                DiaryStore.shared.add(
+                    "截流切原生未被接管，回网页播放"
+                        + " 平台=" + target.accountId)
+                self.resetCapture()
+                webView.evaluateJavaScript(
+                    "document.querySelectorAll('video')"
+                        + ".forEach(function(v){"
+                        + "try{v.muted=false;"
+                        + "var p=v.play();"
+                        + "if(p&&p.catch)p.catch("
+                        + "function(){});}catch(e){}});",
+                    completionHandler: nil)
+            }
         }
 
         private static func captureHash(_ url: URL) -> String {
@@ -3146,28 +3764,47 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         }
 
         /// 主框架导航域名收束（181）：只放行目标/
-        /// 回退主机、三平台域、源声明 cookie 域
+        /// 回退主机、本平台域、本平台 cookie 域
         /// 与常见登录域；广告/劫持跳转到陌生域
         /// 拦下留页内。子 frame 不收束（播放器/
         /// CDN iframe 域杂，拦了播不了），只拦
-        /// 非 http(s) scheme 拉起外部 App
+        /// 非 http(s) scheme 拉起外部 App。平台
+        /// 域按当前账号收窄（cookie 隔离）：旧版
+        /// 三家全放行+源声明 cookie 域照单全收，
+        /// 腾讯页能主框架跳爱奇艺带会话串台
         private func mainFrameHostAllowed(
             _ host: String?
         ) -> Bool {
             guard let host = host?.lowercased(),
                   !host.isEmpty else { return false }
-            var suffixes = WebStreamCapture.platformDomains
+            var suffixes: [String] = []
             suffixes += ["alipay.com", "apple.com"]
             if let target {
+                suffixes += WebStreamCapture.domains(
+                    for: target.accountId)
                 if let targetHost = target.url.host {
                     suffixes.append(targetHost.lowercased())
                 }
                 if let fallbackHost = target.fallbackURL?.host {
                     suffixes.append(fallbackHost.lowercased())
                 }
-                suffixes += target.cookieDomains.map {
-                    $0.lowercased().trimmingCharacters(
-                        in: CharacterSet(charactersIn: "."))
+                // 三平台只认与本平台求交后的声明
+                // 域；通用单账号源声明域照认（无
+                // 串平台问题，登录常跨域）
+                if WebStreamCapture.domains(
+                    for: target.accountId).isEmpty {
+                    suffixes += target.cookieDomains.map {
+                        $0.lowercased()
+                            .trimmingCharacters(
+                                in: CharacterSet(
+                                    charactersIn: "."))
+                    }
+                } else {
+                    suffixes += WebStreamCapture
+                        .scopedCookieDomains(
+                            target.cookieDomains,
+                            accountId: target.accountId,
+                            declaredOnly: true)
                 }
                 // 通用源（非三平台）：目标主机同注册
                 // 域子站放行（登录/播放常跨子域），

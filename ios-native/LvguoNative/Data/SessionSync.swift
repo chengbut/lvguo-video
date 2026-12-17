@@ -179,14 +179,159 @@ final class SessionSyncCoordinator: ObservableObject {
         }
     }
 
-    /// 已缓存的平台 cookie 域名（退出清 cookie 共用）
-    func cachedCookieDomains(
+    /// 已缓存的平台 cookie 域名（退出清 cookie 共用；
+    /// 只读 UserDefaults，nonisolated 供 provider
+    /// 退出路径同步取用）
+    nonisolated func cachedCookieDomains(
         moduleId: String, slotId: String
     ) -> [String] {
         let cache = (UserDefaults.standard
             .dictionary(forKey: "sessionSyncCookieDomains")
             ?? [:]).compactMapValues { $0 as? [String] }
         return cache[moduleId + ":" + slotId] ?? []
+    }
+
+    /// 域名归一（小写、去首尾点/空白）
+    private nonisolated static func normalizedDomain(
+        _ raw: String
+    ) -> String {
+        raw.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(
+                in: CharacterSet(charactersIn: "."))
+    }
+
+    /// 域名是否在本平台声明域树内：精确、子域、
+    /// 或声明域的父域（.iqiyi.com 的 cookie 对
+    /// www.iqiyi.com 同样生效，退出不清父域就残
+    /// 留；注入目标为父域同理）。兄弟域/外域不
+    /// 命中，防串平台；父域须带点，防 .com 类
+    /// 泛域被误删/误种
+    private nonisolated static func domainInTree(
+        _ domain: String, declared: [String]
+    ) -> Bool {
+        let value = normalizedDomain(domain)
+        guard !value.isEmpty else { return false }
+        return declared.contains { raw in
+            let base = normalizedDomain(raw)
+            guard !base.isEmpty else { return false }
+            return value == base
+                || value.hasSuffix("." + base)
+                || (value.contains(".")
+                    && base.hasSuffix("." + value))
+        }
+    }
+
+    /// 待清 cookie 账本（墓碑/退出清失败重试）：
+    /// module:slot → 本平台域名表，只存域名不存
+    /// cookie 值；回前台拉取前重试，成功才销账
+    private var pendingCookieClears: [String: [String]] {
+        get {
+            (UserDefaults.standard.dictionary(
+                forKey: "sessionSyncPendingCookieClears")
+                ?? [:]).compactMapValues {
+                    $0 as? [String]
+                }
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue,
+                forKey: "sessionSyncPendingCookieClears")
+        }
+    }
+
+    private func notePendingCookieClear(
+        moduleId: String, slotId: String,
+        domains: [String]
+    ) {
+        guard !domains.isEmpty else { return }
+        var pending = pendingCookieClears
+        pending[moduleId + ":" + slotId] = domains
+        pendingCookieClears = pending
+    }
+
+    private func dropPendingCookieClear(
+        moduleId: String, slotId: String
+    ) {
+        var pending = pendingCookieClears
+        if pending.removeValue(
+            forKey: moduleId + ":" + slotId) != nil {
+            pendingCookieClears = pending
+        }
+    }
+
+    /// 退出/墓碑清本平台 cookie（provider 退出与
+    /// 导入共用）：只删声明域树内 cookie，失败
+    /// 记待重试账本并回 false，调用方不假报清净
+    @discardableResult
+    func clearPlatformCookies(
+        moduleId: String, slotId: String,
+        domains: [String]
+    ) async -> Bool {
+        var seen = Set<String>()
+        let normalized = domains
+            .map(Self.normalizedDomain)
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !normalized.isEmpty else {
+            DiaryStore.shared.add(
+                "会话同步清 cookie：模块 \(moduleId) 平台 \(slotId) 无声明域名，未清网页 cookie")
+            return false
+        }
+        let cleared = await clearCookies(
+            domains: normalized, moduleId: moduleId)
+        if cleared {
+            dropPendingCookieClear(
+                moduleId: moduleId, slotId: slotId)
+        } else {
+            notePendingCookieClear(
+                moduleId: moduleId, slotId: slotId,
+                domains: normalized)
+            DiaryStore.shared.add(
+                "会话同步清 cookie：模块 \(moduleId) 平台 \(slotId) 清理未净，已记待重试")
+        }
+        return cleared
+    }
+
+    /// 回前台/拉取前重试待清 cookie：本机源已是
+    /// active（清失败后用户重新登录）则销账绝不
+    /// 误删新会话；导出核不到状态时保留账本下
+    /// 次再试，不盲清。必须在拉取 import 之前
+    /// 跑，拉到的新 active 注入在其后不受影响
+    private func flushPendingCookieClears() async {
+        let pending = pendingCookieClears
+        guard !pending.isEmpty, let moduleStore
+        else { return }
+        for (key, domains) in pending {
+            let parts = key.split(
+                separator: ":", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let moduleId = String(parts[0])
+            let slotId = String(parts[1])
+            guard let provider = moduleStore.provider(
+                for: moduleId),
+                provider.manifest.hasSessionSync,
+                let raw = await provider.accountEntry(
+                    action: provider.manifest
+                        .sessionSyncExportAction,
+                    timeout: 20),
+                let dict = Self.unwrap(raw),
+                let records = dict["records"]
+                    as? [[String: Any]]
+            else { continue }
+            let localActive = records.contains {
+                JSON.dictString($0["platform"]) == slotId
+                    && JSON.dictString($0["state"])
+                        == "active"
+            }
+            if localActive {
+                dropPendingCookieClear(
+                    moduleId: moduleId, slotId: slotId)
+                continue
+            }
+            _ = await clearPlatformCookies(
+                moduleId: moduleId, slotId: slotId,
+                domains: domains)
+        }
     }
 
     /// 登录页声明的 cookie 域名落盘（180）
@@ -228,7 +373,40 @@ final class SessionSyncCoordinator: ObservableObject {
                 $0 != moduleId
                     && !$0.hasSuffix("|" + moduleId)
             }
+            pendingCookieClears = pendingCookieClears
+                .filter {
+                    !$0.key.hasPrefix(moduleId + ":")
+                }
         }
+    }
+
+    /// 记录透传归一（triple 1.1.6）：export 记录
+    /// 整条加密、import 整条交源，vip/member 等
+    /// 字段一律不剥；只有一边字段时双写另一边
+    /// （旧端只带 vip 或只带 member 时，另端按
+    /// 哪个键读都拿到同一会员信号）。不合成、
+    /// 不改档位/checkedAt，源裁决口径不变
+    private nonisolated static func normalizedRecord(
+        _ record: [String: Any]
+    ) -> [String: Any] {
+        var out = record
+        func present(_ key: String) -> Bool {
+            guard let value = out[key],
+                  !(value is NSNull) else { return false }
+            if let dict = value as? [String: Any] {
+                return !dict.isEmpty
+            }
+            if let text = value as? String {
+                return !text.isEmpty
+            }
+            return true
+        }
+        if present("vip"), !present("member") {
+            out["member"] = out["vip"]
+        } else if present("member"), !present("vip") {
+            out["vip"] = out["member"]
+        }
+        return out
     }
 
     private nonisolated static func recordFingerprint(
@@ -294,14 +472,34 @@ final class SessionSyncCoordinator: ObservableObject {
             action: manifest.sessionSyncExportAction,
             timeout: 20),
             let dict = Self.unwrap(raw),
-            let records = dict["records"] as? [[String: Any]],
-            !records.isEmpty else {
+            let rawRecords = dict["records"]
+                as? [[String: Any]],
+            !rawRecords.isEmpty else {
             // 导出失败也记 outbox（181）：墓碑在这
             // 一步丢了，其他端会把已退出会话复活
             markDirty(manifest.id)
             DiaryStore.shared.add(
                 "会话同步导出：模块 \(manifest.id) 无可导出记录，已记待补推")
             return false
+        }
+        // vip/member 透传双写后再指纹/加密，整条
+        // 记录不剥字段；active 记录顺手落头像/
+        // 昵称/VIP 快照，墓碑/失效清快照防残显
+        let records = rawRecords.map(Self.normalizedRecord)
+        for record in records {
+            let platform = JSON.dictString(
+                record["platform"])
+            guard !platform.isEmpty else { continue }
+            if JSON.dictString(record["state"])
+                == "active" {
+                saveRecordSnapshot(
+                    record, moduleId: manifest.id,
+                    platform: platform)
+            } else {
+                ModuleProvider.clearSlotSnapshot(
+                    moduleId: manifest.id,
+                    slotId: platform)
+            }
         }
         var pushed = 0
         var stale = 0
@@ -381,6 +579,10 @@ final class SessionSyncCoordinator: ObservableObject {
 
     nonisolated func pullAll(force: Bool = false) {
         Task { @MainActor in
+            // 待清 cookie 先重试（墓碑残留），再
+            // 补推/拉取：拉到的新 active 注入在
+            // 清理之后，不会被待清账本误删
+            await self.flushPendingCookieClears()
             await self.flushDirty()
             await self.pullNow(force: force)
             await self.restoreLocalSessions(force: force)
@@ -414,26 +616,37 @@ final class SessionSyncCoordinator: ObservableObject {
                         .sessionSyncExportAction,
                     timeout: 20),
                 let dict = Self.unwrap(raw),
-                let records = dict["records"]
+                let rawRecords = dict["records"]
                     as? [[String: Any]] else { continue }
-            for record in records
+            for record in rawRecords
+                .map(Self.normalizedRecord)
             where JSON.dictString(record["state"])
                 == "active" {
                 let platform = JSON.dictString(
                     record["platform"])
+                guard !platform.isEmpty else { continue }
+                // 头像/昵称/VIP 快照随恢复落盘，
+                // cookie 已在位时也补（status 没给
+                // 时我的页有得显，unknown 不覆盖）
+                saveRecordSnapshot(
+                    record, moduleId: module.id,
+                    platform: platform)
                 let domains = await cookieDomains(
                     provider: provider, platform: platform,
                     extra: JSON.dictStringArray(
                         record["cookieDomains"]))
-                guard !platform.isEmpty,
-                      !domains.isEmpty,
+                guard !domains.isEmpty,
                       !(await hasCookies(
                           domains: domains,
                           moduleId: module.id,
                           header: JSON.dictString(
-                              record["cookie"])))
+                              record["cookie"]),
+                          structuredNames: Self
+                              .structuredCookieNames(
+                                  record["cookies"]
+                                      as? [[String: Any]])))
                 else { continue }
-                await injectCookies(
+                let injected = await injectCookies(
                     header: JSON.dictString(
                         record["cookie"]),
                     domains: domains,
@@ -442,62 +655,66 @@ final class SessionSyncCoordinator: ObservableObject {
                     moduleId: module.id,
                     structured: record["cookies"]
                         as? [[String: Any]])
-                DiaryStore.shared.add(
-                    "会话恢复：模块 \(module.id) 平台 \(platform) 网页库无 cookie，已用源存档会话恢复注入")
+                if injected > 0 {
+                    DiaryStore.shared.add(
+                        "会话恢复：模块 \(module.id) 平台 \(platform) 网页库无 cookie，已用源存档会话恢复注入")
+                }
             }
         }
     }
 
+    /// 结构化 cookie 名集合（核对注入是否真进
+    /// 网页库；只有结构化、header 为空的记录
+    /// 也能按名核对，不拿游客 cookie 冒充）
+    private nonisolated static func structuredCookieNames(
+        _ structured: [[String: Any]]?
+    ) -> Set<String> {
+        Set((structured ?? []).compactMap { item in
+            let name = JSON.dictString(item["name"])
+                .trimmingCharacters(in: .whitespaces)
+            return name.isEmpty ? nil : name
+        })
+    }
+
     private func hasCookies(
         domains: [String], moduleId: String,
-        header: String = ""
+        header: String = "",
+        structuredNames: Set<String> = []
     ) async -> Bool {
         // 按待注入 cookie 名核对（180）：任意游客
-        // cookie 不冒充会话在位
-        let names = Set(header.split(separator: ";")
+        // cookie 不冒充会话在位；父域 cookie 对
+        // 子域声明同样算在位（清后核残留同口径）
+        var names = Set(header.split(separator: ";")
             .compactMap { pair -> String? in
                 let name = pair.split(
                     separator: "=", maxSplits: 1).first?
                     .trimmingCharacters(in: .whitespaces)
                 return (name?.isEmpty == false) ? name : nil
             })
+        names.formUnion(structuredNames)
+        let store = ModuleWebDataStore.store(
+            for: moduleId).httpCookieStore
         if !names.isEmpty {
-            let store = ModuleWebDataStore.store(
-                for: moduleId).httpCookieStore
-            let normalizedDomains = domains.map {
-                $0.lowercased().trimmingCharacters(
-                    in: CharacterSet(charactersIn: "."))
-            }
             let existing = Set(await store.allCookies()
                 .filter { cookie in
                     guard !cookie.value.isEmpty else {
                         return false
                     }
-                    let domain = cookie.domain.lowercased()
-                        .trimmingCharacters(
-                            in: CharacterSet(
-                                charactersIn: "."))
-                    return normalizedDomains.contains {
-                        domain == $0
-                            || domain.hasSuffix("." + $0)
+                    if let expires = cookie.expiresDate,
+                       expires <= Date() {
+                        return false
                     }
+                    return Self.domainInTree(
+                        cookie.domain, declared: domains)
                 }
                 .map(\.name))
             return names.isSubset(of: existing)
         }
-        let normalized = domains.map {
-            $0.lowercased().trimmingCharacters(
-                in: CharacterSet(charactersIn: "."))
-        }
-        let store = ModuleWebDataStore.store(
-            for: moduleId).httpCookieStore
+        // 无名核对（墓碑清后验残留）：域树内任一
+        // cookie（含空值/过期）都算没清净
         return await store.allCookies().contains { cookie in
-            let domain = cookie.domain.lowercased()
-                .trimmingCharacters(
-                    in: CharacterSet(charactersIn: "."))
-            return normalized.contains {
-                domain == $0 || domain.hasSuffix("." + $0)
-            }
+            Self.domainInTree(
+                cookie.domain, declared: domains)
         }
     }
 
@@ -763,13 +980,38 @@ final class SessionSyncCoordinator: ObservableObject {
             forKey: OwnAccountStore.shared.state.username)
     }
 
+    /// 本机源存档该平台记录（只读 export，不探
+    /// 活）：未采纳裁决后判断本地是 active 还是
+    /// 墓碑，防旧墓碑清掉新登录、旧 active 复活
+    /// 已退出会话。核不到回 nil，调用方不记账重试
+    private func localSessionRecord(
+        provider: ModuleProvider, platform: String
+    ) async -> [String: Any]? {
+        guard let raw = await provider.accountEntry(
+            action: provider.manifest
+                .sessionSyncExportAction,
+            timeout: 20),
+            let dict = Self.unwrap(raw),
+            let records = dict["records"]
+                as? [[String: Any]] else { return nil }
+        // 导出成功但无该平台记录=本地无会话
+        // （state none），与导出失败 nil 区分，
+        // 防无记录时每轮拉取反复重试不记账
+        return records.map(Self.normalizedRecord).first {
+            JSON.dictString($0["platform"]) == platform
+        } ?? ["platform": platform, "state": "none"]
+    }
+
     /// 解密后原样交源 importSession，裁决全在源；
     /// 采纳后宿主只做通用动作：active 注入 cookie
     /// 到模块网页库，墓碑/失效清该平台域名 cookie
     private func importRecord(
-        _ record: [String: Any],
+        _ incoming: [String: Any],
         provider: ModuleProvider, platform: String
     ) async -> Bool {
+        // vip/member 透传双写后整条交源裁决，
+        // 宿主不剥字段、不判断新旧
+        let record = Self.normalizedRecord(incoming)
         let manifest = provider.manifest
         guard let raw = await provider.accountEntry(
             action: manifest.sessionSyncImportAction,
@@ -782,57 +1024,78 @@ final class SessionSyncCoordinator: ObservableObject {
         else { return false }
         let applied = JSON.dictBool(result["applied"])
         if !applied {
-            // 源裁决不采纳（本地同版/更新）但网页库
-            // 已无该平台 cookie（被清理/重装后源存
-            // 档还在）：仍注入恢复免登，不重复登录；
-            // 网页库有 cookie 则尊重裁决不动
+            // 未采纳先核本地状态再动 cookie：旧墓
+            // 碑不得清掉本地更新的 active 登录，旧
+            // active 不得复活本地已退出会话。本地
+            // active 且网页库空时注入的是本地存档
+            // （更新版），不是被裁决掉的旧记录
             let state = JSON.dictString(record["state"])
-            let domains = await cookieDomains(
-                provider: provider, platform: platform,
-                extra: JSON.dictStringArray(
-                    record["cookieDomains"]))
-            // 按待注入 cookie 名核对（181）：游客
-            // cookie 在位不算会话在位，不烧免登机会
-            if state == "active", !domains.isEmpty,
-               !(await hasCookies(
-                   domains: domains,
-                   moduleId: manifest.id,
-                   header: JSON.dictString(
-                       record["cookie"]))) {
+            guard let local = await localSessionRecord(
+                provider: provider, platform: platform)
+            else { return false }
+            let localState = JSON.dictString(local["state"])
+            if localState == "active" {
+                let domains = await cookieDomains(
+                    provider: provider, platform: platform,
+                    extra: JSON.dictStringArray(
+                        local["cookieDomains"]))
+                guard !domains.isEmpty else {
+                    return false
+                }
+                // 按待注入 cookie 名核对（181）：游客
+                // cookie 在位不算会话在位
+                if await hasCookies(
+                    domains: domains,
+                    moduleId: manifest.id,
+                    header: JSON.dictString(
+                        local["cookie"]),
+                    structuredNames: Self
+                        .structuredCookieNames(
+                            local["cookies"]
+                                as? [[String: Any]])) {
+                    return true
+                }
                 let injected = await injectCookies(
-                    header: JSON.dictString(record["cookie"]),
+                    header: JSON.dictString(local["cookie"]),
                     domains: domains,
                     expiresMs: JSON.dictInt64(
-                        record["cookieExpiresAt"]),
+                        local["cookieExpiresAt"]),
                     moduleId: manifest.id,
-                    structured: record["cookies"]
+                    structured: local["cookies"]
                         as? [[String: Any]])
                 guard injected > 0 else {
                     DiaryStore.shared.add(
                         "会话同步导入：模块 \(manifest.id) 平台 \(platform) 未采纳且 cookie 未注入，未记账待重试")
                     return false
                 }
+                saveRecordSnapshot(
+                    local, moduleId: manifest.id,
+                    platform: platform)
                 ModuleProvider.invalidateAccountProfileCache(
                     moduleId: manifest.id)
                 importRevision += 1
                 DiaryStore.shared.add(
-                    "会话同步导入：模块 \(manifest.id) 平台 \(platform) 未采纳但网页库为空，已注入恢复")
+                    "会话同步导入：模块 \(manifest.id) 平台 \(platform) 未采纳但网页库为空，已注入本地存档恢复")
                 return true
             }
-            // 未采纳且没注入（域名拿不到等）：不记账，
-            // 下次拉取重试，不把免登机会一次烧掉；
-            // 本地已有更新会话时源裁决不采纳属正常，
-            // 网页库有 cookie 也算已处理
-            if state != "active" {
-                guard !domains.isEmpty else { return false }
-                await clearCookies(
-                    domains: domains, moduleId: manifest.id)
-                let cleared = !(await hasCookies(
-                    domains: domains, moduleId: manifest.id))
-                if cleared { importRevision += 1 }
-                return cleared
+            // 本地非 active（墓碑/失效/无会话）：
+            // 入站 active 是旧记录，不注入不复活；
+            // 入站墓碑与本地一致，只清本平台残留
+            if state == "active" {
+                return true
             }
-            return !domains.isEmpty
+            let domains = await cookieDomains(
+                provider: provider, platform: platform,
+                extra: JSON.dictStringArray(
+                    record["cookieDomains"]))
+            guard !domains.isEmpty else { return false }
+            ModuleProvider.clearSlotSnapshot(
+                moduleId: manifest.id, slotId: platform)
+            let cleared = await clearPlatformCookies(
+                moduleId: manifest.id, slotId: platform,
+                domains: domains)
+            if cleared { importRevision += 1 }
+            return cleared
         }
         ModuleProvider.invalidateAccountProfileCache(
             moduleId: manifest.id)
@@ -860,7 +1123,11 @@ final class SessionSyncCoordinator: ObservableObject {
                       domains: domains,
                       moduleId: manifest.id,
                       header: JSON.dictString(
-                          record["cookie"]))
+                          record["cookie"]),
+                      structuredNames: Self
+                          .structuredCookieNames(
+                              record["cookies"]
+                                  as? [[String: Any]]))
             else {
                 // 采纳了但 cookie 没真进网页库：不记
                 // 账，下次拉取重试，不把免登一次烧掉
@@ -874,13 +1141,16 @@ final class SessionSyncCoordinator: ObservableObject {
                     "会话同步导入：模块 \(manifest.id) 平台 \(platform) 墓碑拿不到 cookie 域名，未清、不记账待重试")
                 return false
             }
-            await clearCookies(
-                domains: domains, moduleId: manifest.id)
-            guard !(await hasCookies(
-                domains: domains, moduleId: manifest.id))
-            else { return false }
+            // 快照先清（墓碑已采纳，头像/VIP 不残
+            // 显）；cookie 清失败记待重试账本且不
+            // 记 seen，下轮拉取+回前台双路重试，
+            // 只删本平台域树不连带另两家
             ModuleProvider.clearSlotSnapshot(
                 moduleId: manifest.id, slotId: platform)
+            let cleared = await clearPlatformCookies(
+                moduleId: manifest.id, slotId: platform,
+                domains: domains)
+            guard cleared else { return false }
         }
         if state == "active" {
             // 头像昵称兜底（181）：记录带了就落槽位
@@ -908,22 +1178,54 @@ final class SessionSyncCoordinator: ObservableObject {
             }
             return ""
         }
+        // 只认 active 记录（墓碑/失效不落快照）；
+        // name 可能是模块/平台名，不当昵称
+        let state = JSON.dictString(record["state"])
+        guard state.isEmpty || state == "active"
+        else { return }
         let name = firstText(
             ["nickname", "accountName", "userName",
-             "displayName", "name"])
+             "nickName", "displayName"])
         let avatar = firstText(
             ["avatar", "avatarUrl", "avatar_url",
-             "headImg", "headUrl"])
-        guard !name.isEmpty || !avatar.isEmpty else { return }
+             "headImg", "headUrl", "headimgurl"])
+        let signal = ModuleProvider.vipSignal(
+            from: record)
+        let existing = ModuleProvider.slotSnapshot(
+            moduleId: moduleId, slotId: platform)
+        guard !name.isEmpty || !avatar.isEmpty
+            || signal?.known == true
+            || existing != nil else { return }
+        // 与旧快照合并：记录缺昵称/头像不冲掉旧
+        // 值，VIP unknown/无字段不覆盖已知，
+        // known 非会员/过期才清旧 VIP
         var slot = ModuleAccountSlot()
         slot.id = platform
-        slot.name = platform
-        slot.accountName = name
+        slot.name = existing?.name.isEmpty == false
+            ? existing!.name : platform
+        slot.accountName = name.isEmpty
+            ? (existing?.accountName ?? "") : name
         slot.loggedIn = true
         slot.known = true
         if let url = URL(string: avatar),
            url.scheme == "https" || url.scheme == "http" {
             slot.avatarURL = url
+        } else {
+            slot.avatarURL = existing?.avatarURL
+        }
+        if let signal, signal.known {
+            slot.vip = signal.isVip
+            slot.vipLabel = signal.isVip
+                ? signal.label : ""
+            slot.vipTier = signal.tier
+            slot.vipKnown = true
+            slot.vipExpiresAt = signal.expiresAt
+        } else if let existing, existing.vipKnown {
+            slot.vip = existing.vip
+            slot.vipLabel = existing.vipLabel
+            slot.vipTier = existing.vipTier
+            slot.vipKnown = true
+            slot.vipExpiresAt = existing.vipExpiresAt
         }
         ModuleProvider.saveSlotSnapshot(
             moduleId: moduleId, slot: slot)
@@ -956,6 +1258,22 @@ final class SessionSyncCoordinator: ObservableObject {
                     < ($1.filter { $0 == "." }.count, $1.count)
             }
         }
+        // 本平台域根（manifest 槽位声明）：记录/
+        // 缓存/status/login 声明的域名必须落在本
+        // 平台域根内。manifest hosts 含三家全部
+        // 域名，只靠 hosts 白名单挡不住串平台
+        // （腾讯记录带爱奇艺域名也能过），槽位
+        // 域根才是隔离边界；同根兄弟子域放行
+        let slotDomains = normalized(
+            provider.manifest.accountSlots
+                .first(where: { $0.id == platform })?
+                .cookieDomains ?? [])
+        let platformRoots = Set(slotDomains.compactMap {
+            domain -> String? in
+            let labels = domain.split(separator: ".")
+            guard labels.count >= 2 else { return nil }
+            return labels.suffix(2).joined(separator: ".")
+        })
         func allowed(_ domains: [String]) -> [String] {
             // 域名白名单（180）：必须命中 manifest
             // hosts 或其子域，防会话种到外域
@@ -964,8 +1282,17 @@ final class SessionSyncCoordinator: ObservableObject {
             // 错误；allowsHost 本就只看 hosts，内联同
             // 口径判定（精确匹配或 *. 通配后缀）
             let hosts = provider.manifest.hosts
-            guard !hosts.isEmpty else { return domains }
-            return domains.filter { domain in
+            // 平台隔离先行：槽位声明了域根时，域外
+            // （含另两家）一律滤掉，hosts 为空也滤
+            let inPlatform = domains.filter { domain in
+                platformRoots.isEmpty
+                    || platformRoots.contains {
+                        domain == $0
+                            || domain.hasSuffix("." + $0)
+                    }
+            }
+            guard !hosts.isEmpty else { return inPlatform }
+            return inPlatform.filter { domain in
                 guard domain.contains(".") else {
                     return false
                 }
@@ -993,14 +1320,14 @@ final class SessionSyncCoordinator: ObservableObject {
                     }
             }
         }
-        // 记录自带域名最贴这份会话，优先认（181）
+        // 记录自带域名最贴这份会话，与槽位声明
+        // 取并集（181）：记录只带子集时注入/清
+        // 理仍覆盖本平台全表，不漏父域残留
+        let slot = allowed(slotDomains)
         let fromRecord = allowed(normalized(extra))
-        if !fromRecord.isEmpty { return fromRecord }
-        let slot = allowed(normalized(
-            provider.manifest.accountSlots
-                .first(where: { $0.id == platform })?
-                .cookieDomains ?? []))
-        if !slot.isEmpty { return slot }
+        if !fromRecord.isEmpty || !slot.isEmpty {
+            return normalized(fromRecord + slot)
+        }
         let cacheKey = provider.manifest.id + ":" + platform
         var cache = (UserDefaults.standard
             .dictionary(forKey: "sessionSyncCookieDomains")
@@ -1083,79 +1410,106 @@ final class SessionSyncCoordinator: ObservableObject {
                 Double(expiresMs) / 1000) : floor
         let expiry = max(recorded, floor)
         // 先清同名旧 cookie（不同域/路径的残留会
-        // 遮蔽新值，官方页读到旧会话判失效）
-        let newNames = Set(header.split(separator: ";")
+        // 遮蔽新值，官方页读到旧会话判失效）：
+        // 名单含结构化 cookie，清理范围只限本平
+        // 台域树（含父域 cookie），不碰另两家
+        var newNames = Set(header.split(separator: ";")
             .compactMap { pair -> String? in
                 let name = pair.split(
                     separator: "=", maxSplits: 1).first?
                     .trimmingCharacters(in: .whitespaces)
                 return (name?.isEmpty == false) ? name : nil
             })
-        let normalized = domains.map {
-            $0.lowercased().trimmingCharacters(
-                in: CharacterSet(charactersIn: "."))
-        }
-        for cookie in await store.allCookies()
-        where newNames.contains(cookie.name) {
-            let cookieDomain = cookie.domain.lowercased()
-                .trimmingCharacters(
-                    in: CharacterSet(charactersIn: "."))
-            if normalized.contains(where: {
-                cookieDomain == $0
-                    || cookieDomain.hasSuffix("." + $0)
-            }) {
-                await store.deleteCookie(cookie)
+        newNames.formUnion(
+            Self.structuredCookieNames(structured))
+        var seenDomains = Set<String>()
+        let normalized = domains
+            .map(Self.normalizedDomain)
+            .filter {
+                !$0.isEmpty && seenDomains.insert($0).inserted
             }
+        guard !normalized.isEmpty else { return 0 }
+        for cookie in await store.allCookies()
+        where newNames.contains(cookie.name)
+            && Self.domainInTree(
+                cookie.domain, declared: normalized) {
+            await store.deleteCookie(cookie)
         }
         var count = 0
-        // 结构化 cookie 保域保路径（181）：记录带
-        // cookies 数组时逐条按原 domain/path 注入
-        // （域名须在声明白名单内），不再全压首父域
+        var injectedNames = Set<String>()
+        var injectedTuples = Set<String>()
+        // 结构化 cookie 保域保路径：逐条按原
+        // domain/domains 全表 + path 注入，目标域
+        // 必须在本平台声明域树内（源 domains 全
+        // 表供按域注入，只挂首域名会让子域页拿
+        // 不到会话；域外条目整条丢弃不串平台）
         if let structured, !structured.isEmpty {
             for item in structured {
                 let name = JSON.dictString(item["name"])
+                    .trimmingCharacters(in: .whitespaces)
                 let value = JSON.dictString(item["value"])
-                let rawDomain = JSON.dictString(item["domain"])
-                    .lowercased().trimmingCharacters(
-                        in: CharacterSet(charactersIn: "."))
+                let rawDomain = Self.normalizedDomain(
+                    JSON.dictString(item["domain"]))
                 guard !name.isEmpty, !value.isEmpty,
-                      normalized.contains(where: {
-                          rawDomain == $0
-                              || rawDomain.hasSuffix("." + $0)
-                      }) else { continue }
+                      rawDomain.isEmpty
+                        || Self.domainInTree(
+                            rawDomain, declared: normalized)
+                else { continue }
+                var targets = JSON.dictStringArray(
+                    item["domains"])
+                    .map(Self.normalizedDomain)
+                    .filter {
+                        Self.domainInTree(
+                            $0, declared: normalized)
+                    }
+                if targets.isEmpty, !rawDomain.isEmpty {
+                    targets = [rawDomain]
+                }
+                guard !targets.isEmpty else { continue }
                 let path = JSON.dictString(item["path"])
-                let itemExpiryMs = JSON.dictInt64(
-                    item["expiresMs"])
+                var itemExpiryMs = JSON.dictInt64(
+                    item["expiresMs"]
+                        ?? item["expiresAt"]
+                        ?? item["expiry"])
+                if itemExpiryMs > 0,
+                   itemExpiryMs < 10_000_000_000 {
+                    itemExpiryMs *= 1000
+                }
                 let itemExpiry = itemExpiryMs > 0
                     ? max(expiry, Date(
                         timeIntervalSince1970:
                             Double(itemExpiryMs) / 1000))
                     : expiry
-                var properties: [HTTPCookiePropertyKey: Any] = [
-                    .name: name,
-                    .value: value,
-                    .domain: "." + rawDomain,
-                    .path: path.hasPrefix("/") ? path : "/",
-                    .expires: itemExpiry,
-                ]
-                if JSON.dictBool(item["secure"]) {
-                    properties[.secure] = "TRUE"
+                for target in targets {
+                    let tuple = name + "|" + target
+                        + "|" + (path.hasPrefix("/")
+                            ? path : "/")
+                    guard injectedTuples.insert(tuple)
+                        .inserted else { continue }
+                    var properties:
+                        [HTTPCookiePropertyKey: Any] = [
+                        .name: name,
+                        .value: value,
+                        .domain: "." + target,
+                        .path: path.hasPrefix("/")
+                            ? path : "/",
+                        .expires: itemExpiry,
+                    ]
+                    if JSON.dictBool(item["secure"]) {
+                        properties[.secure] = "TRUE"
+                    }
+                    if let cookie = HTTPCookie(
+                        properties: properties) {
+                        await store.setCookie(cookie)
+                        count += 1
+                        injectedNames.insert(name)
+                    }
                 }
-                if let cookie = HTTPCookie(
-                    properties: properties) {
-                    await store.setCookie(cookie)
-                    count += 1
-                }
-            }
-            if count > 0 {
-                DiaryStore.shared.add(
-                    "会话同步注入：模块 \(moduleId) 已按原域路径注入 cookie \(count) 条到网页库")
-                return count
             }
         }
-        // 只有 header 串时域/路径已丢：种到每个根
-        // 域（非其他声明域子域的域），跨域平台的
-        // cookie 不再全压到第一个父域上失效
+        // header 补齐结构化没注入到的名（结构化
+        // 条目域外被滤/缺项时不丢会话）：种到本
+        // 平台每个根域，不再全压第一个域名
         let roots = normalized.filter { domain in
             !normalized.contains {
                 $0 != domain && domain.hasSuffix("." + $0)
@@ -1169,8 +1523,13 @@ final class SessionSyncCoordinator: ObservableObject {
                 in: .whitespaces)
             let value = parts[1].trimmingCharacters(
                 in: .whitespaces)
-            guard !name.isEmpty else { continue }
+            guard !name.isEmpty, !value.isEmpty,
+                  !injectedNames.contains(name)
+            else { continue }
             for domain in roots {
+                let tuple = name + "|" + domain + "|/"
+                guard injectedTuples.insert(tuple)
+                    .inserted else { continue }
                 let properties: [HTTPCookiePropertyKey: Any] = [
                     .name: name,
                     .value: value,
@@ -1183,33 +1542,47 @@ final class SessionSyncCoordinator: ObservableObject {
                     properties: properties) {
                     await store.setCookie(cookie)
                     count += 1
+                    injectedNames.insert(name)
                 }
             }
         }
         DiaryStore.shared.add(
-            "会话同步注入：模块 \(moduleId) 已注入 cookie \(count) 条到网页库")
+            "会话同步注入：模块 \(moduleId) 已按原域路径注入 cookie \(count) 条到网页库")
         return count
     }
 
+    /// 清本平台域树 cookie（含父域 cookie）：
+    /// 多轮重列重试，验净才回 true；只删声明
+    /// 域树内，另两家 cookie 不受影响
+    @discardableResult
     private func clearCookies(
         domains: [String], moduleId: String
-    ) async {
-        guard !domains.isEmpty else { return }
+    ) async -> Bool {
+        var seen = Set<String>()
+        let normalized = domains
+            .map(Self.normalizedDomain)
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !normalized.isEmpty else { return false }
         let store = ModuleWebDataStore.store(
             for: moduleId).httpCookieStore
-        let normalized = domains.map {
-            $0.lowercased().trimmingCharacters(
-                in: CharacterSet(charactersIn: "."))
-        }
-        for cookie in await store.allCookies() {
-            let domain = cookie.domain.lowercased()
-                .trimmingCharacters(
-                    in: CharacterSet(charactersIn: "."))
-            if normalized.contains(where: {
-                domain == $0 || domain.hasSuffix("." + $0)
-            }) {
+        for attempt in 0..<3 {
+            let residual = await store.allCookies()
+                .filter {
+                    Self.domainInTree(
+                        $0.domain, declared: normalized)
+                }
+            if residual.isEmpty { return true }
+            for cookie in residual {
                 await store.deleteCookie(cookie)
             }
+            if attempt < 2 {
+                try? await Task.sleep(
+                    nanoseconds: 150_000_000)
+            }
+        }
+        return await store.allCookies().allSatisfy {
+            !Self.domainInTree(
+                $0.domain, declared: normalized)
         }
     }
 
@@ -1257,6 +1630,7 @@ final class SessionSyncCoordinator: ObservableObject {
             }
             if !ok { return false }
         }
+        await flushPendingCookieClears()
         await flushDirty()
         await pullNow(force: true)
         // 对齐后立刻恢复注入并刷新槽位（181）：

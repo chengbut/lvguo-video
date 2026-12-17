@@ -114,6 +114,38 @@ struct ModuleManifest: Equatable {
     var hasQrLoginHints: Bool {
         capabilities.contains("qrLoginHints")
     }
+    /// 先认 VIP（爱优腾 1.1.6 vipStatus/
+    /// memberStatus）：status/playback 带
+    /// vip/member 对象，unknown 不猜不探活
+    var hasVipStatus: Bool {
+        capabilities.contains("vipStatus")
+            || capabilities.contains("memberStatus")
+    }
+    /// 固定设备指纹（1.1.6
+    /// fixedDeviceFingerprint）：三端共用同一
+    /// deviceId/UA/语言/时区/视口，只占一个
+    /// 网页终端名额，宿主不生成不轮换
+    var hasFixedDeviceFingerprint: Bool {
+        capabilities.contains("fixedDeviceFingerprint")
+    }
+    /// 官方播放信息（1.1.6
+    /// officialPlaybackInfo）：resolveMedia 带
+    /// playbackInfo/localPlayback/officialPlayback
+    /// 给宿主本地 WebView 官方原页播放
+    var hasOfficialPlaybackInfo: Bool {
+        capabilities.contains("officialPlaybackInfo")
+            || capabilities.contains("originalPagePlayback")
+            || capabilities.contains("memberPlayback")
+    }
+    /// hints 契约版本标识（manifest
+    /// contractVersion/hintsVersion，只记录
+    /// 源口径供诊断，不作解析门控）
+    var contractVersion: String = ""
+    var hintsVersion: String = ""
+    /// manifest 层固定指纹口径（语言/时区/视口/
+    /// 终端，deviceId 随账号在 status/playback
+    /// 给）：源没给为 nil
+    var deviceFingerprint: DeviceFingerprint? = nil
     /// 点集走取址判 external/web 的源（不进宿主
     /// 播放器、无流可预热、不可下载）
     var hasOffHostPlayback: Bool {
@@ -247,6 +279,19 @@ struct ModuleManifest: Equatable {
         // 续命（我的页已消费），登记后不再记
         // 未知能力日记
         "longLogin",
+        // 爱优腾 1.1.5/1.1.6 声明、宿主已消费：
+        // librarySync/loginVerify（官方库对账/
+        // 登录核验）、vipStatus/memberStatus
+        // （先认 VIP）、fixedDeviceFingerprint
+        // （固定指纹）、officialPlaybackInfo/
+        // originalPagePlayback/memberPlayback
+        // （官方原页本地播）、antiRisk（防风控
+        // 口径声明）；登记后不再记未知能力日记
+        "librarySync", "loginVerify",
+        "vipStatus", "memberStatus",
+        "fixedDeviceFingerprint",
+        "officialPlaybackInfo", "originalPagePlayback",
+        "memberPlayback", "antiRisk",
     ]
     /// 未知能力日记去重：清单每次 reload/安装校验
     /// 都重新解析，同一模块同一组未知能力每次启动
@@ -344,12 +389,33 @@ struct ModuleManifest: Equatable {
             manifest.sessionSyncExportAction = "exportSession"
             manifest.sessionSyncImportAction = "importSession"
         }
+        // hints 契约版本 + manifest 层指纹口径
+        // （1.1.6）：只记录源声明，deviceId 随
+        // 账号在 status/playback 给、不在清单里
+        let contract = JSON.dictString(
+            dict["contractVersion"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        manifest.contractVersion =
+            contract.count <= 64 ? contract : ""
+        let hintsVer = JSON.dictString(dict["hintsVersion"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        manifest.hintsVersion =
+            hintsVer.count <= 64 ? hintsVer : ""
+        manifest.deviceFingerprint =
+            DeviceFingerprint.parse(dict["deviceFingerprint"])
         let multi = dict["multiAccount"] as? [String: Any]
         manifest.accountSlots = ModuleAccountSlot.parseList(
             multi?["accounts"] ?? dict["accounts"]).map {
             var slot = $0
             slot.known = false
             slot.loggedIn = false
+            // 清单占位槽不冒充已认会员：档位只认
+            // status 实回，清单声明不算真信号
+            slot.vip = false
+            slot.vipLabel = ""
+            slot.vipTier = "unknown"
+            slot.vipKnown = false
+            slot.vipExpiresAt = 0
             return slot
         }
         manifest.registerAccountSlots()
@@ -527,11 +593,25 @@ struct ModuleAccountSlot: Identifiable, Equatable {
     /// status 是否明确给过该槽（180）：manifest
     /// 占位/快照回填为 false，未确认不出登录按钮
     var known: Bool = false
-    /// VIP/会员认到（185 先认VIP）：源 status
-    /// 给 vip/member 等字段才为真，宿主不猜；
-    /// vipLabel 是源给的档位文案（如 VIP/黄金）
+    /// VIP/会员认到（185 先认VIP，1.1.6 口径）：
+    /// 源 status 给 vip/member 对象（或平铺
+    /// isVip/vipTier/vipLabel）认到档位才为真，
+    /// 宿主不猜；vipLabel 是源给的档位文案
+    /// （SVIP/白金会员、黄金会员、VIP会员），
+    /// 非会员/已过期/未知时为空不展示
     var vip: Bool = false
     var vipLabel: String = ""
+    /// 档位 svip/gold/vip/none/unknown；
+    /// vipKnown=false 即源回 unknown（无真
+    /// 信号），绝不冒充会员或非会员
+    var vipTier: String = "unknown"
+    var vipKnown: Bool = false
+    /// 会员到期毫秒（0=源没给）
+    var vipExpiresAt: Int64 = 0
+    /// 本平台固定指纹（status deviceFingerprint
+    /// + deviceId）：三端共用同一身份只占一个
+    /// 网页终端名额，宿主复用不轮换
+    var deviceFingerprint: DeviceFingerprint? = nil
 
     static func parseList(_ value: Any?) -> [ModuleAccountSlot] {
         var seen = Set<String>()
@@ -588,19 +668,23 @@ struct ModuleAccountSlot: Identifiable, Equatable {
                 dict["needsRelogin"])
                 || slot.sessionExpired || slot.sessionStale
             slot.sessionHint = firstText(["sessionHint"])
-            slot.vipLabel = firstText(
-                ["vipLabel", "memberLabel", "vipLevel",
-                 "memberLevel", "levelName"])
-            slot.vip = JSON.dictBool(dict["vip"])
-                || JSON.dictBool(dict["isVip"])
-                || JSON.dictBool(dict["is_vip"])
-                || JSON.dictBool(dict["member"])
-                || JSON.dictBool(dict["isMember"])
-                || JSON.dictBool(dict["is_member"])
-                || !slot.vipLabel.isEmpty
-            if slot.vip, slot.vipLabel.isEmpty {
-                slot.vipLabel = "VIP"
+            // 会员档位统一口径（MemberVipInfo）：
+            // vip/member 对象优先、平铺
+            // isVip/isMember/vipStatus/vipTier/
+            // vipLabel 补空。旧版 vipLabel 非空即
+            // 判会员，1.1.6 unknown 回「会员档位
+            // 未知」会被误报 VIP——unknown/非会员/
+            // 已过期一律 vip=false、文案清空
+            if let info = MemberVipInfo.parse(
+                container: dict) {
+                slot.vip = info.isVip
+                slot.vipLabel = info.isVip ? info.label : ""
+                slot.vipTier = info.tier
+                slot.vipKnown = info.known
+                slot.vipExpiresAt = info.expiresAt
             }
+            slot.deviceFingerprint =
+                DeviceFingerprint.parse(dicts: [dict])
             slot.cookieDomains = JSON.dictStringArray(
                 dict["cookieDomains"])
                 .map {
@@ -618,6 +702,11 @@ struct ModuleAccountSlot: Identifiable, Equatable {
                 slot.loggedIn = false
                 slot.vip = false
                 slot.vipLabel = ""
+                slot.vipTier = "unknown"
+                slot.vipKnown = false
+                slot.vipExpiresAt = 0
+                // 指纹保留：失效重登复用原身份，
+                // 不新增终端名额
             }
             slot.known = true
             guard !slot.id.isEmpty,

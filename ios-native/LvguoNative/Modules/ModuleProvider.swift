@@ -1819,6 +1819,21 @@ struct ModuleProvider {
             && JSON.dictBool(dict["vip"])
         slot.vipLabel = slot.vip
             ? JSON.dictString(dict["vipLabel"]) : ""
+        // 档位三字段随快照存（旧快照无此三键：
+        // vip=true 推导 known/vip，其余 unknown，
+        // 不把旧快照的非会员误报成已知非会员）
+        let tier = JSON.dictString(dict["vipTier"])
+        slot.vipTier = ["svip", "gold", "vip", "none"]
+            .contains(tier) ? tier
+            : slot.vip ? "vip" : "unknown"
+        slot.vipKnown = slot.loggedIn
+            && (JSON.dictBool(dict["vipKnown"])
+                || slot.vip)
+        if !slot.vipKnown {
+            slot.vipTier = "unknown"
+        }
+        slot.vipExpiresAt = slot.vipKnown
+            ? JSON.dictInt64(dict["vipExpiresAt"]) : 0
         let avatar = JSON.dictString(dict["avatar"])
         if let url = URL(string: avatar),
            url.scheme == "https" || url.scheme == "http" {
@@ -1843,7 +1858,12 @@ struct ModuleProvider {
             "avatar": slot.avatarURL?.absoluteString ?? "",
             "loggedIn": true,
             "vip": slot.vip,
-            "vipLabel": slot.vipLabel,
+            "vipLabel": slot.vip ? slot.vipLabel : "",
+            "vipTier": slot.vipKnown
+                ? slot.vipTier : "unknown",
+            "vipKnown": slot.vipKnown,
+            "vipExpiresAt": slot.vipKnown
+                ? slot.vipExpiresAt : Int64(0),
             "updatedAt": Date().timeIntervalSince1970,
         ], forKey: key)
     }
@@ -1853,6 +1873,21 @@ struct ModuleProvider {
     ) {
         UserDefaults.standard.removeObject(
             forKey: "accountSlots." + moduleId + "." + slotId)
+    }
+
+    /// VIP/会员信号解析（triple 1.1.6 契约）：
+    /// 走 MemberVipInfo 统一口径（vip/member
+    /// 对象优先、平铺别名补空，unknown/非会员/
+    /// 过期绝不误判 VIP）。known=false 即
+    /// unknown，调用方据此不覆盖已知 VIP/快照；
+    /// tier=none/过期是已知非会员，调用方据此
+    /// 清旧 VIP。无会员字段回 nil 同样不覆盖。
+    /// 宿主不猜档位、不探活，只搬运源真信号；
+    /// SessionSync 记录快照共用同一入口
+    static func vipSignal(
+        from dict: [String: Any]
+    ) -> MemberVipInfo? {
+        MemberVipInfo.parse(container: dict)
     }
 
     func accountProfile(
@@ -1916,61 +1951,282 @@ struct ModuleProvider {
         let statusSlots = ModuleAccountSlot.parseList(
             data["accounts"] ?? data["platforms"])
         if !statusSlots.isEmpty || !manifest.accountSlots.isEmpty {
+            // status 原始槽位字典（VIP 对象纠正用）：
+            // parseList 只认布尔 vip+非空 vipLabel，
+            // triple 的 vip/member 对象与「未知/非
+            // 会员」标签会被误判，这里按契约重判
+            var statusRawById: [String: [String: Any]] = [:]
+            for entry in (data["accounts"]
+                ?? data["platforms"]) as? [Any] ?? [] {
+                guard let rawSlot = entry
+                    as? [String: Any] else { continue }
+                for key in ["accountId", "platform",
+                            "id", "key"] {
+                    let slotId = JSON.dictString(rawSlot[key])
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    if !slotId.isEmpty {
+                        statusRawById[slotId] = rawSlot
+                        break
+                    }
+                }
+            }
             // manifest 顺序输出（180）：行序稳定；
             // status 缺槽=未确认，保留持久化快照
             // 的已登录/头像/昵称但 known=false，
             // 不误显未登录+登录按钮；status 给了
             // 槽但头像昵称空，保留快照旧值
+            func completed(
+                _ input: ModuleAccountSlot,
+                base: ModuleAccountSlot?
+            ) -> ModuleAccountSlot {
+                var slot = input
+                let snap = Self.slotSnapshot(
+                    moduleId: manifest.id, slotId: slot.id)
+                if slot.cookieDomains.isEmpty {
+                    slot.cookieDomains =
+                        base?.cookieDomains ?? []
+                }
+                guard slot.known else {
+                    if let snap {
+                        slot.loggedIn = snap.loggedIn
+                        if slot.name.isEmpty {
+                            slot.name = snap.name
+                        }
+                        if slot.accountName.isEmpty {
+                            slot.accountName =
+                                snap.accountName
+                        }
+                        if slot.avatarURL == nil {
+                            slot.avatarURL = snap.avatarURL
+                        }
+                        slot.vip = snap.vip
+                        slot.vipLabel = snap.vipLabel
+                        slot.vipTier = snap.vipTier
+                        slot.vipKnown = snap.vipKnown
+                        slot.vipExpiresAt =
+                            snap.vipExpiresAt
+                    }
+                    return slot
+                }
+                if slot.accountName.isEmpty {
+                    slot.accountName =
+                        snap?.accountName ?? ""
+                }
+                if slot.avatarURL == nil {
+                    slot.avatarURL = snap?.avatarURL
+                }
+                // VIP 纠正：known 信号（会员/非会员/
+                // 过期）为准；unknown/无字段不覆盖
+                // 快照已知 VIP，也绝不把「未知/非会
+                // 员」标签当 VIP 显示
+                let signal = statusRawById[slot.id]
+                    .flatMap { Self.vipSignal(from: $0) }
+                if let signal, signal.known {
+                    slot.vip = slot.loggedIn
+                        && signal.isVip
+                    slot.vipLabel = slot.vip
+                        ? signal.label : ""
+                    slot.vipKnown = slot.loggedIn
+                    slot.vipTier = slot.vipKnown
+                        ? signal.tier : "unknown"
+                    slot.vipExpiresAt = slot.vipKnown
+                        ? signal.expiresAt : 0
+                } else if slot.loggedIn, let snap,
+                          snap.vipKnown {
+                    // unknown 不覆盖已知（含已知非
+                    // 会员）：档位整组保留快照
+                    slot.vip = snap.vip
+                    slot.vipLabel = snap.vipLabel
+                    slot.vipTier = snap.vipTier
+                    slot.vipKnown = true
+                    slot.vipExpiresAt = snap.vipExpiresAt
+                } else if signal != nil
+                    || slot.vipLabel.contains("未知")
+                    || slot.vipLabel.contains("非会员")
+                    || slot.vipLabel.contains("已过期")
+                    || !slot.loggedIn {
+                    slot.vip = false
+                    slot.vipLabel = ""
+                    slot.vipTier = "unknown"
+                    slot.vipKnown = false
+                    slot.vipExpiresAt = 0
+                }
+                return slot
+            }
             var merged: [ModuleAccountSlot] = []
             let order = manifest.accountSlots.isEmpty
                 ? statusSlots : manifest.accountSlots
             for base in order {
-                var slot = statusSlots.first {
+                let slot = statusSlots.first {
                     $0.id == base.id
                 } ?? base
-                let snap = Self.slotSnapshot(
-                    moduleId: manifest.id, slotId: slot.id)
-                if slot.known {
-                    if slot.accountName.isEmpty {
-                        slot.accountName = snap?.accountName ?? ""
-                    }
-                    if slot.avatarURL == nil {
-                        slot.avatarURL = snap?.avatarURL
-                    }
-                    if !slot.vip, slot.loggedIn,
-                       let snap, snap.vip {
-                        slot.vip = true
-                        slot.vipLabel = snap.vipLabel
-                    }
-                    if slot.cookieDomains.isEmpty {
-                        slot.cookieDomains = base.cookieDomains
-                    }
-                    Self.saveSlotSnapshot(
-                        moduleId: manifest.id, slot: slot)
-                } else if let snap {
-                    slot.loggedIn = snap.loggedIn
-                    if slot.name.isEmpty {
-                        slot.name = snap.name
-                    }
-                    slot.accountName = snap.accountName
-                    slot.avatarURL = snap.avatarURL
-                    slot.vip = snap.vip
-                    slot.vipLabel = snap.vipLabel
-                    if slot.cookieDomains.isEmpty {
-                        slot.cookieDomains = base.cookieDomains
-                    }
-                }
-                merged.append(slot)
+                merged.append(completed(slot, base: base))
             }
             for slot in statusSlots
             where !merged.contains(where: { $0.id == slot.id }) {
+                merged.append(completed(slot, base: nil))
+            }
+            // 先认 VIP（triple 1.1.6）：status 刷新
+            // 后对已登录槽位串行调 vipStatus，只读
+            // 源本地缓存、不探活、不扇出；known 才
+            // 合并进槽位（随后落快照），unknown/
+            // 失败静默保留 status/快照已知值。未
+            // 声明 vipStatus 能力的源不乱调
+            if manifest.hasVipStatus {
+                for index in merged.indices
+                where merged[index].known
+                    && merged[index].loggedIn {
+                    let slotId = merged[index].id
+                    guard let rawVip = await accountEntry(
+                        action: "vipStatus",
+                        payload: ["accountId": slotId,
+                                  "platform": slotId],
+                        timeout: 5),
+                        let vipDict = Self
+                            .unwrapAccountEnvelope(rawVip)
+                            as? [String: Any],
+                        vipDict["message"] == nil
+                    else { continue }
+                    func matches(
+                        _ entry: [String: Any]
+                    ) -> Bool {
+                        for key in ["accountId",
+                                    "platform", "id"] {
+                            let value = JSON.dictString(
+                                entry[key])
+                            if !value.isEmpty {
+                                return value == slotId
+                            }
+                        }
+                        return false
+                    }
+                    var candidate: [String: Any]?
+                    if let results = vipDict["results"]
+                        as? [[String: Any]],
+                       let match = results.first(
+                           where: matches) {
+                        candidate = match
+                    } else if matches(vipDict)
+                        || (JSON.dictString(
+                                vipDict["accountId"])
+                                .isEmpty
+                            && JSON.dictString(
+                                vipDict["platform"])
+                                .isEmpty) {
+                        candidate = vipDict
+                    }
+                    var applied = false
+                    // vipStatus 顶层 tier/label 映射到
+                    // 平铺别名再解析，黄金/SVIP 档位
+                    // 不被 isVip 布尔降成普通 VIP；
+                    // known=false 是显式 unknown 不合并
+                    var candidateSignal: MemberVipInfo?
+                    if var candidate,
+                       (candidate["known"] as? Bool)
+                           != false {
+                        if candidate["vipTier"] == nil,
+                           candidate["tier"] != nil {
+                            candidate["vipTier"] =
+                                candidate["tier"]
+                        }
+                        if candidate["vipLabel"] == nil,
+                           candidate["label"] != nil {
+                            candidate["vipLabel"] =
+                                candidate["label"]
+                        }
+                        candidateSignal = Self.vipSignal(
+                            from: candidate)
+                    }
+                    if let signal = candidateSignal,
+                       signal.known {
+                        merged[index].vip = signal.isVip
+                        merged[index].vipLabel =
+                            signal.isVip ? signal.label : ""
+                        merged[index].vipTier = signal.tier
+                        merged[index].vipKnown = true
+                        merged[index].vipExpiresAt =
+                            signal.expiresAt
+                        applied = true
+                    }
+                    // vipStatus 附带 accounts：头像/
+                    // 昵称缺失时补齐，VIP 信号同口径
+                    // 兜底（candidate unknown 时）
+                    if let accounts = vipDict["accounts"]
+                        as? [[String: Any]],
+                       let match = accounts.first(
+                           where: matches) {
+                        if merged[index].accountName
+                            .isEmpty {
+                            for key in ["accountName",
+                                        "nickname",
+                                        "nickName",
+                                        "userName"] {
+                                let name = JSON.dictString(
+                                    match[key])
+                                    .trimmingCharacters(
+                                        in:
+                                        .whitespacesAndNewlines)
+                                if !name.isEmpty {
+                                    merged[index]
+                                        .accountName = name
+                                    break
+                                }
+                            }
+                        }
+                        if merged[index].avatarURL == nil {
+                            for key in ["avatar",
+                                        "avatarUrl",
+                                        "avatar_url",
+                                        "headImg",
+                                        "headUrl"] {
+                                let text = JSON.dictString(
+                                    match[key])
+                                if let url = URL(
+                                    string: text),
+                                   url.scheme == "https"
+                                    || url.scheme
+                                        == "http" {
+                                    merged[index]
+                                        .avatarURL = url
+                                    break
+                                }
+                            }
+                        }
+                        if !applied,
+                           let signal = Self.vipSignal(
+                               from: match),
+                           signal.known {
+                            merged[index].vip =
+                                signal.isVip
+                            merged[index].vipLabel =
+                                signal.isVip
+                                ? signal.label : ""
+                            merged[index].vipTier =
+                                signal.tier
+                            merged[index].vipKnown = true
+                            merged[index].vipExpiresAt =
+                                signal.expiresAt
+                        }
+                    }
+                }
+            }
+            // 快照在 VIP 合并后统一落盘：known 非
+            // 会员清旧 VIP、unknown 保留的已知 VIP
+            // 与头像昵称一起存，不被中间态覆盖
+            for slot in merged where slot.known {
                 Self.saveSlotSnapshot(
                     moduleId: manifest.id, slot: slot)
-                merged.append(slot)
             }
             profile.accounts = merged
             if merged.contains(where: \.loggedIn) {
                 profile.loggedIn = true
+            }
+            if profile.name.isEmpty {
+                profile.name = merged.first(
+                    where: { $0.loggedIn
+                        && !$0.accountName.isEmpty })?
+                    .accountName ?? ""
             }
         }
         // 头像字段别名兜底（2.2.22）：标准字段是 avatar；
@@ -1997,6 +2253,16 @@ struct ModuleProvider {
            let scheme = url.scheme?.lowercased(),
            scheme == "https" || scheme == "http" {
             profile.avatarURL = url
+        }
+        // 多账号顶层头像缺失（爱优腾 status 顶层
+        // avatar 恒空、头像在槽位）：用首个已登录
+        // 槽位头像补顶部卡，不编造
+        if profile.avatarURL == nil,
+           let slotAvatar = profile.accounts.first(
+               where: { $0.loggedIn
+                   && $0.avatarURL != nil })?.avatarURL {
+            profile.avatarURL = slotAvatar
+            avatarField = "accounts.avatar"
         }
         // 关注/粉丝数：status 顶层或嵌套
         // profile/raw/user 里多别名兜底（抖音源
@@ -2358,7 +2624,59 @@ struct ModuleProvider {
         if let accountId,
            let slot = profile.accounts.first(
                where: { $0.id == accountId }) {
-            return !slot.loggedIn
+            let loggedOut = !slot.loggedIn
+            if loggedOut {
+                // 退出清网页 cookie 只删本平台域名
+                // （槽位/manifest/缓存声明并集，含父
+                // 域 cookie），另两家不连带；清失败
+                // 由 SessionSync 记待重试，不挡墓碑
+                // 推送（返回值仍以源退出为准）
+                Self.clearSlotSnapshot(
+                    moduleId: manifest.id,
+                    slotId: accountId)
+                var domains = slot.cookieDomains
+                domains += manifest.accountSlots.first(
+                    where: { $0.id == accountId })?
+                    .cookieDomains ?? []
+                // 缓存域名须落在本槽位域根内才认，
+                // 防旧缓存串到另平台误删其 cookie；
+                // 槽位没声明时缓存是唯一来源照认
+                let roots = Set(domains.compactMap {
+                    domain -> String? in
+                    let labels = domain.lowercased()
+                        .trimmingCharacters(
+                            in: CharacterSet(
+                                charactersIn: "."))
+                        .split(separator: ".")
+                    guard labels.count >= 2 else {
+                        return nil
+                    }
+                    return labels.suffix(2)
+                        .joined(separator: ".")
+                })
+                domains += SessionSyncCoordinator.shared
+                    .cachedCookieDomains(
+                        moduleId: manifest.id,
+                        slotId: accountId)
+                    .filter { cached in
+                        let domain = cached.lowercased()
+                            .trimmingCharacters(
+                                in: CharacterSet(
+                                    charactersIn: "."))
+                        return roots.isEmpty
+                            || roots.contains {
+                                domain == $0
+                                    || domain.hasSuffix(
+                                        "." + $0)
+                            }
+                    }
+                _ = await SessionSyncCoordinator.shared
+                    .clearPlatformCookies(
+                        moduleId: manifest.id,
+                        slotId: accountId,
+                        domains: domains)
+            }
+            return loggedOut
         }
         return !profile.loggedIn
     }

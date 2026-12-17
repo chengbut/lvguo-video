@@ -492,6 +492,432 @@ struct MediaVariant {
     var isPlayable: Bool { !url.isEmpty || !playlistText.isEmpty }
 }
 
+/// 固定设备指纹（爱优腾 1.1.6 deviceFingerprint）：
+/// 每平台同一 deviceId 随绿果账号同步采纳，三端
+/// 共用同一桌面 UA/语言/时区/1280 视口，只占一个
+/// 网页终端名额。宿主只原样复用源给的指纹字段，
+/// 绝不每端生成新指纹、绝不轮换/伪装终端；
+/// 源没给时为 nil，宿主行为与此前一致
+struct DeviceFingerprint: Equatable {
+    var deviceId: String = ""
+    var platform: String = ""
+    /// 终端口径（源恒 "web"）：只认已知值，
+    /// 未知值归空不猜、不伪装成别的终端
+    var terminal: String = ""
+    var userAgent: String = ""
+    var language: String = ""
+    var acceptLanguage: String = ""
+    var timezone: String = ""
+    /// 视口宽（源恒 1280，钳 320–2560，0=不设）
+    var viewportWidth: Int = 0
+    var sharedAcrossEnds: Bool = false
+    var sharedDeviceSlot: Bool = false
+    /// 源声明指纹固定（fixed=true）/禁止轮换
+    /// （rotate=false）：只记录源口径，宿主据此
+    /// 不生成、不轮换身份
+    var fixed: Bool = false
+    var rotate: Bool = false
+
+    var isEmpty: Bool {
+        deviceId.isEmpty && userAgent.isEmpty
+            && language.isEmpty && timezone.isEmpty
+            && viewportWidth == 0
+    }
+
+    private static func text(
+        _ value: Any?, limit: Int
+    ) -> String {
+        let text = JSON.dictString(value)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= limit,
+              !text.contains("\n"), !text.contains("<"),
+              !text.contains(">")
+        else { return "" }
+        return text
+    }
+
+    /// 解析单个 deviceFingerprint 对象；空壳
+    /// （无 deviceId/UA/语言/时区/视口）回 nil，
+    /// 不让空对象遮蔽后面的完整别名
+    static func parse(_ value: Any?) -> DeviceFingerprint? {
+        guard let dict = value as? [String: Any],
+              !dict.isEmpty else { return nil }
+        var fp = DeviceFingerprint()
+        for key in ["deviceId", "stableDeviceId",
+                    "fingerprintId", "id"] {
+            fp.deviceId = text(dict[key], limit: 128)
+            if !fp.deviceId.isEmpty { break }
+        }
+        if fp.deviceId.contains(" ") { fp.deviceId = "" }
+        fp.platform = text(dict["platform"], limit: 32)
+        let terminal = text(dict["terminal"], limit: 16)
+            .lowercased()
+        let deviceType = text(dict["deviceType"], limit: 16)
+            .lowercased()
+        let known = ["web", "phone", "tablet", "pad", "tv"]
+        fp.terminal = known.contains(terminal) ? terminal
+            : (known.contains(deviceType) ? deviceType : "")
+        fp.userAgent = text(dict["userAgent"], limit: 512)
+        fp.language = text(dict["language"], limit: 64)
+        fp.acceptLanguage = text(
+            dict["acceptLanguage"], limit: 128)
+        fp.timezone = text(dict["timezone"], limit: 64)
+        let width = JSON.dictInt(dict["viewportWidth"])
+        if width > 0 {
+            fp.viewportWidth = min(max(width, 320), 2560)
+        }
+        fp.sharedAcrossEnds =
+            JSON.dictBool(dict["sharedAcrossEnds"])
+        fp.sharedDeviceSlot =
+            JSON.dictBool(dict["sharedDeviceSlot"])
+            || JSON.dictBool(
+                dict["sharedDeviceSlotPerPlatform"])
+        fp.fixed = JSON.dictBool(dict["fixed"])
+        fp.rotate = JSON.dictBool(dict["rotate"])
+        return fp.isEmpty ? nil : fp
+    }
+
+    /// 从候选字典序找指纹：各字典的
+    /// deviceFingerprint 对象优先（webPlayback/
+    /// playbackInfo/顶层/status 槽位同值），其次
+    /// sessionWarm.deviceFingerprint；都没有时用
+    /// 裸 deviceId/stableDeviceId+userAgent 合成
+    /// 兜底（旧源只给 deviceId 时至少身份可复用）
+    static func parse(
+        dicts: [[String: Any]]
+    ) -> DeviceFingerprint? {
+        for source in dicts {
+            if let fp = parse(source["deviceFingerprint"]) {
+                return fp
+            }
+        }
+        for source in dicts {
+            if let warm = source["sessionWarm"]
+                as? [String: Any],
+               let fp = parse(warm["deviceFingerprint"]) {
+                return fp
+            }
+        }
+        var fp = DeviceFingerprint()
+        for source in dicts where fp.deviceId.isEmpty
+            || fp.userAgent.isEmpty {
+            if fp.deviceId.isEmpty {
+                for key in ["deviceId", "stableDeviceId"] {
+                    fp.deviceId = text(source[key], limit: 128)
+                    if !fp.deviceId.isEmpty { break }
+                }
+                if fp.deviceId.contains(" ") {
+                    fp.deviceId = ""
+                }
+            }
+            if fp.userAgent.isEmpty {
+                fp.userAgent = text(
+                    source["userAgent"], limit: 512)
+            }
+            if fp.platform.isEmpty {
+                fp.platform = text(
+                    source["platform"], limit: 32)
+            }
+        }
+        return fp.isEmpty ? nil : fp
+    }
+}
+
+/// 会员档位认到结果（爱优腾 1.1.6 先认 VIP）：
+/// 源只认本地真信号缓存 24 小时，无真信号回
+/// tier="unknown"/known=false，宿主不猜、不探活。
+/// status 槽位/playbackInfo/webPlayback 的
+/// vip/member 对象与平铺 isVip/vipTier/vipLabel
+/// 同值多给，解析口径统一收在这里
+struct MemberVipInfo: Equatable {
+    /// 源是否认到档位（known=false 即 unknown，
+    /// isVip 恒 false、label 恒空，绝不猜会员）
+    var known: Bool = false
+    var isVip: Bool = false
+    /// svip/gold/vip/none/unknown
+    var tier: String = "unknown"
+    /// 档位文案（SVIP/白金会员、黄金会员、
+    /// VIP会员、非会员、会员已过期）；unknown 时空
+    var label: String = ""
+    /// 会员到期毫秒（0=源没给）
+    var expiresAt: Int64 = 0
+    var expired: Bool = false
+    var checkedAt: Int64 = 0
+    var stale: Bool = false
+    var source: String = ""
+    var confidence: String = ""
+
+    /// 档位文案/别名归一（镜像源 vipTierOfText
+    /// 口径）：认不出回 nil（不猜）；unknown/
+    /// 会员档位未知是显式未知信号，单独标记
+    private static func tierSignal(
+        _ value: Any?
+    ) -> (tier: String, label: String, isVip: Bool)? {
+        let raw: String
+        if let number = value as? NSNumber {
+            // JSON 布尔与数字同为 NSNumber：布尔
+            // objCType 为 "c"，数字只认 0/1，
+            // 其余数字档位（如 2/3）不猜
+            let isBool = String(
+                cString: number.objCType) == "c"
+            if isBool || number.doubleValue == 1 {
+                return number.boolValue
+                    ? (tier: "vip", label: "VIP会员",
+                       isVip: true)
+                    : (tier: "none", label: "非会员",
+                       isVip: false)
+            }
+            if number.doubleValue == 0 {
+                return (tier: "none", label: "非会员",
+                        isVip: false)
+            }
+            return nil
+        }
+        guard let text = value as? String else {
+            return nil
+        }
+        raw = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if raw.isEmpty || raw.count > 40 { return nil }
+        let low = raw.lowercased()
+        // 未知/过期先判：含「会员」字样也不能
+        // 被下面的会员档位误吞
+        if low == "unknown" || raw.contains("未知") {
+            return (tier: "unknown", label: "", isVip: false)
+        }
+        if raw.contains("已过期") || low == "expired" {
+            return (tier: "none", label: "会员已过期",
+                    isVip: false)
+        }
+        if low.contains("svip") || raw.contains("超级会员")
+            || raw.contains("超级影视")
+            || raw.contains("白金") {
+            return (tier: "svip", label: "SVIP/白金会员",
+                    isVip: true)
+        }
+        if raw.contains("黄金") || low.contains("gold") {
+            return (tier: "gold", label: "黄金会员",
+                    isVip: true)
+        }
+        if low == "vip" || low == "true" || low == "1"
+            || low == "yes" || raw == "会员"
+            || raw.contains("普通会员")
+            || raw.contains("影视会员")
+            || low.contains("vip会员") {
+            return (tier: "vip", label: "VIP会员",
+                    isVip: true)
+        }
+        if low == "none" || low == "false" || low == "0"
+            || low == "no" || low == "free"
+            || raw == "普通用户" || raw == "非会员"
+            || raw.contains("未开通") {
+            return (tier: "none", label: "非会员",
+                    isVip: false)
+        }
+        return nil
+    }
+
+    private static func epochMs(_ value: Any?) -> Int64 {
+        let number = JSON.dictInt64(value)
+        if number > 100_000_000_000 { return number }
+        if number > 1_000_000_000 { return number * 1000 }
+        return 0
+    }
+
+    /// 从容器字典解析：vip/member/membership
+    /// 对象优先，平铺 isVip/isMember/vipStatus/
+    /// vipTier/vipLabel 补空。容器完全没给会员
+    /// 字段回 nil；给了但 unknown 回 known=false
+    /// 的显式未知（与没给区分，防上层猜）
+    static func parse(
+        container: [String: Any]
+    ) -> MemberVipInfo? {
+        var nested: [[String: Any]] = []
+        for key in ["vip", "member", "membership"] {
+            if let dict = container[key]
+                as? [String: Any] {
+                nested.append(dict)
+            }
+        }
+        let tierKeys = [
+            "tier", "vipTier", "memberTier", "vipType",
+            "memberType", "vipLevel", "memberLevel",
+            "vipName", "memberName", "levelName",
+            "vip_tier", "vip_type", "member_type",
+            "vip_level", "vip_name", "member_name",
+        ]
+        let boolKeys = [
+            "isVip", "isVIP", "isMember", "hasVip",
+            "is_vip", "is_member", "has_vip",
+            "vipStatus", "memberStatus",
+            "vip_status", "member_status",
+        ]
+        let labelKeys = [
+            "label", "vipLabel", "memberLabel",
+        ]
+        let expiryKeys = [
+            "expiresAt", "vipExpiresAt", "memberExpiresAt",
+            "vipExpireAt", "memberExpireAt", "vipEndTime",
+            "memberEndTime", "expireTime", "endTime",
+            "vip_expires_at", "vip_end_time",
+            "member_end_time",
+        ]
+        var signal: (tier: String, label: String,
+                     isVip: Bool)? = nil
+        var labelRaw = ""
+        var knownRaw: Bool? = nil
+        var expiredRaw = false
+        var expiresAt: Int64 = 0
+        var checkedAt: Int64 = 0
+        var staleRaw: Bool? = nil
+        var sourceText = ""
+        var confidenceText = ""
+        var sawMemberField = !nested.isEmpty
+        // 对象内字段（vip/member 对象同值，取
+        // 第一份认到的信号）
+        for dict in nested {
+            if signal == nil {
+                for key in tierKeys {
+                    signal = tierSignal(dict[key])
+                    if signal != nil { break }
+                }
+            }
+            if signal == nil {
+                for key in boolKeys + ["vip", "member"] {
+                    signal = tierSignal(dict[key])
+                    if signal != nil { break }
+                }
+            }
+            if labelRaw.isEmpty {
+                for key in labelKeys {
+                    let text = JSON.dictString(dict[key])
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    if !text.isEmpty { labelRaw = text; break }
+                }
+            }
+            if knownRaw == nil, let known = dict["known"]
+                as? Bool {
+                knownRaw = known
+            }
+            if JSON.dictBool(dict["expired"]) {
+                expiredRaw = true
+            }
+            if expiresAt == 0 {
+                for key in expiryKeys {
+                    expiresAt = epochMs(dict[key])
+                    if expiresAt > 0 { break }
+                }
+            }
+            if checkedAt == 0 {
+                checkedAt = epochMs(dict["checkedAt"])
+            }
+            if staleRaw == nil, let stale = dict["stale"]
+                as? Bool {
+                staleRaw = stale
+            }
+            if sourceText.isEmpty {
+                sourceText = JSON.dictString(dict["source"])
+            }
+            if confidenceText.isEmpty {
+                confidenceText = JSON.dictString(
+                    dict["confidence"])
+            }
+        }
+        // 平铺字段补空（status 槽位 isVip/vipTier/
+        // vipLabel、旧源 isVip/isMember/vip 布尔形）
+        if signal == nil {
+            for key in tierKeys where key != "tier"
+                && key != "levelName" {
+                if container[key] != nil {
+                    sawMemberField = true
+                }
+                signal = tierSignal(container[key])
+                if signal != nil { break }
+            }
+        }
+        if signal == nil {
+            for key in boolKeys + ["vip", "member"] {
+                if container[key] != nil,
+                   !(container[key] is [String: Any]) {
+                    sawMemberField = true
+                }
+                signal = tierSignal(container[key])
+                if signal != nil { break }
+            }
+        }
+        if labelRaw.isEmpty {
+            for key in ["vipLabel", "memberLabel"] {
+                let text = JSON.dictString(container[key])
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    labelRaw = text
+                    sawMemberField = true
+                    break
+                }
+            }
+        }
+        if expiresAt == 0 {
+            for key in expiryKeys where key != "expiresAt"
+                && key != "expireTime" && key != "endTime" {
+                expiresAt = epochMs(container[key])
+                if expiresAt > 0 { break }
+            }
+        }
+        // 只有档位文案（vipLabel="黄金会员"等）
+        // 时按文案认档；「会员档位未知」认成
+        // unknown 信号，下面统一不猜
+        if signal == nil, !labelRaw.isEmpty {
+            signal = tierSignal(labelRaw)
+        }
+        guard sawMemberField else { return nil }
+        var info = MemberVipInfo()
+        info.expiresAt = expiresAt
+        info.checkedAt = checkedAt
+        info.source = sourceText
+        info.confidence = confidenceText
+        let nowMs = Int64(
+            Date().timeIntervalSince1970 * 1000)
+        info.expired = expiredRaw
+            || (expiresAt > 0 && expiresAt <= nowMs)
+        // 显式未知不猜：known=false 或档位 unknown
+        // 时，哪怕平铺 isVip=false 也只算未知，
+        // 绝不冒充非会员/会员
+        guard let signal, signal.tier != "unknown",
+              knownRaw != false
+        else {
+            info.known = false
+            info.isVip = false
+            info.tier = "unknown"
+            info.label = ""
+            info.stale = staleRaw ?? true
+            return info
+        }
+        info.known = true
+        info.tier = signal.tier
+        info.isVip = signal.isVip && !info.expired
+        if info.expired, signal.isVip {
+            info.label = "会员已过期"
+        } else if info.isVip {
+            // 源文案优先（SVIP/黄金等），未知/过期
+            // 文案不透传，回落档位标准文案
+            let usable = !labelRaw.isEmpty
+                && labelRaw.count <= 32
+                && !labelRaw.contains("未知")
+                && !labelRaw.contains("已过期")
+                && labelRaw != "非会员"
+            info.label = usable ? labelRaw : signal.label
+        } else {
+            info.label = signal.label
+        }
+        info.stale = staleRaw
+            ?? (checkedAt > 0
+                && nowMs - checkedAt > 86_400_000)
+        return info
+    }
+}
+
 /// 网页播放原生化提示（爱优腾 1.0.3 webNativeHints）：
 /// 源按平台给选择器，宿主在内嵌官方页注入 CSS/JS
 /// （藏导航/推荐/评论/下载横幅、自动播放、最高清、
@@ -504,6 +930,15 @@ struct MediaVariant {
 struct WebNativeHints: Equatable {
     var version: Int = 0
     var platform: String = ""
+    var platformName: String = ""
+    /// hints 契约版本标识（1.1.6 hintsVersion/
+    /// contractVersion/sourceVersion）：只记录
+    /// 源口径供诊断，解析门控仍看 version
+    var hintsVersion: String = ""
+    var contractVersion: String = ""
+    var sourceVersion: String = ""
+    /// 画质口径（源恒 "highest"：账号可选最高档）
+    var quality: String = ""
     /// 无边框路线（1.0.4）：embed=官方无边框播放器
     /// （勿藏元素，只自动播放/最高清/全屏）、
     /// lite=边框少的 lite 页（照常藏边框）、
@@ -527,6 +962,24 @@ struct WebNativeHints: Equatable {
     /// 模块不可信输入：解析时限长并剔除能跳出
     /// 样式表/外链加载的构造（见 cssText）
     var fillCss: String = ""
+    /// 出画面注入脚本（1.1.4 nativeHints.
+    /// injectScript）：宿主在播放页执行，脚本
+    /// 自带轮询强制 video 可见铺满/playsinline/
+    /// 自动播并写诊断。清洗口径复用登录脚本
+    /// （LoginQrHints.injectScriptText：限长并
+    /// 整段拒绝网络/存储/cookie/动态执行），
+    /// 任一命中整段不认回落声明式 hints
+    var injectScript: String = ""
+    /// 源声明须确保 video 可见（1.1.4
+    /// ensureVideoVisible）+ 播放器/video 铺满
+    var ensureVideoVisible: Bool = false
+    var playerFill: Bool = false
+    var videoFill: Bool = false
+    /// 诊断全局名与字段（1.1.4 diagnostics：
+    /// window.__triplePlayDiag），宿主可回报
+    /// 排查黑屏只有声音；只记录不执行
+    var diagnosticsGlobal: String = ""
+    var diagnosticsFields: [String] = []
     var autoPlay: Bool = false
     var fullscreen: Bool = false
     var hideChrome: Bool = false
@@ -540,6 +993,14 @@ struct WebNativeHints: Equatable {
     var sessionWarmEnabled: Bool = false
     var sessionWarmAccountId: String = ""
     var sessionWarmCookieDomains: [String] = []
+    /// sessionWarm 固定身份（1.1.6）：deviceId
+    /// 与完整指纹，宿主注入 cookie 时复用同一
+    /// 身份，只占一个网页终端名额不轮换
+    var sessionWarmDeviceId: String = ""
+    var sessionWarmDeviceFingerprint:
+        DeviceFingerprint? = nil
+    /// hints 层指纹（sessionWarm 内同值兜底）
+    var deviceFingerprint: DeviceFingerprint? = nil
 
     var isEmpty: Bool {
         hideSelectors.isEmpty && playSelectors.isEmpty
@@ -551,6 +1012,7 @@ struct WebNativeHints: Equatable {
             && closeSelectors.isEmpty
             && preloadUrls.isEmpty
             && fillCss.isEmpty
+            && injectScript.isEmpty
     }
 
     /// 源给 CSS 整段清洗（fillCss/loginCss 共用）：
@@ -665,14 +1127,29 @@ struct WebNativeHints: Equatable {
         dict: [String: Any],
         dicts: [[String: Any]]
     ) -> WebNativeHints? {
-        // 版本语义未知不猜：只认 version=1，
-        // 其余整份忽略回落旧行为
-        guard JSON.dictInt(dict["version"]) == 1
+        // 版本语义未知不猜：认 version=1（1.0.3）
+        // 与 version=2（1.1.6 新口径：injectScript/
+        // ensureVideoVisible/diagnostics/指纹），
+        // 其余整份忽略回落旧行为。旧版只认 1，
+        // 1.1.6 源 hints 被整份吞掉、藏边框与
+        // 出画面脚本全失效
+        let version = JSON.dictInt(dict["version"])
+        guard version == 1 || version == 2
         else { return nil }
         var hints = WebNativeHints()
-        hints.version = 1
-        hints.platform = JSON.dictString(dict["platform"])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        hints.version = version
+        func shortText(_ key: String) -> String {
+            let text = JSON.dictString(dict[key])
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            return text.count <= 64 ? text : ""
+        }
+        hints.platform = shortText("platform")
+        hints.platformName = shortText("platformName")
+        hints.hintsVersion = shortText("hintsVersion")
+        hints.contractVersion = shortText("contractVersion")
+        hints.sourceVersion = shortText("sourceVersion")
+        hints.quality = shortText("quality")
         let route = JSON.dictString(dict["route"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -701,6 +1178,34 @@ struct WebNativeHints: Equatable {
         hints.closeSelectors =
             selectors(dict["closeSelectors"])
         hints.fillCss = cssText(dict["fillCss"])
+        // 出画面脚本清洗复用登录脚本口径（限长+
+        // 拒绝网络/存储/cookie/动态执行整段不认）
+        hints.injectScript = LoginQrHints.injectScriptText(
+            dict["injectScript"])
+        hints.ensureVideoVisible =
+            JSON.dictBool(dict["ensureVideoVisible"])
+        hints.playerFill = JSON.dictBool(dict["playerFill"])
+        hints.videoFill = JSON.dictBool(dict["videoFill"])
+        if let diagnostics = dict["diagnostics"]
+            as? [String: Any] {
+            let global = JSON.dictString(
+                diagnostics["global"])
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            // 诊断全局名只认标识符形，防拼进脚本
+            if !global.isEmpty, global.count <= 64,
+               global.allSatisfy({
+                   $0.isLetter || $0.isNumber
+                       || $0 == "_" || $0 == "$"
+                       || $0 == "."
+               }) {
+                hints.diagnosticsGlobal = global
+            }
+            hints.diagnosticsFields = labels(
+                diagnostics["fields"])
+        }
+        hints.deviceFingerprint = DeviceFingerprint.parse(
+            dict["deviceFingerprint"])
         // 布尔缺失按开处理（源给了 hints 即要原生化），
         // 显式 false 才关
         func flag(_ key: String) -> Bool {
@@ -746,6 +1251,32 @@ struct WebNativeHints: Equatable {
                             in: .whitespacesAndNewlines)
                 hints.sessionWarmCookieDomains =
                     domains(warm["cookieDomains"])
+                // 固定身份随 sessionWarm 给：宿主
+                // 注入 cookie 复用同一 deviceId/指纹，
+                // 不每端生成新身份占新名额
+                hints.sessionWarmDeviceFingerprint =
+                    DeviceFingerprint.parse(
+                        warm["deviceFingerprint"])
+                hints.sessionWarmDeviceId =
+                    hints.sessionWarmDeviceFingerprint?
+                        .deviceId ?? ""
+                if hints.sessionWarmDeviceId.isEmpty {
+                    for key in ["deviceId",
+                                "stableDeviceId"] {
+                        let text = JSON.dictString(warm[key])
+                            .trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                        if !text.isEmpty, text.count <= 128,
+                           !text.contains(" ") {
+                            hints.sessionWarmDeviceId = text
+                            break
+                        }
+                    }
+                }
+                if hints.deviceFingerprint == nil {
+                    hints.deviceFingerprint =
+                        hints.sessionWarmDeviceFingerprint
+                }
             }
         }
         return hints.isEmpty ? nil : hints
@@ -1285,6 +1816,18 @@ struct ExternalPlayback: Equatable {
     var route: String = ""
     var borderless: Bool = false
     var fallbackURL: URL? = nil
+    /// 画质口径（1.1.6 quality="highest"：账号
+    /// 可选最高档），qualityLabel 是展示文案
+    var quality: String = ""
+    /// 会员档位认到结果（1.1.6 先认 VIP：
+    /// webPlayback/playbackInfo/顶层 vip/member
+    /// 对象）；unknown 时 known=false 不猜，
+    /// 源没给会员字段为 nil
+    var vip: MemberVipInfo? = nil
+    /// 固定设备指纹（1.1.6 deviceFingerprint）：
+    /// 宿主 WebView 复用同一 deviceId/UA/语言/
+    /// 时区/视口，只占一个网页终端名额
+    var deviceFingerprint: DeviceFingerprint? = nil
 
     static func parse(_ media: [String: Any]) -> ExternalPlayback? {
         // 爱优腾源形状：顶层 type/playbackType="external"
@@ -1296,7 +1839,27 @@ struct ExternalPlayback: Equatable {
         // 布尔标记形）。对齐安卓 ExternalPlayback.parse
         let webNested = media["webPlayback"] as? [String: Any]
         let extNested = media["externalPlayback"] as? [String: Any]
+        // 官方播放信息（1.1.6 playbackInfo/
+        // localPlayback/officialPlayback 三别名
+        // 同值，webPlayback 内另给一份）：只作
+        // 兜底补空，绝不覆盖 webPlayback 显式值。
+        // localPlayback 在 playbackInfo 内是布尔
+        // 标记，只认对象形
+        var playbackDicts: [[String: Any]] = []
+        let playbackSources: [[String: Any]] = [
+            webNested, media,
+        ].compactMap { $0 }
+        for source in playbackSources {
+            for key in ["playbackInfo", "localPlayback",
+                        "officialPlayback"] {
+                if let info = source[key]
+                    as? [String: Any], !info.isEmpty {
+                    playbackDicts.append(info)
+                }
+            }
+        }
         let nested = webNested ?? extNested
+            ?? playbackDicts.first
         func isExternalKind(_ value: Any?) -> Bool {
             let kind = JSON.dictString(value)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1310,21 +1873,42 @@ struct ExternalPlayback: Equatable {
         } else if isExternalKind(media["playbackType"])
                     || isExternalKind(media["type"])
                     || JSON.dictBool(media["externalPlayback"])
-                    || JSON.dictBool(media["webPlayback"]) {
+                    || JSON.dictBool(media["webPlayback"])
+                    || JSON.dictBool(media["localPlayback"])
+                    || JSON.dictBool(media["officialPlayback"]) {
             dict = media
         } else {
             return nil
         }
-        // 候选字典序：externalPlayback 对象 → 顶层 media
-        // （对象即 media 时只查一遍）
-        // web 对象优先、external 对象补空、顶层兜底：
-        // 两对象都给时 external 里的深链/app 不许被
-        // 整包忽略
+        // 候选字典序：web 对象优先、external 对象
+        // 补空、playbackInfo 三别名兜底、顶层
+        // media 最后：两对象都给时 external 里的
+        // 深链/app 不许被整包忽略，playbackInfo
+        // 只补 web 没给的（url/fallback/cookie
+        // 域名/nativeHints/vip/quality/UA/指纹）
         var dicts: [[String: Any]] = [dict]
         if let extNested, webNested != nil {
             dicts.append(extNested)
         }
-        if nested != nil { dicts.append(media) }
+        // nested 本身就是 playbackDicts 首份时
+        // 不重复追加同一对象
+        let playbackStart = nested != nil
+            && webNested == nil && extNested == nil
+            ? 1 : 0
+        dicts.append(
+            contentsOf: playbackDicts.dropFirst(
+                playbackStart))
+        // 顶层 media 在 dicts 中的位置（url 认
+        // 字段时顶层只认明确网页字段，见 url()）：
+        // nested 在时 media 追加在最后，nested
+        // 不在时 dict 本身就是 media 在首位
+        let topDictIndex: Int
+        if nested != nil {
+            dicts.append(media)
+            topDictIndex = dicts.count - 1
+        } else {
+            topDictIndex = 0
+        }
         func firstText(_ keys: [String]) -> String {
             for source in dicts {
                 for key in keys {
@@ -1338,14 +1922,21 @@ struct ExternalPlayback: Equatable {
         }
         func url(_ keys: [String],
                  topKeys: [String]? = nil,
-                 sources: [[String: Any]]? = nil) -> URL? {
+                 sources: [[String: Any]]? = nil,
+                 topIndex: Int = -2) -> URL? {
             let pool = sources ?? dicts
+            // 顶层 media 在 pool 中的位置：默认池
+            // 用 topDictIndex，自定义池由调用方给
+            // （-1=池内无顶层，如 playbackInfo 池）
+            let effectiveTop = topIndex == -2
+                ? (sources == nil ? topDictIndex : -1)
+                : topIndex
             for (index, source) in pool.enumerated() {
                 // 顶层兜底只认明确的网页字段：顶层 url
                 // 可能是流地址/伪协议，不当网页打开；
-                // 中间的 external 对象不是顶层，照常认
-                let isTop = nested != nil
-                    && index == pool.count - 1
+                // 中间的 external/playbackInfo 对象
+                // 不是顶层，照常认
+                let isTop = index == effectiveTop
                 let useKeys = isTop ? (topKeys ?? keys) : keys
                 for key in useKeys {
                     let text = JSON.nativeText(source[key])
@@ -1394,7 +1985,8 @@ struct ExternalPlayback: Equatable {
             ["webUrl", "webURL", "pageUrl", "url", "link"],
             topKeys: ["webUrl", "webURL", "pageUrl"],
             sources: webNested != nil
-                ? [webNested!, media] : nil)
+                ? [webNested!, media] : nil,
+            topIndex: webNested != nil ? 1 : -2)
         ext.fallbackURL = url(
             ["fallbackUrl", "originalPageUrl",
              "fallbackWebUrl"],
@@ -1405,6 +1997,44 @@ struct ExternalPlayback: Equatable {
                fallback.scheme?.lowercased() ?? "")
                || fallback == ext.webURL {
             ext.fallbackURL = nil
+        }
+        // playbackInfo 主地址兜底：web 显式主
+        // 地址在时绝不覆盖；web 缺主地址才取
+        // playbackInfo 的 url/pageUrl。只有
+        // external 对象+playbackInfo 时，官方
+        // 播放信息是本地播主路线、external 给
+        // 的是原页兜底，主地址改认 playbackInfo，
+        // 原 external 地址降为 fallback
+        if !playbackDicts.isEmpty,
+           webNested == nil || ext.webURL == nil {
+            let playbackURL = url(
+                ["url", "pageUrl", "webUrl", "webURL",
+                 "link"],
+                sources: playbackDicts, topIndex: -1)
+            if let playbackURL,
+               ["http", "https"].contains(
+                   playbackURL.scheme?.lowercased()
+                       ?? ""),
+               playbackURL != ext.webURL {
+                if webNested == nil,
+                   let demoted = ext.webURL,
+                   ext.fallbackURL == nil {
+                    ext.fallbackURL = demoted
+                }
+                ext.webURL = playbackURL
+            }
+            if ext.fallbackURL == nil {
+                ext.fallbackURL = url(
+                    ["fallbackUrl", "originalPageUrl",
+                     "fallbackWebUrl"],
+                    sources: playbackDicts, topIndex: -1)
+            }
+            if let fallback = ext.fallbackURL,
+               !["http", "https"].contains(
+                   fallback.scheme?.lowercased() ?? "")
+                   || fallback == ext.webURL {
+                ext.fallbackURL = nil
+            }
         }
         if ext.webURL == nil {
             ext.webURL = ext.fallbackURL
@@ -1465,6 +2095,9 @@ struct ExternalPlayback: Equatable {
                 || JSON.dictBool($0["sessionStale"])
         }
         ext.embedded = media["webPlayback"] != nil
+            || !playbackDicts.isEmpty
+            || JSON.dictBool(media["localPlayback"])
+            || JSON.dictBool(media["officialPlayback"])
             || isExternalKind(media["playbackType"])
                 && JSON.dictString(media["playbackType"])
                     .lowercased().contains("web")
@@ -1484,6 +2117,37 @@ struct ExternalPlayback: Equatable {
         // 本就是原页，回退与主地址相同已在上面剔除；
         // embed/lite 没给回退就只播主路线、失败摆
         // 错误页重试，不猜原页地址
+        // 画质口径（quality="highest"）：web 显式
+        // 优先，playbackInfo/顶层同值兜底
+        let quality = firstText(["quality"])
+        ext.quality = quality.count <= 32 ? quality : ""
+        if ext.quality.isEmpty {
+            ext.quality = ext.nativeHints?.quality ?? ""
+        }
+        // 会员档位：web/playbackInfo/顶层 vip/member
+        // 对象逐份认，第一份认到档位（known）即定；
+        // 全是 unknown 只留显式未知不猜
+        for source in dicts {
+            guard let info = MemberVipInfo.parse(
+                container: source) else { continue }
+            if info.known {
+                ext.vip = info
+                break
+            }
+            if ext.vip == nil { ext.vip = info }
+        }
+        // 固定指纹：web/playbackInfo/顶层
+        // deviceFingerprint 优先，nativeHints
+        // sessionWarm 内同值兜底；UA 缺失时用
+        // 指纹 UA 补（与登录页同一 UA 不分叉），
+        // 已有显式 UA 不覆盖
+        ext.deviceFingerprint = DeviceFingerprint.parse(
+            dicts: dicts)
+            ?? ext.nativeHints?.deviceFingerprint
+        if ext.userAgent.isEmpty {
+            ext.userAgent =
+                ext.deviceFingerprint?.userAgent ?? ""
+        }
         guard ext.appURL != nil || ext.webURL != nil
         else { return nil }
         return ext
