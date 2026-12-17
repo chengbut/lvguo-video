@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 393 // 393 合并390三平台追剧同步 Models去重
-        versionName = "2.8.6"
+        versionCode = 394 // 394 布局参考版 底栏收回 大海报轮播 详情玻璃信息条
+        versionName = "2.8.7"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

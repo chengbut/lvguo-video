@@ -72,6 +72,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -571,6 +575,21 @@ fun LvguoApp(
         )
     }
     var detailDrama by remember { mutableStateOf<UiDrama?>(null) }
+    // 394 下滑底栏收回/上滑弹回（短视频渐透不冲突）
+    var navHidden by remember { mutableStateOf(false) }
+    val navScrollConn = remember {
+        object : NestedScrollConnection {
+            var acc = 0f
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput) {
+                    acc += available.y
+                    if (acc < -90f) { navHidden = true; acc = 0f }
+                    else if (acc > 60f) { navHidden = false; acc = 0f }
+                }
+                return Offset.Zero
+            }
+        }
+    }
     var playRequest by remember { mutableStateOf<PlayRequest?>(null) }
     var showResources by remember { mutableStateOf(false) }
     var showDiagnostics by remember { mutableStateOf(false) }
@@ -633,6 +652,7 @@ fun LvguoApp(
     // 消失）。记最后一个非首页 tab，退出动画期间仍渲染它
     var lastOverlayTab by remember { mutableStateOf(tab) }
     SideEffect { if (tab != Tab.HOME) lastOverlayTab = tab }
+    LaunchedEffect(tab) { navHidden = false }
     // 安全网：退出 key 与当前页对不上（中途开了新页/起播
     // 换了分支）立即清掉，防残留 key 把新页误退掉
     LaunchedEffect(detailDrama?.id, playRequest?.drama?.id) {
@@ -1632,8 +1652,12 @@ fun LvguoApp(
                                 playRequest = null
                                 exitingKey = null
                             },
-                            riseDp = 14f,
-                            scaleFrom = 0.99f,
+                            // 390 进播放转场更轻：首帧装载期
+                            // 整页弹簧位移/缩放逐帧重绘显卡
+                            // 生硬，改小位移近无缩放，封面
+                            // 衔接在 PlayerScreen 内
+                            riseDp = 6f,
+                            scaleFrom = 0.995f,
                         ) {
                         PlayerScreen(
                             request = effective,
@@ -1932,7 +1956,7 @@ fun LvguoApp(
                             },
                             requestedDramaId = detail.id,
                             onToggleFavorite = { appState.toggleFavorite(detail) },
-                            isFollowing = appState.isFollowing(detail.id),
+                            isFollowing = appState.isFollowing(detail),
                             onToggleFollow = { appState.toggleFollow(detail) },
                             onDownloadAll = { appState.downloadAll(detail) },
                             onDownloadChapter = { idx ->
@@ -1943,7 +1967,7 @@ fun LvguoApp(
                         }
                         }
                     }
-                    else -> Box(Modifier.fillMaxSize()) {
+                    else -> Box(Modifier.fillMaxSize().nestedScroll(navScrollConn)) {
                         // 279 首页保活：常驻组合不销毁（feedActive
                         // =false 已暂停），回首页不重建 Pager/播放
                         // 器/封面，免卡顿。285 不再切 alpha 藏首页：
@@ -2222,19 +2246,75 @@ fun LvguoApp(
                                 appState.toggleHistoryFavorite(it)
                             },
                         )
-                        Tab.FAVORITES -> HistoryScreen(
-                            items = appState.historyItems,
-                            sourceName = appState.currentSourceName,
-                            blurCovers = appState.blursCover(explore = false),
-                            onOpen = { openDrama(it.drama) },
-                            onContinue = { playHistory(it) },
-                            onDelete = { appState.deleteHistory(it) },
-                            onClearAll = { appState.clearFavorites() },
-                            favoritesOnly = true,
-                            currentSourceId = appState.modules
-                                .firstOrNull { it.isCurrent }?.id ?: "",
-                            onToggleFavorite = {
-                                appState.toggleHistoryFavorite(it)
+                        Tab.FAVORITES -> if (isTv) {
+                            HistoryScreen(
+                                items = appState.historyItems,
+                                sourceName = appState.currentSourceName,
+                                blurCovers = appState.blursCover(explore = false),
+                                onOpen = { openDrama(it.drama) },
+                                onContinue = { playHistory(it) },
+                                onDelete = { appState.deleteHistory(it) },
+                                onClearAll = { appState.clearFavorites() },
+                                favoritesOnly = true,
+                                currentSourceId = appState.modules
+                                    .firstOrNull { it.isCurrent }?.id ?: "",
+                                onToggleFavorite = {
+                                    appState.toggleHistoryFavorite(it)
+                                },
+                            )
+                        } else {
+                            // 386 历史/收藏合并，默认收藏
+                            LibraryScreen(
+                                items = appState.historyItems,
+                                sourceName = appState.currentSourceName,
+                                blurCovers = appState.blursCover(explore = false),
+                                favorites = libraryFavorites,
+                                showHistory = settings.historyTab,
+                                onSegmentChange = {
+                                    libraryFavorites = it
+                                },
+                                onOpen = { openDrama(it.drama) },
+                                onContinue = { playHistory(it) },
+                                onDelete = { appState.deleteHistory(it) },
+                                onClearHistory = {
+                                    appState.clearHistory()
+                                },
+                                onClearFavorites = {
+                                    appState.clearFavorites()
+                                },
+                                onSyncHistory = appState.modules
+                                    .firstOrNull {
+                                        it.isCurrent && it.hasLogin
+                                    }?.let { m ->
+                                        { appState.syncHistory(m) }
+                                    },
+                                currentSourceId = appState.modules
+                                    .firstOrNull { it.isCurrent }?.id ?: "",
+                                onToggleFavorite = {
+                                    appState.toggleHistoryFavorite(it)
+                                },
+                            )
+                        }
+                        Tab.FOLLOWS -> FollowsScreen(
+                            follows = appState.follows,
+                            sourceNames = appState.modules
+                                .associate { it.id to it.name },
+                            onCheckFollows = {
+                                appState.checkFollowUpdates(force = true)
+                            },
+                            onUnfollow = { appState.unfollow(it) },
+                            onOpenFollow = { entry ->
+                                openDrama(
+                                    UiDrama(
+                                        id = entry.dramaId,
+                                        source = entry.source,
+                                        sourceId = entry.sourceId,
+                                        title = entry.title,
+                                        coverUrl = entry.coverUrl,
+                                        totalEpisodes =
+                                            entry.latestEpisodes,
+                                    ),
+                                )
                             },
                         )
                         Tab.DOWNLOADS -> DownloadsScreen(
@@ -2587,7 +2667,7 @@ fun LvguoApp(
               label = "shortNavAlpha",
           )
           if (!isTv) AnimatedVisibility(
-              visible = playRequest == null && login == null && noSubPage && !shortSheetOpen, // 256: 进详情等子页藏底栏，免盖详情底部播放胶囊（iOS push 藏 tab bar）
+              visible = playRequest == null && login == null && noSubPage && !shortSheetOpen && !(navHidden && !appState.shortVideoMode), // 256: 进详情等子页藏底栏，免盖详情底部播放胶囊（iOS push 藏 tab bar）
               modifier = Modifier.align(Alignment.BottomCenter)
                   .graphicsLayer { alpha = navAlpha },
               // 262: 底栏显隐 350/300->250/150ms，玻璃+阴影
