@@ -1174,7 +1174,8 @@ fun LvguoApp(
             !showDiagnostics
         val immersive = !isTv && login == null &&
             (playRequest != null ||
-                (tab == Tab.HOME && noSubPage)) // 263 首页恒边到边，顶栏下透内容
+                appState.webPlayRequest != null ||
+                (tab == Tab.HOME && noSubPage)) // 263 首页恒边到边，顶栏下透内容；418 网页播放同原生播放沉浸，不垫insets
         val showingDetail = !isTv && login == null &&
             playRequest == null && detailDrama != null &&
             !showResources && !showDiagnostics
@@ -2683,7 +2684,7 @@ fun LvguoApp(
               label = "shortNavAlpha",
           )
           if (!isTv) AnimatedVisibility(
-              visible = playRequest == null && login == null && noSubPage && !shortSheetOpen && !navHidden, // 256: 进详情等子页藏底栏，免盖详情底部播放胶囊（iOS push 藏 tab bar）
+              visible = playRequest == null && appState.webPlayRequest == null && login == null && noSubPage && !shortSheetOpen && !navHidden, // 256: 进详情等子页藏底栏；418 网页播放藏底栏，免导航栏压播放画面且点tab黑层不走
               modifier = Modifier.align(Alignment.BottomCenter)
                   .graphicsLayer { alpha = navAlpha },
               // 262: 底栏显隐 350/300->250/150ms，玻璃+阴影
@@ -2721,6 +2722,8 @@ fun LvguoApp(
                           tab = t; detailDrama = null
                           showResources = false
                           showDiagnostics = false
+                          // 418 切tab必清网页播放黑层，防收藏页全黑只底栏
+                          appState.webPlayRequest = null
                       }
                   },
               ) { scaleFor ->
@@ -2784,6 +2787,7 @@ fun LvguoApp(
                                   tab = t; detailDrama = null
                                   showResources = false
                                   showDiagnostics = false
+                                  appState.webPlayRequest = null
                               }
                               .padding(vertical = 3.dp),
                           horizontalAlignment = Alignment.CenterHorizontally,

@@ -639,6 +639,11 @@ fun HistoryScreen(
                 item.sourceName.lowercase().contains(keyword) ||
                 item.source.lowercase().contains(keyword))
     }.sortedByDescending { it.updatedAt }
+        // 418 同源同剧同集去重留最新：同步汇合后重复条目
+        // 会让懒网格key重复崩组合，收藏页全黑只剩底栏
+        .distinctBy {
+            it.source + "|" + it.drama.id + "|" + it.chapterIndex
+        }
     // 空列表焦点落点：同步优先，其次清空，都没有才
     // 落空态可聚焦钮（清空后清空钮消失，同此口径交接）
     val emptyFocusOnSync = shown.isEmpty() && onSyncHistory != null
