@@ -178,7 +178,7 @@ class ModuleEngine(
     private val instanceLimit =
         if (lowEnd || tvDevice) 2 else INSTANCE_LIMIT
     private val burstInstanceLimit = when {
-        tvDevice -> 2
+        tvDevice -> 3 // TV 峰时扩 1 临时实例，detail/resolve 不排队超时，峰后回收
         lowEnd -> 4
         else -> BURST_INSTANCE_LIMIT
     }

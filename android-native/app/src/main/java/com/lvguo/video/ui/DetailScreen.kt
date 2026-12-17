@@ -163,12 +163,16 @@ fun DetailScreen(
     var crossSeasons by remember { mutableStateOf<List<UiSeasonEntry>>(emptyList()) }
     var seasonLookupDone by remember { mutableStateOf(false) }
     val initialDrama = remember { drama }
-    LaunchedEffect(Unit) {
-        if (!seasonLookupDone && onLookupSeasons != null) {
+    // TV 双实例池：选季等选集加载完再查，详情未回时
+    // 查选季占一实例、详情排队超时选集为 0（日记实证）
+    LaunchedEffect(chapters.isNotEmpty()) {
+        if (!seasonLookupDone && onLookupSeasons != null &&
+            (!isTv || chapters.isNotEmpty())
+        ) {
             seasonLookupDone = true
             // 271 选季查找延后：进详情先让 detail/续播预热
             // resolve 用池，seasons 低优先且不抢起播
-            kotlinx.coroutines.delay(700L) // 333 选季提前查
+            kotlinx.coroutines.delay(if (isTv) 1_500L else 700L)
             val found = try {
                 onLookupSeasons.invoke(initialDrama)
             } catch (e: kotlinx.coroutines.CancellationException) {

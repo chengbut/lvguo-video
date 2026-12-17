@@ -3821,6 +3821,9 @@ class AppState(context: Context) {
     }
 
     fun openDrama(drama: UiDrama) {
+        // TV 双实例池：进详情先停网格详情预取让池，
+        // 预取占满 2 实例时详情排队 15s 超时选集为 0
+        if (tvDevice) cancelGridDetailPrefetch()
         detailRequestId = drama.id
         detailDrama = drama
         detailChapters = chaptersRaw[drama.id]?.map { it.toUi() } ?: emptyList()
@@ -3850,7 +3853,7 @@ class AppState(context: Context) {
                 // 有缓存先显缓存，后台刷新失败静默不弹错
                 var lastError: Exception? = null
                 var detail: Pair<DramaItem, List<ChapterItem>>? = null
-                for (attempt in 0..1) {
+                for (attempt in 0..if (tvDevice) 2 else 1) {
                     try {
                         detail = fetchDetailShared(
                             drama, forceFresh = attempt > 0,
@@ -3860,7 +3863,9 @@ class AppState(context: Context) {
                         throw e
                     } catch (e: Exception) {
                         lastError = e
-                        if (attempt == 0) delay(800L)
+                        if (attempt < if (tvDevice) 2 else 1) {
+                            delay(800L * (attempt + 1))
+                        }
                     }
                 }
                 val loaded = detail ?: throw lastError
