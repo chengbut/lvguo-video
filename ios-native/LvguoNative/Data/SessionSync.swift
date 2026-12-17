@@ -960,7 +960,9 @@ final class SessionSyncCoordinator: ObservableObject {
                 guard domain.contains(".") else {
                     return false
                 }
-                hosts.contains { rawPattern in
+                // 184 编译修复：闭包含 guard 语句后不再
+                // 隐式返回，表达式前必须显式 return
+                return hosts.contains { rawPattern in
                     let pattern = rawPattern
                         .trimmingCharacters(
                             in: .whitespacesAndNewlines)
