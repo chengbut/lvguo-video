@@ -3748,10 +3748,17 @@ fun WebPlaybackScreen(
                                         // DOM 渐成型时补注入一次
                                         // （JS 内 guard，重复调用
                                         // 只 tick 不复位）
-                                        if (newProgress >= 5 &&
-                                            !playing &&
-                                            newProgress -
-                                            lastProgressInject >= 15
+                                        // TV 慢修：注入脚本几十 KB，
+                                        // 旧版进度每涨 15 就整段
+                                        // 重解析一遍，低端 TV 主
+                                        // 线程被占、首帧更慢。只在
+                                        // DOM 初成与近完成各注一次，
+                                        // 页内 observer/poll 补刀。
+                                        if (!playing &&
+                                            ((lastProgressInject < 5 &&
+                                                newProgress >= 5) ||
+                                                (lastProgressInject < 70 &&
+                                                    newProgress >= 70))
                                         ) {
                                             lastProgressInject =
                                                 newProgress
@@ -4024,7 +4031,8 @@ fun WebPlaybackScreen(
                                         if (isStream &&
                                             capturedStreams.size < 64 &&
                                             capturedStreams.add(
-                                                host + lowerPath,
+                                                reqUrl.hashCode()
+                                                    .toString(),
                                             )
                                         ) {
                                             val hdrs =
@@ -4250,7 +4258,7 @@ fun WebPlaybackScreen(
                             // 请求前；不支持则 injectJs
                             // 兜底（主 frame）
                             runCatching {
-                                if (androidx.webkit
+                                if (!androidx.webkit
                                         .WebViewFeature
                                         .isFeatureSupported(
                                             androidx.webkit
@@ -4258,6 +4266,15 @@ fun WebPlaybackScreen(
                                                 .DOCUMENT_START_SCRIPT,
                                         )
                                 ) {
+                                    // TV WebView 不支持时 hook
+                                    // 只能主 frame 晚注入，跨域
+                                    // iframe 取流已发完截不到，
+                                    // 落日记定位别猜
+                                    DiaryStore.add(
+                                        "截流hook不支持document-start" +
+                                            " 平台=" + platform,
+                                    )
+                                } else {
                                     androidx.webkit
                                         .WebViewCompat
                                         .addDocumentStartJavaScript(
@@ -4814,7 +4831,7 @@ private const val WEB_STREAM_HOOK_JS = """
 try{
 if(window.__lvguoStreamHook)return;
 window.__lvguoStreamHook=true;
-var seen={},adMuted=false,adGone=0,mseDone=false,adStart=0,muteCool=0;
+var seen={},adMuted=false,adGone=0,mseDone=false,adStart=0,muteCool=0,adTextAt=0,adTextHit=false;
 function notify(k){try{var b=window.lvguoWebBridge;
 if(b&&b.onEvent)b.onEvent(k);}catch(e){}}
 function report(url,playlist){
@@ -4959,8 +4976,16 @@ function adHere(){
       var r=els[i].getBoundingClientRect();
       if(r.width>40&&r.height>20){adVis=true;break;}
     }
-    var tx=(document.body&&document.body.innerText)||'';
-    if(/(跳过广告|剩余\s*\d+\s*秒|秒后跳过)/.test(tx))return 2;
+    // TV 慢修：innerText 强制整页布局，每 300ms
+    // 在每 frame 读一遍会拖垮低端 TV 播放；文案
+    // 判定节流到 1.2s，容器判定仍每 tick。
+    var nowMs=Date.now();
+    if(nowMs-adTextAt>=1200){
+      adTextAt=nowMs;
+      var tx=(document.body&&document.body.innerText)||'';
+      adTextHit=/(跳过广告|剩余\s*\d+\s*秒|秒后跳过)/.test(tx);
+    }
+    if(adTextHit)return 2;
     if(adVis)return 1;
   }catch(e){}
   return 0;

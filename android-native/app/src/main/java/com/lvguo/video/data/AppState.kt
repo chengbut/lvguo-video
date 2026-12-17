@@ -713,6 +713,16 @@ class AppState(context: Context) {
         )
     private var capturedPublishJob:
         kotlinx.coroutines.Job? = null
+    // TV 慢修：验流限并发 2 路。旧版每个候选各开一路
+    // IO 验流（JS 一次可报几十个地址），清单/MP4 探测
+    // 与 WebView 正片抢带宽和低端 TV CPU，越验越卡、
+    // 画面越不出；同址在验中也不重复验。
+    private val capturedVerifySemaphore =
+        kotlinx.coroutines.sync.Semaphore(2)
+    private val capturedInFlight =
+        java.util.Collections.synchronizedSet(
+            mutableSetOf<String>(),
+        )
     private var capturedForKey = ""
     private val capturedPublishedAt =
         java.util.Collections.synchronizedMap(
@@ -740,19 +750,30 @@ class AppState(context: Context) {
         val key = drama.id + "#" + webPlayChapter
         if (capturedForKey != key) {
             capturedForKey = key
+            capturedPublishJob?.cancel()
             capturedCandidates.clear()
             capturedWebPositionMs = 0L
             capturedWebDurationMs = 0L
         }
         // 只认正片时长下的网页进度，贴片广告 21 秒
         // 之类短进度不污染原生续播点
-        if (webDurationMs > 100_000L &&
-            webPositionMs > capturedWebPositionMs
-        ) {
-            capturedWebPositionMs = webPositionMs
+        // 时长与进度分开记：旧版进度不涨就不记时长，
+        // 截流早期 pos=0 时正片时长永远记不上，后面
+        // 时长吻合校验与续播点全失效。
+        if (webDurationMs > 100_000L) {
             capturedWebDurationMs = webDurationMs
+            if (webPositionMs > capturedWebPositionMs) {
+                capturedWebPositionMs = webPositionMs
+            }
         }
+        val inFlightKey = streamUrl.ifEmpty {
+            "playlist:" + playlistText.hashCode()
+        }
+        if (!capturedInFlight.add(inFlightKey)) return
         scope.launch(Dispatchers.IO) {
+          try {
+            capturedVerifySemaphore.acquire()
+            try {
             // 连接层自管头不透传：Range 会让清单只回
             // 一段、播放器定位读错位（同 sanitize 口径）
             val hdrs = headers.filterKeys { name ->
@@ -813,120 +834,144 @@ class AppState(context: Context) {
                 streamUrl.isNotEmpty()
             ) {
                 runCatching {
-                    val conn = java.net.URL(streamUrl)
-                        .openConnection()
-                        as java.net.HttpURLConnection
-                    conn.connectTimeout = 6_000
-                    conn.readTimeout = 6_000
-                    hdrs.forEach { (k, v) ->
-                        conn.setRequestProperty(k, v)
-                    }
-                    val text = conn.inputStream
-                        .bufferedReader().use { reader ->
-                            val buf = CharArray(2_000_000)
-                            var total = 0
-                            while (total < buf.size) {
-                                val n = reader.read(
-                                    buf, total,
-                                    buf.size - total,
-                                )
-                                if (n < 0) break
-                                total += n
-                            }
-                            String(buf, 0, total)
+                    // TV 慢修：清单流式逐行解析，不再整表
+                    // 读进 200 万字缓冲再正则扫全表；超时
+                    // 6s+下钻 6s 缩到 3.5s+3.5s，验不过
+                    // 尽快放行下一候选，不拖住切原生。
+                    fun fetchManifest(
+                        target: String,
+                    ): Triple<Double, Int, Pair<Long, String?>> {
+                        val conn = java.net.URL(target)
+                            .openConnection()
+                            as java.net.HttpURLConnection
+                        conn.connectTimeout = 3_500
+                        conn.readTimeout = 3_500
+                        hdrs.forEach { (k, v) ->
+                            conn.setRequestProperty(k, v)
                         }
-                    if (!lowerPath.endsWith(".mpd") &&
+                        var extinf = 0.0
+                        var maxHeight = 0
+                        var maxBandwidth = 0L
+                        var lastVariant: String? = null
+                        var dashDuration = -1.0
+                        try {
+                            conn.inputStream.bufferedReader()
+                                .useLines { lines ->
+                                    for (raw in lines) {
+                                        val line = raw.trim()
+                                        if (line.startsWith(
+                                                "#EXTINF:",
+                                            )
+                                        ) {
+                                            extinf += line
+                                                .removePrefix(
+                                                    "#EXTINF:",
+                                                )
+                                                .substringBefore(",")
+                                                .toDoubleOrNull()
+                                                ?: 0.0
+                                        } else if (line.startsWith(
+                                                "#EXT-X-STREAM-INF",
+                                            )
+                                        ) {
+                                            Regex(
+                                                "RESOLUTION=\\d+x(\\d+)",
+                                            ).find(line)?.let {
+                                                maxHeight = maxOf(
+                                                    maxHeight,
+                                                    it.groupValues[1]
+                                                        .toIntOrNull()
+                                                        ?: 0,
+                                                )
+                                            }
+                                            Regex(
+                                                "(?i)BANDWIDTH=(\\d+)",
+                                            ).find(line)?.let {
+                                                maxBandwidth = maxOf(
+                                                    maxBandwidth,
+                                                    it.groupValues[1]
+                                                        .toLongOrNull()
+                                                        ?: 0L,
+                                                )
+                                            }
+                                        } else if (line.isNotEmpty() &&
+                                            !line.startsWith("#")
+                                        ) {
+                                            lastVariant = line
+                                        }
+                                        if (dashDuration <= 0 &&
+                                            line.contains(
+                                                "mediaPresentationDuration=",
+                                            )
+                                        ) {
+                                            val dur = Regex(
+                                                "mediaPresentationDuration=" +
+                                                    "\"PT(?:(\\d+)H)?" +
+                                                    "(?:(\\d+)M)?" +
+                                                    "([0-9.]+)S\"",
+                                            ).find(line)
+                                            if (dur != null) {
+                                                dashDuration =
+                                                    (dur.groupValues[1]
+                                                        .toDoubleOrNull()
+                                                        ?: 0.0) * 3600 +
+                                                        (dur.groupValues[2]
+                                                            .toDoubleOrNull()
+                                                            ?: 0.0) * 60 +
+                                                        (dur.groupValues[3]
+                                                            .toDoubleOrNull()
+                                                            ?: 0.0)
+                                            }
+                                        }
+                                        Regex(
+                                            "height=\"(\\d+)\"",
+                                        ).findAll(line).forEach {
+                                            maxHeight = maxOf(
+                                                maxHeight,
+                                                it.groupValues[1]
+                                                    .toIntOrNull()
+                                                    ?: 0,
+                                            )
+                                        }
+                                    }
+                                }
+                        } finally {
+                            conn.disconnect()
+                        }
+                        val dur = if (extinf > 0) {
+                            extinf
+                        } else {
+                            dashDuration
+                        }
+                        return Triple(
+                            dur, maxHeight,
+                            maxBandwidth to lastVariant,
+                        )
+                    }
+                    val (dur0, height0, extra) =
+                        fetchManifest(streamUrl)
+                    if (dur0 > 0) durationSec = dur0
+                    height = height0
+                    bandwidth = extra.first
+                    // master 无 EXTINF：下钻变体验总时长，
+                    // 未知时长不放行（广告 master 时长短
+                    // 会被滤）；只下钻一次、流式读。
+                    val variantUrl = extra.second
+                    if (durationSec <= 0 &&
+                        variantUrl != null &&
+                        !lowerPath.endsWith(".mpd") &&
                         "mpd" !in segments
                     ) {
-                        val extinf = Regex(
-                            "#EXTINF:([0-9.]+)",
-                        ).findAll(text).sumOf {
-                            it.groupValues[1]
-                                .toDoubleOrNull() ?: 0.0
+                        runCatching {
+                            val resolved = java.net.URI(
+                                streamUrl,
+                            ).resolve(variantUrl).toString()
+                            val vdur = fetchManifest(
+                                resolved,
+                            ).first
+                            if (vdur > 0) durationSec = vdur
                         }
-                        // master 清单只有变体无分片时长，
-                        // durationSec 留 -1 认主流不误滤
-                        if (extinf > 0) durationSec = extinf
-                        height = Regex(
-                            "RESOLUTION=\\d+x(\\d+)",
-                        ).findAll(text).maxOfOrNull {
-                            it.groupValues[1]
-                                .toIntOrNull() ?: 0
-                        } ?: 0
-                        // 421 master 下钻最高变体验总时长：
-                        // 未知时长不再放行，广告 master
-                        // 变体时长短会被滤掉
-                        if (durationSec <= 0) {
-                            val variantLines = text.lines()
-                                .map { it.trim() }
-                                .filter {
-                                    it.isNotEmpty() &&
-                                        !it.startsWith("#")
-                                }
-                            val variantUrl = variantLines
-                                .lastOrNull()
-                            if (variantUrl != null) {
-                                runCatching {
-                                    val resolved = java.net.URI(
-                                        streamUrl,
-                                    ).resolve(variantUrl)
-                                        .toString()
-                                    val vc = java.net.URL(resolved)
-                                        .openConnection()
-                                        as java.net
-                                            .HttpURLConnection
-                                    vc.connectTimeout = 6_000
-                                    vc.readTimeout = 6_000
-                                    hdrs.forEach { (k, v) ->
-                                        vc.setRequestProperty(k, v)
-                                    }
-                                    val vtext = vc.inputStream
-                                        .bufferedReader()
-                                        .use { it.readText() }
-                                    val vdur = Regex(
-                                        "#EXTINF:([0-9.]+)",
-                                    ).findAll(vtext).sumOf {
-                                        it.groupValues[1]
-                                            .toDoubleOrNull()
-                                            ?: 0.0
-                                    }
-                                    if (vdur > 0) {
-                                        durationSec = vdur
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        val dur = Regex(
-                            "mediaPresentationDuration=" +
-                                "\"PT(?:(\\d+)H)?" +
-                                "(?:(\\d+)M)?" +
-                                "([0-9.]+)S\"",
-                        ).find(text)
-                        if (dur != null) {
-                            durationSec =
-                                (dur.groupValues[1]
-                                    .toDoubleOrNull()
-                                    ?: 0.0) * 3600 +
-                                    (dur.groupValues[2]
-                                        .toDoubleOrNull()
-                                        ?: 0.0) * 60 +
-                                    (dur.groupValues[3]
-                                        .toDoubleOrNull()
-                                        ?: 0.0)
-                        }
-                        height = Regex(
-                            "height=\"(\\d+)\"",
-                        ).findAll(text).maxOfOrNull {
-                            it.groupValues[1]
-                                .toIntOrNull() ?: 0
-                        } ?: 0
                     }
-                    bandwidth = Regex(
-                        "(?i)bandwidth=\"?(\\d+)",
-                    ).findAll(text).maxOfOrNull {
-                        it.groupValues[1].toLongOrNull() ?: 0L
-                    } ?: 0L
                 }
             } else if (durationSec <= 0 &&
                 lowerPath.endsWith(".mp4")
@@ -1016,7 +1061,7 @@ class AppState(context: Context) {
             )
             synchronized(capturedCandidates) {
                 if (capturedCandidates.none {
-                        it.url == streamUrl
+                        it.url == effectiveUrl
                     }
                 ) {
                     capturedCandidates.add(variant)
@@ -1026,11 +1071,19 @@ class AppState(context: Context) {
                 "截流主流 画质=" + quality +
                     " 时长=" + durationSec.toInt(),
             )
-            // 等 1.2 秒收集同集其他画质再切原生，
-            // 画质面板有得选；迟到候选不串集
-            capturedPublishJob?.cancel()
-            capturedPublishJob = scope.launch {
-                kotlinx.coroutines.delay(2_500L)
+            // TV 慢修：首个验过的主流起 800ms 收集窗，
+            // 后到候选只进池、不重置计时。旧版每来一个
+            // 候选取消重计 2.5s，TV 上候选被验流拖得
+            // 陆续到达，发布被无限推迟、一直停在网页
+            // 转圈不出画面。
+            val publishJob = synchronized(
+                capturedCandidates,
+            ) {
+                if (capturedPublishJob?.isActive == true) {
+                    null
+                } else {
+                    scope.launch {
+                kotlinx.coroutines.delay(800L)
                 if (capturedForKey != key ||
                     webPlayRequest == null
                 ) {
@@ -1042,6 +1095,15 @@ class AppState(context: Context) {
                     // 有 HLS/DASH 清单主流时丢 mp4
                     // （可能是分片）；默认最高画质排首
                     fun isManifest(v: UiVariant): Boolean {
+                        // 内嵌清单变体 url 是 Referer 页、
+                        // 路径无 .m3u8，旧判定把它当 mp4
+                        // 类丢掉，爱奇艺截流永远切不了原生
+                        if (v.playlistText.contains(
+                                "#EXTM3U",
+                            )
+                        ) {
+                            return true
+                        }
                         val path = runCatching {
                             java.net.URI(v.url).path
                                 ?.lowercase().orEmpty()
@@ -1109,7 +1171,16 @@ class AppState(context: Context) {
                 webPlayRequest = null
                 capturedStreamNonce++
                 onWebPlaybackSessionRefreshed()
+                    }.also { capturedPublishJob = it }
+                }
             }
+            if (publishJob == null) return@launch
+            } finally {
+                capturedVerifySemaphore.release()
+            }
+          } finally {
+            capturedInFlight.remove(inFlightKey)
+          }
         }
     }
 
