@@ -1,4 +1,4 @@
-# 三站合一源 adult3 1.0.8
+# 三站合一源 adult3 1.0.9
 
 Pornhub + XVideos + MissAV 合并为一个 18+ 源（adult:true，只与限制级源同组）。
 
@@ -8,4 +8,4 @@ Pornhub + XVideos + MissAV 合并为一个 18+ 源（adult:true，只与限制�
 - 源保护：每站限速、403/429 指数冷却退避、缓存先行不探活不预取、MissAV 多镜像顺序兜底（最多试 2 个、记住成功镜像）
 - 签名播放地址 10 分钟短缓存，过期重取
 
-sha256 fa9b68ae8152c128031e044c2721edb49af7997e046346b4216340d0d9299d8a，size 17281。
+sha256 5e236c0ff108e75a3b67da18a2e797e66dc88e66c9318253d7d88535bd731292，size 17269。
