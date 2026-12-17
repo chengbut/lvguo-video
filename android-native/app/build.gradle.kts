@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 401 // 401 恢复我的页定版 账号卡下载小行顺序1-6
-        versionName = "2.9.4"
+        versionCode = 402 // 402 我的页定版追剧源胶囊参数
+        versionName = "2.9.5"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

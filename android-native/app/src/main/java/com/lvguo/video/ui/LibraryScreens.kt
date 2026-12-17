@@ -1320,6 +1320,7 @@ private fun FollowListContent(
 @Composable
 fun FollowsScreen(
     follows: List<com.lvguo.video.data.FollowEntry>,
+    sourceNames: Map<String, String> = emptyMap(),
     onCheckFollows: () -> Unit = {},
     onUnfollow: (String) -> Unit = {},
     onOpenFollow: (com.lvguo.video.data.FollowEntry) -> Unit = {},
