@@ -937,6 +937,7 @@ private fun HeroCarousel(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     sourceName: String,

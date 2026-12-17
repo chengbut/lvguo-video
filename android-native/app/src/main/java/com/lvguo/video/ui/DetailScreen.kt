@@ -297,6 +297,7 @@ fun DetailScreen(
         else -> "播放"
     }
     Box(Modifier.fillMaxSize()) {
+      val detailHaze = remember { HazeState() }
       BoxWithConstraints(Modifier.fillMaxSize()) {
         // iOS LazyVGrid adaptive(minimum: 76) spacing 10：列数按
         // 可用宽算（TV 最小宽 108）。选集按行进 LazyColumn，
@@ -351,7 +352,6 @@ fun DetailScreen(
             maxWidth >= 600.dp -> 640.dp
             else -> maxWidth
         }
-        val detailHaze = remember { HazeState() }
         // 394 整页背景封面模糊染色（手机，TV保持原底保焦点）
         if (!isTv && drama.coverUrl.isNotBlank()) {
             CoverImage(
