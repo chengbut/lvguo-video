@@ -1616,6 +1616,9 @@ fun LvguoApp(
                                 appState.webPlayRequest = null
                                 appState.externalPlayRequest = web
                             },
+                            onSessionRefreshed = {
+                                appState.onWebPlaybackSessionRefreshed()
+                            },
                         )
                     }
                     req != null -> {

@@ -3108,6 +3108,7 @@ fun WebPlaybackScreen(
     borderless: Boolean = false,
     onClose: () -> Unit,
     onOpenOfficialApp: () -> Unit,
+    onSessionRefreshed: () -> Unit = {},
 ) {
     // TV 遥控口径：初始焦点给顶栏「关闭」；顶栏可见时方向键
     // 在顶栏按钮间移动、确认=点击；顶栏隐藏（4 秒无操作自动
@@ -3163,11 +3164,20 @@ fun WebPlaybackScreen(
             "else{" + injectJs + "}"
     }
     // JS bridge 事件汇：bridge 只弱引用 sink，销毁时移除接口防泄漏
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            // 退出播放页落盘刷新后的 cookie 并同步最新
+            runCatching { CookieManager.getInstance().flush() }
+            onSessionRefreshed()
+        }
+    }
     val eventSink = remember { WebPlaybackEventSink() }
     eventSink.handler = { kind ->
         when (kind) {
             // playing 只认真实 playing 事件：卡死兜底据此判定
             "playing" -> {
+                // 播放成立即官方已认会话：flush+同步最新
+                onSessionRefreshed()
                 playing = true
                 loading = false
                 stalled = false

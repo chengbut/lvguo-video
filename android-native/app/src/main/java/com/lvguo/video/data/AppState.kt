@@ -293,7 +293,9 @@ class AppState(context: Context) {
                             manager.setCookie(
                                 "https://$host/",
                                 kv + "; Domain=." + root +
-                                    "; Path=/; Secure",
+                                    // 长久登录：注入带 180 天持久过期，
+                                    // 进程被杀/重启不丢会话 cookie
+                                    "; Path=/; Secure; Max-Age=15552000",
                             )
                             count++
                         }
@@ -324,6 +326,9 @@ class AppState(context: Context) {
                 runCatching {
                     sessionSyncFor(module.id).pullAndImport()
                 }
+                // 长久登录：无更新记录时 import 不触发注入，
+                // 启动仍把本机已有会话注入 WebView 免登
+                injectImportedCookies(module.id)
             }
             // 密钥信封采纳换了密钥（重新登录自动同密
             // 钥）：本机旧密钥推过的会话密文其他端解不
@@ -599,6 +604,23 @@ class AppState(context: Context) {
     var webPlayRequest by mutableStateOf<UiVariant?>(null)
     var webPlayTitle by mutableStateOf("")
         private set
+    private var webPlayModuleId = ""
+    private var lastWebSessionPushMs = 0L
+
+    /** 网页播放中/退出时 cookie 可能已被官方刷新：flush 落盘 +
+     *  节流 export 本地会话推同步最新（只读本机源存储，
+     *  不探活、不重复登录、不打官方接口）。 */
+    fun onWebPlaybackSessionRefreshed() {
+        runCatching {
+            android.webkit.CookieManager.getInstance().flush()
+        }
+        val moduleId = webPlayModuleId
+        if (moduleId.isEmpty() || !lvguoSync.isLoggedIn) return
+        val now = System.currentTimeMillis()
+        if (now - lastWebSessionPushMs < 300_000L) return
+        lastWebSessionPushMs = now
+        pushSessionSync(moduleId)
+    }
 
     /** 该剧所属源是否声明网页/外部播放（详情点播拦截：
      *  不开内置播放器，resolve 后直接开官方网页/App）。 */
@@ -629,6 +651,7 @@ class AppState(context: Context) {
                     injectImportedCookies(moduleId)
                 }
                 if (playDramaId == drama.id) {
+                    webPlayModuleId = moduleId
                     webPlayTitle = drama.title
                     webPlayRequest = variant
                 }
