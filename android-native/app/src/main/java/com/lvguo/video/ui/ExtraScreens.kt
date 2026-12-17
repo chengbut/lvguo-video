@@ -3167,25 +3167,7 @@ fun WebPlaybackScreen(
             } else {
                 hints
             },
-        )
-    }
-    // 1.1.4 播放诊断回报：8 秒后读源 __triplePlayDiag
-    // 进日记（videoWidth>0 且 rect=0=CSS 遮挡；=0=官方
-    // 未出画面/权益，走 fallback 原页），只观察不探活
-    androidx.compose.runtime.LaunchedEffect(currentUrl) {
-        kotlinx.coroutines.delay(8_000L)
-        webViewRef?.evaluateJavascript(
-            "JSON.stringify(window.__triplePlayDiag||null)",
-        ) { result ->
-            val diag = result?.trim()?.trim('"')
-                ?.replace("\\"", "\"").orEmpty()
-            if (diag.isNotEmpty() && diag != "null") {
-                DiaryStore.add(
-                    "网页播放出画面诊断 平台=" + platform +
-                        " " + diag.take(300),
-                )
-            }
-        }
+        ) + "\n;" + (hints?.injectScript ?: "")
     }
     val reinjectJs = remember(injectJs) {
         "if(window.__lvguoKick){window.__lvguoKick(true);}" +
@@ -3622,8 +3604,8 @@ fun WebPlaybackScreen(
                             settings.mixedContentMode =
                                 WebSettings
                                     .MIXED_CONTENT_COMPATIBILITY_MODE
-                            settings.useWideViewPort = true
-                            settings.loadWithOverviewMode = true
+                            settings.useWideViewPort = false
+                            settings.loadWithOverviewMode = false
                             settings.setSupportZoom(true)
                             settings.builtInZoomControls = true
                             settings.displayZoomControls = false
@@ -4139,10 +4121,10 @@ fun WebPlaybackScreen(
                     )
                 }
             }
-            // TV 原生底栏控件（与顶栏同显隐）：进度+
-            // 播停/快退/快进/画质/选集/全屏，遥控焦点
-            // 可达；官方网页控件遥控够不着靠它补齐
-            if (isTv && showTopBar) {
+            // 原生底栏控件（手机+TV，与顶栏同显隐）：进度+
+            // 播停/快退/快进/画质/选集/全屏；官方网页控件
+            // 缩角/够不着靠它补齐正常播放界面
+            if (showTopBar) {
                 Column(
                     Modifier.fillMaxWidth()
                         .align(Alignment.BottomCenter)
@@ -4150,7 +4132,8 @@ fun WebPlaybackScreen(
                             Color.Black.copy(alpha = 0.55f),
                         )
                         .padding(
-                            horizontal = 24.dp, vertical = 8.dp,
+                            horizontal = if (isTv) 24.dp else 12.dp,
+                            vertical = 8.dp,
                         ),
                 ) {
                     if (showEpisodes && episodes.isNotEmpty()) {
@@ -4236,6 +4219,7 @@ fun WebPlaybackScreen(
                     }
                     Row(
                         Modifier.fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
                             .padding(top = 4.dp),
                         verticalAlignment =
                             Alignment.CenterVertically,
@@ -4568,14 +4552,9 @@ private fun buildWebNativeInjectJs(
     val encoded = json.toString()
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
-    val base = WEB_NATIVE_JS_TEMPLATE.replace(
+    return WEB_NATIVE_JS_TEMPLATE.replace(
         "__HINTS_JSON__", encoded,
     )
-    // 1.1.4 源播放 injectScript（已清洗禁网络/探活）：
-    // fillCss 铺满之后执行，强制 video 可见/自动播，
-    // 诊断写 __triplePlayDiag 供宿主回报黑屏原因
-    val script = hints?.injectScript.orEmpty()
-    return if (script.isEmpty()) base else base + ";" + script
 }
 
 /**
@@ -4615,6 +4594,13 @@ function safeSels(list){
   }
   return out;
 }
+try{
+var vm=document.querySelector('meta[name="viewport"]');
+if(!vm){vm=document.createElement('meta');vm.name='viewport';
+(document.head||document.documentElement).appendChild(vm);}
+vm.setAttribute('content',
+'width=device-width,initial-scale=1,maximum-scale=1');
+}catch(e){}
 // 390 源 fillCss document-start 注入（腾讯 txp 铺满，
  // 防视频缩右下角）；已清洗纯样式，id 防重复
 try{
@@ -4652,15 +4638,12 @@ var state={played:false,notified:false,playClicks:0,
   qualityTimer:null,fsTried:false,ticks:0,stable:0,
   deadline:Date.now()+30000,poll:null,observer:null,
   lastObs:0,obsTimer:null,container:null,video:null,
-  adSince:0,adMuted:false,diagDone:false,adDiagDone:false};
+  adSince:0,adMuted:false,diagDone:false,adDiagDone:false,iframeDiagDone:false,srcDiagDone:false};
 function injectCss(){
   try{
     var css='';
-    var hideCss=hideSels.slice();
-    if(H.hideChrome)hideCss=hideCss.concat(GENERIC_HIDE_CSS);
-    if(hideCss.length){
-      css+=hideCss.join(',')+'{display:none !important;}';
-    }
+    // 藏 chrome 全走 JS hideGeneric：逐个排除 video 祖先
+    // 与播放器容器，CSS 一刀切曾藏掉播放器祖先只剩声音
     css+='html,body{margin:0 !important;padding:0 !important;'+
       'background:#000 !important;width:100% !important;'+
       'height:100% !important;'+
@@ -4822,9 +4805,10 @@ function isAncestorOfVideo(el,v){
   return false;
 }
 function hideGeneric(v){
-  if(!H.hideChrome)return;
   try{
-    var els=document.querySelectorAll(GENERIC_HIDE_JS.join(','));
+    var allHide=hideSels.concat(H.hideChrome?GENERIC_HIDE_JS:[]);
+    if(!allHide.length)return;
+    var els=document.querySelectorAll(allHide.join(','));
     for(var i=0;i<els.length;i++){
       var el=els[i];
       if(v&&isAncestorOfVideo(el,v))continue;
@@ -5129,7 +5113,7 @@ function adInfo(){
       for(i=0;i<els.length&&i<400;i++){
         var t3=(els[i].textContent||'').trim();
         if(t3.length<=24&&visible(els[i])&&
-          /(广告|剩余\s*\d+\s*秒|秒后跳过)/.test(t3)&&
+          /(剩余\s*\d+\s*秒|秒后跳过|广告.*\d+\s*秒)/.test(t3)&&
           els[i].children.length===0){adEl=els[i];break;}
       }
     }
@@ -5142,6 +5126,41 @@ function muteAll(m){
     for(var i=0;i<vs.length;i++)vs[i].muted=m;
   }catch(e){}
 }
+function fillIframe(){
+  try{
+    var frames=document.querySelectorAll('iframe'),best=null,ba=-1;
+    for(var i=0;i<frames.length;i++){
+      var r=frames[i].getBoundingClientRect();
+      var a=Math.max(r.width,1)*Math.max(r.height,1);
+      if(a>ba){ba=a;best=frames[i];}
+    }
+    if(!best)return false;
+    best.style.setProperty('position','fixed','important');
+    best.style.setProperty('inset','0','important');
+    best.style.setProperty('width','100vw','important');
+    best.style.setProperty('height','100vh','important');
+    best.style.setProperty('max-width','none','important');
+    best.style.setProperty('max-height','none','important');
+    best.style.setProperty('z-index','2147483646','important');
+    best.style.setProperty('background','#000','important');
+    best.style.setProperty('visibility','visible','important');
+    best.style.setProperty('opacity','1','important');
+    var anc=best.parentElement;
+    while(anc&&anc!==document.documentElement){
+      anc.style.setProperty('transform','none','important');
+      anc.style.setProperty('visibility','visible','important');
+      anc.style.setProperty('opacity','1','important');
+      anc=anc.parentElement;
+    }
+    if(!state.iframeDiagDone){
+      state.iframeDiagDone=true;
+      notify('diag:跨域iframe铺满 '+
+        Math.round(best.getBoundingClientRect().width)+'x'+
+        Math.round(best.getBoundingClientRect().height));
+    }
+    return true;
+  }catch(e){return false;}
+}
 function tick(){
   try{
     state.ticks++;
@@ -5153,12 +5172,18 @@ function tick(){
     }
     var v=pickVideo();
     if(!v){
+      fillIframe();
       if(Date.now()>state.deadline)stopAll();
       return;
     }
     bindVideo(v);
     rescueAncestors(v);
     var ai=adInfo();
+    // 正片长视频（>5分钟）不是贴片，页面残留广告文案
+    // 不许误判卡死 fillPlayer；广告等待上限20秒强制正片
+    if(ai.ad&&isFinite(v.duration)&&v.duration>300)ai.ad=false;
+    if(ai.ad&&state.adSince&&
+      Date.now()-state.adSince>20000)ai.ad=false;
     if(ai.ad){
       if(!state.adSince)state.adSince=Date.now();
       if(!state.adMuted){state.adMuted=true;muteAll(true);}
@@ -5207,6 +5232,11 @@ function tick(){
           }
         }
       }catch(e){}
+      if(!state.srcDiagDone&&window.__triplePlayDiag){
+        state.srcDiagDone=true;
+        try{notify('diag:源1.1.4 '+
+          JSON.stringify(window.__triplePlayDiag));}catch(e){}
+      }
       if(!state.diagDone){
         state.diagDone=true;
         var vr=v.getBoundingClientRect();

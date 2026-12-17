@@ -570,9 +570,8 @@ data class WebNativeHints(
     /** 390/triple 1.0.6 铺满 CSS：document-start 注入，
      *  防腾讯 txp 视频缩右下角小窗。已清洗（见 cleanCss）。 */
     val fillCss: String = "",
-    /** 1.1.4 播放出画面注入脚本：强制 video 可见铺满/
-     *  playsinline/自动播，诊断 __triplePlayDiag。
-     *  已清洗（禁网络/探活向量，同登录 injectScript）。 */
+    /** 1.1.4 播放 injectScript：强制 video 可见铺满自动播，
+     *  诊断写 __triplePlayDiag。已清洗禁网络/探活。 */
     val injectScript: String = "",
 ) {
     /** videoSelector 单串口径：候选首个，无则空。 */
@@ -733,7 +732,7 @@ data class WebNativeHints(
                                 ModuleJson.str(
                                     it.opt("injectScript"),
                                 ),
-                            ).takeIf { v -> v.isNotEmpty() }
+                            ).ifEmpty { null }
                         }
                     } ?: "",
             )
