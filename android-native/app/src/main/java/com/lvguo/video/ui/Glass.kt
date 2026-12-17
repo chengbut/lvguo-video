@@ -640,7 +640,7 @@ fun GlassBottomBar(
                 when {
                     dark && realBlur -> Color.Black.copy(alpha = 0.34f) // 307 微信胶囊半透磨砂，304 的 .45 太死
                     dark -> Color.Black.copy(alpha = 0.62f)
-                    realBlur -> Color(0xFFFAFAFA).copy(alpha = 0.62f) // 387 中性灰白压实，386 .42 太飘
+                    realBlur -> Color(0xFFFFFFFF).copy(alpha = 0.80f) // 388 参考图白色胶囊实体
                     else -> Color(0xFFFAFAFA).copy(alpha = 0.88f)
                 }
             ),
@@ -650,8 +650,8 @@ fun GlassBottomBar(
             // 273 Kyant 口径：真玻璃只给底栏/搜索等静态面，
             // blur 压到 8dp（2-8 档）保流畅；视频上走假玻璃
             // （glassSurface 渐变+折射边，不做 backdrop 采样）
-            blurRadius = 18.dp, // 307 磨砂靠模糊不靠刷白
-            noiseFactor = 0.02f,
+            blurRadius = 12.dp, // 388 参考图通透折射，模糊降档
+            noiseFactor = 0f, // 388 去噪点更干净
         )
     }
     m = if (hazeState != null && !isTv) {
@@ -678,11 +678,17 @@ fun GlassBottomBar(
             SideEffect { if (selectedIndex >= 0) lastSelected = selectedIndex }
             // 279 药丸跟手拖动：拖动中直跟手指，松手吸附最近段
             val density = LocalDensity.current
+            // 388 参考图选中圆：手机 62dp 圆（略超栏高）
+            // 居中于段，TV 保持原药丸
+            val indicatorWidth = if (isTv) segment - 10.dp else 62.dp
             val indicatorX by animateDpAsState(
                 targetValue = if (dragXPx >= 0f) {
-                    with(density) { dragXPx.toDp() }
+                    with(density) { dragXPx.toDp() } - 5.dp +
+                        (segment - indicatorWidth) / 2
                 } else {
-                    segment * lastSelected.coerceIn(0, (tabCount - 1).coerceAtLeast(0)) + 5.dp
+                    segment * lastSelected.coerceIn(
+                        0, (tabCount - 1).coerceAtLeast(0),
+                    ) + (segment - indicatorWidth) / 2
                 },
                 // 277 导航切换：弹簧滑动（微回弹不抖），
                 // 减动效时 lvMotionDuration 归零走 tween
@@ -714,8 +720,9 @@ fun GlassBottomBar(
                 Modifier.align(Alignment.CenterStart)
                     // 动画值在布局/绘制相位读，不逐帧重组整条底栏
                     .offset { IntOffset(indicatorX.roundToPx(), 0) }
-                    .width(segment - 10.dp)
-                    .height(48.dp) // 301 选中药丸
+                    .offset(y = if (isTv) 0.dp else (-2).dp)
+                    .width(indicatorWidth)
+                    .height(if (isTv) 48.dp else 62.dp) // 388 选中圆放大
                     .graphicsLayer {
                         alpha = indicatorAlpha
                         scaleX = pillScale; scaleY = pillScale
@@ -726,27 +733,50 @@ fun GlassBottomBar(
                     .clip(indicatorShape)
                     .background(
                         if (dark) {
-                            Color.White.copy(alpha = 0.22f) // 307 灰药丸
+                            Color.White.copy(alpha = 0.18f)
                         } else {
-                            Color(0xFFE4E4E4).copy(alpha = 0.95f) // 387 中性浅灰实面药丸
+                            // 388 参考图：半透白圆透出下层
+                            // 模糊文字，折射感靠高光环模拟
+                            Color.White.copy(alpha = 0.50f)
                         },
                         indicatorShape,
                     )
                     .drawWithCache {
                         val brush = Brush.verticalGradient(
                             0f to Color.White.copy(
-                                alpha = 0.10f, // 307 药丸高光不冲灰
+                                alpha = 0.45f, // 388 选中圆顶部高光
                             ),
                             0.55f to Color.Transparent,
                             startY = 0f,
                             endY = size.height,
                         )
-                        onDrawBehind { drawRect(brush) }
+                        onDrawBehind {
+                            drawRect(brush)
+                            // 388 内圈折射亮环（静态绘制）
+                            if (!isTv) {
+                                val inset = 2.dp.toPx()
+                                drawRoundRect(
+                                    color = Color.White.copy(
+                                        alpha = if (dark) 0.35f else 0.75f,
+                                    ),
+                                    topLeft = Offset(inset, inset),
+                                    size = Size(
+                                        size.width - inset * 2,
+                                        size.height - inset * 2,
+                                    ),
+                                    cornerRadius = CornerRadius(
+                                        size.height / 2f,
+                                        size.height / 2f,
+                                    ),
+                                    style = Stroke(width = 1.5.dp.toPx()),
+                                )
+                            }
+                        }
                     }
                     .border(
                         1.dp,
-                        if (dark) Color.White.copy(alpha = 0.30f)
-                        else Color.Black.copy(alpha = 0.04f),
+                        if (dark) Color.White.copy(alpha = 0.35f)
+                        else Color.Black.copy(alpha = 0.10f),
                         indicatorShape,
                     )
             )

@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 387 // 387 液态玻璃观感调实体去蓝紫 下载入口分隔行
-        versionName = "2.8.0"
+        versionCode = 388 // 388 参考图白色胶囊选中圆 我的页精简 下载小行
+        versionName = "2.8.1"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
