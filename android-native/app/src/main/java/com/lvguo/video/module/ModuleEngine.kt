@@ -981,7 +981,7 @@ class ModuleEngine(
                         if (result && typeof result.then === 'function') {
                             throw new Error('模块函数 ' + name + ' 不能是异步函数');
                         }
-                        return JSON.stringify(result === undefined ? null : result);
+                        return __safeStringify(result);
                     };
                 })
                 """.trimIndent(),
@@ -1119,7 +1119,7 @@ class ModuleEngine(
                     }
                     return JSON.stringify({
                       ok: 1,
-                      text: JSON.stringify(result === undefined ? null : result)
+                      text: __safeStringify(result)
                     });
                   } catch (e) {
                     return JSON.stringify({
@@ -2676,6 +2676,55 @@ class WebBridge(private val bridge: HostBridge) {
  */
 private val HOST_SHIM = """
 var __global = (function () { return this; })();
+// 430 源返回可能带循环引用（日记#473：triple vipStatus
+// 的 out.results 含 out 自身），JSON.stringify 直接抛
+// Cyclic NativeObject，先认VIP三平台全灭。宿主容错：
+// 只取纯 JSON 字段，循环引用断掉、共享引用照常复制、
+// 函数/undefined 丢弃、BigInt 转字符串、抛错 getter
+// 只丢该字段，深度封顶防爆栈。会员等纯字段不丢。
+function __pureJson(value, stack) {
+  if (value === null) return null;
+  var t = typeof value;
+  if (t === 'string' || t === 'boolean') return value;
+  if (t === 'number') return isFinite(value) ? value : null;
+  if (t === 'bigint') return String(value);
+  if (t !== 'object') return undefined;
+  if (stack.indexOf(value) >= 0) return undefined;
+  if (stack.length >= 64) return undefined;
+  stack.push(value);
+  try {
+    if (typeof value.toJSON === 'function') {
+      var j;
+      try { j = value.toJSON(); } catch (e) { return undefined; }
+      if (j !== value) return __pureJson(j, stack);
+    }
+    var i, k, item, out;
+    if (Array.isArray(value)) {
+      out = [];
+      for (i = 0; i < value.length; i++) {
+        try { item = __pureJson(value[i], stack); }
+        catch (e) { item = undefined; }
+        out.push(item === undefined ? null : item);
+      }
+      return out;
+    }
+    out = {};
+    for (k in value) {
+      if (!Object.prototype.hasOwnProperty.call(value, k)) continue;
+      try { item = __pureJson(value[k], stack); }
+      catch (e) { item = undefined; }
+      if (item !== undefined) out[k] = item;
+    }
+    return out;
+  } finally {
+    stack.pop();
+  }
+}
+function __safeStringify(value) {
+  var pure = __pureJson(value === undefined ? null : value, []);
+  return JSON.stringify(pure === undefined ? null : pure);
+}
+__global.__safeStringify = __safeStringify;
 // Rhino 缺 atob/btoa/TextEncoder/TextDecoder，模块常用；缺了才补，
 // WebView/JSC 原生有就不覆盖。实现走下方 utf8/base64 助手（函数声明提升）。
 if (typeof __global.atob !== 'function') {
@@ -3262,7 +3311,7 @@ var __hostObject = {
     // 模块可能传对象（如 thl-device 设备身份）：JSON 编码落盘，
     // 不能 String(value) 存成 [object Object] 把状态写坏
     var text = value === null || value === undefined ? ''
-      : (typeof value === 'string' ? value : JSON.stringify(value));
+      : (typeof value === 'string' ? value : __safeStringify(value));
     var err = __bridge.saveState(String(name), text);
     if (err) { throw new Error(err); }
   },
@@ -3280,7 +3329,7 @@ var __hostObject = {
     __bridge.cacheSet(
       String(key),
       value === null || value === undefined ? ''
-        : (typeof value === 'string' ? value : JSON.stringify(value)),
+        : (typeof value === 'string' ? value : __safeStringify(value)),
       String(ttl || 0)
     );
   },

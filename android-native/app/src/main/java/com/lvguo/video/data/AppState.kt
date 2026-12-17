@@ -10853,14 +10853,29 @@ class AppState(context: Context) {
                 data.opt("accounts") ?: data.opt("platforms"),
             ).firstOrNull { it.id == accountId }
             val vip = ModuleAccountSlot.parseVip(data)
-            val known = (vip[0] as Boolean) ||
+            // 430 容错降级不丢会员：本次未知（源缓存
+            // 未认/返回形状怪）时保留旧槽位已认会员，
+            // 不拿 unknown 覆盖；本次明确表态才更新
+            // （含过期/非会员，known=true 时以本次为准）
+            val oldSlot = accountProfiles[moduleId]?.accounts
+                ?.firstOrNull { it.id == accountId }
+            val newKnown = (vip[0] as Boolean) ||
                 fromList?.vipKnown == true
-            val isVip = (vip[1] as Boolean) ||
-                fromList?.isVip == true
+            val known = newKnown || oldSlot?.vipKnown == true
+            val isVip = if (newKnown) {
+                (vip[1] as Boolean) ||
+                    fromList?.isVip == true
+            } else {
+                oldSlot?.isVip == true
+            }
             val label = (vip[2] as String)
                 .ifBlank { fromList?.vipLabel ?: "" }
+                .ifBlank {
+                    if (newKnown) "" else oldSlot?.vipLabel ?: ""
+                }
             val expires = (vip[3] as Long).takeIf { it > 0 }
-                ?: fromList?.vipExpiresAt ?: 0L
+                ?: fromList?.vipExpiresAt?.takeIf { it > 0 }
+                ?: oldSlot?.vipExpiresAt ?: 0L
             DiaryStore.add(
                 "先认VIP：模块 $moduleId 平台=$accountId" +
                     " known=$known isVip=$isVip" +
@@ -10899,7 +10914,11 @@ class AppState(context: Context) {
                 "先认VIP失败：模块 $moduleId 平台=$accountId" +
                     "（${e.message}）",
             )
-        }.getOrNull()
+        }.getOrElse {
+            // 430 失败降级：回旧槽位已认会员，不丢
+            accountProfiles[moduleId]?.accounts
+                ?.firstOrNull { it.id == accountId }
+        }
     }
 
     private fun refreshAccountStatus(moduleId: String) {
