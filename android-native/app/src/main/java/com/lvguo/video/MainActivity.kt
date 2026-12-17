@@ -1544,9 +1544,13 @@ fun LvguoApp(
                     )
                     // 279 feed沉浸时不录hazeSource：整页离屏录制含Pager滑动必掉帧，底栏此时假玻璃
                     .then(
-                        // TV 无悬浮底栏用 haze，整页离屏录制
-                        // 纯浪费且每帧重录：TV 关（手机不变）
-                        if (immersive || isTv) Modifier
+                        // 394 真玻璃：能采样的页面（网格/收藏/
+                        // 追剧/我的）底栏真模糊采样；只有视频
+                        // Surface 上方（feed/短视频）抓不到例外
+                        if (isTv || (tab == Tab.HOME &&
+                            (appState.shortVideoMode ||
+                                appState.homeMode == HomeMode.FEED))
+                        ) Modifier
                         else Modifier.hazeSource(hazeState),
                     )
             ) {
@@ -2693,7 +2697,10 @@ fun LvguoApp(
                   // 262: feed 全屏时底栏不用真模糊——Haze 模糊的
                   // 是海报层而非视频 surface，每帧离屏渲染纯
                   // 浪费；传 null 走假玻璃分支，其余页保留真玻璃
-                  if (immersive) null else hazeState,
+                  if (tab == Tab.HOME &&
+                      (appState.shortVideoMode ||
+                          appState.homeMode == HomeMode.FEED)
+                  ) null else hazeState,
                   selectedIndex = if (anySelected) {
                       visibleTabs.indexOf(tab)
                   } else {

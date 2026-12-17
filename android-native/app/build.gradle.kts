@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 394 // 394 布局参考版 底栏收回 大海报轮播 详情玻璃信息条
-        versionName = "2.8.7"
+        versionCode = 395 // 395 真玻璃底栏详情信息条Haze采样
+        versionName = "2.8.8"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

@@ -1,6 +1,11 @@
 package com.lvguo.video.ui
 
 import androidx.compose.foundation.background
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.HazeStyle
+import dev.chrisbanes.haze.HazeTint
+import dev.chrisbanes.haze.hazeEffect
+import dev.chrisbanes.haze.hazeSource
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -346,6 +351,7 @@ fun DetailScreen(
             maxWidth >= 600.dp -> 640.dp
             else -> maxWidth
         }
+        val detailHaze = remember { HazeState() }
         // 394 整页背景封面模糊染色（手机，TV保持原底保焦点）
         if (!isTv && drama.coverUrl.isNotBlank()) {
             CoverImage(
@@ -365,6 +371,10 @@ fun DetailScreen(
             // 先占满整屏、widthIn 在后不起作用，宽屏内容拉满
             Modifier.align(Alignment.TopCenter)
                 .widthIn(max = contentMax).fillMaxSize()
+                .then(
+                    if (isTv) Modifier
+                    else Modifier.hazeSource(detailHaze),
+                )
         ) {
             item {
                 if (isTv) {
@@ -1100,7 +1110,19 @@ fun DetailScreen(
         if (!isTv) Row(
             Modifier.align(Alignment.BottomCenter)
                 .padding(horizontal = 16.dp, vertical = 72.dp)
-                .glassSurface(RoundedCornerShape(50), elevation = 6.dp, dense = true)
+                .clip(RoundedCornerShape(50))
+                .hazeEffect(
+                    state = detailHaze,
+                    style = HazeStyle(
+                        backgroundColor =
+                            MaterialTheme.colorScheme.background,
+                        tint = HazeTint(
+                            Color.White.copy(alpha = 0.28f),
+                        ),
+                        blurRadius = 18.dp,
+                        noiseFactor = 0.02f,
+                    ),
+                )
                 .padding(horizontal = 14.dp, vertical = 7.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
