@@ -16,11 +16,11 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "189",
+          "buildVersion": "190",
           "date": "2026-12-18",
           "downloadURL": "https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned.ipa",
-          "localizedDescription": "2.7.0(189)：爱优腾改走源直给embed认VIP最高清、播放前等会话注入、截流验过主流切本地播放器（含187/188先认VIP、试看过滤、cookie隔离修复）；真机未验",
-          "size": 15936999,
+          "localizedDescription": "2.7.0(190)：爱优腾密钥自动对齐恢复免登、断会话拉取/推送循环、解密失败分类不误报未对齐（含189 embed认VIP最高清、截流切本地播放器）；真机未验",
+          "size": 15874043,
           "version": "2.7.0"
         },
         {
