@@ -3143,6 +3143,7 @@ fun WebPlaybackScreen(
     var posSec by remember { mutableIntStateOf(0) }
     var durSec by remember { mutableIntStateOf(0) }
     var pausedUi by remember { mutableStateOf(false) }
+    val controlScroll = rememberScrollState()
     // 1.0.4 无边框主路线（embed/lite）失败/超时回退原页一次
     var currentUrl by remember(url) { mutableStateOf(url) }
     var fellBack by remember(url) { mutableStateOf(false) }
@@ -4237,7 +4238,7 @@ fun WebPlaybackScreen(
                     }
                     Row(
                         Modifier.fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
+                            .horizontalScroll(controlScroll)
                             .padding(top = 4.dp),
                         verticalAlignment =
                             Alignment.CenterVertically,
