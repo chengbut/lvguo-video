@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 392 // 392 修Models重复字段CI红
-        versionName = "2.8.5"
+        versionCode = 391 // 391 合并390三平台/追剧/同步 TV1.0.21不覆盖
+        versionName = "2.8.4"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
@@ -47,8 +47,8 @@ android {
             // 见 ci/publish-release.sh；TV 应用内更新只跟
             // tv-v* tag，手机更新忽略 tv-v*（UpdateChecker）。
             // 改 TV 版本只改下面两行，手机版本在 defaultConfig。
-            versionCode = 10020
-            versionName = "1.0.19"
+            versionCode = 10023
+            versionName = "1.0.22"
             ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
     }
