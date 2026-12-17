@@ -2706,6 +2706,9 @@ fun MineScreen(
     // 332 账号块同 iOS：已登录双钮并存，「登录」走重登
     onModuleRelogin: (UiModuleItem) -> Unit = onModuleLogin,
     onSyncHistory: (UiModuleItem) -> Unit = {},
+    /** 422 三平台各自同步历史（module, accountId, name）。 */
+    onSyncPlatformHistory: (UiModuleItem, String, String) -> Unit =
+        { m, _, _ -> onSyncHistory(m) },
     onLvguoSyncNow: () -> Unit = {},
     onRefreshAccount: () -> Unit = {},
     onRefreshSync: () -> Unit = {},
@@ -3616,8 +3619,11 @@ fun MineScreen(
                             onRefreshSync()
                         }
                         Spacer(Modifier.width(6.dp))
+                        // 422 同步历史带槽位，各平台各自同步
                         AccountCapsule("同步历史", dark = false) {
-                            onSyncHistory(currentModule)
+                            onSyncPlatformHistory(
+                                currentModule, slot.id, slot.name,
+                            )
                         }
                         Spacer(Modifier.width(6.dp))
                         // 379 compact 档：手机 28dp 压行高、

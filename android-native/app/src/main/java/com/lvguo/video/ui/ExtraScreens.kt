@@ -3143,7 +3143,7 @@ fun WebPlaybackScreen(
     // 419 embed 路线放贴片广告信号：分享播放器不认
     // VIP 免广告时切原播放页（主站会话/VIP 生效处）
     var adSeen by remember(url) { mutableStateOf(false) }
-    val capturedStreams = remember(url) { java.util.Collections.synchronizedSet(mutableSetOf<String>()) }
+    val capturedStreams = remember(url) { java.util.Collections.synchronizedMap(mutableMapOf<String, Long>()) }
     // TV 原生底栏：进度/播停/快进退/画质/选集/全屏，
     // 官方控件遥控够不着，宿主补齐正常播放控件
     var showEpisodes by remember { mutableStateOf(false) }
@@ -4017,10 +4017,11 @@ fun WebPlaybackScreen(
                                             ) || lowerPath.contains(
                                                 "playlist",
                                             )) &&
-                                            capturedStreams.add(
+                                            capturedStreams.put(
                                                 "api:" + host +
                                                     lowerPath,
-                                            )
+                                                System.currentTimeMillis(),
+                                            ) == null
                                         ) {
                                             DiaryStore.add(
                                                 "截流API 主机=" +
@@ -4028,12 +4029,21 @@ fun WebPlaybackScreen(
                                                     lowerPath.take(80),
                                             )
                                         }
+                                        // 422 去重 TTL：验流失败
+                                        // 20 秒后可重报，不再一次
+                                        // 瞬时失败永不进原生；完整
+                                        // URL 作键防 hash 碰撞吞流
+                                        val nowMs =
+                                            System.currentTimeMillis()
+                                        val lastSeen =
+                                            capturedStreams[reqUrl]
                                         if (isStream &&
-                                            capturedStreams.size < 64 &&
-                                            capturedStreams.add(
-                                                reqUrl.hashCode()
-                                                    .toString(),
-                                            )
+                                            (lastSeen == null ||
+                                                nowMs - lastSeen >
+                                                20_000L) &&
+                                            capturedStreams.put(
+                                                reqUrl, nowMs,
+                                            ) != nowMs
                                         ) {
                                             val hdrs =
                                                 (request.requestHeaders

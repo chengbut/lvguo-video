@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 421 // 421 截流分类+JS hook抽主流+广告递归静音
-        versionName = "2.9.24"
+        versionCode = 422 // 422 爱优腾三平台各自历史同步
+        versionName = "2.9.25"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

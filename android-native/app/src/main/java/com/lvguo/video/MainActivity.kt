@@ -2420,6 +2420,13 @@ fun LvguoApp(
                                 )
                             },
                             onSyncHistory = { appState.syncHistory(it) },
+                            onSyncPlatformHistory = { m, accountId, name ->
+                                appState.syncHistory(
+                                    m,
+                                    accountId = accountId,
+                                    accountName = name,
+                                )
+                            },
                             onLvguoSyncNow = { appState.syncLvguoNow() },
                             onRefreshAccount = {
                                 appState.refreshAccountStatusesOnMine()

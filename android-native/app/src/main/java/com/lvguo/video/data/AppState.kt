@@ -878,6 +878,8 @@ class AppState(context: Context) {
                         var maxHeight = 0
                         var maxBandwidth = 0L
                         var lastVariant: String? = null
+                        var bestVariant: String? = null
+                        var pendingBandwidth = -1L
                         var dashDuration = -1.0
                         try {
                             conn.inputStream.bufferedReader()
@@ -909,20 +911,31 @@ class AppState(context: Context) {
                                                         ?: 0,
                                                 )
                                             }
-                                            Regex(
-                                                "(?i)BANDWIDTH=(\\d+)",
-                                            ).find(line)?.let {
-                                                maxBandwidth = maxOf(
-                                                    maxBandwidth,
-                                                    it.groupValues[1]
-                                                        .toLongOrNull()
-                                                        ?: 0L,
-                                                )
-                                            }
+                                            pendingBandwidth =
+                                                Regex(
+                                                    "(?i)BANDWIDTH=(\\d+)",
+                                                ).find(line)
+                                                    ?.groupValues
+                                                    ?.get(1)
+                                                    ?.toLongOrNull()
+                                                    ?: 0L
+                                            maxBandwidth = maxOf(
+                                                maxBandwidth,
+                                                pendingBandwidth,
+                                            )
                                         } else if (line.isNotEmpty() &&
                                             !line.startsWith("#")
                                         ) {
                                             lastVariant = line
+                                            // 422 下钻最高带宽变体，
+                                            // 不取末行（常是音频轨）
+                                            if (pendingBandwidth >=
+                                                maxBandwidth &&
+                                                pendingBandwidth >= 0
+                                            ) {
+                                                bestVariant = line
+                                            }
+                                            pendingBandwidth = -1L
                                         }
                                         if (dashDuration <= 0 &&
                                             line.contains(
@@ -970,7 +983,7 @@ class AppState(context: Context) {
                         }
                         return Triple(
                             dur, maxHeight,
-                            maxBandwidth to lastVariant,
+                            maxBandwidth to (bestVariant ?: lastVariant),
                         )
                     }
                     val (dur0, height0, extra) =
@@ -1030,7 +1043,19 @@ class AppState(context: Context) {
             // 421 验流收紧：未知时长改拒（旧 fail-open
             // 广告 master 可误切）；与网页正片时长差
             // 超 20% 也拒，防截到别的视频/广告
-            if (durationSec <= 100.0) {
+            // 422 短集相对阈值：网页正片时长已知时
+            // 按一半放行，60-100 秒短集不再全滤
+            val durationFloor = if (
+                capturedWebDurationMs > 0
+            ) {
+                minOf(
+                    100.0,
+                    capturedWebDurationMs / 2000.0,
+                )
+            } else {
+                100.0
+            }
+            if (durationSec <= durationFloor) {
                 DiaryStore.add(
                     "截流滤贴片/未知 时长=" +
                         durationSec.toInt() + "秒",
@@ -1040,7 +1065,7 @@ class AppState(context: Context) {
             if (capturedWebDurationMs > 100_000L) {
                 val webSec = capturedWebDurationMs / 1000.0
                 if (kotlin.math.abs(durationSec - webSec) >
-                    webSec * 0.2
+                    maxOf(webSec * 0.2, 120.0)
                 ) {
                     DiaryStore.add(
                         "截流时长不吻合 流=" +
@@ -1237,13 +1262,26 @@ class AppState(context: Context) {
                 val manager =
                     android.webkit.CookieManager.getInstance()
                 val pairs = LinkedHashMap<String, String>()
+                // 422 Cookie 交叉污染根因：此前三家域名
+                // 全读再记到当前平台，腾讯页混入爱奇艺/
+                // 优酷 cookie 并同步污染三端。只读当前
+                // 平台根域，domains 也按根域过滤。
+                val root = when (accountId) {
+                    "tencent" -> "qq.com"
+                    "iqiyi" -> "iqiyi.com"
+                    "youku" -> "youku.com"
+                    else -> ""
+                }
                 val hosts = (domains + listOf(
                     "v.qq.com", "www.iqiyi.com",
                     "www.youku.com",
                 )).map {
                     it.removePrefix("*.").removePrefix(".")
                         .substringBefore("/").lowercase()
-                }.filter { it.contains(".") }.distinct()
+                }.filter {
+                    it.contains(".") && root.isNotEmpty() &&
+                        (it == root || it.endsWith("." + root))
+                }.distinct()
                 for (host in hosts) {
                     val raw = manager.getCookie(
                         "https://$host/",
@@ -10292,7 +10330,12 @@ class AppState(context: Context) {
     fun syncHistory(
         module: UiModuleItem,
         successPrefix: String = "",
+        accountId: String = "",
+        accountName: String = "",
     ) {
+        // 422 三平台各自同步：按钮带槽位进来，文案/计数
+        // 按平台走；历史页整源入口 accountId 空=三平台一起
+        val displayName = accountName.ifBlank { module.name }
         // 379 登录成功后同步：成功文案作前缀保留，
         // 不被「正在同步…」覆盖（完成/失败同样带前缀）
         val prefix = if (successPrefix.isEmpty()) {
@@ -10303,6 +10346,18 @@ class AppState(context: Context) {
         if (!hasHistoryCapability(manifestFor(module.id)) ||
             historyLatched(module.id)
         ) {
+            // 422 爱优腾三平台：源未声明官方账号历史时
+            // 不再报「不支持」——历史/收藏/进度走绿果
+            // 账号三端真同步，记录 sourceId 带平台前缀
+            // （tencent:/iqiyi:/youku:）天然区分，追剧
+            // 仍合并一条。官方历史导入待源声明能力后
+            // 自动走下方官方通道（带 platform 参数）。
+            if (manifestFor(module.id)?.hasMultiAccount == true &&
+                !historyLatched(module.id)
+            ) {
+                syncOwnHistory(module, accountId, displayName, prefix)
+                return
+            }
             // 326 真同步口径：无账号历史能力如实说明，
             // 不再把数本机条数冒充已同步。
             publishHistory()
@@ -10323,10 +10378,10 @@ class AppState(context: Context) {
             return
         }
         if (!historySyncRunning.add(module.id)) {
-            message = prefix + "「${module.name}」历史正在同步…"
+            message = prefix + "「$displayName」历史正在同步…"
             return
         }
-        message = prefix + "正在同步「${module.name}」历史…"
+        message = prefix + "正在同步「$displayName」历史…"
         scope.launch {
             try {
                 val outcome = withContext(Dispatchers.IO) {
@@ -10340,6 +10395,12 @@ class AppState(context: Context) {
                     val manifest = engine.manifest
                     fun fetchHistory(): Any? {
                         val payload = JSONObject().put("limit", 1000) // 342 云端489条，100拉不全
+                        // 422 三平台各自拉官方历史：槽位随
+                        // 请求给源，源按平台返回不串台
+                        if (accountId.isNotEmpty()) {
+                            payload.put("platform", accountId)
+                            payload.put("accountId", accountId)
+                        }
                         return when {
                             manifest.hasHistorySyncEntry ->
                                 engine.account(
@@ -10377,12 +10438,15 @@ class AppState(context: Context) {
                     val hasMore = (data as? JSONObject)
                         ?.opt("hasMore")?.let { ModuleJson.bool(it) }
                         ?: false
-                    val merged = mergeSyncedHistory(data, module.id)
+                    val merged = mergeSyncedHistory(
+                        data, module.id, accountId,
+                    )
                     Triple(
                         merged,
                         pushHistoryBlocking(
                             module.id,
                             knownLoggedIn = freshLoggedIn,
+                            accountId = accountId,
                         ),
                         hasMore,
                     )
@@ -10460,6 +10524,89 @@ class AppState(context: Context) {
     }
 
     /**
+     * 422 多账号源历史同步（爱优腾三平台）：源未声明
+     * 官方历史能力时走绿果账号三端同步。推拉全量记录，
+     * 历史/收藏按 sourceId 平台前缀区分计数，追剧合并
+     * 记录同轮同步。未登录绿果账号如实提示，不假同步；
+     * 失败原样报因，本机条目保留。
+     */
+    private fun syncOwnHistory(
+        module: UiModuleItem,
+        accountId: String,
+        displayName: String,
+        prefix: String,
+    ) {
+        fun platformCount(): Int = historyStore.entries.count {
+            it.source == module.id &&
+                (accountId.isEmpty() ||
+                    it.resolvedSourceId.startsWith("$accountId:"))
+        }
+        if (!lvguoSync.isLoggedIn) {
+            publishHistory()
+            val local = platformCount()
+            DiaryStore.add(
+                "历史同步：模块 ${module.id} 平台=$accountId " +
+                    "未登录绿果账号，本机该平台历史 $local 条未同步",
+            )
+            message = prefix +
+                "「$displayName」历史走绿果账号同步，" +
+                "请先登录绿果账号；本机该平台历史 $local 条已保留"
+            return
+        }
+        if (!historySyncRunning.add(module.id)) {
+            message = prefix + "「$displayName」历史正在同步…"
+            return
+        }
+        message = prefix + "正在同步「$displayName」历史…"
+        scope.launch {
+            try {
+                val before = platformCount()
+                val result = lvguoSync.syncNow(
+                    historyStore, followStore,
+                )
+                publishHistory()
+                publishFollows()
+                val after = platformCount()
+                result.fold(
+                    { total ->
+                        DiaryStore.add(
+                            "历史同步：模块 ${module.id} " +
+                                "平台=$accountId 绿果账号同步" +
+                                "完成 total=$total " +
+                                "该平台 $before->$after 条",
+                        )
+                        message = prefix +
+                            "已同步「$displayName」历史：" +
+                            "该平台 $after 条" +
+                            "（绿果账号三端同步，" +
+                            "历史/收藏按平台区分）"
+                    },
+                    { e ->
+                        DiaryStore.add(
+                            "历史同步失败：模块 ${module.id} " +
+                                "平台=$accountId（${e.message}）" +
+                                "本机该平台 $after 条已保留",
+                        )
+                        message = prefix +
+                            "「$displayName」历史同步失败：" +
+                            (e.message ?: "未知错误") +
+                            "，本机该平台 $after 条已保留"
+                    },
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                publishHistory()
+                message = prefix +
+                    "「$displayName」历史同步失败：" +
+                    (e.message ?: "未知错误")
+            } finally {
+                historySyncRunning.remove(module.id)
+            }
+        }
+    }
+
+    /**
      * 进度回写后的防抖推送（6.6）：同一模块 5 秒内连写只推一轮；
      * 模块未声明历史能力/未实现 pushHistory 时 pushHistoryBlocking
      * 返回 null 静默结束，不打扰播放。
@@ -10494,6 +10641,7 @@ class AppState(context: Context) {
     private fun pushHistoryBlocking(
         moduleId: String,
         knownLoggedIn: Boolean? = null,
+        accountId: String = "",
     ): HistoryPushOutcome {
         val loggedIn = knownLoggedIn
             ?: accountProfiles[moduleId]?.loggedIn
@@ -10513,7 +10661,14 @@ class AppState(context: Context) {
             "historyPushWatermark:$moduleId",
         ).toLongOrNull() ?: 0L
         val changed = historyStore.entries
-            .filter { it.source == moduleId && it.updatedAt > watermark }
+            .filter {
+                it.source == moduleId && it.updatedAt > watermark &&
+                    // 422 三平台各自回推：只推本平台条目，
+                    // 不把别家历史写进这家官方账号
+                    (accountId.isEmpty() ||
+                        it.resolvedSourceId
+                            .startsWith("$accountId:"))
+            }
             .sortedByDescending { it.updatedAt }
             .take(200)
         val maxSentAt = changed.maxOfOrNull { it.updatedAt } ?: watermark
@@ -10545,6 +10700,10 @@ class AppState(context: Context) {
         // 宿主墓碑仍拦本地复活。
         for ((dramaId, deletedAt) in historyStore.tombstones) {
             if (!dramaId.startsWith("$moduleId:")) continue
+            // 422 墓碑同样按平台过滤
+            if (accountId.isNotEmpty() &&
+                !dramaId.startsWith("$moduleId:$accountId:")
+            ) continue
             if (deletedAt <= watermark) continue
             val sourceId = dramaId.substringAfter(":", dramaId)
             items.put(
@@ -10634,7 +10793,11 @@ class AppState(context: Context) {
      * 毫秒/秒数字与 ISO 字符串。远程条目字段为空/零时保留
      * 本地旧值（只收藏未看过的零进度条目不冲掉本地进度）。
      */
-    private fun mergeSyncedHistory(payload: Any?, moduleId: String): Int {
+    private fun mergeSyncedHistory(
+        payload: Any?,
+        moduleId: String,
+        accountId: String = "",
+    ): Int {
         val rows: JSONArray = when (payload) {
             is JSONArray -> payload
             is JSONObject -> payload.optJSONArray("items")
@@ -10661,6 +10824,15 @@ class AppState(context: Context) {
             if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("id"))
             if (sourceId.isEmpty()) sourceId = ModuleJson.str(dict.opt("dramaId"))
             sourceId = sourceId.removePrefix("$moduleId:")
+            // 422 三平台区分：源按平台返回未带前缀的
+            // id 时补平台前缀，与详情 sourceId 同格式，
+            // 历史/收藏胶囊与回推过滤都认这个前缀
+            if (accountId.isNotEmpty() &&
+                sourceId.isNotEmpty() &&
+                !sourceId.startsWith("$accountId:")
+            ) {
+                sourceId = "$accountId:$sourceId"
+            }
             val rawTitle = ModuleJson.str(dict.opt("title"))
             if (sourceId.isEmpty() && rawTitle.isEmpty()) {
                 dropped++
