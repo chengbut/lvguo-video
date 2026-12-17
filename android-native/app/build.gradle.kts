@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 382 // 382 我的设备只认绿果账号登录设备
-        versionName = "2.7.5"
+        versionCode = 383 // 383 未登录也登记供空间显示，App列表只拉同账号
+        versionName = "2.7.6"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
