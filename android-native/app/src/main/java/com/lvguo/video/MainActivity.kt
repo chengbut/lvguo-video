@@ -1619,6 +1619,12 @@ fun LvguoApp(
                             onSessionRefreshed = {
                                 appState.onWebPlaybackSessionRefreshed()
                             },
+                            episodes = appState.webPlayEpisodes(),
+                            currentEpisode =
+                                appState.webPlayChapter,
+                            onSelectEpisode = { idx ->
+                                appState.selectWebEpisode(idx)
+                            },
                         )
                     }
                     req != null -> {

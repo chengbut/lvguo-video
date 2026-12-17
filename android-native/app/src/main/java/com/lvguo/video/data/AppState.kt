@@ -232,7 +232,10 @@ class AppState(context: Context) {
         )
 
     /** import 采纳后把源会话 cookie 注入 WebView 免登。 */
-    private fun injectImportedCookies(moduleId: String) {
+    private fun injectImportedCookies(
+        moduleId: String,
+        extraDomains: List<String> = emptyList(),
+    ) {
         runCatching {
             val engine = moduleStore.engineFor(moduleId) ?: return
             val raw = unwrapAccountEnvelope(
@@ -277,7 +280,17 @@ class AppState(context: Context) {
                     "youku" -> "youku.com"
                     else -> hosts.firstOrNull() ?: ""
                 }
-                val targets = (hosts + root).distinct()
+                // 源 webPlayback.cookieDomains 一并注入：
+                // 此前只记日志未消费，播放鉴权域不在
+                // manifest hosts 时会话进不了播放页
+                val extra = extraDomains.map {
+                    it.removePrefix("*.").removePrefix(".")
+                        .substringBefore("/").lowercase()
+                }.filter {
+                    it.contains(".") &&
+                        (it == root || it.endsWith("." + root))
+                }
+                val targets = (hosts + root + extra).distinct()
                 for (host in targets) {
                     for (pair in cookie.split(";")) {
                         val kv = pair.trim()
@@ -605,6 +618,28 @@ class AppState(context: Context) {
     var webPlayTitle by mutableStateOf("")
         private set
     private var webPlayModuleId = ""
+    /** 网页播放当前剧/集（播放内选集面板用，TV 遥控切集）。 */
+    var webPlayDrama by mutableStateOf<UiDrama?>(null)
+        private set
+    var webPlayChapter by mutableStateOf(-1)
+        private set
+
+    /** 网页播放选集表：缓存选集优先，总集数兜底合成，
+     *  保证选集齐全可切（同 chaptersForPlayback 口径）。 */
+    fun webPlayEpisodes(): List<UiChapter> {
+        val drama = webPlayDrama ?: return emptyList()
+        return chaptersForPlayback(
+            drama, webPlayChapter.coerceAtLeast(0),
+        )
+    }
+
+    /** 播放内切集：走 beginPlay 全链（缓存/取流/注入
+     *  会话/发布），不另开旁路。 */
+    fun selectWebEpisode(chapterIndex: Int) {
+        val drama = webPlayDrama ?: return
+        if (chapterIndex == webPlayChapter) return
+        beginPlay(drama, chapterIndex)
+    }
     private var lastWebSessionPushMs = 0L
 
     /** 网页播放中/退出时 cookie 可能已被官方刷新：flush 落盘 +
@@ -635,6 +670,7 @@ class AppState(context: Context) {
     private fun publishExternalOrWeb(
         drama: UiDrama,
         variant: UiVariant,
+        chapterIndex: Int = -1,
     ) {
         if (variant.isWeb) {
             // 410 播放前重新注入源会话 cookie 再打开网页：
@@ -648,11 +684,17 @@ class AppState(context: Context) {
             }
             scope.launch {
                 withContext(Dispatchers.IO) {
-                    injectImportedCookies(moduleId)
+                    injectImportedCookies(
+                        moduleId, variant.webCookieDomains,
+                    )
                 }
                 if (playDramaId == drama.id) {
                     webPlayModuleId = moduleId
                     webPlayTitle = drama.title
+                    webPlayDrama = drama
+                    if (chapterIndex >= 0) {
+                        webPlayChapter = chapterIndex
+                    }
                     webPlayRequest = variant
                 }
             }
@@ -5083,7 +5125,7 @@ class AppState(context: Context) {
             ?.takeIf { System.currentTimeMillis() - it.second < VARIANT_TTL_MS }?.first
         val cachedExternal = cached?.firstOrNull { it.isExternalOrWeb }
         if (cachedExternal != null) {
-            publishExternalOrWeb(drama, cachedExternal)
+            publishExternalOrWeb(drama, cachedExternal, chapterIndex)
         } else if (cached != null) {
             playVariants = cached
             playVariantsChapter = chapterIndex
@@ -5109,7 +5151,7 @@ class AppState(context: Context) {
         if (cached != null) {
             val external = cached.firstOrNull { it.isExternalOrWeb }
             if (external != null) {
-                publishExternalOrWeb(drama, external)
+                publishExternalOrWeb(drama, external, chapterIndex)
             } else {
                 playVariants = cached
                 playVariantsChapter = chapterIndex
@@ -5149,7 +5191,7 @@ class AppState(context: Context) {
                     val external =
                         variants.firstOrNull { it.isExternalOrWeb }
                     if (external != null) {
-                        publishExternalOrWeb(drama, external)
+                        publishExternalOrWeb(drama, external, chapterIndex)
                     } else {
                         playVariants = variants
                         playVariantsChapter = chapterIndex
@@ -5323,7 +5365,7 @@ class AppState(context: Context) {
         val external = variants.firstOrNull { it.isExternalOrWeb }
         if (external != null) {
             if (playDramaId == drama.id) {
-                publishExternalOrWeb(drama, external)
+                publishExternalOrWeb(drama, external, chapterIndex)
             }
             return emptyList()
         }
