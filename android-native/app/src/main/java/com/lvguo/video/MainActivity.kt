@@ -1,5 +1,8 @@
 package com.lvguo.video
 
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -2244,19 +2247,75 @@ fun LvguoApp(
                                 appState.toggleHistoryFavorite(it)
                             },
                         )
-                        Tab.FAVORITES -> HistoryScreen(
-                            items = appState.historyItems,
-                            sourceName = appState.currentSourceName,
-                            blurCovers = appState.blursCover(explore = false),
-                            onOpen = { openDrama(it.drama) },
-                            onContinue = { playHistory(it) },
-                            onDelete = { appState.deleteHistory(it) },
-                            onClearAll = { appState.clearFavorites() },
-                            favoritesOnly = true,
-                            currentSourceId = appState.modules
-                                .firstOrNull { it.isCurrent }?.id ?: "",
-                            onToggleFavorite = {
-                                appState.toggleHistoryFavorite(it)
+                        Tab.FAVORITES -> if (isTv) {
+                            HistoryScreen(
+                                items = appState.historyItems,
+                                sourceName = appState.currentSourceName,
+                                blurCovers = appState.blursCover(explore = false),
+                                onOpen = { openDrama(it.drama) },
+                                onContinue = { playHistory(it) },
+                                onDelete = { appState.deleteHistory(it) },
+                                onClearAll = { appState.clearFavorites() },
+                                favoritesOnly = true,
+                                currentSourceId = appState.modules
+                                    .firstOrNull { it.isCurrent }?.id ?: "",
+                                onToggleFavorite = {
+                                    appState.toggleHistoryFavorite(it)
+                                },
+                            )
+                        } else {
+                            // 386 历史/收藏合并，默认收藏
+                            LibraryScreen(
+                                items = appState.historyItems,
+                                sourceName = appState.currentSourceName,
+                                blurCovers = appState.blursCover(explore = false),
+                                favorites = libraryFavorites,
+                                showHistory = settings.historyTab,
+                                onSegmentChange = {
+                                    libraryFavorites = it
+                                },
+                                onOpen = { openDrama(it.drama) },
+                                onContinue = { playHistory(it) },
+                                onDelete = { appState.deleteHistory(it) },
+                                onClearHistory = {
+                                    appState.clearHistory()
+                                },
+                                onClearFavorites = {
+                                    appState.clearFavorites()
+                                },
+                                onSyncHistory = appState.modules
+                                    .firstOrNull {
+                                        it.isCurrent && it.hasLogin
+                                    }?.let { m ->
+                                        { appState.syncHistory(m) }
+                                    },
+                                currentSourceId = appState.modules
+                                    .firstOrNull { it.isCurrent }?.id ?: "",
+                                onToggleFavorite = {
+                                    appState.toggleHistoryFavorite(it)
+                                },
+                            )
+                        }
+                        Tab.FOLLOWS -> FollowsScreen(
+                            follows = appState.follows,
+                            sourceNames = appState.modules
+                                .associate { it.id to it.name },
+                            onCheckFollows = {
+                                appState.checkFollowUpdates(force = true)
+                            },
+                            onUnfollow = { appState.unfollow(it) },
+                            onOpenFollow = { entry ->
+                                openDrama(
+                                    UiDrama(
+                                        id = entry.dramaId,
+                                        source = entry.source,
+                                        sourceId = entry.sourceId,
+                                        title = entry.title,
+                                        coverUrl = entry.coverUrl,
+                                        totalEpisodes =
+                                            entry.latestEpisodes,
+                                    ),
+                                )
                             },
                         )
                         Tab.DOWNLOADS -> DownloadsScreen(
