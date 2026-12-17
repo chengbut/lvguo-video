@@ -929,45 +929,17 @@ fun DetailScreen(
                 }
             }
             if (loading && chapters.isEmpty()) {
-                // 390 选集骨架：同格几何静态占位（无动画
-                // 不抢帧），选集到货原位替换不跳版；旧版
-                // 大转圈占高、到货整页重排显卡顿
-                item(key = "episodes-skeleton") {
+                item {
                     Column(
                         Modifier.fillMaxWidth()
-                            .padding(horizontal = pagePad),
-                        verticalArrangement =
-                            Arrangement.spacedBy(8.dp),
+                            .padding(horizontal = pagePad, vertical = 32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        repeat(3) {
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement =
-                                    Arrangement.spacedBy(8.dp),
-                            ) {
-                                repeat(episodeColumns) {
-                                    Box(
-                                        Modifier.weight(1f)
-                                            .height(38.dp)
-                                            .clip(
-                                                RoundedCornerShape(
-                                                    12.dp,
-                                                ),
-                                            )
-                                            .background(
-                                                MaterialTheme
-                                                    .colorScheme
-                                                    .surfaceVariant
-                                                    .copy(alpha = 0.55f),
-                                            ),
-                                    )
-                                }
-                            }
-                        }
+                        CircularProgressIndicator()
+                        Spacer(Modifier.height(10.dp))
                         Text(
-                            "选集加载中…", fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
+                            "加载中…", fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
