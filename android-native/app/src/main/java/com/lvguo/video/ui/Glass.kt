@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
@@ -937,3 +938,18 @@ fun GlassAlertDialog(
         tonalElevation = 6.dp,
     )
 }
+
+/** 386 输入框玻璃底色（与玻璃行卡同灰白/深灰半透）。 */
+@Composable
+fun glassFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedContainerColor = if (glassDark()) {
+        Color(0xFF232328).copy(alpha = 0.52f)
+    } else {
+        Color(0xFFF2F2F4).copy(alpha = 0.52f)
+    },
+    unfocusedContainerColor = if (glassDark()) {
+        Color(0xFF232328).copy(alpha = 0.44f)
+    } else {
+        Color(0xFFF2F2F4).copy(alpha = 0.44f)
+    },
+)

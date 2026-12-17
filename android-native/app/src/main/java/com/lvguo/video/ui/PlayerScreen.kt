@@ -3426,25 +3426,6 @@ fun PlayerScreen(
             // 转圈+文字，裸缓冲圈只在非准备态出现，永不同现
             val preparing = recovering ||
                 recoveryText.isNotBlank() || variant == null
-            // 390 首帧前封面衔接：黑屏+转圈生硬跳变改
-            // 封面（缓存命中直显）压暗垫底，首帧到撤下；
-            // 切集同口径。只垫图不挡手势（无 clickable）
-            if (!firstFrameSeen &&
-                request.drama.coverUrl.isNotBlank()
-            ) {
-                CoverImage(
-                    request.drama.coverUrl,
-                    request.drama.title,
-                    Modifier.fillMaxSize(),
-                    maxPixelSize = 720,
-                    fade = false,
-                )
-                Box(
-                    Modifier.fillMaxSize().background(
-                        Color.Black.copy(alpha = 0.45f),
-                    ),
-                )
-            }
             if (bufferingShown && failureText.isBlank() && !preparing &&
                 !(firstFrameSeen && !buffering)
             ) {
