@@ -65,6 +65,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.focusGroup
@@ -601,6 +602,7 @@ private fun PosterGridCell(
  * 站源记录，按今天/昨天/更早分组，搜索「搜片名、来源」；
  * 收藏页复用同一屏只看收藏。
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun HistoryScreen(
     items: List<UiHistoryItem>,
