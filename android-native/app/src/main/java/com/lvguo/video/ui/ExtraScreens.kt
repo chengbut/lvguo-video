@@ -3191,6 +3191,13 @@ fun WebPlaybackScreen(
             // 时 canplay 照样来，置 playing 会让 25 秒可重试
             // 小条永不出现；也不清 stalled，已出小条不撤
             "ready" -> loading = false
+            // 409 广告/画面诊断进日记（定位黑屏广告声）
+            else -> if (kind.startsWith("diag:")) {
+                DiaryStore.add(
+                    "网页播放诊断 平台=" + platform + " " +
+                        kind.removePrefix("diag:"),
+                )
+            }
         }
     }
     fun webVideoJs(script: String) {
@@ -3612,7 +3619,10 @@ fun WebPlaybackScreen(
                             // 离屏预栅格化（首帧/滚动更顺）
                             settings.cacheMode =
                                 WebSettings.LOAD_DEFAULT
-                            settings.offscreenPreRaster = true
+                            settings.offscreenPreRaster = false
+                            setBackgroundColor(
+                                android.graphics.Color.BLACK,
+                            )
                             // 与爱优腾登录同桌面 UA：会话/设备
                             // 口径一致，不因 UA 跳变被风控
                             settings.userAgentString =
@@ -3657,8 +3667,28 @@ fun WebPlaybackScreen(
                                         callback:
                                             CustomViewCallback?,
                                     ) {
+                                        // 409 手动全屏 custom view
+                                        // 必须 MATCH_PARENT，否则
+                                        // 尺寸 0 只剩声音没画面
+                                        view?.layoutParams =
+                                            android.widget.FrameLayout
+                                                .LayoutParams(
+                                                    android.view.ViewGroup
+                                                        .LayoutParams
+                                                        .MATCH_PARENT,
+                                                    android.view.ViewGroup
+                                                        .LayoutParams
+                                                        .MATCH_PARENT,
+                                                )
+                                        view?.setBackgroundColor(
+                                            android.graphics.Color.BLACK,
+                                        )
                                         customView = view
                                         customCallback = callback
+                                        DiaryStore.add(
+                                            "网页播放进入手动全屏" +
+                                                " customView",
+                                        )
                                     }
 
                                     override fun onHideCustomView() {
@@ -4337,7 +4367,8 @@ var state={played:false,notified:false,playClicks:0,
   closeClicks:0,qualityTries:0,qualityDone:false,
   qualityTimer:null,fsTried:false,ticks:0,stable:0,
   deadline:Date.now()+30000,poll:null,observer:null,
-  lastObs:0,obsTimer:null,container:null,video:null};
+  lastObs:0,obsTimer:null,container:null,video:null,
+  adSince:0,adMuted:false,diagDone:false,adDiagDone:false};
 function injectCss(){
   try{
     var css='';
@@ -4359,7 +4390,9 @@ function injectCss(){
     }
     var vs=videoSels.length?videoSels.join(',')+',video':'video';
     css+=vs+'{width:100% !important;height:100% !important;'+
-      'object-fit:contain !important;background:#000 !important;}';
+      'object-fit:contain !important;background:#000 !important;'+
+      'display:block !important;visibility:visible !important;'+
+      'opacity:1 !important;}';
     // 390 腾讯 txp 小窗：内层容器/iframe 按原始尺寸钉死
     // 缩在右下角，全部强制铺满并清 max 限制
     css+='.txp_video_container,.txp_video,.txp_player,'+
@@ -4519,8 +4552,15 @@ function rescueAncestors(v){
   var n=v.parentElement;
   while(n&&n!==document.body){
     try{
-      if(window.getComputedStyle(n).display==='none'){
+      var cs=window.getComputedStyle(n);
+      if(cs.display==='none'){
         n.style.setProperty('display','block','important');
+      }
+      if(cs.visibility==='hidden'){
+        n.style.setProperty('visibility','visible','important');
+      }
+      if(cs.opacity==='0'){
+        n.style.setProperty('opacity','1','important');
       }
     }catch(e){}
     n=n.parentElement;
@@ -4731,16 +4771,11 @@ function tryQuality(box){
   },400);
 }
 function tryFullscreen(box,v){
-  if(state.fsTried)return;
+  // 409 不再自动点官方全屏/requestFullscreen：播放器已
+  // CSS fixed 铺满全屏，自动进 HTML5 custom view 在
+  // 魅族 WebView 上只剩声音没画面（黑屏）。手动点官方
+  // 全屏钮仍走宿主 custom view MATCH_PARENT 处理。
   state.fsTried=true;
-  if(tryClick(fsSels))return;
-  try{
-    if(!document.fullscreenElement&&box&&
-      box.requestFullscreen){
-      var p=box.requestFullscreen();
-      if(p&&p.catch)p.catch(function(){});
-    }
-  }catch(e){}
 }
 function stopAll(){
   if(state.poll){clearInterval(state.poll);state.poll=null;}
@@ -4751,6 +4786,56 @@ function stopAll(){
   if(state.obsTimer){
     clearTimeout(state.obsTimer);state.obsTimer=null;
   }
+}
+function adInfo(){
+  // 409 贴片广告检测：广告层/跳过钮/倒计时文案。
+  // 广告期间绝不藏广告层、不拿黑盒盖它（黑屏广告声
+  // 根因）、不点画质全屏，只静音等待+可跳时点跳过。
+  var skip=null,adEl=null,i,els;
+  try{
+    els=document.querySelectorAll(
+      '[class*="skip"],[class*="Skip"],[id*="skip"]');
+    for(i=0;i<els.length;i++){
+      var t=(els[i].textContent||'').trim();
+      if(visible(els[i])&&t.length<=16&&
+        /跳过|skip/i.test(t)&&
+        !/秒后|倒计时|\d+\s*s/i.test(t)){skip=els[i];break;}
+    }
+    if(!skip){
+      els=document.querySelectorAll('div,span,a,button');
+      for(i=0;i<els.length;i++){
+        var t2=(els[i].textContent||'').trim();
+        if((t2==='跳过广告'||t2==='跳过')&&visible(els[i])){
+          skip=els[i];break;
+        }
+      }
+    }
+    els=document.querySelectorAll(
+      '[class*="txp_ad"],[class*="ad-container"],'+
+      '[class*="ad_container"],[class*="preroll"],'+
+      '[class*="pre-roll"],[class*="iqp-ad"],'+
+      '[class*="player-ad"],[class*="video-ad"],'+
+      '[id*="ad-container"]');
+    for(i=0;i<els.length;i++){
+      if(visible(els[i])){adEl=els[i];break;}
+    }
+    if(!adEl){
+      els=document.querySelectorAll('div,span');
+      for(i=0;i<els.length&&i<400;i++){
+        var t3=(els[i].textContent||'').trim();
+        if(t3.length<=24&&visible(els[i])&&
+          /(广告|剩余\s*\d+\s*秒|秒后跳过)/.test(t3)&&
+          els[i].children.length===0){adEl=els[i];break;}
+      }
+    }
+  }catch(e){}
+  return {ad:!!(adEl||skip),skip:skip};
+}
+function muteAll(m){
+  try{
+    var vs=document.querySelectorAll('video');
+    for(var i=0;i<vs.length;i++)vs[i].muted=m;
+  }catch(e){}
 }
 function tick(){
   try{
@@ -4768,6 +4853,25 @@ function tick(){
     }
     bindVideo(v);
     rescueAncestors(v);
+    var ai=adInfo();
+    if(ai.ad){
+      if(!state.adSince)state.adSince=Date.now();
+      if(!state.adMuted){state.adMuted=true;muteAll(true);}
+      if(!state.adDiagDone){
+        state.adDiagDone=true;
+        notify('diag:贴片广告中 已静音等待跳过 skip='+
+          (ai.skip?'有':'无'));
+      }
+      if(ai.skip)clickEl(ai.skip);
+      if(Date.now()>state.deadline){
+        state.deadline=Date.now()+30000;
+      }
+      return;
+    }
+    if(state.adMuted){
+      state.adMuted=false;state.adSince=0;muteAll(false);
+      notify('diag:广告结束 已恢复声音播正片');
+    }
     var box=fillPlayer(v);
     if(!state.played||state.ticks%3===0)hideGeneric(v);
     if(v.paused){
@@ -4786,6 +4890,26 @@ function tick(){
       }
     }
     if(state.played){
+      // 正片已播：藏封面/poster 黑层（盖住画面只剩声）
+      try{
+        var ps=box.querySelectorAll(
+          '[class*="poster"],[class*="preplay"],'+
+          '[class*="overlay_play"],[class*="cover-play"]');
+        for(var pi=0;pi<ps.length;pi++){
+          if(!isAncestorOfVideo(ps[pi],v)){
+            ps[pi].style.setProperty(
+              'display','none','important');
+          }
+        }
+      }catch(e){}
+      if(!state.diagDone){
+        state.diagDone=true;
+        var vr=v.getBoundingClientRect();
+        notify('diag:正片playing rect='+
+          Math.round(vr.width)+'x'+Math.round(vr.height)+
+          ' video='+v.videoWidth+'x'+v.videoHeight+
+          ' ready='+v.readyState+' muted='+v.muted);
+      }
       tryQuality(box);
       if(state.qualityDone||state.qualityTries>=2){
         tryFullscreen(box,v);
