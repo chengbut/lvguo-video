@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 381 // 381 抖音封面遮挡+滑动没反应+触控跟手
-        versionName = "2.7.4"
+        versionCode = 382 // 382 我的设备只认绿果账号登录设备
+        versionName = "2.7.5"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

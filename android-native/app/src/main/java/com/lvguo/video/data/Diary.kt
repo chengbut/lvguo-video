@@ -1092,9 +1092,14 @@ class DiaryUploader(
     // 节流上报一条评论（机器标记+人读行），列表按设备
     // 编号去重取最近一次。不取串号/IMEI/位置，
     // 编号本机随机生成；不心跳，版本变或隔 6 小时才报。
-    // 381 设备与绿果账号挂钩：登记带本机绿果账号名
-    // （未登录为空），账号变化（登录/退出/换号）绕过
-    // 6 小时节流立即重报，设备列表按账号归属展示。
+    // 382 用户定规（2026-12-17）：以后不允许拉全表，
+    // 只允许从账号登录设备拉。设备只和绿果账号挂钩：
+    // 未登录绝不登记上报、不进可拉范围；已登录只登记
+    // 本机到当前账号、只拉同账号设备，未绑定/其他账号/
+    // 旧无字段记录一律不返回、不展示、不计数。注册表
+    // 仍是共用 issue（按账号隔离存储待同步服务设备表，
+    // 本轮未做，不假装已隔离），故拉取端在返回前按
+    // account 严格过滤，其他记录不进上层。
     // 注意：设备登记目前蹭日记上报开关（sendBlockers 含
     // 开关检查），是否拆独立开关默认关待用户拍板，未擅改
     // 开关语义；上报字段如实披露见 DEVICE_REPORT_DISCLOSURE，
@@ -1145,12 +1150,15 @@ class DiaryUploader(
         modulesText: String,
         account: String = "",
     ) {
+        // 382 未登录绿果账号绝不登记（定规：只允许
+        // 账号登录设备进可拉范围），不写节流、不补报
+        if (account.isBlank()) return
         if (sendBlockers().isNotEmpty()) return
         val now = System.currentTimeMillis()
         val lastAt = prefs.getLong(DEVICE_REPORT_AT_KEY, 0L)
         val lastVer = prefs.getInt(DEVICE_REPORT_VER_KEY, 0)
-        // 381 账号挂钩变化（登录/退出/换号）不等节流，
-        // 立即重报登记，列表归属不滞后 6 小时
+        // 382 账号变化（登录/注册/配对/换号）不等节流，
+        // 立即登记本机到当前账号；退出不重报（上方拦截）
         val accountChanged = prefs.getString(
             DEVICE_REPORT_ACCOUNT_KEY, null,
         ) != account
@@ -1188,11 +1196,7 @@ class DiaryUploader(
                         "<!--lvguo-device:$info-->\n" +
                             "${deviceModel()} · ${deviceForm()} · " +
                             "绿果 $versionName($versionCode)" +
-                            if (account.isNotBlank()) {
-                                " · 绿果账号 $account"
-                            } else {
-                                " · 未绑定绿果账号"
-                            },
+                            " · 绿果账号 $account",
                     )
                 }
                 prefs.edit()
@@ -1209,8 +1213,15 @@ class DiaryUploader(
         }
     }
 
-    /** 拉全部设备（按编号去重、最近在线在前）。 */
-    suspend fun loadDevices(): List<DeviceInfo> {
+    /**
+     * 382 只拉当前绿果账号的登录设备（用户定规：不允许
+     * 拉全注册表再展示过滤）。未登录直接回空、不发请求；
+     * 已登录按编号取最新记录后只返回 account 与当前账号
+     * 一致的，未绑定/其他账号/旧无字段记录不返回上层，
+     * 故不展示、不计数。
+     */
+    suspend fun loadDevices(account: String): List<DeviceInfo> {
+        if (account.isBlank()) return emptyList()
         val parts = repoParts
             ?: throw DiaryUploadException(
                 transportReason = "仓库格式不对",
@@ -1255,7 +1266,9 @@ class DiaryUploader(
                 if (arr.length() < 100) break
                 page++
             }
-            byId.values.sortedByDescending { it.lastSeen }
+            byId.values
+                .filter { it.account == account }
+                .sortedByDescending { it.lastSeen }
         }
     }
 
@@ -1499,14 +1512,16 @@ class DiaryUploader(
          * 设备信息」。
          */
         const val DEVICE_REPORT_DISCLOSURE =
-            "开启日记自动上报后，本机还会把设备信息节流上报到" +
-                "同一仓库的「设备注册表」（版本变化或间隔 6 小时" +
-                "才报一条）：本机随机生成的设备编号、设备别名/机型、" +
-                "端（手机/平板/电视）、系统版本、绿果版本、" +
-                "已装模块与版本、首次/最近在线时间、" +
-                "本机绿果账号名（设备与账号挂钩，未登录为空）；" +
-                "不取串号、IMEI 与位置。" +
-                "令牌只存本机加密存储；留空则不发送。"
+            "设备只和绿果账号挂钩：未登录绿果账号不登记、" +
+                "不显示任何设备；登录后本机才把设备信息节流" +
+                "登记到同一仓库的「设备注册表」（版本变化或" +
+                "间隔 6 小时才报一条），「我的设备」只拉同一" +
+                "绿果账号登录的设备，未绑定或其他账号的设备" +
+                "不显示、不计数。登记字段：本机随机生成的" +
+                "设备编号、设备别名/机型、端（手机/平板/电视）、" +
+                "系统版本、绿果版本、已装模块与版本、首次/" +
+                "最近在线时间、本机绿果账号名；不取串号、" +
+                "IMEI 与位置。令牌只存本机加密存储。"
         private const val CHUNK_LIMIT = 60_000
         private const val MAX_RETRY = 4
 

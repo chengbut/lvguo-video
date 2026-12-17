@@ -186,8 +186,8 @@ class AppState(context: Context) {
 
     /** 立即同步一轮（登录后/手动/启动），自有账号优先合并。 */
     fun syncLvguoNow() {
-        // 381 设备与绿果账号挂钩：登录/注册/配对/退出后
-        // 都走这里，账号变化绕过节流立即重报设备登记
+        // 382 登录/注册/配对/退出后都走这里：已登录立即
+        // 登记本机，退出清列表且不补报
         reportDeviceBinding()
         if (!lvguoSync.isLoggedIn) {
             lvguoSyncStatus = lvguoSync.status()
@@ -206,20 +206,27 @@ class AppState(context: Context) {
         }
     }
 
-    /** 381 设备登记带当前绿果账号（未登录为空=解绑）。 */
+    /**
+     * 382 设备只认绿果账号登录设备（用户定规）：未登录
+     * 不登记、列表清空；已登录立即登记本机（账号变化
+     * 绕节流在 DiaryUploader 内）。退出走这里只清列表，
+     * 未登录期间不补报。
+     */
     private fun reportDeviceBinding() {
+        val account =
+            if (lvguoSync.isLoggedIn) lvguoSync.username else ""
+        if (account != lvguoAccountName) {
+            // 换号/退出：旧账号设备立即清掉不残留计数
+            devices = emptyList()
+            devicesError = ""
+        }
+        lvguoAccountName = account
+        if (account.isBlank()) return
         val modulesText = modules
             .joinToString("、") { "${it.name} ${it.version}" }
         if (modulesText.isEmpty()) return
         scope.launch {
-            diaryUploader.reportDevice(
-                modulesText,
-                if (lvguoSync.isLoggedIn) {
-                    lvguoSync.username
-                } else {
-                    ""
-                },
-            )
+            diaryUploader.reportDevice(modulesText, account)
         }
     }
 
@@ -547,6 +554,12 @@ class AppState(context: Context) {
     var devicesLoading by mutableStateOf(false)
         private set
     var devicesError by mutableStateOf("")
+        private set
+    // 382 当前绿果账号名（未登录为空）：设备列表门控
+    // 与计数只认它，登录/退出即时刷新不滞后同步完成
+    var lvguoAccountName by mutableStateOf(
+        if (lvguoSync.isLoggedIn) lvguoSync.username else "",
+    )
         private set
 
     private val diaryUploader = DiaryUploader(
@@ -997,16 +1010,12 @@ class AppState(context: Context) {
                 delay(15_000)
                 waitedMs += 15_000L
             }
-            if (modules.isNotEmpty()) {
+            // 382 未登录不登记（定规），只等登录后登记
+            if (modules.isNotEmpty() && lvguoSync.isLoggedIn) {
                 val modulesText = modules
                     .joinToString("、") { "${it.name} ${it.version}" }
                 diaryUploader.reportDevice(
-                    modulesText,
-                    if (lvguoSync.isLoggedIn) {
-                        lvguoSync.username
-                    } else {
-                        ""
-                    },
+                    modulesText, lvguoSync.username,
                 )
             }
         }
@@ -9874,18 +9883,48 @@ class AppState(context: Context) {
         }
     }
 
-    /** 378 我的设备：拉全部装机（去重后最近在线在前）。 */
+    /**
+     * 382 我的设备：只拉当前绿果账号登录设备（定规，
+     * 不拉全表）。未登录不发请求、列表保持空，UI 提示
+     * 先登录；计数与列表同源只数同账号。
+     */
     fun loadDevices() {
+        val account =
+            if (lvguoSync.isLoggedIn) lvguoSync.username else ""
+        lvguoAccountName = account
+        if (account.isBlank()) {
+            devices = emptyList()
+            devicesError = ""
+            return
+        }
         if (devicesLoading) return
         devicesLoading = true
         devicesError = ""
         scope.launch {
-            runCatching { diaryUploader.loadDevices() }
-                .onSuccess { devices = it }
+            val result = runCatching {
+                diaryUploader.loadDevices(account)
+            }
+            devicesLoading = false
+            // 382 换号竞态：拉取在飞时退出/换号，旧账号
+            // 结果绝不落到新账号名下；已换新账号则按新
+            // 账号重拉，未登录保持空列表
+            val current =
+                if (lvguoSync.isLoggedIn) {
+                    lvguoSync.username
+                } else {
+                    ""
+                }
+            if (current != account) {
+                devices = emptyList()
+                devicesError = ""
+                lvguoAccountName = current
+                if (current.isNotBlank()) loadDevices()
+                return@launch
+            }
+            result.onSuccess { devices = it }
                 .onFailure { e ->
                     devicesError = e.message ?: "拉取失败"
                 }
-            devicesLoading = false
         }
     }
 
