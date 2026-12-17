@@ -927,118 +927,167 @@ struct MineView: View {
     }
 
     /// 多账号一行：平台名 + 登录态/账号名，右侧
-    /// 登录/退出只动这一个平台账号
+    /// 登录/退出只动这一个平台账号。
+    /// 186：整行 HStack 曾 type-check 超时
+    /// （MineView.swift:934），拆成头像/文案/按钮
+    /// 三个子视图 + 两个显式 String 函数，
+    /// 每段单独推断，行为与拆前逐字一致
     private func accountSlotRow(
         _ module: InstalledModule, _ slot: ModuleAccountSlot
     ) -> some View {
         HStack(spacing: 8) {
-            // 每平台头像+昵称：源给头像才显示，
-            // 没给回落通用图标，不编造
-            // 已确认未登录不显旧头像（181 防串人）：
-            // 快照头像只在已登录/状态未确认时展示
-            if let avatarURL = slot.avatarURL,
-               slot.loggedIn || !slot.known {
-                AsyncImage(url: avatarURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    default:
-                        Image(systemName: "person.circle.fill")
-                            .font(.system(size: 28))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .frame(width: 28, height: 28)
-                .clipShape(Circle())
-            } else {
-                Image(systemName: "person.circle.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
-            }
-            VStack(alignment: .leading, spacing: 1) {
-                // 昵称作主行（源给才显，没给回落平台
-                // 名），平台名+登录态作副行
-                Text(slot.loggedIn
-                     ? (slot.accountName.isEmpty
-                        ? "\(slot.name)账号" : slot.accountName)
-                     : slot.name)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                Text((accountSlotsStale ? "状态待确认 · " : "")
-                     + slot.name + " · "
-                     + (!slot.known
-                     ? "状态确认中…"
-                     : (slot.sessionExpired
-                     ? "登录已失效"
-                     : (slot.sessionStale
-                        ? "登录可能已失效"
-                        : (slot.loggedIn
-                           ? ("已登录" + (slot.vip ? " · " + (slot.vipLabel.isEmpty ? "VIP" : slot.vipLabel) : "")) : "未登录")))))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                if !slot.sessionHint.isEmpty {
-                    Text(slot.sessionHint)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
+            slotAvatarView(slot)
+            slotTextColumn(slot)
             Spacer(minLength: 8)
-            // 刷新同步+同步历史逐平台统一一个按钮：
-            // 刷新该平台资料（头像昵称）+同步该平台
-            // 历史/收藏，不再摆整源行
-            if slot.loggedIn {
-                Button {
-                    Task { await invokeSlotSync(module, slot) }
-                } label: {
-                    capsuleLabel(
-                        "刷新同步",
-                        busy: syncingAccountId == slot.id,
-                        busyTitle: "同步中…")
-                }
-                .buttonStyle(.plain)
-                .disabled(accountBusy)
+            slotActionButtons(module, slot)
+        }
+    }
+
+    /// 主行文案：昵称作主行（源给才显，没给回落
+    /// 平台名），未登录显平台名
+    private func slotTitleText(
+        _ slot: ModuleAccountSlot
+    ) -> String {
+        if slot.loggedIn {
+            if slot.accountName.isEmpty {
+                return "\(slot.name)账号"
             }
-            // 已登录不显示登录（含重新登录）：只留
-            // 刷新同步+退出；会话真失效时源置
-            // loggedIn=false+needsRelogin，才出
-            // 「重新登录」。状态未确认也不摆登录，
-            // 防已登录平台误显
-            if slot.loggedIn {
-                Button {
-                    Task { await invokeSlotLogout(module, slot) }
-                } label: {
-                    capsuleLabel(
-                        "退出", busy: busyAccountId == slot.id,
-                        busyTitle: "退出中…",
-                        destructive: true)
-                }
-                .buttonStyle(.plain)
-                .disabled(accountBusy)
-            } else if profileKnown, slot.known {
-                Button {
-                    Task {
-                        await refreshLoginProfile(force: true)
-                    }
-                } label: {
-                    capsuleLabel("刷新", busy: false)
-                }
-                .buttonStyle(.plain)
-                .disabled(accountBusy)
-                Button {
-                    Task { await invokeSlotLogin(module, slot) }
-                } label: {
-                    capsuleLabel(
-                        slot.needsRelogin ? "重新登录" : "登录",
-                        busy: busyAccountId == slot.id,
-                        busyTitle: "登录中…",
-                        prominent: true)
-                }
-                .buttonStyle(.plain)
-                .disabled(accountBusy)
+            return slot.accountName
+        }
+        return slot.name
+    }
+
+    /// 副行文案：平台名 + 登录态（含 VIP 档位，
+    /// 185 先认 VIP，源给才显）
+    private func slotStatusText(
+        _ slot: ModuleAccountSlot
+    ) -> String {
+        let statusWord: String
+        if !slot.known {
+            statusWord = "状态确认中…"
+        } else if slot.sessionExpired {
+            statusWord = "登录已失效"
+        } else if slot.sessionStale {
+            statusWord = "登录可能已失效"
+        } else if slot.loggedIn {
+            if slot.vip {
+                let vipWord: String = slot.vipLabel.isEmpty
+                    ? "VIP" : slot.vipLabel
+                statusWord = "已登录 · " + vipWord
+            } else {
+                statusWord = "已登录"
             }
+        } else {
+            statusWord = "未登录"
+        }
+        let stalePrefix: String = accountSlotsStale
+            ? "状态待确认 · " : ""
+        return stalePrefix + slot.name + " · " + statusWord
+    }
+
+    /// 每平台头像：源给头像才显示，没给回落通用
+    /// 图标，不编造。已确认未登录不显旧头像
+    /// （181 防串人）：快照头像只在已登录/状态
+    /// 未确认时展示
+    @ViewBuilder
+    private func slotAvatarView(
+        _ slot: ModuleAccountSlot
+    ) -> some View {
+        if let avatarURL = slot.avatarURL,
+           slot.loggedIn || !slot.known {
+            AsyncImage(url: avatarURL) { phase in
+                switch phase {
+                case .success(let image):
+                    image.resizable().scaledToFill()
+                default:
+                    Image(systemName: "person.circle.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 28, height: 28)
+            .clipShape(Circle())
+        } else {
+            Image(systemName: "person.circle.fill")
+                .font(.system(size: 28))
+                .foregroundStyle(.secondary)
+                .frame(width: 28, height: 28)
+        }
+    }
+
+    /// 昵称主行 + 平台名/登录态副行 + 会话提示
+    private func slotTextColumn(
+        _ slot: ModuleAccountSlot
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(slotTitleText(slot))
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+            Text(slotStatusText(slot))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if !slot.sessionHint.isEmpty {
+                Text(slot.sessionHint)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    /// 逐平台按钮：已登录只留刷新同步+退出（不
+    /// 显示登录/重新登录）；会话真失效时源置
+    /// loggedIn=false+needsRelogin，才出「重新
+    /// 登录」。状态未确认也不摆登录，防已登录
+    /// 平台误显。刷新同步+同步历史逐平台统一
+    /// 一个按钮，不再摆整源行
+    @ViewBuilder
+    private func slotActionButtons(
+        _ module: InstalledModule, _ slot: ModuleAccountSlot
+    ) -> some View {
+        if slot.loggedIn {
+            Button {
+                Task { await invokeSlotSync(module, slot) }
+            } label: {
+                capsuleLabel(
+                    "刷新同步",
+                    busy: syncingAccountId == slot.id,
+                    busyTitle: "同步中…")
+            }
+            .buttonStyle(.plain)
+            .disabled(accountBusy)
+            Button {
+                Task { await invokeSlotLogout(module, slot) }
+            } label: {
+                capsuleLabel(
+                    "退出", busy: busyAccountId == slot.id,
+                    busyTitle: "退出中…",
+                    destructive: true)
+            }
+            .buttonStyle(.plain)
+            .disabled(accountBusy)
+        } else if profileKnown, slot.known {
+            Button {
+                Task {
+                    await refreshLoginProfile(force: true)
+                }
+            } label: {
+                capsuleLabel("刷新", busy: false)
+            }
+            .buttonStyle(.plain)
+            .disabled(accountBusy)
+            Button {
+                Task { await invokeSlotLogin(module, slot) }
+            } label: {
+                capsuleLabel(
+                    slot.needsRelogin ? "重新登录" : "登录",
+                    busy: busyAccountId == slot.id,
+                    busyTitle: "登录中…",
+                    prominent: true)
+            }
+            .buttonStyle(.plain)
+            .disabled(accountBusy)
         }
     }
 
