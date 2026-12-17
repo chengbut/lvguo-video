@@ -2388,6 +2388,9 @@ fun LvguoApp(
                             onRefreshAccount = {
                                 appState.refreshAccountStatusesOnMine()
                             },
+                            onRefreshSync = {
+                                appState.refreshAccountAndSession()
+                            },
                             onDiagnostics = {
                                 appState.refreshDiagnostics()
                                 showDiagnostics = true

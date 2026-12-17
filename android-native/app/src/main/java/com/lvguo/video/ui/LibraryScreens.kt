@@ -2601,6 +2601,7 @@ fun MineScreen(
     onSyncHistory: (UiModuleItem) -> Unit = {},
     onLvguoSyncNow: () -> Unit = {},
     onRefreshAccount: () -> Unit = {},
+    onRefreshSync: () -> Unit = {},
     onDiagnostics: () -> Unit = {},
     onCheckUpdate: () -> Unit = {},
     onBackup: () -> Unit = {},
@@ -3389,6 +3390,10 @@ fun MineScreen(
                     // 328 只有红果/抖音等账号源显示登录+同步，
                     // 其他源隐藏。
                     if (currentModule.hasLogin) {
+                        AccountCapsule("刷新同步", dark = false) {
+                            onRefreshSync()
+                        }
+                        Spacer(Modifier.width(8.dp))
                         AccountCapsule("同步历史", dark = false) {
                             onSyncHistory(currentModule)
                         }

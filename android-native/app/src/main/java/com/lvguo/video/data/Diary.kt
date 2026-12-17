@@ -1184,18 +1184,23 @@ class DiaryUploader(
                     .put("firstSeen", first)
                     .put("lastSeen", now)
                     .put("account", boundAccount)
+                // 406 双写：账号分条+旧共用条（iOS/TV 读
+                // 共用条），三端列表一致；共用条失败不挡分条
+                val deviceBody = "<!--lvguo-device:$info-->\n" +
+                    "${deviceModel()} · ${deviceForm()} · " +
+                    "绿果 $versionName($versionCode) · " +
+                    if (boundAccount.isEmpty()) {
+                        "未登录绿果账号"
+                    } else {
+                        "绿果账号 $boundAccount"
+                    }
                 withDeviceIssue(parts, token, registryBucket) { number ->
-                    addComment(
-                        parts, token, number,
-                        "<!--lvguo-device:$info-->\n" +
-                            "${deviceModel()} · ${deviceForm()} · " +
-                            "绿果 $versionName($versionCode) · " +
-                            if (boundAccount.isEmpty()) {
-                                "未登录绿果账号"
-                            } else {
-                                "绿果账号 $boundAccount"
-                            },
-                    )
+                    addComment(parts, token, number, deviceBody)
+                }
+                runCatching {
+                    withDeviceIssue(parts, token, "") { number ->
+                        addComment(parts, token, number, deviceBody)
+                    }
                 }
                 prefs.edit()
                     .putLong(DEVICE_REPORT_AT_KEY, now)
@@ -1231,8 +1236,12 @@ class DiaryUploader(
                 transportReason = "令牌为空，先在日记设置里填令牌",
             )
         }
-        return withDeviceIssue(parts, token, boundAccount) { number ->
-            val byId = LinkedHashMap<String, DeviceInfo>()
+        // 406 合并读账号分条+旧共用条（iOS 设备在共用
+        // 条），按 account 过滤只留同账号，三端全显示
+        val byId = LinkedHashMap<String, DeviceInfo>()
+        for (bucket in listOf(boundAccount, "")) {
+          runCatching {
+            withDeviceIssue(parts, token, bucket) { number ->
             // 接口 per_page 上限 100，只能靠翻页：最新在前
             // 翻 20 页共 2000 条（旧版 5 页/500 条，评论涨
             // 满后久未上线的旧设备会被挤出列表消失）。每台
@@ -1265,10 +1274,12 @@ class DiaryUploader(
                 if (arr.length() < 100) break
                 page++
             }
-            byId.values
-                .filter { it.account == boundAccount }
-                .sortedByDescending { it.lastSeen }
+            }
+          }
         }
+        return byId.values
+            .filter { it.account == boundAccount }
+            .sortedByDescending { it.lastSeen }
     }
 
     private fun parseDeviceMarker(body: String): DeviceInfo? {
@@ -1310,7 +1321,8 @@ class DiaryUploader(
     // 设备登记在「未登录」条供空间后台显示，app 列表
     // 不拉那条。
     private fun deviceIssueTitle(account: String): String =
-        "$DEVICE_ISSUE_TITLE · $account"
+        if (account.isEmpty()) DEVICE_ISSUE_TITLE
+        else "$DEVICE_ISSUE_TITLE · $account"
 
     private suspend fun <T> withDeviceIssue(
         parts: Pair<String, String>, token: String,
@@ -1334,7 +1346,7 @@ class DiaryUploader(
     private fun cachedDeviceIssue(
         parts: Pair<String, String>, account: String,
     ): Int {
-        val raw = prefs.getString(DEVICE_ISSUE_KEY, null)
+        val raw = prefs.getString(DEVICE_ISSUE_KEY + "_" + account.hashCode(), null)
             ?: return 0
         val prefix = "${parts.first}/${parts.second}#$account#"
         if (!raw.startsWith(prefix)) return 0
@@ -1347,7 +1359,7 @@ class DiaryUploader(
         number: Int,
     ) {
         prefs.edit().putString(
-            DEVICE_ISSUE_KEY,
+            DEVICE_ISSUE_KEY + "_" + account.hashCode(),
             "${parts.first}/${parts.second}#$account#$number",
         ).apply()
     }
@@ -1355,13 +1367,13 @@ class DiaryUploader(
     private fun clearDeviceIssueCache(
         parts: Pair<String, String>, account: String,
     ) {
-        val raw = prefs.getString(DEVICE_ISSUE_KEY, null)
+        val raw = prefs.getString(DEVICE_ISSUE_KEY + "_" + account.hashCode(), null)
         if (raw != null &&
             raw.startsWith(
                 "${parts.first}/${parts.second}#$account#",
             )
         ) {
-            prefs.edit().remove(DEVICE_ISSUE_KEY).apply()
+            prefs.edit().remove(DEVICE_ISSUE_KEY + "_" + account.hashCode()).apply()
         }
     }
 

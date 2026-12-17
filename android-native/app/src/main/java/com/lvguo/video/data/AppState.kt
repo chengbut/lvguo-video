@@ -292,6 +292,8 @@ class AppState(context: Context) {
             val keyStore = SessionSyncKeyStore(
                 appContext, lvguoSync.username,
             )
+            // 406 会话 import 后真刷新账号状态显示
+            refreshAccountStatuses()
             if (keyStore.consumeReexportPending()) {
                 for (module in modules) {
                     if (!hasAccountCapability(
@@ -7598,12 +7600,13 @@ class AppState(context: Context) {
         // 379 确认期互斥：同模块登录核验/退出确认中
         // （或登录入口唤起中）再点登录/退出直接挡下，
         // 不与确认流程并发打源、不误触发退出
+        // 406 点登录没反应：核验/唤起标记卡住时明确
+        // 点按即清标记继续，不再挡死（405 被整文件覆盖恢复）
         if (target.id in loginConfirmingModules ||
             target.id in accountActionRunning
         ) {
-            message = "正在核验「${accountName.ifEmpty { target.name }}」" +
-                "登录状态，请稍候…"
-            return
+            loginConfirmingModules.remove(target.id)
+            accountActionRunning.remove(target.id)
         }
         val slotLoggedIn = if (accountId.isNotEmpty()) {
             accountProfiles[target.id]?.accounts
@@ -9181,6 +9184,14 @@ class AppState(context: Context) {
                 slot
             }
         }
+    }
+
+    /** 406 刷新同步：拉绿果会话自动免登+真刷状态+同步。 */
+    fun refreshAccountAndSession() {
+        message = "正在刷新同步登录状态…"
+        pullSessionSync()
+        refreshAccountStatuses()
+        syncLvguoNow()
     }
 
     fun refreshAccountStatuses() {
