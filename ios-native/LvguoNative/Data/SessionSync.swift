@@ -1,4 +1,5 @@
 import Foundation
+import CommonCrypto
 import CryptoKit
 import Security
 import WebKit
@@ -13,9 +14,17 @@ import WebKit
 /// cookie 业务含义、不决定是否已登录。
 ///
 /// 安全口径：同步密钥为独立随机 32 字节，只进
-/// Keychain（按绿果账号分开存），绝不由绿果密码
-/// 派生（管理员可重置密码，派生等于没加密）、不
-/// 进源、不进服务端明文。export 记录整体 JSON 用
+/// Keychain（按绿果账号分开存），不进源、不进服
+/// 务端明文。跨端分发走服务端密钥信封（168，
+/// 用户拍板）：绿果登录/注册时密码只在本机经
+/// PBKDF2-HMAC-SHA256（60 万轮、随机盐）派生包
+/// 裹密钥，把同步密钥 AES-256-GCM 加密后存服务
+/// 端 /session-key，密码与同步密钥明文都不上送；
+/// 其他端登录同一绿果账号拉信封本地解包即同密
+/// 钥。管理员重置密码后旧信封解不开：本机还有
+/// 同步密钥就用新密码重新包裹覆盖（会话密文不
+/// 受影响），本机也没有就生成新密钥覆盖，旧会
+/// 话密文随之作废、需重新登录爱优腾。export 记录整体 JSON 用
 /// AES-256-GCM 加密进信封 ciphertext，信封外只露
 /// version/updatedAt 供服务端防旧覆盖。cookie 只
 /// 存在于内存与密文里，绝不进日记/日志/明文文
@@ -73,6 +82,16 @@ final class SessionSyncCoordinator {
     private func exportAndPushNow(
         provider: ModuleProvider
     ) async {
+        // 密钥信封没同步到位（旧版升级后还没重新
+        // 登录绿果账号/服务端还没上 /session-key）
+        // 时不推送：本机密钥可能与三端共用密钥不
+        // 同，推上去会用解不开的密文覆盖好会话。
+        // 本地登录不受影响，下次密码登录后自动补
+        guard envelopeReady() else {
+            DiaryStore.shared.add(
+                "会话同步推送：密钥信封未同步（需重新登录绿果账号），本次不推送")
+            return
+        }
         let manifest = provider.manifest
         guard let raw = await provider.accountEntry(
             action: manifest.sessionSyncExportAction,
@@ -299,6 +318,272 @@ final class SessionSyncCoordinator {
         }
     }
 
+
+    // MARK: - 服务端密钥信封（三端自动同密钥）
+
+    /// 绿果登录/注册成功后调用（密码只在本机派生
+    /// 包裹密钥，绝不落盘/进日记/明文上送信封接
+    /// 口）：拉信封解包采纳，或首台设备把本机密钥
+    /// 包裹上传。完成后拉会话。服务端还没上
+    /// /session-key 时静默保留本机密钥、推送暂停
+    /// （见 exportAndPushNow 门控），不影响登录
+    nonisolated func syncKeyEnvelopeAndPull(password: String) {
+        Task { @MainActor in
+            await self.syncKeyEnvelope(password: password)
+            await self.pullNow(force: true)
+        }
+    }
+
+    private func syncKeyEnvelope(password: String) async {
+        let username = OwnAccountStore.shared.state.username
+        guard OwnAccountStore.shared.isLoggedIn,
+              !username.isEmpty, !password.isEmpty else { return }
+        // 最多两轮：PUT 撞 409（另一端刚上传）就
+        // 重新拉取采纳，不强覆盖
+        for _ in 0..<2 {
+            let fetched = await request(
+                path: "session-key", method: "GET", body: nil)
+            if fetched.status == 200 {
+                let base = JSON.dictInt64(
+                    fetched.dict["updatedAt"])
+                if let adopted = await Self.unwrapKeyEnvelope(
+                    fetched.dict, password: password,
+                    username: username) {
+                    let changed = localKeyData(create: false)
+                        != adopted
+                    guard KeychainData.write(
+                        adopted,
+                        account: "sync-key-v1:\(username)")
+                    else { return }
+                    markEnvelopeSynced(
+                        username: username, keyData: adopted)
+                    DiaryStore.shared.add(changed
+                        ? "会话同步：已拉取密钥信封并采纳三端共用密钥"
+                        : "会话同步：密钥信封已确认，三端共用密钥一致")
+                    if changed {
+                        // 本机旧密钥推过的会话密文其他端
+                        // 解不开，用新密钥把本地记录重推
+                        // 一遍（updatedAt 旧于服务端会被
+                        // 409 挡下，不覆盖更新的会话）
+                        await reexportAll()
+                    }
+                    return
+                }
+                // 解不开 = 管理员重置过密码/信封损坏。
+                // 密码刚在服务端验过是对的：本机还有
+                // 密钥就用新密码重新包裹同一把（会话
+                // 密文继续可用），没有才生成新密钥
+                guard let keyData = localKeyData(create: true)
+                else { return }
+                let status = await uploadKeyEnvelope(
+                    keyData: keyData, password: password,
+                    username: username, baseUpdatedAt: base)
+                if status == 200 {
+                    markEnvelopeSynced(
+                        username: username, keyData: keyData)
+                    DiaryStore.shared.add(
+                        "会话同步：旧密钥信封已用当前密码重新包裹上传")
+                    return
+                }
+                if status != 409 { return }
+                continue
+            }
+            if fetched.status == 404 {
+                // 无信封（或服务端还没上端点）：首台
+                // 设备上传本机密钥；端点不存在时 PUT
+                // 同样 404，保留本机密钥不报错
+                guard let keyData = localKeyData(create: true)
+                else { return }
+                let status = await uploadKeyEnvelope(
+                    keyData: keyData, password: password,
+                    username: username, baseUpdatedAt: 0)
+                if status == 200 {
+                    markEnvelopeSynced(
+                        username: username, keyData: keyData)
+                    DiaryStore.shared.add(
+                        "会话同步：已上传密钥信封，其他端登录绿果账号即同密钥")
+                    return
+                }
+                if status == 404 || status == 405 {
+                    DiaryStore.shared.add(
+                        "会话同步：服务端尚无密钥信封端点，推送暂停待服务端升级")
+                    return
+                }
+                if status != 409 { return }
+                continue
+            }
+            DiaryStore.shared.add(
+                "会话同步：密钥信封拉取失败（状态 \(fetched.status)），保留本机密钥")
+            return
+        }
+    }
+
+    private func reexportAll() async {
+        guard let moduleStore else { return }
+        for module in moduleStore.modules
+        where module.enabled
+            && module.manifest?.hasSessionSync == true {
+            if let provider = moduleStore.provider(
+                for: module.id) {
+                await exportAndPushNow(provider: provider)
+            }
+        }
+    }
+
+    private func uploadKeyEnvelope(
+        keyData: Data, password: String,
+        username: String, baseUpdatedAt: Int64
+    ) async -> Int {
+        guard let body = await Self.wrapKeyEnvelope(
+            keyData: keyData, password: password,
+            username: username, baseUpdatedAt: baseUpdatedAt)
+        else { return 0 }
+        return await request(
+            path: "session-key", method: "PUT", body: body
+        ).status
+    }
+
+    /// 信封是否已与服务端对齐（本机密钥指纹与上次
+    /// 信封同步记录一致）。换账号/密钥被换掉即失效
+    private func envelopeReady() -> Bool {
+        let username = OwnAccountStore.shared.state.username
+        guard !username.isEmpty,
+              let keyData = localKeyData(create: false),
+              let synced = (UserDefaults.standard
+                  .dictionary(forKey: "sessionSyncKeyEnvelope")
+                  ?? [:])[username] as? String
+        else { return false }
+        return synced == Self.keyFingerprint(data: keyData)
+    }
+
+    private func markEnvelopeSynced(
+        username: String, keyData: Data
+    ) {
+        var all = UserDefaults.standard
+            .dictionary(forKey: "sessionSyncKeyEnvelope") ?? [:]
+        all[username] = Self.keyFingerprint(data: keyData)
+        UserDefaults.standard.set(
+            all, forKey: "sessionSyncKeyEnvelope")
+    }
+
+    // 信封格式（三端统一，安卓/TV 同口径实现）：
+    // PBKDF2-HMAC-SHA256(password, salt16, 600000)
+    // 派生包裹密钥，AES-256-GCM 加密原始 32 字节
+    // 同步密钥，AAD=lvguo-session-key-envelope|v1|
+    // {username}，ciphertext=密文+tag、nonce/salt
+    // 均标准 base64，keyId=SHA256(同步密钥) 前 8
+    // 字节 hex。密码只参与本地派生。
+    private nonisolated static func wrapKeyEnvelope(
+        keyData: Data, password: String,
+        username: String, baseUpdatedAt: Int64
+    ) async -> [String: Any]? {
+        guard keyData.count == 32,
+              let salt = randomData(count: 16) else { return nil }
+        let iterations = 600_000
+        guard let wrapKey = await deriveWrapKey(
+            password: password, salt: salt,
+            iterations: iterations),
+            let sealed = try? AES.GCM.seal(
+                keyData, using: SymmetricKey(data: wrapKey),
+                authenticating: envelopeAAD(username: username))
+        else { return nil }
+        return [
+            "ciphertext": (sealed.ciphertext + sealed.tag)
+                .base64EncodedString(),
+            "nonce": sealed.nonce.withUnsafeBytes {
+                Data($0)
+            }.base64EncodedString(),
+            "salt": salt.base64EncodedString(),
+            "alg": "PBKDF2-HMAC-SHA256+AES-256-GCM",
+            "iterations": iterations,
+            "version": 1,
+            "keyId": keyFingerprint(data: keyData),
+            "updatedAt": Int64(
+                Date().timeIntervalSince1970 * 1000),
+            "baseUpdatedAt": baseUpdatedAt,
+        ]
+    }
+
+    private nonisolated static func unwrapKeyEnvelope(
+        _ envelope: [String: Any], password: String,
+        username: String
+    ) async -> Data? {
+        let iterations = JSON.dictInt(envelope["iterations"])
+        guard JSON.dictInt(envelope["version"]) == 1,
+              JSON.dictString(envelope["alg"])
+                  == "PBKDF2-HMAC-SHA256+AES-256-GCM",
+              (100_000...2_000_000).contains(iterations),
+              let salt = Data(base64Encoded:
+                  JSON.dictString(envelope["salt"])),
+              (16...32).contains(salt.count),
+              let nonceData = Data(base64Encoded:
+                  JSON.dictString(envelope["nonce"])),
+              nonceData.count == 12,
+              let sealedData = Data(base64Encoded:
+                  JSON.dictString(envelope["ciphertext"])),
+              sealedData.count == 48,
+              let nonce = try? AES.GCM.Nonce(data: nonceData),
+              let wrapKey = await deriveWrapKey(
+                  password: password, salt: salt,
+                  iterations: iterations),
+              let box = try? AES.GCM.SealedBox(
+                  nonce: nonce,
+                  ciphertext: sealedData.dropLast(16),
+                  tag: sealedData.suffix(16)),
+              let keyData = try? AES.GCM.open(
+                  box, using: SymmetricKey(data: wrapKey),
+                  authenticating: envelopeAAD(
+                      username: username)),
+              keyData.count == 32,
+              keyFingerprint(data: keyData)
+                  == JSON.dictString(envelope["keyId"])
+        else { return nil }
+        return keyData
+    }
+
+    private nonisolated static func envelopeAAD(
+        username: String
+    ) -> Data {
+        Data("lvguo-session-key-envelope|v1|\(username)".utf8)
+    }
+
+    /// PBKDF2 放后台线程跑（60 万轮不卡登录界面）
+    private nonisolated static func deriveWrapKey(
+        password: String, salt: Data, iterations: Int
+    ) async -> Data? {
+        await Task.detached(priority: .userInitiated) {
+            var derived = Data(count: 32)
+            let passwordBytes = Array(password.utf8).map {
+                Int8(bitPattern: $0)
+            }
+            let status = derived.withUnsafeMutableBytes {
+                (derivedPointer: UnsafeMutableBufferPointer<UInt8>) in
+                salt.withUnsafeBytes {
+                    (saltPointer: UnsafeBufferPointer<UInt8>) in
+                    CCKeyDerivationPBKDF(
+                        CCPBKDFAlgorithm(kCCPBKDF2),
+                        passwordBytes, passwordBytes.count,
+                        saltPointer.baseAddress, salt.count,
+                        CCPseudoRandomAlgorithm(
+                            kCCPRFHmacAlgSHA256),
+                        UInt32(iterations),
+                        derivedPointer.baseAddress, derived.count)
+                }
+            }
+            return status == kCCSuccess ? derived : nil
+        }.value
+    }
+
+    private nonisolated static func randomData(
+        count: Int
+    ) -> Data? {
+        var bytes = [UInt8](repeating: 0, count: count)
+        guard SecRandomCopyBytes(
+            kSecRandomDefault, count, &bytes)
+            == errSecSuccess else { return nil }
+        return Data(bytes)
+    }
+
     // MARK: - 加密信封（独立随机同步密钥）
 
     private func encrypt(
@@ -367,34 +652,41 @@ final class SessionSyncCoordinator {
     }
 
     private func keyFingerprint(_ key: SymmetricKey) -> String {
-        let digest = SHA256.hash(
+        Self.keyFingerprint(
             data: key.withUnsafeBytes { Data($0) })
-        return digest.prefix(8)
+    }
+
+    private nonisolated static func keyFingerprint(
+        data: Data
+    ) -> String {
+        SHA256.hash(data: data).prefix(8)
             .map { String(format: "%02x", $0) }.joined()
     }
 
     /// 独立随机同步密钥：首次用时生成 32 字节存
     /// Keychain，按绿果账号分开（换账号不串钥）。
-    /// 跨端分发走宿主通用配对（见残余说明），密钥
-    /// 本身绝不进源/服务端/日记
+    /// 跨端分发走服务端密钥信封（见上），密钥本身
+    /// 绝不进源/服务端明文/日记
     private func syncKey() -> SymmetricKey? {
+        localKeyData(create: true).map {
+            SymmetricKey(data: $0)
+        }
+    }
+
+    private func localKeyData(create: Bool) -> Data? {
         let username = OwnAccountStore.shared.state.username
         guard !username.isEmpty else { return nil }
         let account = "sync-key-v1:\(username)"
         if let data = KeychainData.read(account: account),
            data.count == 32 {
-            return SymmetricKey(data: data)
+            return data
         }
-        var bytes = [UInt8](repeating: 0, count: 32)
-        guard SecRandomCopyBytes(
-            kSecRandomDefault, bytes.count, &bytes)
-            == errSecSuccess else { return nil }
-        let data = Data(bytes)
-        guard KeychainData.write(data, account: account)
+        guard create, let data = Self.randomData(count: 32),
+              KeychainData.write(data, account: account)
         else { return nil }
         DiaryStore.shared.add(
             "会话同步：已生成独立随机同步密钥并存入钥匙串")
-        return SymmetricKey(data: data)
+        return data
     }
 
     // MARK: - 传输（绿果账号 token 鉴权，HTTPS）
