@@ -492,6 +492,10 @@ class LvguoSyncClient(context: Context) {
 
     private fun saveAuth(json: JSONObject): LvguoSyncStatus {
         writeToken(json.optString("token"))
+        // 配对/登录分发的独立随机同步密钥采纳存入
+        // （KeyStore 加密，不进日志/服务端明文）
+        json.optString("syncKey").takeIf { it.isNotEmpty() }
+            ?.let { SessionSyncKeyStore(appContext).adoptBase64(it) }
         prefs.edit()
             .putString("username", json.optString("username"))
             .putLong("since", 0L)
@@ -918,6 +922,23 @@ class LvguoSyncClient(context: Context) {
             alive.size
         }
     }
+
+    // ---- 会话密文信封通道（源契约 1.1.0）：只传不透明
+    // 密文，服务端不解密；墓碑走 PUT 不 DELETE ----
+    fun putSessionEnvelope(platform: String, body: JSONObject): Int =
+        runCatching {
+            http("PUT", "/sessions/$platform", body, auth = true).code
+        }.getOrDefault(0)
+
+    fun sessionMetadata(): JSONArray? = runCatching {
+        val r = http("GET", "/sessions", auth = true)
+        if (r.code == 200) r.json.optJSONArray("sessions") else null
+    }.getOrNull()
+
+    fun sessionEnvelope(platform: String): JSONObject? = runCatching {
+        val r = http("GET", "/sessions/$platform", auth = true)
+        if (r.code == 200) r.json else null
+    }.getOrNull()
 
     companion object {
         private const val KEY_ALIAS = "com.lvguo.video.sync"

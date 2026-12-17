@@ -180,6 +180,109 @@ class AppState(context: Context) {
     private val followStore = FollowStore(appContext)
     /** 绿果自有同步客户端（真实接入，地址底层配置不展示）。 */
     val lvguoSync = LvguoSyncClient(appContext)
+    /** 会话同步协调器（源契约 1.1.0）：宿主只加密/通道/
+     * 注入，export/import 与裁决全在源 accountEntry。 */
+    private fun sessionSyncFor(moduleId: String) =
+        SessionSyncCoordinator(
+            keyStore = SessionSyncKeyStore(appContext),
+            isLvguoLoggedIn = { lvguoSync.isLoggedIn },
+            exportRecords = {
+                val engine = moduleStore.engineFor(moduleId)
+                val raw = engine?.accountEntry("exportSession")
+                (unwrapAccountEnvelope(raw) as? JSONObject)
+                    ?.optJSONArray("records")
+            },
+            importRecords = { records ->
+                val engine = moduleStore.engineFor(moduleId)
+                val raw = engine?.accountEntry(
+                    "importSession",
+                    JSONObject().put("records", records),
+                )
+                unwrapAccountEnvelope(raw) as? JSONObject
+            },
+            putEnvelope = { platform, body ->
+                lvguoSync.putSessionEnvelope(platform, body)
+            },
+            getMetadata = { lvguoSync.sessionMetadata() },
+            getEnvelope = { lvguoSync.sessionEnvelope(it) },
+            localVersions = {
+                val engine = moduleStore.engineFor(moduleId)
+                val status = unwrapAccountEnvelope(
+                    engine?.accountEntry("status"),
+                ) as? JSONObject
+                val accounts = status?.optJSONArray("accounts")
+                val map = HashMap<String, Pair<Long, Long>>()
+                if (accounts != null) {
+                    for (i in 0 until accounts.length()) {
+                        val a = accounts.optJSONObject(i) ?: continue
+                        val id = a.optString("platform")
+                            .ifEmpty { a.optString("id") }
+                        if (id.isNotEmpty()) {
+                            map[id] = a.optLong("sessionVersion") to
+                                a.optLong("sessionUpdatedAt")
+                        }
+                    }
+                }
+                map
+            },
+            onImported = { injectImportedCookies(moduleId) },
+        )
+
+    /** import 采纳后把源会话 cookie 注入 WebView 免登。 */
+    private fun injectImportedCookies(moduleId: String) {
+        runCatching {
+            val engine = moduleStore.engineFor(moduleId) ?: return
+            val raw = unwrapAccountEnvelope(
+                engine.accountEntry("exportSession"),
+            ) as? JSONObject ?: return
+            val records = raw.optJSONArray("records") ?: return
+            val manager = android.webkit.CookieManager.getInstance()
+            var count = 0
+            for (i in 0 until records.length()) {
+                val r = records.optJSONObject(i) ?: continue
+                val cookie = r.optString("cookie")
+                if (cookie.isEmpty()) continue
+                val platform = r.optString("platform")
+                val hosts = manifestFor(moduleId)?.accountSlots
+                    ?.firstOrNull { it.id == platform }?.hosts
+                    ?: manifestFor(moduleId)?.hosts ?: continue
+                for (host in hosts) {
+                    for (pair in cookie.split(";")) {
+                        val kv = pair.trim()
+                        if (kv.contains("=")) {
+                            manager.setCookie("https://$host/", kv)
+                            count++
+                        }
+                    }
+                }
+            }
+            manager.flush()
+            DiaryStore.add("会话同步注入 cookie：$moduleId 条数=$count")
+        }
+    }
+
+    /** shouldExport 后后台推会话（含退出墓碑 PUT）。 */
+    fun pushSessionSync(moduleId: String) {
+        if (!lvguoSync.isLoggedIn) return
+        scope.launch(Dispatchers.IO) {
+            runCatching { sessionSyncFor(moduleId).pushExported() }
+        }
+    }
+
+    /** 绿果登录后/启动拉会话 import（各带会话源）。 */
+    fun pullSessionSync() {
+        if (!lvguoSync.isLoggedIn) return
+        scope.launch(Dispatchers.IO) {
+            for (module in modules) {
+                if (!hasAccountCapability(manifestFor(module.id))) {
+                    continue
+                }
+                runCatching {
+                    sessionSyncFor(module.id).pullAndImport()
+                }
+            }
+        }
+    }
     private var lvguoSyncJob: Job? = null
     var lvguoSyncStatus by mutableStateOf(lvguoSync.status())
         private set
@@ -208,6 +311,7 @@ class AppState(context: Context) {
             if (result.isSuccess) {
                 publishHistory()
                 publishFollows()
+                pullSessionSync()
                 lvguoSyncRetryCount = 0
             } else if (lvguoSync.isLoggedIn &&
                 lvguoSyncRetryCount < 5
@@ -8017,9 +8121,17 @@ class AppState(context: Context) {
                     } else {
                         JSONObject()
                     }
-                    unwrapAccountEnvelope(
+                    val logoutRaw = unwrapAccountEnvelope(
                         engine.accountEntry("logout", payload),
-                    )
+                    ) as? JSONObject
+                    // 契约：shouldExport 时墓碑须 PUT 同步
+                    if (logoutRaw?.optJSONObject("sessionSync")
+                            ?.optBoolean("shouldExport") == true
+                    ) {
+                        runCatching {
+                            sessionSyncFor(module.id).pushExported()
+                        }
+                    }
                     val status = unwrapAccountEnvelope(
                         engine.accountEntry("status"),
                     ) as? JSONObject
@@ -8662,6 +8774,14 @@ class AppState(context: Context) {
                 nested
             } as? JSONObject
                 ?: return PullSessionOutcome(false, "模块未返回登录会话结果")
+        }
+        // 契约 1.1.0：pullSession 回 shouldExport 时
+        // export 加密 PUT 会话信封（三端共用设备位）
+        if (data?.optJSONObject("sessionSync")
+                ?.optBoolean("shouldExport") == true &&
+            lvguoSync.isLoggedIn
+        ) {
+            runCatching { sessionSyncFor(moduleId).pushExported() }
         }
         // 378 登录核验：给了 accountId 且模块回了槽位
         // 列表时，只认该平台槽位（顶层 loggedIn 可能是

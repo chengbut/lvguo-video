@@ -1,414 +1,242 @@
 package com.lvguo.video.data
 
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.KeyStore
 import java.security.SecureRandom
-import java.util.Base64
 import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * 三端会话同步宿主准备层（通用接口，不含任何源专属
- * 逻辑）：源契约负责导出/导入会话（export/import 的
- * 字段与判定在源里），宿主只做加密信封、上传/拉取
- * 传输接口、退出/过期墓碑合并。契约与服务端端点未
- * 定版前传输层报不可用，零请求、不假同步。
- *
- * 防风控口径：
- * - cookie 只存在于内存载荷与 AES-GCM 密文里，绝不
- *   进日记/日志/toString，日志只记模块/槽位/状态/条数；
- * - 固定身份不轮换：UA 随载荷原样同步，导入端沿用
- *   同一 UA，不另造终端身份；
- * - 已登录不重复导入：合并按 updatedAt 新者胜，等旧
- *   记录直接跳过，不反复导入踢掉现会话；
- * - 退出/过期是墓碑记录同步到各端清会话，不靠探活；
- * - 真成功才算：导入回调回 true 才推进本地水位，
- *   失败不标记已同步。
+ * 三端会话同步宿主通用层（源契约 1.1.0，
+ * HOST-SESSION-SYNC.md）：业务规则全在源里——登录证据、
+ * 冲突裁决、墓碑、身份采纳宿主一概不判。宿主只提供：
+ * 1) 加密存取：独立随机同步密钥 AES-256-GCM，密钥
+ *    不进源、不进服务端明文、不用绿果密码派生；
+ * 2) 同步通道：跟着绿果账号推/拉不透明密文信封；
+ * 3) 注入 cookie：import 采纳后由调用方注入 WebView。
+ * cookie 只在内存与密文里，绝不进日志/日记/toString。
  */
 
-enum class SessionSyncState {
-    ACTIVE,
-    LOGGED_OUT,
-    EXPIRED,
-}
+/** 独立随机同步密钥：生成后 KeyStore 加密存 prefs。 */
+class SessionSyncKeyStore(context: Context) {
+    private val prefs = context.applicationContext
+        .getSharedPreferences("lvguo-session-sync", Context.MODE_PRIVATE)
 
-/**
- * 会话明文载荷（仅内存）：cookie/UA/域/过期时间。
- * toString 永远打码，防误入日志。
- */
-class SessionSyncPayload(
-    val cookie: String,
-    val userAgent: String = "",
-    val cookieDomains: List<String> = emptyList(),
-    val exportedAt: Long = 0L,
-    val expiresAt: Long = 0L,
-) {
-    fun isValid(nowMs: Long): Boolean =
-        cookie.isNotEmpty() && cookie.length <= MAX_COOKIE &&
-            (expiresAt <= 0L || expiresAt > nowMs)
+    private fun wrapKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore")
+            .apply { load(null) }
+        (ks.getEntry(WRAP_ALIAS, null) as? KeyStore.SecretKeyEntry)
+            ?.let { return it.secretKey }
+        val gen = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore",
+        )
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                WRAP_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or
+                    KeyProperties.PURPOSE_DECRYPT,
+            ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(
+                    KeyProperties.ENCRYPTION_PADDING_NONE,
+                ).build(),
+        )
+        return gen.generateKey()
+    }
 
-    fun toJSON(): JSONObject = JSONObject()
-        .put("cookie", cookie)
-        .put("userAgent", userAgent)
-        .put("cookieDomains", JSONArray(cookieDomains))
-        .put("exportedAt", exportedAt)
-        .put("expiresAt", expiresAt)
+    /** 取密钥；无则 SecureRandom 生成 32B 并加密落盘。 */
+    @Synchronized
+    fun keyOrCreate(): ByteArray {
+        read()?.let { return it }
+        val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        store(key)
+        return key
+    }
 
-    override fun toString(): String =
-        "SessionSyncPayload(cookie=<redacted:" +
-            cookie.length + ">, domains=" +
-            cookieDomains.size + ", expiresAt=" + expiresAt + ")"
-
-    companion object {
-        const val MAX_COOKIE = 64 * 1024
-
-        fun fromJSON(dict: JSONObject): SessionSyncPayload? {
-            val cookie = dict.optString("cookie")
-            if (cookie.isEmpty() || cookie.length > MAX_COOKIE) {
-                return null
-            }
-            val domains = ArrayList<String>()
-            val arr = dict.optJSONArray("cookieDomains")
-            if (arr != null) {
-                for (i in 0 until minOf(arr.length(), 32)) {
-                    val d = arr.optString(i).trim()
-                    if (d.isNotEmpty() && d.length <= 128) {
-                        domains.add(d)
-                    }
-                }
-            }
-            return SessionSyncPayload(
-                cookie = cookie,
-                userAgent = dict.optString("userAgent")
-                    .take(512),
-                cookieDomains = domains,
-                exportedAt = dict.optLong("exportedAt"),
-                expiresAt = dict.optLong("expiresAt"),
+    fun read(): ByteArray? {
+        val iv = prefs.getString("kiv", null) ?: return null
+        val cipherText = prefs.getString("kcipher", null) ?: return null
+        return runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE, wrapKey(),
+                GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)),
             )
-        }
-    }
-}
-
-/**
- * 同步信封（可上传/落盘）：只有密文与元数据。
- * LOGGED_OUT/EXPIRED 为墓碑，密文必须为空。
- */
-data class SessionSyncEnvelope(
-    val moduleId: String,
-    val accountId: String = "",
-    val state: SessionSyncState = SessionSyncState.ACTIVE,
-    val updatedAt: Long = 0L,
-    val expiresAt: Long = 0L,
-    val ivB64: String = "",
-    val ciphertextB64: String = "",
-) {
-    val key: String get() = "$moduleId:$accountId"
-    val isTombstone: Boolean
-        get() = state != SessionSyncState.ACTIVE
-
-    fun isValid(): Boolean {
-        if (moduleId.isEmpty() || moduleId.length > 64 ||
-            accountId.length > 64 || updatedAt <= 0L
-        ) {
-            return false
-        }
-        return if (isTombstone) {
-            ciphertextB64.isEmpty() && ivB64.isEmpty()
-        } else {
-            ivB64.isNotEmpty() && ciphertextB64.isNotEmpty() &&
-                ciphertextB64.length <= MAX_CIPHERTEXT_B64
-        }
+            cipher.doFinal(Base64.decode(cipherText, Base64.NO_WRAP))
+                .takeIf { it.size == 32 }
+        }.getOrNull()
     }
 
-    fun toJSON(): JSONObject = JSONObject()
-        .put("moduleId", moduleId)
-        .put("accountId", accountId)
-        .put("state", state.name)
-        .put("updatedAt", updatedAt)
-        .put("expiresAt", expiresAt)
-        .put("iv", ivB64)
-        .put("ciphertext", ciphertextB64)
+    /** 配对/同步分发采纳的密钥（Base64 32B）加密存入。 */
+    fun adoptBase64(encoded: String): Boolean {
+        val key = runCatching {
+            Base64.decode(encoded, Base64.NO_WRAP)
+        }.getOrNull() ?: return false
+        if (key.size != 32) return false
+        store(key)
+        return true
+    }
 
-    override fun toString(): String =
-        "SessionSyncEnvelope($key, $state, " +
-            "updatedAt=$updatedAt, cipher=<" +
-            ciphertextB64.length + ">)"
-
-    companion object {
-        const val MAX_CIPHERTEXT_B64 = 128 * 1024
-
-        fun fromJSON(dict: JSONObject): SessionSyncEnvelope? {
-            val state = runCatching {
-                SessionSyncState.valueOf(
-                    dict.optString("state"),
+    private fun store(key: ByteArray) {
+        runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, wrapKey())
+            val sealed = cipher.doFinal(key)
+            prefs.edit()
+                .putString(
+                    "kiv",
+                    Base64.encodeToString(cipher.iv, Base64.NO_WRAP),
                 )
-            }.getOrNull() ?: return null
-            val env = SessionSyncEnvelope(
-                moduleId = dict.optString("moduleId"),
-                accountId = dict.optString("accountId"),
-                state = state,
-                updatedAt = dict.optLong("updatedAt"),
-                expiresAt = dict.optLong("expiresAt"),
-                ivB64 = dict.optString("iv"),
-                ciphertextB64 = dict.optString("ciphertext"),
-            )
-            return env.takeIf { it.isValid() }
+                .putString(
+                    "kcipher",
+                    Base64.encodeToString(sealed, Base64.NO_WRAP),
+                )
+                .apply()
         }
+    }
 
-        fun tombstone(
-            moduleId: String,
-            accountId: String,
-            state: SessionSyncState,
-            updatedAt: Long,
-        ): SessionSyncEnvelope {
-            require(state != SessionSyncState.ACTIVE)
-            return SessionSyncEnvelope(
-                moduleId = moduleId,
-                accountId = accountId,
-                state = state,
-                updatedAt = updatedAt,
-            )
-        }
+    companion object {
+        private const val WRAP_ALIAS = "lvguo-session-sync-wrap"
     }
 }
 
-/**
- * AES-256-GCM 信封加密。密钥为绿果账号级密钥（跨端
- * 同一把，由账号契约下发/派生后经 KeyProvider 提供），
- * 不用设备绑定密钥（换端解不开）。AAD 绑模块+槽位，
- * 密文挪到别的槽位解不开。
- */
+/** 记录整体 JSON 的 AES-GCM 加密，AAD 绑平台槽位。 */
 object SessionSyncCrypto {
-    private const val IV_BYTES = 12
-    private const val TAG_BITS = 128
     private val random = SecureRandom()
-
-    private fun aad(moduleId: String, accountId: String) =
-        "lvguo-session|$moduleId|$accountId"
-            .toByteArray(Charsets.UTF_8)
-
-    private fun keySpec(key: ByteArray): SecretKeySpec {
-        require(key.size == 32) { "session key must be 32B" }
-        return SecretKeySpec(key, "AES")
-    }
 
     fun encrypt(
         key: ByteArray,
-        moduleId: String,
-        accountId: String,
-        payload: SessionSyncPayload,
-        updatedAt: Long,
-    ): SessionSyncEnvelope {
-        val iv = ByteArray(IV_BYTES).also { random.nextBytes(it) }
+        platform: String,
+        record: JSONObject,
+    ): Pair<String, String> {
+        val iv = ByteArray(12).also { random.nextBytes(it) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(
-            Cipher.ENCRYPT_MODE, keySpec(key),
-            GCMParameterSpec(TAG_BITS, iv),
+            Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"),
+            GCMParameterSpec(128, iv),
         )
-        cipher.updateAAD(aad(moduleId, accountId))
-        val plain = payload.toJSON().toString()
-            .toByteArray(Charsets.UTF_8)
-        val sealed = cipher.doFinal(plain)
-        return SessionSyncEnvelope(
-            moduleId = moduleId,
-            accountId = accountId,
-            state = SessionSyncState.ACTIVE,
-            updatedAt = updatedAt,
-            expiresAt = payload.expiresAt,
-            ivB64 = Base64.getEncoder().encodeToString(iv),
-            ciphertextB64 = Base64.getEncoder()
-                .encodeToString(sealed),
+        cipher.updateAAD("lvguo-session|$platform".toByteArray())
+        val sealed = cipher.doFinal(
+            record.toString().toByteArray(Charsets.UTF_8),
         )
+        return Base64.encodeToString(sealed, Base64.NO_WRAP) to
+            Base64.encodeToString(iv, Base64.NO_WRAP)
     }
 
-    /** 解密失败/载荷无效回 null，不抛、不记内容。 */
     fun decrypt(
         key: ByteArray,
-        envelope: SessionSyncEnvelope,
-    ): SessionSyncPayload? = runCatching {
-        if (envelope.isTombstone) return null
-        val iv = Base64.getDecoder().decode(envelope.ivB64)
-        val sealed = Base64.getDecoder()
-            .decode(envelope.ciphertextB64)
+        platform: String,
+        ciphertextB64: String,
+        nonceB64: String,
+    ): JSONObject? = runCatching {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(
-            Cipher.DECRYPT_MODE, keySpec(key),
-            GCMParameterSpec(TAG_BITS, iv),
+            Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"),
+            GCMParameterSpec(
+                128, Base64.decode(nonceB64, Base64.NO_WRAP),
+            ),
         )
-        cipher.updateAAD(
-            aad(envelope.moduleId, envelope.accountId),
+        cipher.updateAAD("lvguo-session|$platform".toByteArray())
+        val plain = cipher.doFinal(
+            Base64.decode(ciphertextB64, Base64.NO_WRAP),
         )
-        val plain = cipher.doFinal(sealed)
-        SessionSyncPayload.fromJSON(
-            JSONObject(String(plain, Charsets.UTF_8)),
-        )
+        JSONObject(String(plain, Charsets.UTF_8))
     }.getOrNull()
 }
 
-/** 账号级密钥来源（契约未定版前回 null=未就绪）。 */
-fun interface SessionSyncKeyProvider {
-    fun accountKey(): ByteArray?
-}
-
 /**
- * 传输接口（服务端端点定版后实现）：只传信封密文。
- * 阻塞调用，调用方放 IO 线程。失败回 Result.failure，
- * 不许假成功。
- */
-interface SessionSyncTransport {
-    fun push(
-        envelopes: List<SessionSyncEnvelope>,
-    ): Result<Int>
-
-    fun pull(sinceMs: Long): Result<List<SessionSyncEnvelope>>
-}
-
-/** 端点未定版占位：零请求、明说不可用，不假同步。 */
-object PendingSessionSyncTransport : SessionSyncTransport {
-    override fun push(
-        envelopes: List<SessionSyncEnvelope>,
-    ): Result<Int> = Result.failure(
-        IllegalStateException("会话同步服务未就绪"),
-    )
-
-    override fun pull(
-        sinceMs: Long,
-    ): Result<List<SessionSyncEnvelope>> = Result.failure(
-        IllegalStateException("会话同步服务未就绪"),
-    )
-}
-
-/**
- * 通用协调器：源侧回调负责导出/导入/清会话（源契约
- * 判定真成功），宿主负责加密、墓碑、合并水位。
- * localUpdatedAt 由调用方持久化（key=module:account），
- * 导入/清会话成功后才推进。
+ * 通用编排：export/import 回调由调用方接源 accountEntry，
+ * 通道回调接绿果账号 /sessions 信封。宿主不解析记录
+ * 业务字段，只取 platform/sessionVersion/updatedAt
+ * 填信封外元数据（契约允许露的两个字段）。
  */
 class SessionSyncCoordinator(
-    private val keyProvider: SessionSyncKeyProvider,
-    private val transport: SessionSyncTransport,
-    private val exportSession: (
-        moduleId: String, accountId: String,
-    ) -> SessionSyncPayload?,
-    private val importSession: (
-        moduleId: String, accountId: String,
-        payload: SessionSyncPayload,
-    ) -> Boolean,
-    private val clearSession: (
-        moduleId: String, accountId: String,
-        state: SessionSyncState,
-    ) -> Boolean,
+    private val keyStore: SessionSyncKeyStore,
+    private val isLvguoLoggedIn: () -> Boolean,
+    private val exportRecords: () -> JSONArray?,
+    private val importRecords: (JSONArray) -> JSONObject?,
+    private val putEnvelope: (
+        platform: String, body: JSONObject,
+    ) -> Int,
+    private val getMetadata: () -> JSONArray?,
+    private val getEnvelope: (platform: String) -> JSONObject?,
+    private val localVersions: () -> Map<String, Pair<Long, Long>>,
+    private val onImported: (JSONObject?) -> Unit,
 ) {
-    /** 登录真成功后调用：导出→加密→上传。 */
-    fun uploadActive(
-        moduleId: String,
-        accountId: String,
-        nowMs: Long = System.currentTimeMillis(),
-    ): Result<Int> {
-        val key = keyProvider.accountKey()
-            ?: return unavailable("无账号密钥")
-        val payload = exportSession(moduleId, accountId)
-            ?: return unavailable("源未导出会话")
-        if (!payload.isValid(nowMs)) {
-            // 已过期会话不上传冒充有效，改推过期墓碑
-            return pushTombstone(
-                moduleId, accountId,
-                SessionSyncState.EXPIRED, nowMs,
-            )
-        }
-        val envelope = SessionSyncCrypto.encrypt(
-            key, moduleId, accountId, payload, nowMs,
-        )
-        val result = transport.push(listOf(envelope))
-        DiaryStore.add(
-            "会话同步上传：$moduleId/$accountId " +
-                if (result.isSuccess) "成功" else "失败",
-        )
-        return result
-    }
-
-    /** 退出/过期同步：墓碑无密文，各端收到清会话。 */
-    fun pushTombstone(
-        moduleId: String,
-        accountId: String,
-        state: SessionSyncState,
-        nowMs: Long = System.currentTimeMillis(),
-    ): Result<Int> {
-        val envelope = SessionSyncEnvelope.tombstone(
-            moduleId, accountId, state, nowMs,
-        )
-        val result = transport.push(listOf(envelope))
-        DiaryStore.add(
-            "会话同步墓碑：$moduleId/$accountId $state " +
-                if (result.isSuccess) "成功" else "失败",
-        )
-        return result
-    }
-
-    /**
-     * 拉取导入：每槽位只认比本地水位新的记录；墓碑清
-     * 会话，活跃记录解密后交源导入，源回 true 才推进
-     * 水位。返回推进后的水位表（调用方持久化）。
-     */
-    fun pullAndImport(
-        sinceMs: Long,
-        localUpdatedAt: Map<String, Long>,
-        nowMs: Long = System.currentTimeMillis(),
-    ): Result<Map<String, Long>> {
-        val key = keyProvider.accountKey()
-            ?: return Result.failure(
-                IllegalStateException("无账号密钥"),
-            )
-        val remote = transport.pull(sinceMs)
-            .getOrElse { return Result.failure(it) }
-        val merged = HashMap(localUpdatedAt)
-        // 同槽位多条只留最新，防旧记录盖新墓碑
-        val latest = HashMap<String, SessionSyncEnvelope>()
-        for (env in remote) {
-            if (!env.isValid()) continue
-            val old = latest[env.key]
-            if (old == null || env.updatedAt > old.updatedAt) {
-                latest[env.key] = env
-            }
-        }
-        var applied = 0
-        for (env in latest.values) {
-            if (env.updatedAt <= (merged[env.key] ?: 0L)) {
-                continue
-            }
-            val ok = if (env.isTombstone) {
-                clearSession(
-                    env.moduleId, env.accountId, env.state,
-                )
-            } else {
-                val payload = SessionSyncCrypto
-                    .decrypt(key, env)
-                when {
-                    payload == null -> false
-                    !payload.isValid(nowMs) -> clearSession(
-                        env.moduleId, env.accountId,
-                        SessionSyncState.EXPIRED,
-                    )
-                    else -> importSession(
-                        env.moduleId, env.accountId, payload,
-                    )
-                }
-            }
-            if (ok) {
-                merged[env.key] = env.updatedAt
-                applied++
+    /** shouldExport 后：export→逐平台加密→PUT（含墓碑）。 */
+    fun pushExported(): Boolean {
+        if (!isLvguoLoggedIn()) return false
+        val records = exportRecords() ?: return false
+        val key = keyStore.keyOrCreate()
+        var conflict = false
+        var pushed = 0
+        for (i in 0 until records.length()) {
+            val record = records.optJSONObject(i) ?: continue
+            val platform = record.optString("platform")
+                .ifEmpty { record.optString("accountId") }
+            if (platform.isEmpty()) continue
+            val (ciphertext, nonce) =
+                SessionSyncCrypto.encrypt(key, platform, record)
+            if (ciphertext.length > 256 * 1024) continue
+            val body = JSONObject()
+                .put("ciphertext", ciphertext)
+                .put("nonce", nonce)
+                .put("alg", "AES-256-GCM")
+                .put("version", record.optLong("sessionVersion"))
+                .put("updatedAt", record.optLong("updatedAt"))
+            when (putEnvelope(platform, body)) {
+                in 200..299 -> pushed++
+                409 -> conflict = true
+                else -> Unit
             }
         }
         DiaryStore.add(
-            "会话同步拉取：远端${remote.size}条 " +
-                "应用${applied}条",
+            "会话同步上传：${records.length()}条 成功$pushed" +
+                if (conflict) " 有冲突改拉取" else "",
         )
-        return Result.success(merged)
+        // 409 = 服务端已有更新，改走拉取 import 不强推
+        if (conflict) pullAndImport()
+        return pushed > 0
     }
 
-    private fun unavailable(reason: String): Result<Int> {
-        DiaryStore.add("会话同步未上传：$reason")
-        return Result.failure(IllegalStateException(reason))
+    /** 启动/前台/绿果登录后：元数据比本地新才拉密文。 */
+    fun pullAndImport(): Boolean {
+        if (!isLvguoLoggedIn()) return false
+        val metadata = getMetadata() ?: return false
+        val key = keyStore.read() ?: return false
+        val local = localVersions()
+        val toImport = JSONArray()
+        for (i in 0 until metadata.length()) {
+            val meta = metadata.optJSONObject(i) ?: continue
+            val platform = meta.optString("platform")
+            if (platform.isEmpty()) continue
+            val remoteUpdated = meta.optLong("updatedAt")
+            val remoteVersion = meta.optLong("version")
+            val (localVersion, localUpdated) =
+                local[platform] ?: (0L to 0L)
+            val newer = remoteVersion > localVersion ||
+                (remoteVersion == localVersion &&
+                    remoteUpdated > localUpdated)
+            if (!newer && localVersion > 0L) continue
+            val envelope = getEnvelope(platform) ?: continue
+            val record = SessionSyncCrypto.decrypt(
+                key, platform,
+                envelope.optString("ciphertext"),
+                envelope.optString("nonce"),
+            ) ?: continue
+            toImport.put(record)
+        }
+        if (toImport.length() == 0) return false
+        val result = importRecords(toImport)
+        DiaryStore.add("会话同步拉取导入：${toImport.length()}条")
+        onImported(result)
+        return result != null
     }
 }
