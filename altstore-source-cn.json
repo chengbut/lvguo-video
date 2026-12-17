@@ -16,11 +16,11 @@
       "tintColor": "2EAF4C",
       "versions": [
         {
-          "buildVersion": "167",
+          "buildVersion": "175",
           "date": "2026-12-17",
           "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/lvguo-video/releases/download/v2.7.0/lvguo-2.7.0-ios-unsigned.ipa",
-          "localizedDescription": "2.7.0(154)：搜索误报未登录修复、关注/粉丝真值、绿果账号大卡（注册/登录）与源账号分区、我的设备",
-          "size": 15458078,
+          "localizedDescription": "2.7.0(175)：爱优腾跨端免登密钥对齐、三平台各自刷新同步与头像昵称、爱优腾播放直进官方画面、账号页四块整合、首页顶栏整合查看全部、海报横滚显示更多",
+          "size": 15532760,
           "version": "2.7.0"
         },
         {
