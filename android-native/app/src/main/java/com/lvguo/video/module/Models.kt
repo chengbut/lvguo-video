@@ -1024,6 +1024,11 @@ data class QrLoginHints(
     /** 已登录守卫：源回 false 时宿主不注入、不点登录
      *  入口（不重复登录、不探活），只观察。 */
     val autoOpenQr: Boolean = true,
+    /** 爱优腾：登录勾选同意默认勾（源 autoAgree，
+     *  默认 true；源给 false 才不自动勾）。 */
+    val autoAgree: Boolean = true,
+    val agreeSelectors: List<String> = emptyList(),
+    val agreeTexts: List<String> = emptyList(),
 ) {
     companion object {
         fun parse(dict: JSONObject?): QrLoginHints? {
@@ -1152,6 +1157,26 @@ data class QrLoginHints(
                 ).coerceIn(0L, 60000L),
                 autoOpenQr = obj.optBoolean("autoOpenQr", true) &&
                     dict?.optBoolean("autoOpenQr", true) != false,
+                autoAgree = run {
+                    val aa = obj.opt("autoAgree")
+                    when (aa) {
+                        is Boolean -> aa
+                        is JSONObject -> aa.optBoolean(
+                            "enabled", true,
+                        )
+                        else -> true
+                    }
+                },
+                agreeSelectors = list(obj, "agreeSelectors") +
+                    list(
+                        obj.optJSONObject("autoAgree"),
+                        "selectors",
+                    ),
+                agreeTexts = list(obj, "agreeTexts") +
+                    list(
+                        obj.optJSONObject("autoAgree"),
+                        "texts",
+                    ),
             )
             val any = listOf(
                 hints.loginTriggerSelectors,

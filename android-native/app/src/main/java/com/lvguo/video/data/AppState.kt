@@ -702,7 +702,12 @@ class AppState(context: Context) {
     )
 
     val currentSourceName: String
-        get() = modules.firstOrNull { it.isCurrent }?.name ?: ""
+        get() = modules.firstOrNull { it.isCurrent }
+            ?.let { displayModuleName(it.id, it.name) } ?: ""
+
+    /** 三平台改名爱优腾：id 不变，只改显示名。 */
+    private fun displayModuleName(id: String, name: String): String =
+        if (id == "triple") "爱优腾" else name
 
     val currentSourceId: String
         get() = modules.firstOrNull { it.isCurrent }?.id ?: ""
@@ -1431,7 +1436,7 @@ class AppState(context: Context) {
         modules = moduleStore.modules.map { m ->
             UiModuleItem(
                 id = m.id,
-                name = m.name,
+                name = displayModuleName(m.id, m.name),
                 version = m.manifest?.version ?: "",
                 desc = m.manifest?.description?.ifEmpty { m.loadError } ?: m.loadError,
                 enabled = m.enabled,

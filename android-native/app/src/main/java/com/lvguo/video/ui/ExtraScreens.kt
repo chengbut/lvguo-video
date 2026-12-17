@@ -376,6 +376,48 @@ window.__lvguoQrRefreshAt=now;
 clickEl(btns[k]);out.hint='clicked-refresh';break;}}}
 return JSON.stringify(out);}
 if(out.qr){out.state='qr';return JSON.stringify(out);}
+// 爱优腾勾选同意默认勾：未勾的同意框先勾上，二维码/
+// 扫码 tab 才出。源 autoAgree=false 才不勾。只点未勾
+// 状态，勾上后不再点（防 toggle 取消）
+try{
+out.agreeFound=false;out.agreeChecked=false;
+if(canClick&&(!H||H.autoAgree!==false)){
+var agreeEls=[];
+if(H&&H.agreeSelectors)for(var ai=0;ai<H.agreeSelectors.length;ai++){
+try{var aels=document.querySelectorAll(H.agreeSelectors[ai]);
+for(var aj=0;aj<aels.length;aj++)agreeEls.push(aels[aj]);}catch(ae){}}
+var boxes=document.querySelectorAll(
+'input[type="checkbox"],[role="checkbox"],'+
+'[class*=checkbox],[class*=Checkbox],[class*=agree],'+
+'[class*=Agree],[class*=protocol],[class*=Protocol]');
+for(var bi=0;bi<boxes.length;bi++){
+var bx=boxes[bi];var br2=bx.getBoundingClientRect();
+if(br2.width<8||br2.height<8||br2.width>60||br2.height>60)continue;
+if(!shown(window,bx))continue;
+var ctx='';var anc=bx;
+for(var up=0;up<4&&anc;up++){anc=anc.parentElement;
+if(anc)ctx+=' '+(anc.innerText||'').substring(0,120);}
+var nearAgree=/同意|协议|隐私|服务条款|用户协议/.test(ctx)||
+(H&&H.agreeTexts&&H.agreeTexts.some(function(t){
+return t&&ctx.indexOf(t)>=0;}));
+if(nearAgree)agreeEls.push(bx);}
+for(var ci=0;ci<agreeEls.length;ci++){
+var ce=agreeEls[ci];var cr=ce.getBoundingClientRect();
+if(cr.width<8||cr.height<8||!shown(window,ce))continue;
+out.agreeFound=true;
+var checked=ce.checked===true||
+ce.getAttribute('aria-checked')==='true'||
+/checked|selected|active|on\b/i.test(
+(typeof ce.className==='string'?ce.className:''));
+if(checked){out.agreeChecked=true;continue;}
+var nowA=Date.now();
+if(nowA-(window.__lvguoAgreeAt||0)>3000){
+window.__lvguoAgreeAt=nowA;clickEl(ce);
+out.hint='clicked-agree';out.agreeChecked=true;}
+break;}
+}
+}catch(agreeErr){}
+
 // hints 点选顺序：先登录入口开弹窗，再切扫码（二维码
 // 已可见时上面已返回，不会 toggle 切回去）；全 miss
 // 落回下面通用文案点选。弹窗已开（tab 文案在页）时
@@ -991,6 +1033,9 @@ fun LoginWebViewScreen(
                 // 1.0.9：等入口上限/已登录不点/诊断字段
                 .put("waitForTriggerMs", h.waitForTriggerMs)
                 .put("autoOpenQr", h.autoOpenQr)
+                .put("autoAgree", h.autoAgree)
+                .put("agreeSelectors", arr(h.agreeSelectors))
+                .put("agreeTexts", arr(h.agreeTexts))
                 .put("diagnostics", arr(h.diagnostics))
                 .toString()
                 .replace("\u2028", "\\u2028")
@@ -2621,6 +2666,15 @@ fun SmsLoginDialog(
     // TV 先选登录方式（扫码首选/短信验证码），选短信
     // 才进数字键盘；手机无此页，短信表单直达
     var tvChooseMethod by remember { mutableStateOf(isTv) }
+    // TV 方式选择初始焦点直落「扫码登录」：旧版焦点归
+    // 取消钮、方向键上移进不了方式钮（选择不了）
+    val methodFocus = remember { FocusRequester() }
+    LaunchedEffect(isTv, tvChooseMethod) {
+        if (isTv && tvChooseMethod) {
+            kotlinx.coroutines.delay(350L)
+            runCatching { methodFocus.requestFocus() }
+        }
+    }
     // TV 数字键盘当前输入目标：false=手机号 true=验证码
     var editingCode by remember { mutableStateOf(false) }
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -2653,7 +2707,8 @@ fun SmsLoginDialog(
                     )
                     TvKey(
                         label = "扫码登录（推荐）",
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth()
+                            .focusRequester(methodFocus),
                         emphasized = true,
                         keyHeight = 64.dp,
                     ) { if (!busy) onUseWebPage() }

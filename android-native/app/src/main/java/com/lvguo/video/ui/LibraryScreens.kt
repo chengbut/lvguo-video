@@ -1113,6 +1113,7 @@ fun LibraryScreen(
 @Composable
 private fun FollowPosterCell(
     entry: com.lvguo.video.data.FollowEntry,
+    sourceName: String = "",
     onUnfollow: () -> Unit,
     onOpen: () -> Unit,
 ) {
@@ -1187,6 +1188,7 @@ private fun FollowPosterCell(
             maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
         Text(
+            (if (sourceName.isNotBlank()) "$sourceName · " else "") +
             when {
                 hasUpdate ->
                     "更新到 ${entry.latestEpisodes} 集"
@@ -1211,6 +1213,7 @@ private fun FollowListContent(
     follows: List<com.lvguo.video.data.FollowEntry>,
     onCheckFollows: () -> Unit,
     onUnfollow: (String) -> Unit,
+    sourceNames: Map<String, String> = emptyMap(),
     onOpenFollow: (com.lvguo.video.data.FollowEntry) -> Unit,
 ) {
     val isTv = LocalIsTv.current
@@ -1256,6 +1259,8 @@ private fun FollowListContent(
                 items(follows, key = { it.dramaId }) { entry ->
                     FollowPosterCell(
                         entry = entry,
+                        sourceName = sourceNames[entry.source]
+                            ?: entry.source,
                         onUnfollow = { onUnfollow(entry.dramaId) },
                         onOpen = { onOpenFollow(entry) },
                     )
@@ -1279,6 +1284,7 @@ private fun FollowListContent(
             ValueRow(
                 (if (hasUpdate) "● 新集 · " else "") +
                     entry.title.ifBlank { "未命名" },
+                (sourceNames[entry.source]?.let { "$it · " } ?: "") +
                 when {
                     hasUpdate ->
                         "有更新：${entry.knownEpisodes} → ${entry.latestEpisodes} 集"
@@ -1346,7 +1352,8 @@ fun FollowsScreen(
                 .padding(top = 4.dp, bottom = 96.dp),
         ) {
             FollowListContent(
-                follows, onCheckFollows, onUnfollow, onOpenFollow,
+                follows, onCheckFollows, onUnfollow,
+                sourceNames, onOpenFollow,
             )
         }
     }
