@@ -32,7 +32,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
@@ -202,7 +201,7 @@ private fun Modifier.specularOverlay(shape: Shape, dark: Boolean): Modifier {
     return this.drawWithCache {
         val sheenBrush = Brush.verticalGradient(
             listOf(
-                Color.White.copy(alpha = if (dark) 0.10f else 0.35f), // 387 上沿柔光加强
+                Color.White.copy(alpha = if (dark) 0.08f else 0.10f), // 307 高光减半不冲灰
                 Color.Transparent,
             ),
             startY = 0f,
@@ -268,12 +267,11 @@ private fun Modifier.specularOverlay(shape: Shape, dark: Boolean): Modifier {
 // 264：细亮边——顶边最亮、中段近隐、底边极淡暗，衬厚度
 // 不画死框（参照截图胶囊边缘就是一圈透亮细线）。
 private fun glassBorderColors(dark: Boolean): List<Color> = listOf(
-    Color.White.copy(alpha = if (dark) 0.60f else 0.85f), // 387 顶高光加强
+    Color.White.copy(alpha = if (dark) 0.55f else 0.55f), // 307 细亮边不刷白
     // 307 中段改细灰线定边（微信胶囊边），白边画白面糊成团
-    // 387 边框加强定边（386 太淡像没实体）
-    if (dark) Color.White.copy(alpha = 0.22f)
-    else Color.Black.copy(alpha = 0.14f),
-    Color.Black.copy(alpha = if (dark) 0.28f else 0.18f),
+    if (dark) Color.White.copy(alpha = 0.16f)
+    else Color.Black.copy(alpha = 0.07f),
+    Color.Black.copy(alpha = if (dark) 0.20f else 0.10f),
 )
 
 /** 按实测尺寸画 1dp 玻璃描边（有限渐变终点，圆角取 shape 顶角）。 */
@@ -323,14 +321,14 @@ fun Modifier.glassSurface(
     // 307 全 App 液态玻璃统一微信胶囊效果：半透灰白/
     // 深灰磨砂、透出底下内容、细灰边+顶部柔光、灰选中
     // 药丸；实体感靠边框/阴影/药丸，不靠刷白刷实。
-    // 三档只差浓度：387 默认 .72 / dense .88 / solid .94；
+    // 三档只差浓度：默认 .44 / dense .52 / solid .68；
     // 弹窗例外走 .98 近实底（315，半透透字被用户否）
     solid: Boolean = false,
     dense: Boolean = false,
 ): Modifier {
     val dark = glassDark()
     val isTv = LocalIsTv.current
-    val shadowColor = Color.Black.copy(alpha = if (dark) 0.30f else 0.20f) // 387 阴影加强衬实体
+    val shadowColor = Color.Black.copy(alpha = if (dark) 0.22f else 0.14f) // 307 实体感交阴影
     val gradient = remember(dark) { glassGradientColorsFor(dark) }
     var m = this
         // TV：无阴影（每胶囊/浮层一层软阴影，滚动时整屏
@@ -358,10 +356,8 @@ fun Modifier.glassSurface(
                 // 307 微信胶囊面：灰白/深灰半透垫底（透内容）
                 // + 顶部一层柔光渐变，不叠旧三段白渐变防全白
                 drawRect(
-                    // 387 去蓝紫 tint：中性灰白/深灰，
-                    // 亮面近白灰压在灰底上分得开
-                    if (dark) Color(0xFF262626)
-                    else Color(0xFFFAFAFA),
+                    if (dark) Color(0xFF232328)
+                    else Color(0xFFF2F2F4),
                     // TV 实体化：无 backdrop 模糊时半透面压在
                     // 滚动海报上既透字又逼 GPU 逐帧混合，抬高
                     // 不透明度近实体
@@ -369,12 +365,9 @@ fun Modifier.glassSurface(
                         isTv && solid -> 0.96f
                         isTv && dense -> 0.92f
                         isTv -> 0.88f
-                        // 387 实体感定版：386 dense .52
-                        // 太透太飘透出蓝紫底，压实到
-                        // 近实体，只留一丝玻璃透感
-                        solid -> 0.94f
-                        dense -> 0.88f
-                        else -> 0.72f
+                        solid -> 0.68f
+                        dense -> 0.52f
+                        else -> 0.44f
                     },
                 )
                 // TV 跳过顶部柔光渐变层（少一层混合）
@@ -531,11 +524,10 @@ fun GlassChip(
 }
 
 /**
- * 内容层卡片（列表行/设置组）：386 二级设置统一液态玻璃
- * （用户要求）——手机走 glassSurface dense 假玻璃（灰白/
- * 深灰半透面+顶部柔光+细亮边，静态 drawWithCache 不逐帧
- * 采样，列表滚动不掉帧）；TV 保持原平底，焦点放大/光晕
- * 不被 clip 切边（TV 布局下个正式版本再统一）。
+ * 内容层卡片（列表行/设置组）：iOS 为 primary 0.05 平底、圆角 20、
+ * 无玻璃（玻璃只留浮层；老版 GroupCard 是 blur16 玻璃，与 iOS
+ * 冲突时取 iOS——列表里逐卡真模糊也最耗性能）。补一圈极淡描边，
+ * 否则亮色背景上卡片边缘几乎看不见、行与行糊成一片。
  */
 @Composable
 fun GlassCard(
@@ -545,20 +537,13 @@ fun GlassCard(
     content: @Composable () -> Unit,
 ) {
     val shape = RoundedCornerShape(radius)
-    val cardIsTv = LocalIsTv.current
-    var m = if (cardIsTv) {
-        modifier.clip(shape)
-            .background(
-                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f),
-            )
-            .border(
-                1.dp,
-                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
-                shape,
-            )
-    } else {
-        modifier.glassSurface(shape, elevation = 5.dp, dense = true) // 387 阴影衬实体
-    }
+    var m = modifier.clip(shape)
+        .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
+        .border(
+            1.dp,
+            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+            shape,
+        )
     // 289动画全覆盖:卡片按压缩放回弹
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -640,8 +625,8 @@ fun GlassBottomBar(
                 when {
                     dark && realBlur -> Color.Black.copy(alpha = 0.34f) // 307 微信胶囊半透磨砂，304 的 .45 太死
                     dark -> Color.Black.copy(alpha = 0.62f)
-                    realBlur -> Color(0xFFFFFFFF).copy(alpha = 0.80f) // 388 参考图白色胶囊实体
-                    else -> Color(0xFFFAFAFA).copy(alpha = 0.88f)
+                    realBlur -> Color(0xFFF2F2F4).copy(alpha = 0.42f) // 307 灰白半透透内容，304 纯白 .55 全白
+                    else -> Color(0xFFF2F2F4).copy(alpha = 0.78f)
                 }
             ),
             // 260：30->24dp 模糊 + 关噪点 shader，底栏压在
@@ -650,8 +635,8 @@ fun GlassBottomBar(
             // 273 Kyant 口径：真玻璃只给底栏/搜索等静态面，
             // blur 压到 8dp（2-8 档）保流畅；视频上走假玻璃
             // （glassSurface 渐变+折射边，不做 backdrop 采样）
-            blurRadius = 12.dp, // 388 参考图通透折射，模糊降档
-            noiseFactor = 0f, // 388 去噪点更干净
+            blurRadius = 18.dp, // 307 磨砂靠模糊不靠刷白
+            noiseFactor = 0.02f,
         )
     }
     m = if (hazeState != null && !isTv) {
@@ -678,17 +663,11 @@ fun GlassBottomBar(
             SideEffect { if (selectedIndex >= 0) lastSelected = selectedIndex }
             // 279 药丸跟手拖动：拖动中直跟手指，松手吸附最近段
             val density = LocalDensity.current
-            // 388 参考图选中圆：手机 62dp 圆（略超栏高）
-            // 居中于段，TV 保持原药丸
-            val indicatorWidth = if (isTv) segment - 10.dp else 62.dp
             val indicatorX by animateDpAsState(
                 targetValue = if (dragXPx >= 0f) {
-                    with(density) { dragXPx.toDp() } - 5.dp +
-                        (segment - indicatorWidth) / 2
+                    with(density) { dragXPx.toDp() }
                 } else {
-                    segment * lastSelected.coerceIn(
-                        0, (tabCount - 1).coerceAtLeast(0),
-                    ) + (segment - indicatorWidth) / 2
+                    segment * lastSelected.coerceIn(0, (tabCount - 1).coerceAtLeast(0)) + 5.dp
                 },
                 // 277 导航切换：弹簧滑动（微回弹不抖），
                 // 减动效时 lvMotionDuration 归零走 tween
@@ -720,9 +699,8 @@ fun GlassBottomBar(
                 Modifier.align(Alignment.CenterStart)
                     // 动画值在布局/绘制相位读，不逐帧重组整条底栏
                     .offset { IntOffset(indicatorX.roundToPx(), 0) }
-                    .offset(y = if (isTv) 0.dp else (-2).dp)
-                    .width(indicatorWidth)
-                    .height(if (isTv) 48.dp else 62.dp) // 388 选中圆放大
+                    .width(segment - 10.dp)
+                    .height(48.dp) // 301 选中药丸
                     .graphicsLayer {
                         alpha = indicatorAlpha
                         scaleX = pillScale; scaleY = pillScale
@@ -733,50 +711,27 @@ fun GlassBottomBar(
                     .clip(indicatorShape)
                     .background(
                         if (dark) {
-                            Color.White.copy(alpha = 0.18f)
+                            Color.White.copy(alpha = 0.22f) // 307 灰药丸
                         } else {
-                            // 388 参考图：半透白圆透出下层
-                            // 模糊文字，折射感靠高光环模拟
-                            Color.White.copy(alpha = 0.50f)
+                            Color(0xFFE6E6EA).copy(alpha = 0.88f) // 307 微信浅灰实面药丸
                         },
                         indicatorShape,
                     )
                     .drawWithCache {
                         val brush = Brush.verticalGradient(
                             0f to Color.White.copy(
-                                alpha = 0.45f, // 388 选中圆顶部高光
+                                alpha = 0.10f, // 307 药丸高光不冲灰
                             ),
                             0.55f to Color.Transparent,
                             startY = 0f,
                             endY = size.height,
                         )
-                        onDrawBehind {
-                            drawRect(brush)
-                            // 388 内圈折射亮环（静态绘制）
-                            if (!isTv) {
-                                val inset = 2.dp.toPx()
-                                drawRoundRect(
-                                    color = Color.White.copy(
-                                        alpha = if (dark) 0.35f else 0.75f,
-                                    ),
-                                    topLeft = Offset(inset, inset),
-                                    size = Size(
-                                        size.width - inset * 2,
-                                        size.height - inset * 2,
-                                    ),
-                                    cornerRadius = CornerRadius(
-                                        size.height / 2f,
-                                        size.height / 2f,
-                                    ),
-                                    style = Stroke(width = 1.5.dp.toPx()),
-                                )
-                            }
-                        }
+                        onDrawBehind { drawRect(brush) }
                     }
                     .border(
                         1.dp,
-                        if (dark) Color.White.copy(alpha = 0.35f)
-                        else Color.Black.copy(alpha = 0.10f),
+                        if (dark) Color.White.copy(alpha = 0.30f)
+                        else Color.Black.copy(alpha = 0.04f),
                         indicatorShape,
                     )
             )
@@ -977,23 +932,8 @@ fun GlassAlertDialog(
             MaterialTheme.colorScheme.surface.copy(alpha = 0.98f)
         } else {
             // 315 灰白近实底：比 307 的 0.84 深一档，不透下层字
-            Color(0xFFECECEC).copy(alpha = 0.98f) // 387 去蓝紫
+            Color(0xFFECECF0).copy(alpha = 0.98f)
         },
         tonalElevation = 6.dp,
     )
 }
-
-/** 386 输入框玻璃底色（与玻璃行卡同灰白/深灰半透）。 */
-@Composable
-fun glassFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedContainerColor = if (glassDark()) {
-        Color(0xFF262626).copy(alpha = 0.88f) // 387 同 dense 压实
-    } else {
-        Color(0xFFFAFAFA).copy(alpha = 0.88f)
-    },
-    unfocusedContainerColor = if (glassDark()) {
-        Color(0xFF262626).copy(alpha = 0.80f)
-    } else {
-        Color(0xFFFAFAFA).copy(alpha = 0.80f)
-    },
-)

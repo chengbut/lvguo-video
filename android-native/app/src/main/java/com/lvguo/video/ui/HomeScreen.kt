@@ -1339,7 +1339,7 @@ fun HomeScreen(
                             compact -> 2.dp
                             feedOverlay -> 4.dp
                             isTv -> 6.dp
-                            else -> 8.dp // 389 顶部inset外呼吸间距，inset由外层动态垫
+                            else -> 16.dp
                         },
                         bottom = if (compact || isTv) 2.dp else 8.dp,
                     ),
@@ -1481,24 +1481,15 @@ fun HomeScreen(
                     HomeHeader(showTitle = false, compact = true)
                 }
             } else {
-                // 389 网格首页沉浸态主界面不垫inset，页头
-                // 自避状态栏/挖孔（动态高度）+呼吸间距，
-                // 源名/搜索不再压状态栏
-                Box(
-                    Modifier.statusBarsPadding()
-                        .padding(top = 6.dp),
-                ) { HomeHeader() }
+                HomeHeader() // 305 网格模式删顶行
             }
         }
         if (searching) {
             // 搜索页头：返回 + 标题（推入式，2.1）
             // iOS SearchView 页边距 16、区块 spacing 16
-            Row(
-                Modifier.fillMaxWidth().statusBarsPadding().padding(
-                    start = 16.dp, end = 16.dp, top = 10.dp, bottom = 16.dp,
-                ),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            Row(Modifier.fillMaxWidth().padding(
+                start = 16.dp, end = 16.dp, top = 16.dp, bottom = 16.dp,
+            ), verticalAlignment = Alignment.CenterVertically) {
                 GlassIconButton(
                     LvIcon.CHEVRON_LEFT, size = 38.dp,
                     contentDescription = "返回",
@@ -2921,7 +2912,7 @@ fun HomeScreen(
         // 沉浸态不垫），顶行落在状态栏正下方不被图标压住
         Column(
             Modifier.align(Alignment.TopStart).fillMaxWidth()
-                .statusBarsPadding().padding(top = 6.dp)
+                .statusBarsPadding()
         ) {
             HomeHeader()
             if (warning.isNotBlank()) {

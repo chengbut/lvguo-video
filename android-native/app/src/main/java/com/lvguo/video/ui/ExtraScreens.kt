@@ -95,6 +95,16 @@ private const val TV_QR_POLL_JS = """
 (function(){try{
 var out={state:'waiting',qr:'',hint:''};
 var H=__QR_HINTS__;
+// 源 1.0.7 loginCss：登录弹窗居中放大（腾讯），
+// 宿主已清洗，只作 style 文本注入，每轮幂等
+try{
+if(H&&H.loginCss){
+var lst=document.getElementById('lvguo-login-style');
+if(!lst){lst=document.createElement('style');
+lst.id='lvguo-login-style';
+(document.head||document.documentElement).appendChild(lst);}
+if(lst.textContent!==H.loginCss)lst.textContent=H.loginCss;
+}}catch(cssErr){}
 var text=document.body?(document.body.innerText||''):'';
 function vis(win,r){return r.width>=40&&r.height>=40&&
 r.bottom>0&&r.right>0&&r.top<win.innerHeight&&
@@ -684,6 +694,7 @@ fun LoginWebViewScreen(
                 )
                 .put("expiredTexts", arr(h.expiredTexts))
                 .put("successTexts", arr(h.successTexts))
+                .put("loginCss", h.loginCss)
                 .toString()
                 .replace("\u2028", "\\u2028")
                 .replace("\u2029", "\\u2029")
@@ -777,8 +788,34 @@ fun LoginWebViewScreen(
             }
             return merged
         }
+        // 1.0.7：源给 requiredCookieGroups 时，页面文案/
+        // 单个 cookie 都不算成功，任一整组关键 cookie
+        // 齐全（值非空）才放行关页核验；无组走旧口径
+        fun cookieGroupSatisfied(
+            cookies: Map<String, String>,
+        ): Boolean {
+            val groups = qrHints?.requiredCookieGroups
+                .orEmpty()
+            if (groups.isEmpty()) return true
+            return groups.any { group ->
+                group.isNotEmpty() && group.all { name ->
+                    (cookies[name]?.length ?: 0) >= 4
+                }
+            }
+        }
         fun onLoggedInSignal(source: String) {
             if (tvClosed) return
+            if (!cookieGroupSatisfied(cookieMap())) {
+                // 轮询会反复命中同一文案，日记只记一次
+                if (tvQrHintLogged != "group-wait") {
+                    tvQrHintLogged = "group-wait"
+                    DiaryStore.add(
+                        "登录页TV成功信号未达整组cookie" +
+                            "证据（$source），继续等待不关页",
+                    )
+                }
+                return
+            }
             tvQrStatus = "verifying"
             DiaryStore.add(
                 "登录页TV检测到已登录（$source），关页核验",
@@ -827,8 +864,30 @@ fun LoginWebViewScreen(
                     TV_QR_ENLARGE_JS, null,
                 )
             }
-            // 会话 cookie 信号：只在已扫码后认，防误报
-            if (tvScannedSeen && tvCookieBaseline != null) {
+            // 会话 cookie 信号：只在已扫码后认，防误报。
+            // 1.0.7 有整组要求时只认整组齐全且组内至少
+            // 一个是扫码后新出现（基线外），单个关键/
+            // 设备 cookie 出现不关页
+            if (tvScannedSeen && tvCookieBaseline != null &&
+                qrHints?.requiredCookieGroups
+                    ?.isNotEmpty() == true
+            ) {
+                val cookiesNow = cookieMap()
+                val groupFresh = qrHints
+                    .requiredCookieGroups.any { group ->
+                        group.all { name ->
+                            (cookiesNow[name]?.length ?: 0) >= 4
+                        } && group.any { name ->
+                            name !in tvCookieBaseline!!
+                        }
+                    }
+                if (groupFresh) {
+                    onLoggedInSignal("整组cookie齐全")
+                    break
+                }
+            } else if (tvScannedSeen &&
+                tvCookieBaseline != null
+            ) {
                 val fresh = cookieMap().entries.firstOrNull {
                     (it.key in TV_SESSION_COOKIE_NAMES ||
                         it.key in (qrHints?.successCookieNames
@@ -3526,6 +3585,7 @@ private fun buildWebNativeInjectJs(
         .put("player", arr(hints?.playerSelectors.orEmpty()))
         .put("video", arr(hints?.videoSelectors.orEmpty()))
         .put("close", arr(hints?.closeSelectors.orEmpty()))
+        .put("fillCss", hints?.fillCss ?: "")
         .put("hideChrome", hints?.hideChrome ?: true)
         .put("lockScroll", hints?.lockScroll ?: true)
         .put(
@@ -3631,6 +3691,9 @@ function injectCss(){
     var vs=videoSels.length?videoSels.join(',')+',video':'video';
     css+=vs+'{width:100% !important;height:100% !important;'+
       'object-fit:contain !important;background:#000 !important;}';
+    // 源 1.0.7 fillCss 最后叠加（腾讯 embed 铺满），
+    // 已在宿主清洗，仍只作 style 文本注入
+    if(H.fillCss)css+=H.fillCss;
     var st=document.getElementById('lvguo-native-style');
     if(!st){
       st=document.createElement('style');
