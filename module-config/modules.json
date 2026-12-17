@@ -73,12 +73,12 @@
     {
       "id": "triple",
       "name": "triple",
-      "version": "1.0.5",
-      "description": "三平台源：腾讯/爱奇艺/优酷一个源整合，三家账号扫码登录二维码直出（各占一个不常用设备名额、身份固定），点集官方无边框播放，防封第一",
+      "version": "1.0.7",
+      "description": "三平台源：腾讯/爱奇艺/优酷一个源整合，扫码登录二维码直出且真成功才算已登录（关键cookie整组证据），官方无边框播放铺满，防封第一",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/triple.zip",
-      "sha256": "60e16951bed1fd5c7007c68ee2bf999633f0355d6fd3c2ba0b767555b95b5126",
-      "size": 41783
+      "sha256": "3b817e7586312e003555044c6dfc50ba8e5b5862d369e445d7ee5353fb128ee3",
+      "size": 44443
     }
   ]
 }
