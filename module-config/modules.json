@@ -73,12 +73,12 @@
     {
       "id": "triple",
       "name": "triple",
-      "version": "1.1.6",
-      "description": "爱优腾源：先认VIP固定指纹强防风控，官方播放信息宿主本地播",
+      "version": "1.1.7",
+      "description": "爱优腾源：VIP缓存生效不走embed官方原页，hints契约更新，官方历史修复",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/triple.zip",
-      "sha256": "b04930827cd7fa130efe444654545ffac3b42a8a28d5b21ee0aa5df303e76c41",
-      "size": 100952
+      "sha256": "1d3db4ae17ede1da79839e3490d8ebf3f9b0bc52423b32f808df7ad6b08563e8",
+      "size": 101407
     },
     {
       "id": "adult3",
