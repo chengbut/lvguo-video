@@ -7974,6 +7974,31 @@ final class PlaybackEngine: ObservableObject {
         resourceLoader.prefetchSeekTarget(time: target, key: loaderKey)
     }
 
+    /// 包含位置的已缓冲区间向前还有多少秒（187：
+    /// 从 seek 落地/stall 恢复两处链式 map/filter/map/max
+    /// 抽出显式类型小函数，防整表达式 type-check 超时；
+    /// 口径不变：start ≤ 位置+0.5 且 end > 位置的区间
+    /// 取 end-位置 最大值，无此区间回 0）
+    private static func loadedAheadSeconds(
+        item: AVPlayerItem, from position: Double
+    ) -> Double {
+        var best: Double = 0
+        let ranges: [NSValue] = item.loadedTimeRanges
+        for value in ranges {
+            let range: CMTimeRange = value.timeRangeValue
+            let start: Double = range.start.seconds
+            let end: Double = range.end.seconds
+            guard start <= position + 0.5, end > position else {
+                continue
+            }
+            let candidate: Double = end - position
+            if candidate > best {
+                best = candidate
+            }
+        }
+        return best
+    }
+
     /// 系统内核 seek（日记 311）：先把界面位置钉
     /// 到目标并立守卫，落地前 tick 的旧位置不采
     /// 纳（见 tick）；完成回调撤守卫，之后位置以
@@ -7998,45 +8023,23 @@ final class PlaybackEngine: ObservableObject {
         // 不复位 stall 加深过的前向缓冲：138 复位到 15
         // 后晚高峰线路 seek 落地反复欠载碎卡，装前正常
         // 的口径是只加深不回退
+        // 187 拆表达式：时间/容差先落显式类型局部量，
+        // 完成回调只转发小函数（本体见
+        // handleAVSeekCompletion），整段不再一个表达式
+        // 套嵌套闭包+链式计算，防 type-check 超时；
+        // completion 仍无条件补发（含 self 已释放时）
+        let seekTime: CMTime = CMTime(
+            seconds: target, preferredTimescale: 600)
+        let seekTolerance: CMTime = CMTime(
+            seconds: 1, preferredTimescale: 600)
         player.seek(
-            to: CMTime(seconds: target, preferredTimescale: 600),
-            toleranceBefore: CMTime(seconds: 1, preferredTimescale: 600),
-            toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600)
+            to: seekTime,
+            toleranceBefore: seekTolerance,
+            toleranceAfter: seekTolerance
         ) { [weak self] finished in
-            if let self, self.avSeekSerial == serial {
-                self.avSeekTarget = nil
-                // seek 落地抢播（网飞猫 seek 无感）：
-                // automaticallyWaitsToMinimizeStalling
-                // 会等缓冲攒够 likelyToKeepUp 才恢复，
-                // 落点分片已到也要多转一截。落点前向
-                // 已有 ≥1.5 秒或系统判可续播就
-                // playImmediately 立刻出画；缓冲还空
-                // 则不硬抢，等 stall 抢恢复路径兜底，
-                // 防抢播后立刻二次 stall 更碎
-                if finished, self.intentToPlay,
-                   let item = self.player.currentItem {
-                    let ahead = item.loadedTimeRanges
-                        .map { $0.timeRangeValue }
-                        .filter {
-                            $0.start.seconds <= target + 0.5
-                                && $0.end.seconds > target
-                        }
-                        .map { $0.end.seconds - target }
-                        .max() ?? 0
-                    if item.isPlaybackLikelyToKeepUp || ahead >= 4 {
-                        // seek 完成回调队列未定，抢播与
-                        // @Published 回主线程发
-                        DispatchQueue.main.async { [weak self] in
-                            guard let self, self.intentToPlay,
-                                  self.avSeekSerial == serial,
-                                  self.player.currentItem === item else { return }
-                            self.player.playImmediately(
-                                atRate: self.playbackRate
-                            )
-                            self.isPlaying = true
-                        }
-                    }
-                }
+            if let self {
+                self.handleAVSeekCompletion(
+                    finished: finished, serial: serial, target: target)
             }
             completion?()
         }
@@ -8058,6 +8061,41 @@ final class PlaybackEngine: ObservableObject {
             if self.intentToPlay, self.phase == .ready {
                 self.play()
             }
+        }
+    }
+
+    /// 系统内核 seek 完成回调本体（187 从 seekAV 的
+    /// 尾随闭包抽出单独 type-check，逻辑逐字不变）：
+    /// 串号对上才撤守卫；落地抢播见内注
+    private func handleAVSeekCompletion(
+        finished: Bool, serial: Int, target: Double
+    ) {
+        guard avSeekSerial == serial else { return }
+        avSeekTarget = nil
+        // seek 落地抢播（网飞猫 seek 无感）：
+        // automaticallyWaitsToMinimizeStalling
+        // 会等缓冲攒够 likelyToKeepUp 才恢复，
+        // 落点分片已到也要多转一截。落点前向
+        // 已有 ≥1.5 秒或系统判可续播就
+        // playImmediately 立刻出画；缓冲还空
+        // 则不硬抢，等 stall 抢恢复路径兜底，
+        // 防抢播后立刻二次 stall 更碎
+        guard finished, intentToPlay,
+              let item = player.currentItem else { return }
+        let ahead: Double = Self.loadedAheadSeconds(
+            item: item, from: target)
+        let likelyToKeepUp: Bool = item.isPlaybackLikelyToKeepUp
+        guard likelyToKeepUp || ahead >= 4 else { return }
+        // seek 完成回调队列未定，抢播与
+        // @Published 回主线程发
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.intentToPlay,
+                  self.avSeekSerial == serial,
+                  self.player.currentItem === item else { return }
+            self.player.playImmediately(
+                atRate: self.playbackRate
+            )
+            self.isPlaying = true
         }
     }
 
@@ -9965,50 +10003,68 @@ final class PlaybackEngine: ObservableObject {
 
         // 播放卡顿：等 1 秒让缓冲恢复，再自动续播（即时自愈，
         // 真卡死由 20 秒位置看门狗升级到恢复预算）
-        notificationObservers.append(center.addObserver(
-            forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main
+        // 187 拆表达式：观察者先落显式类型局部量、回调
+        // 只转发小函数（本体见 handlePlaybackStalled），
+        // 不再 append 套 addObserver 套嵌套闭包一整段
+        let stallName: Notification.Name = .AVPlayerItemPlaybackStalled
+        let stallObserver: NSObjectProtocol = center.addObserver(
+            forName: stallName, object: item, queue: .main
         ) { [weak self] _ in
-            guard let self, self.intentToPlay, !self.didShutdown,
-                  !self.loadRetired,
-                  generation == self.loadGeneration,
-                  self.player.currentItem === item else { return }
-            // 卡顿自适应不降画质：加深前向缓冲兜抖动
-            item.preferredForwardBufferDuration = min(
-                30, item.preferredForwardBufferDuration + 5)
-            DiaryStore.shared.add(
-                "系统内核播放卡顿（stall）：前向缓冲目标加深至"
-                    + " \(Int(item.preferredForwardBufferDuration)) 秒，"
-                    + "1 秒后抢恢复")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                guard let self, self.intentToPlay, !self.recovering,
-                      !self.didShutdown, !self.loadRetired,
-                      generation == self.loadGeneration,
-                      self.player.currentItem === item else { return }
-                // 小窗/前台画面已冻过一次：缓冲够播一截就
-                // playImmediately 抢恢复，不再等系统按
-                // automaticallyWaitsToMinimizeStalling 的
-                // 攒够阈值慢慢回血（那正是画面停住一段
-                // 时间的来源）；缓冲还空着则走普通 play
-                // 等它攒，不硬抢反复 stall
-                let ahead = item.loadedTimeRanges
-                    .map { $0.timeRangeValue }
-                    .filter {
-                        $0.start.seconds <= self.currentTime + 0.5
-                            && $0.end.seconds > self.currentTime
-                    }
-                    .map { $0.end.seconds - self.currentTime }
-                    .max() ?? 0
-                if item.isPlaybackLikelyToKeepUp || ahead > 2 {
-                    self.player.playImmediately(atRate: self.playbackRate)
-                    self.isPlaying = true
-                } else {
-                    self.play()
-                }
-            }
-        })
+            self?.handlePlaybackStalled(
+                item: item, generation: generation)
+        }
+        notificationObservers.append(stallObserver)
 
         // 音频中断观察已上移引擎级常驻（181，
         // observeAudioSession）：挂条目观察里时纯
         // 软件内核没有观察者、且每换条目重复注册
+    }
+
+    /// stall 通知本体（187 从观察者闭包抽出单独
+    /// type-check，逻辑逐字不变）：加深前向缓冲，
+    /// 1 秒后抢恢复
+    private func handlePlaybackStalled(
+        item: AVPlayerItem, generation: Int
+    ) {
+        guard intentToPlay, !didShutdown, !loadRetired,
+              generation == loadGeneration,
+              player.currentItem === item else { return }
+        // 卡顿自适应不降画质：加深前向缓冲兜抖动
+        let deepened: TimeInterval = min(
+            30, item.preferredForwardBufferDuration + 5)
+        item.preferredForwardBufferDuration = deepened
+        let deepenedSeconds: Int = Int(
+            item.preferredForwardBufferDuration)
+        let message: String =
+            "系统内核播放卡顿（stall）：前向缓冲目标加深至"
+            + " \(deepenedSeconds) 秒，"
+            + "1 秒后抢恢复"
+        DiaryStore.shared.add(message)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            [weak self] in
+            self?.recoverFromStall(item: item, generation: generation)
+        }
+    }
+
+    /// stall 后 1 秒抢恢复（187 同上抽出）：缓冲够
+    /// 播一截就 playImmediately，不等系统攒够阈值
+    /// 慢慢回血；缓冲还空走普通 play 等它攒，
+    /// 不硬抢反复 stall
+    private func recoverFromStall(
+        item: AVPlayerItem, generation: Int
+    ) {
+        guard intentToPlay, !recovering,
+              !didShutdown, !loadRetired,
+              generation == loadGeneration,
+              player.currentItem === item else { return }
+        let ahead: Double = Self.loadedAheadSeconds(
+            item: item, from: currentTime)
+        let likelyToKeepUp: Bool = item.isPlaybackLikelyToKeepUp
+        if likelyToKeepUp || ahead > 2 {
+            player.playImmediately(atRate: playbackRate)
+            isPlaying = true
+        } else {
+            play()
+        }
     }
 }
