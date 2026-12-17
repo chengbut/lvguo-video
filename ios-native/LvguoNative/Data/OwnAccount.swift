@@ -49,6 +49,10 @@ struct OwnAccountState {
     /// 自有账号追剧合并记录（kind=follow 原始行，
     /// 含墓碑）：追剧不源隔离，跨端合并显示
     var syncedFollows: [[String: Any]] = []
+    /// syncedFollows 归属账号（182 换号隔离）：
+    /// 空=本机离线追剧，登录时归入该账号；
+    /// 非空且与当前账号不同则不显示/不推送
+    var syncedFollowsOwner: String = ""
     /// 待推队列落盘（181）：username -> 记录行。
     /// 旧版只在内存，杀进程后收藏取消/删除墓碑
     /// 丢失、其他设备复活。按账号分开，换账号
@@ -81,6 +85,8 @@ struct OwnAccountState {
         state.syncedFollows =
             (dict["syncedFollows"] as? [Any] ?? [])
                 .compactMap { $0 as? [String: Any] }
+        state.syncedFollowsOwner =
+            JSON.dictString(dict["syncedFollowsOwner"])
         if let raw = dict["pendingPushByUser"]
             as? [String: Any] {
             for (user, rows) in raw {
@@ -101,6 +107,7 @@ struct OwnAccountState {
             "syncedFavoriteIds": syncedFavoriteIds,
             "pullWatermarkMs": pullWatermarkMs,
             "syncedFollows": syncedFollows,
+            "syncedFollowsOwner": syncedFollowsOwner,
             "pendingPushByUser": pendingPushByUser,
         ]
         if let tokenIssuedAt {
@@ -408,10 +415,15 @@ final class OwnAccountStore: ObservableObject {
             // 手机号可直接填 username，服务端自行识别
             let dict = try await self.request(
                 path: "auth/login", method: "POST",
-                body: ["username": account, "password": password],
+                body: ["username": account, "password": password,
+                       "device": DiaryUploader.shared
+                           .authDevicePayload],
                 authed: false)
             try self.acceptAuth(dict)
         }
+        // 离线队列恢复补推（182）：同账号此前
+        // 断网/过期攒下的记录登录后立即推
+        flushPendingPush()
         DiaryStore.shared.add("绿果账号：登录成功")
         // 密钥信封：密码只在本机派生包裹密钥拉/传
         // 同步密钥，随后拉会话同步密文（源契约时序）
@@ -443,6 +455,7 @@ final class OwnAccountStore: ObservableObject {
             "username": name,
             "password": password,
             "inviteCode": invite,
+            "device": DiaryUploader.shared.authDevicePayload,
         ]
         let phoneTrimmed = phone.trimmingCharacters(
             in: .whitespacesAndNewlines)
@@ -460,6 +473,7 @@ final class OwnAccountStore: ObservableObject {
                 body: body, authed: false)
             try self.acceptAuth(dict)
         }
+        flushPendingPush()
         DiaryStore.shared.add("绿果账号：注册成功")
         SessionSyncCoordinator.shared
             .syncKeyEnvelopeAndPull(password: password)
@@ -481,6 +495,7 @@ final class OwnAccountStore: ObservableObject {
         // 内存待推清掉（落盘队列按账号保留，
         // 同账号重登继续推）；会话同步节流重置
         pendingPush = [:]
+        pendingRestoredFor = nil
         syncError = nil
         persist()
         SessionSyncCoordinator.shared.noteAccountChanged()
@@ -509,13 +524,35 @@ final class OwnAccountStore: ObservableObject {
             // 内存待推/水位不带到新账号防串号
             // （落盘待推按账号分开保留）
             state.syncedFavoriteIds = []
-            state.syncedFollows = []
+            // 追剧换号隔离（182）
+            if state.syncedFollowsOwner != username {
+                // owner 空但有上个账号名：182 前
+                // 残留/退出后离线记录归上个账号，
+                // 不串给新账号；从未登录时 username
+                // 为空走不到这里，离线追剧正常归入
+                state.syncedFollows = []
+                state.syncedFollowsOwner = ""
+            }
             state.lastSyncAt = nil
             state.pullWatermarkMs = 0
             pendingPush = [:]
+            pendingRestoredFor = nil
             lastPullAt = nil
             SessionSyncCoordinator.shared
                 .noteAccountChanged()
+        }
+        if state.username.isEmpty,
+           !state.syncedFollowsOwner.isEmpty,
+           state.syncedFollowsOwner != username {
+            // 备份恢复等残留（182）：本机无账号名
+            // 但追剧归属他人，清残留不串号
+            state.syncedFollows = []
+            state.syncedFollowsOwner = ""
+            state.syncedFavoriteIds = []
+            state.pullWatermarkMs = 0
+        }
+        if state.syncedFollowsOwner.isEmpty {
+            state.syncedFollowsOwner = username
         }
         syncError = nil
         hasToken = true
@@ -671,6 +708,9 @@ final class OwnAccountStore: ObservableObject {
             throw error
         }
         syncError = nil
+        // 全量推后补推离线队列残余（182）：队列里
+        // 可能有已删条目的收藏取消等全量不含记录
+        flushPendingPush()
         DiaryStore.shared.add(
             "绿果账号同步：并入 \(summary.pulledApplied) 条、"
                 + "删除 \(summary.pulledDeleted) 条、"
@@ -713,15 +753,35 @@ final class OwnAccountStore: ObservableObject {
                        old.updatedAtMs >= record.updatedAtMs { continue }
                     newestTombstone[key] = record
                 } else {
-                    if let old = newestProgress[key],
-                       old.updatedAtMs >= record.updatedAtMs { continue }
+                    // 最远进度只前进（182）：按集号/
+                    // 位置取最远，不按时间取最新——
+                    // 旧记录更远时不能被新记录盖掉
+                    if let old = newestProgress[key] {
+                        let oldEp = Int(old.chapterId) ?? 0
+                        let newEp = Int(record.chapterId) ?? 0
+                        if oldEp > newEp
+                            || (oldEp == newEp
+                                && old.positionMs
+                                    >= record.positionMs) {
+                            continue
+                        }
+                    }
                     newestProgress[key] = record
                 }
             case "follow":
                 continue
             case "favorite":
-                if let old = newestFavorite[key],
-                   old.updatedAtMs >= record.updatedAtMs { continue }
+                if let old = newestFavorite[key] {
+                    if old.updatedAtMs > record.updatedAtMs {
+                        continue
+                    }
+                    // 同刻取消胜（182 新者为准的
+                    // 平局口径）：防收藏复活
+                    if old.updatedAtMs == record.updatedAtMs,
+                       old.deleted || !record.deleted {
+                        continue
+                    }
+                }
                 newestFavorite[key] = record
             default:
                 continue
@@ -746,6 +806,26 @@ final class OwnAccountStore: ObservableObject {
             state.syncedFavoriteIds = Array(known)
         }
 
+        // 本机墓碑（182）：删后未同步的条目不被
+        // 远端旧记录复活；远端记录新于墓碑才复活
+        let localTombstones = Dictionary(
+            OwnSyncState.load(dataDirectory: AppData.directory)
+                .tombstones
+                .filter {
+                    $0.account.isEmpty
+                        || $0.account == state.username
+                }
+                .map { ($0.dramaId, $0.deletedAt) },
+            uniquingKeysWith: { first, _ in first })
+        func blockedByLocalTombstone(
+            _ key: String, updatedAtMs: Int64
+        ) -> Bool {
+            guard let deletedAt = localTombstones[key]
+            else { return false }
+            return Int64(
+                deletedAt.timeIntervalSince1970 * 1000)
+                >= updatedAtMs
+        }
         // 墓碑批量删（一次落盘）；墓碑不旧于本机
         // 条目才删，本机更新（删后又看了）保留，
         // 推送阶段自然复活远端
@@ -778,6 +858,10 @@ final class OwnAccountStore: ObservableObject {
                tomb.updatedAtMs >= watch.updatedAtMs {
                 continue
             }
+            if blockedByLocalTombstone(
+                key, updatedAtMs: watch.updatedAtMs) {
+                continue
+            }
             var entry = StationHistoryEntry()
             entry.dramaId = key
             entry.source = watch.source
@@ -804,6 +888,10 @@ final class OwnAccountStore: ObservableObject {
                tomb.updatedAtMs >= progress.updatedAtMs {
                 continue
             }
+            if blockedByLocalTombstone(
+                key, updatedAtMs: progress.updatedAtMs) {
+                continue
+            }
             var template = StationHistoryEntry()
             template.dramaId = key
             template.source = progress.source
@@ -826,6 +914,10 @@ final class OwnAccountStore: ObservableObject {
             // 墓碑盖过收藏记录：删除胜出，不复活
             if let tomb = newestTombstone[key],
                tomb.updatedAtMs >= favorite.updatedAtMs {
+                continue
+            }
+            if blockedByLocalTombstone(
+                key, updatedAtMs: favorite.updatedAtMs) {
                 continue
             }
             var template = StationHistoryEntry()
@@ -948,8 +1040,11 @@ final class OwnAccountStore: ObservableObject {
                 }
             }
         }
-        // 追剧合并记录全量推（活+墓碑）
-        for row in state.syncedFollows {
+        // 追剧合并记录全量推（活+墓碑，owner
+        // 不符不推防换号串号 182）
+        for row in state.syncedFollows
+        where state.syncedFollowsOwner.isEmpty
+            || state.syncedFollowsOwner == state.username {
             if let record = OwnSyncRecord.fromJSON(row),
                record.isSendable {
                 records.append(record)
@@ -960,6 +1055,12 @@ final class OwnAccountStore: ObservableObject {
         let syncState = OwnSyncState.load(
             dataDirectory: AppData.directory)
         for tomb in syncState.tombstones {
+            // 墓碑换号隔离（182）：只推本账号/离线
+            // 未归属的墓碑，上个账号的删除不推到
+            // 新账号名下
+            guard tomb.account.isEmpty
+                    || tomb.account == state.username
+            else { continue }
             guard let colon = tomb.dramaId.firstIndex(of: ":")
             else { continue }
             let source = String(tomb.dramaId[..<colon])
@@ -1020,13 +1121,22 @@ final class OwnAccountStore: ObservableObject {
     }
 
     /// 本机已知追剧合并记录（活记录）
+    /// 追剧记录是否归当前账号/本机离线（182）
+    private var followsVisible: Bool {
+        state.syncedFollowsOwner.isEmpty
+            || (isLoggedIn
+                && state.syncedFollowsOwner == state.username)
+    }
+
     func syncedFollowRecords() -> [OwnSyncRecord] {
-        state.syncedFollows.compactMap(OwnSyncRecord.fromJSON)
+        guard followsVisible else { return [] }
+        return state.syncedFollows.compactMap(OwnSyncRecord.fromJSON)
             .filter { !$0.deleted }
     }
 
     func followTombstoneKeys() -> Set<String> {
-        Set(state.syncedFollows
+        guard followsVisible else { return [] }
+        return Set(state.syncedFollows
             .compactMap(OwnSyncRecord.fromJSON)
             .filter { $0.deleted }
             .map { $0.dramaId })
@@ -1074,6 +1184,15 @@ final class OwnAccountStore: ObservableObject {
     }
 
     private func upsertSyncedFollow(_ record: OwnSyncRecord) {
+        // 上个账号的追剧残留不与本机新追剧混表
+        if !state.syncedFollowsOwner.isEmpty,
+           state.syncedFollowsOwner != state.username {
+            state.syncedFollows = []
+            state.syncedFollowsOwner = state.username
+        }
+        if isLoggedIn, state.syncedFollowsOwner.isEmpty {
+            state.syncedFollowsOwner = state.username
+        }
         let key = Self.followMergeKey(record)
         state.syncedFollows.removeAll {
             guard let old = OwnSyncRecord.fromJSON($0)
@@ -1109,8 +1228,11 @@ final class OwnAccountStore: ObservableObject {
         }
         pullInFlight = true
         defer { pullInFlight = false }
+        // 水位回退 30 天（182）：离线多日才推
+        // 上来的旧记录增量拉不永久漏掉
         let since = max(
-            Int64(0), state.pullWatermarkMs - 86_400_000)
+            Int64(0),
+            state.pullWatermarkMs - 30 * 86_400_000)
         do {
             let dict = try await request(
                 path: "sync/pull?since=\(since)", method: "GET",
@@ -1147,7 +1269,10 @@ final class OwnAccountStore: ObservableObject {
     /// 单条历史立即/节流推（节流在装配处判）：
     /// history（最后观看）+ progress（最远）
     func pushEntry(_ entry: StationHistoryEntry) {
-        guard isLoggedIn,
+        // 离线队列（182）：断网/过期/退出后只要
+        // 知道归属账号就先落盘排队，登录后补推；
+        // 从未登录无归属靠首次全量同步带上
+        guard !state.username.isEmpty,
               !entry.resolvedSourceId.hasPrefix("title:")
         else { return }
         let updatedMs = Int64(
@@ -1176,7 +1301,7 @@ final class OwnAccountStore: ObservableObject {
 
     /// 收藏变化立即推（收藏/取消墓碑）
     func pushFavorite(_ entry: StationHistoryEntry) {
-        guard isLoggedIn,
+        guard !state.username.isEmpty,
               !entry.resolvedSourceId.hasPrefix("title:")
         else { return }
         enqueue(OwnSyncRecord(
@@ -1197,7 +1322,7 @@ final class OwnAccountStore: ObservableObject {
 
     /// 删除墓碑立即推（history+favorite+progress）
     func pushTombstones(dramaIds: [String]) {
-        guard isLoggedIn else { return }
+        guard !state.username.isEmpty else { return }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         for dramaId in dramaIds {
             guard let colon = dramaId.firstIndex(of: ":")
@@ -1219,7 +1344,8 @@ final class OwnAccountStore: ObservableObject {
     }
 
     private func enqueue(_ record: OwnSyncRecord) {
-        guard record.isSendable, isLoggedIn else { return }
+        guard record.isSendable,
+              !state.username.isEmpty else { return }
         restorePendingPushIfNeeded()
         let key = "\(record.kind)|\(record.source)|"
             + "\(record.dramaId)|\(record.chapterId)"
@@ -1256,9 +1382,16 @@ final class OwnAccountStore: ObservableObject {
     private func persistPendingPush() {
         let username = state.username
         guard !username.isEmpty else { return }
-        state.pendingPushByUser[username] =
-            Array(pendingPush.values.prefix(1000))
-                .map { $0.toJSON() }
+        // 封顶不许任意丢（182）：墓碑优先、再按
+        // 时间新到旧保留，旧版字典序 prefix 会
+        // 把删除墓碑随机挤掉致复活
+        state.pendingPushByUser[username] = Array(
+            pendingPush.values.sorted {
+                if $0.deleted != $1.deleted {
+                    return $0.deleted
+                }
+                return $0.updatedAtMs > $1.updatedAtMs
+            }.prefix(1000)).map { $0.toJSON() }
         persist()
     }
 
@@ -1283,15 +1416,22 @@ final class OwnAccountStore: ObservableObject {
               !pendingPush.isEmpty, busyAction == nil
         else { return }
         pushInFlight = true
-        let batch = Array(pendingPush.values.prefix(400))
+        let batch = Array(pendingPush.values.sorted {
+            $0.updatedAtMs < $1.updatedAtMs
+        }.prefix(400))
         let keys = batch.map {
             "\($0.kind)|\($0.source)|\($0.dramaId)|\($0.chapterId)"
         }
         Task { @MainActor in
+            var succeeded = false
             defer {
                 pushInFlight = false
-                // 期间新入队的继续推
-                if !pendingPush.isEmpty { flushPendingPush() }
+                // 只在成功后续推下一批（182）：
+                // 失败无条件续推会绕过 30 秒退避
+                // 无限打 sync/push
+                if succeeded, !pendingPush.isEmpty {
+                    flushPendingPush()
+                }
             }
             do {
                 let dict = try await request(
@@ -1310,6 +1450,7 @@ final class OwnAccountStore: ObservableObject {
                 }
                 persistPendingPush()
                 syncError = nil
+                succeeded = true
             } catch {
                 if case OwnAccountError.unauthorized = error {
                     markSessionExpired()

@@ -844,6 +844,14 @@ enum ModuleHistorySync {
             entry.videoId = ["awemeId", "videoId", "itemId"]
                 .lazy.map { JSON.dictString(dict[$0]) }
                 .first { !$0.isEmpty } ?? ""
+            // 最远进度（182 官方对账）：模块给了
+            // 就认，合并只前进不回退
+            entry.furthestEpisodeIndex = max(
+                JSON.dictInt(dict["furthestEpisodeIndex"]), 0)
+            entry.furthestPosition = secondsValue(
+                dict, ms: "furthestPositionMs",
+                seconds: "furthestPositionSeconds",
+                fallback: "furthestPosition")
             entry.updatedAt = Self.syncedDate(item: dict)
                 ?? Date(timeIntervalSince1970: 0)
             result.append(entry)
@@ -1007,6 +1015,14 @@ final class HistoryStore: ObservableObject {
                 entry.furthestPosition = entry.position
             }
         }
+        // 本地观看进总账本队列（182）：打总账本
+        // 时间，官方旧记录不盖本地新进度/收藏
+        if !OwnAccountStore.shared.state.username.isEmpty {
+            entry.ownSynced = true
+            entry.ownSyncedAt = max(
+                entry.ownSyncedAt ?? .distantPast,
+                entry.updatedAt)
+        }
         var next = entries.filter { $0.dramaId != entry.dramaId }
         next.insert(entry, at: 0)
         entries = Array(next.prefix(Self.limit))
@@ -1068,6 +1084,18 @@ final class HistoryStore: ObservableObject {
         _ synced: [StationHistoryEntry],
         fromOwnAccount: Bool = false
     ) -> (merged: Int, favorites: Int) {
+        let result = mergeSyncedDetailed(
+            synced, fromOwnAccount: fromOwnAccount)
+        return (result.merged, result.favorites)
+    }
+
+    /// 同 mergeSynced，另回实际并入的 dramaId
+    /// （182 官方对账后把变化条目进绿果总账本）
+    @discardableResult
+    func mergeSyncedDetailed(
+        _ synced: [StationHistoryEntry],
+        fromOwnAccount: Bool = false
+    ) -> (merged: Int, favorites: Int, mergedIds: [String]) {
         var merged = 0
         var favoriteCount = 0
         // 线性合并（批次 C）：原先每条同步记录都对 next
@@ -1082,6 +1110,19 @@ final class HistoryStore: ObservableObject {
         )
         var syncedById: [String: StationHistoryEntry] = [:]
         var syncedOrder: [String] = []
+        // 本机墓碑（182）：官方/远端旧记录不许
+        // 复活本机已删条目，记录新于墓碑才复活
+        let tombstoneAccount =
+            OwnAccountStore.shared.state.username
+        let tombstones = Dictionary(
+            OwnSyncState.load(dataDirectory: dataDirectory)
+                .tombstones
+                .filter {
+                    $0.account.isEmpty
+                        || $0.account == tombstoneAccount
+                }
+                .map { ($0.dramaId, $0.deletedAt) },
+            uniquingKeysWith: { first, _ in first })
         for var entry in synced {
             guard !entry.dramaId.isEmpty else { continue }
             entry.normalizeSourceId()
@@ -1094,6 +1135,13 @@ final class HistoryStore: ObservableObject {
                 ].compactMap { $0 }.max()
             }
             let old = oldById[entry.dramaId]
+            if let deletedAt = tombstones[entry.dramaId],
+               max(entry.updatedAt,
+                   old?.updatedAt
+                       ?? Date(timeIntervalSince1970: 0))
+                   <= deletedAt {
+                continue
+            }
             // 本地更新的进度不被旧同步覆盖（进度取
             // 新，与安卓同口径）；同步条目没给时间
             // （epoch 0）时不判新旧，照常并入但保留
@@ -1101,6 +1149,48 @@ final class HistoryStore: ObservableObject {
             if let old,
                entry.updatedAt.timeIntervalSince1970 > 0,
                old.updatedAt > entry.updatedAt {
+                // 观看以新者为准，但收藏/最远进度
+                // 各自判（182）：旧观看记录带来的
+                // 更新收藏标记/更远进度不丢；绿果
+                // 总账本已同步且不旧于该记录时收藏
+                // 不被官方盖（总账本最高）
+                var filled = old
+                if entry.favoriteFromModule,
+                   entry.favorite != old.favorite,
+                   entry.updatedAt > (old.favoriteUpdatedAt
+                       ?? .distantPast),
+                   !(old.ownSynced
+                       && entry.updatedAt
+                           <= (old.ownSyncedAt
+                               ?? old.updatedAt)) {
+                    filled.favorite = entry.favorite
+                    filled.favoriteUpdatedAt = entry.updatedAt
+                }
+                if entry.furthestEpisodeIndex
+                        > filled.furthestEpisodeIndex
+                    || (entry.furthestEpisodeIndex
+                            == filled.furthestEpisodeIndex
+                        && entry.furthestPosition
+                            > filled.furthestPosition) {
+                    filled.furthestEpisodeIndex =
+                        entry.furthestEpisodeIndex
+                    filled.furthestPosition =
+                        entry.furthestPosition
+                }
+                if filled.favorite != old.favorite
+                    || filled.furthestEpisodeIndex
+                        != old.furthestEpisodeIndex
+                    || filled.furthestPosition
+                        != old.furthestPosition {
+                    if syncedById[filled.dramaId] == nil {
+                        syncedOrder.append(filled.dramaId)
+                        merged += 1
+                        if filled.favorite {
+                            favoriteCount += 1
+                        }
+                    }
+                    syncedById[filled.dramaId] = filled
+                }
                 continue
             }
             // 冲突自有账号优先（159）：自有已同步
@@ -1108,8 +1198,7 @@ final class HistoryStore: ObservableObject {
             // 只补缺失的标题/封面/总集数/videoId
             if let old, old.ownSynced, !fromOwnAccount,
                entry.updatedAt
-                   <= (old.ownSyncedAt
-                       ?? .distantPast) {
+                   <= (old.ownSyncedAt ?? old.updatedAt) {
                 var filled = old
                 if filled.title.isEmpty { filled.title = entry.title }
                 if filled.coverURL.isEmpty {
@@ -1121,10 +1210,26 @@ final class HistoryStore: ObservableObject {
                 if filled.videoId.isEmpty {
                     filled.videoId = entry.videoId
                 }
+                // 进度只前进不受总账本闩锁挡（182）
+                if entry.furthestEpisodeIndex
+                        > filled.furthestEpisodeIndex
+                    || (entry.furthestEpisodeIndex
+                            == filled.furthestEpisodeIndex
+                        && entry.furthestPosition
+                            > filled.furthestPosition) {
+                    filled.furthestEpisodeIndex =
+                        entry.furthestEpisodeIndex
+                    filled.furthestPosition =
+                        entry.furthestPosition
+                }
                 if filled.title != old.title
                     || filled.coverURL != old.coverURL
                     || filled.totalEpisodes != old.totalEpisodes
-                    || filled.videoId != old.videoId {
+                    || filled.videoId != old.videoId
+                    || filled.furthestEpisodeIndex
+                        != old.furthestEpisodeIndex
+                    || filled.furthestPosition
+                        != old.furthestPosition {
                     if syncedById[filled.dramaId] == nil {
                         syncedOrder.append(filled.dramaId)
                         merged += 1
@@ -1162,6 +1267,17 @@ final class HistoryStore: ObservableObject {
                 }
                 if !entry.favoriteFromModule {
                     entry.favorite = old.favorite
+                    entry.favoriteUpdatedAt =
+                        old.favoriteUpdatedAt
+                } else if entry.updatedAt
+                    > (old.favoriteUpdatedAt ?? .distantPast) {
+                    entry.favoriteUpdatedAt = entry.updatedAt
+                } else {
+                    // 总账本收藏更新（182）：官方旧
+                    // 收藏标记不许复活已取消收藏
+                    entry.favorite = old.favorite
+                    entry.favoriteUpdatedAt =
+                        old.favoriteUpdatedAt
                 }
                 entry.ownSynced = entry.ownSynced || old.ownSynced
                 entry.ownSyncedAt = [entry.ownSyncedAt,
@@ -1205,7 +1321,7 @@ final class HistoryStore: ObservableObject {
         let mergedIds = Set(syncedOrder)
         var next = entries.filter { !mergedIds.contains($0.dramaId) }
         next += syncedOrder.compactMap { syncedById[$0] }
-        guard merged > 0 else { return (0, 0) }
+        guard merged > 0 else { return (0, 0, []) }
         // 截断修复（2.2.22 A1）：本地独有条目（本次
         // 同步 payload 里没有的 dramaId）永不被截断；
         // 上限只截同步进来的条目。截断发生时前后
@@ -1247,7 +1363,7 @@ final class HistoryStore: ObservableObject {
             )
         }
         save()
-        return (merged, favoriteCount)
+        return (merged, favoriteCount, syncedOrder)
     }
 
     /// 收藏开关（修复轮 27）：条目不存在时无操作（收
@@ -1263,6 +1379,11 @@ final class HistoryStore: ObservableObject {
         // 时间戳同步更新（绿果账号按它判收藏新旧）
         entries[index].updatedAt = Date()
         entries[index].favoriteUpdatedAt = entries[index].updatedAt
+        if !OwnAccountStore.shared.state.username.isEmpty {
+            entries[index].ownSynced = true
+            entries[index].ownSyncedAt =
+                entries[index].updatedAt
+        }
         save()
         onFavoriteChange?(entries[index])
     }
@@ -1331,7 +1452,11 @@ final class HistoryStore: ObservableObject {
             where: { $0.dramaId == dramaId }) {
             let known = entries[index].favoriteUpdatedAt
                 ?? entries[index].updatedAt
-            guard date > known else { return false }
+            // 新者为准，同刻取消胜（182 防复活）
+            guard date > known
+                    || (date == known && !favorite
+                        && entries[index].favorite)
+            else { return false }
             let changed = entries[index].favorite != favorite
             entries[index].favorite = favorite
             entries[index].favoriteUpdatedAt = date
@@ -1372,6 +1497,9 @@ final class HistoryStore: ObservableObject {
             entries[index].furthestEpisodeIndex = episodeIndex
             entries[index].furthestPosition = position
             entries[index].ownSynced = true
+            entries[index].ownSyncedAt = max(
+                entries[index].ownSyncedAt ?? .distantPast,
+                template?.updatedAt ?? Date())
             save()
             return
         }
@@ -1384,6 +1512,7 @@ final class HistoryStore: ObservableObject {
         entry.position = position
         entry.hasPlaybackRecord = true
         entry.ownSynced = true
+        entry.ownSyncedAt = entry.updatedAt
         entries.insert(entry, at: 0)
         entries = Self.capped(entries, protectedIds: [dramaId])
         save()
@@ -1403,43 +1532,9 @@ final class HistoryStore: ObservableObject {
         if changed { save() }
     }
 
-    /// 按源清空（2.3.1）：只删该模块的条目，其他源
-    /// 的不动；空 id 不操作。历史页跟随当前源后清
-    /// 空菜单只清当前源，绝不能继续调全清
-    func clear(source: String) {
-        guard !source.isEmpty else { return }
-        let removedIds = entries
-            .filter { $0.source == source }
-            .map(\.dramaId)
-        entries.removeAll { $0.source == source }
-        save()
-        if !removedIds.isEmpty {
-            OwnSyncCoordinator.shared.noteDeleted(
-                dramaIds: removedIds,
-                dataDirectory: dataDirectory)
-            onDelete?(removedIds)
-        }
-    }
-
-    /// 按源+平台清空（180）
-    func clear(source: String, platform: String) {
-        guard !source.isEmpty, !platform.isEmpty else {
-            clear(source: source); return
-        }
-        let removedIds = entries.filter {
-            $0.source == source
-                && ($0.platform == platform
-                    || $0.sourceId.hasPrefix(platform + ":"))
-        }.map(\.dramaId)
-        entries.removeAll { removedIds.contains($0.dramaId) }
-        save()
-        if !removedIds.isEmpty {
-            OwnSyncCoordinator.shared.noteDeleted(
-                dramaIds: removedIds,
-                dataDirectory: dataDirectory)
-            onDelete?(removedIds)
-        }
-    }
+    // 一键清空已删除（182 用户定）：历史/收藏
+    // 只支持单个/多选逐条删除逐条墓碑，不留
+    // 按源/平台整批清空入口防误删整表
 
     /// 落盘串行队列（首页卡顿修复）：record 每 5 秒
     /// 一次，旧版主线程同步全量序列化（1000 条）+
@@ -1583,7 +1678,30 @@ enum HistorySyncRunner {
                 accountSlotIds: module.manifest?
                     .accountSlots.map(\.id) ?? []
             )
-            let (merged, favorites) = historyStore.mergeSynced(parsed)
+            let detailed = historyStore
+                .mergeSyncedDetailed(parsed)
+            let merged = detailed.merged
+            let favorites = detailed.favorites
+            // 官方双向对账进总账本（182）：官方
+            // 并入/更新的条目立即排队推绿果账号，
+            // 总账本始终是最高汇总；断网走离线
+            // 队列落盘，登录/回前台补推
+            for dramaId in detailed.mergedIds {
+                guard let local = historyStore
+                    .entry(forDramaId: dramaId)
+                else { continue }
+                if local.hasPlaybackRecord {
+                    OwnAccountStore.shared.pushEntry(local)
+                }
+                // 无收藏时间戳的未收藏条目不发收藏
+                // 墓碑（182）：观看时间冒充取消
+                // 时间会盖掉他设备真收藏
+                if local.favorite
+                    || local.favoriteUpdatedAt != nil {
+                    OwnAccountStore.shared
+                        .pushFavorite(local)
+                }
+            }
             noteSuccess(runKey)
             DiaryStore.shared.add(
                 "历史同步：模块 \(module.id) 返回 \(parsed.count) 条、并入 \(merged) 条（其中收藏 \(favorites) 条）"

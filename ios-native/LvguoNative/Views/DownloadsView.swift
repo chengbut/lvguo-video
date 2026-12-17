@@ -398,6 +398,7 @@ struct DownloadsView: View {
         var dramaSource = ""
         var dramaSourceId = ""
         var dramaCover = ""
+        var dramaPlatform = ""
         if let data = job.dramaJSON.data(using: .utf8),
            let dict = (try? JSONSerialization.jsonObject(
                with: data)) as? [String: Any] {
@@ -406,12 +407,14 @@ struct DownloadsView: View {
                 : JSON.dictString(dict["source"])
             dramaSourceId = JSON.dictString(dict["sourceId"])
             dramaCover = JSON.dictString(dict["cover"])
+            dramaPlatform = JSON.dictString(dict["platform"])
         }
         session.coverURL = dramaCover
         if !dramaSource.isEmpty, !dramaSourceId.isEmpty {
             let source = dramaSource
             let sourceId = dramaSourceId
             let cover = dramaCover
+            let platform = dramaPlatform
             let makeEntry: (PlaybackSession, Double, Double)
                 -> StationHistoryEntry = {
                     session, position, duration in
@@ -422,6 +425,7 @@ struct DownloadsView: View {
                 entry.dramaId = "\(source):\(sourceId)"
                 entry.source = source
                 entry.sourceId = sourceId
+                entry.platform = platform
                 entry.title = current.title
                 entry.coverURL = cover
                 entry.totalEpisodes = current.episodeTotal

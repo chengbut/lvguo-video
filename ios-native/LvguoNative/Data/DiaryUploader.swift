@@ -1108,6 +1108,22 @@ final class DiaryUploader {
             as? String ?? "") ?? 0
     }
 
+    /// 服务端 v7 注册/登录 device 字段（182）：
+    /// 与我的设备同一固定编号/机型口径，白名单
+    /// key/model/os/form/versionName/versionCode，
+    /// 不带设备名/串号
+    var authDevicePayload: [String: Any] {
+        [
+            "key": selfDeviceId,
+            "model": deviceModel,
+            "os": "\(UIDevice.current.systemName) "
+                + UIDevice.current.systemVersion,
+            "form": deviceForm,
+            "versionName": appVersionName,
+            "versionCode": appVersionCode,
+        ]
+    }
+
     /// 带当前绿果账号上报本机（156 口径：未登录也
     /// 照常上报、account 为空，供空间后台显示；退出/
     /// 过期发空账号记录解绑）：启动、登录/注册/退出、

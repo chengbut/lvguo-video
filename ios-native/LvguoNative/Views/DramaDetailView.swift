@@ -454,7 +454,8 @@ struct DramaDetailView: View {
                         .provider(for: entry.source),
                           other.supportsFollow
                     else {
-                        allSucceeded = false
+                        // 源不可用以总账本墓碑为准
+                        // （182），不挡取消追剧
                         continue
                     }
                     var otherDrama = DramaItem()

@@ -49,6 +49,10 @@ struct HistoryView: View {
     /// 默认收藏
     let merged: Bool
     @State private var showFavorites = true
+    /// 多选删除（182）：去掉一键清空，历史/
+    /// 收藏只单个/多选逐条删除逐条墓碑
+    @State private var selecting = false
+    @State private var selectedIds: Set<String> = []
 
     init(lockedFavoritesOnly: Bool = false, merged: Bool = false) {
         self.lockedFavoritesOnly = lockedFavoritesOnly
@@ -89,6 +93,16 @@ struct HistoryView: View {
             // 切源清旧提示，不串到新源页面
             .onChange(of: moduleStore.currentSourceId) { _, _ in
                 notice = nil
+                selecting = false
+                selectedIds = []
+            }
+            .onChange(of: showFavorites) { _, _ in
+                selecting = false
+                selectedIds = []
+            }
+            .onChange(of: historyStore.entries.count) { _, _ in
+                selectedIds = selectedIds.intersection(
+                    historyStore.entries.map(\.dramaId))
             }
             .navigationTitle(favoritesOnly ? "收藏" : "历史")
             .navigationBarTitleDisplayMode(.inline)
@@ -103,48 +117,35 @@ struct HistoryView: View {
                         .frame(width: 160)
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        // 清空只清当前模块（绝不能走全清，
-                        // 会误删其他源的历史）；锁定模式下
-                        // 语义是取消收藏、不是删记录
-                        if favoritesOnly {
-                            Button("清空当前源收藏", role: .destructive) {
-                                clearCurrentFavorites()
-                            }
-                        } else {
-                            ForEach(
-                                ["tencent", "iqiyi", "youku"],
-                                id: \.self) { platform in
-                                Button(
-                                    "清空\(platformName(platform))历史",
-                                    role: .destructive) {
-                                    historyStore.clear(
-                                        source: moduleStore
-                                            .currentSourceId,
-                                        platform: platform)
-                                }
-                            }
-                            Button("清空当前源历史", role: .destructive) {
-                                // 自有同步墓碑：删除须留痕，
-                                // 否则启用同步后被其他设备复活
-                                OwnSyncCoordinator.shared.noteDeleted(
-                                    dramaIds: historyStore.entries
-                                        .filter {
-                                            $0.source
-                                                == moduleStore.currentSourceId
-                                        }
-                                        .map { $0.dramaId }
-                                )
-                                historyStore.clear(source: moduleStore.currentSourceId)
-                            }
+                if selecting {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("取消") {
+                            selecting = false
+                            selectedIds = []
                         }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
+                        .frame(minWidth: 44, minHeight: 44)
                     }
-                    .accessibilityLabel("更多操作")
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(
+                            favoritesOnly
+                                ? "取消收藏(\(selectedIds.count))"
+                                : "删除(\(selectedIds.count))",
+                            role: .destructive
+                        ) {
+                            deleteSelected()
+                        }
+                        .disabled(selectedIds.isEmpty)
+                        .frame(minWidth: 44, minHeight: 44)
+                    }
+                } else {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("选择") {
+                            selecting = true
+                            selectedIds = []
+                        }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityLabel("多选删除")
+                    }
                 }
             }
             .fullScreenCover(
@@ -287,12 +288,35 @@ struct HistoryView: View {
                 .lowercased().contains(keyword)
     }
 
-    /// 清空当前源收藏：只取消收藏标记，不删记录
-    private func clearCurrentFavorites() {
-        for entry in historyStore.entries
-        where entry.source == moduleStore.currentSourceId
-            && entry.favorite {
-            historyStore.setFavorite(dramaId: entry.dramaId, favorite: false)
+    /// 多选删除逐条墓碑（182）：收藏页逐条
+    /// 取消收藏（每条发收藏墓碑），历史页逐条
+    /// 删除（每条记删除墓碑并排队推总账本）；
+    /// 不做一键清空
+    private func deleteSelected() {
+        let ids = selectedIds.intersection(
+            historyStore.entries.map(\.dramaId))
+        guard !ids.isEmpty else { return }
+        Haptics.selection()
+        if favoritesOnly {
+            for dramaId in ids {
+                historyStore.setFavorite(
+                    dramaId: dramaId, favorite: false)
+            }
+            showNotice("已取消收藏 \(ids.count) 条")
+        } else {
+            historyStore.removeMany(dramaIds: ids)
+            showNotice("已删除 \(ids.count) 条记录")
+        }
+        selecting = false
+        selectedIds = []
+    }
+
+    private func toggleSelected(_ dramaId: String) {
+        Haptics.selection()
+        if selectedIds.contains(dramaId) {
+            selectedIds.remove(dramaId)
+        } else {
+            selectedIds.insert(dramaId)
         }
     }
 
@@ -405,19 +429,21 @@ struct HistoryView: View {
                                     spacing: 14
                                 ) {
                                     ForEach(rows) { entry in
-                                        NavigationLink {
-                                            stationDestination(entry)
-                                        } label: {
-                                            HistoryPosterCell(
-                                                entry: entry,
-                                                sourceName: entry.platform.isEmpty
-                                                    ? sourceName(entry.source)
-                                                    : sourceName(entry.source)
-                                                        + " · "
-                                                        + platformName(entry.platform),
-                                                resuming: resumingStationId == entry.dramaId,
-                                                onResume: { resumeStation(entry) }
-                                            )
+                                        Group {
+                                            if selecting {
+                                                Button {
+                                                    toggleSelected(
+                                                        entry.dramaId)
+                                                } label: {
+                                                    historyCell(entry)
+                                                }
+                                            } else {
+                                                NavigationLink {
+                                                    stationDestination(entry)
+                                                } label: {
+                                                    historyCell(entry)
+                                                }
+                                            }
                                         }
                                         .buttonStyle(.plain)
                                         .contextMenu {
@@ -881,6 +907,24 @@ struct HistoryView: View {
         }
     }
 
+    private func historyCell(
+        _ entry: StationHistoryEntry
+    ) -> some View {
+        HistoryPosterCell(
+            entry: entry,
+            sourceName: entry.platform.isEmpty
+                ? sourceName(entry.source)
+                : sourceName(entry.source)
+                    + " · "
+                    + platformName(entry.platform),
+            resuming: resumingStationId == entry.dramaId,
+            onResume: selecting
+                ? nil : { resumeStation(entry) },
+            selecting: selecting,
+            selected: selectedIds.contains(entry.dramaId)
+        )
+    }
+
     @ViewBuilder
     private func stationDestination(_ entry: StationHistoryEntry) -> some View {
         if let provider = moduleStore.provider(for: entry.source) {
@@ -906,6 +950,8 @@ private struct HistoryPosterCell: View {
     /// 右下角出按钮，点按直接续播，不必先进详情页
     var resuming: Bool = false
     var onResume: (() -> Void)? = nil
+    var selecting: Bool = false
+    var selected: Bool = false
 
     private var progress: Double {
         guard entry.totalEpisodes > 0 else { return 0 }
@@ -958,6 +1004,18 @@ private struct HistoryPosterCell: View {
                         .foregroundStyle(appearance.themeColor.seed)
                         .padding(5)
                         .background(.black.opacity(0.45), in: Circle())
+                        .padding(5)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if selecting {
+                    Image(systemName: selected
+                        ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(selected
+                            ? Color.accentColor : .white)
+                        .background(.black.opacity(0.35),
+                                    in: Circle())
                         .padding(5)
                 }
             }

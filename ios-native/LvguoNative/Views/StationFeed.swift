@@ -340,6 +340,7 @@ enum StationPlaybackFactory {
                 entry.source = drama.source.isEmpty
                     ? provider.manifest.id : drama.source
                 entry.sourceId = drama.sourceId
+                entry.platform = drama.platform
                 entry.title = drama.title
                 entry.coverURL = drama.coverURL
                 entry.totalEpisodes = drama.totalEpisodes
@@ -364,6 +365,7 @@ enum StationPlaybackFactory {
             entry.source = drama.source.isEmpty
                 ? provider.manifest.id : drama.source
             entry.sourceId = drama.sourceId
+            entry.platform = drama.platform
             entry.title = drama.title
             entry.coverURL = drama.coverURL
             entry.totalEpisodes = drama.totalEpisodes

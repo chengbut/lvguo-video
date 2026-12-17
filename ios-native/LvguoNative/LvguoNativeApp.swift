@@ -70,23 +70,21 @@ struct LvguoNativeApp: App {
         // 自有账号单条推节流（159）：播放中 10 秒
         // 一推，开始/暂停/退出/切集立即推
         var lastOwnPushAt: [String: Date] = [:]
-        history.onRecord = { [weak modules, weak history] entry, immediate in
+        // 官方双向对账推送（182）：播放进度与
+        // 收藏变化都回推官方账号（按源+平台），
+        // 失败不丢——本地缓存是队列，下次同步
+        // 对账按云端新旧补推
+        let scheduleOfficialPush: (StationHistoryEntry) -> Void = {
+            [weak modules] entry in
             let source = entry.source
-            if immediate
-                || Date().timeIntervalSince(
-                    lastOwnPushAt[entry.dramaId] ?? .distantPast)
-                    >= 10 {
-                lastOwnPushAt[entry.dramaId] = Date()
-                OwnAccountStore.shared.pushEntry(entry)
-            }
-            guard let modules, let history,
+            guard let modules,
                   let module = modules.modules
                       .first(where: { $0.id == source }),
                   module.manifest?.hasHistoryCapability == true
                     || module.manifest?.hasMultiAccount == true
             else { return }
             HistoryPushDebouncer.shared.schedule(
-                key: source + "/" + entry.platform) {
+                key: source + "/" + entry.platform + "/" + entry.dramaId) {
                 guard let provider = modules.provider(for: source)
                 else { return }
                 // 播放上报用缓存登录态（provider 层
@@ -110,12 +108,23 @@ struct LvguoNativeApp: App {
                 _ = await provider.pushHistory(items: items, accountId: entry.platform)
             }
         }
+        history.onRecord = { entry, immediate in
+            if immediate
+                || Date().timeIntervalSince(
+                    lastOwnPushAt[entry.dramaId] ?? .distantPast)
+                    >= 10 {
+                lastOwnPushAt[entry.dramaId] = Date()
+                OwnAccountStore.shared.pushEntry(entry)
+            }
+            scheduleOfficialPush(entry)
+        }
         history.onDelete = { dramaIds in
             OwnAccountStore.shared.pushTombstones(
                 dramaIds: dramaIds)
         }
         history.onFavoriteChange = { entry in
             OwnAccountStore.shared.pushFavorite(entry)
+            scheduleOfficialPush(entry)
         }
         _historyStore = StateObject(wrappedValue: history)
         _settingsStore = StateObject(wrappedValue: SettingsStore(dataDirectory: dataDirectory))

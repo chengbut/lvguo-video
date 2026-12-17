@@ -526,6 +526,7 @@ final class DownloadManager: ObservableObject {
         job.saveBase = Self.episodeSaveBase(title: drama.title, chapter: chapter)
         job.dramaJSON = serializeJSON([
             "id": drama.id, "source": drama.source, "sourceId": drama.sourceId,
+            "platform": drama.platform,
             "title": drama.title, "cover": drama.coverURL,
             "episodes": drama.totalEpisodes,
         ])

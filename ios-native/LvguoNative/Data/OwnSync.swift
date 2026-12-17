@@ -32,11 +32,17 @@ import Security
 struct OwnSyncTombstone: Equatable {
     var dramaId: String
     var deletedAt: Date
+    /// 归属绿果账号（182 换号隔离）：删除时
+    /// 的账号（含退出后保留的用户名）；空=
+    /// 从未登录，首次登录归入。只推给归属
+    /// 账号，上个账号的删除不串到新账号
+    var account: String = ""
 
     func toJSON() -> [String: Any] {
         [
             "dramaId": dramaId,
             "deletedAt": AppData.isoString(deletedAt),
+            "account": account,
         ]
     }
 
@@ -45,7 +51,9 @@ struct OwnSyncTombstone: Equatable {
         guard !dramaId.isEmpty,
               let deletedAt = AppData.parseISODate(dict["deletedAt"])
         else { return nil }
-        return OwnSyncTombstone(dramaId: dramaId, deletedAt: deletedAt)
+        return OwnSyncTombstone(
+            dramaId: dramaId, deletedAt: deletedAt,
+            account: JSON.dictString(dict["account"]))
     }
 }
 
@@ -312,7 +320,8 @@ struct OwnSyncState {
     /// 可一次删上千条，逐条 removeAll 是 O(n²)），
     /// 调用方一次落盘
     mutating func recordTombstones(
-        dramaIds: [String], at date: Date = Date()
+        dramaIds: [String], at date: Date = Date(),
+        account: String = ""
     ) {
         let ids = Set(dramaIds.filter { !$0.isEmpty })
         guard !ids.isEmpty else { return }
@@ -323,9 +332,15 @@ struct OwnSyncState {
             if let old = byId[dramaId],
                old.deletedAt >= date { continue }
             byId[dramaId] = OwnSyncTombstone(
-                dramaId: dramaId, deletedAt: date)
+                dramaId: dramaId, deletedAt: date,
+                account: account)
         }
+        // 墓碑 180 天回收（182）：过期墓碑不再
+        // 全量重推，表只涨不缩问题封口
+        let cutoff = date.addingTimeInterval(
+            -OwnSyncSnapshot.tombstoneRetention)
         tombstones = byId.values
+            .filter { $0.deletedAt >= cutoff }
             .sorted { $0.deletedAt > $1.deletedAt }
             .prefix(OwnSyncSnapshot.maxTombstones)
             .map { $0 }
@@ -484,8 +499,6 @@ struct OwnSyncHTTPTransport: OwnSyncTransport {
         }
         let session = makeSession()
         defer { session.finishTasksAndInvalidate() }
-        let session = makeSession()
-        defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw OwnSyncError.badPayload
@@ -527,6 +540,8 @@ struct OwnSyncHTTPTransport: OwnSyncTransport {
         request.httpBody = try JSONSerialization.data(
             withJSONObject: body, options: [.sortedKeys]
         )
+        let session = makeSession()
+        defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw OwnSyncError.badPayload
@@ -602,8 +617,11 @@ final class OwnSyncCoordinator {
         let directory = dataDirectory ?? self.dataDirectory
         var state = OwnSyncState.load(
             dataDirectory: directory)
-        // 批量合并 + 一次落盘
-        state.recordTombstones(dramaIds: dramaIds)
+        // 批量合并 + 一次落盘；归属当前/最近
+        // 绿果账号（182 换号隔离）
+        state.recordTombstones(
+            dramaIds: dramaIds,
+            account: OwnAccountStore.shared.state.username)
         state.save(dataDirectory: directory)
     }
 

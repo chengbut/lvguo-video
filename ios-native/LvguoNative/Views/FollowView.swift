@@ -152,6 +152,10 @@ struct FollowView: View {
     /// 节流防频繁切页扇出打各源）
     @State private var lastLoadedAt: Date?
     @Environment(\.scenePhase) private var scenePhase
+    /// 多选取消追剧（182）：逐条取消逐条墓碑，
+    /// 不做一键清空
+    @State private var selecting = false
+    @State private var selectedIds: Set<String> = []
 
     /// 全部支持追剧的源（当前源排第一，合并时
     /// 主条目优先当前源，点开进当前源详情）
@@ -274,10 +278,20 @@ struct FollowView: View {
                             spacing: 14
                         ) {
                             ForEach(items) { item in
-                                NavigationLink {
-                                    destination(item)
-                                } label: {
-                                    cell(item)
+                                Group {
+                                    if selecting {
+                                        Button {
+                                            toggleSelected(item.id)
+                                        } label: {
+                                            cell(item)
+                                        }
+                                    } else {
+                                        NavigationLink {
+                                            destination(item)
+                                        } label: {
+                                            cell(item)
+                                        }
+                                    }
                                 }
                                 .buttonStyle(.plain)
                                 .contextMenu {
@@ -300,6 +314,37 @@ struct FollowView: View {
             }
             .navigationTitle("追剧")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if selecting {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("取消") {
+                            selecting = false
+                            selectedIds = []
+                        }
+                        .frame(minWidth: 44, minHeight: 44)
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(
+                            "取消追剧(\(selectedIds.count))",
+                            role: .destructive
+                        ) {
+                            deleteSelected()
+                        }
+                        .disabled(selectedIds.isEmpty
+                            || !unfollowingIds.isEmpty)
+                        .frame(minWidth: 44, minHeight: 44)
+                    }
+                } else if !items.isEmpty {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("选择") {
+                            selecting = true
+                            selectedIds = []
+                        }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityLabel("多选取消追剧")
+                    }
+                }
+            }
             .overlay(alignment: .bottom) {
                 if let notice {
                     Text(notice).font(.footnote).padding(10)
@@ -321,6 +366,10 @@ struct FollowView: View {
             }
             .task(id: loadKey) {
                 await load(force: false)
+            }
+            .onChange(of: items) { _, _ in
+                selectedIds = selectedIds.intersection(
+                    items.map(\.id))
             }
             .onAppear { refreshIfStale() }
             .onChange(of: scenePhase) { _, phase in
@@ -380,6 +429,19 @@ struct FollowView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity,
                alignment: .topLeading)
         .contentShape(Rectangle())
+        .overlay(alignment: .topLeading) {
+            if selecting {
+                Image(systemName: selectedIds.contains(item.id)
+                    ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(
+                        selectedIds.contains(item.id)
+                            ? Color.accentColor : .white)
+                    .background(.black.opacity(0.35),
+                                in: Circle())
+                    .padding(5)
+            }
+        }
         .overlay {
             if unfollowingIds.contains(item.id) {
                 ProgressView()
@@ -425,6 +487,87 @@ struct FollowView: View {
         Task { await load(force: false) }
     }
 
+    /// 总账本追剧缓存条目（182）：源不可用/
+    /// 全源失败时仍显示本地合并缓存；备选源
+    /// 从 chapterId 还原，取消时全源一起取消
+    private func syncedOnlyItems(
+        excludingKeys: Set<String> = []
+    ) -> [FollowDramaItem] {
+        let tombKeys = OwnAccountStore.shared
+            .followTombstoneKeys()
+        var result: [FollowDramaItem] = []
+        for record in OwnAccountStore.shared
+            .syncedFollowRecords() {
+            let key = OwnAccountStore
+                .followTitleKey(record.title)
+            guard !key.isEmpty,
+                  !excludingKeys.contains(key),
+                  !tombKeys.contains(key) else { continue }
+            var item = FollowDramaItem()
+            item.source = record.source
+            item.sourceName = moduleStore.modules
+                .first { $0.id == record.source }?.name
+                ?? record.source
+            item.sourceId = record.dramaId
+            item.title = record.title
+            item.coverURL = record.cover
+            item.episode = Int(record.positionMs)
+            item.latestEpisode = Int(record.durationMs)
+            item.totalEpisodes = Int(record.durationMs)
+            for part in record.chapterId.split(separator: ",") {
+                let text = String(part)
+                guard let colon = text.firstIndex(of: ":")
+                else { continue }
+                var alternate = FollowDramaItem()
+                alternate.source = String(text[..<colon])
+                alternate.sourceId = String(
+                    text[text.index(after: colon)...])
+                alternate.sourceName = moduleStore.modules
+                    .first { $0.id == alternate.source }?.name
+                    ?? alternate.source
+                alternate.title = record.title
+                alternate.coverURL = record.cover
+                if !alternate.source.isEmpty,
+                   !alternate.sourceId.isEmpty {
+                    item.alternates.append(alternate)
+                }
+            }
+            result.append(item)
+        }
+        return result
+    }
+
+    private func toggleSelected(_ id: String) {
+        Haptics.selection()
+        if selectedIds.contains(id) {
+            selectedIds.remove(id)
+        } else {
+            selectedIds.insert(id)
+        }
+    }
+
+    /// 多选取消逐条墓碑（182）：每条合并剧
+    /// 全源取消成功才发该条墓碑，失败的保留
+    private func deleteSelected() {
+        let targets = items.filter {
+            selectedIds.contains($0.id)
+        }
+        guard !targets.isEmpty else { return }
+        selecting = false
+        selectedIds = []
+        Task {
+            var done = 0
+            for item in targets {
+                if await performUnfollow(item) {
+                    done += 1
+                }
+            }
+            showNotice(done == targets.count
+                ? "已取消追剧 \(done) 条"
+                : "已取消 \(done)/\(targets.count) 条，失败的保留可重试")
+        }
+    }
+
     private func showNotice(_ text: String) {
         noticeSeq += 1
         notice = text
@@ -440,12 +583,13 @@ struct FollowView: View {
         defer { if generation == loadGeneration { checking = false } }
         let providers = followProviders
         guard !providers.isEmpty else {
-            // 没有支持追剧的源：清残留列表，
-            // 空态明确文案才露得出来
-            items = []
+            // 没有支持追剧的源：显示总账本本地
+            // 合并缓存（182），不把追剧藏没
+            items = syncedOnlyItems()
             loading = false
             loadFailed = false
-            FollowBadgeStore.shared.updateCount = 0
+            FollowBadgeStore.shared.updateCount =
+                items.filter(\.hasUpdate).count
             return
         }
         // 全部源并发拉取（追剧不隔离），结果按
@@ -479,7 +623,11 @@ struct FollowView: View {
         else { return }
         let succeeded = results.compactMap { $0.2 }
         if succeeded.isEmpty {
-            // 全源都失败才算加载失败；保留旧列表
+            // 全源都失败才算加载失败；保留旧列表，
+            // 旧列表也空时用总账本缓存兜底
+            if items.isEmpty {
+                items = syncedOnlyItems()
+            }
             loadFailed = true
             if items.isEmpty {
                 showNotice("追剧加载失败，下拉重试")
@@ -547,27 +695,19 @@ struct FollowView: View {
             // 命中的不显示；本机合并结果推上去
             await OwnAccountStore.shared.pullIncremental(
                 historyStore: historyStore)
+            // await 后代次复查（182）：期间切源/
+            // 重拉时旧合并结果不覆盖、不推回总账本
+            guard generation == loadGeneration,
+                  loadKey == key else {
+                loading = false
+                return
+            }
             let tombKeys = OwnAccountStore.shared
                 .followTombstoneKeys()
             merged.removeAll { tombKeys.contains($0.mergeKey) }
             let knownKeys = Set(merged.map(\.mergeKey))
-            for record in OwnAccountStore.shared
-                .syncedFollowRecords()
-            where !knownKeys.contains(
-                OwnAccountStore.followTitleKey(record.title)) {
-                var item = FollowDramaItem()
-                item.source = record.source
-                item.sourceName = moduleStore.modules
-                    .first { $0.id == record.source }?.name
-                    ?? record.source
-                item.sourceId = record.dramaId
-                item.title = record.title
-                item.coverURL = record.cover
-                item.episode = Int(record.positionMs)
-                item.latestEpisode = Int(record.durationMs)
-                item.totalEpisodes = Int(record.durationMs)
-                merged.append(item)
-            }
+            merged += syncedOnlyItems(
+                excludingKeys: knownKeys)
             items = merged
             lastLoadedAt = Date()
             // 只推变化（181 全量 push 刷时间戳复活
@@ -651,43 +791,56 @@ struct FollowView: View {
     }
 
     private func unfollow(_ item: FollowDramaItem) {
-        guard !unfollowingIds.contains(item.id) else { return }
-        Haptics.selection()
-        // busy 态：格上转圈 + 菜单禁用，防连点
-        // 重复发取消请求
-        unfollowingIds.insert(item.id)
         Task {
-            defer { unfollowingIds.remove(item.id) }
-            // 追剧不隔离：合并剧取消时全部源一起
-            // 取消，只取消一个源下次拉取还会回来。
-            // 收藏不跟着删（收藏按源隔离，独立存在）
-            var allSucceeded = true
-            for entry in item.allEntries {
-                guard let provider = moduleStore
-                    .provider(for: entry.source) else {
-                    allSucceeded = false
-                    continue
-                }
-                let drama = entry.dramaItem(source: entry.source)
-                if await provider.setFollow(
-                    drama: drama, followed: false
-                ) == nil {
-                    allSucceeded = false
-                }
-            }
-            if allSucceeded {
-                OwnAccountStore.shared
-                    .pushFollowTombstone(title: item.title)
-                items.removeAll { $0.id == item.id }
-                if item.hasUpdate {
-                    FollowBadgeStore.shared.updateCount = max(
-                        0, FollowBadgeStore.shared.updateCount - 1
-                    )
-                }
-            } else {
+            if await performUnfollow(item) == false {
                 showNotice("取消追剧失败，请重试")
                 await load(force: false)
             }
         }
     }
+
+    /// 取消一条合并追剧（182 多选逐条调用）：
+    /// 全部源成功才发该条墓碑并移出列表
+    @discardableResult
+    private func performUnfollow(
+        _ item: FollowDramaItem
+    ) async -> Bool {
+        guard !unfollowingIds.contains(item.id) else {
+            return false
+        }
+        Haptics.selection()
+        unfollowingIds.insert(item.id)
+        defer { unfollowingIds.remove(item.id) }
+        // 追剧不隔离：合并剧取消时全部源一起
+        // 取消，只取消一个源下次拉取还会回来。
+        // 收藏不跟着删（收藏按源隔离，独立存在）
+        var allSucceeded = true
+        for entry in item.allEntries {
+            // 源卸载/停用（182）：总账本墓碑为
+            // 准直接取消，不让缓存条目永远删不掉；
+            // 源回来时墓碑仍挡官方旧追剧复活
+            guard let provider = moduleStore
+                .provider(for: entry.source) else {
+                continue
+            }
+            let drama = entry.dramaItem(source: entry.source)
+            if await provider.setFollow(
+                drama: drama, followed: false
+            ) == nil {
+                allSucceeded = false
+            }
+        }
+        if allSucceeded {
+            OwnAccountStore.shared
+                .pushFollowTombstone(title: item.title)
+            items.removeAll { $0.id == item.id }
+            if item.hasUpdate {
+                FollowBadgeStore.shared.updateCount = max(
+                    0, FollowBadgeStore.shared.updateCount - 1
+                )
+            }
+        }
+        return allSucceeded
+    }
+
 }
