@@ -627,11 +627,26 @@ enum WebNativeHintsScript {
           if(!v||v.paused||v.ended)return;
           fsDone=true;
           try{
-            // 优先系统原生播放器全屏，网页全屏钮
-            // 只作 video 不可达（跨域 iframe）兜底
+            // 优先系统原生播放器全屏；1.2 秒没真
+            // 进全屏退网页全屏钮，再不行页内播，
+            // 谁能播用谁，不卡在黑屏等（178）
             if(v.webkitEnterFullscreen){
               v.webkitEnterFullscreen();
-              report('fullscreen','native');return;}
+              report('fullscreen','native');
+              setTimeout(function(){
+                try{
+                  if(v.webkitDisplayingFullscreen
+                     ||document.fullscreenElement)
+                    return;
+                  var fsBtn2=q(H.fullscreenSelectors)
+                    .filter(visible)[0];
+                  if(fsBtn2&&clickEl(fsBtn2)){
+                    report('fullscreen','button');
+                    return;}
+                  report('fullscreen','inline');
+                }catch(e){}
+              },1200);
+              return;}
             var fsBtn=q(H.fullscreenSelectors)
               .filter(visible)[0];
             if(fsBtn&&clickEl(fsBtn)){
@@ -764,6 +779,15 @@ struct WebPlaybackView: View {
     @State private var toast: String?
     @State private var toastToken = 0
 
+    init(target: WebPlaybackTarget) {
+        self.target = target
+        // 有 hints/无边框的网页播放进页即只剩画面：
+        // 顶栏初始就藏（顶部小把手可唤出关闭/刷新），
+        // 不摆加载提示、不等开播才撤栏（178）
+        _showChrome = State(initialValue:
+            target.effectiveHints == nil && !target.borderless)
+    }
+
     private var autoHideChrome: Bool {
         target.effectiveHints != nil || target.borderless
     }
@@ -831,14 +855,11 @@ struct WebPlaybackView: View {
                     reloadToken: reloadToken,
                     onLoading: { loading = $0 },
                     onError: { errorText = $0 },
-                    onBlockedScheme: {
-                        showToast(
-                            "已留在页内播放，未跳转外部 App")
-                    },
-                    onFallback: {
-                        showToast(
-                            "无边框播放失败，已切原播放页")
-                    },
+                    // 加载过程不摆提示（178）：拦深链、
+                    // 切原页、加载慢都只记日记，画面
+                    // 自己说话，不弹胶囊打扰
+                    onBlockedScheme: {},
+                    onFallback: {},
                     onPlaying: {
                         // 真开始播才撤转圈+藏顶栏
                         // （同安卓 390），只剩画面
@@ -849,16 +870,9 @@ struct WebPlaybackView: View {
                             ) { showChrome = false }
                         }
                     },
-                    onStalled: {
-                        showToast(
-                            "加载较慢，可点顶部刷新重试")
-                    })
-                if loading, errorText == nil {
-                    ProgressView()
-                        .controlSize(.large)
-                        .tint(.white)
-                        .allowsHitTesting(false)
-                }
+                    onStalled: {})
+                // 不摆加载转圈（178）：黑底等画面，
+                // 官方页出画即播；真失败才摆重试
                 if let errorText {
                     VStack(spacing: 12) {
                         Text("播放页加载失败")

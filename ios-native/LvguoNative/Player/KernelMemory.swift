@@ -15,17 +15,15 @@ enum PlaybackKernel: String {
     }
 }
 
-/// 播放内核偏好（修复轮 18，用户 2026-12-01 20:31
-/// 拍板）：自动 = 现状（来源记忆 + 失败自动换核）；
-/// 系统 / 软件 = 强制档，所有计划先走所选内核。
-/// 结构上播不了的组合（带 CENC 密钥选了系统、只有
-/// 播放列表文本选了软件）不静默换核：引擎明确提示
-/// 后才回退（见 PlaybackEngine.openWithRouting）。
-/// UI 侧的真源在 SettingsStore（settings.json 的
-/// kernelPreference 键）；引擎是普通类、拿不到设置
-/// 存储，这里用 UserDefaults 做引擎侧镜像，设置
-/// 初始化与每次变更时由 SettingsStore 同步过来，
-/// 选核判断全仓只经这一处读取
+/// 播放内核选择（178，用户 2026-12-17 定版）：
+/// 不再手动强制选核，一律自动——优先系统内核，
+/// 系统播不了（探针判定不支持/编码拒收/打开失败）
+/// 自动换内置软件内核，谁真播成功记谁（来源记忆，
+/// 下次同源直接用好播的那个，不重复试注定失败的
+/// 一轮）。旧设置里存的强制档忽略，设置页不再摆
+/// 播放内核选项。枚举与落盘键保留只为旧备份兼容，
+/// 选核判断全仓只经 KernelPreferenceStore.current
+/// 一处读取，恒为自动
 enum KernelPreference: String, CaseIterable {
     case auto
     case system
@@ -43,14 +41,13 @@ enum KernelPreference: String, CaseIterable {
 enum KernelPreferenceStore {
     private static let key = "kernelPreference.v1"
 
-    static var current: KernelPreference {
-        KernelPreference(
-            rawValue: UserDefaults.standard.string(forKey: key) ?? ""
-        ) ?? .auto
-    }
+    /// 恒自动：系统优先、内置兜底、成功记忆选核。
+    /// 旧版存的强制档不再生效（178 定版）
+    static var current: KernelPreference { .auto }
 
     static func sync(_ preference: KernelPreference) {
-        UserDefaults.standard.set(preference.rawValue, forKey: key)
+        UserDefaults.standard.set(
+            KernelPreference.auto.rawValue, forKey: key)
     }
 }
 
