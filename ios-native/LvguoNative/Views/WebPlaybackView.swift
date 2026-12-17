@@ -142,18 +142,17 @@ enum WebNativeHintsScript {
             // 时不注入，播放器 fixed 铺满会盖住
             // 登录入口/付费墙；embed 无边框照常
             // 注入（正是防缩角落的主场景）
-            "fillCss": target.needsRelogin
-                ? "" : hints.fillCss,
+            "fillCss": hints.fillCss,
             // 登录失效时不藏边框/不全屏/不锁滚动，
             // 登录入口与付费墙不能被压在播放器下；
             // 只保留自动播放尝试
             "autoPlay": hints.autoPlay,
-            "fullscreen": hints.fullscreen
-                && !target.needsRelogin,
-            "hideChrome": hints.hideChrome
-                && !target.needsRelogin,
-            "lockScroll": hints.lockScroll
-                && !target.needsRelogin,
+            // 登录失效也铺满/藏边框/全屏：失效只
+            // 影响画质档位，不能让画面缩成小条；
+            // 失效提示改宿主小胶囊，不占屏
+            "fullscreen": true,
+            "hideChrome": true,
+            "lockScroll": true,
             "needsRelogin": target.needsRelogin,
             "route": hints.route.isEmpty
                 ? target.route : hints.route,
@@ -254,7 +253,15 @@ enum WebNativeHintsScript {
           // 清 mini/小窗类名与 transform 钉死，
           // 尺寸变了发 resize 让 txp 按新容器重排
           try{
-            var css='.txp_video_container,.txp_video,'
+            var css='html,body{width:100%!important;'
+              +'height:100%!important;margin:0!important;'
+              +'padding:0!important;overflow:hidden!important;'
+              +'background:#000!important}'
+              +'video{width:100%!important;height:100%!important;'
+              +'object-fit:contain!important;background:#000!important}'
+              +'iframe{width:100%!important;height:100%!important;'
+              +'border:0!important}'
+              +'.txp_video_container,.txp_video,'
               +'.txp_player,.main-player-wrapper,'
               +'.main-player-container,.container-player,'
               +'#player{width:100%!important;'
@@ -318,7 +325,7 @@ enum WebNativeHintsScript {
         }
         function applyCSS(){
           applyFillCss();
-          if(!H.needsRelogin)fillGeneric();
+          fillGeneric();
           if(!H.hideChrome&&!H.lockScroll
              &&!H.fullscreen)return;
           // inline style 逐元素设，不拼样式表文本
@@ -511,7 +518,7 @@ enum WebNativeHintsScript {
           return false;
         }
         function tryQuality(){
-          if(qualityDone||qualityRounds>=6)return;
+          if(qualityDone||qualityRounds>=12)return;
           if(!(H.qualityLabels||[]).length){
             qualityDone=true;return;}
           qualityRounds++;
@@ -571,6 +578,11 @@ enum WebNativeHintsScript {
           if(!v||v.paused||v.ended)return;
           fsDone=true;
           try{
+            // 优先系统原生播放器全屏，网页全屏钮
+            // 只作 video 不可达（跨域 iframe）兜底
+            if(v.webkitEnterFullscreen){
+              v.webkitEnterFullscreen();
+              report('fullscreen','native');return;}
             var fsBtn=q(H.fullscreenSelectors)
               .filter(visible)[0];
             if(fsBtn&&clickEl(fsBtn)){
@@ -704,14 +716,11 @@ struct WebPlaybackView: View {
     @State private var toastToken = 0
 
     private var autoHideChrome: Bool {
-        (target.effectiveHints != nil || target.borderless)
-            && !target.needsRelogin
+        target.effectiveHints != nil || target.borderless
     }
-    private var wantsLandscape: Bool {
-        autoHideChrome
-            && (target.borderless
-                || target.effectiveHints?.fullscreen == true)
-    }
+    // 网页播放一律横屏：竖屏 16:9 只能是中间
+    // 一条+上下大黑边，横屏才铺满；失效也一样
+    private var wantsLandscape: Bool { autoHideChrome }
 
     private func showToast(_ text: String) {
         toastToken += 1
@@ -847,12 +856,7 @@ struct WebPlaybackView: View {
                         .font(.headline)
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    if target.needsRelogin {
-                        Text("登录已失效，可在页内重新登录")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .lineLimit(1)
-                    } else if !target.platform.isEmpty {
+                    if !target.platform.isEmpty {
                         Text(target.platform)
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.55))
@@ -948,6 +952,9 @@ struct WebPlaybackView: View {
         // EdgeSwipeBack：不吞点按、跟随反馈）
         .coverSwipeBack()
         .onAppear {
+            if target.needsRelogin {
+                showToast("登录已失效，画质受限，请在资源页重新登录")
+            }
             UIApplication.shared.isIdleTimerDisabled = true
             scheduleChromeHide()
             if wantsLandscape {
@@ -996,7 +1003,13 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         // 直接带进播放页
         configuration.websiteDataStore =
             ModuleWebDataStore.store(for: target.moduleId)
-        configuration.allowsInlineMediaPlayback = true
+        // 系统原生播放器体验：有 hints 的三平台
+        // 网页播放不走页内小窗，一播即进 iOS
+        // 原生全屏播放器（原生控件/手势/进度/
+        // 画中画），不再是网页控件散在黑边里；
+        // 无 hints 旧源维持页内播放
+        configuration.allowsInlineMediaPlayback =
+            effectiveHints == nil
         configuration.allowsPictureInPictureMediaPlayback = true
         // 无感自动播放：不要求用户手势才出声出画
         configuration.mediaTypesRequiringUserActionForPlayback = []
@@ -1053,8 +1066,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             : target.userAgent
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
-        if let hints, hints.lockScroll,
-           !target.needsRelogin {
+        if hints != nil {
             webView.scrollView.isScrollEnabled = false
             webView.scrollView.bounces = false
         }
