@@ -1,12 +1,12 @@
 {
   "id": "adult3",
   "name": "三站合一",
-  "version": "1.0.9",
-  "sha256": "5e236c0ff108e75a3b67da18a2e797e66dc88e66c9318253d7d88535bd731292",
-  "size": 17269,
+  "version": "1.0.10",
+  "sha256": "dc31e19e41765716fbbdb169f275b66d3fb652a479f2d226dc180caa1b027a6a",
+  "size": 17299,
   "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3.zip",
   "mirror_url": "https://gh-proxy.com/https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3.zip",
-  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3-1.0.9.zip",
-  "released_at": "2026-12-17T08:19:24Z",
+  "version_url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/adult3-1.0.10.zip",
+  "released_at": "2026-12-17T08:49:01Z",
   "note": "三站合一：Pornhub + XVideos + MissAV 合并为一个 18+ 源，默认亚洲/日本向减少非亚洲面孔，三站镜像域名轮换（国内直连自动找能通的镜像）。首页推荐/最新/热门/高清三站合并，搜索三站一起搜，详情在绿果内播放选最高可选画质（1080P/4K 有就选）。18+ 隔离，源保护限速退避不探活。"
 }
