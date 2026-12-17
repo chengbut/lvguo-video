@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 425 // 425 先认VIP原页取源本地播放防风控
-        versionName = "2.9.28"
+        versionCode = 426 // 426 仙逆171黑屏广告试看时长修复
+        versionName = "2.9.29"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

@@ -3145,20 +3145,22 @@ fun WebPlaybackScreen(
     var posSec by remember { mutableIntStateOf(0) }
     var durSec by remember { mutableIntStateOf(0) }
     // 1.0.4 无边框主路线（embed/lite）失败/超时回退原页一次
-    // 新安排先认 VIP：TV 不走 embed 分享播放器（不认
-    // VIP 免广告/不出画面），有原页直接开原播放页，
-    // 官方在原页认会员后生成签名源，截流进本地播放器
-    val tvDirectOriginal = isTv &&
-        fallbackUrl.isNotEmpty() && fallbackUrl != url
+    // 426 先认 VIP 不走 embed（手机+TV）：embed 分享
+    // 播放器不认会员免广告/黑屏，有原页直接开原播放
+    // 页，官方认会员后生成签名源截流进本地播放器；
+    // 原页不按无边框处理，藏 chrome+铺满照常注入
+    val directOriginal =
+        fallbackUrl.isNotEmpty() && fallbackUrl != url &&
+            route in setOf("embed", "lite")
     var currentUrl by remember(url) {
-        mutableStateOf(if (tvDirectOriginal) fallbackUrl else url)
+        mutableStateOf(if (directOriginal) fallbackUrl else url)
     }
     var fellBack by remember(url) {
-        mutableStateOf(tvDirectOriginal)
+        mutableStateOf(directOriginal)
     }
-    val effectiveBorderless = borderless ||
-        hints?.borderless == true || route == "embed" ||
-        hints?.route == "embed"
+    val effectiveBorderless = !directOriginal &&
+        (borderless || hints?.borderless == true ||
+            route == "embed" || hints?.route == "embed")
     var customView by remember {
         mutableStateOf<android.view.View?>(null)
     }
@@ -3368,7 +3370,7 @@ fun WebPlaybackScreen(
     // 切原播放页主站路线；原页再放广告只切一次，
     // 广告期静音铺满等结束，不循环切换
     LaunchedEffect(adSeen) {
-        if (adSeen && !fellBack &&
+        if (adSeen && !fellBack && route == "embed" &&
             fallbackUrl.isNotEmpty() &&
             fallbackUrl != currentUrl
         ) {

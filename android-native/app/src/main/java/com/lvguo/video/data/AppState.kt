@@ -795,6 +795,8 @@ class AppState(context: Context) {
     var webPlayTitle by mutableStateOf("")
         private set
     private var webPlayModuleId = ""
+    private var webPlayAccountId = ""
+    private var webPlayCookieDomains: List<String> = emptyList()
     /** 网页播放当前剧/集（播放内选集面板用，TV 遥控切集）。 */
     var webPlayDrama by mutableStateOf<UiDrama?>(null)
         private set
@@ -849,6 +851,12 @@ class AppState(context: Context) {
     private val capturedPublishedAt =
         java.util.Collections.synchronizedMap(
             mutableMapOf<String, Long>(),
+        )
+    // 426 候选时长表（variant id -> 秒）：发布前按时长
+    // 滤试看/分片/预告，短流不冒充整集进本地播放器
+    private val capturedDurations =
+        java.util.Collections.synchronizedMap(
+            mutableMapOf<String, Double>(),
         )
 
     fun onWebStreamCaptured(
@@ -907,6 +915,7 @@ class AppState(context: Context) {
             capturedForKey = key
             capturedPublishJob?.cancel()
             capturedCandidates.clear()
+            capturedDurations.clear()
             capturedPublishStartedAt = 0L
             capturedPublishDeadlineMs = 0L
             capturedBestQuality = -1
@@ -1219,6 +1228,37 @@ class AppState(context: Context) {
                     return@launch
                 }
             }
+            // 426 广告期短流拒：上报时网页时长是贴片
+            // （<=100 秒）且候选 <10 分钟，多半试看/预告/
+            // 分片（仙逆171 正片 3分29 即此），不进本地；
+            // 广告期预载的整集主流时长够长照常放行跳广告
+            if (webDurationMs in 1L..100_000L &&
+                durationSec < 600.0
+            ) {
+                DiaryStore.add(
+                    "截流滤广告期短流 时长=" +
+                        durationSec.toInt() + "秒 网页=" +
+                        (webDurationMs / 1000),
+                )
+                return@launch
+            }
+            // 426 VIP集试看过滤（425 口径恢复）：VIP集
+            // <10分钟且与网页正片时长不吻合一律拒，
+            // 章节 vip 标记缺失时靠发布前短流确认兜底
+            if (isVipChapter(drama.id, webPlayChapter) &&
+                durationSec < 600.0 &&
+                !(capturedWebDurationMs > 100_000L &&
+                    kotlin.math.abs(
+                        durationSec -
+                            capturedWebDurationMs / 1000.0,
+                    ) <= capturedWebDurationMs / 1000.0 * 0.2)
+            ) {
+                DiaryStore.add(
+                    "截流滤VIP试看 时长=" +
+                        durationSec.toInt() + "秒",
+                )
+                return@launch
+            }
             if (effectiveUrl.isEmpty()) return@launch
             val quality = when {
                 height >= 1800 -> 2160
@@ -1276,6 +1316,7 @@ class AppState(context: Context) {
                         capturedCandidates[sameIdx] = variant
                 }
             }
+            capturedDurations[variant.id] = durationSec
             DiaryStore.add(
                 "截流主流 画质=" +
                     (if (quality > 0) quality.toString()
@@ -1303,17 +1344,17 @@ class AppState(context: Context) {
                     if (quality > capturedBestQuality) {
                         capturedBestQuality = quality
                         capturedPublishDeadlineMs = minOf(
-                            capturedPublishStartedAt + 2_500L,
+                            capturedPublishStartedAt + 4_000L,
                             maxOf(
                                 capturedPublishDeadlineMs,
-                                nowWin + 600L,
+                                nowWin + 800L,
                             ),
                         )
                     }
                     null
                 } else {
                     capturedPublishStartedAt = nowWin
-                    capturedPublishDeadlineMs = nowWin + 800L
+                    capturedPublishDeadlineMs = nowWin + 1_200L
                     capturedBestQuality = quality
                     scope.launch {
                 while (true) {
@@ -1324,15 +1365,43 @@ class AppState(context: Context) {
                         continue
                     }
                     // 还有候选在验流（可能是迟到高清）：
-                    // 短延等它落池，总上限 2.5s 不突破
+                    // 短延等它落池，总上限 4s 不突破
                     if (capturedInFlight.isNotEmpty() &&
                         System.currentTimeMillis() -
-                        capturedPublishStartedAt < 2_500L
+                        capturedPublishStartedAt < 4_000L
                     ) {
                         capturedPublishDeadlineMs = minOf(
-                            capturedPublishStartedAt + 2_500L,
+                            capturedPublishStartedAt + 4_000L,
                             System.currentTimeMillis() + 500L,
                         )
+                        continue
+                    }
+                    // 426 短流确认窗：池里最长 <10 分钟且
+                    // 网页正片时长未确认吻合时不发布，等
+                    // 整集主流/网页时长上报（上限 15 秒，
+                    // 广告 15 秒内正片主流通常已预载上报）；
+                    // 超时仍短流按试看丢弃留原页，不黑屏
+                    val poolMaxDur = synchronized(
+                        capturedCandidates,
+                    ) {
+                        capturedCandidates.maxOfOrNull {
+                            capturedDurations[it.id] ?: 0.0
+                        } ?: 0.0
+                    }
+                    val webSecNow =
+                        capturedWebDurationMs / 1000.0
+                    val shortConfirmed =
+                        poolMaxDur >= 600.0 ||
+                            (webSecNow > 100.0 &&
+                                kotlin.math.abs(
+                                    poolMaxDur - webSecNow,
+                                ) <= webSecNow * 0.2)
+                    if (!shortConfirmed &&
+                        System.currentTimeMillis() -
+                        capturedPublishStartedAt < 15_000L
+                    ) {
+                        capturedPublishDeadlineMs =
+                            System.currentTimeMillis() + 1_000L
                         continue
                     }
                     break
@@ -1369,15 +1438,46 @@ class AppState(context: Context) {
                     // 已知画质清单在场才丢 mp4（防分片）；
                     // 只有未知画质清单时不压真实已知档
                     // （如 720 mp4），未知档排序垫底兜底
-                    val pool = if (capturedCandidates.any {
+                    // 426 时长过滤：与池内最长差一倍以上
+                    // 的短流（试看/分片/预告）丢弃；最长
+                    // 仍 <10 分钟且网页时长不吻合整池丢弃
+                    // 留原页播放，不切本地黑屏错时长
+                    val maxDur = capturedCandidates
+                        .maxOfOrNull {
+                            capturedDurations[it.id] ?: 0.0
+                        } ?: 0.0
+                    val webSecPub =
+                        capturedWebDurationMs / 1000.0
+                    val durationOk = maxDur >= 600.0 ||
+                        (webSecPub > 100.0 &&
+                            kotlin.math.abs(
+                                maxDur - webSecPub,
+                            ) <= webSecPub * 0.2)
+                    if (!durationOk) {
+                        DiaryStore.add(
+                            "截流短流未确认不发布 最长=" +
+                                maxDur.toInt() + "秒 网页=" +
+                                webSecPub.toInt() +
+                                " 留原页",
+                        )
+                        capturedCandidates.clear()
+                        capturedDurations.clear()
+                        return@launch
+                    }
+                    val longPool = capturedCandidates
+                        .filter {
+                            (capturedDurations[it.id]
+                                ?: 0.0) >= maxDur * 0.5
+                        }
+                    val pool = if (longPool.any {
                             isManifest(it) && it.quality > 0
                         }
                     ) {
-                        capturedCandidates.filter {
+                        longPool.filter {
                             isManifest(it)
                         }
                     } else {
-                        capturedCandidates.toList()
+                        longPool
                     }
                     pool.sortedByDescending {
                         it.quality
@@ -1387,6 +1487,7 @@ class AppState(context: Context) {
                         // 发布即清池：旧签名地址不串
                         // 到下一轮截流
                         capturedCandidates.clear()
+                        capturedDurations.clear()
                     }
                 }
                 if (variants.isEmpty()) return@launch
@@ -1467,17 +1568,18 @@ class AppState(context: Context) {
         // 本机 cookie，不探活、不重复登录、不打官方接口，
         // cookie 值绝不进日记。回传后刷新该源三平台各自
         // 头像/昵称显示，shouldExport 时推会话同步最新。
-        val accountId = webPlayRequest?.webAccountId.orEmpty()
-        val domains = webPlayRequest?.webCookieDomains.orEmpty()
+        val accountId = webPlayRequest?.webAccountId
+            ?.ifEmpty { webPlayAccountId } ?: webPlayAccountId
+        val domains = webPlayRequest?.webCookieDomains
+            ?.ifEmpty { webPlayCookieDomains }
+            ?: webPlayCookieDomains
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val manager =
                     android.webkit.CookieManager.getInstance()
                 val pairs = LinkedHashMap<String, String>()
-                val hosts = (domains + listOf(
-                    "v.qq.com", "www.iqiyi.com",
-                    "www.youku.com",
-                )).map {
+                // 426 只读当前平台域，三家 cookie 不交叉
+                val hosts = domains.map {
                     it.removePrefix("*.").removePrefix(".")
                         .substringBefore("/").lowercase()
                 }.filter { it.contains(".") }.distinct()
@@ -1562,11 +1664,32 @@ class AppState(context: Context) {
             val moduleId = drama.source.ifEmpty {
                 moduleStore.currentSourceId
             }
+            // 426 先认 VIP 不走 embed：embed/lite 不认
+            // 会员免广告（仙逆171 广告15秒），有原播放页
+            // 直接原页取源进本地播放器，embed 不作兜底
+            val effective = if (
+                variant.webFallbackUrl.isNotEmpty() &&
+                variant.webRoute in setOf("embed", "lite")
+            ) {
+                DiaryStore.add(
+                    "426 VIP原页取源 平台=" +
+                        variant.webPlatform +
+                        " 跳过" + variant.webRoute,
+                )
+                variant.copy(
+                    webPlayUrl = variant.webFallbackUrl,
+                    webFallbackUrl = "",
+                    webRoute = "page",
+                    webBorderless = false,
+                )
+            } else {
+                variant
+            }
             scope.launch {
                 withContext(Dispatchers.IO) {
                     injectImportedCookies(
-                        moduleId, variant.webCookieDomains,
-                        onlyPlatform = variant.webAccountId,
+                        moduleId, effective.webCookieDomains,
+                        onlyPlatform = effective.webAccountId,
                         // 419 播放前只补缺失，不拿源存储
                         // 旧串覆盖 WebView 已轮换的新令牌
                         overwrite = false,
@@ -1574,12 +1697,15 @@ class AppState(context: Context) {
                 }
                 if (playDramaId == drama.id) {
                     webPlayModuleId = moduleId
+                    webPlayAccountId = effective.webAccountId
+                    webPlayCookieDomains =
+                        effective.webCookieDomains
                     webPlayTitle = drama.title
                     webPlayDrama = drama
                     if (chapterIndex >= 0) {
                         webPlayChapter = chapterIndex
                     }
-                    webPlayRequest = variant
+                    webPlayRequest = effective
                     // 423 选集表为空先补拉详情，截流切
                     // 原生后选集/集数才有表可显
                     if (chaptersFor(drama.id).isEmpty()) {
@@ -6016,6 +6142,23 @@ class AppState(context: Context) {
     // MARK: - 全屏播放
 
     /** 进入全屏播放：先用缓存变体（推荐流预取的直接续播），没有再 resolve。 */
+    /** 426 缓存取源新鲜度：普通变体 600 秒，截流
+     *  签名地址只认 120 秒，过期回原页重新认 VIP
+     *  取源，不拿旧签名进本地播放器黑屏。 */
+    private fun freshVariantCache(
+        dramaId: String,
+        chapterIndex: Int,
+    ): List<UiVariant>? {
+        val entry = variantCache["$dramaId#$chapterIndex"]
+            ?: return null
+        val age = System.currentTimeMillis() - entry.second
+        val captured = entry.first.any {
+            it.id.startsWith("captured-")
+        }
+        val ttl = if (captured) 120_000L else VARIANT_TTL_MS
+        return entry.first.takeIf { age < ttl }
+    }
+
     fun beginPlay(drama: UiDrama, chapterIndex: Int) {
         // 423 点集即记：不等首帧/10 秒 tick，历史先
         // 落当前集（同集续播位保留），排同步推总账本
@@ -6041,8 +6184,7 @@ class AppState(context: Context) {
         prefindDouyinFree(drama)
         playDramaId = drama.id
         noteEpisodeSwitch(drama, chapterIndex)
-        val cached = variantCache["${drama.id}#$chapterIndex"]
-            ?.takeIf { System.currentTimeMillis() - it.second < VARIANT_TTL_MS }?.first
+        val cached = freshVariantCache(drama.id, chapterIndex)
         val cachedExternal = cached?.firstOrNull { it.isExternalOrWeb }
         if (cachedExternal != null) {
             publishExternalOrWeb(drama, cachedExternal, chapterIndex)
@@ -6066,8 +6208,7 @@ class AppState(context: Context) {
         // 285 切集峰值检测 + 过期预取回收（快切才暴增）
         noteEpisodeSwitch(drama, chapterIndex)
         // 切集先发布新鲜缓存（300 秒内），不打穿预解析；强制重取走恢复链
-        val cached = variantCache["${drama.id}#$chapterIndex"]
-            ?.takeIf { System.currentTimeMillis() - it.second < VARIANT_TTL_MS }?.first
+        val cached = freshVariantCache(drama.id, chapterIndex)
         if (cached != null) {
             val external = cached.firstOrNull { it.isExternalOrWeb }
             if (external != null) {
@@ -7269,10 +7410,35 @@ class AppState(context: Context) {
     }
 
     private fun isVipChapter(dramaId: String, chapterIndex: Int): Boolean {
-        val raw = chaptersRaw[dramaId]?.getOrNull(chapterIndex)?.raw
-            ?: return false
-        return raw.opt("vip") == true ||
-            raw.optString("vip") == "true"
+        // 426 vip 标记多口径：章节 vip/isVip/locked 任一
+        // 为真，或整剧 vip（章节表未拉到时靠剧级标记，
+        // 防详情竞态下试看流漏过过滤）
+        fun flag(raw: org.json.JSONObject?): Boolean {
+            if (raw == null) return false
+            return listOf(
+                "vip", "isVip", "locked", "isLocked",
+                "unlockRequired",
+            ).any { k ->
+                raw.opt(k) == true ||
+                    raw.optString(k) == "true" ||
+                    raw.optInt(k) == 1
+            }
+        }
+        val chapter = chaptersRaw[dramaId]
+            ?.getOrNull(chapterIndex)?.raw
+        if (flag(chapter)) return true
+        // 章节表未拉到时认详情选集 rawJson 里的 vip
+        val uiRaw = if (detailDrama?.id == dramaId) {
+            detailChapters.getOrNull(chapterIndex)?.rawJson
+        } else {
+            null
+        }
+        return flag(
+            uiRaw?.let {
+                runCatching { org.json.JSONObject(it) }
+                    .getOrNull()
+            },
+        )
     }
 
     private fun readSettings(): UiSettings {
