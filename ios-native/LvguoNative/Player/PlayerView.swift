@@ -1098,6 +1098,13 @@ struct PlayerPage: View {
     /// 延迟首播取址进行中（修复轮 26）：加载态由它与
     /// 引擎 .loading 并列驱动
     @State private var initialResolving = false
+    /// 进播放封面衔接（同步安卓 390）：首帧前用
+    /// 详情页已缓存的封面压暗垫底，替代黑屏+转圈
+    /// 硬切；首帧证据到（或失败落页）即淡出撤下，
+    /// 之后恢复/切集不再回来（切集有末帧卡接管）
+    @State private var entryCoverActive = true
+    /// 入口封面首帧等待代次：迟到轮询凭它作废
+    @State private var entryCoverWaitGeneration = 0
     /// 首启已完成（优化轮 ㉕㉑）：同一页第二次 start
     /// 只同步设置，不重走取址/加载全链
     @State private var didStart = false
@@ -1411,6 +1418,91 @@ struct PlayerPage: View {
         Color.black.ignoresSafeArea()
     }
 
+    /// 入口封面是否在场（同步安卓 390 首帧前封面
+    /// 衔接）：只认内存缓存命中的封面同步直显——
+    /// 未命中不为转场新拉图抢取址带宽，照旧黑底；
+    /// 失败落页/切集卡在场/切集装载时不在场，
+    /// 不与失败页、末帧卡叠双层
+    private var entryCoverVisible: Bool {
+        guard entryCoverActive,
+              engine.phase != .failed,
+              episodeCard == nil,
+              !switchLoadActive,
+              let url = backdropCoverURL else {
+            return false
+        }
+        return CoverImageCache.shared.image(for: url) != nil
+    }
+
+    /// 入口封面层：缓存封面铺满 + 压暗 0.45（安卓
+    /// 同口径），只垫图不挡手势；首帧交接时淡出，
+    /// 画面从封面平滑接到视频，不再黑屏跳变。
+    /// 与常驻留白黑底不冲突：本层只活在首帧前
+    @ViewBuilder
+    private var entryCoverLayer: some View {
+        if entryCoverVisible, let url = backdropCoverURL {
+            ZStack {
+                CoverImageView(url: url, maxPixelSize: 720)
+                    .frame(
+                        width: surfacePinnedWidth,
+                        height: surfacePinnedHeight
+                    )
+                    .clipped()
+                Color.black.opacity(0.45)
+            }
+            .frame(
+                width: surfacePinnedWidth,
+                height: surfacePinnedHeight
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .transition(.opacity)
+        }
+    }
+
+    /// 入口封面淡出撤下（首帧交接/失败落页共用）
+    private func dismissEntryCover() {
+        guard entryCoverActive else { return }
+        withAnimation(.easeOut(duration: 0.25)) {
+            entryCoverActive = false
+        }
+    }
+
+    /// 入口封面交接判定：与切集卡同口径绑首帧
+    /// 证据——软件内核 ready ≠ 帧上屏，撤早了只
+    /// 剩黑屏；等 kernelHasRenderedFrame，150ms
+    /// 轮询、上限约 4 秒兜底撤下。系统内核 ready
+    /// 即撤
+    private func dismissEntryCoverOnFirstFrame() {
+        guard entryCoverActive else { return }
+        guard engine.activeKernel == .software,
+              let control = engine.softwareControl else {
+            dismissEntryCover()
+            return
+        }
+        if control.kernelHasRenderedFrame() {
+            dismissEntryCover()
+            return
+        }
+        entryCoverWaitGeneration += 1
+        let generation = entryCoverWaitGeneration
+        Task {
+            for _ in 0..<26 {
+                try? await Task.sleep(
+                    nanoseconds: 150_000_000)
+                guard generation
+                        == entryCoverWaitGeneration,
+                      entryCoverActive else { return }
+                if control.kernelHasRenderedFrame() {
+                    break
+                }
+            }
+            guard generation == entryCoverWaitGeneration
+            else { return }
+            dismissEntryCover()
+        }
+    }
+
     /// 播放表面层（CI 补丁 3 从 body 抽出）：body 的
     /// ZStack 表达式过大，类型检查超时在其中游走
     /// （run #54 的 742、#55 的 735、#56 的 780 都在
@@ -1707,6 +1799,12 @@ struct PlayerPage: View {
                 danmakuLayer
             }
             .offset(y: episodeSlideOffset)
+
+            // 进播放封面衔接（同步安卓 390）：首帧前
+            // 缓存封面压暗垫在表面之上、手势层之下，
+            // fullScreenCover 滑入看到的是封面不是
+            // 黑屏，首帧到淡出交接
+            entryCoverLayer
 
             // 小窗双显修复（修复轮 35）：小窗激活时页内
             // 表面仍在渲染（软件内核旁路喂帧的设计下，
@@ -2112,8 +2210,13 @@ struct PlayerPage: View {
                 // 交接绑首帧证据（优化轮 ⑰）：软件内
                 // 核 ready ≠ 帧上屏，见 dismissCardOnFirstFrame
                 dismissCardOnFirstFrame()
+                // 入口封面同口径等首帧证据再淡出
+                dismissEntryCoverOnFirstFrame()
                 prefetchNeighborEpisodes()
             } else if phase == .failed {
+                // 失败落页撤入口封面，不盖失败页
+                entryCoverWaitGeneration += 1
+                entryCoverActive = false
                 clearEpisodeCard()
                 // 终局失败关小窗（2.2.21，B3）：链已走
                 // 完预算落失败页，流已死——活动中的小
@@ -4050,7 +4153,9 @@ struct PlayerPage: View {
             failureOverlay
         } else if (loading || stalled), !suppressed {
             ZStack {
-                if loading {
+                // 入口封面在场时已压暗 0.45，不再叠
+                // 0.55 黑遮罩把封面压没（转场衔接）
+                if loading, !entryCoverVisible {
                     // 遮罩只压暗不吃手势：旧版全屏拦截，
                     // 加载/缓冲期间单击唤控件、双击播停
                     // 全被吞（控件层在上但手势层在遮罩

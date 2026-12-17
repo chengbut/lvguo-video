@@ -448,6 +448,13 @@ struct WebNativeHints: Equatable {
     var playerSelectors: [String] = []
     var videoSelectors: [String] = []
     var closeSelectors: [String] = []
+    /// 铺满 CSS（三平台 1.0.6 nativeHints.fillCss）：
+    /// 源给整段样式表（播放器容器 fixed 铺满 +
+    /// video 100% contain），宿主 document-start
+    /// 以 style 元素注入，防视频缩角落大面积黑屏。
+    /// 模块不可信输入：解析时限长并剔除能跳出
+    /// 样式表/外链加载的构造（见 cssText）
+    var fillCss: String = ""
     var autoPlay: Bool = false
     var fullscreen: Bool = false
     var hideChrome: Bool = false
@@ -471,6 +478,28 @@ struct WebNativeHints: Equatable {
             && videoSelectors.isEmpty
             && closeSelectors.isEmpty
             && preloadUrls.isEmpty
+            && fillCss.isEmpty
+    }
+
+    /// 源给 CSS 整段清洗（fillCss/loginCss 共用）：
+    /// 限 4000 字；含尖括号（跳出 style 元素）、
+    /// url(/@import/expression(/javascript:
+    /// （外链/脚本构造）整段不认回空，宿主回落
+    /// 旧行为；注入侧用 textContent 赋值，
+    /// 不走 innerHTML，双保险
+    static func cssText(_ value: Any?) -> String {
+        let text = JSON.dictString(value)
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        let lower = text.lowercased()
+        guard !text.isEmpty, text.count <= 4000,
+              !text.contains("<"),
+              !lower.contains("url("),
+              !lower.contains("@import"),
+              !lower.contains("expression("),
+              !lower.contains("javascript:")
+        else { return "" }
+        return text
     }
 
     private static func selectors(
@@ -599,6 +628,7 @@ struct WebNativeHints: Equatable {
         }
         hints.closeSelectors =
             selectors(dict["closeSelectors"])
+        hints.fillCss = cssText(dict["fillCss"])
         // 布尔缺失按开处理（源给了 hints 即要原生化），
         // 显式 false 才关
         func flag(_ key: String) -> Bool {
@@ -681,6 +711,26 @@ struct LoginQrHints: Equatable {
     /// 且须与成功文案或二维码消失综合判，
     /// 不凭单个 cookie 存在判登录（匿名态也可能有）
     var successCookieNames: [String] = []
+    /// 登录成功关键 cookie 整组证据（三平台
+    /// 1.0.7 successHints.requiredCookieGroups）：
+    /// 任一整组 cookie 全部在位且值为真实令牌
+    /// 才算登录证据；单个关键 cookie、设备/
+    /// 统计 cookie（优酷 cookie2/__ysuid 等）
+    /// 出现不算成功、不关页。源声明了整组
+    /// 要求时，自动关页判定必须有整组证据，
+    /// 成功文案/二维码消失只作互证不单独成立
+    var requiredCookieGroups: [[String]] = []
+    /// 源是否声明了 requiredCookieGroups（声明
+    /// 了但解析不出有效组时同样按严口径：
+    /// cookie 证据永不成立，只剩手动关页，
+    /// 不回落旧宽松判定防假阳性）
+    var requiredCookieGroupsDeclared: Bool = false
+    /// 登录弹窗放大 CSS（三平台 1.0.6
+    /// qrHints.loginCss）：腾讯桌面登录弹窗
+    /// 整页缩小，源给样式表把弹窗居中放大、
+    /// iframe 定尺寸；宿主注入 style 元素。
+    /// 清洗口径同 fillCss（WebNativeHints.cssText）
+    var loginCss: String = ""
     /// 观察间隔（pollHint.intervalMs，钳 1000–5000）
     var pollIntervalMs: Int = 1500
 
@@ -689,6 +739,7 @@ struct LoginQrHints: Equatable {
             && loginTriggerSelectors.isEmpty
             && loginMethodSelectors.isEmpty
             && loginMethodTexts.isEmpty
+            && loginCss.isEmpty
     }
 
     private static func selectors(
@@ -830,18 +881,57 @@ struct LoginQrHints: Equatable {
         hints.refreshSelectors = selectors(
             dict["refreshSelectors"])
         hints.expiredTexts = texts(dict["expiredTexts"])
+        hints.loginCss = WebNativeHints.cssText(
+            dict["loginCss"])
         if let success = dict["successHints"]
             as? [String: Any] {
             hints.successTexts = texts(success["texts"])
+            func cookieName(_ raw: String) -> String? {
+                let name = raw.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                guard !name.isEmpty, name.count <= 64,
+                      name.allSatisfy({
+                          $0.isLetter || $0.isNumber
+                              || $0 == "_" || $0 == "-"
+                              || $0 == "."
+                      })
+                else { return nil }
+                return name
+            }
             hints.successCookieNames = texts(
                 success["cookieNames"], limit: 16)
-                .filter { name in
-                    name.allSatisfy {
-                        $0.isLetter || $0.isNumber
-                            || $0 == "_" || $0 == "-"
-                            || $0 == "."
+                .compactMap(cookieName)
+            // 整组证据：[[cookie名,...],...]，
+            // 限 8 组、每组 1–8 个合法名去重；
+            // 组内有非法名整组丢弃（残组冒充
+            // 整组会把判定放宽，宁可不认）
+            if let rawGroups = success[
+                "requiredCookieGroups"] as? [Any],
+               !rawGroups.isEmpty {
+                hints.requiredCookieGroupsDeclared = true
+                var seenGroups = Set<[String]>()
+                for rawGroup in rawGroups.prefix(8) {
+                    guard let names = rawGroup
+                        as? [Any], !names.isEmpty,
+                        names.count <= 8
+                    else { continue }
+                    var group: [String] = []
+                    var valid = true
+                    for raw in names {
+                        guard let name = cookieName(
+                            JSON.dictString(raw))
+                        else { valid = false; break }
+                        if !group.contains(name) {
+                            group.append(name)
+                        }
+                    }
+                    if valid, !group.isEmpty,
+                       seenGroups.insert(group).inserted {
+                        hints.requiredCookieGroups
+                            .append(group)
                     }
                 }
+            }
         }
         if let poll = dict["pollHint"] as? [String: Any] {
             // 探活口径整份拒绝：宿主只观察 DOM/

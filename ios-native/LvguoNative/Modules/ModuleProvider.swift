@@ -603,8 +603,12 @@ struct ModuleProvider {
               dict["message"] == nil else { return nil }
         let loggedIn = (dict["loggedIn"] as? Bool) ?? false
         let count = (dict["historyCount"] as? Int) ?? 0
+        // 三平台 1.0.7：交回 cookie 无整组证据
+        // 时源回 pending=true、loggedIn 不置真，
+        // 日记明说待证据，不冒充登录成功
+        let pending = (dict["pending"] as? Bool) ?? false
         DiaryStore.shared.add(
-            "登录会话取回：模块 \(manifest.id) \(loggedIn ? "已登录" : "未登录")（模块内历史 \(count) 条）"
+            "登录会话取回：模块 \(manifest.id) \(loggedIn ? "已登录" : pending ? "待登录证据（cookie 未整组齐全）" : "未登录")（模块内历史 \(count) 条）"
         )
         // 会话刚变更：账号资料缓存失效，下次读
         // status 拿新登录态（调用方关页后 force）

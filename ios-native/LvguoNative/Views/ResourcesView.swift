@@ -1585,6 +1585,9 @@ enum LoginQrHintsScript {
             "refreshSelectors": hints.refreshSelectors,
             "expiredTexts": hints.expiredTexts,
             "successTexts": hints.successTexts,
+            // loginCss 登录弹窗放大样式表
+            // （1.0.6）：整段注入 style 元素
+            "loginCss": hints.loginCss,
             "pollIntervalMs": hints.pollIntervalMs,
         ]
         guard let data = try? JSONSerialization.data(
@@ -1665,7 +1668,18 @@ enum LoginQrHintsScript {
             var r=target.getBoundingClientRect();
             if(r.bottom<0||r.top>innerHeight)
               target.scrollIntoView({block:'center'});
-            target.click();
+            // 同安卓 390：登录组件常只认 pointer/
+            // touch 序列，裸 click 点了没反应
+            ['pointerdown','mousedown','touchstart',
+             'pointerup','mouseup','touchend','click']
+            .forEach(function(t){try{
+              var ev=t.indexOf('touch')===0
+                ?new Event(t,{bubbles:true,
+                  cancelable:true})
+                :new MouseEvent(t,{bubbles:true,
+                  cancelable:true});
+              target.dispatchEvent(ev);
+            }catch(e){}});
             return true;
           }catch(e){return false;}
         }
@@ -1701,43 +1715,246 @@ enum LoginQrHintsScript {
           return (texts||[]).some(function(t){
             return t&&body.indexOf(t)>=0;});
         }
+        function isBlankQr(el){
+          // 真检测（同安卓 390）：空白占位不算
+          // 二维码已调出——img 加载完无图/canvas
+          // 太小/同源 iframe 空文档都是假可见，
+          // 不能闩 qrSeen、不能停切扫码
+          try{
+            if(el.tagName==='IMG'
+               &&el.complete&&el.naturalWidth===0)
+              return true;
+            if(el.tagName==='CANVAS'
+               &&(el.width<40||el.height<40))
+              return true;
+            if(el.tagName==='IFRAME'){
+              try{
+                var d=el.contentDocument;
+                if(d&&d.body
+                   &&!(d.body.innerText||'').trim()
+                   &&!d.querySelector('canvas,img'))
+                  return true;
+              }catch(e){}
+            }
+            var inner=el.querySelector
+              ?el.querySelector('img,canvas'):null;
+            if(inner&&inner!==el)
+              return isBlankQr(inner);
+          }catch(e){}
+          return false;
+        }
+        function refreshBlank(el){
+          var now=Date.now();
+          if(now-(window.__lvguoQrBlankAt||0)<6000)
+            return;
+          window.__lvguoQrBlankAt=now;
+          var refresh=findFirst(
+            H.refreshSelectors,false);
+          if(refresh&&clickEl(refresh))return;
+          if(el.tagName==='IFRAME'&&el.src){
+            try{
+              var src=el.src;
+              el.src='about:blank';
+              setTimeout(function(){
+                try{el.src=src;}catch(e){}
+              },300);
+            }catch(e){}
+          }else if(el.tagName==='IMG'&&el.src){
+            try{
+              el.src=el.src
+                +(el.src.indexOf('?')>=0?'&':'?')
+                +'_lv='+now;
+            }catch(e){}
+          }
+        }
+        function genericQr(){
+          // 选择器全 miss 兜底（同安卓 390）：
+          // 近方形 img/canvas/iframe 且类名/id/
+          // src 带 qr/scan/ptlogin 特征取最大者
+          var best=null,bestScore=-1;
+          try{
+            document.querySelectorAll(
+              'canvas,img,iframe')
+            .forEach(function(el){
+              if(!visible(el))return;
+              var r=el.getBoundingClientRect();
+              if(r.width<50||r.height<50)return;
+              if(Math.abs(r.width-r.height)
+                 >Math.max(r.width,r.height)*0.4)
+                return;
+              var hint=String(el.className||'')+' '
+                +(el.id||'')+' '
+                +(el.getAttribute('src')||'')+' '
+                +((el.parentElement
+                  &&el.parentElement.className)||'');
+              if(!/qr|qrcode|scan|ptlogin|qrconnect/i
+                  .test(hint))return;
+              var sc=r.width*r.height;
+              if(sc>bestScore){
+                bestScore=sc;best=el;}
+            });
+          }catch(e){}
+          return best;
+        }
+        function hideAds(qr){
+          // VIP/广告/下载浮层盖屏（真机截图）：
+          // 只藏 fixed/absolute/高 z 层，且绝不
+          // 藏二维码的祖先/后代
+          var sels='[class*="vip"],[class*="VIP"],'
+            +'[class*="advert"],[class*="ad-pop"],'
+            +'[class*="pop-ad"],[class*="banner"],'
+            +'[class*="guide"],'
+            +'[class*="download-app"],'
+            +'[class*="app-download"],'
+            +'[class*="open-app"],[id*="banner"],'
+            +'[class*="toast"]';
+          try{
+            document.querySelectorAll(sels)
+            .forEach(function(el){
+              if(qr&&(el.contains(qr)
+                      ||qr.contains(el)))return;
+              var cs=getComputedStyle(el);
+              if(cs.position==='fixed'
+                 ||cs.position==='absolute'
+                 ||parseInt(cs.zIndex||'0',10)>=100)
+                el.style.setProperty(
+                  'display','none','important');
+            });
+          }catch(e){}
+        }
+        function closeBanners(){
+          var texts=['知道了','我知道了','跳过',
+            '暂不','以后再说','关闭广告'];
+          try{
+            document.querySelectorAll(
+              'div,span,a,button')
+            .forEach(function(el){
+              var t=(el.innerText||'').trim();
+              if(texts.indexOf(t)<0)return;
+              var r=el.getBoundingClientRect();
+              if(r.width<16||r.height<12
+                 ||r.width>240||r.height>90)return;
+              if(visible(el))clickEl(el);
+            });
+          }catch(e){}
+        }
+        function setImportant(el,prop,value){
+          try{el.style.setProperty(
+            prop,value,'important');}catch(e){}
+        }
         function enlarge(el){
+          // 同安卓 390 呈现：桌面站整页缩小、
+          // 登录框缩角落——viewport 拉回设备宽、
+          // 登录卡片钉屏中央铺满可用宽度、二维
+          // 码放大居中；每轮幂等重钉（页面重排
+          // 后不丢），不再 transform scale 一次
+          // 就闩死（祖先 overflow 会裁掉）
           if(!H.enlargeQr||!el)return;
           try{
-            if(el.dataset
-               &&el.dataset.lvguoQrEnlarged==='1')
-              return;
-            var r=el.getBoundingClientRect();
-            var target=Math.min(innerWidth*0.72,
-              innerHeight*0.55);
-            var scale=1;
-            if(r.width>0&&r.width<target*0.92)
-              scale=Math.min(target/r.width,2.4);
-            var st=el.style;
-            st.setProperty('position','relative',
-              'important');
-            st.setProperty('z-index','2147483000',
-              'important');
-            st.setProperty('background','#fff',
-              'important');
-            st.setProperty('border-radius','12px',
-              'important');
-            st.setProperty('box-shadow',
-              '0 8px 40px rgba(0,0,0,.35)','important');
-            if(el.tagName==='IMG'
-               ||el.tagName==='CANVAS')
-              st.setProperty('padding','10px',
-                'important');
-            if(scale>1.05){
-              st.setProperty('transform',
-                'scale('+scale.toFixed(3)+')',
-                'important');
-              st.setProperty('transform-origin',
-                'center center','important');
+            var meta=document.querySelector(
+              'meta[name="viewport"]');
+            if(!meta){
+              meta=document.createElement('meta');
+              meta.name='viewport';
+              (document.head
+                ||document.documentElement)
+                .appendChild(meta);
             }
-            if(el.dataset)
-              el.dataset.lvguoQrEnlarged='1';
-            el.scrollIntoView({block:'center'});
+            meta.setAttribute('content',
+              'width=device-width,initial-scale=1,'
+              +'maximum-scale=1');
+          }catch(e){}
+          closeBanners();
+          hideAds(el);
+          try{
+            var card=null,node=el.parentElement;
+            var depth=0;
+            while(node&&node!==document.body
+                  &&node!==document.documentElement
+                  &&depth<14){
+              depth++;
+              var r=node.getBoundingClientRect();
+              var txt=node.innerText||'';
+              if(r.width>=200&&r.height>=180
+                 &&/扫码|登录|二维码|微信|QQ/
+                   .test(txt))card=node;
+              node=node.parentElement;
+            }
+            if(!card)card=el.parentElement||el;
+            var anc=card.parentElement;
+            while(anc
+                  &&anc!==document.documentElement){
+              setImportant(anc,'transform','none');
+              setImportant(anc,'overflow','visible');
+              anc=anc.parentElement;
+            }
+            if(document.body){
+              setImportant(
+                document.body,'background','#111');
+              setImportant(
+                document.body,'overflow','hidden');
+            }
+            setImportant(card,'position','fixed');
+            setImportant(card,'left','50%');
+            setImportant(card,'top','50%');
+            setImportant(card,'transform',
+              'translate(-50%,-50%)');
+            setImportant(card,'width',
+              'min(94vw,440px)');
+            setImportant(card,'max-width','94vw');
+            setImportant(card,'max-height','94vh');
+            setImportant(card,'overflow-y','auto');
+            setImportant(card,'overflow-x','hidden');
+            setImportant(card,'margin','0');
+            setImportant(card,'background','#fff');
+            setImportant(card,'z-index','2147483647');
+            setImportant(card,'box-sizing',
+              'border-box');
+            var target=el;
+            if(el.tagName!=='IMG'
+               &&el.tagName!=='CANVAS'
+               &&el.tagName!=='IFRAME'){
+              var inner=el.querySelector(
+                'canvas,img,iframe');
+              if(inner)target=inner;
+            }
+            var size=Math.min(
+              Math.round(innerWidth*0.72),320);
+            setImportant(target,'width',size+'px');
+            // 腾讯 ptlogin iframe 内含扫码+切换
+            // 区，按 loginCss 的 420:520 比例给
+            // 高，方形会裁掉下半截
+            setImportant(target,'height',
+              target.tagName==='IFRAME'
+                ?Math.round(size*1.24)+'px'
+                :size+'px');
+            setImportant(target,'min-width',
+              size+'px');
+            setImportant(target,'display','block');
+            setImportant(target,'margin','12px auto');
+            setImportant(target,'object-fit',
+              'contain');
+            setImportant(target,'background','#fff');
+            setImportant(target,'transform','none');
+          }catch(e){}
+        }
+        function applyLoginCss(){
+          // 源给登录弹窗放大样式表整段注入
+          // style 元素（textContent 赋值不拼
+          // HTML）；幂等，页面改掉下一轮补回
+          if(!H.loginCss)return;
+          try{
+            var el=document.getElementById(
+              'lvguo-login-css');
+            if(!el){
+              el=document.createElement('style');
+              el.id='lvguo-login-css';
+              (document.head
+                ||document.documentElement)
+                .appendChild(el);
+            }
+            if(el.textContent!==H.loginCss)
+              el.textContent=H.loginCss;
           }catch(e){}
         }
         var qrSeen=false,qrAbsent=0,lastQrState=null;
@@ -1749,12 +1966,18 @@ enum LoginQrHintsScript {
         var startedAt=Date.now();
         function tick(){
           tickCount++;
+          applyLoginCss();
           var now=Date.now();
-          var qr=findFirst(H.qrSelectors,true);
+          var qr=findFirst(H.qrSelectors,true)
+            ||genericQr();
           var qrVisible=false;
           if(qr){
             var r=qr.getBoundingClientRect();
-            qrVisible=r.width>=40&&r.height>=40;
+            qrVisible=r.width>=40&&r.height>=40
+              &&!isBlankQr(qr);
+            if(!qrVisible
+               &&r.width>=40&&r.height>=40)
+              refreshBlank(qr);
           }
           if(qrVisible){
             qrSeen=true;qrAbsent=0;
@@ -1903,7 +2126,7 @@ struct ModuleLoginWebView: UIViewRepresentable {
                     context.coordinator,
                     name: "lvguoQrHints")
                 DiaryStore.shared.add(
-                    "登录二维码提示生效：平台 \(hints.platform.isEmpty ? session.accountId : hints.platform)，入口选择器 \(hints.loginTriggerSelectors.count)，扫码选择器 \(hints.loginMethodSelectors.count)，二维码选择器 \(hints.qrSelectors.count)，只观察不探活")
+                    "登录二维码提示生效：平台 \(hints.platform.isEmpty ? session.accountId : hints.platform)，入口选择器 \(hints.loginTriggerSelectors.count)，扫码选择器 \(hints.loginMethodSelectors.count)，二维码选择器 \(hints.qrSelectors.count)，整组证据 \(hints.requiredCookieGroups.count) 组，登录弹窗样式 \(hints.loginCss.isEmpty ? "无" : "有")，只观察不探活")
             }
         }
         let webView = WKWebView(
@@ -1955,6 +2178,14 @@ struct ModuleLoginWebView: UIViewRepresentable {
         private var baselineSuccessCookies:
             [String: String]?
         private var successCookieChanged = false
+        // 整组证据状态（1.0.7）：当前快照是否
+        // 任一 requiredCookieGroups 整组齐全、
+        // 基线时是否已齐全（残留会话防开页
+        // 即误判）、整组内 cookie 是否变化过
+        private var evidenceSatisfied = false
+        private var baselineEvidenceSatisfied = false
+        private var evidenceCookieChanged = false
+        private var loggedEvidence = false
         private var autoClosed = false
         private var loggedQrVisible = false
         private var loggedExpired = false
@@ -1979,20 +2210,53 @@ struct ModuleLoginWebView: UIViewRepresentable {
             }
         }
 
+        /// cookie 值是否真实令牌（与源
+        /// cookieValueReal 同口径）：空/占位值
+        /// 不算，main_login 是登录方式短串
+        /// （qq/weixin）门槛低，其余关键
+        /// cookie 是长令牌/ID；已过期不算
+        private func cookieValueReal(
+            _ cookie: HTTPCookie
+        ) -> Bool {
+            if let expires = cookie.expiresDate,
+               expires <= Date() {
+                return false
+            }
+            let value = cookie.value.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            let lower = value.lowercased()
+            if value.isEmpty
+                || ["0", "-1", "null", "undefined",
+                    "false", "deleted", "none"]
+                    .contains(lower) {
+                return false
+            }
+            return cookie.name == "main_login"
+                ? value.count >= 2
+                : value.count >= 6
+        }
+
         private func evaluateSuccessCookies(
             _ all: [HTTPCookie]
         ) {
             guard let hints = qrHints,
                   !hints.successCookieNames.isEmpty
+                    || hints
+                        .requiredCookieGroupsDeclared
             else { return }
+            // 跟踪名 = 成功候选 ∪ 整组全部名字
+            let trackedNames = Set(
+                hints.successCookieNames
+                    + hints.requiredCookieGroups
+                        .flatMap { $0 })
             let domains = session.cookieDomains.map {
                 $0.lowercased().trimmingCharacters(
                     in: CharacterSet(charactersIn: "."))
             }.filter { !$0.isEmpty }
             var current: [String: String] = [:]
+            var realNames = Set<String>()
             for cookie in all
-            where hints.successCookieNames
-                .contains(cookie.name) {
+            where trackedNames.contains(cookie.name) {
                 let domain = cookie.domain.lowercased()
                     .trimmingCharacters(
                         in: CharacterSet(charactersIn: "."))
@@ -2012,16 +2276,52 @@ struct ModuleLoginWebView: UIViewRepresentable {
                 }
                 current[cookie.name + "|" + domain]
                     = cookie.value
+                if cookieValueReal(cookie) {
+                    realNames.insert(cookie.name)
+                }
             }
+            // 整组证据：任一组全部名字都有真实
+            // 值在位才成立，单个关键 cookie 或
+            // 设备 cookie 出现不算（1.0.7）
+            let satisfied = hints
+                .requiredCookieGroups.contains {
+                    !$0.isEmpty
+                        && $0.allSatisfy(
+                            realNames.contains)
+                }
             guard let baseline = baselineSuccessCookies
             else {
                 baselineSuccessCookies = current
+                baselineEvidenceSatisfied = satisfied
+                evidenceSatisfied = satisfied
                 return
             }
-            if current.contains(where: {
-                baseline[$0.key] != $0.value
-            }) {
+            evidenceSatisfied = satisfied
+            if satisfied, !loggedEvidence {
+                loggedEvidence = true
+                DiaryStore.shared.add(
+                    "登录关键 cookie 整组证据齐全（平台 \(hints.platform.isEmpty ? session.accountId : hints.platform)），可判登录成功")
+            }
+            let requiredNames = Set(
+                hints.requiredCookieGroups
+                    .flatMap { $0 })
+            var changed = false
+            for (key, value) in current
+            where baseline[key] != value {
+                changed = true
+                let name = String(
+                    key.split(separator: "|")
+                        .first ?? "")
+                if requiredNames.contains(name) {
+                    evidenceCookieChanged = true
+                }
+            }
+            if changed {
                 successCookieChanged = true
+            }
+            // 证据新成立（基线未齐→现在齐）也
+            // 要复核自动关页，不等下一次变化
+            if changed || satisfied {
                 evaluateAutoSuccess()
             }
         }
@@ -2030,23 +2330,44 @@ struct ModuleLoginWebView: UIViewRepresentable {
             guard !autoClosed, qrSeen,
                   onAutoSuccess != nil
             else { return }
-            let cookiePath = successCookieChanged
-                && qrGoneAfterSeen
-                && (qrSeenAt.map {
-                    Date().timeIntervalSince($0) > 4
-                } ?? false)
-            // 成功文案只作触发复核：须与成功
-            // cookie 变化或二维码消失互证才关页，
-            // 不凭页面一句话交付会话（防误判/
-            // 页面脚本伪造成功消息）
-            let textPath = successTextSeen
-                && (successCookieChanged
-                    || qrGoneAfterSeen)
-            guard textPath || cookiePath
-            else { return }
+            let qrLongEnough = qrSeenAt.map {
+                Date().timeIntervalSince($0) > 4
+            } ?? false
+            if qrHints?.requiredCookieGroupsDeclared
+                == true {
+                // 整组证据口径（1.0.7）：关键
+                // cookie 任一整组齐全是必要条件，
+                // 单个 cookie 变化/成功文案/二维
+                // 码消失都不能单独判成功关页；
+                // 证据齐全后还须互证——成功文案
+                // 出现，或二维码消失且见码已超
+                // 4 秒，或证据是扫码后新成立的
+                // （基线未齐）。基线已齐的残留
+                // 会话不凭存在即关页
+                let corroborated = successTextSeen
+                    || (qrGoneAfterSeen
+                        && qrLongEnough)
+                    || (!baselineEvidenceSatisfied
+                        && qrLongEnough)
+                guard evidenceSatisfied, corroborated
+                else { return }
+            } else {
+                let cookiePath = successCookieChanged
+                    && qrGoneAfterSeen
+                    && qrLongEnough
+                // 成功文案只作触发复核：须与成功
+                // cookie 变化或二维码消失互证才
+                // 关页，不凭页面一句话交付会话
+                // （防误判/页面脚本伪造成功消息）
+                let textPath = successTextSeen
+                    && (successCookieChanged
+                        || qrGoneAfterSeen)
+                guard textPath || cookiePath
+                else { return }
+            }
             autoClosed = true
             DiaryStore.shared.add(
-                "登录二维码扫码成功判定成立（成功文案 \(successTextSeen)，成功 cookie 变化 \(successCookieChanged)，二维码已消失 \(qrGoneAfterSeen)），自动关页交 pullSession")
+                "登录二维码扫码成功判定成立（成功文案 \(successTextSeen)，成功 cookie 变化 \(successCookieChanged)，整组证据 \(evidenceSatisfied)，整组 cookie 变化 \(evidenceCookieChanged)，二维码已消失 \(qrGoneAfterSeen)），自动关页交 pullSession")
             // 先等最后一批 cookie 进快照再关页，
             // 防 pullSession 交回半截会话
             if let cookieStore {

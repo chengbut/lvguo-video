@@ -138,6 +138,12 @@ enum WebNativeHintsScript {
             "playerSelectors": hints.playerSelectors,
             "videoSelectors": hints.videoSelectors,
             "closeSelectors": hints.closeSelectors,
+            // fillCss 铺满样式表（1.0.6）：需重登
+            // 时不注入，播放器 fixed 铺满会盖住
+            // 登录入口/付费墙；embed 无边框照常
+            // 注入（正是防缩角落的主场景）
+            "fillCss": target.needsRelogin
+                ? "" : hints.fillCss,
             // 登录失效时不藏边框/不全屏/不锁滚动，
             // 登录入口与付费墙不能被压在播放器下；
             // 只保留自动播放尝试
@@ -201,9 +207,118 @@ enum WebNativeHintsScript {
             &&st.visibility!=='hidden'
             &&st.opacity!=='0'
             &&st.pointerEvents!=='none';}
-        function clickEl(el){try{el.click();return true;}
-          catch(e){return false;}}
+        function clickEl(el){
+          // 同安卓 390：txp 控件常只认 pointer/
+          // touch 序列，裸 click 点了没反应
+          try{
+            ['pointerdown','mousedown','touchstart',
+             'pointerup','mouseup','touchend','click']
+            .forEach(function(t){try{
+              var ev=t.indexOf('touch')===0
+                ?new Event(t,{bubbles:true,
+                  cancelable:true})
+                :new MouseEvent(t,{bubbles:true,
+                  cancelable:true});
+              el.dispatchEvent(ev);
+            }catch(e){}});
+            return true;
+          }catch(e){
+            try{el.click();return true;}
+            catch(e2){return false;}
+          }
+        }
+        function applyFillCss(){
+          // 源给铺满样式表整段注入 style 元素
+          // （textContent 赋值不拼 HTML）；幂等：
+          // 已注入同内容不重复写，页面改掉
+          // 样式表时下一轮补回
+          if(!H.fillCss)return;
+          try{
+            var el=document.getElementById(
+              'lvguo-fill-css');
+            if(!el){
+              el=document.createElement('style');
+              el.id='lvguo-fill-css';
+              (document.head
+                ||document.documentElement)
+                .appendChild(el);
+            }
+            if(el.textContent!==H.fillCss)
+              el.textContent=H.fillCss;
+          }catch(e){}
+        }
+        var lastResizeAt=0;
+        function fillGeneric(){
+          // 腾讯 txp 小窗展开（同安卓 390）：内层
+          // 容器/iframe 强制铺满清 max，video 祖先
+          // 清 mini/小窗类名与 transform 钉死，
+          // 尺寸变了发 resize 让 txp 按新容器重排
+          try{
+            var css='.txp_video_container,.txp_video,'
+              +'.txp_player,.main-player-wrapper,'
+              +'.main-player-container,.container-player,'
+              +'#player{width:100%!important;'
+              +'height:100%!important;'
+              +'max-width:none!important;'
+              +'max-height:none!important;'
+              +'margin:0!important}';
+            var el=document.getElementById(
+              'lvguo-generic-fill');
+            if(!el){
+              el=document.createElement('style');
+              el.id='lvguo-generic-fill';
+              (document.head
+                ||document.documentElement)
+                .appendChild(el);
+            }
+            if(el.textContent!==css)el.textContent=css;
+            document.querySelectorAll('iframe')
+              .forEach(function(fr){
+                var r=fr.getBoundingClientRect();
+                if(r.width>40&&r.height>40){
+                  fr.style.setProperty(
+                    'width','100%','important');
+                  fr.style.setProperty(
+                    'height','100%','important');
+                  fr.style.setProperty(
+                    'border','0','important');
+                }
+              });
+            var v=videoEl();
+            if(v){
+              var n=v.parentElement,hops=0;
+              while(n&&n!==document.body
+                    &&n!==document.documentElement
+                    &&hops<10){
+                hops++;
+                try{
+                  if(typeof n.className==='string'
+                     &&/mini|small|float|pip|corner/i
+                       .test(n.className)){
+                    n.className=n.className.replace(
+                      /\S*(mini|small|float|pip|corner)\S*/gi,
+                      '');
+                  }
+                }catch(e){}
+                n.style.setProperty(
+                  'max-width','none','important');
+                n.style.setProperty(
+                  'max-height','none','important');
+                n.style.setProperty(
+                  'transform','none','important');
+                n=n.parentElement;
+              }
+              if(Date.now()-lastResizeAt>1500){
+                lastResizeAt=Date.now();
+                window.dispatchEvent(
+                  new Event('resize'));
+              }
+            }
+          }catch(e){}
+        }
         function applyCSS(){
+          applyFillCss();
+          if(!H.needsRelogin)fillGeneric();
           if(!H.hideChrome&&!H.lockScroll
              &&!H.fullscreen)return;
           // inline style 逐元素设，不拼样式表文本
@@ -232,10 +347,11 @@ enum WebNativeHintsScript {
               el.style.setProperty(
                 'display','none','important');
             }catch(e){}});
-          // embed 官方播放器本身铺满：不 fixed
-          // 重排容器（控件绝对定位会被打乱），
-          // 只给 video 本体 100%（见下）
-          if(!B&&(H.hideChrome||H.fullscreen))
+          // 同安卓 390 真机结论：embed 也要铺满
+          // ——txp 内层容器按原始尺寸钉死缩在
+          // 角落，只靠 fillCss（旧源无）不够；
+          // 播放器 fixed 铺满+video 100% 通用兜底
+          if(H.hideChrome||H.fullscreen||B)
           q(H.playerSelectors).forEach(function(el){
             try{
               var st=el.style;
@@ -248,7 +364,7 @@ enum WebNativeHintsScript {
               st.setProperty('z-index','2147483000','important');
               st.setProperty('background','#000','important');
             }catch(e){}});
-          if(!B)q(H.videoSelectors).forEach(function(el){
+          q(H.videoSelectors).forEach(function(el){
             try{
               if(el.tagName!=='VIDEO')return;
               el.style.setProperty(
@@ -262,9 +378,13 @@ enum WebNativeHintsScript {
             }catch(e){}});
         }
         var wasPlaying=false,userPaused=false;
-        var qualityClickAt=0;
+        var qualityClickAt=0,playingReported=false;
         document.addEventListener('playing',function(){
-          wasPlaying=true;userPaused=false;},true);
+          wasPlaying=true;userPaused=false;
+          if(!playingReported){
+            playingReported=true;
+            report('playing','');
+          }},true);
         document.addEventListener('pause',function(e){
           var v=e.target;
           // 切清晰度后 2 秒内的 pause 是换档不是
@@ -277,7 +397,26 @@ enum WebNativeHintsScript {
           var vs=q(H.videoSelectors);
           for(var i=0;i<vs.length;i++){
             if(vs[i].tagName==='VIDEO')return vs[i];}
-          return document.querySelector('video');
+          var all=document.querySelectorAll('video');
+          var best=null,bestArea=-1;
+          all.forEach(function(v){
+            var r=v.getBoundingClientRect();
+            var a=r.width*r.height
+              +(v.paused?0:100000000);
+            if(a>bestArea){bestArea=a;best=v;}
+          });
+          if(best)return best;
+          // video 藏同源 iframe 里（腾讯 txp）进去
+          // 找；跨域取不到靠 fillGeneric 放大 iframe
+          var frames=document.querySelectorAll('iframe');
+          for(var j=0;j<frames.length;j++){
+            try{
+              var fd=frames[j].contentDocument;
+              var fv=fd&&fd.querySelector('video');
+              if(fv)return fv;
+            }catch(e){}
+          }
+          return null;
         }
         function closePopups(){
           if(B||H.needsRelogin||tick>30)return;
@@ -301,12 +440,27 @@ enum WebNativeHintsScript {
           try{var pr=v.play();
             if(pr&&pr.catch)pr.catch(function(){});
           }catch(e){}
-          if(v.paused&&playClicks<6
-             &&Date.now()-lastPlayClickAt>2000){
+          if(v.paused&&playClicks<8
+             &&Date.now()-lastPlayClickAt>900){
             var btns=q(H.playSelectors).filter(visible);
             if(btns.length&&clickEl(btns[0])){
               playClicks++;
-              lastPlayClickAt=Date.now();}
+              lastPlayClickAt=Date.now();
+              return;
+            }
+            // 同安卓 390：选择器全 miss 点播放器
+            // 中央（大播放钮/封面层常只认中央点按）
+            var box=q(H.playerSelectors)
+              .filter(visible)[0]||v;
+            var r=box.getBoundingClientRect();
+            if(r.width>80&&r.height>60){
+              var hit=document.elementFromPoint(
+                r.left+r.width/2,r.top+r.height/2);
+              if(hit&&clickEl(hit)){
+                playClicks++;
+                lastPlayClickAt=Date.now();
+              }
+            }
           }
         }
         var qualityDone=false,qualityRounds=0;
@@ -357,15 +511,49 @@ enum WebNativeHintsScript {
           return false;
         }
         function tryQuality(){
-          if(qualityDone||qualityRounds>=3)return;
+          if(qualityDone||qualityRounds>=6)return;
           if(!(H.qualityLabels||[]).length){
             qualityDone=true;return;}
           qualityRounds++;
           var items=q(H.qualityItemSelectors)
             .filter(visible);
+          if(!items.length){
+            // 通用兜底（同安卓 390）：播放器内
+            // 短文案清晰度档位元素
+            var scope=q(H.playerSelectors)
+              .filter(visible)[0]||document;
+            try{
+              scope.querySelectorAll(
+                'li,button,div,span,a')
+              .forEach(function(el){
+                if(items.length>=80)return;
+                var t=(el.textContent||'').trim();
+                if(t&&t.length<=20&&visible(el)
+                   &&/4K|臻彩|蓝光|1080|超清|720|高清|流畅|标清/
+                     .test(t)
+                   &&q(H.qualitySelectors)
+                     .indexOf(el)<0)items.push(el);
+              });
+            }catch(e){}
+          }
           if(items.length&&pickQuality(items))return;
           var btn=q(H.qualitySelectors)
             .filter(visible)[0];
+          if(!btn){
+            var scope2=q(H.playerSelectors)
+              .filter(visible)[0]||document;
+            try{
+              var cands=scope2.querySelectorAll(
+                'button,div,span,a,li');
+              for(var ci=0;ci<cands.length;ci++){
+                var ct=(cands[ci].textContent||'')
+                  .trim();
+                if(ct.length<=12&&visible(cands[ci])
+                   &&/清晰度|画质|quality|1080P|720P|超清|高清|蓝光/i
+                     .test(ct)){btn=cands[ci];break;}
+              }
+            }catch(e){}
+          }
           if(!btn)return;
           if(!clickEl(btn))return;
           setTimeout(function(){
@@ -373,12 +561,12 @@ enum WebNativeHintsScript {
               .filter(visible);
             if(!pickQuality(opened)){
               clickEl(btn);}
-          },700);
+          },400);
         }
         var fsDone=false;
         function tryFullscreen(){
           if(!H.fullscreen||fsDone||userPaused)return;
-          if(!qualityDone&&qualityRounds<3)return;
+          if(!qualityDone&&qualityRounds<2)return;
           var v=videoEl();
           if(!v||v.paused||v.ended)return;
           fsDone=true;
@@ -428,12 +616,15 @@ enum WebNativeHintsScript {
         var tick=0;
         var timer=setInterval(function(){
           tick++;applyCSS();closePopups();tryPlay();
-          if(tick===4||tick===10||tick===20){
-            tryQuality();}
-          if(tick>=8)tryFullscreen();
-          if(tick>=60){clearInterval(timer);
+          // 同安卓 390 节奏：400ms 轮询，一播就
+          // 选最高清（不等固定秒数），选完/试满
+          // 2 轮即全屏，加载快不干等
+          if(wasPlaying)tryQuality();
+          else if(tick===6||tick===15)tryQuality();
+          if(wasPlaying)tryFullscreen();
+          if(tick>=75){clearInterval(timer);
             if(observer)observer.disconnect();}
-        },500);
+        },400);
         }catch(e){}})();
         """#
         return template.replacingOccurrences(
@@ -589,6 +780,20 @@ struct WebPlaybackView: View {
                     onFallback: {
                         showToast(
                             "无边框播放失败，已切原播放页")
+                    },
+                    onPlaying: {
+                        // 真开始播才撤转圈+藏顶栏
+                        // （同安卓 390），只剩画面
+                        loading = false
+                        if autoHideChrome {
+                            withAnimation(
+                                .easeInOut(duration: 0.25)
+                            ) { showChrome = false }
+                        }
+                    },
+                    onStalled: {
+                        showToast(
+                            "加载较慢，可点顶部刷新重试")
                     })
                 if loading, errorText == nil {
                     ProgressView()
@@ -765,6 +970,8 @@ private struct WebPlaybackWebView: UIViewRepresentable {
     let onError: (String?) -> Void
     var onBlockedScheme: () -> Void = {}
     var onFallback: () -> Void = {}
+    var onPlaying: () -> Void = {}
+    var onStalled: () -> Void = {}
 
     var effectiveHints: WebNativeHints? {
         target.effectiveHints
@@ -775,6 +982,8 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             onLoading: onLoading, onError: onError)
         coordinator.onBlockedScheme = onBlockedScheme
         coordinator.onFallback = onFallback
+        coordinator.onPlaying = onPlaying
+        coordinator.onStalled = onStalled
         coordinator.fallbackURL = target.fallbackURL
         coordinator.route = target.route
         coordinator.needsRelogin = target.needsRelogin
@@ -812,7 +1021,14 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             // sessionWarm 靠与登录共用的持久化
             // cookie 库天然满足（只注入不探活，
             // 宿主不后台校验登录态）
-            WebPreconnect.warm(urls: hints.preloadUrls)
+            // 主路线/回退原页域名一并预热（同安卓
+            // 390），不只 hints 给的 origin
+            WebPreconnect.warm(
+                urls: hints.preloadUrls
+                    + [target.url.absoluteString]
+                    + (target.fallbackURL.map {
+                        [$0.absoluteString]
+                    } ?? []))
             DiaryStore.shared.add(
                 "内嵌网页原生化："
                     + (hints.platform.isEmpty
@@ -847,6 +1063,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         webView.scrollView.backgroundColor = .black
         context.coordinator.webView = webView
         context.coordinator.loadedToken = reloadToken
+        context.coordinator.noteLoadStarted()
         webView.load(URLRequest(url: target.url))
         return webView
     }
@@ -856,6 +1073,8 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         context.coordinator.onError = onError
         context.coordinator.onBlockedScheme = onBlockedScheme
         context.coordinator.onFallback = onFallback
+        context.coordinator.onPlaying = onPlaying
+        context.coordinator.onStalled = onStalled
         if context.coordinator.loadedToken != reloadToken {
             context.coordinator.loadedToken = reloadToken
             // 刷新后自动播放兜底要能重新注入，
@@ -891,6 +1110,13 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         var onError: (String?) -> Void
         var onBlockedScheme: () -> Void = {}
         var onFallback: () -> Void = {}
+        var onPlaying: () -> Void = {}
+        var onStalled: () -> Void = {}
+        /// 真开始播（JS playing 事件）：卡死看守
+        /// 与耗时日记据此判定，不拿 didFinish 冒充
+        private var playingSeen = false
+        private var loadStartedAt = Date()
+        private var stallToken = 0
         /// 无边框主路线回退（1.0.4）：只回退一次，
         /// 回退页再失败摆错误页重试，不来回跳
         var fallbackURL: URL?
@@ -925,6 +1151,17 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             let detail = String(
                 (body["detail"] as? String ?? "")
                     .prefix(40))
+            if event == "playing" {
+                if !playingSeen {
+                    playingSeen = true
+                    DiaryStore.shared.add(
+                        "内嵌网页播放已开始："
+                            + "\(route.isEmpty ? "主" : route)路线"
+                            + " 耗时\(Int(Date().timeIntervalSince(loadStartedAt) * 1000))ms")
+                    onPlaying()
+                }
+                return
+            }
             guard event == "quality"
                     || event == "fullscreen"
             else { return }
@@ -940,6 +1177,51 @@ private struct WebPlaybackWebView: UIViewRepresentable {
         func noteManualReload() {
             autoplayInjected = false
             watchdogToken += 1
+            noteLoadStarted()
+        }
+
+        /// 卡死快速兜底（同安卓 390，真机腾讯卡
+        /// 黑屏长等）：主路线 9 秒未真开始播直接
+        /// 切原页，不等无-video 看守的 15 秒；
+        /// 无回退/已回退 16 秒未播轻提示可刷新。
+        /// 需重登不切页（用户可能正在页内登录）
+        func noteLoadStarted() {
+            playingSeen = false
+            loadStartedAt = Date()
+            stallToken += 1
+            // 无 hints 没注入 playing 回报脚本，
+            // playingSeen 永假，看守会误切/误报；
+            // 旧源维持 didFinish 撤转圈旧行为
+            guard hasNativeHints else { return }
+            let token = stallToken
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 9
+            ) { [weak self] in
+                guard let self,
+                      token == self.stallToken,
+                      !self.playingSeen,
+                      !self.needsRelogin,
+                      let webView = self.webView
+                else { return }
+                if self.tryFallback(
+                    webView, reason: "9秒未开始播放",
+                    fromWatchdog: true) {
+                    return
+                }
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 7
+                ) { [weak self] in
+                    guard let self,
+                          token == self.stallToken,
+                          !self.playingSeen
+                    else { return }
+                    DiaryStore.shared.add(
+                        "内嵌网页播放16秒未开始播放，"
+                            + "提示可刷新")
+                    self.onLoading(false)
+                    self.onStalled()
+                }
+            }
         }
 
         init(onLoading: @escaping (Bool) -> Void,
@@ -993,6 +1275,7 @@ private struct WebPlaybackWebView: UIViewRepresentable {
             fallbackTried = true
             watchdogToken += 1
             autoplayInjected = false
+            noteLoadStarted()
             DiaryStore.shared.add(
                 "内嵌网页播放：\(route.isEmpty ? "主" : route)"
                     + "路线\(reason)，回退原官方播放页 "

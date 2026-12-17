@@ -281,7 +281,10 @@ struct DramaDetailView: View {
         followBusy = true
         followToken += 1
         let token = followToken
-        let target = !(followState ?? isFavorite)
+        // 追剧与收藏独立（取消追剧不删收藏）：状态
+        // 未知时不拿收藏态冒充追剧态——只收藏没
+        // 追剧的剧旧版会误发取消追剧
+        let target = !(followState ?? false)
         let drama = displayDrama
         let itemId = activeItem.id
         let episode = historyEntry?.episodeNumber ?? 0
@@ -298,27 +301,31 @@ struct DramaDetailView: View {
                 }
                 return
             }
-            // 角标刷新不阻塞追剧钮：setFollow 已
-            // 落地，followList 挪后台（旧版串行等
-            // 它回来才解锁按钮）；新一轮操作已开始
-            // 时旧角标结果不写，免覆盖更新的计数
-            Task { @MainActor in
-                if let result = await provider.followList(
-                    force: false
-                ), token == followToken {
-                    FollowBadgeStore.shared.updateCount =
-                        result.updateCount
-                }
-            }
+            // 角标不在此刷新：追剧不使用源隔离，
+            // 单源 followList 的计数覆盖会抹掉其它
+            // 源的更新数；合并计数由追剧页全源拉取
+            // 时重算（进追剧页即刷新）
+            // 追剧同时加入收藏，取消追剧不删收藏：
+            // 只在 followed=true 时落收藏。收藏按
+            // 源隔离、按当前源记：id/source 归一到
+            // 当前源，不串到剧目自带的其它源记录
+            var favoriteDrama = drama
+            favoriteDrama.source = provider.manifest.id
+            favoriteDrama.id =
+                "\(provider.manifest.id):\(drama.sourceId)"
             guard activeItem.id == itemId else {
-                // 收藏同步按捕获的旧季剧目落目标值，
+                // 切季后按捕获的旧季剧目落收藏，
                 // 不碰当前季星标
-                applyFavorite(drama: drama, target: followed)
+                if followed {
+                    applyFavorite(drama: favoriteDrama, target: true)
+                }
                 return
             }
             followState = followed
             followLoadFailed = false
-            applyFavorite(drama: drama, target: followed)
+            if followed {
+                applyFavorite(drama: favoriteDrama, target: true)
+            }
         }
     }
 
@@ -327,12 +334,17 @@ struct DramaDetailView: View {
         // 每处引用都重算合并、navigationTitle 再算一
         // 遍，body 每次重算付十来次结构体合并
         let drama = displayDrama
+        // 选集派生只算一遍往下传（见 EpisodeDerived）：
+        // 短视频详情无选集，不扫集表
+        let derived = shortVideoDetail
+            ? EpisodeDerived() : makeEpisodeDerived()
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 header(drama: drama)
                 if !shortVideoDetail,
-                   seasons.count >= 2 || chapterSeasons.count > 1 {
-                    seasonPicker
+                   seasons.count >= 2
+                    || derived.chapterSeasons.count > 1 {
+                    seasonPicker(derived)
                 }
                 if let errorText {
                     errorNotice(errorText)
@@ -346,22 +358,19 @@ struct DramaDetailView: View {
                     // 按钮取址，不呈现集数列表
                     EmptyView()
                 } else if loading && chapters.isEmpty {
+                    // 骨架→选集原位瞬切（同步安卓 390）：
+                    // 旧版整组 30 颗玻璃格 0.22 秒交叉
+                    // 淡入，逐帧重绘显卡顿；骨架与真格
+                    // 同几何，瞬切不跳版
                     episodeSkeleton
-                        .transition(.opacity)
                 } else {
-                    episodeList
+                    episodeList(derived)
                         .id(activeItem.id)
-                        .transition(.opacity)
                 }
             }
             .padding()
             // 短视频详情关闭钮悬浮占位，头部卡不被压
             .padding(.top, shortVideoDetail ? 36 : 0)
-            .animation(
-                GlassAnim.fade,
-                value: loading && chapters.isEmpty
-            )
-            .animation(GlassAnim.fade, value: activeItem.id)
         }
         .navigationTitle(shortVideoDetail ? "" : drama.title)
         .navigationBarTitleDisplayMode(.inline)
@@ -818,6 +827,93 @@ struct DramaDetailView: View {
         }
     }
 
+    /// 选集派生快照（同步安卓 390 选集不卡）：body
+    /// 每次重算只扫一遍 chapters 派生全部选集数据，
+    /// 再往下传。旧版 chapterSeasons/extra/effective/
+    /// visible/groupLabel 各是计算属性，body 条件、
+    /// 选季行每颗胶囊、分组行每颗胶囊各触发一轮全
+    /// 量扫描（每集读 raw 字典五键 + 标签归一），百
+    /// 集剧一次 body 重算几十轮扫描，点分组/选季先
+    /// 卡在派生上才轮到网格更新。口径与各计算属性
+    /// 逐项一致（归一去重、跨条目去重、有效季回落、
+    /// 可见下标保留原下标、30 集一组标签）
+    private struct EpisodeDerived {
+        var chapterSeasons: [String] = []
+        var extraChapterSeasons: [String] = []
+        var effectiveChapterSeason: String = ""
+        var visibleIndices: [Int] = []
+        var groupLabels: [String] = []
+    }
+
+    private func makeEpisodeDerived() -> EpisodeDerived {
+        var derived = EpisodeDerived()
+        // 单遍：每集季标签与归一键只算一次，后面
+        // 分组/有效季/可见筛选全部复用
+        var keys: [String] = []
+        keys.reserveCapacity(chapters.count)
+        var seenKeys: Set<String> = []
+        for chapter in chapters {
+            let label = chapterSeasonLabel(chapter)
+            let key = label.isEmpty
+                ? "" : normalizedSeasonKey(label)
+            keys.append(key)
+            if !label.isEmpty,
+               seenKeys.insert(key).inserted {
+                derived.chapterSeasons.append(label)
+            }
+        }
+        if derived.chapterSeasons.count > 1 {
+            var crossKeys = Set(
+                seasons.map { "season:\($0.season)" })
+            for entry in seasons {
+                crossKeys.insert(
+                    normalizedSeasonKey(entry.label))
+            }
+            derived.extraChapterSeasons =
+                derived.chapterSeasons.filter {
+                    !crossKeys.contains(
+                        normalizedSeasonKey($0))
+                }
+            let selectedKey =
+                normalizedSeasonKey(chapterSeason)
+            if !chapterSeason.isEmpty,
+               let match = derived.chapterSeasons
+                   .first(where: {
+                       normalizedSeasonKey($0)
+                           == selectedKey
+                   }) {
+                derived.effectiveChapterSeason = match
+            } else {
+                derived.effectiveChapterSeason =
+                    derived.chapterSeasons.first ?? ""
+            }
+            let seasonKey = normalizedSeasonKey(
+                derived.effectiveChapterSeason)
+            derived.visibleIndices =
+                chapters.indices.filter {
+                    keys[$0] == seasonKey
+                }
+        } else {
+            derived.effectiveChapterSeason =
+                derived.chapterSeasons.first ?? ""
+            derived.visibleIndices = Array(chapters.indices)
+        }
+        // 分组标签从可见下标直接切（旧版 groupLabel
+        // 每颗胶囊重算一遍 visibleChapterIndices）
+        let visible = derived.visibleIndices
+        var start = 0
+        while start < visible.count {
+            let end = min(
+                visible.count, start + Self.groupSize) - 1
+            let first = chapters[visible[start]].episodeLabel
+            let last = chapters[visible[end]].episodeLabel
+            derived.groupLabels.append(
+                first == last ? first : "\(first)-\(last)")
+            start += Self.groupSize
+        }
+        return derived
+    }
+
     /// 详情到集后对齐选季与分组：续播集所在章节季先
     /// 选中、分组停在续播集那组（无续播停第一组）
     private func alignSeasonSelectionToResume() {
@@ -844,7 +940,9 @@ struct DramaDetailView: View {
     /// 选季行（修复轮 30）：同系列各季合成一页，点任
     /// 意一季在本页内换季（重拉该季详情与选集），不
     /// 用退回列表再找。当前季按条目 id 对号高亮
-    private var seasonPicker: some View {
+    private func seasonPicker(
+        _ derived: EpisodeDerived
+    ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("选季")
                 .font(.subheadline.weight(.semibold))
@@ -876,7 +974,7 @@ struct DramaDetailView: View {
                     }
                     // 章节季补在同一行（安卓 330 整合）：
                     // 点选只筛本条目集数，不换条目
-                    ForEach(extraChapterSeasons, id: \.self) { label in
+                    ForEach(derived.extraChapterSeasons, id: \.self) { label in
                         Button {
                             Haptics.selection()
                             manualSeasonSelection = true
@@ -885,7 +983,7 @@ struct DramaDetailView: View {
                         } label: {
                             Text(label)
                                 .font(.footnote.weight(
-                                    label == effectiveChapterSeason
+                                    label == derived.effectiveChapterSeason
                                         ? .semibold : .regular
                                 ))
                                 .padding(.horizontal, 12)
@@ -894,7 +992,7 @@ struct DramaDetailView: View {
                         }
                         .buttonStyle(.plain)
                         .glassEffect(
-                            label == effectiveChapterSeason
+                            label == derived.effectiveChapterSeason
                                 ? .regular.tint(.white.opacity(0.35))
                                 : .regular,
                             in: Capsule()
@@ -1195,38 +1293,27 @@ struct DramaDetailView: View {
     /// 每组集数（对齐 Flutter episodeGroupSize = 30）
     private static let groupSize = 30
 
-    private var groupCount: Int {
-        (visibleChapterIndices.count + Self.groupSize - 1)
-            / Self.groupSize
-    }
-
-    private func groupLabel(_ group: Int) -> String {
-        let visible = visibleChapterIndices
-        let start = group * Self.groupSize
-        let end = min(visible.count, start + Self.groupSize) - 1
-        guard visible.indices.contains(start),
-              visible.indices.contains(end) else {
-            return ""
-        }
-        let first = chapters[visible[start]].episodeLabel
-        let last = chapters[visible[end]].episodeLabel
-        return first == last ? first : "\(first)-\(last)"
-    }
-
-    private var episodeList: some View {
+    /// 选集列表只吃 body 算好的派生快照，不再在
+    /// 渲染里触发任何全量扫描（见 EpisodeDerived）
+    private func episodeList(
+        _ derived: EpisodeDerived
+    ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(downloadMode ? "点选要下载的集数（\(chapters.count)）" : "选集（\(chapters.count)）")
                 .font(.subheadline.weight(.semibold))
-            if groupCount > 1 {
+            if derived.groupLabels.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 8) {
-                        ForEach(0..<groupCount, id: \.self) { group in
+                        ForEach(
+                            Array(derived.groupLabels.enumerated()),
+                            id: \.offset
+                        ) { group, label in
                             Button {
                                 Haptics.selection()
                                 manualSeasonSelection = true
                                 selectedGroup = group
                             } label: {
-                                Text(groupLabel(group))
+                                Text(label)
                                     .font(.footnote.weight(
                                         selectedGroup == group ? .semibold : .regular
                                     ))
@@ -1246,8 +1333,11 @@ struct DramaDetailView: View {
                     .padding(.vertical, 2)
                 }
             }
-            let visible = visibleChapterIndices
-            let start = min(selectedGroup, max(0, groupCount - 1)) * Self.groupSize
+            let visible = derived.visibleIndices
+            let start = min(
+                selectedGroup,
+                max(0, derived.groupLabels.count - 1)
+            ) * Self.groupSize
             let end = min(visible.count, start + Self.groupSize)
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: 76), spacing: 10)],
@@ -1340,9 +1430,11 @@ struct DramaDetailView: View {
                 spacing: 10
             ) {
                 ForEach(0..<12, id: \.self) { _ in
+                    // 与真格同高 44（旧版 38，到货整组
+                    // 长高 6pt 跳版，同步安卓 390 同几何）
                     RoundedRectangle(cornerRadius: 12)
                         .fill(.quaternary)
-                        .frame(height: 38)
+                        .frame(height: 44)
                 }
             }
         }
@@ -1497,7 +1589,11 @@ struct DramaDetailView: View {
         session.canNext = !shortVideoDetail
             && startIndex < sessionChapters.count - 1
         session.displayTitle = displayDrama.title
-        session.coverURL = displayDrama.coverURL
+        // 会话封面用头部实际显示的那张（cover 能力
+        // 解析地址优先）：它已在封面缓存里，进播放
+        // 首帧前封面衔接能同步命中直显，不必新拉图
+        session.coverURL = resolvedCoverURL
+            ?? displayDrama.coverURL
         session.episodeLabels = shortVideoDetail
             ? [] : sessionChapters.map(\.episodeLabel)
         session.onProgress = { [self] session, position, duration in
