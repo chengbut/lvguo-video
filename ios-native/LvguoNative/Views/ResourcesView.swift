@@ -1593,6 +1593,14 @@ enum LoginQrHintsScript {
             // loginCss 登录弹窗放大样式表
             // （1.0.6）：整段注入 style 元素
             "loginCss": hints.loginCss,
+            // 1.1.2：源脚本执行时宿主停自点
+            // （delegateClicks），只呈现/观察；
+            // autoAgree/loadingTexts 声明式兜底
+            "delegateClicks": !hints.injectScript.isEmpty,
+            "autoAgree": hints.autoAgree,
+            "agreeSelectors": hints.agreeSelectors,
+            "agreeTexts": hints.agreeTexts,
+            "loadingTexts": hints.loadingTexts,
             "pollIntervalMs": hints.pollIntervalMs,
         ]
         guard let data = try? JSONSerialization.data(
@@ -2145,9 +2153,47 @@ enum LoginQrHintsScript {
           // 同意协议时扫码/登录常被拦或点不动；
           // 只勾文案含同意+协议/隐私/条款的
           // 勾选框，用户手动取消后不再抢勾
-          if(userInteracted||agreeAttempts>=6)
+          if(userInteracted||agreeAttempts>=6
+             ||H.delegateClicks)return;
+          // 源声明 autoAgree=false 不勾；
+          // 未声明（旧源）沿用默认勾口径
+          if(H.autoAgree===false
+             &&!(H.agreeSelectors||[]).length)
             return;
           try{
+            // 1.1.2 agreeSelectors 优先：选择器
+            // 命中未勾的框/容器内框只点一次
+            var sels=H.agreeSelectors||[];
+            for(var si=0;si<sels.length;si++){
+              var hits=[];
+              try{document.querySelectorAll(sels[si])
+                .forEach(function(el){
+                  if(visible(el))hits.push(el);});
+              }catch(e){}
+              for(var hi=0;hi<hits.length;hi++){
+                var el=hits[hi];
+                var box=(el.tagName==='INPUT'
+                  ||el.getAttribute('role')
+                    ==='checkbox')?el
+                  :(el.querySelector
+                    ?el.querySelector(
+                      'input[type="checkbox"],'
+                      +'[role="checkbox"]'):null);
+                var target=box||el;
+                var done=target.checked===true
+                  ||target.getAttribute(
+                    'aria-checked')==='true'
+                  ||el.getAttribute('aria-checked')
+                    ==='true';
+                if(done)continue;
+                agreeAttempts++;
+                if(clickEl(target)){
+                  report({event:'agreeChecked',
+                    qrVisible:false});
+                }
+                return;
+              }
+            }
             var boxes=document.querySelectorAll(
               'input[type="checkbox"],'
               +'[role="checkbox"]');
@@ -2235,6 +2281,7 @@ enum LoginQrHintsScript {
             return;
           }
           if(qrSeen&&!userInteracted&&refreshAttempts<5
+             &&!bodyHas(H.loadingTexts)
              &&bodyHas(H.expiredTexts)
              &&now-lastRefreshAt>5000){
             var refresh=findFirst(
@@ -2266,7 +2313,10 @@ enum LoginQrHintsScript {
               dropOverlay();
           }
           if(elapsed>waitMs)reportDiag(false,card);
-          if(userInteracted)return;
+          // 源 injectScript 负责点按（单次/
+          // 可见性/手动停），宿主不再自点防
+          // 双点 toggle；手动切换后同样停
+          if(userInteracted||H.delegateClicks)return;
           var hasTrigger=
             (H.loginTriggerSelectors||[]).length
             +(H.loginTriggerTexts||[]).length>0;
@@ -2327,12 +2377,50 @@ enum LoginQrHintsScript {
             }
           }
         }
-        tick();
+        var lastSourceDiag='';
+        function pollSourceDiag(){
+          // 诊断回报（1.1.2）：只读源脚本写
+          // 的 __tripleQr/__tripleLoginDiag，
+          // 状态变化才回报，只带白名单字段
+          // （不带完整 URL/UA，宿主记 host/
+          // path/桌面UA 布尔）
+          try{
+            var d=window.__tripleLoginDiag;
+            var state=window.__tripleQr||'';
+            if(!d&&!state)return;
+            d=d||{};
+            var key=state+'|'+(d.qrState||'')
+              +'|'+(d.triggerFound?1:0)
+              +(d.dialogFound?1:0)
+              +(d.tabFound?1:0)
+              +(d.iframeFound?1:0);
+            if(key===lastSourceDiag)return;
+            lastSourceDiag=key;
+            report({event:'sourceDiag',
+              qrVisible:state==='found',
+              sourceState:String(state||''),
+              qrState:String(d.qrState||''),
+              triggerFound:!!d.triggerFound,
+              triggerClicked:!!d.triggerClicked,
+              dialogFound:!!d.dialogFound,
+              tabFound:!!d.tabFound,
+              tabClicked:!!d.tabClicked,
+              agreeFound:!!d.agreeFound,
+              agreeClicked:!!d.agreeClicked,
+              iframeFound:!!d.iframeFound,
+              innerWidth:innerWidth,
+              finalHost:host,
+              finalPath:location.pathname||'',
+              desktopUa:/Windows NT|Macintosh/
+                .test(navigator.userAgent||'')});
+          }catch(e){}
+        }
+        tick();pollSourceDiag();
         var timer=setInterval(function(){
           if(Date.now()-startedAt>15*60*1000){
             clearInterval(timer);return;
           }
-          tick();
+          tick();pollSourceDiag();
         },800);
         var moTimer=null;
         try{
@@ -2405,13 +2493,60 @@ struct ModuleLoginWebView: UIViewRepresentable {
                 configuration.userContentController.add(
                     context.coordinator,
                     name: "lvguoQrHints")
+                // 源 injectScript（1.1.2）：只在
+                // 本登录页执行——已过 gated 门控
+                // 才有 qrHints，包装再查域名白
+                // 名单、主框架、每页一次；脚本
+                // 报错回报诊断不静默。非登录页
+                // （播放/详情）永不注入此脚本
+                if !hints.injectScript.isEmpty {
+                    let hostsJSON = (try? JSONSerialization
+                        .data(withJSONObject:
+                            Array(hosts).sorted()))
+                        .flatMap {
+                            String(data: $0,
+                                   encoding: .utf8)
+                        } ?? "[]"
+                    let wrapped = "(function(){try{"
+                        + "var host=(location.hostname||'')"
+                        + ".toLowerCase();"
+                        + "var allowed=\(hostsJSON).some("
+                        + "function(d){return host===d"
+                        + "||host.endsWith('.'+d);});"
+                        + "if(!allowed"
+                        + "||window.__lvguoInjectRan)return;"
+                        + "window.__lvguoInjectRan=1;"
+                        + hints.injectScript
+                        + "}catch(e){try{window.webkit"
+                        + ".messageHandlers.lvguoQrHints"
+                        + ".postMessage({event:'injectError',"
+                        + "qrVisible:false});}catch(_){}}})();"
+                    configuration.userContentController
+                        .addUserScript(WKUserScript(
+                            source: wrapped,
+                            injectionTime: .atDocumentEnd,
+                            forMainFrameOnly: true))
+                }
                 DiaryStore.shared.add(
-                    "登录二维码提示生效：平台 \(hints.platform.isEmpty ? session.accountId : hints.platform)，入口选择器 \(hints.loginTriggerSelectors.count)，入口文案 \(hints.loginTriggerTexts.count)，扫码选择器 \(hints.loginMethodSelectors.count)，二维码选择器 \(hints.qrSelectors.count)，视口宽 \(hints.viewportWidth)，整组证据 \(hints.requiredCookieGroups.count) 组，登录弹窗样式 \(hints.loginCss.isEmpty ? "无" : "有")，只显示登录界面，只观察不探活")
+                    "登录二维码提示生效：平台 \(hints.platform.isEmpty ? session.accountId : hints.platform)，入口选择器 \(hints.loginTriggerSelectors.count)，入口文案 \(hints.loginTriggerTexts.count)，扫码选择器 \(hints.loginMethodSelectors.count)，二维码选择器 \(hints.qrSelectors.count)，视口宽 \(hints.viewportWidth)，整组证据 \(hints.requiredCookieGroups.count) 组，登录弹窗样式 \(hints.loginCss.isEmpty ? "无" : "有")，源注入脚本 \(hints.injectScript.isEmpty ? "无（宿主声明式点按）" : "有（登录页内执行，宿主停自点）")，自动同意 \(hints.autoAgree)，只显示登录界面，只观察不探活")
             }
         }
         let webView = WKWebView(
             frame: .zero, configuration: configuration
         )
+        // 桌面 UA（1.1.2）：qrHints 登录页源
+        // 给的 UA 优先；源没给/给移动 UA 时
+        // 固定桌面 UA，移动 UA 会被重定向
+        // 移动站（爱奇艺无扫码 tab）。固定
+        // 值不轮换，只占一个网页终端名额
+        if qrHints != nil,
+           !session.userAgent.contains("Windows NT"),
+           !session.userAgent.contains("Macintosh") {
+            session.userAgent =
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                + "AppleWebKit/537.36 (KHTML, like Gecko) "
+                + "Chrome/126.0.0.0 Safari/537.36"
+        }
         webView.customUserAgent = session.userAgent
         webView.navigationDelegate = context.coordinator
         configuration.websiteDataStore.httpCookieStore
@@ -2719,6 +2854,14 @@ struct ModuleLoginWebView: UIViewRepresentable {
             if event == "diag" {
                 DiaryStore.shared.add(
                     "登录二维码诊断：平台域名 \(body["finalHost"] as? String ?? host)\(body["finalPath"] as? String ?? "")，登录框 \(body["dialogFound"] as? Bool ?? false)，二维码 \(qrVisible)，入口点按 \(body["triggerAttempts"] as? Int ?? -1)，扫码点按 \(body["methodAttempts"] as? Int ?? -1)，视口宽 \(body["innerWidth"] as? Int ?? -1)，桌面UA \(body["desktopUa"] as? Bool ?? false)")
+            }
+            if event == "sourceDiag" {
+                DiaryStore.shared.add(
+                    "登录源脚本诊断：状态 \(body["sourceState"] as? String ?? "")，二维码状态 \(body["qrState"] as? String ?? "")，入口找到 \(body["triggerFound"] as? Bool ?? false)/已点 \(body["triggerClicked"] as? Bool ?? false)，登录框 \(body["dialogFound"] as? Bool ?? false)，扫码tab \(body["tabFound"] as? Bool ?? false)/已点 \(body["tabClicked"] as? Bool ?? false)，协议 \(body["agreeFound"] as? Bool ?? false)/已勾 \(body["agreeClicked"] as? Bool ?? false)，扫码iframe \(body["iframeFound"] as? Bool ?? false)，视口宽 \(body["innerWidth"] as? Int ?? -1)，桌面UA \(body["desktopUa"] as? Bool ?? false)，页面 \(body["finalHost"] as? String ?? host)\(body["finalPath"] as? String ?? "")")
+            }
+            if event == "injectError" {
+                DiaryStore.shared.add(
+                    "登录源注入脚本执行报错：\(host)（宿主呈现/观察继续，可手动切换登录方式）")
             }
             if event == "expired", !loggedExpired {
                 loggedExpired = true

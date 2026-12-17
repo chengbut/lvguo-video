@@ -769,9 +769,7 @@ struct LoginQrHints: Equatable {
     /// 等登录入口出现的最长毫秒（1.0.9
     /// qrHints.waitForTriggerMs，钳 10–60 秒）：
     /// SPA 慢渲染时旧版点 6 次就停、入口还没
-    /// 出来二维码永远调不出；injectScript 是
-    /// 模块任意 JS，宿主不执行（登录页含密码
-    /// 输入，只认声明式选择器/文案）
+    /// 出来二维码永远调不出
     var waitForTriggerMs: Int = 10000
     var refreshSelectors: [String] = []
     var expiredTexts: [String] = []
@@ -800,6 +798,30 @@ struct LoginQrHints: Equatable {
     /// iframe 定尺寸；宿主注入 style 元素。
     /// 清洗口径同 fillCss（WebNativeHints.cssText）
     var loginCss: String = ""
+    /// 源声明注入脚本（爱优腾 1.1.2
+    /// qrHints.injectScript，顶层同名别名）：
+    /// 宿主只在登录页、且过 gated 三重门控
+    /// （能力+域名+平台）+ autoOpenQr 显式
+    /// 声明时执行，主框架、域名白名单内、
+    /// 每页一次。脚本是模块输入不可信：
+    /// 限长并整段拒绝网络/存储/cookie 读取/
+    /// 动态执行/密码相关代码（见
+    /// injectScriptText），任一命中整段不认
+    /// 回落宿主声明式点按。执行时宿主停自
+    /// 点入口/扫码/协议（防双点 toggle 切
+    /// 回），只做遮罩/钉卡/放大/观察/诊断
+    var injectScript: String = ""
+    /// 协议自动勾选（1.1.2 autoAgree +
+    /// agreeSelectors/agreeTexts）：只勾未勾
+    /// 的协议框、绝不点协议链接，用户手动
+    /// 操作后停。injectScript 在时由脚本做
+    var autoAgree: Bool = false
+    var agreeSelectors: [String] = []
+    var agreeTexts: [String] = []
+    /// 出码中只等待文案（1.1.2
+    /// loadingTexts）：与 expiredTexts 重叠
+    /// 时优先等待、绝不点刷新
+    var loadingTexts: [String] = []
     /// 观察间隔（pollHint.intervalMs，钳 1000–5000）
     var pollIntervalMs: Int = 1500
 
@@ -810,6 +832,39 @@ struct LoginQrHints: Equatable {
             && loginMethodSelectors.isEmpty
             && loginMethodTexts.isEmpty
             && loginCss.isEmpty
+            && injectScript.isEmpty
+    }
+
+    /// injectScript 安全清洗：限 32KB，拒绝
+    /// 能外传数据/读凭据/动态执行的代码。
+    /// 源 1.1.2 三家脚本只观察/点击 DOM、
+    /// 读 location.href 写诊断，均放行；
+    /// location 跳转赋值、网络请求、存储、
+    /// cookie、密码字段一律整段不认
+    static func injectScriptText(
+        _ value: Any?
+    ) -> String {
+        let text = JSON.dictString(value)
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 32768
+        else { return "" }
+        let lower = text.lowercased()
+        let banned = [
+            "fetch(", "xmlhttprequest", "websocket",
+            "sendbeacon", "eventsource", "eval(",
+            "new function", "import(", "document.cookie",
+            "localstorage", "sessionstorage",
+            "indexeddb", "window.open", "password",
+            "webkit.messagehandlers", "<script",
+            "location.assign", "location.replace",
+            "location.href=", "location.href =",
+            "document.write", "formdata",
+        ]
+        if banned.contains(where: lower.contains) {
+            return ""
+        }
+        return text
     }
 
     private static func selectors(
@@ -879,10 +934,31 @@ struct LoginQrHints: Equatable {
                         as? Bool) == true
                     || (hintsDict["qrFirst"]
                         as? Bool) == true,
-                let parsed = parseOne(
+                var parsed = parseOne(
                     hintsDict,
                     expectedPlatform: expectedPlatform)
             else { continue }
+            // 1.1.2 顶层别名兜底：injectScript/
+            // loginCss/viewport 顶层与 hints 内
+            // 同值，hints 内缺失才取顶层
+            if parsed.injectScript.isEmpty {
+                parsed.injectScript = injectScriptText(
+                    dict["injectScript"])
+            }
+            if parsed.loginCss.isEmpty {
+                parsed.loginCss = WebNativeHints.cssText(
+                    dict["loginCss"])
+            }
+            if parsed.viewportWidth == 0,
+               let viewport = dict["viewport"]
+                as? [String: Any] {
+                let width = JSON.dictInt(
+                    viewport["width"])
+                if width > 0 {
+                    parsed.viewportWidth = min(
+                        max(width, 800), 1600)
+                }
+            }
             return parsed
         }
         return nil
@@ -971,6 +1047,16 @@ struct LoginQrHints: Equatable {
         hints.refreshSelectors = selectors(
             dict["refreshSelectors"])
         hints.expiredTexts = texts(dict["expiredTexts"])
+        hints.loadingTexts = texts(dict["loadingTexts"])
+        // autoAgree 缺失按旧口径默认勾，显式
+        // false 才不勾（1.1.2 三家均 true）
+        hints.autoAgree = (dict["autoAgree"] as? Bool)
+            ?? true
+        hints.agreeSelectors = selectors(
+            dict["agreeSelectors"])
+        hints.agreeTexts = texts(dict["agreeTexts"])
+        hints.injectScript = injectScriptText(
+            dict["injectScript"])
         hints.loginCss = WebNativeHints.cssText(
             dict["loginCss"])
         if let success = dict["successHints"]
