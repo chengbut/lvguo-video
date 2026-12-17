@@ -495,7 +495,11 @@ class LvguoSyncClient(context: Context) {
         // 配对/登录分发的独立随机同步密钥采纳存入
         // （KeyStore 加密，不进日志/服务端明文）
         json.optString("syncKey").takeIf { it.isNotEmpty() }
-            ?.let { SessionSyncKeyStore(appContext).adoptBase64(it) }
+            ?.let {
+                SessionSyncKeyStore(
+                    appContext, json.optString("username"),
+                ).adoptBase64(it)
+            }
         prefs.edit()
             .putString("username", json.optString("username"))
             .putLong("since", 0L)

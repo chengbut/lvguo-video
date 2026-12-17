@@ -7,6 +7,7 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -25,10 +26,28 @@ import javax.crypto.spec.SecretKeySpec
  * cookie 只在内存与密文里，绝不进日志/日记/toString。
  */
 
-/** 独立随机同步密钥：生成后 KeyStore 加密存 prefs。 */
-class SessionSyncKeyStore(context: Context) {
+/**
+ * 独立随机同步密钥：生成后 KeyStore 加密存 prefs。
+ * 按绿果账号分槽（对齐 iOS Keychain
+ * sync-key-v1:<username>，换账号不串钥）；无账号
+ * 时用旧单槽。旧单槽存量密钥在账号槽为空时读作
+ * 迁移兜底，下次写入落账号槽。
+ */
+class SessionSyncKeyStore(
+    context: Context,
+    private val account: String = "",
+) {
     private val prefs = context.applicationContext
         .getSharedPreferences("lvguo-session-sync", Context.MODE_PRIVATE)
+
+    private val ivKey: String
+        get() = if (account.isEmpty()) "kiv" else "kiv:$account"
+    private val cipherKey: String
+        get() = if (account.isEmpty()) {
+            "kcipher"
+        } else {
+            "kcipher:$account"
+        }
 
     private fun wrapKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore")
@@ -60,9 +79,22 @@ class SessionSyncKeyStore(context: Context) {
         return key
     }
 
-    fun read(): ByteArray? {
-        val iv = prefs.getString("kiv", null) ?: return null
-        val cipherText = prefs.getString("kcipher", null) ?: return null
+    fun read(): ByteArray? =
+        readSlot(ivKey, cipherKey)
+            // 迁移兜底：账号槽空时读旧单槽存量密钥
+            ?: if (account.isNotEmpty()) {
+                readSlot("kiv", "kcipher")
+            } else {
+                null
+            }
+
+    private fun readSlot(
+        ivName: String,
+        cipherName: String,
+    ): ByteArray? {
+        val iv = prefs.getString(ivName, null) ?: return null
+        val cipherText = prefs.getString(cipherName, null)
+            ?: return null
         return runCatching {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(
@@ -91,11 +123,11 @@ class SessionSyncKeyStore(context: Context) {
             val sealed = cipher.doFinal(key)
             prefs.edit()
                 .putString(
-                    "kiv",
+                    ivKey,
                     Base64.encodeToString(cipher.iv, Base64.NO_WRAP),
                 )
                 .putString(
-                    "kcipher",
+                    cipherKey,
                     Base64.encodeToString(sealed, Base64.NO_WRAP),
                 )
                 .apply()
@@ -107,12 +139,34 @@ class SessionSyncKeyStore(context: Context) {
     }
 }
 
-/** 记录整体 JSON 的 AES-GCM 加密，AAD 绑平台槽位。 */
+/**
+ * 记录整体 JSON 的 AES-GCM 加密。信封格式三端一致
+ * （对齐 iOS SessionSync.swift）：AAD =
+ * lvguo-session-sync|v1|<moduleId>|<platform>，
+ * ciphertext = 密文+16B tag 的 Base64，nonce 12B
+ * Base64，alg = AES-256-GCM;key=<密钥 SHA-256
+ * 前 8 字节 hex 指纹>。解密兼容旧安卓 AAD
+ * lvguo-session|<platform>（存量信封不失效）。
+ */
 object SessionSyncCrypto {
     private val random = SecureRandom()
 
+    private fun aad(moduleId: String, platform: String): ByteArray =
+        "lvguo-session-sync|v1|$moduleId|$platform"
+            .toByteArray(Charsets.UTF_8)
+
+    /** alg 字段值，与 iOS keyFingerprint 同口径。 */
+    fun alg(key: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(key)
+        val fingerprint = digest.take(8)
+            .joinToString("") { "%02x".format(it) }
+        return "AES-256-GCM;key=$fingerprint"
+    }
+
     fun encrypt(
         key: ByteArray,
+        moduleId: String,
         platform: String,
         record: JSONObject,
     ): Pair<String, String> {
@@ -122,7 +176,7 @@ object SessionSyncCrypto {
             Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"),
             GCMParameterSpec(128, iv),
         )
-        cipher.updateAAD("lvguo-session|$platform".toByteArray())
+        cipher.updateAAD(aad(moduleId, platform))
         val sealed = cipher.doFinal(
             record.toString().toByteArray(Charsets.UTF_8),
         )
@@ -132,7 +186,25 @@ object SessionSyncCrypto {
 
     fun decrypt(
         key: ByteArray,
+        moduleId: String,
         platform: String,
+        ciphertextB64: String,
+        nonceB64: String,
+    ): JSONObject? =
+        decryptWithAad(
+            key, aad(moduleId, platform),
+            ciphertextB64, nonceB64,
+        ) ?: decryptWithAad(
+            // 旧安卓信封 AAD 兜底
+            key,
+            "lvguo-session|$platform"
+                .toByteArray(Charsets.UTF_8),
+            ciphertextB64, nonceB64,
+        )
+
+    private fun decryptWithAad(
+        key: ByteArray,
+        aad: ByteArray,
         ciphertextB64: String,
         nonceB64: String,
     ): JSONObject? = runCatching {
@@ -143,7 +215,7 @@ object SessionSyncCrypto {
                 128, Base64.decode(nonceB64, Base64.NO_WRAP),
             ),
         )
-        cipher.updateAAD("lvguo-session|$platform".toByteArray())
+        cipher.updateAAD(aad)
         val plain = cipher.doFinal(
             Base64.decode(ciphertextB64, Base64.NO_WRAP),
         )
@@ -158,6 +230,7 @@ object SessionSyncCrypto {
  * 填信封外元数据（契约允许露的两个字段）。
  */
 class SessionSyncCoordinator(
+    private val moduleId: String,
     private val keyStore: SessionSyncKeyStore,
     private val isLvguoLoggedIn: () -> Boolean,
     private val exportRecords: () -> JSONArray?,
@@ -182,13 +255,13 @@ class SessionSyncCoordinator(
             val platform = record.optString("platform")
                 .ifEmpty { record.optString("accountId") }
             if (platform.isEmpty()) continue
-            val (ciphertext, nonce) =
-                SessionSyncCrypto.encrypt(key, platform, record)
+            val (ciphertext, nonce) = SessionSyncCrypto
+                .encrypt(key, moduleId, platform, record)
             if (ciphertext.length > 256 * 1024) continue
             val body = JSONObject()
                 .put("ciphertext", ciphertext)
                 .put("nonce", nonce)
-                .put("alg", "AES-256-GCM")
+                .put("alg", SessionSyncCrypto.alg(key))
                 .put("version", record.optLong("sessionVersion"))
                 .put("updatedAt", record.optLong("updatedAt"))
             when (putEnvelope(platform, body)) {
@@ -227,7 +300,7 @@ class SessionSyncCoordinator(
             if (!newer && localVersion > 0L) continue
             val envelope = getEnvelope(platform) ?: continue
             val record = SessionSyncCrypto.decrypt(
-                key, platform,
+                key, moduleId, platform,
                 envelope.optString("ciphertext"),
                 envelope.optString("nonce"),
             ) ?: continue
