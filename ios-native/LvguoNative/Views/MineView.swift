@@ -551,6 +551,13 @@ struct MineView: View {
             // 按钮行只留按钮（模块名已在「当前源」
             // 里，不再重复摆一行）
             VStack(alignment: .leading, spacing: 10) {
+                if modules[0].manifest?.hasMultiAccount == true {
+                    // 多账号源（爱优腾）精简：不摆整源
+                    // 「模块登录」大头、不摆整源账号状态/
+                    // 同步行，只留源名一行 + 三平台各自
+                    // 头像昵称/刷新同步/登录退出
+                    multiAccountSection(modules[0])
+                } else {
                 Text("源账号")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -616,18 +623,78 @@ struct MineView: View {
                 }
                 ForEach(modules) { module in
                     moduleLoginRow(module)
-                    if profileKnown,
-                       module.manifest?.hasMultiAccount == true,
-                       !accountSlots.isEmpty {
-                        ForEach(accountSlots) { slot in
-                            accountSlotRow(module, slot)
-                        }
-                    }
+                }
                 }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
             .liquidGlassCard()
+        }
+    }
+
+    /// 多账号源账号区（爱优腾）：一行源名 + 逐
+    /// 平台行。状态未确认时用 manifest 声明的槽
+    /// 位先摆行（头像/昵称待 status），但不摆登录
+    /// 按钮——已登录平台不能在确认前误显「登录」
+    @ViewBuilder
+    private func multiAccountSection(
+        _ module: InstalledModule
+    ) -> some View {
+        let slots = accountSlots.isEmpty
+            ? (module.manifest?.accountSlots ?? [])
+            : accountSlots
+        HStack(spacing: 8) {
+            Text("源账号 · \(module.name)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            if !profileKnown {
+                if refreshingProfile {
+                    ProgressView().controlSize(.small)
+                    Text("状态确认中…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("账号状态未确认")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        Task {
+                            await refreshLoginProfile(
+                                force: true)
+                        }
+                    } label: {
+                        capsuleLabel("重试", busy: false)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(accountBusy)
+                }
+            }
+        }
+        if slots.isEmpty {
+            if profileKnown {
+                HStack(spacing: 8) {
+                    Text("未能获取平台账号")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Button {
+                        Task {
+                            await refreshLoginProfile(
+                                force: true)
+                        }
+                    } label: {
+                        capsuleLabel("重试", busy: false)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(accountBusy)
+                }
+            }
+        } else {
+            ForEach(slots) { slot in
+                accountSlotRow(module, slot)
+            }
         }
     }
 
@@ -818,6 +885,7 @@ struct MineView: View {
                 .buttonStyle(.plain)
                 .disabled(accountBusy)
             } else if !loggedInModuleIds.contains(module.id),
+                      module.manifest?.hasMultiAccount != true,
                       module.manifest?.capabilities.contains("login") == true {
                 Button {
                     Task { await invokeAccountStatus(module) }
@@ -859,18 +927,20 @@ struct MineView: View {
                     .frame(width: 28, height: 28)
             }
             VStack(alignment: .leading, spacing: 1) {
-                Text(slot.name)
+                // 昵称作主行（源给才显，没给回落平台
+                // 名），平台名+登录态作副行
+                Text(slot.loggedIn && !slot.accountName.isEmpty
+                     ? slot.accountName : slot.name)
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
                 Text((accountSlotsStale ? "状态待确认 · " : "")
+                     + slot.name + " · "
                      + (slot.sessionExpired
                      ? "登录已失效"
                      : (slot.sessionStale
                         ? "登录可能已失效"
                         : (slot.loggedIn
-                           ? (slot.accountName.isEmpty
-                              ? "已登录" : slot.accountName)
-                           : "未登录"))))
+                           ? "已登录" : "未登录"))))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -891,23 +961,12 @@ struct MineView: View {
                 .buttonStyle(.plain)
                 .disabled(accountBusy)
             }
-            // needsRelogin 只出一个「重新登录」：
-            // 已登录时与「退出」并排，未登录时它
-            // 就是登录按钮本身，不再双份
+            // 已登录不显示登录（含重新登录）：只留
+            // 刷新同步+退出；会话真失效时源置
+            // loggedIn=false+needsRelogin，才出
+            // 「重新登录」。状态未确认也不摆登录，
+            // 防已登录平台误显
             if slot.loggedIn {
-                if slot.needsRelogin {
-                    Button {
-                        Task { await invokeSlotLogin(module, slot) }
-                    } label: {
-                        capsuleLabel(
-                            "重新登录",
-                            busy: busyAccountId == slot.id,
-                            busyTitle: "登录中…",
-                            prominent: true)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(accountBusy)
-                }
                 Button {
                     Task { await invokeSlotLogout(module, slot) }
                 } label: {
@@ -918,7 +977,7 @@ struct MineView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(accountBusy)
-            } else {
+            } else if profileKnown {
                 Button {
                     Task { await invokeSlotLogin(module, slot) }
                 } label: {
