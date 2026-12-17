@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 386 // 386 二级液态玻璃 顺序调整 追剧上导航 下载进账号卡 历史收藏合并
-        versionName = "2.7.9"
+        versionCode = 387 // 387 液态玻璃观感调实体去蓝紫 下载入口分隔行
+        versionName = "2.8.0"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

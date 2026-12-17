@@ -1983,9 +1983,14 @@ private fun MineEntryIcon(kind: String) {
                         ),
                     )
                 } else {
-                    // 386 图标圆底同液态玻璃
+                    // 387 图标圆底加深：solid 档 +
+                    // 一层中性灰垫底，386 太淡
                     Modifier.glassSurface(
-                        CircleShape, elevation = 1.dp, dense = true,
+                        CircleShape, elevation = 2.dp, solid = true,
+                    ).background(
+                        MaterialTheme.colorScheme.onSurface
+                            .copy(alpha = if (glassDark()) 0.10f else 0.06f),
+                        CircleShape,
                     )
                 },
             ),
@@ -2180,7 +2185,7 @@ private fun MineEntryCard(
                     // 386 我的页入口卡液态玻璃（与二级页一致）
                     Modifier.glassSurface(
                         RoundedCornerShape(20.dp),
-                        elevation = 3.dp, dense = true,
+                        elevation = 5.dp, dense = true,
                     )
                 },
             ),
@@ -2275,13 +2280,14 @@ private fun MineEntryCard(
                                         .verticalGradient(
                                             if (glassDark()) {
                                                 listOf(
-                                                    Color(0xFF232328),
-                                                    Color(0xFF141416),
+                                                    Color(0xFF222222),
+                                                    Color(0xFF121212),
                                                 )
                                             } else {
                                                 listOf(
-                                                    Color(0xFFF4F4F6),
-                                                    Color(0xFFE7E7EB),
+                                                    // 387 中性灰渐变去蓝紫
+                                                    Color(0xFFF2F2F2),
+                                                    Color(0xFFE8E8E8),
                                                 )
                                             },
                                         ),
@@ -3329,27 +3335,56 @@ fun MineScreen(
                 {
                     // 386 下载入口在账号登录框里：点进
                     // 下载列表，不塞进账号详情
+                    // 387 改分隔行，不再嵌套一张卡
+                    // 双层边框（用户截图反馈奇怪）
+                    Box(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .height(1.dp)
+                            .background(
+                                MaterialTheme.colorScheme.onSurface
+                                    .copy(
+                                        alpha = if (glassDark()) {
+                                            0.14f
+                                        } else {
+                                            0.09f
+                                        },
+                                    ),
+                            ),
+                    )
                     Row(
                         Modifier.fillMaxWidth()
-                            .padding(
-                                start = 16.dp, end = 16.dp,
-                                bottom = 12.dp,
-                            )
-                            .glassSurface(
-                                RoundedCornerShape(18.dp),
-                                elevation = 2.dp, dense = true,
-                            )
                             .clickable { onOpenDownloads() }
                             .padding(
                                 horizontal = 16.dp, vertical = 12.dp,
                             ),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        LvIconView(
-                            LvIcon.DOWNLOAD, size = 22.dp,
-                            tint = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Spacer(Modifier.width(12.dp))
+                        Box(
+                            Modifier.size(46.dp)
+                                .glassSurface(
+                                    CircleShape,
+                                    elevation = 2.dp, solid = true,
+                                ).background(
+                                    MaterialTheme.colorScheme
+                                        .onSurface.copy(
+                                            alpha = if (glassDark()) {
+                                                0.10f
+                                            } else {
+                                                0.06f
+                                            },
+                                        ),
+                                    CircleShape,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LvIconView(
+                                LvIcon.DOWNLOAD, size = 22.dp,
+                                tint = MaterialTheme.colorScheme
+                                    .onSurface,
+                            )
+                        }
+                        Spacer(Modifier.width(16.dp))
                         Column(Modifier.weight(1f)) {
                             Text(
                                 "下载", fontSize = 16.sp,
