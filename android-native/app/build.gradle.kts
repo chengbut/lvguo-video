@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 391 // 391 合并390三平台/追剧/同步 TV1.0.21不覆盖
-        versionName = "2.8.4"
+        versionCode = 392 // 392 修Models重复字段CI红
+        versionName = "2.8.5"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }

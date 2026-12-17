@@ -544,8 +544,8 @@ data class WebNativeHints(
     /** 1.0.4 无边框路线：embed/lite/page，空=源未表态。 */
     val route: String = "",
     val borderless: Boolean = false,
-    /** 1.0.6/1.0.7 铺满 CSS（腾讯 embed 防缩角落），
-     *  document-start 注入 style；空=源未给。 */
+    /** 390/triple 1.0.6 铺满 CSS：document-start 注入，
+     *  防腾讯 txp 视频缩右下角小窗。已清洗（见 cleanCss）。 */
     val fillCss: String = "",
 ) {
     /** videoSelector 单串口径：候选首个，无则空。 */
@@ -696,7 +696,9 @@ data class WebNativeHints(
                 sessionWarm = parseSessionWarm(obj, inner, media),
                 route = routeField(obj, inner, media),
                 borderless = boolField("borderless") ?: false,
-                fillCss = cssField("fillCss"),
+                fillCss = cssField(
+                    listOf(obj, inner, media), "fillCss",
+                ),
             )
             val any = listOf(
                 hints.hideSelectors, hints.playSelectors,
@@ -714,6 +716,39 @@ data class WebNativeHints(
                 hints.route.isNotEmpty() || hints.borderless ||
                 hints.fillCss.isNotEmpty()
             return hints.takeIf { any }
+        }
+
+        /**
+         * 390 源下发 CSS 清洗：只许纯样式。限长 4000，
+         * 拒控制字符、</style、@import、url(、expression(、
+         * javascript:，防源 CSS 夹带外链/脚本；不合格整份
+         * 丢弃回空，宿主走自带铺满逻辑兜底。
+         */
+        fun cleanCss(raw: String): String {
+            val v = raw.trim()
+            if (v.isEmpty() || v.length > 4000) return ""
+            if (v.any { it.isISOControl() }) return ""
+            val lower = v.lowercase()
+            if (listOf(
+                    "</style", "@import", "url(",
+                    "expression(", "javascript:",
+                ).any { it in lower }
+            ) return ""
+            return v
+        }
+
+        private fun cssField(
+            sources: List<JSONObject?>,
+            key: String,
+        ): String {
+            for (src in sources) {
+                if (src == null) continue
+                val v = cleanCss(
+                    ModuleJson.str(src.opt(key)),
+                )
+                if (v.isNotEmpty()) return v
+            }
+            return ""
         }
 
         /** route 三处取首个合法值（embed/lite/page）。 */
@@ -946,6 +981,12 @@ data class QrLoginHints(
      *  登录成功，单个/设备 cookie 出现不算、不关页。 */
     val requiredCookieGroups: List<List<String>> = emptyList(),
     val pollIntervalMs: Long = 1500L,
+    /** 390/triple 1.0.6：二维码 iframe/图选择器（腾讯
+     *  ptlogin2 iframe 内 #qrlogin_img），登录页放大 CSS，
+     *  桌面视口宽（腾讯 1280）。 */
+    val qrIframeSelectors: List<String> = emptyList(),
+    val qrImgSelectors: List<String> = emptyList(),
+    val viewportWidth: Int = 0,
 ) {
     companion object {
         fun parse(dict: JSONObject?): QrLoginHints? {
@@ -1006,6 +1047,29 @@ data class QrLoginHints(
             }
             val success = obj.optJSONObject("successHints")
             val poll = obj.optJSONObject("pollHint")
+            // 390 整组证据：successHints.requiredCookieGroups
+            // 二维数组，逐组清洗，空组丢弃
+            val groups = ArrayList<List<String>>()
+            val rawGroups =
+                success?.optJSONArray("requiredCookieGroups")
+            if (rawGroups != null) {
+                for (i in 0 until minOf(rawGroups.length(), 8)) {
+                    val arr = rawGroups.optJSONArray(i)
+                        ?: continue
+                    val group = ArrayList<String>()
+                    for (j in 0 until minOf(arr.length(), 16)) {
+                        val name = clean(
+                            arr.optString(j, ""),
+                        )
+                        if (name.isNotEmpty()) group.add(name)
+                    }
+                    if (group.isNotEmpty()) {
+                        groups.add(group.distinct())
+                    }
+                }
+            }
+            val viewportWidth = obj.optJSONObject("viewport")
+                ?.optInt("width", 0)?.coerceIn(0, 4096) ?: 0
             val interval = poll?.optLong("intervalMs", 1500L)
                 ?: 1500L
             val hints = QrLoginHints(
@@ -1033,6 +1097,10 @@ data class QrLoginHints(
                 ),
                 requiredCookieGroups = cookieGroups(),
                 pollIntervalMs = interval.coerceIn(800L, 5000L),
+                qrIframeSelectors =
+                    list(obj, "qrIframeSelectors"),
+                qrImgSelectors = list(obj, "qrImgSelectors"),
+                viewportWidth = viewportWidth,
             )
             val any = listOf(
                 hints.loginTriggerSelectors,
@@ -1040,6 +1108,7 @@ data class QrLoginHints(
                 hints.loginMethodTexts, hints.qrSelectors,
                 hints.refreshSelectors, hints.expiredTexts,
                 hints.successTexts, hints.successCookieNames,
+                hints.qrIframeSelectors, hints.qrImgSelectors,
             ).any { it.isNotEmpty() } ||
                 hints.loginCss.isNotEmpty() ||
                 hints.requiredCookieGroups.isNotEmpty()
