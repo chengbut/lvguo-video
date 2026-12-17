@@ -73,12 +73,12 @@
     {
       "id": "triple",
       "name": "triple",
-      "version": "1.1.0",
-      "description": "三平台源：腾讯/爱奇艺/优酷整合，三端会话同步共用一个设备位跟着绿果账号走，契约在源宿主只提供接口，防风控第一",
+      "version": "1.1.2",
+      "description": "爱优腾源：腾讯/爱奇艺/优酷整合（原三平台id不变），登录二维码直出方式可选协议默认勾同意，三端会话同步共用一个设备位，防风控第一",
       "adult": false,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/triple.zip",
-      "sha256": "16714e11f9270b54e626eacc52202f8d0030582ea9640be0c04ea0a5db34526c",
-      "size": 65134
+      "sha256": "4d73788ea04cfce7534621474ffebdd5491ad31869ade2f99c424b28e3bedc48",
+      "size": 74044
     }
   ]
 }
