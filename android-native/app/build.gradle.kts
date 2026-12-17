@@ -17,8 +17,8 @@ android {
         applicationId = "com.lvguo.video"
         minSdk = 26
         targetSdk = 34
-        versionCode = 399 // 399 修底栏收回导入编译
-        versionName = "2.9.2"
+        versionCode = 400 // 400 布局真玻璃底栏收回 登录只显登录界面
+        versionName = "2.9.3"
         // 285 精简：文案硬编码中文，只留 zh/en 库资源
         resConfigs("zh", "en")
     }
