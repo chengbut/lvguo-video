@@ -2,13 +2,13 @@
   "modules": [
     {
       "adult": false,
-      "description": "写回解除上限",
+      "description": "4.0.21 红果更新立马跟上+安全:无精确命中补联想走风控熔断/缓存60-90秒/新剧排第一,速度质量安全都要。",
       "id": "lvguo",
       "name": "红果短剧",
-      "sha256": "f5e21aa79cbeda1f8f30d108eb03b40d79edd58b2b536651aa50abd33c1b3573",
-      "size": 291119,
+      "sha256": "215d9513cf84eee7a9c1ae64cfc491fb0f1171b8ec71f0216539261d414ecfa5",
+      "size": 291514,
       "url": "https://raw.githubusercontent.com/chengbut/lvguo-video/native-rewrite/module-config/lvguo.zip",
-      "version": "4.0.19"
+      "version": "4.0.21"
     },
     {
       "adult": true,
