@@ -570,6 +570,10 @@ data class WebNativeHints(
     /** 390/triple 1.0.6 铺满 CSS：document-start 注入，
      *  防腾讯 txp 视频缩右下角小窗。已清洗（见 cleanCss）。 */
     val fillCss: String = "",
+    /** 1.1.4 播放出画面注入脚本：强制 video 可见铺满/
+     *  playsinline/自动播，诊断 __triplePlayDiag。
+     *  已清洗（禁网络/探活向量，同登录 injectScript）。 */
+    val injectScript: String = "",
 ) {
     /** videoSelector 单串口径：候选首个，无则空。 */
     val videoSelector: String
@@ -722,6 +726,16 @@ data class WebNativeHints(
                 fillCss = cssField(
                     listOf(obj, inner, media), "fillCss",
                 ),
+                injectScript = listOf(obj, inner, media)
+                    .firstNotNullOfOrNull { src ->
+                        src?.let {
+                            cleanModuleInjectScript(
+                                ModuleJson.str(
+                                    it.opt("injectScript"),
+                                ),
+                            ).takeIf { v -> v.isNotEmpty() }
+                        }
+                    } ?: "",
             )
             val any = listOf(
                 hints.hideSelectors, hints.playSelectors,
@@ -737,7 +751,8 @@ data class WebNativeHints(
                 hints.lockScroll != null ||
                 hints.sessionWarm != null ||
                 hints.route.isNotEmpty() || hints.borderless ||
-                hints.fillCss.isNotEmpty()
+                hints.fillCss.isNotEmpty() ||
+                hints.injectScript.isNotEmpty()
             return hints.takeIf { any }
         }
 

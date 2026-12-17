@@ -3169,6 +3169,24 @@ fun WebPlaybackScreen(
             },
         )
     }
+    // 1.1.4 播放诊断回报：8 秒后读源 __triplePlayDiag
+    // 进日记（videoWidth>0 且 rect=0=CSS 遮挡；=0=官方
+    // 未出画面/权益，走 fallback 原页），只观察不探活
+    androidx.compose.runtime.LaunchedEffect(currentUrl) {
+        kotlinx.coroutines.delay(8_000L)
+        webViewRef?.evaluateJavascript(
+            "JSON.stringify(window.__triplePlayDiag||null)",
+        ) { result ->
+            val diag = result?.trim()?.trim('"')
+                ?.replace("\\"", "\"").orEmpty()
+            if (diag.isNotEmpty() && diag != "null") {
+                DiaryStore.add(
+                    "网页播放出画面诊断 平台=" + platform +
+                        " " + diag.take(300),
+                )
+            }
+        }
+    }
     val reinjectJs = remember(injectJs) {
         "if(window.__lvguoKick){window.__lvguoKick(true);}" +
             "else{" + injectJs + "}"
@@ -4550,9 +4568,14 @@ private fun buildWebNativeInjectJs(
     val encoded = json.toString()
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
-    return WEB_NATIVE_JS_TEMPLATE.replace(
+    val base = WEB_NATIVE_JS_TEMPLATE.replace(
         "__HINTS_JSON__", encoded,
     )
+    // 1.1.4 源播放 injectScript（已清洗禁网络/探活）：
+    // fillCss 铺满之后执行，强制 video 可见/自动播，
+    // 诊断写 __triplePlayDiag 供宿主回报黑屏原因
+    val script = hints?.injectScript.orEmpty()
+    return if (script.isEmpty()) base else base + ";" + script
 }
 
 /**

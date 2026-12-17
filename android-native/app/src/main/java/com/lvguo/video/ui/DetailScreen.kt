@@ -960,13 +960,58 @@ fun DetailScreen(
                     }
                 }
             } else if (chapters.isEmpty()) {
+                // 1.1.4 chapters 空：明示不补假集，给重试
+                // （源短缓存后重拉真实集数），TV 焦点可达
                 item {
-                    Text(
-                        "暂无集数",
-                        fontSize = 15.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = pagePad),
-                    )
+                    Column(
+                        Modifier.fillMaxWidth().padding(
+                            horizontal = pagePad, vertical = 24.dp,
+                        ),
+                        horizontalAlignment =
+                            Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            "暂无集数",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "官方未返回真实集数，不补假集，可重试加载",
+                            fontSize = 13.sp,
+                            color = Color.White.copy(alpha = 0.65f),
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        Text(
+                            "重试加载选集",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.Black,
+                            modifier = Modifier
+                                .tvFocusHighlight(
+                                    RoundedCornerShape(50),
+                                    focusedBorderColor =
+                                        Color.Black.copy(
+                                            alpha = 0.85f,
+                                        ),
+                                )
+                                .background(
+                                    Color.White,
+                                    RoundedCornerShape(50),
+                                )
+                                .semantics {
+                                    role = Role.Button
+                                    contentDescription =
+                                        "重试加载选集"
+                                }
+                                .clickable { onRetryDetail() }
+                                .padding(
+                                    horizontal = 22.dp,
+                                    vertical = 9.dp,
+                                ),
+                        )
+                    }
                 }
             } else {
                 if (isTv && (tvGrouped || tvHasEpisodeTitles)) {

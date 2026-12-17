@@ -624,8 +624,8 @@ class AppState(context: Context) {
     var webPlayChapter by mutableStateOf(-1)
         private set
 
-    /** 网页播放选集表：缓存选集优先，总集数兜底合成，
-     *  保证选集齐全可切（同 chaptersForPlayback 口径）。 */
+    /** 网页播放选集表：只出源真实集数（1.1.4 不补集，
+     *  官方只有几集就几集，不按总集数合成假集）。 */
     fun webPlayEpisodes(): List<UiChapter> {
         val drama = webPlayDrama ?: return emptyList()
         return chaptersForPlayback(
@@ -650,11 +650,85 @@ class AppState(context: Context) {
             android.webkit.CookieManager.getInstance().flush()
         }
         val moduleId = webPlayModuleId
-        if (moduleId.isEmpty() || !lvguoSync.isLoggedIn) return
+        if (moduleId.isEmpty()) return
         val now = System.currentTimeMillis()
         if (now - lastWebSessionPushMs < 300_000L) return
         lastWebSessionPushMs = now
-        pushSessionSync(moduleId)
+        // 1.1.3/1.1.4 长久登录被动回传：正常播放时官方
+        // 刷新过的 cookie 从 WebView 被动读回交源
+        // reportSession（cookiesByPlatform），源采纳续期
+        // 打版本；同 cookie 源侧防抖、墓碑不复活。只读
+        // 本机 cookie，不探活、不重复登录、不打官方接口，
+        // cookie 值绝不进日记。回传后刷新该源三平台各自
+        // 头像/昵称显示，shouldExport 时推会话同步最新。
+        val accountId = webPlayRequest?.webAccountId.orEmpty()
+        val domains = webPlayRequest?.webCookieDomains.orEmpty()
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val manager =
+                    android.webkit.CookieManager.getInstance()
+                val pairs = LinkedHashMap<String, String>()
+                val hosts = (domains + listOf(
+                    "v.qq.com", "www.iqiyi.com",
+                    "www.youku.com",
+                )).map {
+                    it.removePrefix("*.").removePrefix(".")
+                        .substringBefore("/").lowercase()
+                }.filter { it.contains(".") }.distinct()
+                for (host in hosts) {
+                    val raw = manager.getCookie(
+                        "https://$host/",
+                    ).orEmpty()
+                    for (part in raw.split(";")) {
+                        val kv = part.trim()
+                        val eq = kv.indexOf('=')
+                        if (eq > 0) {
+                            pairs[kv.substring(0, eq)] = kv
+                        }
+                    }
+                }
+                if (pairs.isNotEmpty() &&
+                    accountId.isNotEmpty()
+                ) {
+                    val engine =
+                        moduleStore.engineFor(moduleId)
+                    val payload = JSONObject()
+                        .put("accountId", accountId)
+                        .put("platform", accountId)
+                        .put(
+                            "cookiesByPlatform",
+                            JSONObject().put(
+                                accountId,
+                                pairs.values.joinToString("; "),
+                            ),
+                        )
+                    val raw = engine?.accountEntry(
+                        "reportSession", payload,
+                    )
+                    val data = unwrapAccountEnvelope(raw)
+                        as? JSONObject
+                    val shouldExport = data
+                        ?.optJSONObject("sessionSyncExport")
+                        ?.optBoolean("shouldExport") == true ||
+                        data?.optJSONObject("sessionSync")
+                            ?.optBoolean("shouldExport") == true
+                    DiaryStore.add(
+                        "长久登录被动回传：$moduleId/$accountId" +
+                            " 条数=" + pairs.size +
+                            " 同步=" + shouldExport,
+                    )
+                    if (shouldExport &&
+                        lvguoSync.isLoggedIn
+                    ) {
+                        pushSessionSync(moduleId)
+                    }
+                } else if (lvguoSync.isLoggedIn) {
+                    pushSessionSync(moduleId)
+                }
+                // 三平台各自头像/昵称跟源 status 刷新
+                refreshAccountStatus(moduleId)
+            }
+        }
     }
 
     /** 该剧所属源是否声明网页/外部播放（详情点播拦截：
@@ -6897,6 +6971,19 @@ class AppState(context: Context) {
             chapterIndex in detailChapters.indices
         ) {
             return detailChapters
+        }
+        // 1.1.4 爱优腾不补集：只出官方真实集数，缓存/
+        // 详情有几集就几集，不按总集数合成假集切过去
+        // 播到不存在的集。空集详情页提示重试（见
+        // DetailScreen 空选集卡）。
+        if (drama.source == "triple") {
+            return cached.ifEmpty {
+                if (detailDrama?.id == drama.id) {
+                    detailChapters
+                } else {
+                    emptyList()
+                }
+            }
         }
         val count = maxOf(
             cached.size, detailChapters.size
